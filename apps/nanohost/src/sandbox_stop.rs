@@ -355,7 +355,6 @@ fn daemon_client(socket: &Path) -> Result<reqwest::Client, &'static str> {
     reqwest::Client::builder()
         .no_proxy()
         .unix_socket(socket.to_path_buf())
-        .timeout(Duration::from_secs(20))
         .build()
         .map_err(|_| "Sandbox Docker census unavailable")
 }

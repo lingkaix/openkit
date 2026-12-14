@@ -1931,6 +1931,9 @@ pub(crate) struct MemberFailureSignal {
     epoch: Arc<AtomicU64>,
     notify: Arc<tokio::sync::Notify>,
     commit_gate: Arc<Mutex<()>>,
+    /// H-P4: single shared Epoch permit closed atomically by whoever observes failure first
+    /// (monitor thread or HostControl).
+    epoch_cancel: crate::exec_ctx::EpochCancelToken,
 }
 
 impl MemberFailureSignal {
@@ -1940,7 +1943,12 @@ impl MemberFailureSignal {
             epoch: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             commit_gate: Arc::new(Mutex::new(())),
+            epoch_cancel: crate::exec_ctx::EpochCancelToken::new(),
         }
+    }
+
+    pub(crate) fn epoch_cancel_token(&self) -> crate::exec_ctx::EpochCancelToken {
+        self.epoch_cancel.clone()
     }
 
     fn fail(&self) {
@@ -1951,6 +1959,8 @@ impl MemberFailureSignal {
                 .unwrap_or_else(|error| error.into_inner());
             self.epoch.fetch_add(1, Ordering::Release);
             self.failed.store(true, Ordering::Release);
+            // Close the shared Epoch permit BEFORE notifying waiters or fencing members.
+            self.epoch_cancel.invalidate("nanohost epoch member failed");
         }
         self.notify.notify_waiters();
     }
@@ -2093,6 +2103,22 @@ impl EpochMemberMonitor {
         fence_started_path: PathBuf,
         inspection: Option<Arc<crate::live_inspection::InspectionState>>,
     ) -> Self {
+        Self::start_with_signal(
+            children,
+            private_namespaces,
+            fence_started_path,
+            inspection,
+            MemberFailureSignal::new(),
+        )
+    }
+
+    fn start_with_signal(
+        children: Vec<Child>,
+        private_namespaces: Option<PrivateNamespaceDescriptors>,
+        fence_started_path: PathBuf,
+        inspection: Option<Arc<crate::live_inspection::InspectionState>>,
+        member_failure_signal: MemberFailureSignal,
+    ) -> Self {
         let mount_namespace = private_namespaces
             .as_ref()
             .map(|namespaces| Arc::clone(&namespaces.mount));
@@ -2101,7 +2127,6 @@ impl EpochMemberMonitor {
         let harness_tasks = Arc::new(Mutex::new(None));
         let watched_tasks = Arc::clone(&harness_tasks);
         let observed_inspection = inspection.clone();
-        let member_failure_signal = MemberFailureSignal::new();
         let worker_signal = member_failure_signal.clone();
         let fence_completed_signal = MemberFailureSignal::new();
         let worker_fence_completed = fence_completed_signal.clone();
@@ -2537,11 +2562,12 @@ impl EpochCoordinator {
                     return Err(EpochFault::PartialStart);
                 }
             };
+            let member_failure_signal = MemberFailureSignal::new();
             let docker_ingress = match crate::docker_ingress::DockerIngress::start_with_ctx(
                 &plan.run_root().join("gateway-docker.sock"),
                 plan.docker_socket(),
                 Arc::new(crate::exec_ctx::SystemClock::new()),
-                crate::exec_ctx::EpochCancelToken::new(),
+                member_failure_signal.epoch_cancel_token(),
                 None,
             ) {
                 Ok(ingress) => ingress,
@@ -2612,10 +2638,12 @@ impl EpochCoordinator {
                 private_namespaces,
                 docker_ingress,
                 source_projection,
+                member_failure_signal,
             )
         };
 
-        let (runtime, private_namespaces, docker_ingress, source_projection) = runtime;
+        let (runtime, private_namespaces, docker_ingress, source_projection, member_failure_signal) =
+            runtime;
         let renewed_writer_proof =
             match observe_fresh_writer_renewal(&runtime, &client, &image_backend, startup_deadline)
             {
@@ -2641,11 +2669,12 @@ impl EpochCoordinator {
         // Local Gateway health ends startup; later Core acknowledgement owns readiness.
         startup.finish(true);
         Ok(Self {
-            monitor: EpochMemberMonitor::start_with_namespaces(
+            monitor: EpochMemberMonitor::start_with_signal(
                 children,
                 Some(private_namespaces),
                 PathBuf::from(REBUILD_FENCE_STARTED_PATH),
                 inspection,
+                member_failure_signal,
             ),
             inspection_server,
             runtime,
@@ -2734,6 +2763,8 @@ pub(crate) struct WorkerEnv {
     pub file_staging_root: PathBuf,
     pub collection_scan_root: PathBuf,
     pub startup_context: opentelemetry::trace::SpanContext,
+    /// H-P4: single shared Epoch permit owned by `EpochMemberMonitor` and shared with `HostControl`.
+    pub epoch_cancel: crate::exec_ctx::EpochCancelToken,
     #[cfg(test)]
     pub fixture_incarnation_names: BTreeMap<String, String>,
 }
@@ -2768,6 +2799,7 @@ impl EpochCoordinator {
             file_staging_root: self.file_staging_root.clone(),
             collection_scan_root: self.collection_scan_root().to_path_buf(),
             startup_context: self.startup_context.clone(),
+            epoch_cancel: self.monitor.member_failure_signal.epoch_cancel_token(),
             #[cfg(test)]
             fixture_incarnation_names,
         }

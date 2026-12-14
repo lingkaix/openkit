@@ -1417,6 +1417,63 @@ impl ReceiptStoreAccess for Mutex<ReceiptStore> {
         store.guarded_write_admitted(key)
     }
 
+    fn write_admitted_if_permitted(
+        &self,
+        ctx: &crate::exec_ctx::ExecCtx,
+        key: &ReceiptKey,
+    ) -> Result<Result<GuardedReceiptAdmission, crate::exec_ctx::ExecAbortReason>, String> {
+        let mut store = self
+            .lock()
+            .map_err(|_| "receipt store mutex poisoned".to_owned())?;
+        if let Err(reason) = ctx.check() {
+            return Ok(Err(reason));
+        }
+        store.guarded_write_admitted(key).map(Ok)
+    }
+
+    fn write_admitted_async<'a>(
+        &'a self,
+        ctx: &'a crate::exec_ctx::ExecCtx,
+        key: &'a ReceiptKey,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Result<GuardedReceiptAdmission, crate::exec_ctx::ExecAbortReason>,
+                        String,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            loop {
+                let attempt = match self.try_lock() {
+                    Ok(mut store) => {
+                        if let Err(reason) = ctx.check() {
+                            Some(Ok(Err(reason)))
+                        } else {
+                            Some(store.guarded_write_admitted(key).map(Ok))
+                        }
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        Some(Err("receipt store mutex poisoned".to_owned()))
+                    }
+                };
+                if let Some(done) = attempt {
+                    return done;
+                }
+                if let Err(reason) = ctx.check() {
+                    return Ok(Err(reason));
+                }
+                if let Err(reason) = ctx.sleep_bounded(std::time::Duration::from_millis(1)).await {
+                    return Ok(Err(reason));
+                }
+            }
+        })
+    }
+
     fn write_settled(
         &self,
         key: &ReceiptKey,
@@ -1426,6 +1483,32 @@ impl ReceiptStoreAccess for Mutex<ReceiptStore> {
             .lock()
             .map_err(|_| "receipt store mutex poisoned".to_owned())?;
         store.guarded_write_settled(key, settlement)
+    }
+
+    fn write_settled_async<'a>(
+        &'a self,
+        key: &'a ReceiptKey,
+        settlement: GuardedReceiptSettlement,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut pending = Some(settlement);
+            loop {
+                let attempt = match self.try_lock() {
+                    Ok(store) => Some(store.guarded_write_settled(
+                        key,
+                        pending.take().expect("settlement present"),
+                    )),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        Some(Err("receipt store mutex poisoned".to_owned()))
+                    }
+                };
+                if let Some(done) = attempt {
+                    return done;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
     }
 
     fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
@@ -1572,12 +1655,63 @@ impl ReceiptStoreAccess for SharedReceiptStore {
         self.inner.write_admitted(key)
     }
 
+    fn write_admitted_if_permitted(
+        &self,
+        ctx: &crate::exec_ctx::ExecCtx,
+        key: &ReceiptKey,
+    ) -> Result<Result<GuardedReceiptAdmission, crate::exec_ctx::ExecAbortReason>, String> {
+        self.inner.write_admitted_if_permitted(ctx, key)
+    }
+
+    fn write_admitted_async<'a>(
+        &'a self,
+        ctx: &'a crate::exec_ctx::ExecCtx,
+        key: &'a ReceiptKey,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Result<GuardedReceiptAdmission, crate::exec_ctx::ExecAbortReason>,
+                        String,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let inner = Arc::clone(&self.inner);
+        let ctx_owned = ctx.clone();
+        let key_owned = key.clone();
+        Box::pin(async move {
+            crate::attempt_runtime::spawn_epoch_blocking("receipt-write-admitted", move || {
+                inner.write_admitted_if_permitted(&ctx_owned, &key_owned)
+            })
+            .await
+            .map_err(|_| "receipt writer thread unavailable".to_owned())?
+        })
+    }
+
     fn write_settled(
         &self,
         key: &ReceiptKey,
         settlement: GuardedReceiptSettlement,
     ) -> Result<(), String> {
         self.inner.write_settled(key, settlement)
+    }
+
+    fn write_settled_async<'a>(
+        &'a self,
+        key: &'a ReceiptKey,
+        settlement: GuardedReceiptSettlement,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        let inner = Arc::clone(&self.inner);
+        let key_owned = key.clone();
+        Box::pin(async move {
+            crate::attempt_runtime::spawn_epoch_blocking("receipt-write-settled", move || {
+                inner.write_settled(&key_owned, settlement)
+            })
+            .await
+            .map_err(|_| "receipt writer thread unavailable".to_owned())?
+        })
     }
 
     fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {

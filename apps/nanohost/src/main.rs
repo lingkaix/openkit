@@ -81,7 +81,7 @@ use epoch_coordinator::{
     RuntimeBackend, STARTUP_READINESS_HARD_LIMIT, configured_backend, resolve_epoch_nameservers,
 };
 use epoch_evidence::{REBUILD_HARD_LIMIT, measure_fence_to_ready};
-use exec_ctx::{Clock, EpochCancelToken, SystemClock};
+use exec_ctx::{Clock, SystemClock};
 use host_control::{
     AttemptOp, AttemptResidue, AttemptReturns, ControlAction, ControlEvent, HostControl,
 };
@@ -691,7 +691,8 @@ impl SessionControlLoop {
         shared_receipts: receipt_store::SharedReceiptStore,
         clock: Arc<SystemClock>,
     ) -> Self {
-        let epoch_cancel = EpochCancelToken::new();
+        // H-P4 / SC8: share the single Epoch permit owned by EpochMemberMonitor (never allocate a second).
+        let epoch_cancel = worker_env.epoch_cancel.clone();
         let control = HostControl::new(
             configured_slots,
             Arc::clone(&clock) as Arc<dyn Clock>,
@@ -2473,40 +2474,51 @@ mod tests {
                 tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
             );
             tokio::pin!(host);
-            let observed = tokio::select! {
-                result = &mut host => panic!("seed Create unexpectedly ended the Host: {}", result.unwrap_err()),
-                continued = tokio::time::timeout(Duration::from_secs(5), continued_rx) =>
-                    continued.expect("continued inventory").unwrap(),
-            };
             if clean {
+                let observed = tokio::select! {
+                    result = &mut host => panic!("seed Create unexpectedly ended the Host: {}", result.unwrap_err()),
+                    continued = tokio::time::timeout(Duration::from_secs(5), continued_rx) =>
+                        continued.expect("continued inventory").unwrap(),
+                };
                 assert_eq!(observed["phase"], "failed");
+                assert!(!root.join("fence-started").exists());
+                members
+                    .send(Some(crate::epoch_coordinator::EpochFault::MemberExited(
+                        None,
+                    )))
+                    .unwrap();
+                let outcome = tokio::time::timeout(Duration::from_secs(5), &mut host).await;
+                drop(peer);
+                let failure = outcome.unwrap().unwrap_err();
+                let super::NanoHostRunFailure::OuterSession(failure) = failure else {
+                    panic!("outer failure expected")
+                };
+                assert_eq!(
+                    failure.disposition(),
+                    crate::nanocore_session::OuterSessionDisposition::Terminal
+                );
+                assert_eq!(failure.reason(), "nanohost epoch member failed");
+                assert!(root.join("fence-started").exists());
             } else {
-                assert_eq!(observed["phase"], "unknown");
-                assert_eq!(observed["what"], storage_error);
-                assert!(observed["detail"].is_null());
+                // O2 / H-P4: unproved seed cleanup fences and terminates the physical Epoch,
+                // retaining the unsettled receipt so recovery is required.
+                let outcome = tokio::time::timeout(Duration::from_secs(5), &mut host).await;
+                drop(peer);
+                let failure = outcome.unwrap().unwrap_err();
+                let super::NanoHostRunFailure::OuterSession(failure) = failure else {
+                    panic!("outer failure expected")
+                };
+                assert_eq!(
+                    failure.disposition(),
+                    crate::nanocore_session::OuterSessionDisposition::Terminal
+                );
+                assert_eq!(failure.reason(), "nanohost epoch member failed");
+                assert!(root.join("fence-started").exists());
                 let receipt = root.join("nanohost-receipts").join(format!("{q}.json"));
                 let record: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
                 assert!(record["outcome"].is_null());
             }
-            assert!(!root.join("fence-started").exists());
-            members
-                .send(Some(crate::epoch_coordinator::EpochFault::MemberExited(
-                    None,
-                )))
-                .unwrap();
-            let outcome = tokio::time::timeout(Duration::from_secs(5), &mut host).await;
-            drop(peer);
-            let failure = outcome.unwrap().unwrap_err();
-            let super::NanoHostRunFailure::OuterSession(failure) = failure else {
-                panic!("outer failure expected")
-            };
-            assert_eq!(
-                failure.disposition(),
-                crate::nanocore_session::OuterSessionDisposition::Terminal
-            );
-            assert_eq!(failure.reason(), "nanohost epoch member failed");
-            assert!(root.join("fence-started").exists());
             std::fs::remove_dir_all(root).unwrap();
         }
     }

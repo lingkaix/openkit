@@ -413,20 +413,39 @@ pub(crate) fn container_id(value: &str) -> bool {
     crate::receipt_store::hex_id(value)
 }
 
-/// A mutation without a complete daemon observation leaves a sticky uncertainty.
+/// A forwarded mutation without a complete daemon observation leaves a sticky uncertainty.
+/// H-P4 / B9: refusals or failures BEFORE the forward boundary (`dispatched == false`) roll
+/// back only this reservation and NEVER set `entry.uncertain` or clear other unknowns.
 struct Mutation {
     state: Arc<Mutex<State>>,
     owner: String,
+    inserted_owner_name: Option<String>,
+    inserted_native: bool,
+    inserted_volume_name: Option<String>,
+    dispatched: bool,
     joined: bool,
 }
 
 impl Drop for Mutation {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.state.lock()
-            && let Some(entry) = state.entries.get_mut(&self.owner)
-        {
-            entry.in_flight -= 1;
-            entry.uncertain |= !self.joined;
+        if let Ok(mut state) = self.state.lock() {
+            if !self.dispatched && !self.joined {
+                if let Some(name) = self.inserted_owner_name.take() {
+                    state.owners.remove(&name);
+                }
+                if let Some(name) = self.inserted_volume_name.take() {
+                    state.volume_owners.remove(&name);
+                }
+                if let Some(entry) = state.entries.get_mut(&self.owner) {
+                    entry.in_flight = entry.in_flight.saturating_sub(1);
+                    if self.inserted_native && entry.in_flight == 0 && entry.containers.is_empty() {
+                        entry.native = None;
+                    }
+                }
+            } else if let Some(entry) = state.entries.get_mut(&self.owner) {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+                entry.uncertain |= !self.joined;
+            }
         }
     }
 }
@@ -454,8 +473,11 @@ enum MutationTarget<'a> {
 
 impl Mutation {
     fn begin(state: Arc<Mutex<State>>, target: MutationTarget<'_>) -> Option<Self> {
-        let owner = {
+        let (owner, inserted_owner_name, inserted_native, inserted_volume_name) = {
             let mut shared = state.lock().ok()?;
+            let mut inserted_owner_name = None;
+            let mut inserted_native = false;
+            let mut inserted_volume_name = None;
             let owner = match target {
                 MutationTarget::ImagePull { pinned } => {
                     // The Docker pull request carries no Sandbox identity.
@@ -469,9 +491,13 @@ impl Mutation {
                     if !shared.active.contains(STARTUP_OWNER) || shared.owners.contains_key(name) {
                         return None;
                     }
+                    if shared.observation_deadline(Some(STARTUP_OWNER)).check().is_err() {
+                        return None;
+                    }
                     shared
                         .owners
                         .insert(name.to_owned(), STARTUP_OWNER.to_owned());
+                    inserted_owner_name = Some(name.to_owned());
                     STARTUP_OWNER.to_owned()
                 }
                 MutationTarget::Container { name, removal } => {
@@ -496,6 +522,9 @@ impl Mutation {
                     {
                         return None;
                     }
+                    if shared.observation_deadline(Some(scope)).check().is_err() {
+                        return None;
+                    }
                     let entry = shared.entries.get_mut(scope)?;
                     if entry
                         .native
@@ -504,8 +533,14 @@ impl Mutation {
                     {
                         return None;
                     }
-                    entry.native.get_or_insert_with(|| native.to_owned());
-                    shared.owners.insert(name.to_owned(), scope.to_owned());
+                    if entry.native.is_none() {
+                        entry.native = Some(native.to_owned());
+                        inserted_native = true;
+                    }
+                    if !shared.owners.contains_key(name) {
+                        shared.owners.insert(name.to_owned(), scope.to_owned());
+                        inserted_owner_name = Some(name.to_owned());
+                    }
                     scope.to_owned()
                 }
                 MutationTarget::VolumeCreate { native, name } => {
@@ -514,6 +549,9 @@ impl Mutation {
                         .iter()
                         .find(|scope| shared.entries[*scope].native.as_deref() == Some(native))?
                         .clone();
+                    if shared.observation_deadline(Some(&owner)).check().is_err() {
+                        return None;
+                    }
                     if shared
                         .volume_owners
                         .get(name)
@@ -521,19 +559,46 @@ impl Mutation {
                     {
                         return None;
                     }
-                    shared.volume_owners.insert(name.to_owned(), owner.clone());
+                    if !shared.volume_owners.contains_key(name) {
+                        shared.volume_owners.insert(name.to_owned(), owner.clone());
+                        inserted_volume_name = Some(name.to_owned());
+                    }
                     owner
                 }
             };
-            if !shared.active.contains(&owner) {
+            if !shared.active.contains(&owner)
+                || shared.observation_deadline(Some(&owner)).check().is_err()
+            {
+                if let Some(name) = inserted_owner_name {
+                    shared.owners.remove(&name);
+                }
+                if let Some(name) = inserted_volume_name {
+                    shared.volume_owners.remove(&name);
+                }
+                if inserted_native
+                    && let Some(entry) = shared.entries.get_mut(&owner)
+                    && entry.in_flight == 0
+                    && entry.containers.is_empty()
+                {
+                    entry.native = None;
+                }
                 return None;
             }
             shared.entries.get_mut(&owner)?.in_flight += 1;
-            owner
+            (
+                owner,
+                inserted_owner_name,
+                inserted_native,
+                inserted_volume_name,
+            )
         };
         Some(Self {
             state,
             owner,
+            inserted_owner_name,
+            inserted_native,
+            inserted_volume_name,
+            dispatched: false,
             joined: false,
         })
     }
@@ -671,6 +736,8 @@ async fn relay_inner(
         header::CONNECTION,
         header::HeaderValue::from_static("close"),
     );
+    let mut mutation = mutation;
+    let deadline_for_dispatch = observation_deadline.clone();
     let dispatch = async move {
         let socket = UnixStream::connect(upstream.as_path())
             .await
@@ -679,6 +746,13 @@ async fn relay_inner(
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         crate::attempt_runtime::spawn_epoch_standing_task("docker_ingress_http1", connection);
+        // H-P4: forward boundary is the first possible send; recheck immediately before send_request.
+        if deadline_for_dispatch.check().is_err() {
+            return Err(StatusCode::GATEWAY_TIMEOUT);
+        }
+        if let Some(m) = mutation.as_mut() {
+            m.dispatched = true;
+        }
         let (mut parts, body) = sender
             .send_request(request)
             .await

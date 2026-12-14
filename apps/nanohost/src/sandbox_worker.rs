@@ -422,12 +422,13 @@ impl OwnerControlBridge {
     }
 
     /// Checks whether `HostControl` currently owns a live Sandbox with `sandbox_name`.
-    /// When `ctx` is live, observes cancellation on `ctx`; during post-cancel unwind
-    /// classification, still awaits the owner reply so proved storage evidence is not lost.
+    /// H-P4 / B3: once an admitted Create has failed pre-dispatch and is settling its original
+    /// receipt key, always await the owner's read-only reply even if attempt cancellation arrives
+    /// mid-query so settlement writes truthful storage evidence deterministically.
     pub(crate) async fn has_live_sandbox_named(
         &self,
         sandbox_name: String,
-        ctx: &ExecCtx,
+        _ctx: &ExecCtx,
     ) -> Result<bool, ExecAbortReason> {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
@@ -440,15 +441,7 @@ impl OwnerControlBridge {
         {
             return Ok(true);
         }
-        if ctx.check().is_ok() {
-            match ctx.run_cancellable(reply_rx).await {
-                Ok(Ok(live)) => Ok(live),
-                Ok(Err(_)) => Ok(true),
-                Err(abort) => Err(abort),
-            }
-        } else {
-            Ok(reply_rx.await.unwrap_or(true))
-        }
+        Ok(reply_rx.await.unwrap_or(true))
     }
 
     /// Reports non-terminal progress facts for an active attempt to `HostControl`.
@@ -1908,9 +1901,10 @@ async fn issue_sandbox_create(
         Ok(LocalPrepResult::StorageFailed {
             seed_uncertain: true,
         }) => {
-            return IssueResult::Uncertain {
-                what: "persistent storage seed cleanup uncertain".to_owned(),
-                inspection: "required".to_owned(),
+            // H-P4 / O2 / B2: unproved seed helper cleanup on shared Docker/storage backend
+            // MUST fence the physical Epoch while retaining the unsettled Create receipt.
+            return IssueResult::EpochFault {
+                reason: "persistent storage seed cleanup uncertain".to_owned(),
             };
         }
         Ok(LocalPrepResult::StorageFailed {
