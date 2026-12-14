@@ -380,18 +380,12 @@ async function applyCreateStorage(
         { ...activation, kind: 'activate' },
         {
           attemptId: input.attemptId,
-          verifyBeforePost: (sqlite) => {
-            const current = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
-            const retained = getWorkerStorageBinding({ sqlite }, exact);
-            return (
-              current.phase !== 'closed' &&
-              current.operationId === subject.create.requestId &&
-              current.bindingRef === activation.sandboxBindingRef &&
-              retained?.revision === exact.expectedRevision &&
-              retained.attachmentGeneration === exact.attachmentGeneration &&
-              retained.state === 'attached' &&
-              retained.currentSandboxBindingRef === activation.sandboxBindingRef
-            );
+          precondition: {
+            expectedAttemptOperationId: subject.create.requestId,
+            expectedAttemptBindingRef: activation.sandboxBindingRef,
+            expectedPriorRevision: exact.expectedRevision,
+            expectedAttachmentGeneration: exact.attachmentGeneration,
+            expectedSandboxBindingRef: activation.sandboxBindingRef,
           },
         }
       );

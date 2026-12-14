@@ -60,7 +60,6 @@ export async function executeTurnImageObject(
   rawInput: Readonly<Record<string, unknown>>,
   options: {
     readonly targetId?: string | undefined;
-    readonly authorize?: (() => void | Promise<void>) | undefined;
     readonly signal?: AbortSignal | undefined;
   }
 ): Promise<Record<string, unknown>> {
@@ -74,7 +73,6 @@ export async function executeTurnImageObject(
     spec,
     ...(options.targetId ? { targetId: options.targetId } : {}),
     ...(dockerfileBody ? { dockerfileBody } : {}),
-    ...(options.authorize ? { authorize: options.authorize } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   });
 }

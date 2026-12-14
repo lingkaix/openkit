@@ -801,7 +801,7 @@ function createNanoHostWorkerLifecycleRuntime(
   });
   const cleanupPreparation: WorkerGovernanceTurnExecutorOptions['cleanupPreparation'] =
     nanoHostOwner?.state === 'ready' && nanoHostOwner.value.commitCleanupOnly
-      ? async (attempt, authorize, now, finish, readyBinding, unenqueued) =>
+      ? async (attempt, now, finish, readyBinding, unenqueued) =>
           cleanupNanoHostPreparation(
             coreDb,
             {
@@ -812,7 +812,6 @@ function createNanoHostWorkerLifecycleRuntime(
             attempt,
             (identity) => backend.firstClaimedCleanupOperation(identity),
             (identity, carriage) => backend.cleanupClaimedBackendSession(identity, carriage),
-            authorize,
             now,
             finish,
             readyBinding,
@@ -10834,10 +10833,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 carriage,
                 {
                   targetId: identity.runtimeTargetId,
-                  authorize: async () => {
-                    const check = await beforeDelivery();
-                    check();
-                  },
                   signal: effectSignal,
                 }
               )
@@ -10857,10 +10852,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                     ? { idleDeleteReceiptRequired: true as const }
                     : {}),
                   ...(cleanupCarriage ? { cleanupCarriage } : {}),
-                  authorize: async () => {
-                    const check = await beforeDelivery();
-                    check();
-                  },
                   consumeResult,
                   signal: effectSignal,
                 })

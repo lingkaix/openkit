@@ -1198,7 +1198,6 @@ export interface WorkerGovernanceTurnExecutorOptions {
   /** Joins the admitted cleanup-only owner before Native submission. */
   cleanupPreparation?: (
     attempt: ReturnType<typeof requireSchedulerExecutionAttempt>,
-    authorize: () => boolean,
     now: () => string,
     finish?: boolean,
     readyBinding?: true,
@@ -6320,15 +6319,16 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     const unusedAttempt = preparation && preparation.state === 'ready' ? preparation.value : null;
     const adoptPreparation =
       unusedAttempt && this.cleanupPreparation
-        ? (finish = false) =>
-            this.cleanupPreparation!(
+        ? (finish = false) => {
+            if (!this.isTurnExecutionActive(unusedAttempt.turnId)) throw nanoHostCloseoutHeld();
+            return this.cleanupPreparation!(
               unusedAttempt,
-              () => this.isTurnExecutionActive(unusedAttempt.turnId),
               () => this.currentTime(),
               finish,
               undefined,
               unenqueued
-            )
+            );
+          }
         : null;
     if (unenqueued && !adoptPreparation) throw nanoHostCloseoutHeld();
     if (adoptPreparation) {

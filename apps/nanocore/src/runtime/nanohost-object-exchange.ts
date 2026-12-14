@@ -262,7 +262,6 @@ export interface HostImageSettlementMeta {
 export interface HostImageExecutionContext {
   readonly actor: Readonly<Record<string, unknown>>;
   readonly workId: string;
-  readonly authorize: () => boolean;
 }
 
 /** Non-blocking request to durably admit one image object with a caller-chosen deterministic objectId. */
@@ -276,8 +275,6 @@ export interface HostImageAdmitRequest {
   readonly settlementMeta?: HostImageSettlementMeta | undefined;
   /** Authenticated provenance for administrative image.acquire Core journal admission. */
   readonly imageExecution?: HostImageExecutionContext | undefined;
-  /** Optional live authority recheck before durable object admission. */
-  readonly authorize?: (() => void | Promise<void>) | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -306,7 +303,6 @@ export interface HostImageRecoveryRequest {
 export interface HostSandboxAdmitRequest {
   readonly spec: HostSandboxObjectSpec;
   readonly targetId?: string | undefined;
-  readonly authorize?: (() => void | Promise<void>) | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -323,7 +319,6 @@ export interface HostSandboxWithdrawRequest {
   readonly deleteObligationRegistered?: true | undefined;
   readonly deleteRequestId?: string | undefined;
   readonly operationLabel?: string | undefined;
-  readonly authorize?: (() => void | Promise<void>) | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -338,7 +333,6 @@ export interface HostSandboxStartRequest extends HostSandboxAdmitRequest {
 /** Request to observe bridge readiness on an existing standing Sandbox incarnation object. */
 export interface HostSandboxBridgeOpenRequest {
   readonly incarnationId: string;
-  readonly authorize?: (() => void | Promise<void>) | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -347,7 +341,6 @@ export interface HostSandboxBridgeCloseRequest {
   readonly incarnationId: string;
   readonly sandboxId: string;
   readonly deleteObligationRegistered?: true | undefined;
-  readonly authorize?: (() => void | Promise<void>) | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -358,7 +351,6 @@ export interface HostSandboxStopRequest {
   readonly deleteRequestId: string;
   readonly originPhysicalEpoch: string;
   readonly operationLabel?: string | undefined;
-  readonly authorize?: (() => void | Promise<void>) | undefined;
   readonly idleDeleteReceiptRequired?: true | undefined;
   readonly signal?: AbortSignal | undefined;
 }
@@ -393,7 +385,6 @@ export interface HostStorageAdmitRequest {
   readonly targetId?: string | undefined;
   readonly operation: 'storage.inspect' | 'storage.purge';
   readonly spec: HostStorageObjectSpec;
-  readonly authorize?: (() => void) | undefined;
   readonly beforeDelivery?: (() => undefined | (() => void)) | undefined;
   readonly retirementInspection?: RetirementInspectionIntent | undefined;
   readonly volumeTarget?: HostStorageVolumeTarget | undefined;
@@ -444,7 +435,6 @@ export interface HostTransferAdmitRequest {
   readonly spec: HostTransferObjectSpec;
   readonly importPayload?: HostTransferImportPayload | undefined;
   readonly collectChecks?: HostTransferCollectChecks | undefined;
-  readonly authorize?: (() => void | Promise<void>) | undefined;
   readonly beforeDelivery?:
     | (() => Promise<() => void> | (() => void) | Promise<void> | void)
     | undefined;
@@ -2527,7 +2517,6 @@ export function createNanoHostObjectExchange(
         ? Object.freeze({
             actor: owned.imageExecutionIdentity.actor,
             workId: owned.imageExecutionIdentity.workId,
-            authorize: rawRequest.imageExecution.authorize.bind(rawRequest.imageExecution),
           })
         : undefined;
     const signal = rawRequest.signal;
@@ -2541,7 +2530,6 @@ export function createNanoHostObjectExchange(
         : {}),
       ...(owned.settlementMeta !== undefined ? { settlementMeta: owned.settlementMeta } : {}),
       ...(frozenExecution !== undefined ? { imageExecution: frozenExecution } : {}),
-      ...(rawRequest.authorize !== undefined ? { authorize: rawRequest.authorize } : {}),
       ...(signal !== undefined ? { signal } : {}),
     };
     const entry = freezeExchangeEntry({ explicitTargetId: request.targetId, signal });
@@ -2583,10 +2571,6 @@ export function createNanoHostObjectExchange(
         request.objectId,
         'NanoHost is not ready for image object admission.'
       );
-    }
-    assertFrozenEntryActive(entry, request.operation, request.objectId);
-    if (request.authorize) {
-      await request.authorize();
     }
     assertFrozenEntryActive(entry, request.operation, request.objectId);
     let buildBlob:
@@ -2853,7 +2837,6 @@ export function createNanoHostObjectExchange(
       ...(rawRequest.targetId !== undefined ? { targetId: rawRequest.targetId } : {}),
     });
     const signal = rawRequest.signal;
-    const authorize = rawRequest.authorize;
     const spec = HostSandboxObjectSpecSchema.parse(frozenInput.spec);
     deps.validateSandboxSpec?.(spec);
     const entry = freezeExchangeEntry({ explicitTargetId: frozenInput.targetId, signal });
@@ -2865,10 +2848,6 @@ export function createNanoHostObjectExchange(
         spec.createRequestId,
         'NanoHost is not ready on the selected physical Epoch for Sandbox admission.'
       );
-    }
-    assertFrozenEntryActive(entry, 'sandbox.create', spec.createRequestId);
-    if (authorize) {
-      await authorize();
     }
     assertFrozenEntryActive(entry, 'sandbox.create', spec.createRequestId);
     try {
@@ -2950,7 +2929,6 @@ export function createNanoHostObjectExchange(
         : {}),
       operationLabel: rawRequest.operationLabel ?? 'sandbox.stop',
     });
-    const authorize = rawRequest.authorize;
     const signal = rawRequest.signal;
     const entry =
       preFrozenEntry ?? freezeExchangeEntry({ explicitTargetId: frozen.targetId, signal });
@@ -2963,10 +2941,6 @@ export function createNanoHostObjectExchange(
         opId,
         'NanoHost is not ready for Sandbox withdrawal.'
       );
-    }
-    assertFrozenEntryActive(entry, opLabel, opId);
-    if (authorize) {
-      await authorize();
     }
     assertFrozenEntryActive(entry, opLabel, opId);
     if (frozen.spec) {
@@ -3190,9 +3164,6 @@ export function createNanoHostObjectExchange(
         'NanoHost is not ready for Sandbox bridge observation.'
       );
     }
-    if (request.authorize) {
-      await request.authorize();
-    }
     const durable = await readDesiredObjectAsync(
       readiness.targetId,
       request.incarnationId,
@@ -3228,7 +3199,6 @@ export function createNanoHostObjectExchange(
       bridgeCloseObligationRegistered: true,
       ...(request.deleteObligationRegistered ? { deleteObligationRegistered: true } : {}),
       operationLabel: 'bridge.close',
-      authorize: request.authorize,
       signal: request.signal,
     });
     const status = await waitForObjectStatus(
@@ -3270,7 +3240,6 @@ export function createNanoHostObjectExchange(
         : {}),
       idleDeleteReceiptRequired: Boolean(rawRequest.idleDeleteReceiptRequired),
     });
-    const authorize = rawRequest.authorize;
     const signal = rawRequest.signal;
     // WB4 / DB23: Freeze original Ready tenure synchronously BEFORE awaiting retained-proof snapshot read
     // so a delayed stop never adopts a successor Ready connection.
@@ -3295,9 +3264,6 @@ export function createNanoHostObjectExchange(
         deleteRequestId: frozen.deleteRequestId,
       })
     ) {
-      if (authorize) {
-        await authorize();
-      }
       // RB14: Use lastStatus when absent/exact_stop, or retainedExactStopProof when lastStatus is locked to failed.
       const stopStatus: HostObjectStatus =
         existingStatus?.kind === 'sandbox' &&
@@ -3327,7 +3293,6 @@ export function createNanoHostObjectExchange(
         ...(frozen.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true as const } : {}),
         deleteRequestId: frozen.deleteRequestId,
         operationLabel: frozen.operationLabel,
-        authorize,
         signal,
       },
       entry
@@ -3394,7 +3359,6 @@ export function createNanoHostObjectExchange(
         : {}),
     });
     const signal = rawRequest.signal;
-    const authorize = rawRequest.authorize;
     const beforeDelivery = rawRequest.beforeDelivery;
     const entry = freezeExchangeEntry({
       explicitTargetId: frozen.targetId,
@@ -3418,10 +3382,6 @@ export function createNanoHostObjectExchange(
         frozen.objectId,
         `Storage spec operation ${spec.operation} does not match ${frozen.operation}.`
       );
-    }
-    assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
-    if (authorize) {
-      await authorize();
     }
     assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
     const recheckAfter = beforeDelivery ? await beforeDelivery() : undefined;
@@ -3587,7 +3547,6 @@ export function createNanoHostObjectExchange(
         : {}),
     });
     const signal = rawRequest.signal;
-    const authorize = rawRequest.authorize;
     const beforeDelivery = rawRequest.beforeDelivery;
     const importPayload = rawRequest.importPayload;
     const collectChecks = rawRequest.collectChecks;
@@ -3618,8 +3577,6 @@ export function createNanoHostObjectExchange(
         `Transfer spec operation ${spec.operation} does not match ${frozen.operation}.`
       );
     }
-    assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
-    if (authorize) await authorize();
     assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
     if (beforeDelivery) {
       const post = await beforeDelivery();

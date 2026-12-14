@@ -153,6 +153,7 @@ export function createWorkerEnvironmentRuntimeEffects(
             : null;
         let imageDigest: string;
         if (image.kind === 'reference') {
+          requireAuthorized(input.authorize);
           imageDigest = requireDigest(
             await objectExchange.runImageObject({
               objectId: effectRequestId(preparationId, 'image.acquire'),
@@ -161,13 +162,11 @@ export function createWorkerEnvironmentRuntimeEffects(
               imageExecution: {
                 actor: input.actor,
                 workId: input.workId,
-                authorize: input.authorize,
               },
               settlementMeta: {
                 operation: 'image.acquire',
                 ...imageSettlementIdentity(input.candidate, image),
               },
-              authorize: () => requireAuthorized(input.authorize),
             })
           );
           if (localImageDigest !== null && imageDigest !== localImageDigest) {
@@ -194,6 +193,7 @@ export function createWorkerEnvironmentRuntimeEffects(
             outputLimitBytes: image.outputLimitBytes,
             timeLimitSeconds: image.timeLimitSeconds,
           };
+          requireAuthorized(input.authorize);
           imageDigest = requireDigest(
             await objectExchange.runImageObject({
               objectId: effectRequestId(preparationId, 'image.build'),
@@ -204,7 +204,6 @@ export function createWorkerEnvironmentRuntimeEffects(
                 operation: 'image.build',
                 ...imageSettlementIdentity(input.candidate, image),
               },
-              authorize: () => requireAuthorized(input.authorize),
             })
           );
         }
@@ -214,7 +213,6 @@ export function createWorkerEnvironmentRuntimeEffects(
             objectId: effectRequestId(preparationId, 'image.inspect'),
             operation: 'image.inspect',
             spec: { operation: 'inspect', imageDigest },
-            authorize: () => requireAuthorized(input.authorize),
           })
         );
         if (inspection.imageDigest !== imageDigest) {
@@ -260,7 +258,6 @@ export function createWorkerEnvironmentRuntimeEffects(
           objectId: effectRequestId(input.requestId, 'image.inspect'),
           operation: 'image.inspect',
           spec: { operation: 'inspect', imageDigest },
-          authorize: () => requireAuthorized(input.authorize),
         })
       );
       if (inspection.imageDigest !== imageDigest)

@@ -257,6 +257,23 @@ export function applyControlWorkerStorageBinding(
     readonly attemptId?: string;
     readonly liveCreateAuthority?: boolean;
     readonly pinOriginalReservation?: (binding: WorkerStorageBinding) => void;
+    readonly storagePrecondition?: {
+      readonly expectedPriorRevision?: number | null | undefined;
+      readonly expectedAttachmentGeneration?: number | undefined;
+      readonly expectedSandboxBindingRef?: string | undefined;
+    };
+    readonly purgeWorkspaceCheck?: {
+      readonly workspaceId: string;
+      readonly requirePurgePending?: boolean | undefined;
+      readonly expectedBinding?: {
+        readonly revision: number;
+        readonly attachmentGeneration: number;
+        readonly runtimeTargetId: string;
+        readonly deploymentId: string;
+        readonly scopeDigest: string;
+        readonly layoutDigest: string;
+      };
+    };
   },
   volumeProgram?: (
     sqlite: Database.Database,
@@ -271,6 +288,70 @@ export function applyControlWorkerStorageBinding(
     )[]
   ) => readonly ({ mode: 'get'; row: Readonly<Record<string, unknown>> | null } | { mode: 'run' })[]
 ) {
+  if (admitted?.storagePrecondition) {
+    const pre = admitted.storagePrecondition;
+    const retained = getWorkerStorageBinding(db, input);
+    if (pre.expectedPriorRevision === null) {
+      if (retained !== null) throw new ControlProductPreconditionError();
+    } else if (pre.expectedPriorRevision !== undefined) {
+      if (!retained || retained.revision !== pre.expectedPriorRevision) {
+        throw new ControlProductPreconditionError();
+      }
+    }
+    if (
+      pre.expectedAttachmentGeneration !== undefined &&
+      retained?.attachmentGeneration !== pre.expectedAttachmentGeneration
+    ) {
+      throw new ControlProductPreconditionError();
+    }
+    if (
+      pre.expectedSandboxBindingRef !== undefined &&
+      (retained?.state !== 'attached' ||
+        retained.currentSandboxBindingRef !== pre.expectedSandboxBindingRef)
+    ) {
+      throw new ControlProductPreconditionError();
+    }
+  }
+  if (admitted?.purgeWorkspaceCheck) {
+    const check = admitted.purgeWorkspaceCheck;
+    const current = getWorkerStorageBinding(db, input);
+    if (!current || current.workspaceId !== check.workspaceId) {
+      throw check.requirePurgePending
+        ? new ControlProductPreconditionError()
+        : new WorkerStorageBindingError('not_found', 'Worker storage association was not found.');
+    }
+    if (check.requirePurgePending && current.state !== 'purge-pending') {
+      throw new ControlProductPreconditionError();
+    }
+    if (check.expectedBinding) {
+      const exp = check.expectedBinding;
+      if (
+        current.revision !== exp.revision ||
+        current.attachmentGeneration !== exp.attachmentGeneration ||
+        current.runtimeTargetId !== exp.runtimeTargetId ||
+        current.deploymentId !== exp.deploymentId ||
+        current.scopeDigest !== exp.scopeDigest ||
+        current.layoutDigest !== exp.layoutDigest
+      ) {
+        throw new WorkerStorageBindingError(
+          'revision_conflict',
+          'Worker storage revision changed.'
+        );
+      }
+    }
+    if (
+      check.requirePurgePending &&
+      (current.currentSandboxBindingRef !== null ||
+        current.reservationLaunchId !== null ||
+        current.currentThreadId !== null ||
+        current.currentWorkSlotRef !== null)
+    ) {
+      throw new WorkerStorageBindingError(
+        'purge_blocked',
+        'Worker storage still has an attachment or surviving reference.'
+      );
+    }
+  }
   if (admitted?.pinOriginalReservation) {
     if (
       !db.sqlite.inTransaction ||

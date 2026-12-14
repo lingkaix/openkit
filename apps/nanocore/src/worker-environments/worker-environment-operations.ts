@@ -501,6 +501,10 @@ export function createWorkerEnvironmentOperations(
                       return false;
                     }
                   },
+                  purgeAuthority: {
+                    actor: context.actor,
+                    workspaceId: context.workspaceId,
+                  },
                   deleteRequestId: input.requestId,
                   expectedRevision: binding.revision,
                   hasSurvivingReferences: () => hasSurvivingWork(dependencies, binding),
@@ -567,7 +571,18 @@ export function createWorkerEnvironmentOperations(
               expectedRevision: pending.revision,
               outcome,
               storageRef,
-              verifyBeforePost: authorize,
+              purgeAuthority: {
+                actor: context.actor,
+                workspaceId: context.workspaceId,
+                expectedBinding: {
+                  revision: pending.revision,
+                  attachmentGeneration: pending.attachmentGeneration,
+                  runtimeTargetId: pending.runtimeTargetId,
+                  deploymentId: pending.deploymentId,
+                  scopeDigest: pending.scopeDigest,
+                  layoutDigest: pending.layoutDigest,
+                },
+              },
             }).catch((error: unknown) => {
               throw refusal ?? purgeWriteError(error);
             });

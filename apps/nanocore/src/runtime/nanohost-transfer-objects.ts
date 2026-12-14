@@ -208,7 +208,6 @@ export async function executeTurnTransferObject(
     readonly attemptId: string;
     readonly requestId: string;
     readonly carriage: Readonly<Record<string, unknown>>;
-    readonly authorize?: (() => void | Promise<void>) | undefined;
     readonly beforeDelivery?:
       | (() => Promise<() => void> | (() => void) | Promise<void> | void)
       | undefined;
@@ -233,7 +232,6 @@ export async function executeTurnTransferObject(
     spec: built.spec,
     ...(built.importPayload ? { importPayload: built.importPayload } : {}),
     ...(built.collectChecks ? { collectChecks: built.collectChecks } : {}),
-    ...(input.authorize ? { authorize: input.authorize } : {}),
     ...(input.beforeDelivery ? { beforeDelivery: input.beforeDelivery } : {}),
     ...(input.consumeResult ? { consumeResult: input.consumeResult } : {}),
     ...(input.deliveryDeadlineUnixMs !== undefined

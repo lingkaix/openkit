@@ -5180,6 +5180,13 @@ export function applyControlCoreJournal(
   }
   if (input.kind === 'image-intent') {
     requireCoreImageTarget(input.target, nanoHost);
+    if (intent.control.actor.kind === 'user') {
+      try {
+        requireCurrentDeploymentAdmin(db, { kind: 'local', userId: intent.control.actor.id });
+      } catch {
+        throw new CoreJournalRefusal('Image execution provenance is unavailable.');
+      }
+    }
     if (
       intent.execution.definitionVersion !== CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION ||
       intent.control.kind !== 'resolve-setup' ||

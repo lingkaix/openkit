@@ -116,7 +116,6 @@ export async function executeTurnSandboxObject(
     readonly createBinding?: TurnSandboxCreateBinding | undefined;
     readonly idleDeleteReceiptRequired?: true | undefined;
     readonly cleanupCarriage?: Pick<NanoHostCleanupCarriage, 'admit'> | undefined;
-    readonly authorize?: (() => void | Promise<void>) | undefined;
     readonly consumeResult?:
       | ((value: Readonly<Record<string, unknown>>) => Promise<void>)
       | undefined;
@@ -141,7 +140,6 @@ export async function executeTurnSandboxObject(
     });
     return objectExchange.startSandboxObject({
       spec,
-      ...(input.authorize ? { authorize: input.authorize } : {}),
       ...(input.consumeResult ? { consumeResult: input.consumeResult } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });
@@ -149,34 +147,29 @@ export async function executeTurnSandboxObject(
   if (operation === 'bridge.open') {
     return objectExchange.awaitSandboxBridgeOpen({
       incarnationId,
-      ...(input.authorize ? { authorize: input.authorize } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });
   }
   if (operation === 'bridge.close') {
-    return objectExchange.closeSandboxBridge({
+    const result = await objectExchange.closeSandboxBridge({
       incarnationId,
       sandboxId: incarnationId,
-      authorize: async () => {
-        await input.authorize?.();
-        input.cleanupCarriage?.admit({ kind: 'bridge.close', requestId: input.requestId });
-      },
       ...(input.signal ? { signal: input.signal } : {}),
     });
+    input.cleanupCarriage?.admit({ kind: 'bridge.close', requestId: input.requestId });
+    return result;
   }
-  return objectExchange.stopSandboxObject({
+  const result = await objectExchange.stopSandboxObject({
     incarnationId,
     sandboxId: incarnationId,
     deleteRequestId: input.requestId,
     originPhysicalEpoch: input.originPhysicalEpoch,
     operationLabel: operation,
     ...(input.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true } : {}),
-    authorize: async () => {
-      await input.authorize?.();
-      input.cleanupCarriage?.admit({ kind: operation, requestId: input.requestId });
-    },
     ...(input.signal ? { signal: input.signal } : {}),
   });
+  input.cleanupCarriage?.admit({ kind: operation, requestId: input.requestId });
+  return result;
 }
 
 /** Recovers a previously admitted Sandbox cleanup result from durable object state without result-only maps. */

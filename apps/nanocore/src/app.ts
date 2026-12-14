@@ -1612,18 +1612,14 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
             workId,
             authorize,
           }) {
+            if (!authorize()) throw new Error('Worker image authorization changed.');
             await imageExchange.admitImageObject({
               objectId,
               operation,
               spec,
               ...(dockerfileBody ? { dockerfileBody } : {}),
               settlementMeta,
-              ...(operation === 'image.acquire'
-                ? { imageExecution: { actor, workId, authorize } }
-                : {}),
-              authorize: () => {
-                if (!authorize()) throw new Error('Worker image authorization changed.');
-              },
+              ...(operation === 'image.acquire' ? { imageExecution: { actor, workId } } : {}),
             });
           },
           result({ objectId, targetId }) {
