@@ -1974,7 +1974,9 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           },
           imageContext(executionId, stepId, invocationId)
         );
-      await acquire(requestId, executionId, stepId, 'work-u3-a4', 'inv-u3-a4');
+      const admitFirst = () => acquire(requestId, executionId, stepId, 'work-u3-a4', 'inv-u3-a4');
+      const fresh = JSON.parse((await admitFirst())!);
+      expect(fresh).toMatchObject({ admission: 'fresh', stepState: 'intent' });
       expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, requestId)?.want).toBe('run');
 
       await publishCoreJournal(coreDb, {
@@ -1987,6 +1989,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         stepId,
       });
       expect(stepAfter.state).toBe('cancelled');
+      expect(JSON.parse((await admitFirst())!)).toEqual({
+        admission: 'replay',
+        stepState: 'cancelled',
+        invocationJson: fresh.invocationJson,
+      });
       const desiredAfter = readNanoHostDesiredSet(coreDb.sqlite, targetId);
       expect(desiredAfter.revision).toBe(2);
       // S2: a mark-0 withdrawal in its own transaction goes straight to forget.

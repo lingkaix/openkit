@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +11,10 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
-import { buildWorkerCanonicalTerminalEventRecord } from '@openkit/worker-protocol';
+import {
+  buildWorkerCanonicalTerminalEventRecord,
+  HostObjectInventorySchema,
+} from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { FakeWorkerShim } from '../../../../packages/worker-shim/src/test-support/worker-shim-fake.js';
@@ -53,7 +57,6 @@ import {
 import {
   admitNanoHostFirstSubmissionInDb,
   admitNanoHostWorkerFinalInDb,
-  applyControlCoreImageResult,
   captureSecurityCanaryAuditObservation,
   closeNanoHostFailedStartInDb,
   hasCoreWorkerFinalIntake,
@@ -107,6 +110,7 @@ import {
 } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { imageContext } from '../test-support/image-intent-context.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
@@ -191,6 +195,7 @@ import {
   prepareWorkerTurnJournalIntents,
   withPreparedWorkerSubmission,
 } from './worker-governance-turn-executor.js';
+import { WorkerImageSettlementConflict } from './worker-image-settlements-records.js';
 import {
   buildWorkspaceInputSnapshots,
   buildWorkspaceMaterializationRecords,
@@ -2172,36 +2177,36 @@ describe('persisted execution journal contracts', () => {
         authoredContentDigest: `sha256:${'d'.repeat(64)}`,
         inputDigest: `sha256:${'e'.repeat(64)}`,
       } as const;
-      const draft = f.intent();
-      const bindingRef = `nanohost-target/v1:${target.deploymentId}:${target.targetId}:1:${target.physicalEpoch}`;
-      const intent: ExecutionJournalIntent = {
-        ...draft,
-        execution: {
-          ...draft.execution,
-          exclusionRefs: [
-            `native-image-invocation/v1:${draft.execution.ref.executionId}:${draft.stepId}`,
-          ],
-        },
-        carriage: { ...draft.carriage, bindingRef },
-        control: {
-          ...draft.control,
-          authorityRefs: [`turn/v1:${draft.execution.workId}`, bindingRef],
-          inputRefs: [
-            `artifact/v1:${candidate.authoredArtifactId}:1:${candidate.authoredContentDigest}`,
-            `image-input/v1:${candidate.inputDigest}`,
-          ],
-        },
-      };
+      const intent = f.intent();
       const ref = { execution: intent.execution.ref, stepId: intent.stepId };
       const admission = {
         kind: 'image-intent' as const,
-        intentJson: encodeExecutionJournalValue(intent),
-        processWitness: executionJournalProcessWitness(),
+        objectId: intent.carriage.requestId!,
+        imageReference: `registry.example/journal@sha256:${'f'.repeat(64)}`,
+        workId: intent.execution.workId,
+        actor: { kind: 'user' as const, id: ensureLocalUser(f.db) },
         target,
+        settlementMeta: { operation: 'image.acquire' as const, ...candidate },
       };
-      await expect(publishCoreJournal(f.db, admission)).resolves.toContain(
-        intent.control.invocationId
-      );
+      const receiptStoreId = TEST_CREATE_RECEIPT_STORE_ID;
+      const expectedTenure = { ...target, receiptStoreId, connectionId: randomUUID() };
+      const originalKey = {
+        kind: 'host-desired-object' as const,
+        scope: target.targetId,
+        key: admission.objectId,
+      };
+      const admitImage = async () =>
+        JSON.parse(
+          (await publishCoreJournal(
+            f.db,
+            admission,
+            { expectedTenure, originalKey },
+            imageContext(ref.execution.executionId, ref.stepId, intent.control.invocationId)
+          ))!
+        );
+      const first = await admitImage();
+      expect(first).toMatchObject({ admission: 'fresh', stepState: 'intent' });
+      expect(first.invocationJson).toContain(intent.control.invocationId);
       if (initialState === 'unknown')
         await publishCoreJournal(f.db, { kind: 'image-abandon', ref, accepted: true });
 
@@ -2215,23 +2220,57 @@ describe('persisted execution journal contracts', () => {
             : { kind: 'failure', failureCode: 'effect_failed' },
       } as const;
       const submit = (value = settlement, selectedTarget = target, original = ref) =>
-        f.db.sqlite
-          .transaction(() =>
-            applyControlCoreImageResult(
-              f.db,
-              ControlCoreImageResultSchema.parse({
-                kind: 'image-result',
-                ref: original,
-                settlement: value,
-                target: selectedTarget,
+        publishCoreJournal(
+          f.db,
+          ControlCoreImageResultSchema.parse({
+            kind: 'image-result',
+            ref: original,
+            settlement: value,
+            target: selectedTarget,
+          })
+        );
+      const sync = (seq: number, appliedRevision: number, objects: unknown[]) =>
+        publishCoreJournal(
+          f.db,
+          {
+            kind: 'host-desired-objects',
+            mutation: {
+              kind: 'apply-sync',
+              targetId: target.targetId,
+              observer: {
+                identityId: target.identityId,
+                deploymentId: target.deploymentId,
+                receiptStoreId,
+              },
+              inventory: HostObjectInventorySchema.parse({
+                schemaVersion: 1,
+                session: {
+                  connectionGeneration: 1,
+                  physicalEpoch: target.physicalEpoch,
+                  receiptStoreId,
+                },
+                seq,
+                appliedRevision,
+                health: { status: 'healthy', ownerReviewLagMs: 0 },
+                objects,
               }),
-              createNanoHostCoreReads(native.owner)
-            )
-          )
-          .immediate();
-
+            },
+          },
+          { expectedTenure }
+        );
+      const run = JSON.parse((await sync(1, 0, []))!);
+      expect(run.objects).toContainEqual(
+        expect.objectContaining({ id: admission.objectId, kind: 'image', want: 'run' })
+      );
+      const status =
+        initialState === 'intent'
+          ? { phase: 'succeeded', result: { digest: `sha256:${'f'.repeat(64)}` } }
+          : { phase: 'failed', cause: 'effect_failed', residue: 'none' };
+      await sync(2, run.revision, [
+        { ...status, id: admission.objectId, kind: 'image', attempt: 1 },
+      ]);
       const digest = commandInputHash(settlement);
-      expect(submit()).toBe(digest);
+      expect(await submit()).toBe(digest);
       const root = await f.reader.readExecution(ref.execution);
       const steps = await f.reader.readEndedSteps(ref.execution);
       expect(root).toMatchObject(
@@ -2266,29 +2305,42 @@ describe('persisted execution journal contracts', () => {
       const inspected = readCoreImageAcquisitionRef(f.db, settlement.requestId);
       expect(inspected).toEqual(ref);
       expect(readCoreImageAcquisitionRef(f.db, '0'.repeat(64))).toBeNull();
-      expect(submit(settlement, target, inspected!)).toBe(digest);
-      expect(() =>
+      expect(await submit(settlement, target, inspected!)).toBe(digest);
+      await expect(
         submit({
           ...settlement,
           outcome: { kind: 'success', imageDigest: `sha256:${'9'.repeat(64)}` },
         })
-      ).toThrow(expect.objectContaining({ reasonCode: 'image_result_conflict' }));
-      expect(() => submit({ ...settlement, inputDigest: `sha256:${'8'.repeat(64)}` })).toThrow(
-        expect.objectContaining({ reasonCode: 'image_result_conflict' })
-      );
-      expect(() => submit(settlement, { ...target, identityId: 'different-identity' })).toThrow(
-        'Image execution provenance is unavailable.'
-      );
-      expect(() => submit(settlement, target, { ...ref, stepId: 'wrong-step' })).toThrow(
-        expect.objectContaining({ reasonCode: 'image_result_conflict' })
-      );
-      await expect(publishCoreJournal(f.db, admission)).rejects.toThrow(
-        'only result reconciliation'
-      );
+      ).rejects.toBeInstanceOf(WorkerImageSettlementConflict);
+      await expect(
+        submit({ ...settlement, inputDigest: `sha256:${'8'.repeat(64)}` })
+      ).rejects.toBeInstanceOf(WorkerImageSettlementConflict);
+      await expect(
+        submit(settlement, { ...target, identityId: 'different-identity' })
+      ).rejects.toThrow('Image execution provenance is unavailable.');
+      await expect(
+        submit(settlement, target, { ...ref, stepId: 'wrong-step' })
+      ).rejects.toBeInstanceOf(WorkerImageSettlementConflict);
+      const snapshot = () => ({
+        roots: f.db.sqlite.prepare('SELECT * FROM control_executions').all(),
+        steps: f.db.sqlite.prepare('SELECT * FROM control_execution_steps ORDER BY ordinal').all(),
+        desired: f.db.sqlite.prepare('SELECT * FROM host_desired_objects').all(),
+        receipts: f.db.sqlite
+          .prepare('SELECT * FROM idempotency_requests ORDER BY receipt_seq')
+          .all(),
+      });
+      const before = snapshot();
+      const repeated = await admitImage();
+      expect(repeated).toMatchObject({
+        admission: 'replay',
+        stepState: initialState === 'intent' ? 'completed' : 'unknown',
+      });
+      expect(repeated.invocationJson).toBe(first.invocationJson);
+      expect(snapshot()).toStrictEqual(before);
       const reconnected = { ...target, connectionGeneration: 2 };
       await admit(reconnected);
-      expect(submit(settlement, reconnected, inspected!)).toBe(digest);
-      expect(() => submit()).toThrow('Image execution provenance is unavailable.');
+      expect(await submit(settlement, reconnected, inspected!)).toBe(digest);
+      await expect(submit()).rejects.toThrow('Image execution provenance is unavailable.');
       expect(await f.reader.readExecution(ref.execution)).toEqual(root);
       expect(await f.reader.readEndedSteps(ref.execution)).toEqual(steps);
     }
