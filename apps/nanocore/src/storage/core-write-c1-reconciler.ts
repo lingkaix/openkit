@@ -52,6 +52,7 @@ import {
 } from './core-write-test-seams.js';
 import {
   type AbsoluteMonotonicDeadline,
+  deadlineFromTimeoutMs,
   hasRemainingTime,
   nowMonotonicMs,
 } from './core-write-time.js';
@@ -934,6 +935,24 @@ export class CoreWriteC1ReadWorkerClient {
           reason: `Unexpected bounded read worker reply kind: ${reply.kind}.`,
         };
       }
+      if (
+        request.queryName === 'nanohost.object-blob' &&
+        reply.result.state === 'value' &&
+        reply.result.value !== null
+      ) {
+        const blob = reply.result.value as {
+          readonly digest: string;
+          readonly byteLength: number;
+          readonly body: Uint8Array;
+        };
+        const body = Buffer.isBuffer(blob.body)
+          ? blob.body
+          : Buffer.from(blob.body.buffer, blob.body.byteOffset, blob.body.byteLength);
+        return {
+          ...reply.result,
+          value: { ...blob, body },
+        } as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+      }
       return reply.result as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
     } catch (error) {
       if (signal?.aborted) {
@@ -1005,10 +1024,18 @@ export class CoreWriteC1ReadWorkerClient {
     }
   }
 
-  /** Dispatches original-key product readback completely off Main (Class 2 + Class 4: A5, A6, A21). */
+  /** Dispatches original-key product readback completely off Main using a verified opening (A-P2, A-P5, A5, A6, A21). */
   async readProductReadback(input: {
+    readonly opening?:
+      | {
+          readonly databaseKey: string;
+          readonly path: string;
+          readonly identity?: string | undefined;
+          readonly openingGeneration: OpeningGeneration;
+          readonly dataRoot?: string | undefined;
+        }
+      | undefined;
     readonly databaseKey: string;
-    readonly fallbackPath?: string | undefined;
     readonly originalKey: CoreWriteOriginalKey;
     readonly inputDigest: string;
     readonly frozenCommand?: unknown;
@@ -1017,12 +1044,24 @@ export class CoreWriteC1ReadWorkerClient {
     readonly deadline?: AbsoluteMonotonicDeadline | undefined;
   }): Promise<CoreWriteReadbackEvidence> {
     try {
+      if (input.opening) {
+        const reg = await this.ensureRegistered(
+          input.opening,
+          input.deadline ?? deadlineFromTimeoutMs(5_000)
+        );
+        if (!reg.ok) {
+          return {
+            kind: 'still-unknown',
+            originalKey: input.originalKey,
+            reason: 'reattach-failed',
+          };
+        }
+      }
       const reply = await this.sendRequest(
         (id) => ({
           kind: 'read-product-readback',
           id,
           databaseKey: input.databaseKey,
-          ...(input.fallbackPath !== undefined ? { fallbackPath: input.fallbackPath } : {}),
           originalKey: input.originalKey,
           inputDigest: input.inputDigest,
           ...(input.frozenCommand !== undefined ? { frozenCommand: input.frozenCommand } : {}),

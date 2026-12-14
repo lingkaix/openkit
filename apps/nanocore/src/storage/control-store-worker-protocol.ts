@@ -67,10 +67,6 @@ import {
 } from '../runtime/worker-control-rejected-evidence-codecs.js';
 import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
 import {
-  StoredCollectionResultSchema,
-  WorkspaceCollectionIdentitySchema,
-} from '../runtime/workspace-snapshot-chain.js';
-import {
   type ControlMaterialCommandResult,
   type ControlMaterialWireInput,
   controlMaterialTextSpans,
@@ -821,10 +817,6 @@ export type NanoHostOwnerMutation =
       readonly coreIdentity: string;
       readonly workspaceIdentity: string;
     }
-  | {
-      readonly kind: 'capture-gate';
-      readonly input: NanoHostCaptureGateInput;
-    }
   | { readonly kind: 'transport'; readonly input: ControlNanoHostTransportInput }
   | { readonly kind: 'runtime-target'; readonly input: NanoHostRuntimeTargetTransition }
   | { readonly kind: 'begin-retirement'; readonly input: NanoHostEpochPlacement }
@@ -930,15 +922,6 @@ const nanoHostTargetResultSchema = z.discriminatedUnion('state', [
 
 const nanoHostOwnerResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('task-ingress-close'), value: z.null() }),
-  z.strictObject({
-    kind: z.literal('capture-gate'),
-    value: z.array(
-      z.strictObject({
-        identity: WorkspaceCollectionIdentitySchema,
-        result: StoredCollectionResultSchema,
-      })
-    ),
-  }),
   z.strictObject({ kind: z.literal('transport'), value: ControlNanoHostTransportResultSchema }),
   z.strictObject({ kind: z.literal('runtime-target'), value: nanoHostTargetResultSchema }),
   z.strictObject({ kind: z.literal('begin-retirement'), value: z.null() }),
@@ -2831,19 +2814,7 @@ export type CoreWriteTestSeamEventMessage =
       readonly observation: LostReplyLiveWorkerObservation;
     };
 
-const VALID_BARRIER_KINDS: ReadonlySet<string> = new Set<WorkerBarrierKind>([
-  'backup-pause',
-  'backup-resume',
-  'capture-cut',
-  'capture-cut-action',
-  'capture-cut-release',
-  'close',
-  'open',
-  'policy-publication',
-  'checkpoint',
-  'reclaim',
-  'seal',
-]);
+const VALID_BARRIER_KINDS: ReadonlySet<string> = new Set<WorkerBarrierKind>(['open']);
 
 const VALID_PAUSE_CUTPOINTS: ReadonlySet<string> = new Set<WorkerPauseCutpoint>([
   'before-dequeue',

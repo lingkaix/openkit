@@ -1,4 +1,3 @@
-import { lstatSync } from 'node:fs';
 import { isMainThread, parentPort } from 'node:worker_threads';
 import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
@@ -46,7 +45,6 @@ export type CoreWriteReadWorkerRequest =
       readonly kind: 'read-product-readback';
       readonly id: number;
       readonly databaseKey: string;
-      readonly fallbackPath?: string | undefined;
       readonly originalKey: CoreWriteOriginalKey;
       readonly inputDigest: string;
       readonly frozenCommand?: unknown;
@@ -216,18 +214,7 @@ export function createCoreWriteReadWorkerState(
         }
       }
       case 'read-product-readback': {
-        let opening = openings.get(message.databaseKey);
-        if (!opening && message.fallbackPath) {
-          const stat = lstatSync(message.fallbackPath, { bigint: true, throwIfNoEntry: false });
-          if (stat?.isFile() && !stat.isSymbolicLink() && stat.nlink === 1n) {
-            opening = {
-              databaseKey: message.databaseKey,
-              path: message.fallbackPath,
-              identity: `${stat.dev}:${stat.ino}`,
-              openingGeneration: 0 as OpeningGeneration,
-            };
-          }
-        }
+        const opening = openings.get(message.databaseKey);
         if (!opening) {
           return {
             kind: 'read-product-readback-reply',
@@ -239,7 +226,7 @@ export function createCoreWriteReadWorkerState(
             },
           };
         }
-        const rawEvidence = executeProductReadback(opening, {
+        const evidence = executeProductReadback(opening, {
           originalKey: message.originalKey,
           inputDigest: message.inputDigest,
           ...(message.frozenCommand !== undefined ? { frozenCommand: message.frozenCommand } : {}),
@@ -248,10 +235,6 @@ export function createCoreWriteReadWorkerState(
             : {}),
           writerRealEndObserved: message.writerRealEndObserved ?? false,
         });
-        const evidence: CoreWriteReadbackEvidence =
-          rawEvidence.kind === 'committed'
-            ? { ...rawEvidence, inputDigest: message.inputDigest }
-            : rawEvidence;
         return {
           kind: 'read-product-readback-reply',
           id: message.id,

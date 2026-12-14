@@ -123,7 +123,6 @@ import {
 } from '../runtime/goal-owner.js';
 import { StoredGoalCompletionCandidateV1Schema } from '../runtime/goal-retained-v1.js';
 import { IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
-import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import {
   acknowledgeNanoHostHarnessResult,
   drainNanoHostSandboxAdmission,
@@ -168,10 +167,6 @@ import {
   WorkerStorageBindingError,
 } from '../runtime/worker-storage-binding-records.js';
 import { WorkspaceCollectionError } from '../runtime/workspace-collect-wire.js';
-import {
-  type VerifiedWorkspaceCapture,
-  verifyWorkspaceCaptureAtGateInDb,
-} from '../runtime/workspace-reconciliation-read.js';
 import {
   PreservedWorkspaceCaptureRefusal,
   type RawWorkspaceCapture,
@@ -271,7 +266,6 @@ import {
   type ControlProductTransition,
   closeWorkspaceProductReadHandles,
   decode as decodeControlProduct,
-  openControlStoreProductReadHandle,
   readProduct,
 } from './control-store-product-records.js';
 import {
@@ -335,7 +329,6 @@ import {
   isCoreWriteTestSeamControlMessage,
   isCoreWriteWireBarrierMessage,
   isCoreWriteWireCommandRequest,
-  type NanoHostCaptureGateInput,
   type NanoHostOwnerMutation,
   type NanoHostOwnerMutationResult,
   NanoHostOwnerRefusalSchema,
@@ -396,7 +389,6 @@ import {
   tryWorkerDecide,
 } from './core-write-decision-word.js';
 import type {
-  CaptureGeneration,
   OpeningGeneration,
   WorkerBarrierEntry,
   WorkerBarrierReply,
@@ -1496,21 +1488,6 @@ interface OwnedDatabase {
   readonly openingGeneration: OpeningGeneration;
   barrierEpoch: number;
   readonly completedCommandIds: Set<number>;
-  activeBackupPause: {
-    readonly barrierId: string;
-    readonly rootScope: string;
-    readonly pauseTokenId: string;
-    readonly barrierEpoch: number;
-  } | null;
-  activeCaptureCut: {
-    readonly barrierId: string;
-    readonly cutId: string;
-    readonly workspaceId: string;
-    readonly captureGeneration: CaptureGeneration;
-    readonly barrierEpoch: number;
-    readonly enrolledChildAppIds: readonly string[];
-    readonly rawCaptureExcludesColdOpen: boolean;
-  } | null;
   closing: boolean;
   immediate: ReturnType<typeof setImmediate> | null;
   poisoned: boolean;
@@ -3015,41 +2992,6 @@ function applySandboxReleaseRefusalDrain(
     .immediate();
 }
 
-/**
- * Runs the exact SQLite capture gate in the storage worker, so Main opens no Workspace file.
- * @param owner NanoHost Native connection that holds the capture anchors.
- * @param dataRoot Data Root of the Native and Workspace stores.
- * @param input One attempt with its required boundary, or every anchor on one Sandbox.
- * @returns Verified receipts; the caller compares them with any raw source that still exists.
- */
-function verifyNanoHostCaptureAtGate(
-  owner: { readonly sqlite: Database.Database },
-  dataRoot: string,
-  input: NanoHostCaptureGateInput
-): VerifiedWorkspaceCapture[] {
-  const anchors =
-    'sandboxBindingRef' in input
-      ? readNanoHostWorkspaceCaptureAnchors(owner, input.sandboxBindingRef)
-      : [getWorkerBackendSession(owner, input.attemptId)];
-  return anchors.flatMap((anchor) => {
-    if (!anchor) throw new Error('Workspace capture anchor is absent.');
-    const reader = openControlStoreProductReadHandle(
-      workspaceDbPath(dataRoot, anchor.workspaceId),
-      { kind: 'workspace', workspaceId: anchor.workspaceId }
-    );
-    try {
-      return verifyWorkspaceCaptureAtGateInDb(
-        bindWorkspaceSqlite(reader.sqlite, dataRoot, anchor.workspaceId),
-        anchor,
-        'requiredBoundary' in input ? input.requiredBoundary : undefined,
-        'successorAttemptId' in input ? input.successorAttemptId : undefined
-      );
-    } finally {
-      reader.sqlite.close();
-    }
-  });
-}
-
 /** Applies one local owner tuple. Host history survives until lawful target deletion. */
 function applyNanoHostOwnerMutation(
   owner: OwnedDatabase,
@@ -3068,14 +3010,6 @@ function applyNanoHostOwnerMutation(
 
   const { sqlite } = owner;
   switch (mutation.kind) {
-    case 'capture-gate': {
-      if (owner.serverOwner !== 'nanohost' || !owner.serverOwnerDataRoot)
-        throw new ControlProductPreconditionError();
-      return {
-        kind: mutation.kind,
-        value: verifyNanoHostCaptureAtGate(owner, owner.serverOwnerDataRoot, mutation.input),
-      };
-    }
     case 'transport': {
       const input = mutation.input;
       if (
@@ -4464,14 +4398,38 @@ function complete(owner: OwnedDatabase, request: WriteRequest, result: ControlWo
   }
 }
 
-/** Selects one ready causal head without passing an earlier lane, active pause barrier, or cross-port predecessor. */
+/** Selects one ready causal head without passing an earlier lane or an uncompleted cross-port predecessor. */
 function readyHead(owner: OwnedDatabase): WriteRequest | undefined {
-  const paused = owner.activeBackupPause !== null || owner.activeCaptureCut !== null;
-  const blocked = new Set<string>();
+  const laneBlockers = new Map<string, WriteRequest[]>();
+  const recordBlocker = (request: WriteRequest): void => {
+    for (const lane of request.lanes) {
+      const list = laneBlockers.get(lane);
+      if (list) list.push(request);
+      else laneBlockers.set(lane, [request]);
+    }
+  };
+  const isBlockedFor = (candidate: WriteRequest): boolean => {
+    for (const lane of candidate.lanes) {
+      const blockers = laneBlockers.get(lane);
+      if (!blockers) continue;
+      for (const blocker of blockers) {
+        const blockerPred = blocker.v101?.crossPortOrder.predecessorCommandId;
+        const waitingOnCandidate =
+          blockerPred !== undefined &&
+          blockerPred !== null &&
+          !owner.completedCommandIds.has(blockerPred) &&
+          blockerPred === candidate.id;
+        if (!waitingOnCandidate) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
   let first = true;
   for (const request of owner.pending) {
     if (yieldingSchema(request)) continue;
-    // A REVOKED or expired v101 command can always settle NOT_COMMITTED immediately even while paused (W3, W4).
+    // A REVOKED or expired v101 command can always settle NOT_COMMITTED immediately (W3, W4).
     const revokedOrExpired =
       request.v101 !== undefined &&
       (readDecisionWord(request.v101.decisionCell).state === 'REVOKED' ||
@@ -4479,20 +4437,14 @@ function readyHead(owner: OwnedDatabase): WriteRequest | undefined {
     if (revokedOrExpired && request.ready) {
       return request;
     }
-    if (paused) {
-      first = false;
-      for (const lane of request.lanes) blocked.add(lane);
-      continue;
-    }
     const crossPortPred = request.v101?.crossPortOrder.predecessorCommandId;
     if (
       crossPortPred !== undefined &&
       crossPortPred !== null &&
-      !owner.completedCommandIds.has(crossPortPred) &&
-      owner.pending.some((other) => other.id === crossPortPred)
+      !owner.completedCommandIds.has(crossPortPred)
     ) {
       first = false;
-      for (const lane of request.lanes) blocked.add(lane);
+      recordBlocker(request);
       continue;
     }
     if (request.barrier) {
@@ -4500,17 +4452,17 @@ function readyHead(owner: OwnedDatabase): WriteRequest | undefined {
       if (isPausedBeforeDequeue(owner, request)) return undefined;
       return request;
     }
-    if (request.ready && ![...request.lanes].some((lane) => blocked.has(lane))) {
+    if (request.ready && !isBlockedFor(request)) {
       if (isPausedBeforeDequeue(owner, request)) {
         // Pause ONLY the matched command; keep its lanes blocked while unrelated lanes advance (X1/X2).
         first = false;
-        for (const lane of request.lanes) blocked.add(lane);
+        recordBlocker(request);
         continue;
       }
       return request;
     }
     first = false;
-    for (const lane of request.lanes) blocked.add(lane);
+    recordBlocker(request);
   }
   return undefined;
 }
@@ -7889,8 +7841,6 @@ async function openDatabase(request: OpenRequest): Promise<void> {
           request.openingGeneration ?? ((request.id > 0 ? request.id : 1) as OpeningGeneration),
         barrierEpoch: request.barrierContext?.barrier.crossPortOrder.barrierEpoch ?? 0,
         completedCommandIds: new Set(),
-        activeBackupPause: null,
-        activeCaptureCut: null,
         closing: false,
         immediate: null,
         poisoned: false,
@@ -7950,7 +7900,7 @@ async function openDatabase(request: OpenRequest): Promise<void> {
   }
 }
 
-/** Handles all 11 v101 `WorkerBarrierKind` lifecycle barriers on the pinned database FIFO (W3, D1-W3, A5). */
+/** Handles framed `open` lifecycle barrier messages (A-P2: all duplicate worker pause/capture/lifecycle barrier wires deleted). */
 function handleWorkerBarrier(wire: CoreWriteWireBarrierMessage): void {
   const { hostIncarnation, barrier } = wire;
   const failBarrier = (
@@ -7978,462 +7928,49 @@ function handleWorkerBarrier(wire: CoreWriteWireBarrierMessage): void {
     return;
   }
 
-  if (barrier.barrierKind === 'open') {
-    const openId = Number(barrier.openingGeneration);
-    if (pendingIds.has(openId)) {
-      failBarrier('busy', `Duplicate opening id ${openId}.`);
-      return;
-    }
-    const openReq: OpenRequest = {
-      ...barrier.openInput,
-      version: CONTROL_WORKER_VERSION,
-      id: openId,
-      ready: false,
-      openingGeneration: barrier.openingGeneration,
-      barrierContext: { hostIncarnation, barrier },
-    };
-    pendingIds.set(openId, openReq);
-    openReq.preparation = openDatabase(openReq);
-    void openReq.preparation.catch((error) => {
-      pendingIds.delete(openId);
-      finalizeCellPreDecidingNotCommitted(barrier.decisionCell);
-      const code = failureCode(error, [openId]);
-      emitBarrierReply(hostIncarnation, {
-        ok: false,
-        barrierId: barrier.barrierId,
-        barrierKind: 'open',
-        databaseKey: barrier.databaseKey,
-        code:
-          error instanceof StagePreCommitAbortedError && error.reason === 'expired'
-            ? 'expired'
-            : code === 'busy'
-              ? 'busy'
-              : code === 'precondition'
-                ? 'precondition'
-                : 'unavailable',
-        reason: error instanceof Error ? error.message : `Open barrier failed (${code}).`,
-      });
-    });
-    return;
-  }
-
-  // Root-level backup-pause/resume may target all open databases on this host when openingGeneration === 0.
-  if (
-    (barrier.barrierKind === 'backup-pause' || barrier.barrierKind === 'backup-resume') &&
-    barrier.openingGeneration === 0 &&
-    !databases.has(barrier.databaseKey)
-  ) {
-    const runRootBackup = async () => {
-      try {
-        if (barrier.barrierKind === 'backup-pause') {
-          for (const owner of databases.values()) {
-            await drain(owner);
-            owner.barrierEpoch = Math.max(owner.barrierEpoch, barrier.crossPortOrder.barrierEpoch);
-            owner.activeBackupPause = {
-              barrierId: barrier.barrierId,
-              rootScope: barrier.rootScope,
-              pauseTokenId: barrier.pauseTokenId,
-              barrierEpoch: owner.barrierEpoch,
-            };
-          }
-          if (tryWorkerDecide(barrier.decisionCell).won) {
-            sealDecisionFinal(barrier.decisionCell, 'DECIDING', 'COMMITTED');
-          }
-          emitBarrierReply(hostIncarnation, {
-            ok: true,
-            barrierId: barrier.barrierId,
-            barrierKind: 'backup-pause',
-            databaseKey: barrier.databaseKey,
-            openingGeneration: barrier.openingGeneration,
-            barrierEpoch: barrier.crossPortOrder.barrierEpoch,
-          });
-          return;
-        }
-        // backup-resume bypasses the pause it holds ONLY when pauseTokenId matches (D1-W11-7).
-        for (const owner of databases.values()) {
-          if (
-            owner.activeBackupPause &&
-            owner.activeBackupPause.pauseTokenId !== barrier.pauseTokenId
-          ) {
-            failBarrier('generation-mismatch', 'Backup resume pauseTokenId mismatch.');
-            return;
-          }
-        }
-        for (const owner of databases.values()) {
-          if (owner.activeBackupPause?.pauseTokenId === barrier.pauseTokenId) {
-            owner.activeBackupPause = null;
-            owner.barrierEpoch = Math.max(owner.barrierEpoch, barrier.crossPortOrder.barrierEpoch);
-            schedule(owner);
-          }
-        }
-        if (tryWorkerDecide(barrier.decisionCell).won) {
-          sealDecisionFinal(barrier.decisionCell, 'DECIDING', 'COMMITTED');
-        }
-        emitBarrierReply(hostIncarnation, {
-          ok: true,
-          barrierId: barrier.barrierId,
-          barrierKind: 'backup-resume',
-          databaseKey: barrier.databaseKey,
-          openingGeneration: barrier.openingGeneration,
-          barrierEpoch: barrier.crossPortOrder.barrierEpoch,
-        });
-      } catch (error) {
-        failBarrier(
-          'unavailable',
-          error instanceof Error ? error.message : 'Root backup barrier failed.'
-        );
-      }
-    };
-    void runRootBackup();
-    return;
-  }
-
-  const owner = databases.get(barrier.databaseKey);
-  if (!owner) {
-    failBarrier('unavailable', `Database ${barrier.databaseKey} is not open.`);
-    return;
-  }
-  if (barrier.openingGeneration !== 0 && owner.openingGeneration !== barrier.openingGeneration) {
+  if (barrier.barrierKind !== 'open') {
     failBarrier(
-      'generation-mismatch',
-      `Opening generation mismatch: expected ${barrier.openingGeneration}, observed ${owner.openingGeneration}.`
+      'precondition',
+      `Worker barrier kind "${barrier.barrierKind}" is deleted; Main owns pause/cut/lifecycle tickets.`
     );
     return;
   }
 
-  // Bypass operations execute immediately without waiting behind the pause they own (A5, D1-W11-7).
-  if (barrier.barrierKind === 'backup-resume') {
-    if (!owner.activeBackupPause || owner.activeBackupPause.pauseTokenId !== barrier.pauseTokenId) {
-      failBarrier(
-        'generation-mismatch',
-        `Backup resume pauseTokenId ${barrier.pauseTokenId} does not match active pause.`
-      );
-      return;
-    }
-    owner.activeBackupPause = null;
-    owner.barrierEpoch = Math.max(owner.barrierEpoch + 1, barrier.crossPortOrder.barrierEpoch);
-    if (tryWorkerDecide(barrier.decisionCell).won) {
-      sealDecisionFinal(barrier.decisionCell, 'DECIDING', 'COMMITTED');
-    }
-    emitBarrierReply(hostIncarnation, {
-      ok: true,
-      barrierId: barrier.barrierId,
-      barrierKind: 'backup-resume',
-      databaseKey: barrier.databaseKey,
-      openingGeneration: owner.openingGeneration,
-      barrierEpoch: owner.barrierEpoch,
-    });
-    schedule(owner);
+  const openId = Number(barrier.openingGeneration);
+  if (pendingIds.has(openId)) {
+    failBarrier('busy', `Duplicate opening id ${openId}.`);
     return;
   }
-
-  if (barrier.barrierKind === 'capture-cut-action') {
-    const cut = owner.activeCaptureCut;
-    if (
-      !cut ||
-      cut.cutId !== barrier.cutId ||
-      cut.captureGeneration !== barrier.captureGeneration
-    ) {
-      failBarrier(
-        'generation-mismatch',
-        `Capture-cut action (${barrier.cutId}, gen ${barrier.captureGeneration}) does not match active cut.`
-      );
-      return;
-    }
-    if (barrier.action === 'authorized-open' && barrier.openInput) {
-      const openId = Number(barrier.openingGeneration) + 1_000_000;
-      const openReq: OpenRequest = {
-        ...barrier.openInput,
-        version: CONTROL_WORKER_VERSION,
-        id: openId,
-        ready: false,
-        openingGeneration: barrier.openingGeneration,
-      };
-      pendingIds.set(openId, openReq);
-      void openDatabase(openReq)
-        .then(() => {
-          if (tryWorkerDecide(barrier.decisionCell).won) {
-            sealDecisionFinal(barrier.decisionCell, 'DECIDING', 'COMMITTED');
-          }
-          emitBarrierReply(hostIncarnation, {
-            ok: true,
-            barrierId: barrier.barrierId,
-            barrierKind: 'capture-cut-action',
-            databaseKey: barrier.databaseKey,
-            openingGeneration: owner.openingGeneration,
-            barrierEpoch: owner.barrierEpoch,
-            cutId: barrier.cutId,
-            captureGeneration: barrier.captureGeneration,
-          });
-        })
-        .catch((error) => {
-          failBarrier(
-            'unavailable',
-            error instanceof Error ? error.message : 'Authorized open inside capture cut failed.'
-          );
-        });
-      return;
-    }
-    if (tryWorkerDecide(barrier.decisionCell).won) {
-      sealDecisionFinal(barrier.decisionCell, 'DECIDING', 'COMMITTED');
-    }
-    emitBarrierReply(hostIncarnation, {
-      ok: true,
-      barrierId: barrier.barrierId,
-      barrierKind: 'capture-cut-action',
-      databaseKey: barrier.databaseKey,
-      openingGeneration: owner.openingGeneration,
-      barrierEpoch: owner.barrierEpoch,
-      cutId: barrier.cutId,
-      captureGeneration: barrier.captureGeneration,
-    });
-    return;
-  }
-
-  if (barrier.barrierKind === 'capture-cut-release') {
-    const cut = owner.activeCaptureCut;
-    if (
-      !cut ||
-      cut.cutId !== barrier.cutId ||
-      cut.captureGeneration !== barrier.captureGeneration
-    ) {
-      failBarrier(
-        'generation-mismatch',
-        `Capture-cut release (${barrier.cutId}, gen ${barrier.captureGeneration}) cannot release another cut.`
-      );
-      return;
-    }
-    owner.activeCaptureCut = null;
-    owner.barrierEpoch = Math.max(owner.barrierEpoch + 1, barrier.crossPortOrder.barrierEpoch);
-    if (tryWorkerDecide(barrier.decisionCell).won) {
-      sealDecisionFinal(barrier.decisionCell, 'DECIDING', 'COMMITTED');
-    }
-    emitBarrierReply(hostIncarnation, {
-      ok: true,
-      barrierId: barrier.barrierId,
-      barrierKind: 'capture-cut-release',
-      databaseKey: barrier.databaseKey,
-      openingGeneration: owner.openingGeneration,
-      barrierEpoch: owner.barrierEpoch,
-      cutId: barrier.cutId,
-      captureGeneration: barrier.captureGeneration,
-    });
-    schedule(owner);
-    return;
-  }
-
-  // Ordered FIFO barriers drain earlier accepted work before executing.
-  const runOrderedBarrier = async () => {
-    try {
-      await drain(owner);
-      const afterDrainWord = readDecisionWord(barrier.decisionCell);
-      if (
-        afterDrainWord.generation !== barrier.decisionCell.generation ||
-        afterDrainWord.state === 'REVOKED'
-      ) {
-        failBarrier('precondition', `Barrier ${barrier.barrierKind} was revoked while draining.`);
-        return;
-      }
-      if (!hasRemainingTime(barrier.deadline)) {
-        failBarrier('expired', `Barrier ${barrier.barrierKind} expired while draining.`);
-        return;
-      }
-      if (owner.poisoned && barrier.barrierKind !== 'close' && barrier.barrierKind !== 'seal') {
-        failBarrier('unavailable', `Database ${barrier.databaseKey} is poisoned.`);
-        return;
-      }
-      owner.barrierEpoch = Math.max(owner.barrierEpoch + 1, barrier.crossPortOrder.barrierEpoch);
-
-      switch (barrier.barrierKind) {
-        case 'backup-pause': {
-          if (owner.activeBackupPause !== null) {
-            failBarrier('busy', 'Database already has an active backup pause.');
-            return;
-          }
-          owner.activeBackupPause = {
-            barrierId: barrier.barrierId,
-            rootScope: barrier.rootScope,
-            pauseTokenId: barrier.pauseTokenId,
-            barrierEpoch: owner.barrierEpoch,
-          };
-          if (tryWorkerDecide(barrier.decisionCell).won) {
-            sealDecisionFinal(barrier.decisionCell, 'DECIDING', 'COMMITTED');
-          }
-          emitBarrierReply(hostIncarnation, {
-            ok: true,
-            barrierId: barrier.barrierId,
-            barrierKind: 'backup-pause',
-            databaseKey: barrier.databaseKey,
-            openingGeneration: owner.openingGeneration,
-            barrierEpoch: owner.barrierEpoch,
-          });
-          return;
-        }
-        case 'capture-cut': {
-          if (owner.activeCaptureCut !== null) {
-            failBarrier('busy', 'Database already has an active capture cut.');
-            return;
-          }
-          owner.activeCaptureCut = {
-            barrierId: barrier.barrierId,
-            cutId: barrier.cutId,
-            workspaceId: barrier.workspaceId,
-            captureGeneration: barrier.captureGeneration,
-            barrierEpoch: owner.barrierEpoch,
-            enrolledChildAppIds: barrier.enrolledChildAppIds,
-            rawCaptureExcludesColdOpen: barrier.rawCaptureExcludesColdOpen,
-          };
-          if (tryWorkerDecide(barrier.decisionCell).won) {
-            sealDecisionFinal(barrier.decisionCell, 'DECIDING', 'COMMITTED');
-          }
-          emitBarrierReply(hostIncarnation, {
-            ok: true,
-            barrierId: barrier.barrierId,
-            barrierKind: 'capture-cut',
-            databaseKey: barrier.databaseKey,
-            openingGeneration: owner.openingGeneration,
-            barrierEpoch: owner.barrierEpoch,
-            cutId: barrier.cutId,
-            captureGeneration: barrier.captureGeneration,
-          });
-          return;
-        }
-        case 'policy-publication': {
-          if (owner.scopeDb?.scope !== 'core' || !owner.runtimePolicy) {
-            failBarrier('precondition', 'Policy publication requires an open Core database.');
-            return;
-          }
-          const decided = applyRuntimePolicyPublicationWithDecision(
-            owner.runtimePolicy,
-            barrier.input,
-            {
-              cell: barrier.decisionCell,
-              deadline: barrier.deadline,
-              originalKey: {
-                kind: 'business-key',
-                scope: barrier.databaseKey,
-                key: barrier.barrierId,
-              },
-            }
-          );
-          if (!decided.ok) {
-            failBarrier(
-              decided.reason === 'expired' ? 'expired' : 'precondition',
-              `Policy publication barrier ${decided.reason}.`
-            );
-            return;
-          }
-          emitBarrierReply(hostIncarnation, {
-            ok: true,
-            barrierId: barrier.barrierId,
-            barrierKind: 'policy-publication',
-            databaseKey: barrier.databaseKey,
-            openingGeneration: owner.openingGeneration,
-            barrierEpoch: owner.barrierEpoch,
-            result: decided.result,
-          });
-          return;
-        }
-        case 'checkpoint': {
-          if (barrier.mode === 'TRUNCATE' && owner.scopeDb?.scope === 'workspace') {
-            workLifecycleOwner.drainWorkspaceAgents(owner.sqlite, owner.scopeDb.workspaceId);
-            const [res] = owner.sqlite.pragma('wal_checkpoint(TRUNCATE)') as [{ busy: number }];
-            if (res.busy) {
-              failBarrier('busy', 'WAL TRUNCATE checkpoint blocked by active reader.');
-              return;
-            }
-          }
-          const checkpoint = owner.writer.checkpoint();
-          if (tryWorkerDecide(barrier.decisionCell).won) {
-            sealDecisionFinal(barrier.decisionCell, 'DECIDING', 'COMMITTED');
-          }
-          emitBarrierReply(hostIncarnation, {
-            ok: true,
-            barrierId: barrier.barrierId,
-            barrierKind: 'checkpoint',
-            databaseKey: barrier.databaseKey,
-            openingGeneration: owner.openingGeneration,
-            barrierEpoch: owner.barrierEpoch,
-            checkpoint,
-          });
-          return;
-        }
-        case 'reclaim': {
-          const complete = owner.writer.reclaim();
-          if (tryWorkerDecide(barrier.decisionCell).won) {
-            sealDecisionFinal(barrier.decisionCell, 'DECIDING', 'COMMITTED');
-          }
-          emitBarrierReply(hostIncarnation, {
-            ok: true,
-            barrierId: barrier.barrierId,
-            barrierKind: 'reclaim',
-            databaseKey: barrier.databaseKey,
-            openingGeneration: owner.openingGeneration,
-            barrierEpoch: owner.barrierEpoch,
-            complete,
-          });
-          return;
-        }
-        case 'close': {
-          owner.closing = true;
-          closeWorkspaceProductReadHandles(owner.path);
-          owner.sqlite.close();
-          databases.delete(barrier.databaseKey);
-          paths.delete(owner.path);
-          identities.delete(owner.identity);
-          if (tryWorkerDecide(barrier.decisionCell).won) {
-            sealDecisionFinal(barrier.decisionCell, 'DECIDING', 'COMMITTED');
-          }
-          emitBarrierReply(hostIncarnation, {
-            ok: true,
-            barrierId: barrier.barrierId,
-            barrierKind: 'close',
-            databaseKey: barrier.databaseKey,
-            openingGeneration: owner.openingGeneration,
-            barrierEpoch: owner.barrierEpoch,
-          });
-          return;
-        }
-        case 'seal': {
-          owner.closing = true;
-          closeWorkspaceProductReadHandles(owner.path);
-          owner.sqlite.close();
-          databases.delete(barrier.databaseKey);
-          paths.delete(owner.path);
-          identities.delete(owner.identity);
-          let digest: string | null = null;
-          try {
-            if (!owner.poisoned && owner.scopeDb?.scope === 'workspace') {
-              const root = dirname(dirname(owner.path));
-              syncCanonicalTree(root);
-              digest = workspaceRecoveryCandidateDigest(root);
-            }
-          } catch {
-            digest = null;
-          }
-          if (tryWorkerDecide(barrier.decisionCell).won) {
-            sealDecisionFinal(barrier.decisionCell, 'DECIDING', 'COMMITTED');
-          }
-          emitBarrierReply(hostIncarnation, {
-            ok: true,
-            barrierId: barrier.barrierId,
-            barrierKind: 'seal',
-            databaseKey: barrier.databaseKey,
-            openingGeneration: owner.openingGeneration,
-            barrierEpoch: owner.barrierEpoch,
-            digest,
-          });
-          return;
-        }
-      }
-    } catch (error) {
-      failBarrier(
-        'unavailable',
-        error instanceof Error ? error.message : `Barrier ${barrier.barrierKind} failed.`
-      );
-    }
+  const openReq: OpenRequest = {
+    ...barrier.openInput,
+    version: CONTROL_WORKER_VERSION,
+    id: openId,
+    ready: false,
+    openingGeneration: barrier.openingGeneration,
+    barrierContext: { hostIncarnation, barrier },
   };
-  void runOrderedBarrier();
+  pendingIds.set(openId, openReq);
+  openReq.preparation = openDatabase(openReq);
+  void openReq.preparation.catch((error) => {
+    pendingIds.delete(openId);
+    finalizeCellPreDecidingNotCommitted(barrier.decisionCell);
+    const code = failureCode(error, [openId]);
+    emitBarrierReply(hostIncarnation, {
+      ok: false,
+      barrierId: barrier.barrierId,
+      barrierKind: 'open',
+      databaseKey: barrier.databaseKey,
+      code:
+        error instanceof StagePreCommitAbortedError && error.reason === 'expired'
+          ? 'expired'
+          : code === 'busy'
+            ? 'busy'
+            : code === 'precondition'
+              ? 'precondition'
+              : 'unavailable',
+      reason: error instanceof Error ? error.message : `Open barrier failed (${code}).`,
+    });
+  });
 }
 
 /** Original-slot continuations bypass the SQL FIFO, including its parked close barrier. */
