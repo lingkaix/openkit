@@ -9,12 +9,8 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { describe, expect, it } from 'vitest';
 import { listNanoHostTransportTokenRecords } from '../auth/nanohost-transport-token-store.js';
-import {
-  allocateNanoHostRuntimeTargetConnectionGeneration,
-  fenceNanoHostRuntimeTargetAfterRestart,
-  getNanoHostRuntimeTarget,
-  upsertNanoHostRuntimeTarget,
-} from '../runtime/nanohost-runtime-target-records.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 
@@ -61,10 +57,20 @@ describe('NanoHost extension baseline', () => {
           .pluck()
           .all();
         expect(tables).toEqual(
-          [...nanoHostStoreDescriptor.requiredTables, 'lifecycle_original_commits'].sort()
+          [
+            ...nanoHostStoreDescriptor.requiredTables,
+            'lifecycle_original_commits',
+            'receipt_prune_horizon',
+          ].sort()
         );
         // Member claims, physical Epoch history, retirement covers, and object-exchange tables have different owners.
-        expect(tables).toHaveLength(21);
+        expect(tables).toHaveLength(19);
+        for (const moved of [
+          'nanohost_desired_objects',
+          'nanohost_desired_revisions',
+          'nanohost_object_blobs',
+        ])
+          expect(tables).not.toContain(moved);
         const historyColumns = reader.pragma('table_info(nanohost_physical_epochs)') as Array<{
           name: string;
           pk: number;
@@ -91,8 +97,6 @@ describe('NanoHost extension baseline', () => {
         expect(references).toEqual([
           'harness_handles → harness_instance_records CASCADE',
           'harness_instance_records → sandbox_runtime_records CASCADE',
-          'nanohost_desired_objects → nanohost_runtime_targets CASCADE',
-          'nanohost_desired_revisions → nanohost_runtime_targets CASCADE',
           'nanohost_physical_epochs → nanohost_runtime_targets CASCADE',
           'sandbox_runtime_records → nanohost_runtime_targets RESTRICT',
           'worker_storage_bindings → nanohost_runtime_targets RESTRICT',
@@ -137,7 +141,8 @@ describe('NanoHost extension baseline', () => {
   });
 
   it('applies exact target generation and restart transitions using only the extension', () => {
-    const sqlite = new Database(':memory:');
+    const dataRoot = mkdtempSync(join(tmpdir(), 'target-records-'));
+    const sqlite = new Database(join(dataRoot, 'native.sqlite'));
     try {
       migrate(drizzle(sqlite), { migrationsFolder });
       const owner = { sqlite };
@@ -146,12 +151,10 @@ describe('NanoHost extension baseline', () => {
         identityId: 'fixture-identity',
         targetId: 'fixture-target',
       };
-      const allocated = sqlite.transaction(() =>
-        allocateNanoHostRuntimeTargetConnectionGeneration(owner, {
-          ...target,
-          observedAt: '2026-11-20T00:00:00.000Z',
-        })
-      )();
+      const allocated = sandboxFixture(sqlite.name)('allocateTarget', {
+        ...target,
+        observedAt: '2026-11-20T00:00:00.000Z',
+      });
       expect(allocated).toMatchObject({
         connectionGeneration: 1,
         physicalEpoch: null,
@@ -167,18 +170,15 @@ describe('NanoHost extension baseline', () => {
         predecessorFenced: true,
         ready: true,
       };
-      const publishReady = sqlite.transaction((input: typeof readiness) =>
-        upsertNanoHostRuntimeTarget(owner, input)
-      );
+      const publishReady = (input: typeof readiness) =>
+        sandboxFixture(sqlite.name)('publishTarget', input);
       expect(() => publishReady({ ...readiness, connectionGeneration: 2 })).toThrow(/generation/);
       expect(getNanoHostRuntimeTarget(owner, target.targetId)).toEqual(allocated);
       expect(publishReady(readiness)).toMatchObject({
         physicalEpoch: readiness.physicalEpoch,
         ready: true,
       });
-      const stopped = sqlite.transaction(() =>
-        fenceNanoHostRuntimeTargetAfterRestart(owner, '2026-11-20T00:00:02.000Z')
-      )();
+      const stopped = sandboxFixture(sqlite.name)('fenceTarget', '2026-11-20T00:00:02.000Z');
       expect(stopped).toMatchObject({
         connectionGeneration: 1,
         physicalEpoch: readiness.physicalEpoch,
@@ -187,6 +187,7 @@ describe('NanoHost extension baseline', () => {
       expect(() => publishReady(readiness)).toThrow(/stale/);
     } finally {
       sqlite.close();
+      rmSync(dataRoot, { recursive: true, force: true });
     }
   });
 

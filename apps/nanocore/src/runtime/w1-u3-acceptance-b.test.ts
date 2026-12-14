@@ -303,7 +303,6 @@ it('RB17 WB5 a journal advance with no advanceRequestId cannot use the admission
           targetId,
           objectId,
           want: 'absent',
-          observedAt: new Date().toISOString(),
         },
       },
       {
@@ -1135,7 +1134,6 @@ it('RB20 WB3 a missing Sync option cannot erase the Native handoff for an admitt
           targetId,
           inventory: payload,
           observer: { identityId: targetId, deploymentId: f.deploymentId, receiptStoreId },
-          observedAt: new Date().toISOString(),
         },
       },
       {

@@ -114,7 +114,6 @@ function emptySync() {
       mutation: {
         kind: 'apply-sync',
         targetId: tenure.targetId,
-        observedAt: '2026-12-14T00:00:00Z',
         inventory: {
           schemaVersion: 1,
           session: { physicalEpoch, receiptStoreId, connectionGeneration },

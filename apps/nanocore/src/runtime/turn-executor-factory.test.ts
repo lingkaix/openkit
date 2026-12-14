@@ -1,3 +1,4 @@
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
   createTestServerThread,
@@ -190,10 +191,8 @@ import {
   FileAdmissionError,
   FileStorageAdmission,
 } from '../storage/artifacts/file-admission.js';
-import {
-  ControlProductPreconditionError,
-  readProduct,
-} from '../storage/control-store-product-records.js';
+import { ControlProductPreconditionError } from '../storage/control-product-writer.js';
+import { readProduct } from '../storage/control-store-product-records.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
@@ -261,7 +260,7 @@ import {
 } from '../storage/control-store-admission-codecs.js';
 import {
   admitCoreScheduler,
-} from '../storage/control-store-admission.js';
+} from './scheduler-admission-operations.js';
 import {
   readWorkObservations,
 } from '../storage/work-observations.js';
@@ -290,14 +289,11 @@ import {
 import {
   testEntityId,
 } from '../test-support/entity-ids.js';
-import { allocateSandboxInTransaction, pinBusySurvivingSandboxesAtBootInTransaction, settleAllocatedSandboxInTransaction } from '../storage/sandbox-allocation-native.js';
-import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
-import { joinSandboxParticipantInTransaction } from '../storage/sandbox-participant-native.js';
+import { pinBusySurvivingSandboxesAtBootInTransaction } from '../storage/sandbox-allocation-native.js';
 import { SandboxTurnAdmissionSchema } from '../storage/sandbox-turn-admission-codecs.js';
 import { retainedTurnAgent } from '../storage/workspace-agent-native.js';
 import {
   createTestHarnessOnReadySandbox,
-  setTestNanoHostSandboxSlots,
   testVolumeAllocation,
 } from '../test-support/sandbox-volume-fixture.js';
 import {
@@ -324,7 +320,7 @@ import {
 import { readPublishedTurnRun, readThreadResumeProof } from '../storage/work-turn-admission-read.js';
 import { readResidentWorker, observeResidentWorker } from './nanohost-attempt-records.js';
 import { admitTestThreadRun } from '../test-support/thread-session-report.js';
-import { joinTestHarnessRun, testNanoHostParticipantOwner } from '../test-support/nanohost-harness.js';
+import { testNanoHostParticipantOwner } from '../test-support/nanohost-harness.js';
 import {
   ensureLocalUser,
 } from '../test-support/local-user.js';
@@ -1294,8 +1290,7 @@ function admittedTestStorageAttachment(
     read: nanoHost.read,
     write: nanoHost.writeStorageAttachment,
     authorizeContributor: () => true,
-    isCurrentAttempt: () =>
-      attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+    expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
   };
 }
 
@@ -1394,8 +1389,7 @@ async function attachNanoHostStorageFixture(
           read: nanoHost.read,
           write: nanoHost.writeStorageAttachment,
           authorizeContributor: () => true,
-          isCurrentAttempt: () =>
-            attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+          expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
         }
       : undefined
   );
@@ -1457,8 +1451,7 @@ async function withHistoryStorageAttempt<Value>(
       read: nanoHost.read,
       write: nanoHost.writeStorageAttachment,
       authorizeContributor: () => true,
-      isCurrentAttempt: () =>
-        attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+      expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
     });
   } finally {
     if (!input.keepOpen)
@@ -1712,11 +1705,15 @@ async function retainFixtureOriginalCreate(
 }
 
 /** Attaches a modeled `NanoHostObjectExchange` in-place so late `.effect` overrides still intercept object calls. */
-function withModeledObjectExchange<T extends NanoHostSessionDispatch>(dispatch: T): T {
+function withModeledObjectExchange<T extends NanoHostSessionDispatch>(
+  dispatch: T,
+  sharedLifecycle?: Parameters<typeof createModeledNanoHostObjectExchange>[0]['sharedLifecycle']
+): T {
   const mutable = dispatch as T & {
     objectExchange?: NanoHostSessionDispatch['objectExchange'];
   };
   mutable.objectExchange = createModeledNanoHostObjectExchange({
+    ...(sharedLifecycle ? { sharedLifecycle } : {}),
     effect: (request) => dispatch.effect(request),
   });
   return dispatch;
@@ -3232,13 +3229,11 @@ describe('createConfiguredTurnExecutor', () => {
       'sandbox.delete',
       subject
     );
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-      beginSandboxStopInTransaction(sqlite, {
-        sandboxBindingRef,
-        stopRequestId: originalDelete.requestId!,
-        timestamp: new Date().toISOString(),
-      })
-    );
+    await currentAdmittedTestNanoHostOwner(coreDb)!.harnessLifecycle({
+      kind: 'sandbox.fence',
+      sandboxBindingRef,
+      timestamp: new Date().toISOString(),
+    });
     const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
       getNanoHostRuntimeTarget({ sqlite }, creatorRun.runtimeTargetId)
     )!;
@@ -3281,21 +3276,14 @@ describe('createConfiguredTurnExecutor', () => {
           .mockImplementation(async (request) => {
             expect(request.deleteRequestId).toBe(originalDelete.requestId);
             // The modeled Host has executed Delete. Rejoin the original result through its real H2 receiver.
-            const authorized = Promise.withResolvers<void>();
-            const origAuthorize = request.authorize;
-            const stopped = peer.objectExchange.stopSandboxObject({
-              ...request,
-              authorize: async () => {
-                try {
-                  await origAuthorize?.();
-                } finally {
-                  authorized.resolve();
-                }
-              },
-            });
+            const stopped = peer.objectExchange.stopSandboxObject(request);
             void stopped.catch(() => undefined);
-            // Wait for authorize() (including verifyCaptureAtGate) to complete before syncHost writes.
-            await authorized.promise;
+            // Wait for the actual withdrawal before sending inventory.
+            await vi.waitFor(() => {
+              expect(
+                peer.objectExchange.readDesiredObject(target.targetId, incarnationId)?.want
+              ).toBe('absent');
+            });
             const desired = await vi.waitFor(async () => {
               const next = await syncHost(0, []);
               expect(
@@ -3548,12 +3536,10 @@ describe('createConfiguredTurnExecutor', () => {
     const timestamp = new Date().toISOString();
     const sibling = testVolumeAllocation(record.originPhysicalEpoch, timestamp, 'unproved-original-stop-slot', heldId);
     // Simulate the admitted two-slot census. This does not enable dual physical provider Create.
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-      setTestNanoHostSandboxSlots(sqlite, record.runtimeTargetId, 2);
-      allocateSandboxInTransaction(sqlite, {
-        ...sibling.sandboxAllocation, runtimeTargetId: record.runtimeTargetId, timestamp,
-      });
-      beginSandboxStopInTransaction(sqlite, { sandboxRuntimeId: heldId, stopRequestId: 'unproved-slot-stop', timestamp });
+    sandboxFixture(coreDb)('stage', {
+      slots: 2,
+      allocation: { ...sibling.sandboxAllocation, runtimeTargetId: record.runtimeTargetId, timestamp },
+      stop: { sandboxRuntimeId: heldId, stopRequestId: 'unproved-slot-stop', timestamp },
     });
     const slots = () => readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
       `SELECT sandbox_runtime_id AS id, lifecycle_state AS state FROM sandbox_runtime_records
@@ -12372,19 +12358,15 @@ describe('createConfiguredTurnExecutor', () => {
             const sibling = testVolumeAllocation(exposed!.originPhysicalEpoch, timestamp);
             // Stage a second Ready incarnation on this Host in the real Native census. No second
             // provider Create is fabricated or claimed by this test.
-            mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-              setTestNanoHostSandboxSlots(sqlite, original.runtime_target_id, 2);
-              allocateSandboxInTransaction(sqlite, {
-                ...sibling.sandboxAllocation,
-                runtimeTargetId: original.runtime_target_id,
-                timestamp,
-              });
-              settleAllocatedSandboxInTransaction(sqlite, {
+            sandboxFixture(coreDb)('stage', {
+              slots: 2,
+              allocation: { ...sibling.sandboxAllocation, runtimeTargetId: original.runtime_target_id, timestamp },
+              settle: {
                 sandboxBindingRef: sibling.sandboxBindingRef,
                 originPhysicalEpoch: exposed!.originPhysicalEpoch,
                 outcome: 'ready',
                 timestamp,
-              });
+              },
             });
             const readySibling = sandboxByBinding(sibling.sandboxBindingRef);
             expect(readySibling).toMatchObject({ lifecycle_state: 'open' });
@@ -19838,8 +19820,7 @@ describe('createConfiguredTurnExecutor', () => {
       incarnationId: sandboxRuntimeId, originalKey: `start-${attemptId}`, timestamp,
       harnessId: 'harness-capacity-guard', handleId: 'binding-capacity-guard', sequence: 1,
     };
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-      joinSandboxParticipantInTransaction(sqlite, {
+    sandboxFixture(coreDb)('join', {
         participantId: testEntityId('sp', attemptId),
         dbGeneration: 1,
         workspaceId: 'ws_00000000-0000-7ba9-891a-e2ba53e69f41',
@@ -19873,7 +19854,6 @@ describe('createConfiguredTurnExecutor', () => {
           : {}),
         timestamp,
       });
-    });
     return proof;
   }
 
@@ -20081,6 +20061,15 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
                   if (request.kind === 'sandbox.create') return nanoHostSandboxCreated(request);
                   throw new Error(`Unexpected old-Epoch effect: ${request.kind}`);
                 },
+              }, {
+                coreDb,
+                storage: nanoHostStorage,
+                targetId: 'target_capacity_guard',
+                identityId: 'identity_capacity_guard',
+                deploymentId,
+                physicalEpoch: origin,
+                connectionGeneration: 83,
+                receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
               }),
         workerControlGateway,
       });
@@ -21091,9 +21080,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           const attemptId = testEntityId('attempt', 'lease_busy');
           const turnId = 'tu_00000000-0000-7c04-875c-717df339cee2';
           const proof = claimCapacityResident(coreDb, testEntityId('sbxi','sandbox-runtime-capacity-guard'),attemptId, turnId, '2026-09-06T00:00:00.000Z');
-          mutateAdmittedTestNanoHost(coreDb, sqlite => testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
+          sandboxFixture(coreDb)('settleRun', {
             ...proof, result: {operation:'turn.start',attemptId,turnId},
-          }));
+          });
         } else {
           mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
             .prepare(
@@ -24643,19 +24632,15 @@ describe('retired Workspace resident isolation', () => {
               read: owner.read,
               write: owner.writeStorageAttachment,
               authorizeContributor,
-              isCurrentAttempt: () => {
-                const current = attempts.requireSchedulerExecutionAttempt(coreDb, contributor.attemptId);
-                return (
-                  current.phase === 'open' &&
-                  current.deadline === null &&
-                  current.operationId === null &&
-                  current.bindingRef === attached.currentSandboxBindingRef &&
-                  current.inputRef === contributorPackage.snapshotId &&
-                  current.launchId === contributor.launchId
-                );
+              expectedAttempt: {
+                expectedAttemptBackendId: 'nanohost',
+                expectedAttemptBindingRef: attached.currentSandboxBindingRef ?? '',
+                expectedAttemptInputRef: contributorPackage.snapshotId,
+                expectedAttemptLaunchId: contributor.launchId ?? '',
               },
             }
           );
+          expect(attempts.requireSchedulerExecutionAttempt(coreDb, contributor.attemptId).operationId).toBeNull();
           expect(native.effects).toEqual(effectsBeforeContributor);
           // This preparation only added a contributor to the original generation. It never dispatched.
           expect(

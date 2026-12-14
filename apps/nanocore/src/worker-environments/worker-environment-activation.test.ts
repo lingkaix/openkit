@@ -38,12 +38,13 @@ import {
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { joinTestHarnessRun } from '../test-support/nanohost-harness.js';
+import { testHarnessJoin } from '../test-support/nanohost-harness.js';
 import {
   recordTestNativeRuntimeTarget,
   seedTestNativeImageSettlement,
 } from '../test-support/native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
@@ -967,8 +968,9 @@ async function createResidentFixture(): Promise<ResidentFixture> {
     effectiveSetupGeneration: 1,
   };
   await openNanoHostHarnessHandle(owner, handle);
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-    joinTestHarnessRun(sqlite, {
+  sandboxFixture(coreDb)(
+    'join',
+    testHarnessJoin({
       ...handle,
       sandboxRuntimeId,
       harnessSequence: 1,

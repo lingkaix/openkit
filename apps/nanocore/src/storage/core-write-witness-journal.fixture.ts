@@ -95,14 +95,12 @@ export function journal(
     originalKey: key(id),
     operation: 'core-journal',
   });
-  const observedAt = new Date().toISOString();
   function admission(id: string, signal?: AbortSignal, budget = 5000, digestDigit = 'a') {
     const input = {
       kind: 'host-desired-objects',
       mutation: {
         kind: 'upsert',
         targetId,
-        observedAt,
         object: {
           id,
           kind: 'image',

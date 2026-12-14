@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 // openkit-test-platform: posix
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,14 +17,9 @@ import {
 } from '../storage/nanohost-desired-objects-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
-import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { imageContext } from '../test-support/image-intent-context.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
 import { publishCoreJournal } from './core-journal-owner.js';
-import {
-  CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-  decodeExecutionJournalIntent,
-  encodeExecutionJournalValue,
-  executionJournalProcessWitness,
-} from './execution-journal.js';
 import { createNanoHostObjectExchange } from './nanohost-object-exchange.js';
 
 const TEST_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000099';
@@ -122,92 +118,38 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
       const imageReference = `ghcr.io/openkit/worker@${TEST_DIGEST}`;
       const executionId = 'exec-u2-atomic-1';
       const stepId = 'step-u2-atomic-1';
-      const bindingRef = `nanohost-target/v1:${deploymentId}:${targetId}:1:${TEST_EPOCH}`;
-      const nowNs = BigInt(Date.now()) * 1_000_000n;
-      const makeSpan = (spanId: string, name: string, parentSpanId?: string) => ({
-        traceId: '1'.repeat(32),
-        spanId,
-        ...(parentSpanId ? { parentSpanId } : {}),
-        flags: 0,
-        name,
-        kind: 'INTERNAL' as const,
-        startTimeUnixNano: nowNs,
-        endTimeUnixNano: null,
-        status: { code: 'UNSET' as const },
-        attributes: [],
-        droppedAttributesCount: 0,
-        events: [],
-        droppedEventsCount: 0,
-        links: [],
-        droppedLinksCount: 0,
-        instrumentationScope: {
-          name: 'openkit.execution',
-          version: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-          attributes: [],
-          droppedAttributesCount: 0,
-        },
-        resource: { attributes: [], droppedAttributesCount: 0 },
-      });
-      const intent = {
-        execution: {
-          ref: { owner: { kind: 'server' as const }, executionId },
-          definitionVersion: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-          workId: 'work-u2-1',
-          fingerprint: 'b'.repeat(64),
-          exclusionRefs: [`native-image-invocation/v1:${executionId}:${stepId}`],
-          span: makeSpan('2'.repeat(16), 'Core image preparation'),
-        },
-        stepId,
-        parentStepId: null,
-        parent: null,
-        inspectedStep: null,
-        carriage: {
-          operation: 'image.acquire' as const,
-          requestId: objectId,
-          sequence: null,
-          bindingRef,
-          imageReference,
-        },
-        control: {
-          definitionVersion: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-          kind: 'resolve-setup' as const,
-          target: {
-            backendKind: 'nanohost' as const,
-            targetId,
-            allocationRef: null,
-          },
-          workId: 'work-u2-1',
-          operationId: null,
-          attemptId: null,
-          invocationId: 'inv-u2-1',
-          actor: { kind: 'user' as const, id: FIXTURE_LOCAL_USER_ID },
-          inputRefs: [`artifact/v1:art-1:1:${TEST_DIGEST}`, `image-input/v1:${TEST_DIGEST}`],
-          outputRefs: [],
-          fingerprint: 'b'.repeat(64),
-          permittingDecisionRef: null,
-          authorityRefs: ['turn/v1:work-u2-1', bindingRef],
-          retryDeclarationRef: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-          retryPermitted: false,
-          deadlineUnixNano: nowNs + 900_000_000_000n,
-          physicalFenceRefs: [],
-        },
-        span: makeSpan('3'.repeat(16), 'image.acquire', '2'.repeat(16)),
+      const target = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
       };
       const imageIntentInput = {
         kind: 'image-intent' as const,
-        intentJson: encodeExecutionJournalValue(intent),
-        processWitness: executionJournalProcessWitness(),
-        target: {
-          targetId,
-          identityId: targetId,
-          deploymentId,
-          connectionGeneration: 1,
-          physicalEpoch: TEST_EPOCH,
+        objectId,
+        imageReference,
+        workId: 'work-u2-1',
+        actor: { kind: 'user' as const, id: ensureLocalUser(coreDb) },
+        target,
+        settlementMeta: {
+          operation: 'image.acquire' as const,
+          authoredArtifactId: 'art-1',
+          authoredArtifactVersion: 1 as const,
+          authoredContentDigest: TEST_DIGEST,
+          inputDigest: TEST_DIGEST,
         },
       };
-
-      decodeExecutionJournalIntent(imageIntentInput.intentJson);
-
+      const submit = () =>
+        publishCoreJournal(
+          coreDb,
+          imageIntentInput,
+          {
+            expectedTenure: { ...target, receiptStoreId: TEST_STORE, connectionId: randomUUID() },
+            originalKey: { kind: 'host-desired-object', scope: targetId, key: objectId },
+          },
+          imageContext(executionId, stepId, 'inv-u2-1')
+        );
       // Inject an ABORT trigger on host_desired_objects to prove failure inside the worker tx
       // rolls back control_executions + control_execution_steps atomically.
       coreDb.sqlite.exec(`
@@ -216,7 +158,7 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
           SELECT RAISE(ABORT, 'injected_desired_insert_failure');
         END;
       `);
-      const firstErr = await publishCoreJournal(coreDb, imageIntentInput).catch((e) => e);
+      const firstErr = await submit().catch((e) => e);
       expect(firstErr).toBeInstanceOf(Error);
 
       // Zero partial intent rows left in core.sqlite.
@@ -228,12 +170,17 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
 
       // Drop trigger and commit via the real control-store worker: BOTH tables commit in one tx.
       coreDb.sqlite.exec('DROP TRIGGER u2_fail_desired_insert;');
-      const admittedJson = await publishCoreJournal(coreDb, imageIntentInput).catch((e) => {
+      const admittedJson = await submit().catch((e) => {
         throw new Error(
           `second publishCoreJournal failed: first=${JSON.stringify({ name: firstErr?.name, code: firstErr?.code, commit: firstErr?.commit, domain: firstErr?.domain, message: firstErr?.message })} second=${JSON.stringify({ name: e?.name, code: e?.code, commit: e?.commit, domain: e?.domain, message: e?.message })}`
         );
       });
       expect(admittedJson).not.toBeNull();
+      expect(JSON.parse(admittedJson!)).toMatchObject({
+        admission: 'fresh',
+        stepState: 'intent',
+        invocationJson: expect.any(String),
+      });
 
       const intentCountAfterCommit = coreDb.sqlite
         .prepare('SELECT COUNT(*) AS c FROM control_executions WHERE id = ?')
@@ -259,8 +206,34 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
     const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
       const targetId = 'host-u2-rev';
+      await transitionAdmittedNanoHostRuntimeTarget(admitted.value, {
+        kind: 'allocate',
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        observedAt: '2026-12-14T00:00:00.000Z',
+      });
+      await transitionAdmittedNanoHostRuntimeTarget(admitted.value, {
+        kind: 'ready',
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        slotCount: 2,
+        freshEmpty: true,
+        predecessorFenced: true,
+        ready: true,
+        hostSequence: 1,
+        liveSandboxes: [],
+        liveMounts: [],
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        observedAt: '2026-12-14T00:00:00.000Z',
+      });
+
       const conn = {};
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: targetId,
         deploymentId,
@@ -351,6 +324,44 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
     applyMigrations(coreDb);
     try {
       const targetId = 'host-u2-refuse';
+      const { deploymentId } = readDataRootLayoutMarker(dir);
+      const admitted = await openAdmittedTestNanoHost(coreDb);
+      await transitionAdmittedNanoHostRuntimeTarget(admitted.value, {
+        kind: 'allocate',
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        observedAt: '2026-12-14T00:00:00.000Z',
+      });
+      await transitionAdmittedNanoHostRuntimeTarget(admitted.value, {
+        kind: 'ready',
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        slotCount: 2,
+        freshEmpty: true,
+        predecessorFenced: true,
+        ready: true,
+        hostSequence: 1,
+        liveSandboxes: [],
+        liveMounts: [],
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        observedAt: '2026-12-14T00:00:00.000Z',
+      });
+
+      const expectedTenure = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        connectionId: randomUUID(),
+      };
+      const post = (input: Parameters<typeof publishCoreJournal>[1]) =>
+        publishCoreJournal(coreDb, input, { expectedTenure });
       const now = '2026-12-14T00:00:00.000Z';
 
       // External schema rejects want: 'forget' on upsert.
@@ -363,7 +374,6 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
           want: 'forget',
           spec: { operation: 'inspect', imageDigest: TEST_DIGEST },
         },
-        observedAt: now,
       });
       expect(badUpsert.success).toBe(false);
 
@@ -373,7 +383,6 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         targetId,
         objectId: 'img-bad-1',
         want: 'forget',
-        observedAt: now,
       });
       expect(badForget.success).toBe(false);
 
@@ -384,7 +393,6 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         objectId: 'img-bad-1',
         want: 'absent',
         settledAt: now,
-        observedAt: now,
       });
       expect(badSettledAt.success).toBe(false);
 
@@ -411,41 +419,38 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
           targets: [{ target: '/openkit/threads', volumeRef: 'vol-1' }],
         },
       };
-      await publishCoreJournal(coreDb, {
+      await post({
         kind: 'host-desired-objects',
         mutation: {
           kind: 'upsert',
           targetId,
           originEpochId: TEST_EPOCH,
           object: { id: spec.incarnationId, kind: 'sandbox', want: 'run', spec },
-          observedAt: now,
         },
       });
       await expect(
-        publishCoreJournal(coreDb, {
+        post({
           kind: 'host-desired-objects',
           mutation: {
             kind: 'upsert',
             targetId,
             object: { id: spec.incarnationId, kind: 'sandbox', want: 'forget', spec } as never,
-            observedAt: now,
           },
         })
       ).rejects.toThrow();
       await expect(
-        publishCoreJournal(coreDb, {
+        post({
           kind: 'host-desired-objects',
           mutation: {
             kind: 'advance-want',
             targetId,
             objectId: spec.incarnationId,
             want: 'forget',
-            observedAt: now,
           } as never,
         })
       ).rejects.toThrow();
       await expect(
-        publishCoreJournal(coreDb, {
+        post({
           kind: 'host-desired-objects',
           mutation: {
             kind: 'internal-discharge-forget',
@@ -506,6 +511,7 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
       const targetId = 'host-u2-p99';
       const conn = {};
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: targetId,
         deploymentId,

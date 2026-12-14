@@ -14,7 +14,7 @@ import {
   getVaultReference,
   listVaultReferences,
 } from '../vault/vault-references.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';

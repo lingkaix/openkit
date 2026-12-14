@@ -6,10 +6,10 @@ import { basename, dirname, join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { ensureLocalUser, getLocalUserId } from '../auth/identity.js';
 import { createTestCoreDb } from '../test-support/store.js';
-import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { type CoreDb, getCoreDb } from './db.js';
 import { coreDbPath } from './fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 
 let namespace: string | undefined;
 let namespaceIdentity: { dev: number; ino: number } | undefined;

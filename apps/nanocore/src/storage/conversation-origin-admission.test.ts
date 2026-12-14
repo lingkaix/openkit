@@ -20,6 +20,7 @@ import { listSchedulerExecutionAttemptsForTurn } from '../runtime/execution-atte
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { observeResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import * as productOwners from '../runtime/product-turn-start.js';
+import * as schedulerOwners from '../runtime/scheduler-admission-operations.js';
 import * as loopOwners from '../runtime/worker-turn-loop.js';
 import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
 import {
@@ -41,7 +42,6 @@ import { stageTestResidentWorker } from '../test-support/poll-worker.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { disposeTestStore, shutdownTestStoreWorker } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import * as schedulerOwners from './control-store-admission.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,

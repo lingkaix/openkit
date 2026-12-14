@@ -5,9 +5,9 @@ import { join } from 'node:path';
 import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { startCapabilityCall } from '../capability/usage-ledger.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openWorkspaceDb } from '../storage/db.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { seedDemoWorkspace } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import {

@@ -8,12 +8,12 @@ import type { AgentManifest } from '../agents/manifest.js';
 import { requireResolvedAgentSetup } from '../agents/setup-ledger.js';
 import { FsStore } from '../lib/store.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { openWorkspaceDb, openWorkspaceReadDb } from '../storage/db.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
 import {
   createTestAgentSetup,

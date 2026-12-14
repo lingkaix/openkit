@@ -7,7 +7,6 @@ import { recoverPendingRequestsAtBoot } from '../runtime/pending-request-flow.js
 import { validateCanonicalLoad } from '../runtime/pending-requests.js';
 import * as productTurns from '../runtime/product-turn-start.js';
 import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -15,6 +14,7 @@ import {
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { plannedRetainedProductJson } from '../storage/immutable-content.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createApp as createSimulatedApp } from '../test-support/app.js';

@@ -24,36 +24,23 @@ import { FsStore } from './lib/store.js';
 import { createOperationInvocation } from './operation-composition.js';
 import { registerOperationJsonRoutes } from './operation-json-routes.js';
 import { claimNanoHostIdleSandboxDrain } from './runtime/nanohost-harness.js';
-import {
-  activateWorkerStorageAttachment,
-  createWorkerStorageBinding,
-  getWorkerStorageBinding,
-  reserveWorkerStorageAttachment,
-} from './runtime/worker-storage-binding-records.js';
+import { getWorkerStorageBinding } from './runtime/worker-storage-binding-records.js';
 import { workerStorageDefaultWorkSlotRef } from './runtime/worker-storage-bindings.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
+import { observeCoreWriteEntry } from './storage/core-write-test-points.js';
 import { openCoreDb, openWorkspaceDb, readWorkspaceLifecycle } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
-import {
-  allocateSandboxInTransaction,
-  settleAllocatedSandboxInTransaction,
-} from './storage/sandbox-allocation-native.js';
-import {
-  beginSandboxStopInTransaction,
-  completeSandboxStopAtomicInTransaction,
-} from './storage/sandbox-stop-atomic.js';
 import { WORKSPACE_BACKUP_POLICY } from './storage/workspace-backup.js';
 import {
   type WorkspaceBackupManifest,
   withVerifiedWorkspaceBackupBundle,
 } from './storage/workspace-backup-bundle.js';
 import {
-  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
@@ -66,9 +53,9 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { sandboxFixture } from './test-support/sandbox-fixture.js';
 import {
   createTestHarnessOnReadySandbox,
-  setTestNanoHostSandboxSlots,
   testVolumeAllocation,
 } from './test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from './test-support/scheduler-admissions.js';
@@ -770,71 +757,33 @@ async function stoppedWorkspaceSandbox(f: Awaited<ReturnType<typeof fixture>>) {
     undefined,
     originalId
   );
-  const ticket = mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-    const records = { sqlite };
-    const input = {
-      runtimeTargetId: targetIdentity.targetId,
-      deploymentId: targetIdentity.deploymentId,
-      workspaceId: f.workspaceId,
-      threadId: testEntityId('th', 'archive-original'),
-      launchId: testEntityId('launch', 'archive-original'),
-      responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      purpose: 'work' as const,
-      authorizeContributor: () => true,
-      now: timestamp,
-      layout: {
-        family: 'fixture',
-        version: '1',
-        uid: 1000,
-        gid: 1000,
-        workingDirectory: '/workspace',
-        platform: { architecture: 'amd64', os: 'linux' },
-        targets: [{ target: '/workspace' }],
-      },
-    };
-    const volume = createWorkerStorageBinding(records, input);
-    const attached = reserveWorkerStorageAttachment(records, {
-      ...input,
-      storageRef: volume.storageRef,
-      expectedRevision: volume.revision,
-      sandboxBindingRef,
-    });
-    const attachment = {
-      storageRef: attached.storageRef,
-      attachmentGeneration: attached.attachmentGeneration,
-    };
-    allocateSandboxInTransaction(sqlite, {
-      ...sandboxAllocation,
-      ...attachment,
-      runtimeTargetId: targetIdentity.targetId,
-      timestamp,
-    });
-    const initialized = activateWorkerStorageAttachment(records, {
-      ...attachment,
-      expectedRevision: attached.revision,
-      sandboxBindingRef,
-      createOriginPhysicalEpoch: epoch,
-      targets: attached.targets.map((target) => ({ ...target, initialized: true })),
-      now: timestamp,
-    });
-    settleAllocatedSandboxInTransaction(sqlite, {
-      sandboxBindingRef,
-      originPhysicalEpoch: epoch,
-      outcome: 'ready',
-      timestamp,
-    });
-    return {
-      ...attachment,
-      expectedRevision: initialized.revision,
-      initializedTargets: initialized.targets,
-    };
+  const input = {
+    runtimeTargetId: targetIdentity.targetId,
+    deploymentId: targetIdentity.deploymentId,
+    workspaceId: f.workspaceId,
+    threadId: testEntityId('th', 'archive-original'),
+    launchId: testEntityId('launch', 'archive-original'),
+    responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
+    purpose: 'work' as const,
+    now: timestamp,
+    layout: {
+      family: 'fixture',
+      version: '1',
+      uid: 1000,
+      gid: 1000,
+      workingDirectory: '/workspace',
+      platform: { architecture: 'amd64', os: 'linux' },
+      targets: [{ target: '/workspace' }],
+    },
+  };
+  const ticket = sandboxFixture(f.coreDb)('initializeVolume', {
+    facts: input,
+    allocation: { ...sandboxAllocation, runtimeTargetId: targetIdentity.targetId, timestamp },
   });
-  mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-    beginSandboxStopInTransaction(sqlite, {
-      sandboxRuntimeId: originalId,
-      stopRequestId: 'a'.repeat(64),
-      timestamp,
-    });
+  sandboxFixture(f.coreDb)('beginStop', {
+    sandboxRuntimeId: originalId,
+    stopRequestId: 'a'.repeat(64),
+    timestamp,
   });
   const sandbox = (id: string) =>
     readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
@@ -844,18 +793,16 @@ async function stoppedWorkspaceSandbox(f: Awaited<ReturnType<typeof fixture>>) {
         .get(id)
     );
   expect(sandbox(originalId)).toMatchObject({ state: 'closing' });
-  mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-    completeSandboxStopAtomicInTransaction(sqlite, {
-      sandboxRuntimeId: originalId,
-      sandboxBindingRef,
-      originPhysicalEpoch: epoch,
-      workspaceCleanupReadbackVerified: true,
-      proofKind: 'stopped_ack',
-      stopRequestId: 'a'.repeat(64),
-      receiptDigest: `sha256:${'b'.repeat(64)}`,
-      timestamp,
-      storageSettlement: { ...ticket, outcome: 'available', createOriginPhysicalEpoch: epoch },
-    });
+  sandboxFixture(f.coreDb)('stop', {
+    sandboxRuntimeId: originalId,
+    sandboxBindingRef,
+    originPhysicalEpoch: epoch,
+    workspaceCleanupReadbackVerified: true,
+    proofKind: 'stopped_ack',
+    stopRequestId: 'a'.repeat(64),
+    receiptDigest: `sha256:${'b'.repeat(64)}`,
+    timestamp,
+    storageSettlement: { ...ticket, outcome: 'available', createOriginPhysicalEpoch: epoch },
   });
   expect(sandbox(originalId)).toMatchObject({ state: 'stopped' });
   expect(
@@ -920,6 +867,61 @@ it('W5/S12 (Grok 01): a retained Stopped Sandbox does not prevent re-archive', a
   }
 });
 
+it('W5/S12 rejects the original archive reference after a new freeze on the same opening', async () => {
+  const f = await fixture();
+  const client = getControlStoreWorkerClient();
+  const writes = vi.spyOn(client, 'write');
+  const posts: string[] = [];
+  const detach = observeCoreWriteEntry((event) => {
+    if (event.kind === 'post' && event.operation === 'write') posts.push(event.databaseKey);
+  });
+  try {
+    const reply = await f.app.request(
+      ...operationRequest('workspace.archive', { workspaceId: f.workspaceId })
+    );
+    expect(reply.status, await reply.clone().text()).toBe(200);
+    expect(await reply.json()).toMatchObject({ state: 'archived' });
+    const commits = writes.mock.calls.filter(([, statements]) =>
+      statements.some(
+        (statement) =>
+          statement.mode === 'run' &&
+          statement.sql.includes('UPDATE workspace_registry') &&
+          statement.parameters?.[0] === 'archived'
+      )
+    );
+    expect(commits).toHaveLength(1);
+    const archive = commits[0]!;
+    expect(archive[2]).toBeDefined();
+    expect(posts).toContain(archive[0]);
+    posts.length = 0;
+    const registry = () =>
+      f.coreDb.sqlite
+        .prepare('SELECT * FROM workspace_registry WHERE workspace_id=?')
+        .get(f.workspaceId);
+    const before = registry();
+    expect(before).toMatchObject({ lifecycle_state: 'archived' });
+    const successor = client.tryFreezeWorkspace(f.dataRoot, f.workspaceId, () => []);
+    if (successor.status !== 'frozen') throw new Error('Expected a new Workspace freeze.');
+    try {
+      await expect(client.write(...archive)).rejects.toMatchObject({
+        code: 'precondition',
+        commit: 'not-committed',
+      });
+      // Without this check, the stale WHERE revision alone could account for the refusal.
+      expect(posts).not.toContain(archive[0]);
+      expect(registry()).toEqual(before);
+      expect(client.ownsWorkspaceFreeze(f.dataRoot, f.workspaceId, successor)).toBe(true);
+      expect(structuredClone(archive[2])).toEqual(archive[2]);
+    } finally {
+      successor.release();
+    }
+  } finally {
+    detach();
+    writes.mockRestore();
+    await f.close();
+  }
+});
+
 it('S6/S12 (Grok 01): eviction counts only the live idle resident next to a Stopped row', () =>
   witnessIdleDrain(false));
 
@@ -955,18 +957,10 @@ async function witnessIdleDrain(withHeldSibling: boolean) {
     const siblingBinding = 'held-eviction-sibling-binding';
     if (withHeldSibling) {
       const other = testVolumeAllocation(epoch, timestamp, siblingBinding, siblingId);
-      mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-        setTestNanoHostSandboxSlots(sqlite, target.targetId, 2);
-        allocateSandboxInTransaction(sqlite, {
-          ...other.sandboxAllocation,
-          runtimeTargetId: target.targetId,
-          timestamp,
-        });
-        beginSandboxStopInTransaction(sqlite, {
-          sandboxRuntimeId: siblingId,
-          stopRequestId: 'unproved-slot-stop',
-          timestamp,
-        });
+      sandboxFixture(f.coreDb)('stage', {
+        slots: 2,
+        allocation: { ...other.sandboxAllocation, runtimeTargetId: target.targetId, timestamp },
+        stop: { sandboxRuntimeId: siblingId, stopRequestId: 'unproved-slot-stop', timestamp },
       });
       expect(sandbox(siblingId)).toMatchObject({ state: 'closing', drain: 'draining' });
     }

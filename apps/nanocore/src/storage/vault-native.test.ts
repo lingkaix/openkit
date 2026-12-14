@@ -974,7 +974,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       expectedWriterGeneration: 0,
       referenceId: originalReference.referenceId,
       currentVersion: 2,
-      now: () => timestamp,
+      now: timestamp,
     });
     expect(advanced).toMatchObject({
       referenceId: originalReference.referenceId,

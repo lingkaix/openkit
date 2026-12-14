@@ -24,6 +24,7 @@ import {
   currentAdmittedTestNanoHostStorage,
   openAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
+import { imageContext } from '../test-support/image-intent-context.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
 import { createModeledNanoHostObjectExchange } from '../test-support/stock-nanohost-peer.js';
@@ -39,10 +40,8 @@ import {
 } from './execution-attempt-records.js';
 import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-  CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
   CORE_SANDBOX_ALLOCATION_EXECUTION_DEFINITION,
   CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
-  encodeExecutionJournalValue,
   executionJournalProcessWitness,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
@@ -1937,93 +1936,47 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const requestId = 'a4'.repeat(32);
       const executionId = 'exec-u3-a4-1';
       const stepId = 'step-u3-a4-1';
-      const bindingRef = `nanohost-target/v1:${deploymentId}:${targetId}:1:${TEST_EPOCH}`;
-      const nowNs = BigInt(Date.now()) * 1_000_000n;
-      const span = (spanId: string, name: string, parentSpanId?: string) => ({
-        traceId: '4'.repeat(32),
-        spanId,
-        ...(parentSpanId ? { parentSpanId } : {}),
-        flags: 0,
-        name,
-        kind: 'INTERNAL' as const,
-        startTimeUnixNano: nowNs,
-        endTimeUnixNano: null,
-        status: { code: 'UNSET' as const },
-        attributes: [],
-        droppedAttributesCount: 0,
-        events: [],
-        droppedEventsCount: 0,
-        links: [],
-        droppedLinksCount: 0,
-        instrumentationScope: {
-          name: 'openkit.execution',
-          version: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-          attributes: [],
-          droppedAttributesCount: 0,
-        },
-        resource: { attributes: [], droppedAttributesCount: 0 },
-      });
-      const intent: ExecutionJournalIntent = {
-        execution: {
-          ref: { owner: { kind: 'server' }, executionId },
-          definitionVersion: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-          workId: 'work-u3-a4',
-          fingerprint: 'f'.repeat(64),
-          exclusionRefs: [`native-image-invocation/v1:${executionId}:${stepId}`],
-          span: span('4'.repeat(16), 'image.acquire.root'),
-        },
-        stepId,
-        parentStepId: null,
-        parent: null,
-        inspectedStep: null,
-        carriage: {
-          operation: 'image.acquire',
-          requestId,
-          sequence: null,
-          bindingRef,
-          imageReference: `ghcr.io/openkit/worker@${TEST_DIGEST}`,
-        },
-        control: {
-          definitionVersion: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-          kind: 'resolve-setup',
-          workId: 'work-u3-a4',
-          fingerprint: 'f'.repeat(64),
-          permittingDecisionRef: null,
-          actor: { kind: 'user', id: ensureLocalUser(coreDb) },
-          inputRefs: [`artifact/v1:art-a4:1:${TEST_DIGEST}`, `image-input/v1:${TEST_DIGEST}`],
-          outputRefs: [],
-          authorityRefs: ['turn/v1:work-u3-a4', bindingRef],
-          physicalFenceRefs: [],
-          target: {
-            backendKind: 'nanohost',
-            targetId,
-            allocationRef: null,
+      const actor = { kind: 'user' as const, id: ensureLocalUser(coreDb) };
+      const acquire = (
+        objectId: string,
+        executionId: string,
+        stepId: string,
+        workId: string,
+        invocationId: string,
+        imageReference = `ghcr.io/openkit/worker@${TEST_DIGEST}`
+      ) =>
+        publishCoreJournal(
+          coreDb,
+          {
+            kind: 'image-intent',
+            objectId,
+            imageReference,
+            workId,
+            actor,
+            target: {
+              targetId,
+              identityId: targetId,
+              deploymentId,
+              connectionGeneration: 1,
+              physicalEpoch: TEST_EPOCH,
+            },
+            settlementMeta: {
+              operation: 'image.acquire',
+              authoredArtifactId: 'art-a4',
+              authoredArtifactVersion: 1,
+              authoredContentDigest: TEST_DIGEST,
+              inputDigest: TEST_DIGEST,
+            },
           },
-          invocationId: 'inv-u3-a4',
-          attemptId: null,
-          operationId: null,
-          deadlineUnixNano: nowNs + 60_000_000_000n,
-          retryDeclarationRef: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-          retryPermitted: false,
-        },
-        span: span('5'.repeat(16), 'image.acquire.step', '4'.repeat(16)),
-      };
-      await publishCoreJournal(
-        coreDb,
-        {
-          kind: 'image-intent',
-          intentJson: encodeExecutionJournalValue(intent),
-          processWitness: executionJournalProcessWitness(),
-          target: {
-            targetId,
-            identityId: targetId,
-            deploymentId,
-            connectionGeneration: 1,
-            physicalEpoch: TEST_EPOCH,
+          {
+            expectedTenure,
+            originalKey: { kind: 'host-desired-object', scope: targetId, key: objectId },
           },
-        },
-        { expectedTenure }
-      );
+          imageContext(executionId, stepId, invocationId)
+        );
+      const admitFirst = () => acquire(requestId, executionId, stepId, 'work-u3-a4', 'inv-u3-a4');
+      const fresh = JSON.parse((await admitFirst())!);
+      expect(fresh).toMatchObject({ admission: 'fresh', stepState: 'intent' });
       expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, requestId)?.want).toBe('run');
 
       await publishCoreJournal(coreDb, {
@@ -2036,6 +1989,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         stepId,
       });
       expect(stepAfter.state).toBe('cancelled');
+      expect(JSON.parse((await admitFirst())!)).toEqual({
+        admission: 'replay',
+        stepState: 'cancelled',
+        invocationJson: fresh.invocationJson,
+      });
       const desiredAfter = readNanoHostDesiredSet(coreDb.sqlite, targetId);
       expect(desiredAfter.revision).toBe(2);
       // S2: a mark-0 withdrawal in its own transaction goes straight to forget.
@@ -2045,44 +2003,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const requestId2 = 'a5'.repeat(32);
       const executionId2 = 'exec-u3-a4-2';
       const stepId2 = 'step-u3-a4-2';
-      const intent2: ExecutionJournalIntent = {
-        ...intent,
-        execution: {
-          ...intent.execution,
-          ref: { owner: { kind: 'server' }, executionId: executionId2 },
-          workId: 'work-u3-a4-2',
-          exclusionRefs: [`native-image-invocation/v1:${executionId2}:${stepId2}`],
-          span: span('6'.repeat(16), 'image.acquire.root.2'),
-        },
-        stepId: stepId2,
-        carriage: {
-          ...intent.carriage,
-          requestId: requestId2,
-        },
-        control: {
-          ...intent.control,
-          workId: 'work-u3-a4-2',
-          invocationId: 'inv-u3-a4-2',
-          authorityRefs: ['turn/v1:work-u3-a4-2', bindingRef],
-        },
-        span: span('7'.repeat(16), 'image.acquire.step.2', '6'.repeat(16)),
-      };
-      await publishCoreJournal(
-        coreDb,
-        {
-          kind: 'image-intent',
-          intentJson: encodeExecutionJournalValue(intent2),
-          processWitness: executionJournalProcessWitness(),
-          target: {
-            targetId,
-            identityId: targetId,
-            deploymentId,
-            connectionGeneration: 1,
-            physicalEpoch: TEST_EPOCH,
-          },
-        },
-        { expectedTenure }
-      );
+      await acquire(requestId2, executionId2, stepId2, 'work-u3-a4-2', 'inv-u3-a4-2');
       const revBeforeSync = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
       await publishCoreJournal(
         coreDb,
@@ -2114,7 +2035,6 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
                 },
               ],
             }),
-            observedAt: '2026-12-14T00:01:00.000Z',
           },
         },
         { expectedTenure }
@@ -2141,46 +2061,8 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const requestId3 = 'a3'.repeat(32);
       const executionId3 = 'exec-u3-a3-missing-ref';
       const stepId3 = 'step-u3-a3-missing-ref';
-      const missingRefIntent: ExecutionJournalIntent = {
-        ...intent,
-        execution: {
-          ...intent.execution,
-          ref: { owner: { kind: 'server' }, executionId: executionId3 },
-          workId: 'work-u3-a3',
-          span: span('8'.repeat(16), 'image.acquire.root.3'),
-        },
-        stepId: stepId3,
-        carriage: {
-          operation: 'image.acquire',
-          requestId: requestId3,
-          sequence: null,
-          bindingRef,
-        },
-        control: {
-          ...intent.control,
-          workId: 'work-u3-a3',
-          invocationId: 'inv-u3-a3',
-          authorityRefs: ['turn/v1:work-u3-a3', bindingRef],
-        },
-        span: span('9'.repeat(16), 'image.acquire.step.3', '8'.repeat(16)),
-      };
       await expect(
-        publishCoreJournal(
-          coreDb,
-          {
-            kind: 'image-intent',
-            intentJson: encodeExecutionJournalValue(missingRefIntent),
-            processWitness: executionJournalProcessWitness(),
-            target: {
-              targetId,
-              identityId: targetId,
-              deploymentId,
-              connectionGeneration: 1,
-              physicalEpoch: TEST_EPOCH,
-            },
-          },
-          { expectedTenure }
-        )
+        acquire(requestId3, executionId3, stepId3, 'work-u3-a3', 'inv-u3-a3', '')
       ).rejects.toThrow();
       expect(
         coreDb.sqlite.prepare('SELECT 1 FROM control_executions WHERE id = ?').get(executionId3)
@@ -2235,7 +2117,6 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           imageExecution: {
             actor: { kind: 'user', id: ensureLocalUser(coreDb) },
             workId: 'work-u3-a3',
-            authorize: () => true,
           },
         })
       ).rejects.toMatchObject({ status: 500, code: 'nanohost_object_store_unavailable' });

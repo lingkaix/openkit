@@ -112,8 +112,8 @@ vi.mock('better-sqlite3', async (load) => {
     }),
   };
 });
-vi.mock('./control-store-product-records.js', async (load) => {
-  const actual = await load<typeof import('./control-store-product-records.js')>();
+vi.mock('./main-read-handles.js', async (load) => {
+  const actual = await load<typeof import('./main-read-handles.js')>();
   return {
     ...actual,
     drainMainScopeReadHandles: (paths: readonly string[]) => {
@@ -129,7 +129,11 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
-        const message = args[0] as Record<string, unknown>;
+        const frame = args[0] as Record<string, unknown>;
+        const message =
+          frame.kind === 'core-write-command'
+            ? { ...(frame.command as Record<string, unknown>), id: frame.id }
+            : frame;
         if (observation.holdCoreSharing && message.operation === 'core-sharing') {
           observation.holdCoreSharing = false;
           observation.releaseCoreSharing = () => {
@@ -168,7 +172,9 @@ vi.mock('node:worker_threads', async (load) => {
       override emit(event: string | symbol, ...args: unknown[]): boolean {
         const value = args[0];
         if (event === 'message' && typeof value === 'object' && value !== null) {
-          const message = value as Record<string, unknown>;
+          const frame = value as Record<string, unknown>;
+          const message =
+            frame.kind === 'core-write-reply' ? (frame.reply as Record<string, unknown>) : frame;
           const request = observation.requests.find(
             (row) => row.worker === this && row.message.id === message.id
           );

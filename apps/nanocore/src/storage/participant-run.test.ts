@@ -7,31 +7,18 @@ import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
 import { expect, it, onTestFinished } from 'vitest';
-
-import {
-  createWorkerStorageBinding,
-  reserveWorkerStorageAttachment,
-} from '../runtime/worker-storage-binding-records.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
-import {
-  allocateSandboxInTransaction,
-  settleAllocatedSandboxInTransaction,
-} from './sandbox-allocation-native.js';
-import {
-  bindIdleParticipantInTransaction,
-  closeSandboxParticipantInTransaction,
-  joinSandboxParticipantInTransaction,
-  settleParticipantRun,
-} from './sandbox-participant-native.js';
+import type { settleParticipantRun } from './sandbox-participant-native.js';
 
 const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 const now = '2026-11-21T00:00:00.000Z';
@@ -48,6 +35,7 @@ async function allocation(seed: string, maxActiveTurns = 1) {
   applyMigrations(core);
   let admitted = await openAdmittedTestNanoHost(core);
   const owner = {
+    write: sandboxFixture(core),
     setup: (write: (sqlite: Database.Database) => void) => mutateAdmittedTestNanoHost(core, write),
     read: <T>(query: (sqlite: Database.Database) => T) => readAdmittedTestNanoHost(core, query),
     async reopen() {
@@ -81,38 +69,28 @@ async function allocation(seed: string, maxActiveTurns = 1) {
   const provision = (sandboxRuntimeId: string, suffix: string, handles: string[]) => {
     const storageRef = `original-volume${suffix}`;
     const sandboxBindingRef = `original-sandbox-binding${suffix}`;
-    owner.setup((sqlite) => {
-      const facts = {
-        storageRef,
-        workspaceId: 'workspace',
-        runtimeTargetId: target.targetId,
-        deploymentId: target.deploymentId,
-        now,
-        threadId: 'thread',
-        responsibleUserId: 'principal',
-        purpose: 'work' as const,
-        layout: {
-          family: 'fixture',
-          version: '1',
-          uid: 1000,
-          gid: 1000,
-          workingDirectory: '/workspace',
-          platform: { architecture: 'amd64', os: 'linux' },
-          targets: [{ target: '/workspace' }],
-        },
-      };
-      const volume = createWorkerStorageBinding({ sqlite }, facts);
-      reserveWorkerStorageAttachment(
-        { sqlite },
-        {
-          ...facts,
-          sandboxBindingRef,
-          launchId: 'session',
-          expectedRevision: volume.revision,
-          authorizeContributor: () => true,
-        }
-      );
-      allocateSandboxInTransaction(sqlite, {
+    const facts = {
+      storageRef,
+      workspaceId: 'workspace',
+      runtimeTargetId: target.targetId,
+      deploymentId: target.deploymentId,
+      now,
+      threadId: 'thread',
+      responsibleUserId: 'principal',
+      purpose: 'work' as const,
+      layout: {
+        family: 'fixture',
+        version: '1',
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/workspace',
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: [{ target: '/workspace' }],
+      },
+    };
+    owner.write('reserve', {
+      facts,
+      allocation: {
         sandboxRuntimeId,
         sandboxBindingRef,
         runtimeTargetId: target.targetId,
@@ -124,23 +102,10 @@ async function allocation(seed: string, maxActiveTurns = 1) {
         allocDeadlineAt: '2026-11-21T00:05:00.000Z',
         maxActiveTurns,
         timestamp: now,
-      });
+      },
     });
 
-    owner.setup((sqlite) => {
-      settleAllocatedSandboxInTransaction(sqlite, {
-        sandboxBindingRef,
-        originPhysicalEpoch: epoch,
-        outcome: 'ready',
-        timestamp: now,
-      });
-      for (const id of handles)
-        sqlite
-          .prepare(`INSERT INTO harness_instance_records
-      (harness_instance_id,sandbox_runtime_id,harness_binding_ref,harness_compatibility_key,runtime_family,adapter_id,adapter_version,protocol_version,capabilities_json,max_open_sessions,max_active_turns,open_session_count,active_turn_count,lifecycle_state,drain_state,next_sequence,operation_state,created_at,updated_at)
-      VALUES (?,?,?,?,'opencode','opencode','1',1,'{}',2,2,0,0,'open','accepting',1,'idle',?,?)`)
-          .run(id, sandboxRuntimeId, id, id, now, now);
-    });
+    owner.write('installHandles', { sandboxRuntimeId, handles, sandboxBindingRef, epoch, now });
   };
   provision(sandboxRuntimeId, '', ['one', 'two']);
   return { owner, sandboxRuntimeId, provision };
@@ -179,8 +144,7 @@ it.each(['claimed', 'closing'])(
   'rejects a second resident for the same Thread while its first participant is %s',
   async (state) => {
     const f = await allocation('same-thread-' + state, 2);
-    const join = (id: string) =>
-      f.owner.setup((sqlite) => joinSandboxParticipantInTransaction(sqlite, spec(f, id)));
+    const join = (id: string) => f.owner.write('join', spec(f, id));
     join('one');
     join('one');
     if (state === 'closing')
@@ -201,7 +165,7 @@ it.each(['claimed', 'closing'])(
 it('charges only a successful start, preserves a dirty or interrupted run and cannot release its successor on replay', async () => {
   const f = await allocation('run');
   const first = spec(f, 'one');
-  f.owner.setup((sqlite) => joinSandboxParticipantInTransaction(sqlite, first));
+  f.owner.write('join', first);
   const inspect = () =>
     f.owner.read((sqlite) =>
       sqlite
@@ -216,29 +180,23 @@ it('charges only a successful start, preserves a dirty or interrupted run and ca
     sequence: number,
     result: Extract<Parameters<typeof settleParticipantRun>[1], { harnessId: string }>['result']
   ) =>
-    f.owner.setup((sqlite) =>
-      sqlite.transaction(() =>
-        settleParticipantRun(sqlite, {
-          incarnationId: f.sandboxRuntimeId,
-          timestamp: settleAt,
-          originalKey: 'p3-' + sequence,
-          harnessId: 'one',
-          handleId: 'one',
-          sequence,
-          result,
-        })
-      )()
-    );
+    f.owner.write('settleRun', {
+      incarnationId: f.sandboxRuntimeId,
+      timestamp: settleAt,
+      originalKey: 'p3-' + sequence,
+      harnessId: 'one',
+      handleId: 'one',
+      sequence,
+      result,
+    });
   const rebind = () =>
-    f.owner.setup((sqlite) =>
-      bindIdleParticipantInTransaction(sqlite, {
-        ...first,
-        turnId: 'next',
-        attemptId: 'second',
-        runOccurrenceId: 'second',
-        harnessSequence: 6,
-      })
-    );
+    f.owner.write('bind', {
+      ...first,
+      turnId: 'next',
+      attemptId: 'second',
+      runOccurrenceId: 'second',
+      harnessSequence: 6,
+    });
   expect(inspect()).toEqual(idle);
   expect(() =>
     settle(2, { operation: 'turn.start', turnId: first.turnId, attemptId: 'foreign' })
@@ -381,12 +339,8 @@ it('P2: concurrent JOINs on independent available Sandboxes consume one launch o
   expect.soft(after.revisions - before.revisions).toBe(1);
   // Lost reply: replay at capacity is still readable, but not with a changed spec.
   await f.owner.reopen();
-  f.owner.setup((db) => joinSandboxParticipantInTransaction(db, winner));
-  expect(() =>
-    f.owner.setup((db) =>
-      joinSandboxParticipantInTransaction(db, { ...winner, launchSpecDigest: 'changed' })
-    )
-  ).toThrow();
+  f.owner.write('join', winner);
+  expect(() => f.owner.write('join', { ...winner, launchSpecDigest: 'changed' })).toThrow();
   expect(claims(f)).toEqual(after);
   expect(results.filter((x) => x === 'claimed')).toHaveLength(1);
   expect(
@@ -397,7 +351,7 @@ it('P2: concurrent JOINs on independent available Sandboxes consume one launch o
         .get(`participant-launch:${winner.launchId}`)
     )
   ).toBe(`participant-launch:${winner.launchId}`);
-  f.owner.setup((db) => joinSandboxParticipantInTransaction(db, { ...loser, launchId: 'unused' }));
+  f.owner.write('join', { ...loser, launchId: 'unused' });
   expect(claims(f).members).toHaveLength(2);
 });
 
@@ -406,11 +360,9 @@ it.each(['same', 'different', 'removed'] as const)(
   async (mode) => {
     const f = await allocation(`disposed-${mode}`);
     const first = spec(f, 'one');
-    const join = (input: typeof first) =>
-      f.owner.setup((db) => joinSandboxParticipantInTransaction(db, input));
+    const join = (input: typeof first) => f.owner.write('join', input);
     join(first);
-    for (const phase of ['begin', 'dispose'] as const)
-      f.owner.setup((db) => closeSandboxParticipantInTransaction(db, { ...first, phase }));
+    for (const phase of ['begin', 'dispose'] as const) f.owner.write('close', { ...first, phase });
     expect(claims(f).members).toMatchObject([{ state: 'disposed' }]);
     if (mode === 'removed')
       f.owner.setup((db) => {

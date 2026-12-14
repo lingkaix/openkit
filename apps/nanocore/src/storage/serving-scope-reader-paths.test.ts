@@ -45,10 +45,10 @@ import {
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { registerWorkerMcpRoutes } from '../worker-mcp-routes.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
-import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openWorkspaceReadDb, serverStoragePath } from './db.js';
 import { coreDbPath, workspaceDbPath } from './fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { readControlWorkObservations, readWorkObservations } from './work-observations.js';
 
 const observation = vi.hoisted(() => ({

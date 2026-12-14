@@ -201,8 +201,7 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
       read: owner.read,
       write: owner.writeStorageAttachment,
       authorizeContributor,
-      isCurrentAttempt: () =>
-        requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
+      expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
     }
   );
   const workSlot = (pkg.extensions.openkit as { workerStorage: { workSlotRef: string } })

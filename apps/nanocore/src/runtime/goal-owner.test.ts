@@ -24,13 +24,7 @@ import {
 } from '../storage/lifecycle-commit-p03.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import { joinSandboxParticipantInTransaction } from '../storage/sandbox-participant-native.js';
 import {
-  beginSandboxStopInTransaction,
-  completeSandboxStopAtomicInTransaction,
-} from '../storage/sandbox-stop-atomic.js';
-import {
-  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
   readStoppedTestNanoHost,
@@ -40,6 +34,7 @@ import { createApp } from '../test-support/app.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { testGoalDomainProposal } from '../test-support/goal-domain.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import {
   createTestHarnessOnReadySandbox,
   testVolumeAllocation,
@@ -774,34 +769,32 @@ describe('Proposed Plan eligibility', () => {
       threadId: f.task.threadId,
       timestamp: at(),
     });
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-      joinSandboxParticipantInTransaction(sqlite, {
-        participantId,
-        workspaceId: f.scope.workspaceId,
-        dbGeneration,
-        sandboxRuntimeId,
-        launchId: f.agent.id,
-        agentId: f.agent.agentId,
-        threadId: f.task.threadId,
-        turnId: f.turn.id,
-        runOccurrenceId: testEntityId('attempt', 'goal-task-cancel'),
-        taskId: f.task.threadId,
-        goalId: f.scope.goalId,
-        principalId: f.human.actor.userId,
-        role: 'worker',
-        sharingGroup: 'private-task',
-        exposureDigest: 'c'.repeat(64),
-        exposureVersion: '1',
-        physicalGroupId: 'task-cancel-group',
-        originalLaunchRef: 'task-cancel-original',
-        launchSpecDigest: 'd'.repeat(64),
-        originalPlacementRef: sandboxBindingRef,
-        attemptId: testEntityId('attempt', 'goal-task-cancel'),
-        harnessHandleId: 'task-runtime-binding',
-        harnessInstanceId: 'task-harness',
-        harnessSequence: 1,
-        timestamp: at(),
-      });
+    sandboxFixture(coreDb)('join', {
+      participantId,
+      workspaceId: f.scope.workspaceId,
+      dbGeneration,
+      sandboxRuntimeId,
+      launchId: f.agent.id,
+      agentId: f.agent.agentId,
+      threadId: f.task.threadId,
+      turnId: f.turn.id,
+      runOccurrenceId: testEntityId('attempt', 'goal-task-cancel'),
+      taskId: f.task.threadId,
+      goalId: f.scope.goalId,
+      principalId: f.human.actor.userId,
+      role: 'worker',
+      sharingGroup: 'private-task',
+      exposureDigest: 'c'.repeat(64),
+      exposureVersion: '1',
+      physicalGroupId: 'task-cancel-group',
+      originalLaunchRef: 'task-cancel-original',
+      launchSpecDigest: 'd'.repeat(64),
+      originalPlacementRef: sandboxBindingRef,
+      attemptId: testEntityId('attempt', 'goal-task-cancel'),
+      harnessHandleId: 'task-runtime-binding',
+      harnessInstanceId: 'task-harness',
+      harnessSequence: 1,
+      timestamp: at(),
     });
     const memberState = () =>
       readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -814,22 +807,16 @@ describe('Proposed Plan eligibility', () => {
     const receiptDigest = 'f'.repeat(64);
     const originalKey = `participant-close:${participantId}:J2`;
     const beginMemberStop = (stopDeadlineAt?: string) =>
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-        beginSandboxStopInTransaction(sqlite, {
-          sandboxRuntimeId,
-          stopRequestId,
-          ...(stopDeadlineAt ? { stopDeadlineAt } : {}),
-          timestamp: at(),
-        });
+      sandboxFixture(coreDb)('beginStop', {
+        sandboxRuntimeId,
+        stopRequestId,
+        ...(stopDeadlineAt ? { stopDeadlineAt } : {}),
+        timestamp: at(),
       });
     const disposeMember = () =>
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-        beginSandboxStopInTransaction(sqlite, {
-          sandboxRuntimeId,
-          stopRequestId,
-          timestamp: at(),
-        });
-        completeSandboxStopAtomicInTransaction(sqlite, {
+      sandboxFixture(coreDb)('stopMember', {
+        begin: { sandboxRuntimeId, stopRequestId, timestamp: at() },
+        complete: {
           sandboxRuntimeId,
           sandboxBindingRef,
           originPhysicalEpoch: epoch,
@@ -838,7 +825,7 @@ describe('Proposed Plan eligibility', () => {
           stopRequestId,
           receiptDigest,
           timestamp: at(),
-        });
+        },
       });
     const readJ2 = () =>
       readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -1151,11 +1138,9 @@ describe('Proposed Plan eligibility', () => {
       });
       await stopChild(f, 'Stop with one isolated member');
       member.beginMemberStop(timestamp);
-      mutateAdmittedTestNanoHost(member.coreDb, (sqlite) => {
-        markSandboxStopLostInTransaction(sqlite, {
-          sandboxRuntimeId: member.sandboxRuntimeId,
-          timestamp: new Date().toISOString(),
-        });
+      sandboxFixture(member.coreDb)('markLost', {
+        sandboxRuntimeId: member.sandboxRuntimeId,
+        timestamp: new Date().toISOString(),
       });
       if (f.store.getTurnById(f.turn.id).status === 'running') {
         await f.store.completeTurn(f.turn.id, { status: 'completed', completedAt: timestamp });

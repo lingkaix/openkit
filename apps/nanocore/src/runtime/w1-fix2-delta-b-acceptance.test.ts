@@ -170,7 +170,7 @@ async function acquire(f: Fx, objectId = '1'.repeat(64)) {
   const store = await createTestServerWorkStore(f.core);
   const thread = await createTestServerThread(store, f.core, 'U4', 'conversation');
   const turn = await store.createServerTurn(thread.id, 'Original image', actor);
-  const imageExecution = { actor, workId: turn.id, authorize: () => true };
+  const imageExecution = { actor, workId: turn.id };
   const send = () =>
     exchange.admitImageObject({
       objectId,
@@ -272,20 +272,27 @@ it('DB03 B-P2 B-P3 S5 withdrawing B cannot cancel the exposed step of A', async 
   expect(a.steps()).toMatchObject([{ state: 'intent' }]);
 });
 
-it('DB04 B-P3 W4 abort inside bridge.close authorization prevents the withdrawal', async () => {
+it('DB04 B-P3 W4 abort at bridge.close readback prevents the withdrawal', async () => {
   const f = await open();
   await f.exchange.admitSandboxObject({ spec: makeSandboxSpec(sandbox, '2'.repeat(64)) });
   const caller = new AbortController();
   const before = f.object(sandbox);
   expect(before?.want).toBe('run');
+  const reader = f.storage.v2!.client.reader;
+  const read = reader.readSnapshot.bind(reader);
+  const hook = vi.spyOn(reader, 'readSnapshot').mockImplementationOnce(async (request, signal) => {
+    const value = await read(request, signal);
+    caller.abort();
+    return value;
+  });
   const result = await observe(
     f.exchange.closeSandboxBridge({
       incarnationId: sandbox,
       sandboxId: sandbox,
       signal: caller.signal,
-      authorize: () => caller.abort(),
     })
-  );
+  ).finally(() => hook.mockRestore());
+  expect(caller.signal.aborted).toBe(true);
   expect(result.ok).toBe(false);
   expect(f.object(sandbox)).toEqual(before);
 });
@@ -662,8 +669,22 @@ it('DB17 B-P4 same original advance and same input replay without the live conne
       .filter((m) => m.operation === 'core-journal');
     expect(post!.expectedTenure).toMatchObject({ targetId, physicalEpoch });
     const input = ControlCoreJournalInputSchema.parse(post!.command.input);
+    const context = post!.command.context;
+    if (
+      !context ||
+      typeof context !== 'object' ||
+      !('observedAt' in context) ||
+      typeof context.observedAt !== 'string'
+    )
+      throw new Error('Missing original observation time');
+    const { observedAt } = context;
     const replay = (tenure: NonNullable<typeof post>['expectedTenure']) =>
-      publishCoreJournal(f.core, input, { originalKey: post!.originalKey, expectedTenure: tenure });
+      publishCoreJournal(
+        f.core,
+        input,
+        { originalKey: post!.originalKey, expectedTenure: tenure },
+        { observedAt }
+      );
     await replay(post!.expectedTenure);
     const before = f.object(sandbox);
     const again = await observe(replay(null));
@@ -907,7 +928,6 @@ it('DB24 B-P3 S5 allocation cannot create Run from a caller Epoch with no Native
           kind: 'admit-sandbox-allocation',
           targetId,
           spec,
-          observedAt: new Date().toISOString(),
         },
       },
       { originalKey: { kind: 'host-desired-object', scope: targetId, key: sandboxId } }

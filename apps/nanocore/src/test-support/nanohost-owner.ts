@@ -25,6 +25,7 @@ import {
   type NanoHostRuntimeTargetTransition,
   readNanoHostEpochInvalidation,
 } from '../storage/nanohost-epoch-invalidation-native.js';
+import { prepareNanoHostRuntimeTargetTransition } from '../storage/nanohost-epoch-transition-prep.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from '../storage/nanohost-port.js';
 import {
   type AdmittedNanoHostTransportStorage,
@@ -94,7 +95,7 @@ export function openNanoHostTestOwner(): NanoHostFixtureOwner {
     const { parentPort, workerData } = require('node:worker_threads');
     (async () => {
       const Database = require(workerData.sqlite);
-      const [epoch, transport, harness, harnessCodecs] = await Promise.all(workerData.modules.map(name => import(name)));
+      const [epoch, transport, harness, harnessCodecs,receipts] = await Promise.all(workerData.modules.map(name => import(name)));
       const open = () => {
         const sqlite = new Database(workerData.path, { fileMustExist: true });
         sqlite.pragma('foreign_keys = ON');
@@ -114,7 +115,7 @@ export function openNanoHostTestOwner(): NanoHostFixtureOwner {
                 case 'begin': return epoch.beginNanoHostEpochRetirement(sqlite, command.input);
                 case 'stage': return epoch.stageNanoHostEpochInvalidation(sqlite, command.input);
                 case 'settle': return epoch.settleNanoHostEpochInvalidation(sqlite, command.input);
-                case 'target': return epoch.applyNanoHostRuntimeTargetMutation(sqlite, command.input);
+                case 'target': return epoch.applyNanoHostRuntimeTargetMutation(sqlite, command.input,receipts.CONTROL_RECEIPT_WRITERS);
                 case 'transport': return transport.applyNanoHostTransportMutation(sqlite, command.input);
                 case 'harness': return harness.applyControlHarnessLifecycle(
                   { sqlite }, harnessCodecs.ControlHarnessLifecycleInputSchema.nanoHostLocal.parse(command.input)
@@ -141,6 +142,7 @@ export function openNanoHostTestOwner(): NanoHostFixtureOwner {
           new URL('../../dist/auth/nanohost-transport-native.js', import.meta.url).href,
           new URL('../../dist/storage/harness-lifecycle-native.js', import.meta.url).href,
           new URL('../../dist/storage/harness-lifecycle-codecs.js', import.meta.url).href,
+          new URL('../../dist/storage/receipt-table-writes.js', import.meta.url).href,
         ],
       },
     }
@@ -267,6 +269,8 @@ export function openNanoHostTestOwner(): NanoHostFixtureOwner {
       harnessLifecycle: async (input) => {
         await submit<null>({ kind: 'harness', input });
       },
+      prepareRuntimeTarget: async (input, occurrenceId) =>
+        ready(prepareNanoHostRuntimeTargetTransition(reader, input, occurrenceId)),
       transitionRuntimeTarget: (authority, original) =>
         transitionNanoHostRuntimeTarget(epoch, authority, original),
     },

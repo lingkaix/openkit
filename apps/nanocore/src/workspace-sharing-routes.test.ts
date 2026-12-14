@@ -27,13 +27,13 @@ import { PUBLIC_OPERATION_ACCESS } from './auth/operation-access.js';
 import { FsStore, quickChatWorkspaceIdForUser } from './lib/store.js';
 import { getRegisteredAppApiOperationIds } from './openapi.js';
 import { registerOperationJsonRoutes } from './operation-json-routes.js';
-import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
 import { openCoreDb, openWorkspaceReadDb, workspaceDbPath } from './storage/db.js';
+import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
 import { applyMigrations } from './storage/migrate.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import type { MembershipMainRequest } from './test-support/membership-main-peer.js';

@@ -14,9 +14,9 @@ import { FsStore } from '../lib/store.js';
 import { classifyDirectTaskCheckpointAfterSchedulerRecovery } from '../mode-entry-routes.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openAdmittedWorkspaceReadDb, openCoreDb, openWorkspaceDb } from '../storage/db.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { appendRecoveredTurnObservation } from '../storage/work-observation-recovery.js';
@@ -939,8 +939,7 @@ async function _stoppedAnchoredWorker(
           restoreClaimedCleanupResult: runtime.restoreClaimedCleanupResult,
           inspectIdleCleanup: (identity) =>
             runtime.executionReconciler.inspectIdleCleanup(identity),
-          commitPhysicalTransition: (transition, authorize) =>
-            owner.classifyRecovery(transition, authorize ? { authorize } : undefined),
+          commitPhysicalTransition: owner.classifyRecovery,
           commitOrphanAudit: owner.commitOrphanAudit,
           commitOrphanRetirement: (retirement, audit) =>
             owner.classifyRecovery({ ...retirement, audit }),

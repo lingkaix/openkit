@@ -16,6 +16,7 @@ import * as observations from './storage/nanohost-observation.js';
 import { vaultFixtureFile } from './storage/test-support/vault-owner-files.js';
 import { importWorkspaceVaultGrants } from './storage/test-support/vault-retained-fixtures.js';
 import { admitTestMcpApproval } from './test-support/mcp-tool-policy.js';
+import { sandboxFixture } from './test-support/sandbox-fixture.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from './test-support/stock-nanohost-peer.js';
 
@@ -148,10 +149,7 @@ import {
   openNanoHostHarnessHandle,
   readNanoHostThreadHandleLaunch,
 } from './runtime/nanohost-harness.js';
-import {
-  createNanoHostSessionDispatch,
-  type NanoHostSessionEffectRequest,
-} from './runtime/nanohost-session-dispatch.js';
+import { createNanoHostSessionDispatch } from './runtime/nanohost-session-dispatch.js';
 import { projectApprovalEffect } from './runtime/pending-request-disclosure.js';
 import {
   raiseRecordedPendingRequest,
@@ -185,9 +183,9 @@ import { SecurityTriggerStore } from './security/trigger.js';
 import { lightAppDbPath } from './storage/app-db.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import * as canonicalWrites from './storage/canonical-write-capacity.js';
-import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
 import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from './storage/db.js';
 import { workspaceDbPath } from './storage/fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
 import { acceptedOccurrence } from './storage/recurring-records.js';
@@ -208,7 +206,7 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { createMcpHttpStub } from './test-support/mcp-http-stub.js';
-import { joinTestHarnessRun } from './test-support/nanohost-harness.js';
+import { testHarnessJoin } from './test-support/nanohost-harness.js';
 import { testNanoHostReadiness } from './test-support/nanohost-readiness.js';
 import {
   admitTestNativeEnvironmentForRoot,
@@ -2567,27 +2565,26 @@ describe('worker MCP routes', () => {
               writeFileSync(path, sqlite.serialize(), { flag: 'wx' });
               const snapshot = new Database(path, { fileMustExist: true });
               try {
-                return snapshot.transaction(() => {
-                  for (const [index, turnId] of peersByIndex) {
-                    const binding = bindingInputs[index]!;
-                    const sandboxRuntimeId = snapshot
-                      .prepare(
-                        'SELECT sandbox_runtime_id FROM harness_instance_records WHERE harness_instance_id=?'
-                      )
-                      .pluck()
-                      .get(binding.harnessInstanceId) as string;
-                    joinTestHarnessRun(snapshot, {
-                      ...binding,
-                      turnId,
-                      sandboxRuntimeId,
-                      attemptId: testEntityId('attempt', binding.launchId),
-                      agentId: 'agent_codex_host',
-                      harnessSequence: 1,
-                      originalLaunchRef: binding.launchId,
-                    });
-                  }
-                  return query(snapshot);
-                })();
+                const claims = Array.from(peersByIndex, ([index, turnId]) => {
+                  const binding = bindingInputs[index]!;
+                  const sandboxRuntimeId = snapshot
+                    .prepare(
+                      'SELECT sandbox_runtime_id FROM harness_instance_records WHERE harness_instance_id=?'
+                    )
+                    .pluck()
+                    .get(binding.harnessInstanceId) as string;
+                  return testHarnessJoin({
+                    ...binding,
+                    turnId,
+                    sandboxRuntimeId,
+                    attemptId: testEntityId('attempt', binding.launchId),
+                    agentId: 'agent_codex_host',
+                    harnessSequence: 1,
+                    originalLaunchRef: binding.launchId,
+                  });
+                });
+                sandboxFixture(path)('peers', claims);
+                return snapshot.transaction(() => query(snapshot))();
               } finally {
                 snapshot.close();
                 rmSync(path);

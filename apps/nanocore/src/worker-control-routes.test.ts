@@ -54,7 +54,6 @@ import {
   createSchedulerAdmissionEntry,
   requireSchedulerAdmissionEntry,
 } from './scheduler-records.js';
-import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -65,6 +64,7 @@ import {
 } from './storage/control-store-worker-protocol.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from './storage/db.js';
 import { coreDbPath } from './storage/fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { readNanoHostRecoveryLease } from './storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from './storage/nanohost-submitted-lease.js';

@@ -16,10 +16,7 @@ import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.j
 import { testEntityId } from '../test-support/entity-ids.js';
 import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { lightAppDbPath, lightAppRoot, openAppDbReadOnly, openExistingAppDb } from './app-db.js';
-import {
-  closeWorkspaceProductReadHandles,
-  openControlStoreProductReadHandle,
-} from './control-store-product-records.js';
+import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
@@ -38,6 +35,7 @@ import {
   openWorkspaceReadDb,
 } from './db.js';
 import { coreDbPath, userDbPath, workspaceDbPath } from './fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import {
   applyNativeScopeMigrations,
   hasPendingAppMigrations,

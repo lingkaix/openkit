@@ -68,6 +68,7 @@ import {
   hasQueuedNanoHostHarnessOperation,
   prepareNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness-records.js';
+import { admitCoreScheduler } from '../runtime/scheduler-admission-operations.js';
 import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
@@ -99,10 +100,8 @@ import {
 import { requireChannelStorage } from './communication-inbound.js';
 import { communicationOwner } from './communication-owner.js';
 import type { ControlKernelStore } from './control-kernel-port.js';
-import { admitCoreScheduler } from './control-store-admission.js';
 import { WorkspaceQueueInputRefSchema } from './control-store-admission-codecs.js';
 import { commandInputHash, frameControlScalarText } from './control-store-input.js';
-import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -134,6 +133,7 @@ import {
   userDbPath,
   workspaceDbPath,
 } from './fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { applyMigrations, applyScopedMigrations, hasPendingUserMigrations } from './migrate.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import {
@@ -165,6 +165,7 @@ import type { ServerCallAdmission, ServerWorkIntent } from './server-work-port.j
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
 import { storageReceipt, storageRequestId } from './storage-owner.js';
 import { advanceThreadReadReceipt, readThreadReadReceipt } from './thread-read-receipts.js';
+import type { ControlVaultMainInputMap } from './vault-native-codecs.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 /** These roots have no independently admitted file publishers outside their native fixture. */
@@ -1703,36 +1704,44 @@ describe('admitted NanoHost owner worker', () => {
     nativeHandles.push(core);
     const runtimeBinding = 'original-runtime-binding';
     const now = nanoHostTarget.observedAt;
+    const observation = {
+      context: {
+        workspaceId: DEMO_WORKSPACE_ID,
+        threadId: DEMO_THREAD_ID,
+        launchId: allocateEntityId('launch'),
+        harnessHandleId: runtimeBinding,
+        packageSnapshotId: 'original-package',
+        turnId: allocateEntityId('tu'),
+        leaseId: allocateEntityId('attempt'),
+        turnSequence: 0,
+        runtimeTargetId: nanoHostTarget.targetId,
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+        connectionGeneration: 1,
+      },
+      referenceId: allocateEntityId('vault'),
+      grantId: 'original-grant',
+      planId: 'original-plan',
+      receiptId: 'original-receipt',
+      materialGeneration: 1,
+      accountId: 'original-test-account',
+      now,
+      observations: {
+        state: 'unknown',
+        windows: [],
+        source: 'native-read',
+        observedAt: now,
+        bindingId: runtimeBinding,
+        materialGeneration: 1,
+      },
+    } satisfies ControlVaultMainInputMap['reference-login-observe'];
+    await expect(
+      f.writer.vault(core, 'reference-login-observe', observation)
+    ).rejects.toMatchObject({ code: 'owner-recovery-required', commit: 'not-committed' });
     await expect(
       f.writer.vault(core, 'reference-login-observe', {
-        context: {
-          workspaceId: DEMO_WORKSPACE_ID,
-          threadId: DEMO_THREAD_ID,
-          launchId: allocateEntityId('launch'),
-          harnessHandleId: runtimeBinding,
-          packageSnapshotId: 'original-package',
-          turnId: allocateEntityId('tu'),
-          leaseId: allocateEntityId('attempt'),
-          turnSequence: 0,
-          runtimeTargetId: nanoHostTarget.targetId,
-          physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
-          connectionGeneration: 1,
-        },
-        referenceId: allocateEntityId('vault'),
-        grantId: 'original-grant',
-        planId: 'original-plan',
-        receiptId: 'original-receipt',
-        materialGeneration: 1,
-        accountId: 'original-test-account',
+        ...observation,
+        // @ts-expect-error The public Vault input accepts only the observed ISO clock value.
         now: () => now,
-        observations: {
-          state: 'unknown',
-          windows: [],
-          source: 'native-read',
-          observedAt: now,
-          bindingId: runtimeBinding,
-          materialGeneration: 1,
-        },
       })
     ).rejects.toMatchObject({ code: 'invalid-request', commit: 'not-committed' });
   });
@@ -1972,12 +1981,30 @@ describe('admitted NanoHost owner worker', () => {
             when,
             1
           );
-          const guard = vi.fn(() => true);
+          const post = vi.fn();
+          const stop = observeCoreWriteEntry((event) => {
+            if (
+              event.kind === 'post' &&
+              event.operation === 'nanohost-owner' &&
+              event.databaseKey === f.database
+            )
+              post();
+          });
+          onTestFinished(stop);
           Atomics.store(f.gate, 1, 0);
           Atomics.store(f.gate, 0, 0);
           const reserving = f.owner.writeStorageAttachment(
             { ...attachment, authorizedContributorRefs: [contributor.contributorRef] },
-            { attemptId: attempt.attemptId, verifyBeforePost: guard }
+            {
+              attemptId: attempt.attemptId,
+              precondition: {
+                expectedAttemptLaunchId: launchId,
+                expectedAttemptBindingRef: sandboxBindingRef,
+                expectedAttemptInputRef: packageSnapshotId,
+                expectedAttemptBackendId: 'nanohost',
+                expectedPriorRevision: null,
+              },
+            }
           );
           try {
             await Promise.race([waitForHold(f.gate), reserving]);
@@ -1999,7 +2026,8 @@ describe('admitted NanoHost owner worker', () => {
             state: 'attached',
             currentSandboxBindingRef: sandboxBindingRef,
           });
-          expect(guard).toHaveBeenCalledTimes(1);
+          stop();
+          expect(post).toHaveBeenCalledTimes(1);
           await expect(
             f.writer.backendSession(f.coreKey, {
               kind: 'transition',

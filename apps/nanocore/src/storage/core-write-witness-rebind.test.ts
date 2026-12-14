@@ -23,15 +23,16 @@ import {
 } from '../runtime/execution-journal.js';
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
 import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
+import { restoreNanoHostSandboxAdmissionIfSafe } from '../runtime/nanohost-harness.js';
 import { drainNanoHostSandboxAdmission } from '../runtime/nanohost-harness-records.js';
-import {
-  readNanoHostCreatorForSession,
-  recordWorkerBackendSessionMaterializing,
-} from '../runtime/worker-backend-session-records.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
-import { mutateAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  mutateAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { retainPreparedTestNanoHostSubmission } from '../test-support/nanohost-worker-lease.js';
+import { seedSandbox } from '../test-support/sandbox-setup.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { commandInputHash } from './control-store-input.js';
@@ -45,11 +46,7 @@ import {
 } from './core-write-witness-host.fixture.js';
 import { arm, observe, within } from './core-write-witness-journal.fixture.js';
 import { transport } from './core-write-witness-transport.fixture.js';
-import { readWorkspaceLifecycle } from './db.js';
-import {
-  allocateSandboxInTransaction,
-  settleAllocatedSandboxInTransaction,
-} from './sandbox-allocation-native.js';
+import { readWorkspaceLifecycle, serverStoragePath } from './db.js';
 
 // A retained delete is meaningful only if the exact same request can withdraw the original resident.
 // Exercise both orderings through the real Core idle-intent transaction, not a later object upsert.
@@ -117,28 +114,25 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
     maxActiveTurns: 1,
     timestamp,
   };
-  const creator = mutateAdmittedTestNanoHost(core, (sqlite) => {
-    const owner = { sqlite };
-    const anchor = recordWorkerBackendSessionMaterializing(
-      core,
-      {
-        identity,
-        backendVersion: 'test',
-        backendLineage: { kind: 'reference', imageRef: imageDigest },
-        lineage,
-        sandboxBindingRef,
-        originalReservation: {
-          dbGeneration,
-          incarnationId: sandboxId,
-          sandboxId,
-          attachment: { kind: 'compute-only' },
-        },
+  const nativePath = serverStoragePath(core.dataRoot, 'nanohost');
+  const creator = await seedSandbox(nativePath, {
+    kind: 'resident',
+    dataRoot: core.dataRoot,
+    attemptId,
+    allocation,
+    session: {
+      identity,
+      backendVersion: 'test',
+      backendLineage: { kind: 'reference', imageRef: imageDigest },
+      lineage,
+      sandboxBindingRef,
+      originalReservation: {
+        dbGeneration,
+        incarnationId: sandboxId,
+        sandboxId,
+        attachment: { kind: 'compute-only' },
       },
-      { owner, attempt: requireSchedulerExecutionAttempt(core, attemptId) }
-    );
-    allocateSandboxInTransaction(sqlite, allocation);
-    settleAllocatedSandboxInTransaction(sqlite, { ...allocation, outcome: 'ready' });
-    return readNanoHostCreatorForSession(owner, anchor);
+    },
   });
   if (!creator) throw new Error('The original Sandbox creator was not retained.');
   const operation = 'sandbox.delete';
@@ -293,31 +287,60 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
     sandboxBindingRef,
     sandboxId,
   };
-  function rebind() {
+  const currentDrain = () =>
+    readAdmittedTestNanoHost(
+      core,
+      (sqlite) =>
+        sqlite
+          .prepare(
+            'SELECT drain_state AS drain, updated_at AS claimedAt FROM sandbox_runtime_records WHERE sandbox_runtime_id=? AND sandbox_binding_ref=?'
+          )
+          .get(sandboxId, sandboxBindingRef) as { drain: string; claimedAt: string }
+    );
+  async function restoreAdmission() {
+    const before = currentDrain();
+    expect(before.drain).toBe('draining');
+    await restoreNanoHostSandboxAdmissionIfSafe(
+      core,
+      { sandboxRuntimeId: sandboxId },
+      {
+        write: f.storage.owner.writeIdleHarnessDrain,
+        authority: {
+          target: {
+            targetId,
+            identityId: targetId,
+            deploymentId,
+            connectionGeneration: 1,
+            physicalEpoch,
+          },
+          rollback: { sandboxBindingRef, claimedAt: before.claimedAt },
+        },
+      }
+    );
+    expect(currentDrain().drain).toBe('accepting');
+  }
+  async function rebind() {
     const successor = allocateEntityId('sbxi');
-    mutateAdmittedTestNanoHost(core, (sqlite) => {
-      // Inject one competing placement commit after valid setup. Do not modify Core or A's desired row.
-      const changed = sqlite
-        .prepare(
-          'UPDATE sandbox_runtime_records SET sandbox_binding_ref = ? WHERE sandbox_binding_ref = ? AND sandbox_runtime_id = ?'
-        )
-        .run(`retired-${sandboxId}`, sandboxBindingRef, sandboxId);
-      expect(changed.changes).toBe(1);
-      allocateSandboxInTransaction(sqlite, {
+    await seedSandbox(nativePath, {
+      kind: 'rebind',
+      predecessor: sandboxId,
+      allocation: {
         ...allocation,
         sandboxRuntimeId: successor,
         sandboxIntegrationBindingRef: `integration-${successor}`,
         createRequestId: 'b'.repeat(64),
-      });
-      expect(
+      },
+    });
+    expect(
+      readAdmittedTestNanoHost(core, (sqlite) =>
         sqlite
           .prepare(
             'SELECT sandbox_runtime_id FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
           )
           .pluck()
           .get(sandboxBindingRef)
-      ).toBe(successor);
-    });
+      )
+    ).toBe(successor);
   }
   const decision = () =>
     core.sqlite
@@ -335,6 +358,7 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
     ...f,
     command,
     rebind,
+    restoreAdmission,
     decision,
     sandboxId,
     original,
@@ -431,7 +455,7 @@ it('X2 D1-W3 private scope and result cannot overtake their ordinary-port idle i
 it('X8 W11 rebind before the idle-intent decision refuses withdrawal and leaves A running through Sync', async () => {
   const f = await idleResident();
   // This control fixes the order before dispatch. The next witness races a posted command.
-  f.rebind();
+  await f.rebind();
   await expect(publishCoreJournal(f.core, f.command)).rejects.toThrow(
     /idle cleanup resident is stale/i
   );
@@ -455,7 +479,7 @@ it('X8 W11 rebind at the worker withdraw decision cannot add a receipt obligatio
     await within(pause.reached);
     expect(f.decision()).toBeUndefined();
     expect(f.object(f.sandboxId)).toEqual(f.original);
-    f.rebind();
+    await f.rebind();
   } finally {
     pause.release();
     pause.disarm();
@@ -474,7 +498,20 @@ it('X8 W11 withdrawal committed before rebind retains the original idle delete r
   expect(f.decision()).toBeDefined();
   const expected = { want: 'absent', settlementMeta: { idleDeleteReceiptRequired: true } };
   expect(f.object(f.sandboxId)).toMatchObject(expected);
-  f.rebind();
+  await f.rebind();
   await f.exchange.exchange(f.connection, inventory());
   expect(f.object(f.sandboxId)).toMatchObject(expected);
+});
+
+it('X8 W11 real Native drain restoration before public idle intent refuses withdrawal without a pause', async () => {
+  const f = await idleResident();
+  await f.restoreAdmission();
+  await expect(publishCoreJournal(f.core, f.command)).rejects.toThrow(
+    /idle cleanup resident is stale/i
+  );
+  expect(f.decision()).toBeUndefined();
+  expect(f.object(f.sandboxId)).toEqual(f.original);
+  await f.exchange.exchange(f.connection, inventory());
+  expect(f.object(f.sandboxId)?.want).toBe('run');
+  expect(f.object(f.sandboxId)?.settlementMeta?.idleDeleteReceiptRequired).not.toBe(true);
 });

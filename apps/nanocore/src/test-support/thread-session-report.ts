@@ -1,12 +1,8 @@
 import type { FsStore } from '../lib/store.js';
 import { openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
-import {
-  admitTurnWithThreadBindingInTransaction,
-  recordSandboxTurnSessionReport,
-  transitionTurnLifecycleInTransaction,
-} from '../storage/work-lifecycle-native.js';
 import { readQueuedSandboxTurn } from '../storage/work-turn-admission-read.js';
 import { testEntityId } from './entity-ids.js';
+import { sandboxFixture } from './sandbox-fixture.js';
 
 /** Exercises the real T1 and conditional report owners after a synthetic Native reservation. */
 export function admitTestThreadRun(
@@ -42,7 +38,7 @@ export function admitTestThreadRun(
     kind: 'join' as const,
   };
   const session = launch;
-  const admitted = admitTurnWithThreadBindingInTransaction(db.sqlite, {
+  const admitted = sandboxFixture(db.sqlite.name)('admitTurn', {
     ...reservation,
     launch: {
       launchId: launchId,
@@ -58,7 +54,7 @@ export function admitTestThreadRun(
   });
   return {
     report(digest: string) {
-      recordSandboxTurnSessionReport(db.sqlite, {
+      sandboxFixture(db.sqlite.name)('reportSession', {
         reservation,
         participantId: 'member',
         sessionRef: `sha256:${digest}`,
@@ -67,7 +63,7 @@ export function admitTestThreadRun(
       });
     },
     finish() {
-      transitionTurnLifecycleInTransaction(db.sqlite, {
+      sandboxFixture(db.sqlite.name)('finishTurn', {
         threadId,
         turnId,
         edgeId: 'T9',
@@ -91,18 +87,16 @@ export function admitTestWorkerTurn(
     throw new Error('Worker launch requires a persisted Workspace Turn.');
   const db = openWorkspaceDb(root, turn.owner.workspaceId);
   try {
-    const run = db.sqlite.transaction(() =>
-      admitTestThreadRun(db, turn.threadId, turn.id, launchId, {
-        harnessKind: options.harnessKind ?? 'opencode',
-        attemptId: options.attemptId ?? testEntityId('attempt', turn.id),
-        environmentPackageSnapshotId: options.environmentPackageSnapshotId ?? `aepsnap_${turn.id}`,
-        retainedStorage: options.retainedStorage ?? {
-          storageRef: testEntityId('wst', turn.id),
-          workSlotRef: 'fixture',
-          attachmentGeneration: 1,
-        },
-      })
-    )();
+    const run = admitTestThreadRun(db, turn.threadId, turn.id, launchId, {
+      harnessKind: options.harnessKind ?? 'opencode',
+      attemptId: options.attemptId ?? testEntityId('attempt', turn.id),
+      environmentPackageSnapshotId: options.environmentPackageSnapshotId ?? `aepsnap_${turn.id}`,
+      retainedStorage: options.retainedStorage ?? {
+        storageRef: testEntityId('wst', turn.id),
+        workSlotRef: 'fixture',
+        attachmentGeneration: 1,
+      },
+    });
     if (options.reportDigest) run.report(options.reportDigest);
   } finally {
     db.sqlite.close();

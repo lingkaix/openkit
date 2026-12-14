@@ -48,13 +48,14 @@ import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
-import { closeWorkspaceProductReadHandles, readProduct } from './control-store-product-records.js';
+import { readProduct } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
 import { coreDbPath } from './fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import type { RuntimePolicyPublicationResult } from './runtime-policy-publication.js';
 import type { ControlVaultMainInputMap } from './vault-native-codecs.js';
 

@@ -336,6 +336,7 @@ describe('native no-Turn epoch fence', () => {
             settleNanoHostEpochInvalidation, stageNanoHostEpochInvalidation,
             verifyNanoHostRetiringPlacement, verifyNanoHostStagedEpochInvalidation,
           } = await import(workerData.fenceModule);
+          const {CONTROL_RECEIPT_WRITERS}=await import(new URL('./receipt-table-writes.js',workerData.fenceModule));
           const { sha256CanonicalJson } = await import(workerData.digestModule);
           const { transitionNanoHostRuntimeTarget, vaultEpochFenceOccurrence, readNanoHostPhysicalEpochHistory } = await import(workerData.relayModule);
           const { storageRequestId } = await import(workerData.ownerModule);
@@ -355,7 +356,7 @@ describe('native no-Turn epoch fence', () => {
           const capture = (input, id = 'fixture-' + (++occurrence)) =>
             observe(reader => prepareNanoHostRuntimeTargetTransition(reader, input, id));
           const mutate = (original, writer = db) =>
-            write(() => applyNanoHostRuntimeTargetMutation(writer, original), writer);
+            write(() => applyNanoHostRuntimeTargetMutation(writer, original, CONTROL_RECEIPT_WRITERS), writer);
           const begin = (value = placement, writer = db) =>
             write(() => beginNanoHostEpochRetirement(writer, value), writer);
           const stage = (value = intent, writer = db) =>
@@ -605,7 +606,7 @@ describe('native no-Turn epoch fence', () => {
               const first = close(8);
               const originalRow = row();
               assert.throws(() => write(() => {
-                applyNanoHostRuntimeTargetMutation(db, first);
+                applyNanoHostRuntimeTargetMutation(db, first, CONTROL_RECEIPT_WRITERS);
                 throw new Error('cut before commit');
               }), /cut before commit/);
               reopen();
@@ -900,6 +901,7 @@ describe('native no-Turn epoch fence', () => {
             settleNanoHostEpochInvalidation,
             stageNanoHostEpochInvalidation,
           } = await import(workerData.fenceModule);
+          const {CONTROL_RECEIPT_WRITERS}=await import(new URL('./receipt-table-writes.js',workerData.fenceModule));
           const { placementGen1, intent1, receipt1, oldEpoch, nextEpoch, receiptStoreId } = workerData;
           let db = new Database(workerData.databasePath, { fileMustExist: true });
           const reopen = () => {
@@ -910,7 +912,7 @@ describe('native no-Turn epoch fence', () => {
           let occSeq = 0;
           const capture = (raw) =>
             prepareNanoHostRuntimeTargetTransition(db, raw, 'w7-occ-' + String(++occSeq));
-          const mutate = (prepared) => write(() => applyNanoHostRuntimeTargetMutation(db, prepared));
+          const mutate = (prepared) => write(() => applyNanoHostRuntimeTargetMutation(db, prepared, CONTROL_RECEIPT_WRITERS));
           const makeReady = (generation, physicalEpoch, observedAt) => ({
             kind: 'ready',
             targetId: placementGen1.runtimeTargetId,
@@ -1076,6 +1078,7 @@ describe('native no-Turn epoch fence', () => {
           settleNanoHostEpochInvalidation,
           stageNanoHostEpochInvalidation,
         } = await import(workerData.fenceModule);
+          const {CONTROL_RECEIPT_WRITERS}=await import(new URL('./receipt-table-writes.js',workerData.fenceModule));
         const { readNanoHostPhysicalEpochHistory, vaultEpochFenceOccurrence } = await import(
           workerData.relayModule
         );
@@ -1111,7 +1114,7 @@ describe('native no-Turn epoch fence', () => {
             prepareNanoHostRuntimeTargetTransition(reader, raw, 'overlap-occ-' + String(++occSeq))
           );
         const mutate = (prepared) =>
-          write(() => applyNanoHostRuntimeTargetMutation(db, prepared));
+          write(() => applyNanoHostRuntimeTargetMutation(db, prepared, CONTROL_RECEIPT_WRITERS));
         const reopen = () => {
           db.close();
           db = new Database(databasePath, { fileMustExist: true });
@@ -1179,7 +1182,9 @@ describe('native no-Turn epoch fence', () => {
             },
           });
           assert.equal(admission.role, expectedRole);
-          return { client, physical };
+          const connectionId = authority.connectionId(physical);
+          assert.ok(connectionId);
+          return { client, physical, connectionId };
         };
         const disconnect = async ({ client, physical }) => {
           const closed = new Promise((resolve) => {
@@ -1246,6 +1251,8 @@ describe('native no-Turn epoch fence', () => {
             assert.deepEqual(close1, {
               identityId: targetId,
               closedGeneration: 1,
+              connectionId: conn1.connectionId,
+              originalOccurrenceKey: 'session-close:' + targetId + ':1:' + conn1.connectionId,
               authoritativeGeneration: 3,
             });
             assert.equal(watermark(), 1);
@@ -1255,6 +1262,8 @@ describe('native no-Turn epoch fence', () => {
             assert.deepEqual(close2, {
               identityId: targetId,
               closedGeneration: 2,
+              connectionId: conn2.connectionId,
+              originalOccurrenceKey: 'session-close:' + targetId + ':2:' + conn2.connectionId,
               authoritativeGeneration: 3,
             });
             assert.equal(watermark(), 1);
@@ -1263,6 +1272,8 @@ describe('native no-Turn epoch fence', () => {
             assert.deepEqual(close2, {
               identityId: targetId,
               closedGeneration: 2,
+              connectionId: conn2.connectionId,
+              originalOccurrenceKey: 'session-close:' + targetId + ':2:' + conn2.connectionId,
               authoritativeGeneration: 1,
             });
             assert.equal(watermark(), 0);
@@ -1274,6 +1285,8 @@ describe('native no-Turn epoch fence', () => {
             assert.deepEqual(close1, {
               identityId: targetId,
               closedGeneration: 1,
+              connectionId: conn1.connectionId,
+              originalOccurrenceKey: 'session-close:' + targetId + ':1:' + conn1.connectionId,
               authoritativeGeneration: 3,
             });
             assert.equal(watermark(), 1);

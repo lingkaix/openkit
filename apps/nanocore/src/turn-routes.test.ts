@@ -46,10 +46,10 @@ import type {
 } from './runtime/types.js';
 import * as workerLoopOwners from './runtime/worker-turn-loop.js';
 import * as schedulerOwners from './scheduler-records.js';
-import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
 import { openCoreDb, openWorkspaceDb } from './storage/db.js';
+import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { readTurnSandboxRun } from './storage/turn-launch-records.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';

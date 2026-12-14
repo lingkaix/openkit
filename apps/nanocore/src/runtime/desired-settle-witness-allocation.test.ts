@@ -2,6 +2,7 @@ import { once } from 'node:events';
 import { connect as connectHttp2, createServer as createHttp2Server } from 'node:http2';
 import { getRequestListener } from '@hono/node-server';
 import { Hono } from 'hono';
+import type { AuthVariables } from '../auth/middleware.js';
 import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
@@ -15,6 +16,7 @@ import {
 } from '../test-support/stock-nanohost-peer.js';
 import {
   createNanoHostSessionDispatch,
+  type NanoHostSessionDispatch,
   registerNanoHostSessionEffectRoutes,
 } from './nanohost-session-dispatch.js';
 
@@ -35,6 +37,7 @@ import {
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import {
+  ControlStoreWorkerError,
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
@@ -57,15 +60,18 @@ import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 it.each([
-  ['S10 a lost allocation reply is resumed or withdrawn from durable authority', 'stop'],
+  [
+    'S10 a lost Native reservation reply reads back the original committed allocation without withdrawal',
+    'native',
+  ],
+  ['S10 a Core-only unexposed allocation is withdrawn exactly once to forget', 'unexposed'],
+  ['S10 an exposed Core-only allocation is withdrawn to absent and awaits proof', 'exposed'],
   ['S10 a refusal before the allocation write leaves no desired Sandbox', 'denied'],
   ['S10 an uninterrupted allocation admits the Sandbox', 'allow'],
 ] as const)('%s', async (_title, mode) => {
-  const scenario = 'compatible';
   const root = mkdtempSync(join(tmpdir(), 'resident-replacement-'));
   const coreDb = openCoreDb(root);
   let h2client: ReturnType<typeof connectHttp2> | undefined;
-  const _refreshCalls = 0;
   const authority = createNanoHostTransportSessionAuthority();
   const connected = Promise.withResolvers<object>();
   let effectListener: ReturnType<typeof getRequestListener> | undefined;
@@ -142,7 +148,7 @@ it.each([
         createTestAgentSetup({
           agentId,
           // An Agent name alone no longer requires physical retirement under custody.
-          imageRef: `sha256:${(scenario === 'switch agent' && agentId === 'agent_successor' ? 'b' : 'a').repeat(64)}`,
+          imageRef: `sha256:${'a'.repeat(64)}`,
           requiredCapabilities: ['trusted-worker-inference-relay'],
         }).manifest
     );
@@ -155,6 +161,7 @@ it.each([
     recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
     const configuration = createInMemoryRuntimeConfigSnapshot({
       ...loadRuntimeConfig(root),
+      dataRoot: root,
       agentManifests: manifests,
       gatewayConfig: createTestGatewayConfig(),
       providerRegistry: new ProviderRegistry([
@@ -167,7 +174,16 @@ it.each([
       ]),
     });
     const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+    const offers: string[] = [];
+    let dropped = false;
     native = await createNativeTaskAdmissionFixture(coreDb, store, {
+      afterStorageReservation(createRequestId) {
+        offers.push(createRequestId);
+        if (mode === 'native' && !dropped) {
+          dropped = true;
+          throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+        }
+      },
       readRuntimeConfig: () => configuration,
       stockCreateTransport: stockTransport(dispatch),
     });
@@ -207,62 +223,19 @@ it.each([
 
     const client = getControlStoreWorkerClient(),
       publishCore = client.coreJournal.bind(client);
-    let observed:
-      | { denied: true }
-      | { onDisk: unknown; desired: unknown; id: string; create: string }
-      | undefined;
-    const spy = vi.spyOn(client, 'coreJournal').mockImplementation(async (...args) => {
-      const input = args[1];
-      if (
-        input.kind === 'host-desired-objects' &&
-        input.mutation.kind === 'admit-sandbox-allocation' &&
-        !observed
-      ) {
-        const spec = input.mutation.spec;
-        if (mode === 'denied') {
-          observed = { denied: true };
-          throw new Error('denied before Core commit');
-        }
-        const ack = await publishCore(...args);
-        if (args[0] !== `core:${coreDb.sqlite.name}`) return publishCore(...args);
-        const onDisk = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite
-            .prepare(
-              'select lifecycle_state from sandbox_runtime_records where sandbox_runtime_id=? and create_request_id=?'
-            )
-            .pluck()
-            .get(spec.incarnationId, spec.createRequestId)
-        );
-        const desired = coreDb.sqlite
-          .prepare('select want from host_desired_objects where object_id=?')
-          .pluck()
-          .get(spec.incarnationId);
-        observed = {
-          onDisk: onDisk ?? null,
-          desired: desired ?? null,
-          id: spec.incarnationId,
-          create: spec.createRequestId,
-        };
-        if (mode === 'stop') throw new Error('review lost allocation ACK');
-        return ack;
-      }
-      return publishCore(...args);
-    });
-    const result = await native
-      .admitTurn(first.entry, { ...first, candidateLaunchId: first.launchId })
-      .then(
-        async (v) => {
-          await v.complete();
-          return 'completed';
-        },
-        (e) => e.message
-      )
-      .finally(() => spy.mockRestore());
-    expect(observed).toBeDefined();
-    let nativeReservations = 0;
-    if (mode !== 'allow') {
+    type Call = Parameters<typeof publishCore>;
+    type Outcome = Awaited<ReturnType<typeof publishCore>>;
+    const calls: Call[] = [];
+    const readbacks: { id: string; kind: string }[] = [];
+    const beforeLoss: unknown[] = [];
+    const withdrawals: { args: Call; outcome: Outcome }[] = [];
+    const nativeRows = (id: string) =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite.prepare('SELECT * FROM sandbox_runtime_records WHERE create_request_id=?').all(id)
+      );
+    const sync = async () => {
       const { nextStockExchangeSeq } = await import('../test-support/stock-nanohost-peer.js');
-      await dispatch.objectExchange!.exchange(
+      return dispatch.objectExchange!.exchange(
         physical,
         Buffer.from(
           JSON.stringify({
@@ -272,34 +245,146 @@ it.each([
               connectionGeneration: target.connectionGeneration,
               receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
             },
-            seq: nextStockExchangeSeq(coreDb, target),
+            seq: nextStockExchangeSeq(coreDb, { ...target, physicalEpoch: target.physicalEpoch! }),
             appliedRevision: 0,
             health: { status: 'healthy', ownerReviewLagMs: 0 },
             objects: [],
           })
         )
       );
-      const allocated = observed && 'id' in observed ? observed : undefined;
-      nativeReservations = Number(
-        allocated
-          ? readAdmittedTestNanoHost(coreDb, (sqlite) =>
-              sqlite
-                .prepare(
-                  'select count(*) from sandbox_runtime_records where sandbox_runtime_id=? and create_request_id=?'
-                )
-                .pluck()
-                .get(allocated.id, allocated.create)
-            )
-          : 0
-      );
+    };
+    const spy = vi.spyOn(client, 'coreJournal').mockImplementation(async (...args) => {
+      const input = args[1];
+      if (input.kind === 'read-original-allocation' && dropped) {
+        const answer = await publishCore(...args);
+        readbacks.push({ id: input.key.createRequestId, kind: JSON.parse(answer.result!).kind });
+        return answer;
+      }
+      if (input.kind !== 'host-desired-objects') return publishCore(...args);
+      if (input.mutation.kind === 'withdraw-core-sandbox-allocation') {
+        const outcome = await publishCore(...args);
+        withdrawals.push({ args, outcome });
+        return outcome;
+      }
+      if (input.mutation.kind !== 'admit-sandbox-allocation') return publishCore(...args);
+      calls.push(args);
+      if (mode === 'denied') throw new Error('denied before Core commit');
+      const ack = await publishCore(...args);
+      if (mode === 'unexposed' || mode === 'exposed') {
+        if (mode === 'exposed') await sync();
+        const { incarnationId, createRequestId } = input.mutation.spec;
+        beforeLoss.push({
+          desired: coreDb.sqlite
+            .prepare('SELECT want,ever_contacted FROM host_desired_objects WHERE object_id=?')
+            .get(incarnationId),
+          reservations: nativeRows(createRequestId),
+        });
+        throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+      }
+      return ack;
+    });
+    const result = await native
+      .admitTurn(first.entry, { ...first, candidateLaunchId: first.launchId })
+      .then(
+        async (v) => {
+          await v.complete();
+          return 'completed';
+        },
+        (e) => e
+      )
+      .finally(() => spy.mockRestore());
+    if (mode === 'allow' || mode === 'native') expect(calls.length).toBeGreaterThan(0);
+    else expect(calls).toHaveLength(1);
+    const [database, input, options] = calls[0]!;
+    if (input.kind !== 'host-desired-objects' || input.mutation.kind !== 'admit-sandbox-allocation')
+      throw new Error('Missing admission');
+    const { spec } = input.mutation;
+    const { incarnationId, createRequestId } = spec;
+    for (const [, call] of calls)
+      expect(call).toMatchObject({ mutation: { spec: { incarnationId, createRequestId } } });
+    const readDesired = () =>
+      coreDb.sqlite
+        .prepare('SELECT * FROM host_desired_objects WHERE object_id=?')
+        .get(incarnationId);
+    const snapshot = () => ({
+      desired: readDesired(),
+      allocation: coreDb.sqlite
+        .prepare(
+          'SELECT phase,state FROM control_execution_steps JOIN control_executions ON id=execution_id WHERE execution_id=?'
+        )
+        .get(`sandbox-allocation:${createRequestId}`),
+      reservations: nativeRows(createRequestId),
+      receipts: coreDb.sqlite
+        .prepare(
+          'SELECT request_key,input_hash,response_json FROM idempotency_requests ORDER BY request_key'
+        )
+        .all(),
+    });
+    if (mode === 'allow') {
+      expect(result).toBe('completed');
+      return;
     }
-    const wants = coreDb.sqlite
-      .prepare("SELECT want FROM host_desired_objects WHERE kind='sandbox'")
-      .pluck()
-      .all();
-    if (mode === 'allow') expect(result).toBe('completed');
-    else if (mode === 'denied') expect(wants).toEqual([]);
-    else expect(nativeReservations > 0 || !wants.includes('run')).toBe(true);
+    if (mode === 'denied') {
+      await sync();
+      expect(
+        coreDb.sqlite.prepare("SELECT want FROM host_desired_objects WHERE kind='sandbox'").all()
+      ).toEqual([]);
+      return;
+    }
+    if (mode === 'native') {
+      expect(dropped).toBe(true);
+      expect(offers).toEqual([createRequestId]);
+      expect(readbacks).toContainEqual({ id: createRequestId, kind: 'committed' });
+      expect(withdrawals).toEqual([]);
+      expect(nativeRows(createRequestId)).toHaveLength(1);
+      expect(result).toBe('completed');
+      return;
+    }
+    expect(offers).toEqual([]);
+    expect(withdrawals).toHaveLength(1);
+    const exposed = mode === 'exposed';
+    expect(beforeLoss).toEqual([
+      { desired: { want: 'run', ever_contacted: exposed ? 1 : 0 }, reservations: [] },
+    ]);
+    const before = snapshot();
+    expect(before.reservations).toEqual([]);
+    expect(before.desired).toMatchObject({
+      want: exposed ? 'absent' : 'forget',
+      ever_contacted: exposed ? 1 : 0,
+    });
+    expect(before.allocation).toEqual(
+      exposed ? { phase: 'open', state: 'intent' } : { phase: 'closed', state: 'cancelled' }
+    );
+    const { args, outcome } = withdrawals[0]!;
+    expect(args[2]?.originalKey?.key).toBe(`withdraw-allocation:${createRequestId}`);
+    expect(outcome.disposition).toBe('product-committed');
+    const repeated = await publishCore(...args);
+    expect(repeated).toMatchObject({
+      disposition: 'exact-replay',
+      productWritten: false,
+      auditWritten: false,
+      result: outcome.result,
+    });
+    expect(snapshot()).toStrictEqual(before);
+    const other = testEntityId('sbxi', 's10-different-incarnation');
+    expect(other).not.toBe(incarnationId);
+    await expect(
+      publishCore(
+        database,
+        {
+          ...input,
+          mutation: {
+            ...input.mutation,
+            spec: { ...spec, incarnationId: other, sandboxId: other, backendSessionId: other },
+          },
+        },
+        options
+      )
+    ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
+    expect(snapshot()).toStrictEqual(before);
+    expect(
+      coreDb.sqlite.prepare('SELECT 1 FROM host_desired_objects WHERE object_id=?').get(other)
+    ).toBeUndefined();
   } finally {
     h2client?.destroy();
     server.close();

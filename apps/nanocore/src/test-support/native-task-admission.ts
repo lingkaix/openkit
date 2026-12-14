@@ -109,6 +109,8 @@ export async function createNativeTaskAdmissionFixture(
      * The modeled host does not discharge that row before the stock observer reads it.
      */
     shareDesiredLifecycle?: boolean;
+    /** Observe the real reservation after Native commits and before its caller receives the reply. */
+    afterStorageReservation?: (createRequestId: string) => void;
     /** Routes Create through the supplied native dispatcher and the stock Host's real H2 posts. */
     stockCreateTransport?: {
       readonly dispatch: NanoHostSessionDispatch;
@@ -626,28 +628,21 @@ export async function createNativeTaskAdmissionFixture(
               ? AbortSignal.any([request.signal, controller.signal])
               : controller.signal;
             const calls = stockCreatePeer.providerCreateCalls();
-            const authorized = Promise.withResolvers<void>();
-            const origAuthorize = request.authorize;
             const draining = wireCreate.dispatch.objectExchange.startSandboxObject({
               ...request,
-              authorize: async () => {
-                try {
-                  await origAuthorize?.();
-                } finally {
-                  authorized.resolve();
-                }
-              },
               signal,
             });
             void draining.catch(() => undefined);
             try {
-              // Wait until authorize() and upsertDesiredObject commit so stockCreatePeer.create() does not race with readNanoHost.
-              await Promise.race([authorized.promise, draining]);
+              // The peer starts only once the real desired Run is visible.
               await vi.waitFor(async () => {
-                const row = coreDb.sqlite
-                  .prepare('SELECT want FROM host_desired_objects WHERE object_id = ?')
-                  .get(request.spec.incarnationId);
-                if (!row) throw new Error('Desired sandbox object not persisted yet.');
+                if (
+                  coreDb.sqlite
+                    .prepare('SELECT want FROM host_desired_objects WHERE object_id = ?')
+                    .pluck()
+                    .get(request.spec.incarnationId) !== 'run'
+                )
+                  throw new Error('Desired sandbox Run not persisted yet.');
               });
               let reply = await stockCreatePeer.create();
               if (stockCreatePeer.providerCreateCalls() === calls) {
@@ -724,7 +719,15 @@ export async function createNativeTaskAdmissionFixture(
             await owner.releaseTerminalScopes(attemptId, fenceRef, mode);
           }
         : owner.releaseTerminalScopes,
-      writeStorageAttachment: owner.writeStorageAttachment,
+      writeStorageAttachment: options.afterStorageReservation
+        ? async (command, authority) => {
+            const result = await owner.writeStorageAttachment(command, authority);
+            if (command.kind === 'create-and-reserve' || command.kind === 'reserve-existing') {
+              options.afterStorageReservation!(command.sandboxAllocation.createRequestId);
+            }
+            return result;
+          }
+        : owner.writeStorageAttachment,
       commitCloseout: owner.classifyRecovery,
     },
   });

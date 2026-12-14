@@ -92,16 +92,15 @@ import {
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import {
-  joinTestHarnessRun,
-  testNanoHostParticipantOwner,
-} from '../test-support/nanohost-harness.js';
+import { testHarnessJoin } from '../test-support/nanohost-harness.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { fixtureSandboxIdentity as nanoHostBackendSessionId } from '../test-support/sandbox-identity.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createTestWorkspaceDb, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import { commandInputHash } from './control-store-input.js';
 import {
   getControlStoreWorkerClient,
@@ -117,7 +116,8 @@ import {
   observeAcceptedNanoHostFinalInDb,
   releaseCoreNanoHostTerminalInDb,
 } from './core-journal-native.js';
-import { openCoreDb, openCoreReadDb, openWorkspaceReadDb } from './db.js';
+import { arm, observe, within } from './core-write-witness-journal.fixture.js';
+import { openCoreDb, openCoreReadDb, openWorkspaceReadDb, serverStoragePath } from './db.js';
 import { applyMigrations } from './migrate.js';
 import type { NanoHostWorkerRecoveryState } from './nanohost-recovery-codecs.js';
 import {
@@ -138,7 +138,6 @@ import {
   resolveAdmittedNanoHostFinalBinding,
   resolveAdmittedNanoHostWorkerBinding,
 } from './nanohost-worker-binding.js';
-import { beginSandboxStopInTransaction } from './sandbox-stop-atomic.js';
 import {
   type ControlWorkerFinalStatusCommand,
   WorkerFinalStatusRefusal,
@@ -472,34 +471,11 @@ async function queuedSubmission(seedHarness = true) {
     capabilityTokenHash: 'c'.repeat(64),
   });
   if (seedHarness)
-    f.owner.setup((sqlite) => {
-      sqlite
-        .prepare(`INSERT INTO sandbox_runtime_records (
-      sandbox_runtime_id,runtime_target_id,origin_physical_epoch,sandbox_binding_ref,
-      sandbox_integration_binding_ref,sandbox_compatibility_key,image_digest,environment_class,
-      max_open_sessions,max_harnesses,max_active_turns,lifecycle_state,health_state,drain_state,
-      cleanup_state,created_at,updated_at
-    ) VALUES (?,?,?,'sandbox-binding','sandbox-integration','compat','image','local',
-      2,2,1,'open','ready','accepting','clean',?,?)`)
-        .run(sandboxIncarnation, targetId, physicalEpoch, created, created);
-      sqlite
-        .prepare(`INSERT INTO harness_instance_records (
-      harness_instance_id,sandbox_runtime_id,harness_binding_ref,harness_compatibility_key,
-      runtime_family,adapter_id,adapter_version,protocol_version,capabilities_json,
-      max_open_sessions,max_active_turns,open_session_count,active_turn_count,lifecycle_state,
-      drain_state,next_sequence,operation_state,operation_id,operation_sequence,operation,
-      command_body_json,command_fingerprint,created_at,updated_at
-    ) VALUES ('harness',?,'harness-binding','compat','local','adapter','version',1,'[]',
-      2,1,1,0,'open','accepting',1,'queued',?,1,'turn.start',?,?,?,?)`)
-        .run(sandboxIncarnation, operationId, body, sha256Hex(body), created, created);
-      sqlite
-        .prepare(`INSERT INTO harness_handles (
-      harness_handle_id,harness_instance_id,launch_id,workspace_id,thread_id,
-      binding_compatibility_key,effective_setup_generation,native_handle_state,
-      next_turn_sequence,cleanup_state,created_at,updated_at,image_digest
-    ) VALUES ('session-binding','harness',?,?,?,'compat',1,'ready',0,'clean',?,?,'image')`)
-        .run(launchId, workspaceId, threadId, created, created);
-      joinTestHarnessRun(sqlite, {
+    sandboxFixture(f.owner.sqlite.name)('queued', {
+      targetId,
+      physicalEpoch,
+      body,
+      claim: testHarnessJoin({
         workspaceId,
         threadId,
         launchId,
@@ -511,7 +487,7 @@ async function queuedSubmission(seedHarness = true) {
         harnessSequence: 1,
         timestamp: created,
         originalLaunchRef: operationId,
-      });
+      }),
     });
   const input = {
     lease,
@@ -965,11 +941,7 @@ function _cleanupFixtureBoot(
     }),
     restoreClaimedCleanupResult: vi.fn(),
     inspectIdleCleanup: vi.fn(),
-    commitPhysicalTransition: async (input, authorize) => {
-      if (authorize && !authorize())
-        return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
-      return { state: 'ready', value: await write(input) };
-    },
+    commitPhysicalTransition: async (input) => ({ state: 'ready', value: await write(input) }),
     commitOrphanAudit: vi.fn(),
     commitOrphanRetirement: vi.fn(),
     ...ports,
@@ -1018,7 +990,6 @@ function _cleanupRequest({ core, f }: Awaited<ReturnType<typeof admitOriginal>>)
     firstOperation: 'sandbox.delete' as const,
     finalDecision: null,
     now: () => deadline,
-    authorize: () => true,
   };
 }
 
@@ -1514,13 +1485,11 @@ function attachOriginalStorage(
 it('releases only the cleaned Sandbox attachment and exact revision on the admitted Native owner', async () => {
   const { f, core, actor } = await admitOriginal();
   const attached = attachOriginalStorage(f, actor.id, 'sandbox-binding');
-  f.owner.setup((sqlite) =>
-    beginSandboxStopInTransaction(sqlite, {
-      sandboxRuntimeId: sandboxIncarnation,
-      stopRequestId: 'native-storage-release',
-      timestamp: acceptedAt,
-    })
-  );
+  sandboxFixture(f.owner.sqlite.name)('beginStop', {
+    sandboxRuntimeId: sandboxIncarnation,
+    stopRequestId: 'native-storage-release',
+    timestamp: acceptedAt,
+  });
   const original = {
     workspaceCleanupReadbackVerified: true,
     proofKind: 'stopped_ack' as const,
@@ -1872,7 +1841,7 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
               this: Worker,
               ...args: Parameters<Worker['postMessage']>
             ) {
-              const request = args[0];
+              const request = args[0]?.kind === 'core-write-command' ? args[0].command : undefined;
               if (
                 request?.operation === 'nanohost-owner' &&
                 request.mutation?.kind === 'recovery-classification' &&
@@ -2019,6 +1988,28 @@ it.each([
       )
       .run(attemptId)
   );
+  f.owner.setup((sqlite) => {
+    const target = getNanoHostRuntimeTarget({ sqlite }, targetId)!;
+    const placement = {
+      schemaVersion: 1,
+      dbGeneration: 1,
+      sandboxId: sandboxIncarnation,
+      incarnationId: sandboxIncarnation,
+      attachment: { kind: 'compute-only' },
+      hostId: target.identityId,
+      hostStoreId: target.receiptStoreId,
+      deploymentId,
+      targetId,
+      originalEpoch: physicalEpoch,
+    };
+    expect(
+      sqlite
+        .prepare(
+          'UPDATE worker_backend_sessions SET original_placement_json = ? WHERE attempt_id = ?'
+        )
+        .run(JSON.stringify(placement), attemptId).changes
+    ).toBe(1);
+  });
   const root = mkdtempSync(join(tmpdir(), 'openkit-unused-preparation-'));
   const core = openCoreDb(root);
   onTestFinished(() => disposeTestStore(root, core));
@@ -2143,20 +2134,21 @@ it.each([
       return { kind: 'deleted', requestId: deleteRequestId };
     }
   );
-  const cleanup = (authorize = () => true) =>
+  const cleanup = () =>
     cleanupNanoHostPreparation(
       core,
-      owner,
+      {
+        read: owner.read,
+        commitCleanupOnly: owner.commitCleanupOnly,
+        writeStorageTransition: owner.workerStorageBinding,
+      },
       closed,
       () => 'sandbox.delete',
       dispatch,
-      authorize,
       now
     );
   expect(readRetainedNanoHostSubmission(core, attemptId)).toBeNull();
-  await expect(cleanup(() => false)).rejects.toThrow();
-  expect(dispatch).not.toHaveBeenCalled();
-  const createSibling = async () => {
+  const prepareSibling = async () => {
     await store.completeTurn(
       turnId,
       { status: 'failed', completedAt: classifiedAt },
@@ -2166,31 +2158,62 @@ it.each([
     await store.createTurn(workspaceId, threadId, 'Later attempt', actor, null, {
       turnId: siblingTurnId,
     });
-    const siblingEntry = createSchedulerAdmissionEntry(core, {
-      queueEntryId: 'competing-preparation-queue',
-      backendId: 'nanohost',
-      triggerActor: actor,
-      workspaceId,
-      threadId,
-      turnId: siblingTurnId,
-      inputRef: schedulerFixtureInput(workspaceId, siblingTurnId, 'Later attempt'),
-      requestedAgentId: environmentPackage.agent.agentId,
-    });
-    const sibling = createSchedulerExecutionAttempt(core, {
-      entry: siblingEntry,
-      preparationInput: {},
-      now,
-    });
-    return bindSchedulerExecutionAttemptSession(core, {
-      attemptId: sibling.attemptId,
-      launchId,
-      now,
-    });
+    return () => {
+      const siblingEntry = createSchedulerAdmissionEntry(core, {
+        queueEntryId: 'competing-preparation-queue',
+        backendId: 'nanohost',
+        triggerActor: actor,
+        workspaceId,
+        threadId,
+        turnId: siblingTurnId,
+        inputRef: schedulerFixtureInput(workspaceId, siblingTurnId, 'Later attempt'),
+        requestedAgentId: environmentPackage.agent.agentId,
+      });
+      const sibling = createSchedulerExecutionAttempt(core, {
+        entry: siblingEntry,
+        preparationInput: {},
+        now,
+      });
+      return bindSchedulerExecutionAttemptSession(core, {
+        attemptId: sibling.attemptId,
+        launchId,
+        now,
+      });
+    };
   };
   if (cut === 'sibling-first') {
-    const bound = await createSibling();
+    const bindSibling = await prepareSibling();
     const original = before();
-    await expect(cleanup()).rejects.toThrow();
+    const pause = arm((s) =>
+      s.pauseWorkerAt('before-dequeue', {
+        databaseKey: `server-owner:${serverStoragePath(root, 'nanohost')}`,
+        operation: 'nanohost-owner',
+      })
+    );
+    const pending = observe(cleanup());
+    let bound: ReturnType<typeof bindSibling>;
+    try {
+      await within(
+        Promise.race([
+          pause.reached,
+          pending.then((outcome) => {
+            if (!outcome.ok) throw outcome.error;
+            throw new Error('Cleanup completed before the pause.');
+          }),
+        ])
+      );
+      bound = bindSibling();
+    } finally {
+      pause.release();
+      pause.disarm();
+    }
+    expect(await within(pending)).toMatchObject({
+      ok: false,
+      error: expect.any(ControlProductPreconditionError),
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(before()).toEqual(original);
+    await expect(cleanup()).rejects.toThrow(ControlProductPreconditionError);
     expect(dispatch).not.toHaveBeenCalled();
     expect(before()).toEqual(original);
     expect(original).toMatchObject({
@@ -2220,7 +2243,7 @@ it.each([
       expect(frames).toEqual([]);
     }
     if (cut === 'sibling') {
-      const bound = await createSibling();
+      const bound = (await prepareSibling())();
       first.resolve();
       await expect(winner).rejects.toThrow();
       expect(frames).toEqual([]);
@@ -2648,27 +2671,25 @@ it.each([
     pkg,
     { kind: 'openshell', capabilities: [], dynamicCapabilities: [] }
   );
-  f.owner.setup((sqlite) => {
-    sqlite.prepare("UPDATE harness_instance_records SET operation_state='settled'").run();
-    const run = {
-      incarnationId: sandboxIncarnation,
-      harnessId: 'harness',
-      handleId: 'session-binding',
-      sequence: 1,
-      timestamp: created,
-    };
-    testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
+  const run = {
+    incarnationId: sandboxIncarnation,
+    harnessId: 'harness',
+    handleId: 'session-binding',
+    sequence: 1,
+    timestamp: created,
+  };
+  sandboxFixture(f.owner.sqlite.name)('terminal', {
+    start: {
       ...run,
       originalKey: operationId,
       result: { operation: 'turn.start', attemptId, turnId },
-    });
-    testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
+    },
+    end: {
       ...run,
       sequence: 2,
       originalKey: 'terminal-inspect',
       result: { operation: 'session.inspect', state: 'open', cleanupState: 'clean' },
-    });
-    sqlite.prepare("UPDATE harness_handles SET cleanup_state='pending'").run();
+    },
   });
   // biome-ignore lint/complexity/useLiteralKeys: Exercise the original product terminal publication.
   await executor['completeTurn'](store, turn, null, 'completed', attemptId);

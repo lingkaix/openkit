@@ -1086,11 +1086,7 @@ async function faultFixture({
               restoreClaimedCleanupResult: runtime.restoreClaimedCleanupResult,
               inspectIdleCleanup: (identity) =>
                 runtime.executionReconciler.inspectIdleCleanup(identity),
-              commitPhysicalTransition: (transition, authorize) =>
-                nanoHostStorage.value.owner.classifyRecovery(
-                  transition,
-                  authorize ? { authorize } : undefined
-                ),
+              commitPhysicalTransition: nanoHostStorage.value.owner.classifyRecovery,
               commitOrphanAudit: nanoHostStorage.value.owner.commitOrphanAudit,
               commitOrphanRetirement: (retirement, audit) =>
                 nanoHostStorage.value.owner.classifyRecovery({ ...retirement, audit }),
@@ -4225,9 +4221,9 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
           write: nativeOwner.writeStorageAttachment,
           read: nativeOwner.read,
           authorizeContributor,
-          isCurrentAttempt: () => {
-            const current = requireSchedulerExecutionAttempt(db, claim.attemptId);
-            return current.phase === 'open' && current.launchId === siblingId;
+          expectedAttempt: {
+            expectedAttemptBackendId: 'nanohost',
+            expectedAttemptLaunchId: siblingId,
           },
         }
       );

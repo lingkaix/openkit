@@ -9,10 +9,10 @@ import {
 } from '@openkit/protocol';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { FsStore } from '../lib/store.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openWorkspaceDb } from '../storage/db.js';
 import { publishImmutableProductJson } from '../storage/immutable-content.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { publishedTurnState, turnRowJson } from '../storage/retained-work-metadata-v1.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { createDemoStore } from '../test-support/demo-store.js';

@@ -6,6 +6,7 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, expect, it, vi } from 'vitest';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { refuseScope, settleWorkspaceRecoveryScope } from '../bootstrap/readiness.js';
+import { admitCoreScheduler } from '../runtime/scheduler-admission-operations.js';
 import { readFrozenSchedulerInput } from '../runtime/scheduler-dispatch-frozen-input.js';
 import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import {
@@ -16,7 +17,6 @@ import {
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import { admitCoreScheduler } from './control-store-admission.js';
 import { SchedulerAdmissionTransitionError } from './control-store-admission-codecs.js';
 import {
   ControlStoreWorkerError,

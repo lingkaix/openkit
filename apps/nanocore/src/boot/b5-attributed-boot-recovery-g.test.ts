@@ -2,9 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { recoverPendingRequestsAtBoot } from '../runtime/pending-request-flow.js';
 import { commandInputHash } from '../storage/control-store-input.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import {
   findWorkspaceQueueInputRef,
   readWorkspaceQueueInput,

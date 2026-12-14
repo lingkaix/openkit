@@ -360,17 +360,11 @@ async function retainRuntimeFences(f: {
         authorizeContributor: () => true,
         // The production storageAttachmentAdmission predicate: the open, pre-submission attempt
         // still carries its original non-null binding, exact package input and exact AgentSession.
-        isCurrentAttempt: () => {
-          const current = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
-          return (
-            current.phase === 'open' &&
-            current.backendId === 'nanohost' &&
-            current.deadline === null &&
-            current.bindingRef !== null &&
-            current.bindingRef === original.bindingRef &&
-            current.inputRef === preparation.inputRef &&
-            current.launchId === preparation.launchId
-          );
+        expectedAttempt: {
+          expectedAttemptBackendId: 'nanohost',
+          expectedAttemptBindingRef: original.bindingRef ?? '',
+          expectedAttemptInputRef: preparation.inputRef,
+          expectedAttemptLaunchId: preparation.launchId,
         },
       };
       // The Volume reservation and its Sandbox(Allocating) row commit together

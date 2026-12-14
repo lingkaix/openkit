@@ -45,12 +45,6 @@ import {
   nanoHostStartupDeadline,
 } from './runtime/nanohost-attempt-clocks.js';
 import { openNanoHostHarnessHandle } from './runtime/nanohost-harness.js';
-import {
-  dispatchNanoHostHarnessOperation,
-  prepareNanoHostHarnessOperation,
-  queueNanoHostHarnessOperation,
-  settleNanoHostHarnessOperation,
-} from './runtime/nanohost-harness-records.js';
 import { createDefaultWorkerMcpGateway } from './runtime/worker-mcp-gateway.js';
 import {
   createWorkerStorageBinding,
@@ -92,13 +86,11 @@ import { createAppWithLocalIdentity as createApp } from './test-support/app.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import { ensureLocalUser } from './test-support/local-user.js';
-import {
-  joinTestHarnessRun,
-  testNanoHostParticipantOwner,
-} from './test-support/nanohost-harness.js';
+import { testHarnessJoin } from './test-support/nanohost-harness.js';
 import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
 import { recordTestNativeRuntimeTarget } from './test-support/native-environment.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { sandboxFixture } from './test-support/sandbox-fixture.js';
 import { createTestHarnessOnReadySandbox } from './test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
@@ -599,16 +591,16 @@ it('refuses direct Active deletion without disturbing an occupied Worker run', a
     await openNanoHostHarnessHandle(writer, handle);
     const turnId = testEntityId('tu', 'deletion-busy');
     const attemptId = testEntityId('attempt', 'deletion-busy');
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-      joinTestHarnessRun(sqlite, {
+    sandboxFixture(coreDb)('claimRun', {
+      claim: testHarnessJoin({
         ...handle,
         sandboxRuntimeId,
         turnId,
         attemptId,
         originalLaunchRef: 'deletion-busy-launch',
         harnessSequence: 1,
-      });
-      testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
+      }),
+      run: {
         incarnationId: sandboxRuntimeId,
         harnessId: harnessInstanceId,
         handleId: handle.harnessHandleId,
@@ -616,7 +608,7 @@ it('refuses direct Active deletion without disturbing an occupied Worker run', a
         timestamp,
         originalKey: 'deletion-busy-start',
         result: { operation: 'turn.start', turnId, attemptId },
-      });
+      },
     });
 
     const requestId = '00000000-0000-4000-8000-000000000010';
@@ -862,8 +854,15 @@ it.each([
       };
       await openNanoHostHarnessHandle(nanoHostStorage.value.owner, { ...binding, timestamp });
       const { harnessInstanceId, ...sessionOpen } = binding;
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-        joinTestHarnessRun(sqlite, {
+      const command = sandboxFixture(coreDb)('idleSession', {
+        dataRoot: coreDb.dataRoot,
+        queued: {
+          body: { ...sessionOpen, adapterId: 'codex', resume: null },
+          harnessInstanceId,
+          operation: 'session.open',
+          timestamp,
+        },
+        claim: testHarnessJoin({
           ...binding,
           sandboxRuntimeId,
           timestamp,
@@ -871,49 +870,9 @@ it.each([
           originalLaunchRef: 'deletion-idle-launch',
           turnId: environmentPackage.scope.turnId,
           attemptId: testEntityId('attempt', 'deletion-idle'),
-        });
-        const owner = { sqlite };
-        const queued = {
-          body: { ...sessionOpen, adapterId: 'codex', resume: null },
-          harnessInstanceId,
-          operation: 'session.open' as const,
-          timestamp,
-        };
-        queueNanoHostHarnessOperation(
-          coreDb,
-          { ...queued, prepared: prepareNanoHostHarnessOperation(coreDb, queued, owner) },
-          owner,
-          testNanoHostParticipantOwner
-        );
-        const command = dispatchNanoHostHarnessOperation(
-          coreDb,
-          { sandboxIntegrationBindingRef: 'integration-binding-deletion-idle' },
-          { owner, participantOwner: testNanoHostParticipantOwner }
-        )!;
-        expect(command).not.toBeNull();
-        settleNanoHostHarnessOperation(
-          coreDb,
-          {
-            sandboxIntegrationBindingRef: 'integration-binding-deletion-idle',
-            timestamp,
-            result: {
-              schemaVersion: 2,
-              harnessInstanceId: command.harnessInstanceId,
-              operationId: command.operationId,
-              sequence: command.sequence,
-              disposition: 'succeeded',
-              body: {
-                state: 'open',
-                maxActiveTurns: 1,
-                nativeHandleState: 'ready',
-                nativeHandleDigest: 'a'.repeat(64),
-              },
-            },
-          },
-          owner,
-          testNanoHostParticipantOwner
-        );
+        }),
       });
+      expect(command).not.toBeNull();
       const path = join(
         dataRoot,
         'workspaces',

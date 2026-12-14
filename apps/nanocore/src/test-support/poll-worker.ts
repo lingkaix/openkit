@@ -1,16 +1,15 @@
 import { closeSchedulerExecutionAttemptWithoutEffects } from '../runtime/execution-attempt-records.js';
 import { openNanoHostHarnessHandle } from '../runtime/nanohost-harness.js';
-import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-binding-records.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import type { CoreDb } from '../storage/db.js';
 import { mutateAdmittedTestNanoHost, openAdmittedTestNanoHost } from './admitted-nanohost.js';
 import { testEntityId } from './entity-ids.js';
-import { testNanoHostParticipantOwner } from './nanohost-harness.js';
 import {
   materializeTestNanoHostWorker,
   prepareTestNanoHostHarnessSubmission,
 } from './nanohost-worker-lease.js';
 import { recordTestNativeRuntimeTarget } from './native-environment.js';
+import { sandboxFixture } from './sandbox-fixture.js';
 import {
   createTestHarnessOnReadySandbox,
   setTestNanoHostSandboxSlots,
@@ -108,22 +107,9 @@ export async function startTestPollWorker(
     backendSessionId: sandboxRuntimeId,
     now: () => timestamp,
   });
-  mutateAdmittedTestNanoHost(db, (sqlite) => {
-    const volume = input.attachStorage
-      ? getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef: `binding:${turnId}` })
-      : null;
-    if (input.attachStorage && !volume?.currentWorkSlotRef)
-      throw new Error('Missing test participant storage.');
-    testNanoHostParticipantOwner.joinParticipant(sqlite, {
-      ...(volume
-        ? {
-            volumeId: volume.storageRef,
-            storageRef: volume.storageRef,
-            workSlotRef: volume.currentWorkSlotRef,
-            attachmentGeneration: volume.attachmentGeneration,
-            volumeGeneration: volume.attachmentGeneration,
-          }
-        : {}),
+  sandboxFixture(db)('claimRun', {
+    ...(input.attachStorage ? { storageBinding: `binding:${turnId}` } : {}),
+    claim: {
       workspaceId,
       dbGeneration: input.generation,
       sandboxRuntimeId,
@@ -147,8 +133,8 @@ export async function startTestPollWorker(
       harnessInstanceId,
       harnessSequence: 0,
       timestamp,
-    });
-    testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
+    },
+    run: {
       incarnationId: sandboxRuntimeId,
       timestamp,
       originalKey: `start:${turnId}`,
@@ -156,7 +142,7 @@ export async function startTestPollWorker(
       handleId,
       sequence: 1,
       result: { operation: 'turn.start', turnId, attemptId },
-    });
+    },
   });
 }
 
@@ -212,14 +198,12 @@ export async function stageTestResidentWorker(
     timestamp,
   });
   if (!input.occupied)
-    mutateAdmittedTestNanoHost(db, (sqlite) =>
-      testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
-        incarnationId: testEntityId('sbxi', turnId),
-        participantId: testEntityId('sp', turnId),
-        timestamp,
-        originalKey: `finish:${turnId}`,
-      })
-    );
+    sandboxFixture(db)('settleRun', {
+      incarnationId: testEntityId('sbxi', turnId),
+      participantId: testEntityId('sp', turnId),
+      timestamp,
+      originalKey: `finish:${turnId}`,
+    });
   if (input.closeAttempt)
     closeSchedulerExecutionAttemptWithoutEffects(db, {
       attemptId,

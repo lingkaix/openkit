@@ -31,11 +31,11 @@ import * as goalCoordinator from '../runtime/goal-coordinator.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { commandRequestExpiresAt } from '../storage/command-request-records.js';
 import type { ControlAdmission } from '../storage/control-store-admission-codecs.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openUserDb, openWorkspaceDb } from '../storage/db.js';
 import { userDbPath, workspaceDbPath } from '../storage/fs-layout.js';
 import { publishImmutableProductJson } from '../storage/immutable-content.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import {
   nativeProductScope,

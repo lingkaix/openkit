@@ -9,13 +9,13 @@ import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestCoreDb, createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import type { CoreDb } from './db.js';
 import { coreDbPath } from './fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 
 const resources: Array<{ root: string; core: CoreDb }> = [];
 

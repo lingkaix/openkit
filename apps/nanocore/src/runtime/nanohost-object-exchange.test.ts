@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -76,19 +76,32 @@ afterEach(() => {
 
 describe('nanohost desired objects store and exchange', () => {
   it('enforces immutable specs, monotonic wants, and 64-object snapshot bound via control-store worker', async () => {
-    const { coreDb } = await openTestStorage();
+    const { coreDb, deploymentId } = await openTestStorage();
     try {
+      const targetId = 'host-1';
+      const expectedTenure = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        connectionId: randomUUID(),
+      };
       const mutateHostDesiredObjects = async (
         db: typeof coreDb,
         mutation: Parameters<typeof publishCoreJournal>[1] extends infer T
           ? Extract<T, { kind: 'host-desired-objects' }>['mutation']
           : never
       ) => {
-        const raw = await publishCoreJournal(db, { kind: 'host-desired-objects', mutation });
+        const raw = await publishCoreJournal(
+          db,
+          { kind: 'host-desired-objects', mutation },
+          { expectedTenure },
+          { observedAt: '2026-12-13T00:00:00.000Z' }
+        );
         return ControlNanoHostDesiredObjectsResultSchema.parse(JSON.parse(raw!));
       };
-      const targetId = 'host-1';
-      const now = '2026-12-13T00:00:00.000Z';
 
       const r1 = await mutateHostDesiredObjects(coreDb, {
         kind: 'upsert',
@@ -99,7 +112,6 @@ describe('nanohost desired objects store and exchange', () => {
           want: 'run',
           spec: { operation: 'acquire', imageReference: `ghcr.io/openkit/worker@${TEST_DIGEST}` },
         },
-        observedAt: now,
       });
       expect(r1.revision).toBe(1);
 
@@ -113,7 +125,6 @@ describe('nanohost desired objects store and exchange', () => {
           want: 'run',
           spec: { operation: 'acquire', imageReference: `ghcr.io/openkit/worker@${TEST_DIGEST}` },
         },
-        observedAt: now,
       });
       expect(r1Repeat.revision).toBe(1);
 
@@ -128,7 +139,6 @@ describe('nanohost desired objects store and exchange', () => {
             want: 'run',
             spec: { operation: 'inspect', imageDigest: TEST_DIGEST },
           },
-          observedAt: now,
         })
       ).rejects.toThrow(NanoHostDesiredObjectsRefusal);
 
@@ -138,7 +148,6 @@ describe('nanohost desired objects store and exchange', () => {
         targetId,
         objectId: 'img-1',
         want: 'absent',
-        observedAt: now,
       });
       expect(r2.revision).toBe(2);
       await expect(
@@ -147,7 +156,6 @@ describe('nanohost desired objects store and exchange', () => {
           targetId,
           objectId: 'img-1',
           want: 'run',
-          observedAt: now,
         })
       ).rejects.toThrow(NanoHostDesiredObjectsRefusal);
 
@@ -162,7 +170,6 @@ describe('nanohost desired objects store and exchange', () => {
             want: 'run',
             spec: { operation: 'inspect', imageDigest: TEST_DIGEST },
           },
-          observedAt: now,
         });
       }
       await expect(
@@ -175,7 +182,6 @@ describe('nanohost desired objects store and exchange', () => {
             want: 'run',
             spec: { operation: 'inspect', imageDigest: TEST_DIGEST },
           },
-          observedAt: now,
         })
       ).rejects.toThrow(/exceeds/i);
 

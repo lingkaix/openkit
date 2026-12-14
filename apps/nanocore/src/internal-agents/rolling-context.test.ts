@@ -6,7 +6,7 @@ import type { Item } from '@openkit/protocol';
 import { allocateEntityId, workspaceIdForOwner } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FsStore } from '../lib/store.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
 import {

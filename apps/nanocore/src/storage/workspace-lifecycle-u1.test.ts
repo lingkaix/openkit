@@ -1,3 +1,4 @@
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 // openkit-test-platform: posix
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -45,7 +46,6 @@ import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-rec
 import {
   createWorkerStorageBinding,
   getWorkerStorageBinding,
-  reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
 import {
   listWorkspaceQuarantineRecords,
@@ -87,11 +87,6 @@ import { openWorkspaceDb, openWorkspaceReadDb, readWorkspaceLifecycle } from './
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
-import { allocateSandboxInTransaction } from './sandbox-allocation-native.js';
-import {
-  beginSandboxStopInTransaction,
-  completeSandboxStopAtomicInTransaction,
-} from './sandbox-stop-atomic.js';
 import { createWorkspaceBackup, WORKSPACE_BACKUP_DATABASE_FORMATS } from './workspace-backup.js';
 import {
   commitWorkspaceLifecycle,
@@ -531,41 +526,27 @@ it.each(['store-unpinned', 'store-mismatch'] as const)(
       inputRef: 'w8-package',
       bindingRef: sandboxBindingRef,
     });
-    const reserved = mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-      const owner = { sqlite };
-      const facts = {
-        runtimeTargetId: identity.targetId,
-        deploymentId: identity.deploymentId,
-        workspaceId,
-        threadId: DEMO_THREAD_ID,
-        launchId,
-        responsibleUserId: f.ownerId,
-        authorizeContributor: () => true,
-        purpose: 'work' as const,
-        sandboxBindingRef,
-        layout: {
-          family: 'fixture',
-          version: '1',
-          uid: 1000,
-          gid: 1000,
-          workingDirectory: '/workspace',
-          platform: { architecture: 'amd64', os: 'linux' },
-          targets: [{ target: '/workspace' }],
-        },
-      };
-      const idle = createWorkerStorageBinding(owner, facts);
-      const attachment = reserveWorkerStorageAttachment(owner, {
-        ...facts,
-        storageRef: idle.storageRef,
-        expectedRevision: idle.revision,
-      });
-      allocateSandboxInTransaction(sqlite, {
-        ...sandboxAllocation,
-        runtimeTargetId: identity.targetId,
-        storageRef: attachment.storageRef,
-        timestamp: now,
-      });
-      return attachment;
+    const facts = {
+      runtimeTargetId: identity.targetId,
+      deploymentId: identity.deploymentId,
+      workspaceId,
+      threadId: DEMO_THREAD_ID,
+      launchId,
+      responsibleUserId: f.ownerId,
+      purpose: 'work' as const,
+      layout: {
+        family: 'fixture',
+        version: '1',
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/workspace',
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: [{ target: '/workspace' }],
+      },
+    };
+    const reserved = sandboxFixture(f.coreDb)('reserveVolume', {
+      facts,
+      allocation: { ...sandboxAllocation, runtimeTargetId: identity.targetId, timestamp: now },
     });
     const materialized = await host.value.owner.writeStorageAttachment(
       {
@@ -594,33 +575,12 @@ it.each(['store-unpinned', 'store-mismatch'] as const)(
       }
     );
     expect(materialized).toMatchObject({ hostStoreId: pin });
-    const volume = mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-      const stopRequestId = 'f'.repeat(64);
-      beginSandboxStopInTransaction(sqlite, { sandboxBindingRef, stopRequestId, timestamp: now });
-      completeSandboxStopAtomicInTransaction(sqlite, {
-        sandboxBindingRef,
-        originPhysicalEpoch: epoch,
-        workspaceCleanupReadbackVerified: true,
-        proofKind: 'stopped_ack',
-        stopRequestId,
-        receiptDigest: 'e'.repeat(64),
-        timestamp: now,
-        storageSettlement: {
-          storageRef: materialized.storageRef,
-          expectedRevision: materialized.revision,
-          attachmentGeneration: materialized.attachmentGeneration,
-          outcome: 'available',
-        },
-      });
-      const released = getWorkerStorageBinding(
-        { sqlite },
-        { storageRef: materialized.storageRef }
-      )!;
-      // Present an old retained row: either no historical pin, or a pin from a different store.
-      sqlite
-        .prepare('UPDATE worker_storage_bindings SET host_store_id=? WHERE storage_ref=?')
-        .run(reason === 'store-unpinned' ? null : 'b'.repeat(64), released.storageRef);
-      return released;
+    const volume = sandboxFixture(f.coreDb)('releaseHistorical', {
+      sandboxBindingRef,
+      epoch,
+      now,
+      materialized,
+      reason,
     });
     expect(volume).toMatchObject({ state: 'idle', targets: [{ initialized: true }] });
     closeSchedulerExecutionAttemptWithoutEffects(f.coreDb, {

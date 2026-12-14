@@ -1,3 +1,4 @@
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 // openkit-test-platform: posix
 
 import { execFile, execFileSync } from 'node:child_process';
@@ -239,11 +240,7 @@ import {
   fixtureSandboxIdentity as nanoHostBackendSessionId,
   fixtureSandboxIdentity as nanoHostSandboxId,
 } from '../test-support/sandbox-identity.js';
-import {
-  prepareTestReadySandbox,
-  stopTestReadySandbox,
-  testVolumeAllocation,
-} from '../test-support/sandbox-volume-fixture.js';
+import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import {
   createTestQueueEntry,
   schedulerFixtureInput,
@@ -619,12 +616,16 @@ function modeledPreparationCleanup(
   coreDb: CoreDb,
   backend: FakeWorkerGovernanceBackend
 ): NonNullable<WorkerGovernanceTurnExecutorOptions['cleanupPreparation']> {
-  return (attempt, authorize, now, finish, readyBinding, unenqueued) => {
+  return (attempt, now, finish, readyBinding, unenqueued) => {
     const owner = currentAdmittedTestNanoHostOwner(coreDb);
     if (!owner) throw new Error('The original preparation owner is unavailable.');
     return cleanupNanoHostPreparation(
       coreDb,
-      owner,
+      {
+        read: owner.read,
+        commitCleanupOnly: owner.commitCleanupOnly,
+        writeStorageTransition: owner.workerStorageBinding,
+      },
       attempt,
       () => 'sandbox.delete',
       async (_identity, carriage) => {
@@ -637,7 +638,6 @@ function modeledPreparationCleanup(
         await backend.cleanupSession();
         return { kind: 'deleted', requestId };
       },
-      authorize,
       now,
       finish,
       readyBinding,
@@ -906,8 +906,9 @@ function releasedFixtureVolume(
     runtimeTargetId: target.targetId,
     timestamp: new Date().toISOString(),
   };
-  return mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-    prepareTestReadySandbox(sqlite, runtime, {
+  return sandboxFixture(coreDb)('released', {
+    runtime,
+    volume: {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId,
       responsibleUserId: LOCAL_USER_ID,
@@ -921,9 +922,7 @@ function releasedFixtureVolume(
         platform: { architecture: 'amd64', os: 'linux' },
         targets: [{ target: '/sandbox' }, { target: '/workspace' }],
       },
-    });
-    const { storageRef } = stopTestReadySandbox(sqlite, runtime);
-    return getWorkerStorageBinding({ sqlite }, { storageRef })!;
+    },
   });
 }
 
@@ -954,8 +953,7 @@ async function prepareFixtureStorageAttachment(
     read: owner.read,
     write: owner.writeStorageAttachment,
     authorizeContributor: () => true,
-    isCurrentAttempt: () =>
-      attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+    expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
   } satisfies AdmittedWorkerStorageAttachment;
 }
 
@@ -5387,8 +5385,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           read: owner.read,
           write: owner.writeStorageAttachment,
           authorizeContributor,
-          isCurrentAttempt: () =>
-            attempts.requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
+          expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
         } satisfies AdmittedWorkerStorageAttachment;
         const selected = await reserveWorkerStorageAttachment(
           coreDb,

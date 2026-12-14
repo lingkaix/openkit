@@ -21,9 +21,9 @@ import { securityPublicationIds } from '../security/identifiers.js';
 import { publishSecurityAlarm } from '../security/publication.js';
 import { prepareSecurityThread } from '../security/threads.js';
 import { SecurityTriggerStore } from '../security/trigger.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb } from '../storage/db.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { operationRequest } from '../test-support/operation-request.js';
 

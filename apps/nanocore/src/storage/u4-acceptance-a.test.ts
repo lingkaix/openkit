@@ -367,7 +367,6 @@ it('A14 a no-change Sync retains the worker no-write disposition', async () => {
         kind: 'apply-sync' as const,
         targetId,
         inventory: HostObjectInventorySchema.parse(JSON.parse(inventory().toString())),
-        observedAt: new Date().toISOString(),
       },
     },
   };

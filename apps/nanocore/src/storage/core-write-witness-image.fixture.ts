@@ -111,7 +111,7 @@ export async function acquire(f: Fx) {
   const store = await createTestServerWorkStore(f.core);
   const thread = await createTestServerThread(store, f.core, 'U4', 'conversation');
   const turn = await store.createServerTurn(thread.id, 'Original image', actor);
-  const imageExecution = { actor, workId: turn.id, authorize: () => true };
+  const imageExecution = { actor, workId: turn.id };
   const send = () =>
     exchange.admitImageObject({
       objectId,

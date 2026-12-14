@@ -20,7 +20,6 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import {
-  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHostSettled,
 } from '../test-support/admitted-nanohost.js';
@@ -32,12 +31,11 @@ import {
   recordTestExecutionAttempt,
 } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { testNanoHostParticipantOwner } from '../test-support/nanohost-harness.js';
 import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
-import { prepareTestReadySandbox } from '../test-support/sandbox-volume-fixture.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -153,7 +151,15 @@ describe('Harness delivery localization through real Core and shim owners', () =
           ? vi.spyOn(performance, 'now').mockImplementation(() => coreClock)
           : undefined;
       const responseDelayResets: number[] = [];
+      const dispatched = gate();
       const log = vi.spyOn(console, 'error').mockImplementation((line) => {
+        // The binding callback now precedes an asynchronous delivery check. Reset only
+        // once the real handoff starts, when the response observers will see the reset.
+        if (
+          shape === 'cancel-command' &&
+          JSON.parse(String(line)).event === 'worker.harness.dispatched'
+        )
+          dispatched.resolve();
         if (sampledDelay && JSON.parse(String(line)).event === 'worker.harness.response') {
           // Capture this response's window before its deferred reset can run.
           responseDelayResets.push(delaySource.resetCount);
@@ -296,7 +302,6 @@ describe('Harness delivery localization through real Core and shim owners', () =
         }
         pollCompleted.resolve();
       });
-      const committed = gate();
       const resultEntered = gate();
       const retried = gate();
       const responseFailed = gate();
@@ -324,7 +329,6 @@ describe('Harness delivery localization through real Core and shim owners', () =
           rawTokens = ['workerControlToken', 'inferenceToken', 'capabilityToken'].map(
             (name) => wireCommand.body[name] as string
           );
-          committed.resolve();
           return wireCommand;
         },
         // Model the outside Workspace consumer; this suite proves Core/shim diagnostics, not native execution.
@@ -415,7 +419,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
             stream.end(body);
             if (shape === 'cancel-command' && path.endsWith('/poll') && dispatchCount === 0) {
               await Promise.race([
-                committed.promise,
+                dispatched.promise,
                 headers.then(() => {
                   throw new Error('Expected dispatch before command response.');
                 }),
@@ -519,9 +523,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
           runtimeTargetId: target.identityId,
           timestamp: now,
         };
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-          prepareTestReadySandbox(sqlite, harnessRuntime)
-        );
+        sandboxFixture(coreDb)('harness', { runtime: harnessRuntime });
         await owner.harnessLifecycle({
           kind: 'runtime.create',
           ...harnessRuntime,
@@ -635,33 +637,31 @@ describe('Harness delivery localization through real Core and shim owners', () =
         const submitted = await owner.firstSubmission({ attemptId, observedAt: now });
         if (!submitted.attempt.deadline)
           throw new Error('Diagnostic fixture requires the original submit deadline.');
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-          testNanoHostParticipantOwner.joinParticipant(sqlite, {
-            workspaceId: entry.workspaceId,
-            dbGeneration: 1,
-            sandboxRuntimeId,
-            participantId: testEntityId('sp', 'diag-participant'),
-            launchId,
-            agentId: entry.requestedAgentId,
-            threadId: entry.threadId,
-            turnId: entry.turnId,
-            runOccurrenceId: attemptId,
-            principalId: 'usr_00000000-0000-7000-8000-000000000001',
-            role: 'worker',
-            sharingGroup: 'diag-group',
-            exposureDigest: `sha256:${'a'.repeat(64)}`,
-            exposureVersion: 'diag-package',
-            physicalGroupId: 'diag-process',
-            originalLaunchRef: 'diag-launch-ref',
-            launchSpecDigest: 'diag-spec',
-            originalPlacementRef: 'diag-turn-binding',
-            attemptId,
-            harnessHandleId: 'diag-session-binding',
-            harnessInstanceId: 'diag-harness',
-            harnessSequence: 0,
-            timestamp: now,
-          })
-        );
+        sandboxFixture(coreDb)('join', {
+          workspaceId: entry.workspaceId,
+          dbGeneration: 1,
+          sandboxRuntimeId,
+          participantId: testEntityId('sp', 'diag-participant'),
+          launchId,
+          agentId: entry.requestedAgentId,
+          threadId: entry.threadId,
+          turnId: entry.turnId,
+          runOccurrenceId: attemptId,
+          principalId: 'usr_00000000-0000-7000-8000-000000000001',
+          role: 'worker',
+          sharingGroup: 'diag-group',
+          exposureDigest: `sha256:${'a'.repeat(64)}`,
+          exposureVersion: 'diag-package',
+          physicalGroupId: 'diag-process',
+          originalLaunchRef: 'diag-launch-ref',
+          launchSpecDigest: 'diag-spec',
+          originalPlacementRef: 'diag-turn-binding',
+          attemptId,
+          harnessHandleId: 'diag-session-binding',
+          harnessInstanceId: 'diag-harness',
+          harnessSequence: 0,
+          timestamp: now,
+        });
         const routeBinding = () =>
           readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
             sqlite

@@ -12,6 +12,7 @@ import {
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { arm, within } from '../storage/core-write-witness-journal.fixture.js';
 import { openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
@@ -247,7 +248,8 @@ function imageSteps(sqlite: { prepare: (q: string) => { pluck: () => { all: () =
     .all();
 }
 
-async function authorizeImage(mode: 'sent' | 'keep') {
+async function authorizeImage(mode: 'sent' | 'keep' | 'revoke') {
+  const controller = new AbortController();
   const f = await preparationFixture();
   const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(f.db) };
   const store = await createTestServerWorkStore(f.db);
@@ -257,6 +259,15 @@ async function authorizeImage(mode: 'sent' | 'keep') {
   const exchange = f.dispatch.objectExchange!;
   const client = getControlStoreWorkerClient();
   const post = client.coreJournal.bind(client);
+  const pause =
+    mode === 'revoke'
+      ? arm((s) =>
+          s.pauseWorkerAt('before-dequeue', {
+            operation: 'core-journal',
+            databaseKey: `core:${f.db.sqlite.name}`,
+          })
+        )
+      : undefined;
   let published: { revision: number; objects: Array<{ id: string; want: string }> } | undefined;
   let exposure: unknown;
   const spy = vi.spyOn(client, 'coreJournal').mockImplementation(async (...args) => {
@@ -284,11 +295,13 @@ async function authorizeImage(mode: 'sent' | 'keep') {
         .prepare('SELECT ever_contacted FROM host_desired_objects WHERE object_id = ?')
         .pluck()
         .get(objectId);
+      controller.abort();
     }
     return ack;
   });
-  const res = await exchange
+  const admission = exchange
     .admitImageObject({
+      signal: controller.signal,
       objectId,
       operation: 'image.acquire',
       spec: { operation: 'acquire', imageReference: imageDigest },
@@ -300,11 +313,26 @@ async function authorizeImage(mode: 'sent' | 'keep') {
       imageExecution: {
         actor,
         workId: turn.id,
-        authorize: () => mode === 'keep' || imageSteps(f.db.sqlite).length === 0,
       },
     })
     .catch((error: unknown) => error)
     .finally(() => spy.mockRestore());
+  if (pause) {
+    try {
+      await within(pause.reached);
+      expect(
+        f.db.sqlite
+          .prepare(
+            "UPDATE users SET status='disabled', disabled_at=? WHERE id=? AND status='active'"
+          )
+          .run(new Date().toISOString(), actor.id).changes
+      ).toBe(1);
+    } finally {
+      pause.release();
+      pause.disarm();
+    }
+  }
+  const res = await admission;
   const snapshot = await exchange.exchange(
     f.physical,
     Buffer.from(
@@ -325,6 +353,16 @@ async function authorizeImage(mode: 'sent' | 'keep') {
   return { f, exchange, objectId, res, snapshot, published, exposure };
 }
 
+it('refuses an image intent when its user is disabled after the public call', async () => {
+  const { res, snapshot, f, objectId } = await authorizeImage('revoke');
+  expect(res).toMatchObject({ code: 'precondition', commit: 'not-committed' });
+  expect(imageSteps(f.db.sqlite)).toEqual([]);
+  expect(snapshot.objects).toEqual([]);
+  expect(
+    f.db.sqlite.prepare('SELECT * FROM host_desired_objects WHERE object_id=?').get(objectId)
+  ).toBeUndefined();
+});
+
 it('S1 a Run listed in a served Sync records exposure before the response is returned', async () => {
   const { published, exposure, objectId } = await authorizeImage('sent');
   expect(published?.objects).toMatchObject([{ id: objectId, want: 'run' }]);
@@ -335,7 +373,12 @@ it('S2 a Run listed in a served Sync is never settled cancelled after authorizat
   const { res, snapshot, published, objectId, f } = await authorizeImage('sent');
   expect(published?.objects).toMatchObject([{ id: objectId, want: 'run' }]);
   expect(res).toBeInstanceOf(Error);
-  expect(imageSteps(f.db.sqlite)).toEqual(['unknown']);
+  expect(imageSteps(f.db.sqlite)).toEqual(['intent']);
+  expect(
+    f.db.sqlite
+      .prepare('SELECT want,settled_at FROM host_desired_objects WHERE object_id=?')
+      .get(objectId)
+  ).toEqual({ want: 'absent', settled_at: null });
   expect(snapshot.objects.filter((entry) => entry.want === 'run')).toEqual([]);
 });
 
@@ -369,7 +412,7 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
             ref: imageDigest,
           }),
         },
-        imageExecution: { actor, workId: turn.id, authorize: () => true },
+        imageExecution: { actor, workId: turn.id },
       })
     : await exchange.admitImageObject({
         objectId,

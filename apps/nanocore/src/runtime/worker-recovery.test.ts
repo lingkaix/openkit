@@ -32,12 +32,12 @@ import type { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js
 import { classifyDirectTaskCheckpointAfterSchedulerRecovery } from '../mode-entry-routes.js';
 import { OperationError } from '../operation-error.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import {
   ControlStoreWorkerError,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';

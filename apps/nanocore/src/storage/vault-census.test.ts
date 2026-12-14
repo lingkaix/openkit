@@ -31,10 +31,7 @@ import {
   listVaultReferences,
 } from '../vault/vault-references.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
-import {
-  ControlProductPreconditionError,
-  closeWorkspaceProductReadHandles,
-} from './control-store-product-records.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -47,6 +44,7 @@ import {
   workspaceDbPath,
 } from './db.js';
 import { userDbPath } from './fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { moveVaultFixtureRow, vaultFixtureFile } from './test-support/vault-owner-files.js';
 import { provisionVaultWorkspace } from './test-support/vault-retained-fixtures.js';

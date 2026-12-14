@@ -25,7 +25,6 @@ import {
   updateWorkspaceSyncReviewDecision,
 } from './runtime/workspace-sync-records.js';
 import { createSchedulerAdmissionEntry, denySchedulerAdmissionEntry } from './scheduler-records.js';
-import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import {
   type CoreDb,
@@ -34,6 +33,7 @@ import {
   serverStoragePath,
   type WorkspaceDb,
 } from './storage/db.js';
+import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { openAdmittedTestNanoHost } from './test-support/admitted-nanohost.js';
 import { type createApp, createAppWithWorkspaceAuthority } from './test-support/app.js';

@@ -1,19 +1,23 @@
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
 import { denyPendingRequest, raisePendingRequest } from '../runtime/pending-requests.js';
+import { seedReceipt } from '../test-support/receipt-setup.js';
 import { commandRequestKey } from './command-request-records.js';
 import { discordInteractionEnvelope, inspectPendingDecision } from './communication-inbound.js';
 import type { ChannelInboundOrigin } from './communication-port.js';
 import { commandInputHash } from './control-store-input.js';
 import { bindWorkspaceSqlite } from './db.js';
 import { applyNativeScopeMigrations } from './migrate.js';
-import { writeCommandRequestRecordInDb } from './receipt-table-writes.js';
 
-it('proves only the original committed Workspace response with its exact input, actor and raising Turn', () => {
-  const sqlite = new Database(':memory:');
+it('proves only the original committed Workspace response with its exact input, actor and raising Turn', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-communication-receipt-'));
+  const sqlite = new Database(join(root, 'workspace.sqlite'));
   try {
     applyNativeScopeMigrations(sqlite, 'workspace');
     const origin: ChannelInboundOrigin = {
@@ -27,7 +31,7 @@ it('proves only the original committed Workspace response with its exact input, 
       disclosureDigest: sha256Hex('disclosure'),
       operation: 'approval.respond',
     };
-    const db = bindWorkspaceSqlite(sqlite, '.', origin.workspaceId);
+    const db = bindWorkspaceSqlite(sqlite, root, origin.workspaceId);
     const createdAt = '2026-11-20T10:00:00.000Z';
     const expiresAt = '2026-11-27T10:00:00.000Z';
     const scope = {
@@ -64,7 +68,11 @@ it('proves only the original committed Workspace response with its exact input, 
       now: createdAt,
     });
     expect(inspectPendingDecision(db, origin, createdAt, inputHash)).toBeNull();
-    writeCommandRequestRecordInDb(db, receipt);
+    await seedReceipt(sqlite.name, {
+      kind: 'command',
+      workspaceId: origin.workspaceId,
+      input: receipt,
+    });
     expect(inspectPendingDecision(db, origin, createdAt, inputHash)).toBeNull();
 
     denyPendingRequest(
@@ -98,5 +106,6 @@ it('proves only the original committed Workspace response with its exact input, 
     expect(inspectPendingDecision(db, origin, expiresAt, inputHash)).toBeNull();
   } finally {
     sqlite.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

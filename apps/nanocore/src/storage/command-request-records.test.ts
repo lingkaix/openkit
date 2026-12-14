@@ -22,10 +22,7 @@ import {
   readDurableCommandRequestRecords,
 } from './command-request-records.js';
 import { ControlAdmissionSchema } from './control-store-admission-codecs.js';
-import {
-  closeWorkspaceProductReadHandles,
-  openControlStoreProductReadHandle,
-} from './control-store-product-records.js';
+import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import {
   bindWorkspaceSqlite,
@@ -36,6 +33,7 @@ import {
   type WorkspaceDb,
 } from './db.js';
 import { coreDbPath, workspaceDbPath } from './fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { applyScopedMigrations } from './migrate.js';
 import { recordCommandRequestRecordInDb } from './receipt-table-writes.js';
 import { controlThreads } from './schema/index.js';

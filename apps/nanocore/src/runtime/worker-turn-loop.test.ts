@@ -27,12 +27,9 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import {
-  joinTestHarnessRun,
-  testNanoHostParticipantOwner,
-} from '../test-support/nanohost-harness.js';
+import { testHarnessJoin } from '../test-support/nanohost-harness.js';
 import { admitTestNativeEnvironment } from '../test-support/native-environment.js';
-import { prepareTestReadySandbox } from '../test-support/sandbox-volume-fixture.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
@@ -46,14 +43,6 @@ import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js'
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
 import * as attempts from './execution-attempt-records.js';
 import { commandInputHash } from './idempotent-command.js';
-import {
-  createNanoHostHarnessRuntime,
-  openNanoHostHarnessHandle,
-} from './nanohost-harness-records.js';
-import {
-  allocateNanoHostRuntimeTargetConnectionGeneration,
-  upsertNanoHostRuntimeTarget,
-} from './nanohost-runtime-target-records.js';
 import { TurnStartValidationError } from './orchestrator.js';
 import {
   markWorkerBackendWorkspaceHandoffComplete,
@@ -663,22 +652,20 @@ function admittedWorker(
         );
         const backendSessionId = testEntityId('sbxi', turnId);
         // The outside peer's fixture records model exact placement without starting a process.
-        writeNanoHostFixture(coreDb, (owner) => {
-          const allocation = allocateNanoHostRuntimeTargetConnectionGeneration(owner, {
-            deploymentId: readDataRootLayoutMarker(coreDb.dataRoot).deploymentId,
-            identityId: 'identity_local',
-            observedAt: timestamp,
-            targetId: 'target_local',
-          });
-          const target = upsertNanoHostRuntimeTarget(owner, {
-            ...allocation,
-            freshEmpty: true,
-            observedAt: timestamp,
+        const target = sandboxFixture(serverStoragePath(coreDb.dataRoot, 'nanohost'))(
+          'readyTarget',
+          {
+            allocation: {
+              deploymentId: readDataRootLayoutMarker(coreDb.dataRoot).deploymentId,
+              identityId: 'identity_local',
+              observedAt: timestamp,
+              targetId: 'target_local',
+            },
             physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
             receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-            predecessorFenced: true,
-            ready: true,
-          });
+          }
+        );
+        writeNanoHostFixture(coreDb, (owner) => {
           recordWorkerBackendSessionMaterializing(
             coreDb,
             {
@@ -1594,45 +1581,46 @@ it.each([
         ready, fresh_empty, physical_epoch, observed_at, slot_count, lifecycle_state
       ) VALUES ('nanohost', 'identity', 'deployment', 1, 1, 1, 1, ?, ?, 1, 'Online')`)
             .run('hepoch_019af584-eeee-7abc-8123-456789abcdef', at);
-          const runtime = {
-            adapterId: 'codex',
-            adapterVersion: '0.153.4',
-            harnessBindingRef: 'harness-binding',
-            harnessCompatibilityKey: 'd'.repeat(64),
-            harnessInstanceId: 'harness',
-            imageDigest: `sha256:${'f'.repeat(64)}`,
-            originPhysicalEpoch: 'hepoch_019af584-eeee-7abc-8123-456789abcdef',
-            sandboxBindingRef: 'sandbox-binding',
-            sandboxCompatibilityKey: 'a'.repeat(64),
-            sandboxIntegrationBindingRef: 'integration-binding',
-            sandboxRuntimeId: testEntityId('sbxi', 'cancel-occupied'),
-            runtimeTargetId: 'nanohost',
-            timestamp: at,
-          } as const;
-          prepareTestReadySandbox(owner.sqlite, runtime);
-          createNanoHostHarnessRuntime(owner, runtime);
-          const handle = {
-            bindingCompatibilityKey: 'b'.repeat(64),
-            launchId: 'launch_00000000-0000-7c9b-868b-c8bf0628ce98',
-            harnessHandleId: 'as-binding',
-            effectiveSetupGeneration: 1,
-            harnessInstanceId: 'harness',
-            threadId: 'th_00000000-0000-7000-8000-000000000001',
-            timestamp: at,
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          };
-          openNanoHostHarnessHandle(owner, handle);
-          const attemptId = testEntityId('attempt', 'cancel-occupied');
-          const turnId = 'tu_00000000-0000-7952-9279-bc2b017e274b';
-          joinTestHarnessRun(owner.sqlite, {
+        });
+        const runtime = {
+          adapterId: 'codex',
+          adapterVersion: '0.153.4',
+          harnessBindingRef: 'harness-binding',
+          harnessCompatibilityKey: 'd'.repeat(64),
+          harnessInstanceId: 'harness',
+          imageDigest: `sha256:${'f'.repeat(64)}`,
+          originPhysicalEpoch: 'hepoch_019af584-eeee-7abc-8123-456789abcdef',
+          sandboxBindingRef: 'sandbox-binding',
+          sandboxCompatibilityKey: 'a'.repeat(64),
+          sandboxIntegrationBindingRef: 'integration-binding',
+          sandboxRuntimeId: testEntityId('sbxi', 'cancel-occupied'),
+          runtimeTargetId: 'nanohost',
+          timestamp: at,
+        } as const;
+        const handle = {
+          bindingCompatibilityKey: 'b'.repeat(64),
+          launchId: 'launch_00000000-0000-7c9b-868b-c8bf0628ce98',
+          harnessHandleId: 'as-binding',
+          effectiveSetupGeneration: 1,
+          harnessInstanceId: 'harness',
+          threadId: 'th_00000000-0000-7000-8000-000000000001',
+          timestamp: at,
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        };
+        const attemptId = testEntityId('attempt', 'cancel-occupied');
+        const turnId = 'tu_00000000-0000-7952-9279-bc2b017e274b';
+        sandboxFixture(serverStoragePath(coreDb.dataRoot, 'nanohost'))('register', {
+          runtimes: [runtime],
+          handles: [handle],
+          claim: testHarnessJoin({
             ...handle,
             sandboxRuntimeId: runtime.sandboxRuntimeId,
             attemptId,
             turnId,
             harnessSequence: 1,
             originalLaunchRef: 'cancel-occupied',
-          });
-          testNanoHostParticipantOwner.settleParticipantRun(owner.sqlite, {
+          }),
+          run: {
             incarnationId: runtime.sandboxRuntimeId,
             originalKey: 'cancel-occupied-start',
             timestamp: at,
@@ -1640,7 +1628,7 @@ it.each([
             handleId: handle.harnessHandleId,
             sequence: 1,
             result: { operation: 'turn.start', attemptId, turnId },
-          });
+          },
         });
       }
       if (kind === 'backend')

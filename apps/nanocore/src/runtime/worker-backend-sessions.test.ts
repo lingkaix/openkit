@@ -11,6 +11,7 @@ import {
   ControlStoreWorkerError,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import { isCoreWriteWireCommandEnvelope } from '../storage/core-write-ports.js';
 import {
   type CoreDb,
   openCoreDb,
@@ -33,8 +34,9 @@ import {
   recordTestExecutionAttempt,
 } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { joinTestHarnessRun } from '../test-support/nanohost-harness.js';
+import { testHarnessJoin } from '../test-support/nanohost-harness.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import {
   fixtureSandboxIdentity as nanoHostBackendSessionId,
   fixtureSandboxIdentity as nanoHostSandboxId,
@@ -49,10 +51,7 @@ import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js'
 import * as attemptActionOwners from './execution-attempt-records.js';
 import { readCreateOrReservationOccurrence } from './nanohost-create-journal.js';
 import { openNanoHostHarnessHandle } from './nanohost-harness.js';
-import {
-  getNanoHostRuntimeTarget,
-  mutateNanoHostRuntimeTarget,
-} from './nanohost-runtime-target-records.js';
+import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import {
   getWorkerBackendSession,
   markWorkerBackendSessionLaunching,
@@ -74,9 +73,7 @@ function backendFixtureDb(coreDb: CoreDb) {
 }
 
 function fixtureTarget(coreDb: CoreDb, input: ControlRuntimeTargetInput) {
-  const result = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-    mutateNanoHostRuntimeTarget({ sqlite }, input)
-  );
+  const result = sandboxFixture(coreDb)('target', input);
   if (!result) throw new Error('Fixture RuntimeTarget did not settle.');
   return result;
 }
@@ -332,7 +329,7 @@ it('rolls back V1 on a pin abort or foreign incarnation, then refuses a second a
         read: value.read,
         write: value.owner.writeStorageAttachment,
         authorizeContributor: () => true,
-        isCurrentAttempt: () => true,
+        expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
       }
     );
   const placement = () => readNanoHostOriginalPlacement(backendFixtureDb(coreDb), ref);
@@ -487,8 +484,9 @@ async function prepareBackendLaunch(
     workspaceId: lineage.workspaceId,
     timestamp,
   });
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-    joinTestHarnessRun(sqlite, {
+  sandboxFixture(coreDb)(
+    'join',
+    testHarnessJoin({
       ...lineage,
       attemptId,
       launchId: identity.launchId,
@@ -1203,7 +1201,9 @@ vi.mock('node:worker_threads', async (load) => {
             const originalExec = Database.prototype.exec;
             const gate = workerData.backendGate;
             let backendWrite = false;
-            parentPort.on('message', value => {
+            parentPort.on('message', message => {
+              if(message.kind!=='core-write-command')return;
+              const value=message.command;
               backendWrite = value.operation === 'backend-session' ||
                 (value.operation === 'nanohost-owner' &&
                   (['backend-session', 'backend-session-materialize'].includes(value.mutation.kind) ||
@@ -1246,12 +1246,16 @@ vi.mock('node:worker_threads', async (load) => {
       }
 
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const command = args[0] as { operation?: string; mutation?: { kind: string } };
+        const envelope = args[0];
         if (
           backendNativeInterception.gate !== undefined &&
-          command.operation === 'nanohost-owner' &&
-          (command.mutation?.kind === 'backend-session' ||
-            command.mutation?.kind === 'backend-session-materialize') &&
+          isCoreWriteWireCommandEnvelope(envelope) &&
+          envelope.operation === 'nanohost-owner' &&
+          typeof envelope.command.mutation === 'object' &&
+          envelope.command.mutation !== null &&
+          'kind' in envelope.command.mutation &&
+          (envelope.command.mutation.kind === 'backend-session' ||
+            envelope.command.mutation.kind === 'backend-session-materialize') &&
           !backendNativeInterception.workers.includes(this)
         ) {
           backendNativeInterception.workers.push(this);

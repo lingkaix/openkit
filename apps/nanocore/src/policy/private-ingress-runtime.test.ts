@@ -22,8 +22,8 @@ import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { readAdmittedPolicyDocument } from '../policy/configuration.js';
 import { openCommunicationFixture } from '../storage/communication-worker.test-support.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import {
