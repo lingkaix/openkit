@@ -3401,7 +3401,7 @@ mod tests {
             [HostObjectStatus::Attempting { id, attempt: 1, .. }] if id == "slow"
         ));
         kernel.note_exchange_sent(70_001);
-        assert!(work_actions(kernel.decide(desired, 70_001)).is_empty());
+        assert!(work_actions(kernel.decide(desired(), 70_001)).is_empty());
     }
 
     #[test]
