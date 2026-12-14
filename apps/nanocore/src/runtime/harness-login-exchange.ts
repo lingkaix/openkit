@@ -102,27 +102,23 @@ export function createHarnessLoginExchange(input: {
         };
         recheckObservation();
         const observedAt = new Date().toISOString();
-        await getControlStoreWorkerClient().vault(
-          dependencies.coreDb,
-          'reference-login-observe',
-          {
-            context,
-            referenceId,
-            grantId: grant.grantId,
-            planId,
-            receiptId: command.receiptId,
+        recheckObservation();
+        await getControlStoreWorkerClient().vault(dependencies.coreDb, 'reference-login-observe', {
+          context,
+          referenceId,
+          grantId: grant.grantId,
+          planId,
+          receiptId: command.receiptId,
+          materialGeneration: command.materialGeneration,
+          accountId,
+          now: () => observedAt,
+          observations: {
+            ...command.observation,
+            observedAt,
+            bindingId: context.harnessHandleId,
             materialGeneration: command.materialGeneration,
-            accountId,
-            now: () => observedAt,
-            observations: {
-              ...command.observation,
-              observedAt,
-              bindingId: context.harnessHandleId,
-              materialGeneration: command.materialGeneration,
-            },
           },
-          recheckObservation
-        );
+        });
         recheckObservation();
         return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
       }

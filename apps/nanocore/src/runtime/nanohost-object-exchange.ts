@@ -280,8 +280,6 @@ export interface HostImageRecoveryRequest {
 export interface HostSandboxAdmitRequest {
   readonly spec: HostSandboxObjectSpec;
   readonly targetId?: string | undefined;
-  /** When true, commits the Core Sandbox allocation decision and desired Run in one core.sqlite transaction. */
-  readonly commitAllocationDecision?: boolean | undefined;
   readonly authorize?: (() => void | Promise<void>) | undefined;
   readonly signal?: AbortSignal | undefined;
 }
@@ -849,17 +847,20 @@ export function createNanoHostObjectExchange(
   function buildHostTenureBinding(
     readiness: NanoHostExchangeReadiness | null | undefined
   ): HostTenureBinding | null {
-    if (!readiness) return null;
-    const connectionId =
-      readiness.connectionId ??
-      `${readiness.targetId}:${readiness.physicalEpoch}:${readiness.connectionGeneration}`;
+    if (
+      !readiness ||
+      typeof readiness.connectionId !== 'string' ||
+      readiness.connectionId.length === 0
+    ) {
+      return null;
+    }
     return {
       targetId: readiness.targetId,
       deploymentId: readiness.deploymentId,
       identityId: readiness.identityId,
       physicalEpoch: readiness.physicalEpoch,
       connectionGeneration: readiness.connectionGeneration,
-      connectionId,
+      connectionId: readiness.connectionId,
       receiptStoreId: readiness.receiptStoreId,
     };
   }
@@ -2623,7 +2624,11 @@ export function createNanoHostObjectExchange(
       (record) => {
         // WB6 / DB08: Committed mark-zero cancellation (`want === 'forget' && settledAt !== null`
         // with no Host status) wakes durable waiters immediately without waiting for a Host report.
-        if (record.want === 'forget' && record.settledAt !== null && record.lastStatus === null) {
+        if (
+          record.want === 'forget' &&
+          record.settledAt !== null &&
+          committedStatusOf(record) === null
+        ) {
           return new NanoHostObjectExchangeError(
             409,
             'nanohost_object_absent',
@@ -2707,18 +2712,16 @@ export function createNanoHostObjectExchange(
     rawRequest: HostSandboxAdmitRequest
   ): Promise<HostObjectAdmitResult> {
     rawRequest = freezeEntry(rawRequest);
-    // B-P3 / D05: Freeze spec, targetId, commitAllocationDecision, signal, and readiness synchronously
-    // BEFORE any await or caller callback (`authorize`).
+    // B-P3 / D05 / DB16: Freeze spec, targetId, signal, and readiness synchronously BEFORE any
+    // await or caller callback (`authorize`); Core determines allocation duty from `scheduler_execution_attempts`.
     const frozenInput = freezePlainEntryValue({
       spec: rawRequest.spec,
       ...(rawRequest.targetId !== undefined ? { targetId: rawRequest.targetId } : {}),
-      commitAllocationDecision: Boolean(rawRequest.commitAllocationDecision),
     });
     const signal = rawRequest.signal;
     const authorize = rawRequest.authorize;
     const spec = HostSandboxObjectSpecSchema.parse(frozenInput.spec);
     deps.validateSandboxSpec?.(spec);
-    const commitAllocationDecision = frozenInput.commitAllocationDecision;
     const entry = freezeExchangeEntry({ explicitTargetId: frozenInput.targetId, signal });
     const readiness = entry.readiness;
     const targetId = entry.targetId;
@@ -2735,62 +2738,24 @@ export function createNanoHostObjectExchange(
     }
     assertFrozenEntryActive(entry, 'sandbox.create', spec.createRequestId);
     try {
-      let revision: number;
-      if (commitAllocationDecision) {
-        const coreDb = requireCoreDb();
-        let result: Awaited<ReturnType<typeof mutateHostDesiredObjects>>;
-        try {
-          result = await mutateHostDesiredObjects(
-            coreDb,
-            {
-              kind: 'admit-sandbox-allocation',
-              targetId,
-              spec,
-              observedAt: now(),
-            },
-            {
-              readiness: entry.readiness,
-              readinessFrozen: true,
-              deadline: entry.deadline,
-              signal: entry.signal,
-              originalKey: {
-                kind: 'host-desired-object',
-                scope: targetId,
-                key: spec.incarnationId,
-              },
-            }
-          );
-        } catch (error) {
-          translateRefusal(error);
+      const revision = await upsertDesiredObject(
+        targetId,
+        {
+          id: spec.incarnationId,
+          kind: 'sandbox',
+          want: 'run',
+          spec,
+        },
+        null,
+        undefined,
+        undefined,
+        {
+          readiness: entry.readiness,
+          readinessFrozen: true,
+          deadline: entry.deadline,
+          signal: entry.signal,
         }
-        if (result.kind !== 'admit-sandbox-allocation') {
-          throw new NanoHostObjectExchangeError(
-            500,
-            'nanohost_object_store_unavailable',
-            'Unexpected Core Sandbox allocation admission result.'
-          );
-        }
-        revision = result.revision;
-      } else {
-        revision = await upsertDesiredObject(
-          targetId,
-          {
-            id: spec.incarnationId,
-            kind: 'sandbox',
-            want: 'run',
-            spec,
-          },
-          null,
-          undefined,
-          undefined,
-          {
-            readiness: entry.readiness,
-            readinessFrozen: true,
-            deadline: entry.deadline,
-            signal: entry.signal,
-          }
-        );
-      }
+      );
       const record = readDesiredObject(targetId, spec.incarnationId);
       return {
         targetId,
@@ -2799,12 +2764,7 @@ export function createNanoHostObjectExchange(
         status: committedStatusOf(record),
       };
     } catch (error) {
-      if (
-        (error instanceof NanoHostObjectExchangeError && error.status === 503) ||
-        (commitAllocationDecision &&
-          error instanceof NanoHostObjectExchangeError &&
-          error.status === 409)
-      ) {
+      if (error instanceof NanoHostObjectExchangeError && error.status === 503) {
         throw deps.createNotEnqueuedError('sandbox.create', spec.createRequestId, error.message);
       }
       throw error;

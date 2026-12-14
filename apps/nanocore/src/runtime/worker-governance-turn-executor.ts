@@ -2722,30 +2722,25 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           if (current().reference.currentVersion !== binding.materialVersion)
             throw new Error('Provider generation changed during delivery.');
           const verified = requireWorkerProviderProtection(binding, proof);
-          return await getControlStoreWorkerClient().vault(
-            coreDb,
-            'receipt-create',
-            {
-              receiptId: binding.receiptId,
-              planId: binding.planId,
-              grantId: binding.grantId,
-              launchId: consumer.scope.launchId,
-              backendSummary: workerProviderBackendSummary(verified),
-              injectedAt: this.currentTime(),
-              expiresAt: grant.expiresAt,
-              revocationStatus: 'active',
-              workerAuthority: {
-                consumer: {
-                  snapshotId: consumer.snapshotId,
-                  scope: consumer.scope,
-                  agent: { agentId: consumer.agent.agentId },
-                },
-                declarations: [declaration],
-                materialVersion: binding.materialVersion,
+          return await getControlStoreWorkerClient().vault(coreDb, 'receipt-create', {
+            receiptId: binding.receiptId,
+            planId: binding.planId,
+            grantId: binding.grantId,
+            launchId: consumer.scope.launchId,
+            backendSummary: workerProviderBackendSummary(verified),
+            injectedAt: this.currentTime(),
+            expiresAt: grant.expiresAt,
+            revocationStatus: 'active',
+            workerAuthority: {
+              consumer: {
+                snapshotId: consumer.snapshotId,
+                scope: consumer.scope,
+                agent: { agentId: consumer.agent.agentId },
               },
+              declarations: [declaration],
+              materialVersion: binding.materialVersion,
             },
-            recheckAuthority
-          );
+          });
         }
         if (active.length !== 1 || active[0]!.receiptId !== input.expectedReceiptId)
           throw new OperationError(
@@ -2754,18 +2749,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             409
           );
         await recheckAuthority();
-        await getControlStoreWorkerClient().vault(
-          coreDb,
-          'binding-revoke-withdraw',
-          {
-            receiptId: active[0]!.receiptId,
-            planId: plan.planId,
-            launchId: original.scope.launchId,
-            plan,
-            coreAuthority: input.coreAuthority,
-          },
-          recheckAuthority
-        );
+        await getControlStoreWorkerClient().vault(coreDb, 'binding-revoke-withdraw', {
+          receiptId: active[0]!.receiptId,
+          planId: plan.planId,
+          launchId: original.scope.launchId,
+          plan,
+          coreAuthority: input.coreAuthority,
+        });
         await this.revokeCredentialBindings(store, [original.scope.launchId], 'binding');
         await getControlStoreWorkerClient().vault(coreDb, 'binding-revoke-receipts-complete', {
           planId: plan.planId,
@@ -2845,18 +2835,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           );
         await recheckAuthority();
         // Withdraw authority before awaiting physical removal; failure retains the existing stale receipt.
-        await getControlStoreWorkerClient().vault(
-          coreDb,
-          'binding-revoke-withdraw',
-          {
-            receiptId: previous.receiptId,
-            planId: plan.planId,
-            launchId: original.scope.launchId,
-            plan,
-            coreAuthority: input.coreAuthority,
-          },
-          recheckAuthority
-        );
+        await getControlStoreWorkerClient().vault(coreDb, 'binding-revoke-withdraw', {
+          receiptId: previous.receiptId,
+          planId: plan.planId,
+          launchId: original.scope.launchId,
+          plan,
+          coreAuthority: input.coreAuthority,
+        });
         await this.revokeCredentialBindings(store, [original.scope.launchId], 'binding');
         await getControlStoreWorkerClient().vault(coreDb, 'binding-revoke-receipts-complete', {
           planId: plan.planId,
@@ -2935,34 +2920,29 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const [verified] = requireExecutionCredentialReceipts([binding], [proof]);
       if (current().reference.currentVersion !== binding.material.version)
         throw new Error('Credential material generation changed during replacement.');
-      await getControlStoreWorkerClient().vault(
-        coreDb,
-        'binding-replace-complete',
-        {
-          previousReceiptId: previous.receiptId,
-          coreAuthority: input.coreAuthority,
-          authority: {
-            consumer: {
-              snapshotId: consumer.snapshotId,
-              scope: consumer.scope,
-              agent: { agentId: consumer.agent.agentId },
-            },
-            declaration,
-            materialVersion: binding.material.version,
+      await getControlStoreWorkerClient().vault(coreDb, 'binding-replace-complete', {
+        previousReceiptId: previous.receiptId,
+        coreAuthority: input.coreAuthority,
+        authority: {
+          consumer: {
+            snapshotId: consumer.snapshotId,
+            scope: consumer.scope,
+            agent: { agentId: consumer.agent.agentId },
           },
-          receipt: {
-            receiptId,
-            planId: plan.planId,
-            grantId: grant.grantId,
-            launchId: consumer.scope.launchId,
-            backendSummary: JSON.stringify({ ...verified, replacesReceiptId: previous.receiptId }),
-            injectedAt: this.currentTime(),
-            expiresAt: grant.expiresAt,
-            revocationStatus: 'active',
-          },
+          declaration,
+          materialVersion: binding.material.version,
         },
-        recheckAuthority
-      );
+        receipt: {
+          receiptId,
+          planId: plan.planId,
+          grantId: grant.grantId,
+          launchId: consumer.scope.launchId,
+          backendSummary: JSON.stringify({ ...verified, replacesReceiptId: previous.receiptId }),
+          injectedAt: this.currentTime(),
+          expiresAt: grant.expiresAt,
+          revocationStatus: 'active',
+        },
+      });
       return verified!;
     } catch (cause) {
       const secondary: unknown[] = [];

@@ -176,14 +176,14 @@ export function stageCellFor(
   v101: CoreWriteV101Context,
   stage: CoreWriteCommitStageKind
 ): DecisionCellRef {
-  if (v101.stagePlan) {
-    const matched = v101.stagePlan.stages.find((entry) => entry.stage === stage);
-    if (!matched) {
-      throw new Error(`Missing stage decision cell for commit stage "${stage}".`);
-    }
-    return matched.cell;
+  if (!v101.stagePlan) {
+    throw new Error(`Missing multi-stage decision plan for commit stage "${stage}".`);
   }
-  return v101.decisionCell;
+  const matched = v101.stagePlan.stages.find((entry) => entry.stage === stage);
+  if (!matched) {
+    throw new Error(`Missing stage decision cell for commit stage "${stage}".`);
+  }
+  return matched.cell;
 }
 
 export function finalizeCellPreDecidingNotCommitted(cell: DecisionCellRef): void {
@@ -720,80 +720,123 @@ export function enforceHostTenureInTxHelper(
   ) => Value
 ): void {
   if (!request.v101) return;
-  const mutationKey = resolveCoreWriteMutationKey(request);
+  const rawMutationKey = resolveCoreWriteMutationKey(request);
+  const mutationKey =
+    rawMutationKey === 'core-journal.host-desired-objects.upsert' &&
+    request.operation === 'core-journal' &&
+    request.input.kind === 'host-desired-objects' &&
+    request.input.mutation.kind === 'upsert' &&
+    request.input.mutation.object.want !== 'run'
+      ? 'core-journal.host-desired-objects.advance-want'
+      : rawMutationKey;
   const permission = CORE_WRITE_PERMISSION_TABLE[mutationKey];
   const family = resolveHostAuthorityWriteFamily(request);
-  if (permission.permissionKind === 'no-host' && family === null) return;
-  if (family === null) return;
-  const discipline =
-    permission.permissionKind === 'live-host-action'
-      ? 'current-ready-and-connection'
-      : permission.permissionKind === 'original-connection-close'
-        ? 'original-connection-close'
-        : permission.permissionKind === 'worker-control'
-          ? 'worker-control'
-          : HOST_AUTHORITY_OPERATION_DISCIPLINE[family];
   const expected = request.v101.expectedTenure;
-  if (discipline === 'current-ready-and-connection' && expected === null) {
-    throw new HostTenureCheckRefusalError(
-      'tenure_mismatch',
-      `Host-authority operation ${family} requires an authenticated HostTenureBinding.`
-    );
-  }
   const actualTargetId = extractActualTargetIdFromRequest(request);
-  if (actualTargetId !== undefined) {
-    if (expected !== null && expected.targetId !== actualTargetId) {
-      throw new HostTenureCheckRefusalError(
-        'tenure_mismatch',
-        `Host-authority mutation target (${actualTargetId}) disagrees with expected Host tenure (${expected.targetId}).`
-      );
-    }
-    if (
-      (request.v101.originalKey.kind === 'host-desired-object' ||
-        (request.operation === 'core-journal' &&
-          request.input.kind === 'host-desired-objects' &&
-          request.v101.originalKey.kind === 'revision')) &&
-      request.v101.originalKey.scope !== actualTargetId
-    ) {
-      throw new HostTenureCheckRefusalError(
-        'tenure_mismatch',
-        `Host-authority original key scope (${request.v101.originalKey.scope}) disagrees with mutation target (${actualTargetId}).`
-      );
-    }
-  }
-  if (discipline === 'current-ready-and-connection' && actualTargetId === undefined) {
-    throw new HostTenureCheckRefusalError(
-      'tenure_mismatch',
-      `Host-authority operation ${family} did not declare an actual targetId in its payload.`
-    );
-  }
   let current: CurrentHostReadyFacts | null = null;
-  if (owner.serverOwner === 'nanohost') {
-    current = readCurrentHostReadyFactsFromNative(sqlite, actualTargetId);
-  } else if (owner.scopeDb?.scope === 'core') {
-    const expectedNativePath = serverStoragePath(owner.scopeDb.dataRoot, 'nanohost');
-    let nativePath: string | undefined;
-    let nativeIdentity: string | undefined;
-    for (const candidate of databases.values()) {
-      if (candidate.serverOwner === 'nanohost' && candidate.path === expectedNativePath) {
-        nativePath = candidate.path;
-        nativeIdentity = candidate.identity;
-        break;
-      }
-    }
-    if (!nativePath) {
-      nativePath = expectedNativePath;
-      const stat = lstatSync(nativePath, { bigint: true, throwIfNoEntry: false });
-      if (stat?.isFile() && !stat.isSymbolicLink() && stat.nlink === 1n) {
-        nativeIdentity = `${stat.dev}:${stat.ino}`;
-      }
-    }
-    if (nativePath && nativeIdentity) {
-      current = withCurrentPeerRead(nativePath, nativeIdentity, (nativeSqlite) =>
-        readCurrentHostReadyFactsFromNative(nativeSqlite, actualTargetId)
+  if (family !== null) {
+    const discipline =
+      permission.permissionKind === 'live-host-action'
+        ? 'current-ready-and-connection'
+        : permission.permissionKind === 'original-connection-close'
+          ? 'original-connection-close'
+          : permission.permissionKind === 'worker-control'
+            ? 'worker-control'
+            : HOST_AUTHORITY_OPERATION_DISCIPLINE[family];
+    if (discipline === 'current-ready-and-connection' && expected === null) {
+      throw new HostTenureCheckRefusalError(
+        'tenure_mismatch',
+        `Host-authority operation ${family} requires an authenticated HostTenureBinding.`
       );
     }
+    if (actualTargetId !== undefined) {
+      if (expected !== null && expected.targetId !== actualTargetId) {
+        throw new HostTenureCheckRefusalError(
+          'tenure_mismatch',
+          `Host-authority mutation target (${actualTargetId}) disagrees with expected Host tenure (${expected.targetId}).`
+        );
+      }
+      if (
+        (request.v101.originalKey.kind === 'host-desired-object' ||
+          (request.operation === 'core-journal' &&
+            request.input.kind === 'host-desired-objects' &&
+            request.v101.originalKey.kind === 'revision')) &&
+        request.v101.originalKey.scope !== actualTargetId
+      ) {
+        throw new HostTenureCheckRefusalError(
+          'tenure_mismatch',
+          `Host-authority original key scope (${request.v101.originalKey.scope}) disagrees with mutation target (${actualTargetId}).`
+        );
+      }
+    }
+    if (discipline === 'current-ready-and-connection' && actualTargetId === undefined) {
+      throw new HostTenureCheckRefusalError(
+        'tenure_mismatch',
+        `Host-authority operation ${family} did not declare an actual targetId in its payload.`
+      );
+    }
+    if (owner.serverOwner === 'nanohost') {
+      current = readCurrentHostReadyFactsFromNative(sqlite, actualTargetId);
+    } else if (owner.scopeDb?.scope === 'core') {
+      const expectedNativePath = serverStoragePath(owner.scopeDb.dataRoot, 'nanohost');
+      let nativePath: string | undefined;
+      let nativeIdentity: string | undefined;
+      for (const candidate of databases.values()) {
+        if (candidate.serverOwner === 'nanohost' && candidate.path === expectedNativePath) {
+          nativePath = candidate.path;
+          nativeIdentity = candidate.identity;
+          break;
+        }
+      }
+      if (!nativePath) {
+        nativePath = expectedNativePath;
+        const stat = lstatSync(nativePath, { bigint: true, throwIfNoEntry: false });
+        if (stat?.isFile() && !stat.isSymbolicLink() && stat.nlink === 1n) {
+          nativeIdentity = `${stat.dev}:${stat.ino}`;
+        }
+      }
+      if (nativePath && nativeIdentity) {
+        current = withCurrentPeerRead(nativePath, nativeIdentity, (nativeSqlite) =>
+          readCurrentHostReadyFactsFromNative(nativeSqlite, actualTargetId)
+        );
+      }
+    }
   }
+  const tableVerdict = CORE_WRITE_PERMISSION_TABLE[mutationKey].evaluate({
+    key: mutationKey,
+    mutation: request,
+    extractedTargetId: actualTargetId ?? null,
+    originalKey: request.v101.originalKey,
+    expectedTenure: expected,
+    currentReady: current,
+    closeIdentity:
+      permission.permissionKind === 'original-connection-close' &&
+      request.operation === 'nanohost-owner' &&
+      request.mutation.kind === 'runtime-target' &&
+      request.mutation.input.input.kind === 'close'
+        ? {
+            entry: 'session-close',
+            originalOccurrenceKey: request.v101.originalKey.key,
+            closedGeneration: request.mutation.input.input.closedGeneration,
+            observedAuthorityGeneration: request.mutation.input.input.authoritativeGeneration,
+          }
+        : null,
+    workerControlEvidence:
+      permission.permissionKind === 'worker-control'
+        ? {
+            attemptId: request.v101.originalKey.key,
+            sandboxBindingRef: request.v101.originalKey.scope,
+            tokenHash: request.v101.inputDigest,
+            sequence: 0,
+            admittedTargetId: actualTargetId ?? request.v101.originalKey.scope,
+          }
+        : null,
+    stagePermit: null,
+  });
+  if (!tableVerdict.ok) {
+    throw new HostTenureCheckRefusalError('tenure_mismatch', tableVerdict.reason);
+  }
+  if (family === null) return;
   const verdict = invokeHostTenurePredicate(
     HOST_TENURE_PREDICATE_REGISTRY,
     family,

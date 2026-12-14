@@ -1219,7 +1219,6 @@ export interface CoreWriteCallOptions {
   readonly decisionCell?: DecisionCellRef | undefined;
   readonly stagePlan?: MultiStageDecisionPlan | null | undefined;
   readonly stagePermit?: CoreWriteStagePermit | undefined;
-  readonly frozenCommand?: FrozenCoreWriteCommand | undefined;
   /** Internal settlement callback receiving the worker's verified CommandFinalAck directly (WA2). */
   readonly onFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
   /** Internal flag allowing host-reopen during automatic post-exit reattach while host stays isolated to callers. */
@@ -7447,20 +7446,15 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     db: CoreDb | WorkspaceDb,
     kind: K,
     record: ControlVaultMainInputMap[K],
-    beforeSubmitOrOptions?:
-      | (() => Promise<void> | void)
-      | (CoreWriteCallOptions & { readonly beforeSubmit?: () => Promise<void> | void })
+    rawOptions?: CoreWriteCallOptions
   ): Promise<ControlVaultResultMap[K]> {
-    beforeSubmitOrOptions = freezeEntry(beforeSubmitOrOptions);
+    rawOptions = freezeEntry(rawOptions);
     record = freezeEntry(record);
-    // WA1/DA21: caller-supplied beforeSubmit callbacks are never invoked after entry freeze.
-    const rawOptions =
-      typeof beforeSubmitOrOptions === 'function' ? undefined : beforeSubmitOrOptions;
     // Class 1 / A17 / A-P1: Copy and freeze all caller options, metadata, and record synchronously BEFORE the first await.
     let options: CoreWriteCallOptions | undefined;
     let frozenRecord: ControlVaultMainInputMap[K];
     try {
-      options = freezeCallOptions(rawOptions);
+      options = freezeCallOptions(rawOptions) as CoreWriteCallOptions | undefined;
       frozenRecord = freezePlainEntryValue(record);
     } catch (error) {
       if (error instanceof CoreWriteEntryError) {
@@ -7536,23 +7530,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 ])
               : null);
           const ownerRef = this.getOpeningRef(database);
-          if (options?.frozenCommand) {
-            const frozenPayload = projectFrozenCommandPayloadCopy(options.frozenCommand) as {
-              readonly operation?: unknown;
-              readonly database?: unknown;
-              readonly input?: unknown;
-            };
-            if (
-              frozenPayload.operation !== 'vault' ||
-              frozenPayload.database !== database ||
-              !isDeepStrictEqual(frozenPayload.input, input)
-            ) {
-              throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-            }
-          }
           const frozenCommand =
-            options?.frozenCommand ??
-            (options && ownerRef
+            options && ownerRef
               ? freezeCoreWriteCommand({
                   family: 'vault',
                   operation: 'vault',
@@ -7572,19 +7551,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                   payload: { operation: 'vault', database, input },
                   liveControl: { signal: options.signal },
                 })
-              : undefined);
-          const callOptions: CoreWriteCallOptions | undefined = frozenCommand
-            ? {
-                signal: options?.signal,
-                deadline: frozenCommand.deadline,
-                originalKey: frozenCommand.originalKey,
-                expectedTenure: frozenCommand.expectedTenure,
-                decisionCell: frozenCommand.decisionCell,
-                stagePlan: frozenCommand.stagePlan,
-                continuation: frozenCommand.continuation,
-                frozenCommand,
-              }
-            : options || stagePlan
+              : undefined;
+          const callOptions: CoreWriteCallOptions | undefined =
+            options || stagePlan
               ? {
                   ...options,
                   stagePlan,
@@ -7595,30 +7564,37 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 database,
                 db.dataRoot,
                 (nanoHostPeers) =>
-                  this.request(
-                    { operation: 'vault', database, input, nanoHostPeers },
-                    undefined,
-                    undefined,
-                    undefined,
-                    [],
-                    undefined,
-                    undefined,
-                    undefined,
-                    callOptions
-                  ),
+                  frozenCommand
+                    ? this.requestFrozen(frozenCommand, {
+                        signal: options?.signal,
+                        nanoHostPeers,
+                      })
+                    : this.request(
+                        { operation: 'vault', database, input, nanoHostPeers },
+                        undefined,
+                        undefined,
+                        undefined,
+                        [],
+                        undefined,
+                        undefined,
+                        undefined,
+                        callOptions
+                      ),
                 peerScope === 'core'
               )
-            : await this.request(
-                { operation: 'vault', database, input },
-                undefined,
-                undefined,
-                undefined,
-                [],
-                undefined,
-                undefined,
-                undefined,
-                callOptions
-              );
+            : frozenCommand
+              ? await this.requestFrozen(frozenCommand, { signal: options?.signal })
+              : await this.request(
+                  { operation: 'vault', database, input },
+                  undefined,
+                  undefined,
+                  undefined,
+                  [],
+                  undefined,
+                  undefined,
+                  undefined,
+                  callOptions
+                );
           const result = (reply as Extract<Success, { operation: 'vault' }>).result;
           if (result.kind !== kind) throw new ControlStoreWorkerError('invalid-request', 'unknown');
           return result.value as ControlVaultResultMap[K];
@@ -7781,23 +7757,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 ])
               : null);
           const ownerRef = this.getOpeningRef(database);
-          if (options?.frozenCommand) {
-            const frozenPayload = projectFrozenCommandPayloadCopy(options.frozenCommand) as {
-              readonly operation?: unknown;
-              readonly database?: unknown;
-              readonly input?: unknown;
-            };
-            if (
-              frozenPayload.operation !== 'app-kernel' ||
-              frozenPayload.database !== database ||
-              !isDeepStrictEqual(frozenPayload.input, wire)
-            ) {
-              throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-            }
-          }
           const frozenCommand =
-            options?.frozenCommand ??
-            (options && ownerRef
+            options && ownerRef
               ? freezeCoreWriteCommand({
                   family: 'app-kernel',
                   operation: 'app-kernel',
@@ -7822,36 +7783,32 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                   },
                   liveControl: { signal: options.signal },
                 })
-              : undefined);
-          const callOptions: CoreWriteCallOptions | undefined = frozenCommand
-            ? {
-                signal: options?.signal,
-                deadline: frozenCommand.deadline,
-                originalKey: frozenCommand.originalKey,
-                expectedTenure: frozenCommand.expectedTenure,
-                decisionCell: frozenCommand.decisionCell,
-                stagePlan: frozenCommand.stagePlan,
-                continuation: frozenCommand.continuation,
-                frozenCommand,
-              }
-            : options || stagePlan
+              : undefined;
+          const callOptions: CoreWriteCallOptions | undefined =
+            options || stagePlan
               ? {
                   ...options,
                   stagePlan,
                 }
               : undefined;
           try {
-            const result = await this.request(
-              { operation: 'app-kernel', database, input: wire, content: new ArrayBuffer(0) },
-              [json],
-              undefined,
-              undefined,
-              preparedCapacity ? [preparedCapacity] : [],
-              undefined,
-              undefined,
-              undefined,
-              callOptions
-            );
+            const result = frozenCommand
+              ? await this.requestFrozen(frozenCommand, {
+                  materialParts: [json],
+                  preparedCapacity: preparedCapacity ? [preparedCapacity] : [],
+                  signal: options?.signal,
+                })
+              : await this.request(
+                  { operation: 'app-kernel', database, input: wire, content: new ArrayBuffer(0) },
+                  [json],
+                  undefined,
+                  undefined,
+                  preparedCapacity ? [preparedCapacity] : [],
+                  undefined,
+                  undefined,
+                  undefined,
+                  callOptions
+                );
             const reply = result as Extract<Success, { operation: 'app-kernel' }>;
             if (owned.change.kind === 'rollback') {
               try {
@@ -9920,23 +9877,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       if ((input.kind === 'image-result' || input.kind === 'idle-intent') && !nativeRead)
         throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
       const ownerRef = this.getOpeningRef(database);
-      if (options?.frozenCommand) {
-        const frozenPayload = projectFrozenCommandPayloadCopy(options.frozenCommand) as {
-          readonly operation?: unknown;
-          readonly database?: unknown;
-          readonly input?: unknown;
-        };
-        if (
-          frozenPayload.operation !== 'core-journal' ||
-          frozenPayload.database !== database ||
-          !isDeepStrictEqual(frozenPayload.input, input)
-        ) {
-          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-        }
-      }
       const frozenCommand =
-        options?.frozenCommand ??
-        (options && ownerRef
+        options && ownerRef
           ? freezeCoreWriteCommand({
               family:
                 input.kind === 'host-desired-objects' ? 'host-desired-objects' : 'core-journal',
@@ -9961,37 +9903,27 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               },
               liveControl: { signal: options.signal },
             })
-          : undefined);
-      const callOptions: CoreWriteCallOptions | undefined = frozenCommand
-        ? {
-            signal: options?.signal,
-            deadline: frozenCommand.deadline,
-            originalKey: frozenCommand.originalKey,
-            expectedTenure: frozenCommand.expectedTenure,
-            decisionCell: frozenCommand.decisionCell,
-            stagePlan: frozenCommand.stagePlan,
-            continuation: frozenCommand.continuation,
-            frozenCommand,
-          }
-        : options;
+          : undefined;
       return await this.runOperation(
         async () => {
-          const reply = await this.request(
-            {
-              operation: 'core-journal',
-              database,
-              input,
-              ...(nativeRead?.identity ? { nanoHostOwnerIdentity: nativeRead.identity } : {}),
-            },
-            undefined,
-            undefined,
-            undefined,
-            [],
-            undefined,
-            undefined,
-            undefined,
-            callOptions
-          );
+          const reply = frozenCommand
+            ? await this.requestFrozen(frozenCommand, { signal: options?.signal })
+            : await this.request(
+                {
+                  operation: 'core-journal',
+                  database,
+                  input,
+                  ...(nativeRead?.identity ? { nanoHostOwnerIdentity: nativeRead.identity } : {}),
+                },
+                undefined,
+                undefined,
+                undefined,
+                [],
+                undefined,
+                undefined,
+                undefined,
+                options
+              );
           return (reply as Extract<Success, { operation: 'core-journal' }>).result;
         },
         undefined,
@@ -11040,6 +10972,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     database: string,
     callOptions?: CoreWriteCallOptions
   ): Promise<ControlCheckpoint> {
+    callOptions = freezeCallOptions(callOptions);
     const stagePermit =
       callOptions?.stagePermit ??
       this.c1.mintLifecycleStagePermit(
@@ -11063,6 +10996,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
 
   /** Requests bounded native reclamation; false preserves the existing blocked result. */
   async reclaim(database: string, callOptions?: CoreWriteCallOptions): Promise<boolean> {
+    callOptions = freezeCallOptions(callOptions);
     const reply = await this.request(
       { operation: 'reclaim', database },
       undefined,
@@ -11295,6 +11229,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     retiredWorkspacePath?: string,
     callOptions?: CoreWriteCallOptions
   ): Promise<void> {
+    callOptions = freezeCallOptions(callOptions);
     this.assertFrozenCall({ operation: 'close', database }, recovery);
     const opening = this.openings.get(database);
     if (retiredWorkspacePath) {
@@ -11878,6 +11813,40 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     return this.shutdownPromise;
   }
 
+  /** Submits one already-frozen command without accepting a second body (A7). */
+  requestFrozen(
+    frozenCommand: FrozenCoreWriteCommand,
+    options?: {
+      readonly materialParts?: readonly (string | Uint8Array)[];
+      readonly preparedCapacity?: readonly NativeCapacityReservation[];
+      readonly signal?: AbortSignal | undefined;
+      readonly onFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
+      readonly nanoHostPeers?:
+        | Extract<ControlWorkerCommand, { readonly operation: 'vault' }>['nanoHostPeers']
+        | undefined;
+    }
+  ): Promise<Success> {
+    options = freezeEntry(options);
+    return this.send(
+      {
+        kind: 'frozen',
+        frozenCommand,
+        ...(options?.nanoHostPeers ? { nanoHostPeers: options.nanoHostPeers } : {}),
+      },
+      options?.materialParts,
+      undefined,
+      undefined,
+      options?.preparedCapacity ?? [],
+      undefined,
+      undefined,
+      undefined,
+      {
+        signal: options?.signal,
+        onFinalAck: options?.onFinalAck,
+      }
+    );
+  }
+
   /** Bounds all scoped messages BEFORE cloning/posting, including native-thread stalls. */
   private request(
     command: ControlWorkerCommand,
@@ -11890,6 +11859,53 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     schedulerWorkspaceId?: string,
     callOptions?: CoreWriteCallOptions
   ): Promise<Success> {
+    return this.send(
+      { kind: 'raw', command },
+      materialParts,
+      target,
+      recovery,
+      preparedCapacity,
+      schemaApplicationFacts,
+      publicationGuard,
+      schedulerWorkspaceId,
+      callOptions?.stagePermit
+        ? { ...callOptions, stagePermit: callOptions.stagePermit }
+        : callOptions
+    );
+  }
+
+  private send(
+    submission:
+      | {
+          readonly kind: 'frozen';
+          readonly frozenCommand: FrozenCoreWriteCommand;
+          readonly nanoHostPeers?:
+            | Extract<ControlWorkerCommand, { readonly operation: 'vault' }>['nanoHostPeers']
+            | undefined;
+        }
+      | { readonly kind: 'raw'; readonly command: ControlWorkerCommand },
+    materialParts?: readonly (string | Uint8Array)[],
+    target?: WriterHost,
+    recovery?: ControlFrozenNativeCall,
+    preparedCapacity: readonly NativeCapacityReservation[] = [],
+    schemaApplicationFacts?: Pending['schemaApplicationFacts'],
+    publicationGuard?: ControlStorePublicationGuard,
+    schedulerWorkspaceId?: string,
+    callOptions?: CoreWriteCallOptions
+  ): Promise<Success> {
+    const frozenCommand = submission.kind === 'frozen' ? submission.frozenCommand : undefined;
+    const command: ControlWorkerCommand =
+      submission.kind === 'frozen'
+        ? (() => {
+            const projected = projectFrozenCommandPayloadCopy(
+              submission.frozenCommand
+            ) as ControlWorkerCommand;
+            if (submission.nanoHostPeers && projected.operation === 'vault') {
+              return { ...projected, nanoHostPeers: submission.nanoHostPeers };
+            }
+            return projected;
+          })()
+        : submission.command;
     if (publicationGuard?.signal.aborted || callOptions?.signal?.aborted)
       return Promise.reject(new ControlStoreWorkerError('precondition', 'not-committed'));
     if (command.operation !== 'shutdown' && command.operation !== 'shutdown-readers') {
@@ -11900,7 +11916,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       }
     }
     const deadline =
-      callOptions?.frozenCommand?.deadline ??
+      frozenCommand?.deadline ??
       (callOptions?.deadline
         ? {
             deadlineMs: callOptions.deadline.deadlineMs,
@@ -11915,12 +11931,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     const opening = database === undefined ? undefined : this.openings.get(database);
     const bindingError = this.c1.validateFrozenCommandBinding(
       command,
-      callOptions?.frozenCommand,
-      callOptions?.expectedTenure,
+      frozenCommand,
+      frozenCommand?.expectedTenure ?? callOptions?.expectedTenure,
       opening,
-      callOptions?.frozenCommand?.stagePlan ??
+      frozenCommand?.stagePlan ??
         callOptions?.stagePlan ??
-        callOptions?.frozenCommand?.decisionCell ??
+        frozenCommand?.decisionCell ??
         callOptions?.decisionCell ??
         createCommandDecisionCell()
     );
@@ -12167,7 +12183,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           posted.input.kind === 'retirement-inspection-result' ||
           posted.input.kind === 'retirement-inspection-scope' ||
           posted.input.kind === 'retirement-inspection-intent');
-      const frozenId = callOptions?.frozenCommand?.commandId;
+      const frozenId = frozenCommand?.commandId;
       const id =
         frozenId !== undefined && !this.pending.has(frozenId)
           ? frozenId
@@ -12232,14 +12248,22 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         this.fail(host);
         return Promise.reject(new ControlStoreWorkerError('unavailable', 'not-committed'));
       }
-      const stagePlan = callOptions?.frozenCommand?.stagePlan ?? callOptions?.stagePlan ?? null;
+      const explicitStagePlan = frozenCommand?.stagePlan ?? callOptions?.stagePlan ?? null;
       const decisionCell =
-        callOptions?.frozenCommand?.decisionCell ??
+        frozenCommand?.decisionCell ??
         callOptions?.decisionCell ??
         callOptions?.stagePermit?.decisionCell ??
-        (stagePlan ? stagePlan.stages[0]!.cell : createCommandDecisionCell());
+        (explicitStagePlan ? explicitStagePlan.stages[0]!.cell : createCommandDecisionCell());
+      const stagePlan =
+        explicitStagePlan ??
+        (posted.operation === 'open'
+          ? Object.freeze({
+              buffer: decisionCell.buffer,
+              stages: Object.freeze([{ stage: 'migration' as const, cell: decisionCell }]),
+            })
+          : null);
       const originalKey: CoreWriteOriginalKey =
-        callOptions?.frozenCommand?.originalKey ??
+        frozenCommand?.originalKey ??
         (callOptions?.originalKey
           ? {
               kind: callOptions.originalKey.kind,
@@ -12305,10 +12329,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           stagePlan,
           deadline,
           originalKey,
-          ...(callOptions?.expectedTenure !== undefined
-            ? { expectedTenure: callOptions.expectedTenure }
-            : {}),
-          ...(callOptions?.frozenCommand ? { frozenCommand: callOptions.frozenCommand } : {}),
+          ...(frozenCommand?.expectedTenure !== undefined
+            ? { expectedTenure: frozenCommand.expectedTenure }
+            : callOptions?.expectedTenure !== undefined
+              ? { expectedTenure: callOptions.expectedTenure }
+              : {}),
+          ...(frozenCommand ? { frozenCommand } : {}),
           ...(callOptions?.onFinalAck ? { onFinalAck: callOptions.onFinalAck } : {}),
           ...(callOptions?.internalReattachOpen ? { internalReattachOpen: true } : {}),
           resolve,
@@ -12344,17 +12370,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           }
           entry.callerSettledEarly = true;
           if (provedNotCommitted) {
-            const localRevokedAck: CommandFinalAck = {
-              hostIncarnation: entry.hostIncarnation,
-              commandId: id,
-              operation: entry.command.operation,
-              originalKey: entry.originalKey,
-              decisionState: 'NOT_COMMITTED',
-              stages: [],
-              productWritten: false,
-              auditWritten: false,
-              observedAtMs: nowMonotonicMs(),
-            };
             entry.reject(
               new ControlStoreWorkerError(
                 reason === 'aborted' ? 'precondition' : 'busy',
@@ -12367,8 +12382,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                   auditWritten: false,
                   domainCode: reason,
                   message: `Command settled as ${reason} via decision word before DECIDING.`,
-                },
-                localRevokedAck
+                }
               )
             );
             return;

@@ -273,21 +273,17 @@ export function createVaultOperationImplementations(
     context: AdmittedOperationContext,
     reference?: VaultReferenceRecord
   ) {
-    return getControlStoreWorkerClient().vault(
-      coreDb!,
-      kind,
-      {
+    return (async () => {
+      await context.recheckAdmission?.();
+      return getControlStoreWorkerClient().vault(coreDb!, kind, {
         ...record,
         publicMutation: {
           actor: publicOperationActor(context),
           ...(context.scope.kind === 'workspace' ? { workspaceId: context.scope.workspaceId } : {}),
           ...(reference ? { reference } : {}),
         },
-      },
-      async () => {
-        await context.recheckAdmission?.();
-      }
-    );
+      });
+    })();
   }
 
   /** One consumer of the existing operation definition and Policy owner for Vault effects and reads. */
@@ -1418,19 +1414,15 @@ export function createVaultOperationImplementations(
         workspaceId: input.workspaceId,
       }),
       async (selected, actor, beforeSubmit) => {
-        const result = await getControlStoreWorkerClient().vault(
-          coreDb!,
-          'grant-revoke',
-          {
-            grantId: input.grantId,
-            publicMutation: {
-              actor,
-              workspaceId: input.workspaceId,
-              reference: selected.reference,
-            },
+        await beforeSubmit();
+        const result = await getControlStoreWorkerClient().vault(coreDb!, 'grant-revoke', {
+          grantId: input.grantId,
+          publicMutation: {
+            actor,
+            workspaceId: input.workspaceId,
+            reference: selected.reference,
           },
-          beforeSubmit
-        );
+        });
         await closeRevokedCredentialBindings(dependencies, { grantId: input.grantId });
         return result as WorkspaceVaultGrant;
       }
@@ -1501,6 +1493,7 @@ export function createVaultOperationImplementations(
       (): Record<string, string> => (input.referenceId ? { referenceId: input.referenceId } : {}),
       async (selected, actor, beforeSubmit) => {
         if (operation === 'vault.login-list') return { items: selected.items!.map(projectLogin) };
+        await beforeSubmit();
         const reference = await getControlStoreWorkerClient().vault(
           coreDb!,
           'reference-login-state',
@@ -1508,8 +1501,7 @@ export function createVaultOperationImplementations(
             referenceId: input.referenceId!,
             quarantined: operation === 'vault.login-quarantine',
             publicMutation: { actor, reference: selected.reference! },
-          },
-          beforeSubmit
+          }
         );
         // Quarantine fences future material use. Only the original physical owner can prove containment.
         if (operation === 'vault.login-quarantine')
@@ -2236,22 +2228,18 @@ export function createVaultOperationImplementations(
             referenceId,
             metadata: { ownerScope: 'user', userId: actor.userId },
           });
-          const result = await getControlStoreWorkerClient().vault(
-            coreDb!,
-            'reference-create',
-            {
-              referenceId,
-              ownerScope: 'user',
-              userId: actor.userId,
-              displayName: 'Codex harness Login',
-              secretKind: 'codex-auth-json',
-              backendKind: backend.kind,
-              backendLocator: `${backend.kind}://user/${actor.userId}/vault/${referenceId}`,
-              login: { provider: 'codex', accountId, quarantined: false },
-              publicMutation: { actor },
-            },
-            beforeSubmit
-          );
+          await beforeSubmit();
+          const result = await getControlStoreWorkerClient().vault(coreDb!, 'reference-create', {
+            referenceId,
+            ownerScope: 'user',
+            userId: actor.userId,
+            displayName: 'Codex harness Login',
+            secretKind: 'codex-auth-json',
+            backendKind: backend.kind,
+            backendLocator: `${backend.kind}://user/${actor.userId}/vault/${referenceId}`,
+            login: { provider: 'codex', accountId, quarantined: false },
+            publicMutation: { actor },
+          });
           return projectLogin(result.reference);
         }
       );
@@ -2500,18 +2488,12 @@ export function createVaultOperationImplementations(
           resource: `vault-grant:${source.grantId}`,
           vaultGrantId: replacementGrantId,
         });
-        const result = await getControlStoreWorkerClient().vault(
-          coreDb,
-          'workspace-grant-narrow',
-          {
-            grant: { grantId: source.grantId, replacementGrantId, constraints: input.constraints },
-            publicMutation: { actor, workspaceId: input.workspaceId, reference },
-            ...evidence,
-          },
-          async () => {
-            await c.recheckAdmission?.();
-          }
-        );
+        await c.recheckAdmission?.();
+        const result = await getControlStoreWorkerClient().vault(coreDb, 'workspace-grant-narrow', {
+          grant: { grantId: source.grantId, replacementGrantId, constraints: input.constraints },
+          publicMutation: { actor, workspaceId: input.workspaceId, reference },
+          ...evidence,
+        });
         await closeRevokedCredentialBindings(dependencies, { grantId: source.grantId });
         return result as OperationOutput<'vault.grant-narrow'>;
       } catch (error) {

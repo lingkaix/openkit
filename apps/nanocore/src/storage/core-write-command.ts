@@ -933,10 +933,9 @@ export interface FrozenCoreWriteCallOptions {
   readonly expectedTenure?: HostTenureBinding | null | undefined;
   readonly decisionCell?: DecisionCellRef | undefined;
   readonly stagePlan?: MultiStageDecisionPlan | null | undefined;
+  readonly stagePermit?: unknown;
   readonly continuation?: OriginalSlotContinuation | null | undefined;
-  readonly frozenCommand?: FrozenCoreWriteCommand | undefined;
   readonly internalReattachOpen?: boolean | undefined;
-  readonly beforeSubmit?: (() => Promise<void> | void) | undefined;
 }
 
 /**
@@ -944,11 +943,11 @@ export interface FrozenCoreWriteCallOptions {
  * invoking getters) and copies + freezes every plain metadata field (`deadline`, `originalKey`,
  * `expectedTenure`, `continuation`) before the first `await` (A-P1, A17, D13, D17).
  */
-export function freezeCallOptions(
-  rawOptions: FrozenCoreWriteCallOptions | undefined,
+export function freezeCallOptions<T extends FrozenCoreWriteCallOptions | undefined>(
+  rawOptions: T,
   capsOverride?: Partial<CoreWriteEntryCaps>
-): FrozenCoreWriteCallOptions | undefined {
-  if (rawOptions === undefined) return undefined;
+): T {
+  if (rawOptions === undefined) return undefined as T;
   const outer = assertPlainOuterObject(rawOptions, 'CoreWriteCallOptions');
   const caps = resolveValidatedCaps(capsOverride);
   const counters: FreezeBudgetCounters = { keysVisited: 0, bytesVisited: 0 };
@@ -970,14 +969,9 @@ export function freezeCallOptions(
     | MultiStageDecisionPlan
     | null
     | undefined;
-  const frozenCommand = readOwnDataField(outer, 'frozenCommand') as
-    | FrozenCoreWriteCommand
-    | undefined;
+  const stagePermit = readOwnDataField(outer, 'stagePermit') as unknown;
   const internalReattachOpen = readOwnDataField(outer, 'internalReattachOpen') as
     | boolean
-    | undefined;
-  const beforeSubmit = readOwnDataField(outer, 'beforeSubmit') as
-    | (() => Promise<void> | void)
     | undefined;
 
   const rawDeadline = readOwnDataField(outer, 'deadline');
@@ -1031,11 +1025,10 @@ export function freezeCallOptions(
     ...(expectedTenure !== undefined ? { expectedTenure } : {}),
     ...(decisionCell !== undefined ? { decisionCell } : {}),
     ...(stagePlan !== undefined ? { stagePlan } : {}),
+    ...(stagePermit !== undefined ? { stagePermit } : {}),
     ...(continuation !== undefined ? { continuation } : {}),
-    ...(frozenCommand !== undefined ? { frozenCommand } : {}),
     ...(internalReattachOpen !== undefined ? { internalReattachOpen } : {}),
-    ...(beforeSubmit !== undefined ? { beforeSubmit } : {}),
-  });
+  }) as T;
 }
 
 /**

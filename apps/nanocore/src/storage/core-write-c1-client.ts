@@ -224,6 +224,13 @@ export interface CoreWriteC1ClientHost<
     host?: C1WriterHostLike,
     ...rest: unknown[]
   ): Promise<Extract<ControlWorkerReply, { status: 'ok' }>>;
+  requestFrozen(
+    frozenCommand: FrozenCoreWriteCommand,
+    options?: {
+      readonly signal?: AbortSignal | undefined;
+      readonly onFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
+    }
+  ): Promise<Extract<ControlWorkerReply, { status: 'ok' }>>;
   open(
     input: Omit<Extract<ControlWorkerCommand, { operation: 'open' }>, 'operation'>,
     recovery?: unknown,
@@ -1008,32 +1015,14 @@ export function bindCoreWriteC1ClientRuntime<
         },
       });
     }
-    const wireCommand = projectFrozenCommandPayloadCopy(command) as ControlWorkerCommand;
     try {
       let workerAck: CommandFinalAck | undefined;
-      const reply = await client.request(
-        wireCommand,
-        undefined,
-        undefined,
-        undefined,
-        [],
-        undefined,
-        undefined,
-        undefined,
-        {
-          signal: liveControl?.signal,
-          deadline: command.deadline,
-          expectedTenure: command.expectedTenure,
-          originalKey: command.originalKey,
-          continuation: command.continuation,
-          decisionCell: command.decisionCell,
-          stagePlan: command.stagePlan,
-          frozenCommand: command,
-          onFinalAck: (ack: CommandFinalAck) => {
-            workerAck = ack;
-          },
-        }
-      );
+      const reply = await client.requestFrozen(command, {
+        signal: liveControl?.signal,
+        onFinalAck: (ack: CommandFinalAck) => {
+          workerAck = ack;
+        },
+      });
       const typedReply = reply as unknown as CoreWriteOperationOkReply<Op>;
       if (!workerAck) {
         return buildCoreWriteFailureResult({

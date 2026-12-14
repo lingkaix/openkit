@@ -5703,7 +5703,7 @@ function flush(owner: OwnedDatabase): void {
         return;
       }
       const v101 = request.v101;
-      const policyCell = stageCellFor(v101, 'policy-state');
+      const policyCell = v101.stagePlan ? stageCellFor(v101, 'policy-state') : v101.decisionCell;
       const decided = applyRuntimePolicyPublicationWithDecision(
         owner.runtimePolicy,
         request.input,
@@ -5754,7 +5754,11 @@ function flush(owner: OwnedDatabase): void {
       outcome =
         request.refusal ?? failure(request.id, failureCode(error, [request.id]), 'not-committed');
       if (request.v101) {
-        finalizeCellPreDecidingNotCommitted(stageCellFor(request.v101, 'policy-state'));
+        finalizeCellPreDecidingNotCommitted(
+          request.v101.stagePlan
+            ? stageCellFor(request.v101, 'policy-state')
+            : request.v101.decisionCell
+        );
         request.v101.decisionState = 'NOT_COMMITTED';
         request.v101.productWritten = false;
         request.v101.auditWritten = false;
@@ -5839,7 +5843,9 @@ function flush(owner: OwnedDatabase): void {
   if (request.preparedSchemaApplication && !request.refusal && !request.predecessorFailed) {
     if (request.v101) {
       const v101 = request.v101;
-      const historyCell = stageCellFor(v101, 'history-publication');
+      const historyCell = v101.stagePlan
+        ? stageCellFor(v101, 'history-publication')
+        : v101.decisionCell;
       const decision = tryWorkerDecide(historyCell);
       if (!decision.won || !hasRemainingTime(v101.deadline)) {
         if (decision.won) {
@@ -5975,7 +5981,7 @@ function flush(owner: OwnedDatabase): void {
     const sqlStage: CoreWriteCommitStageKind = isAuditOnly
       ? 'refusal-audit'
       : primarySqlStageFor(owner);
-    const stageCell = stageCellFor(v101, sqlStage);
+    const stageCell = v101.stagePlan ? stageCellFor(v101, sqlStage) : v101.decisionCell;
     let bodyStarted = false;
     const isApplySync =
       !isRefusalAudit &&
@@ -6559,20 +6565,22 @@ function maintainDatabase(
           throw error;
         }
       } else if (request.operation === 'close' || request.operation === 'recovery-seal') {
-        if (v101) {
-          const decided = tryWorkerDecide(v101.decisionCell);
-          if (!decided.won || !hasRemainingTime(v101.deadline)) {
-            if (decided.won) {
-              sealDecisionFinal(v101.decisionCell, 'DECIDING', 'NOT_COMMITTED');
-            } else {
-              finalizeCellPreDecidingNotCommitted(v101.decisionCell);
-            }
-            v101.decisionState = 'NOT_COMMITTED';
-            v101.productWritten = false;
-            v101.auditWritten = false;
-            sendMaintainReply(failure(request.id, !decided.won ? 'precondition' : 'busy'));
-            return;
+        if (!v101) {
+          sendMaintainReply(failure(request.id, 'precondition'));
+          return;
+        }
+        const decided = tryWorkerDecide(v101.decisionCell);
+        if (!decided.won || !hasRemainingTime(v101.deadline)) {
+          if (decided.won) {
+            sealDecisionFinal(v101.decisionCell, 'DECIDING', 'NOT_COMMITTED');
+          } else {
+            finalizeCellPreDecidingNotCommitted(v101.decisionCell);
           }
+          v101.decisionState = 'NOT_COMMITTED';
+          v101.productWritten = false;
+          v101.auditWritten = false;
+          sendMaintainReply(failure(request.id, !decided.won ? 'precondition' : 'busy'));
+          return;
         }
         closeWorkspaceProductReadHandles(owner.path);
         owner.sqlite.close();
@@ -6620,20 +6628,22 @@ function maintainDatabase(
         }
       } else if (owner.poisoned) sendMaintainReply(failure(request.id, 'unavailable'));
       else if (request.operation === 'checkpoint') {
-        if (v101) {
-          const decided = tryWorkerDecide(v101.decisionCell);
-          if (!decided.won || !hasRemainingTime(v101.deadline)) {
-            if (decided.won) {
-              sealDecisionFinal(v101.decisionCell, 'DECIDING', 'NOT_COMMITTED');
-            } else {
-              finalizeCellPreDecidingNotCommitted(v101.decisionCell);
-            }
-            v101.decisionState = 'NOT_COMMITTED';
-            v101.productWritten = false;
-            v101.auditWritten = false;
-            sendMaintainReply(failure(request.id, !decided.won ? 'precondition' : 'busy'));
-            return;
+        if (!v101) {
+          sendMaintainReply(failure(request.id, 'precondition'));
+          return;
+        }
+        const decided = tryWorkerDecide(v101.decisionCell);
+        if (!decided.won || !hasRemainingTime(v101.deadline)) {
+          if (decided.won) {
+            sealDecisionFinal(v101.decisionCell, 'DECIDING', 'NOT_COMMITTED');
+          } else {
+            finalizeCellPreDecidingNotCommitted(v101.decisionCell);
           }
+          v101.decisionState = 'NOT_COMMITTED';
+          v101.productWritten = false;
+          v101.auditWritten = false;
+          sendMaintainReply(failure(request.id, !decided.won ? 'precondition' : 'busy'));
+          return;
         }
         if (request.truncate) {
           if (owner.scopeDb?.scope !== 'workspace') throw new PreconditionError();
@@ -6669,20 +6679,22 @@ function maintainDatabase(
           pressure,
         });
       } else {
-        if (v101) {
-          const decided = tryWorkerDecide(v101.decisionCell);
-          if (!decided.won || !hasRemainingTime(v101.deadline)) {
-            if (decided.won) {
-              sealDecisionFinal(v101.decisionCell, 'DECIDING', 'NOT_COMMITTED');
-            } else {
-              finalizeCellPreDecidingNotCommitted(v101.decisionCell);
-            }
-            v101.decisionState = 'NOT_COMMITTED';
-            v101.productWritten = false;
-            v101.auditWritten = false;
-            sendMaintainReply(failure(request.id, !decided.won ? 'precondition' : 'busy'));
-            return;
+        if (!v101) {
+          sendMaintainReply(failure(request.id, 'precondition'));
+          return;
+        }
+        const decided = tryWorkerDecide(v101.decisionCell);
+        if (!decided.won || !hasRemainingTime(v101.deadline)) {
+          if (decided.won) {
+            sealDecisionFinal(v101.decisionCell, 'DECIDING', 'NOT_COMMITTED');
+          } else {
+            finalizeCellPreDecidingNotCommitted(v101.decisionCell);
           }
+          v101.decisionState = 'NOT_COMMITTED';
+          v101.productWritten = false;
+          v101.auditWritten = false;
+          sendMaintainReply(failure(request.id, !decided.won ? 'precondition' : 'busy'));
+          return;
         }
         const complete = owner.writer.reclaim();
         if (v101) {

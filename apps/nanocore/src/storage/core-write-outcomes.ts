@@ -110,6 +110,14 @@ export function classifyOutcomeFromAckEvidence(input: {
   if (ack === null) {
     if (candidate.outcomeClass === 'unknown') return candidate;
     if (candidate.outcomeClass === 'temporary') return candidate;
+    if (
+      candidate.outcomeClass === 'refused' &&
+      candidate.provedNotCommitted === true &&
+      candidate.productWritten === false &&
+      candidate.auditWritten === false
+    ) {
+      return candidate;
+    }
     return {
       outcomeClass: 'unknown',
       reason: 'lost-ack',

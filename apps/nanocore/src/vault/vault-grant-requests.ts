@@ -1038,26 +1038,20 @@ export function createVaultGrantRequestImplementations(
               const intent = IntentSchema.parse(record.governedIntent);
               const reference = getVaultReference(coreDb!, terms.referenceId);
               if (!reference) throw new Error('Current Vault reference is unavailable.');
-              await getControlStoreWorkerClient().vault(
-                coreDb!,
-                'reviewed-grant-issue',
-                {
-                  grant,
-                  ...evidence,
-                  authority: {
-                    workspaceId: input.workspaceId,
-                    issuer: actor,
-                    decider: record.decidingActorContext!,
-                    requester: intent.origin,
-                    reference,
-                  },
+              await beforeSubmit();
+              assertCurrentGrantAuthority();
+              coreAttempted = true;
+              await getControlStoreWorkerClient().vault(coreDb!, 'reviewed-grant-issue', {
+                grant,
+                ...evidence,
+                authority: {
+                  workspaceId: input.workspaceId,
+                  issuer: actor,
+                  decider: record.decidingActorContext!,
+                  requester: intent.origin,
+                  reference,
                 },
-                async () => {
-                  await beforeSubmit();
-                  assertCurrentGrantAuthority();
-                  coreAttempted = true;
-                }
-              );
+              });
               const current = requireUsableRecord(
                 store!,
                 db.sqlite,

@@ -2425,26 +2425,22 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           observation &&
           isDeepStrictEqual(before, observation.before) &&
           before?.login?.referenceId === expectedReferenceId;
-        await getControlStoreWorkerClient().vault(
-          db,
-          'thread-login-remove',
-          {
-            workspaceId: departure.workspaceId,
-            threadId: departure.threadId,
-            launchId: departure.launchId,
-            harnessHandleId: departure.harnessHandleId,
-            harnessInstanceId: result.harnessInstanceId,
-            runtimeTargetId: departure.runtimeTargetId,
-            physicalEpoch: departure.originPhysicalEpoch,
-            connectionGeneration,
-            deadline: new Date(pending.deadlineUnixMs).toISOString(),
-            operationId: result.operationId,
-            sequence: result.sequence,
-            completedAt,
-            expectedReferenceId,
-          },
-          current
-        );
+        current();
+        await getControlStoreWorkerClient().vault(db, 'thread-login-remove', {
+          workspaceId: departure.workspaceId,
+          threadId: departure.threadId,
+          launchId: departure.launchId,
+          harnessHandleId: departure.harnessHandleId,
+          harnessInstanceId: result.harnessInstanceId,
+          runtimeTargetId: departure.runtimeTargetId,
+          physicalEpoch: departure.originPhysicalEpoch,
+          connectionGeneration,
+          deadline: new Date(pending.deadlineUnixMs).toISOString(),
+          operationId: result.operationId,
+          sequence: result.sequence,
+          completedAt,
+          expectedReferenceId,
+        });
         current();
         if (observesPreparedThread) {
           // Read the selected generation again after the writer ACK. A later null cannot supply proof.

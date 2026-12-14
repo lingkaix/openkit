@@ -141,7 +141,6 @@ export async function executeTurnSandboxObject(
     });
     return objectExchange.startSandboxObject({
       spec,
-      commitAllocationDecision: true,
       ...(input.authorize ? { authorize: input.authorize } : {}),
       ...(input.consumeResult ? { consumeResult: input.consumeResult } : {}),
       ...(input.signal ? { signal: input.signal } : {}),

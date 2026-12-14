@@ -197,6 +197,29 @@ export interface HostIncarnationSupervisor {
   hasLiveWriterForDatabase(databaseKey: string): boolean;
 }
 
+function isCommittedProductCommandAck(
+  ack: CommandFinalAck
+): ack is CommandFinalAck & { readonly decisionState: 'COMMITTED'; readonly productWritten: true } {
+  return ack.decisionState === 'COMMITTED' && ack.productWritten === true;
+}
+
+function isAuditOnlyCommittedCommandAck(ack: CommandFinalAck): ack is CommandFinalAck & {
+  readonly decisionState: 'COMMITTED';
+  readonly productWritten: false;
+  readonly auditWritten: true;
+} {
+  return (
+    ack.decisionState === 'COMMITTED' && ack.productWritten === false && ack.auditWritten === true
+  );
+}
+
+function isNoWriteVerifiedCommandAck(ack: CommandFinalAck): ack is CommandFinalAck & {
+  readonly decisionState: 'NOT_COMMITTED';
+  readonly productWritten: false;
+} {
+  return ack.decisionState === 'NOT_COMMITTED' && ack.productWritten === false;
+}
+
 /**
  * Single authoritative settlement constructor mapping a verified worker `CoreWriteFinalAck`
  * into `CoreWriteSettlementResult` (A-P4, Static Rule 2).
@@ -224,44 +247,27 @@ export function settleAttemptFromFinalAck<
   if (!('ackKind' in ack)) {
     const commandAck = ack.ack;
     if (value === undefined) return null;
-    if (commandAck.decisionState === 'COMMITTED' && commandAck.productWritten === true) {
+    if (isCommittedProductCommandAck(commandAck)) {
       return {
         ok: true,
         writeDisposition: 'committed',
-        ack: {
-          ...commandAck,
-          decisionState: 'COMMITTED',
-          productWritten: true,
-        },
+        ack: commandAck,
         value,
       };
     }
-    if (
-      commandAck.decisionState === 'COMMITTED' &&
-      commandAck.productWritten === false &&
-      commandAck.auditWritten === true
-    ) {
+    if (isAuditOnlyCommittedCommandAck(commandAck)) {
       return {
         ok: true,
         writeDisposition: 'audit-only-committed',
-        ack: {
-          ...commandAck,
-          decisionState: 'COMMITTED',
-          productWritten: false,
-          auditWritten: true,
-        },
+        ack: commandAck,
         value,
       };
     }
-    if (commandAck.decisionState === 'NOT_COMMITTED' && commandAck.productWritten === false) {
+    if (isNoWriteVerifiedCommandAck(commandAck)) {
       return {
         ok: true,
         writeDisposition: 'no-write-verified',
-        ack: {
-          ...commandAck,
-          decisionState: 'NOT_COMMITTED',
-          productWritten: false,
-        },
+        ack: commandAck,
         value,
       };
     }

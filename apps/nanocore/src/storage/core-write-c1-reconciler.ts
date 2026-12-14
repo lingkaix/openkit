@@ -224,20 +224,16 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
         };
       }
     }
-    const isolated = hostIndex !== undefined ? this.isolatedHosts.get(hostIndex) : undefined;
     const liveInFlight =
       hostIndex !== undefined &&
       this.hooks.hasLiveInFlight?.(hostIndex, input.databaseKey, input.originalKey) === true;
     const postedIncarnation = this.postedIncarnationByKey.get(
       postedIncarnationKey(input.databaseKey, input.originalKey)
     );
-    const workerRealExitObserved = liveInFlight
-      ? false
-      : postedIncarnation !== undefined
-        ? this.hooks.isHostExited(postedIncarnation)
-        : isolated !== undefined
-          ? this.hooks.isHostExited(isolated.hostIncarnation)
-          : false;
+    const workerRealExitObserved =
+      !liveInFlight &&
+      postedIncarnation !== undefined &&
+      this.hooks.isHostExited(postedIncarnation);
     if (!this.productReadbackExecutor) {
       return {
         kind: 'still-unknown',

@@ -140,9 +140,11 @@ export interface WorkerControlPermissionEvidence {
 }
 
 /** In-transaction evaluation context passed to a mutation's permission predicate (A-P3). */
-export interface CoreWritePermissionEvalContext<K extends CoreWriteMutationKey> {
+export interface CoreWritePermissionEvalContext<
+  K extends CoreWriteMutationKey = CoreWriteMutationKey,
+> {
   readonly key: K;
-  readonly mutation: CoreWriteMutationPayloadForKey<K>;
+  readonly mutation: unknown;
   readonly extractedTargetId: string | null;
   readonly originalKey: CoreWriteOriginalKey;
   readonly expectedTenure: HostTenureBinding | null;
@@ -171,7 +173,7 @@ export interface CoreWritePermissionDefinition<K extends CoreWriteMutationKey> {
   readonly permissionKind: CoreWritePermissionKind;
   readonly requiredStagePermit?: CoreWriteStagePermitKind | undefined;
   readonly selectTarget: (mutation: CoreWriteMutationPayloadForKey<K>) => string | null;
-  readonly evaluate: (context: CoreWritePermissionEvalContext<K>) => CoreWritePermissionVerdict;
+  readonly evaluate: (context: CoreWritePermissionEvalContext) => CoreWritePermissionVerdict;
 }
 
 /**
