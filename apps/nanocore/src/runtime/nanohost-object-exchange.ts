@@ -369,7 +369,7 @@ export interface HostStorageAdmitRequest {
   readonly operation: 'storage.inspect' | 'storage.purge';
   readonly spec: HostStorageObjectSpec;
   readonly authorize?: (() => void) | undefined;
-  readonly beforeDelivery?: (() => void | (() => void)) | undefined;
+  readonly beforeDelivery?: (() => undefined | (() => void)) | undefined;
   readonly retirementInspection?: RetirementInspectionIntent | undefined;
   readonly volumeTarget?: HostStorageVolumeTarget | undefined;
   readonly deliveryDeadlineUnixMs?: number | undefined;
@@ -771,7 +771,10 @@ export function createNanoHostObjectExchange(
         return {
           kind: 'host-desired-object',
           scope: mutation.targetId,
-          key: mutation.object.id,
+          key:
+            mutation.object.want === 'run'
+              ? mutation.object.id
+              : `withdraw:${mutation.object.id}:${mutation.object.want}:${exchangeCommandSeq++}`,
         };
       case 'admit-sandbox-allocation':
         return {
@@ -787,20 +790,24 @@ export function createNanoHostObjectExchange(
             mutation.advanceRequestId ??
             `advance-want:${mutation.objectId}:${mutation.want}:${exchangeCommandSeq++}`,
         };
+      case 'complete-handoff':
+        return {
+          kind: 'host-desired-object',
+          scope: mutation.targetId,
+          key: `complete-handoff:${mutation.objectId}:${mutation.handoffKind}`,
+        };
+      case 'withdraw-core-sandbox-allocation':
+        return {
+          kind: 'host-desired-object',
+          scope: mutation.targetId,
+          key: `withdraw-allocation:${mutation.createRequestId}`,
+        };
       case 'apply-sync':
         return {
           kind: 'revision',
           scope: mutation.targetId,
           key: `sync:${mutation.inventory.session.physicalEpoch}:${mutation.inventory.session.connectionGeneration}:${mutation.inventory.seq}`,
         };
-      default: {
-        const fallback = mutation as { readonly kind: string; readonly targetId?: string };
-        return {
-          kind: 'host-desired-object',
-          scope: fallback.targetId ?? 'default',
-          key: `${fallback.kind}:${exchangeCommandSeq}`,
-        };
-      }
     }
   }
 

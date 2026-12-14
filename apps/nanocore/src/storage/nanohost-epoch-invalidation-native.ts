@@ -14,6 +14,7 @@ import {
 } from '../runtime/nanohost-runtime-target-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
+import { readDecidingReceiptAsEvidence } from './core-write-receipts.js';
 import {
   defineHostTenurePredicateRegistry,
   type HostTenurePredicateRegistry,
@@ -889,8 +890,10 @@ export const HOST_TENURE_PREDICATE_REGISTRY: HostTenurePredicateRegistry =
   });
 
 /**
- * W8 product readback for NanoHost Native extension SQLite records (`sandbox_runtime_records`,
- * `durable_original_commits`, `nanohost_runtime_targets`, `worker_storage_bindings`).
+ * W8 / A-P5 product readback for NanoHost Native extension SQLite records.
+ * Reads strictly from Native's existing receipt owner (`lifecycle_original_commits`) and
+ * `nanohost_runtime_targets.lastTransition`, never guessing from mutable domain rows.
+ * Defaults `writerRealEndObserved` strictly to `false` (Static Rule 6).
  */
 export function readbackNanoHostNativeByOriginalKey(
   nativeSqlite: Database.Database,
@@ -902,144 +905,69 @@ export function readbackNanoHostNativeByOriginalKey(
   }
 ): CoreWriteReadbackEvidence {
   const key = originalKey.key;
-  const reportDigest = options?.expectedDigest ?? options?.inputDigest ?? '';
+  const expectedDigest = options?.expectedDigest ?? options?.inputDigest;
+  const reportDigest = expectedDigest ?? '';
   const hasTable = (name: string): boolean =>
     nativeSqlite
       .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
       .get(name) !== undefined;
 
-  if (
-    originalKey.kind === 'business-key' ||
-    originalKey.kind === 'transport-occurrence' ||
-    originalKey.kind === 'receipt'
-  ) {
-    // 1. Check durable_original_commits (covers Sandbox create/stop/release and RuntimeTarget commits).
-    if (hasTable('durable_original_commits')) {
-      const durableCommit = nativeSqlite
-        .prepare(
-          `SELECT original_key AS originalKey, payload_digest AS payloadDigest
-           FROM durable_original_commits
-           WHERE original_key = ? OR request_id = ?
-           LIMIT 1`
-        )
-        .get(key, key) as { originalKey: string; payloadDigest: string | null } | undefined;
-      if (durableCommit) {
-        if (
-          options?.expectedDigest !== undefined &&
-          durableCommit.payloadDigest !== null &&
-          durableCommit.payloadDigest !== options.expectedDigest
-        ) {
-          return {
-            kind: 'input-conflict',
-            originalKey,
-            expectedDigest: options.expectedDigest,
-            observedDigest: durableCommit.payloadDigest,
-          };
-        }
-        return {
-          kind: 'committed',
-          originalKey,
-          inputDigest: reportDigest || (durableCommit.payloadDigest ?? ''),
-          historyComplete: true,
-          receiptRef: `native-original-commit:${durableCommit.originalKey}`,
-          stages: [{ stage: 'nanohost-native-sql', disposition: 'committed', originalKey }],
-        };
-      }
-    }
-
-    // 2. Check sandbox_runtime_records by create_request_id or sandbox_runtime_id.
-    if (hasTable('sandbox_runtime_records')) {
-      const createKey = key.startsWith('sandbox-allocation:')
-        ? key.slice('sandbox-allocation:'.length)
-        : key.startsWith('create:')
-          ? key.slice('create:'.length)
-          : key;
-      const sandbox = nativeSqlite
-        .prepare(
-          `SELECT sandbox_runtime_id AS sandboxRuntimeId, lifecycle_state AS lifecycleState
-           FROM sandbox_runtime_records
-           WHERE create_request_id = ? OR sandbox_runtime_id = ?
-           LIMIT 1`
-        )
-        .get(createKey, createKey) as
-        | { sandboxRuntimeId: string; lifecycleState: string }
-        | undefined;
-      if (sandbox) {
-        return {
-          kind: 'committed',
-          originalKey,
-          inputDigest: reportDigest,
-          historyComplete: true,
-          receiptRef: `native-sandbox:${sandbox.sandboxRuntimeId}`,
-          stages: [{ stage: 'nanohost-native-sql', disposition: 'committed', originalKey }],
-        };
-      }
-    }
-
-    // 3. Check nanohost_runtime_targets lastTransition occurrenceId.
-    if (hasTable('nanohost_runtime_targets')) {
-      const target = readTarget(nativeSqlite, originalKey.scope);
-      const retained = readRetainedTargetState(target?.epochFence);
-      if (retained?.lastTransition?.occurrenceId === key) {
-        if (
-          options?.expectedDigest !== undefined &&
-          retained.lastTransition.originalDigest !== options.expectedDigest
-        ) {
-          return {
-            kind: 'input-conflict',
-            originalKey,
-            expectedDigest: options.expectedDigest,
-            observedDigest: retained.lastTransition.originalDigest,
-          };
-        }
-        return {
-          kind: 'committed',
-          originalKey,
-          inputDigest: reportDigest || retained.lastTransition.originalDigest,
-          historyComplete: true,
-          revision: target?.generation,
-          receiptRef: `runtime-target:${originalKey.scope}:${key}`,
-          stages: [{ stage: 'nanohost-native-sql', disposition: 'committed', originalKey }],
-        };
-      }
-    }
-
-    // 4. Check worker_storage_bindings.
-    if (hasTable('worker_storage_bindings')) {
-      const binding = nativeSqlite
-        .prepare(
-          `SELECT storage_ref AS storageRef, revision
-           FROM worker_storage_bindings
-           WHERE storage_ref = ?
-           LIMIT 1`
-        )
-        .get(key) as { storageRef: string; revision: number } | undefined;
-      if (binding) {
-        return {
-          kind: 'committed',
-          originalKey,
-          inputDigest: reportDigest,
-          historyComplete: true,
-          revision: binding.revision,
-          receiptRef: `worker-storage-binding:${binding.storageRef}`,
-          stages: [{ stage: 'nanohost-native-sql', disposition: 'committed', originalKey }],
-        };
-      }
-    }
-
-    return options?.writerRealEndObserved === true
-      ? {
-          kind: 'proved-not-committed',
-          originalKey,
-          inputDigest: reportDigest,
-          historyComplete: true,
-        }
-      : { kind: 'still-unknown', originalKey, reason: 'worker-alive' };
+  // 1. Check Native's existing receipt owner (`lifecycle_original_commits`) under internal verb scope (A-P5, D6).
+  const receiptEvidence = readDecidingReceiptAsEvidence(
+    nativeSqlite,
+    'nanohost-native-original-owner',
+    originalKey,
+    expectedDigest
+  );
+  if (receiptEvidence !== null) {
+    return receiptEvidence;
   }
 
+  // 2. Check `nanohost_runtime_targets` lastTransition occurrenceId (immutable transition record, A21/D14).
+  if (
+    (originalKey.kind === 'business-key' ||
+      originalKey.kind === 'transport-occurrence' ||
+      originalKey.kind === 'receipt') &&
+    hasTable('nanohost_runtime_targets')
+  ) {
+    const target = readTarget(nativeSqlite, originalKey.scope);
+    const retained = readRetainedTargetState(target?.epochFence);
+    if (retained?.lastTransition?.occurrenceId === key) {
+      if (
+        expectedDigest !== undefined &&
+        expectedDigest.length > 0 &&
+        retained.lastTransition.originalDigest !== expectedDigest
+      ) {
+        return {
+          kind: 'input-conflict',
+          originalKey,
+          expectedDigest,
+          observedDigest: retained.lastTransition.originalDigest,
+        };
+      }
+      return {
+        kind: 'committed',
+        originalKey,
+        inputDigest: reportDigest || retained.lastTransition.originalDigest,
+        historyComplete: true,
+        revision: target?.generation,
+        receiptRef: `runtime-target:${originalKey.scope}:${key}`,
+        stages: [{ stage: 'nanohost-native-sql', disposition: 'committed', originalKey }],
+      };
+    }
+  }
+
+  if (options?.writerRealEndObserved === true) {
+    return {
+      kind: 'proved-not-committed',
+      originalKey,
+      inputDigest: reportDigest,
+      historyComplete: true,
+    };
+  }
   return {
     kind: 'still-unknown',
     originalKey,
-    reason: 'incomplete-history',
+    reason: 'worker-alive',
   };
 }

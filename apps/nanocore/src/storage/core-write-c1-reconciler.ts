@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import type {
   CoreWriteReadWorkerReply,
@@ -74,30 +73,12 @@ export interface C1HostReconciliationHooks {
   readonly isHostExited: (hostIncarnation: string) => boolean;
   readonly awaitHostExit: (hostIncarnation: string) => Promise<void>;
   readonly hostIndexForDatabase: (databaseKey: string) => number | undefined;
+  readonly hasLiveInFlight?: (
+    hostIndex: number,
+    databaseKey: string,
+    originalKey: CoreWriteOriginalKey
+  ) => boolean;
   readonly executeProductReadback?: ProductReadbackRouteExecutor | undefined;
-}
-
-function originalKeySignature(databaseKey: string, originalKey: CoreWriteOriginalKey): string {
-  return `${databaseKey}\0${originalKey.kind}\0${originalKey.scope}\0${originalKey.key}`;
-}
-
-function originalKeyDigestSignature(
-  databaseKey: string,
-  originalKey: CoreWriteOriginalKey,
-  inputDigest: string
-): string {
-  return `${originalKeySignature(databaseKey, originalKey)}\0${inputDigest}`;
-}
-
-function extractAdmissionSpecFromFrozen(command: FrozenCoreWriteCommand | null): unknown {
-  if (!command || command.operation !== 'core-journal') return undefined;
-  const payload = command.payload as Record<string, unknown> | null | undefined;
-  const input = payload?.input as Record<string, unknown> | null | undefined;
-  if (!input || input.kind !== 'host-desired-objects') return undefined;
-  const mutation = input.mutation as Record<string, unknown> | null | undefined;
-  if (!mutation || mutation.kind !== 'upsert') return undefined;
-  const obj = mutation.object as Record<string, unknown> | null | undefined;
-  return obj?.spec;
 }
 
 function ackIdentityKey(ack: CommandFinalAck): string {
@@ -105,112 +86,30 @@ function ackIdentityKey(ack: CommandFinalAck): string {
 }
 
 /**
- * Main-side W8 lost-ACK reconciler owned by Lane C1 (D1-W8, 01:15Z SUP-ANSWER).
+ * Main-side W8 lost-ACK reconciler (A-P4, A-P5, Static Rule 6).
  * - Isolates hosts immediately on lost reply or live-worker timeout (stopping conflicting posts).
- * - Never frees business holds or claims `proved-not-committed` before observing real worker exit.
- * - Retains original frozen commands keyed by `(databaseKey, originalKey)` so C1 routes them to
- *   C2b's product readback query (which recomputes product digests rather than comparing `frozen.inputDigest`).
+ * - Never retains frozen command bodies or settled metadata caches on Main (D5, A18).
+ * - Never proves non-commit while a writer is live or before observing genuine worker exit (D3, D15).
  * - Deduplicates late valid ACKs so each settles at most once.
  */
 export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   private readonly isolatedHosts = new Map<number, IsolatedHostRecord>();
   private readonly reattachFailedHosts = new Set<number>();
+  private readonly exitedIncarnationsByHost = new Map<number, string>();
   private readonly settledLateAcks = new Set<string>();
-  private readonly retainedCommands = new Map<string, FrozenCoreWriteCommand>();
-  private readonly retainedCommandsByDigest = new Map<string, FrozenCoreWriteCommand>();
-  private readonly retainedDigestsByKey = new Map<string, Set<string>>();
-  /** Bounded string-only metadata for settled commands (zero command payload retention; cleared on close — A5, A18). */
-  private readonly settledMetadataByKey = new Map<
-    string,
-    {
-      readonly databaseKey: string;
-      readonly inputDigest: string;
-      readonly expectedProductDigest?: string | undefined;
-    }
-  >();
   private productReadbackExecutor: ProductReadbackRouteExecutor | undefined;
 
   constructor(private readonly hooks: C1HostReconciliationHooks) {
     this.productReadbackExecutor = hooks.executeProductReadback;
   }
 
-  /** Wires or replaces the product readback router (used when C2a/C2b worker readback queries attach). */
+  /** Wires or replaces the product readback router (off-Main read worker). */
   setProductReadbackExecutor(executor: ProductReadbackRouteExecutor | undefined): void {
     this.productReadbackExecutor = executor;
   }
 
-  /** Retains the original frozen command so C1 can route it to C2b product readback on W8 loss (01:15Z SUP-ANSWER). */
-  retainFrozenCommand(command: FrozenCoreWriteCommand): void {
-    const keySig = originalKeySignature(command.databaseKey, command.originalKey);
-    const digestSig = originalKeyDigestSignature(
-      command.databaseKey,
-      command.originalKey,
-      command.inputDigest
-    );
-    this.retainedCommands.set(keySig, command);
-    this.retainedCommandsByDigest.set(digestSig, command);
-    let digests = this.retainedDigestsByKey.get(keySig);
-    if (!digests) {
-      digests = new Set();
-      this.retainedDigestsByKey.set(keySig, digests);
-    }
-    digests.add(digestSig);
-  }
-
-  /** Releases retained command payloads from EVERY index once settled and records bounded digest metadata (A5, A18). */
-  releaseRetainedCommand(
-    databaseKey: string,
-    originalKey: CoreWriteOriginalKey,
-    settled?: { readonly inputDigest: string; readonly committed: boolean }
-  ): void {
-    const keySig = originalKeySignature(databaseKey, originalKey);
-    const existing = this.retainedCommands.get(keySig);
-    if (settled?.committed && existing) {
-      const spec = extractAdmissionSpecFromFrozen(existing);
-      const expectedProductDigest = spec !== undefined ? sha256CanonicalJson(spec) : undefined;
-      this.settledMetadataByKey.set(keySig, {
-        databaseKey,
-        inputDigest: settled.inputDigest,
-        ...(expectedProductDigest !== undefined ? { expectedProductDigest } : {}),
-      });
-    }
-    this.retainedCommands.delete(keySig);
-    const digests = this.retainedDigestsByKey.get(keySig);
-    if (digests) {
-      for (const digestSig of digests) {
-        this.retainedCommandsByDigest.delete(digestSig);
-      }
-      this.retainedDigestsByKey.delete(keySig);
-    }
-  }
-
-  /** Releases all retained commands and bounded settled metadata owned by a closed database (A18). */
-  releaseDatabase(databaseKey: string): void {
-    const prefix = `${databaseKey}\0`;
-    for (const keySig of [...this.retainedCommands.keys()]) {
-      if (keySig.startsWith(prefix)) {
-        this.retainedCommands.delete(keySig);
-      }
-    }
-    for (const [keySig, digests] of [...this.retainedDigestsByKey.entries()]) {
-      if (keySig.startsWith(prefix)) {
-        for (const digestSig of digests) {
-          this.retainedCommandsByDigest.delete(digestSig);
-        }
-        this.retainedDigestsByKey.delete(keySig);
-      }
-    }
-    for (const digestSig of [...this.retainedCommandsByDigest.keys()]) {
-      if (digestSig.startsWith(prefix)) {
-        this.retainedCommandsByDigest.delete(digestSig);
-      }
-    }
-    for (const [keySig, meta] of [...this.settledMetadataByKey.entries()]) {
-      if (meta.databaseKey === databaseKey) {
-        this.settledMetadataByKey.delete(keySig);
-      }
-    }
-  }
+  /** No-op lifecycle hook preserved for database close notification (zero Main payload retention — D5, A18). */
+  releaseDatabase(_databaseKey: string): void {}
 
   /** Returns whether `hostIndex` is currently isolated and must reject new conflicting posts. */
   isHostIsolated(hostIndex: number): boolean {
@@ -258,6 +157,7 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     if (!this.hooks.isHostExited(previousHostIncarnation)) {
       throw new Error('Cannot reattach host before observing real worker exit (W8).');
     }
+    this.exitedIncarnationsByHost.set(hostIndex, previousHostIncarnation);
     this.isolatedHosts.delete(hostIndex);
     this.reattachFailedHosts.delete(hostIndex);
   }
@@ -296,41 +196,31 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
         };
       }
     }
-    const keySig = originalKeySignature(input.databaseKey, input.originalKey);
-    const digestSig = originalKeyDigestSignature(
-      input.databaseKey,
-      input.originalKey,
-      input.inputDigest
-    );
-    // Class 2 / A5 + Class 4 / A6: Never fall back across different input digests; always execute readback off Main.
-    const exactCommand = this.retainedCommandsByDigest.get(digestSig) ?? null;
-    const settledMeta = this.settledMetadataByKey.get(keySig);
-    const spec = extractAdmissionSpecFromFrozen(exactCommand);
-    const expectedProductDigest =
-      spec !== undefined
-        ? sha256CanonicalJson(spec)
-        : settledMeta && settledMeta.inputDigest === input.inputDigest
-          ? settledMeta.expectedProductDigest
-          : undefined;
     const isolated = hostIndex !== undefined ? this.isolatedHosts.get(hostIndex) : undefined;
+    const liveInFlight =
+      hostIndex !== undefined &&
+      this.hooks.hasLiveInFlight?.(hostIndex, input.databaseKey, input.originalKey) === true;
     const workerRealExitObserved =
-      isolated === undefined ? true : this.hooks.isHostExited(isolated.hostIncarnation);
+      hostIndex === undefined
+        ? false
+        : isolated !== undefined
+          ? this.hooks.isHostExited(isolated.hostIncarnation)
+          : !liveInFlight && this.exitedIncarnationsByHost.has(hostIndex);
     if (!this.productReadbackExecutor) {
       return {
         kind: 'still-unknown',
         originalKey: input.originalKey,
-        reason: 'incomplete-history',
+        reason: liveInFlight ? 'worker-alive' : 'incomplete-history',
       };
     }
     const evidence = await this.productReadbackExecutor({
       databaseKey: input.databaseKey,
       originalKey: input.originalKey,
       inputDigest: input.inputDigest,
-      originalCommand: exactCommand,
-      ...(expectedProductDigest !== undefined ? { expectedProductDigest } : {}),
+      originalCommand: null,
       workerRealExitObserved,
     });
-    // W8: missing row cannot be `proved-not-committed` unless real worker exit was observed.
+    // W8 / Static Rule 6: missing row cannot be `proved-not-committed` unless real worker exit was observed.
     if (evidence.kind === 'proved-not-committed' && !workerRealExitObserved) {
       return {
         kind: 'still-unknown',
@@ -353,11 +243,8 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   clear(): void {
     this.isolatedHosts.clear();
     this.reattachFailedHosts.clear();
+    this.exitedIncarnationsByHost.clear();
     this.settledLateAcks.clear();
-    this.retainedCommands.clear();
-    this.retainedCommandsByDigest.clear();
-    this.retainedDigestsByKey.clear();
-    this.settledMetadataByKey.clear();
   }
 }
 

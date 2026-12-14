@@ -1623,6 +1623,20 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         }
       },
       hostIndexForDatabase: (databaseKey) => this.openings.get(databaseKey)?.host.index,
+      hasLiveInFlight: (hostIndex, databaseKey, originalKey) => {
+        for (const entry of this.pending.values()) {
+          if (entry.host.index !== hostIndex) continue;
+          if ('database' in entry.command && entry.command.database !== databaseKey) continue;
+          if (
+            entry.originalKey.kind === originalKey.kind &&
+            entry.originalKey.scope === originalKey.scope &&
+            entry.originalKey.key === originalKey.key
+          ) {
+            return true;
+          }
+        }
+        return false;
+      },
       executeProductReadback: ({
         databaseKey,
         originalKey,
@@ -2033,7 +2047,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         },
       });
     }
-    this.reconciler.retainFrozenCommand(command);
     const wireCommand = projectFrozenCommandPayloadCopy(command) as ControlWorkerCommand;
     try {
       const reply = await this.request(
@@ -2059,7 +2072,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const typedReply = reply as unknown as CoreWriteOperationOkReply<Op>;
       const workerAck = this.replyAckByValue.get(reply as object);
       if (!workerAck) {
-        this.reconciler.releaseRetainedCommand(command.databaseKey, command.originalKey);
         return buildCoreWriteFailureResult({
           originalKey: command.originalKey,
           ack: null,
@@ -2075,7 +2087,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       }
       const successResult = buildCoreWriteSuccessResult(workerAck, typedReply);
       if (!successResult) {
-        this.reconciler.releaseRetainedCommand(command.databaseKey, command.originalKey);
         return buildCoreWriteFailureResult({
           originalKey: command.originalKey,
           ack: workerAck,
@@ -2089,10 +2100,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           },
         });
       }
-      this.reconciler.releaseRetainedCommand(command.databaseKey, command.originalKey, {
-        inputDigest: command.inputDigest,
-        committed: successResult.writeDisposition !== 'no-write-verified',
-      });
       return successResult;
     } catch (error) {
       const workerErr =
@@ -2115,9 +2122,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               domainCode: workerErr.domain.reasonCode,
             }
           : baseClassified;
-      if (classified.outcomeClass !== 'unknown') {
-        this.reconciler.releaseRetainedCommand(command.databaseKey, command.originalKey);
-      }
       return buildCoreWriteFailureResult({
         originalKey: command.originalKey,
         ack: workerAck,
@@ -13391,9 +13395,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               scope: database ?? 'control-store',
               key: `${posted.operation}:${id}`,
             });
-      if (callOptions?.frozenCommand) {
-        this.reconciler.retainFrozenCommand(callOptions.frozenCommand);
-      }
       const result = new Promise<Success>((resolve, reject) => {
         if (fundsProgress) {
           fundsProgress.borrowing = true;

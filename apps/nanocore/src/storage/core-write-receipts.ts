@@ -14,6 +14,9 @@ import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
  */
 export const CORE_WRITE_RECEIPT_COMMAND_NAME = 'core-write.receipt' as const;
 
+/** Default replay retention window for settled deciding receipts (24 hours; unresolved writes are never pruned). */
+export const DEFAULT_CORE_WRITE_RECEIPT_RETENTION_MS = 24 * 60 * 60 * 1000;
+
 /** Existing durable receipt owner table in each database (SUP-W1-RECEIPTS-1214). */
 export type CoreWriteReceiptOwnerKind =
   | 'core-idempotency-requests'
@@ -58,6 +61,20 @@ export type CoreWriteReceiptLookupResult =
       readonly status: 'absent';
     };
 
+/** Typed refusal thrown inside a writer transaction when a conflicting digest tries to reuse a committed original key (D4, D24). */
+export class CoreWriteReceiptConflictError extends Error {
+  constructor(
+    readonly originalKey: CoreWriteOriginalKey,
+    readonly expectedDigest: string,
+    readonly observedDigest: string
+  ) {
+    super(
+      `Deciding receipt key ${originalKey.kind}:${originalKey.scope}:${originalKey.key} already committed with a different input digest.`
+    );
+    this.name = 'CoreWriteReceiptConflictError';
+  }
+}
+
 /** Input to record a deciding receipt in the SAME transaction as the write (A-P5, B-P4). */
 export interface RecordDecidingReceiptInput {
   readonly ownerKind: CoreWriteReceiptOwnerKind;
@@ -97,7 +114,7 @@ export interface OffMainReceiptReadbackInput {
   readonly writerExitProof: ObservedIncarnationExitProof | null;
 }
 
-/** Synchronous in-transaction receipt store contract implemented by F2/F3 over existing receipt owners. */
+/** Synchronous in-transaction receipt store contract implemented over existing receipt owners. */
 export interface CoreWriteReceiptStore {
   lookupInTx(
     sqlite: Database.Database,
@@ -111,40 +128,389 @@ export interface CoreWriteReceiptStore {
   pruneSettledInTx(sqlite: Database.Database, input: PruneDecidingReceiptsInput): number;
 }
 
-/** Encodes a canonical `idempotency_requests.request_key` under the internal verb scope. */
-export function formatCoreWriteReceiptKey(_originalKey: CoreWriteOriginalKey): string {
-  throw new Error('not built');
+interface StoredReceiptMeta {
+  readonly originalKey?: CoreWriteOriginalKey | undefined;
+  readonly disposition?: CoreWriteReceiptDisposition | undefined;
+  readonly revision?: number | null | undefined;
+  readonly stages?: readonly StageCommitOutcome[] | undefined;
+  readonly expiresAt?: string | undefined;
 }
 
-/** Looks up an existing deciding receipt inside the active writer SQLite transaction (F2/F3). */
+function hasReceiptOwnerTable(sqlite: Database.Database, tableName: string): boolean {
+  return (
+    sqlite
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(tableName) !== undefined
+  );
+}
+
+function parseReceiptMeta(rawJson: string | null): StoredReceiptMeta {
+  if (!rawJson) return {};
+  try {
+    const parsed = JSON.parse(rawJson) as unknown;
+    if (parsed !== null && typeof parsed === 'object') {
+      return parsed as StoredReceiptMeta;
+    }
+  } catch {
+    // Ignore malformed metadata; fall back to row columns.
+  }
+  return {};
+}
+
+function normalizeDisposition(raw: string): CoreWriteReceiptDisposition {
+  if (
+    raw === 'product-committed' ||
+    raw === 'audit-only-committed' ||
+    raw === 'refusal-with-audit' ||
+    raw === 'no-change' ||
+    raw === 'exact-replay'
+  ) {
+    return raw;
+  }
+  return 'product-committed';
+}
+
+function computeExpiresAtIso(observedAt: string, replayRetentionMs: number): string {
+  const baseMs = Date.parse(observedAt);
+  const effectiveBase = Number.isFinite(baseMs) ? baseMs : Date.now();
+  const safeRetention = Math.max(1_000, Math.floor(replayRetentionMs));
+  return new Date(effectiveBase + safeRetention).toISOString();
+}
+
+/** Encodes a canonical `idempotency_requests.request_key` / Native `original_key` under the internal verb scope. */
+export function formatCoreWriteReceiptKey(originalKey: CoreWriteOriginalKey): string {
+  return `${CORE_WRITE_RECEIPT_COMMAND_NAME}:${originalKey.kind}:${originalKey.scope}:${originalKey.key}`;
+}
+
+/** Reads an existing deciding receipt row from the database's existing receipt owner without requiring a write transaction. */
+export function readDecidingReceiptRow(
+  sqlite: Database.Database,
+  ownerKind: CoreWriteReceiptOwnerKind,
+  originalKey: CoreWriteOriginalKey
+): CoreWriteReceiptRecord | null {
+  const requestKey = formatCoreWriteReceiptKey(originalKey);
+  if (ownerKind === 'nanohost-native-original-owner') {
+    if (!hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits')) {
+      return null;
+    }
+    const row = sqlite
+      .prepare(
+        `SELECT original_key AS originalKey, committed_state AS committedState,
+                intent_json AS intentJson, receipt_digest AS receiptDigest,
+                committed_at AS committedAt
+         FROM lifecycle_original_commits
+         WHERE original_key = ?
+         LIMIT 1`
+      )
+      .get(requestKey) as
+      | {
+          readonly originalKey: string;
+          readonly committedState: string;
+          readonly intentJson: string;
+          readonly receiptDigest: string;
+          readonly committedAt: string;
+        }
+      | undefined;
+    if (!row) return null;
+    const meta = parseReceiptMeta(row.intentJson);
+    return {
+      ownerKind,
+      requestKey: row.originalKey,
+      commandName: CORE_WRITE_RECEIPT_COMMAND_NAME,
+      originalKey: meta.originalKey ?? originalKey,
+      inputDigest: row.receiptDigest,
+      disposition: normalizeDisposition(meta.disposition ?? row.committedState),
+      revision: typeof meta.revision === 'number' ? meta.revision : null,
+      stages: Array.isArray(meta.stages) ? meta.stages : [],
+      responseJson: row.intentJson,
+      createdAt: row.committedAt,
+      expiresAt: meta.expiresAt ?? row.committedAt,
+    };
+  }
+
+  if (!hasReceiptOwnerTable(sqlite, 'idempotency_requests')) {
+    return null;
+  }
+  const row = sqlite
+    .prepare(
+      `SELECT request_key AS requestKey, command_name AS commandName,
+              input_hash AS inputHash, response_kind AS responseKind,
+              response_json AS responseJson, created_at AS createdAt,
+              expires_at AS expiresAt
+       FROM idempotency_requests
+       WHERE request_key = ? AND command_name = ?
+       LIMIT 1`
+    )
+    .get(requestKey, CORE_WRITE_RECEIPT_COMMAND_NAME) as
+    | {
+        readonly requestKey: string;
+        readonly commandName: string;
+        readonly inputHash: string;
+        readonly responseKind: string;
+        readonly responseJson: string | null;
+        readonly createdAt: string;
+        readonly expiresAt: string | null;
+      }
+    | undefined;
+  if (!row) return null;
+  const meta = parseReceiptMeta(row.responseJson);
+  return {
+    ownerKind,
+    requestKey: row.requestKey,
+    commandName: CORE_WRITE_RECEIPT_COMMAND_NAME,
+    originalKey: meta.originalKey ?? originalKey,
+    inputDigest: row.inputHash,
+    disposition: normalizeDisposition(meta.disposition ?? row.responseKind),
+    revision: typeof meta.revision === 'number' ? meta.revision : null,
+    stages: Array.isArray(meta.stages) ? meta.stages : [],
+    responseJson: row.responseJson,
+    createdAt: row.createdAt,
+    expiresAt: row.expiresAt ?? row.createdAt,
+  };
+}
+
+/** Looks up an existing deciding receipt inside the active writer SQLite transaction (A-P5, B-P4, D4, D24). */
 export function lookupDecidingReceiptInTx(
-  _sqlite: Database.Database,
-  _ownerKind: CoreWriteReceiptOwnerKind,
-  _originalKey: CoreWriteOriginalKey,
-  _inputDigest: string
+  sqlite: Database.Database,
+  ownerKind: CoreWriteReceiptOwnerKind,
+  originalKey: CoreWriteOriginalKey,
+  inputDigest: string
 ): CoreWriteReceiptLookupResult {
-  throw new Error('not built');
+  const receipt = readDecidingReceiptRow(sqlite, ownerKind, originalKey);
+  if (!receipt) {
+    return { status: 'absent' };
+  }
+  if (receipt.inputDigest !== inputDigest) {
+    return {
+      status: 'input-conflict',
+      expectedDigest: inputDigest,
+      observedDigest: receipt.inputDigest,
+      receipt,
+    };
+  }
+  return { status: 'match', receipt };
 }
 
-/** Persists a deciding receipt inside the same SQLite transaction as the write (F2/F3). */
+/** Persists a deciding receipt inside the same SQLite transaction as the write (A-P5, B-P4, D4, D6, D22, D24). */
 export function recordDecidingReceiptInTx(
-  _sqlite: Database.Database,
-  _input: RecordDecidingReceiptInput
+  sqlite: Database.Database,
+  input: RecordDecidingReceiptInput
 ): CoreWriteReceiptRecord {
-  throw new Error('not built');
+  const existing = lookupDecidingReceiptInTx(
+    sqlite,
+    input.ownerKind,
+    input.originalKey,
+    input.inputDigest
+  );
+  if (existing.status === 'match') {
+    return existing.receipt;
+  }
+  if (existing.status === 'input-conflict') {
+    throw new CoreWriteReceiptConflictError(
+      input.originalKey,
+      input.inputDigest,
+      existing.observedDigest
+    );
+  }
+
+  const requestKey = formatCoreWriteReceiptKey(input.originalKey);
+  const expiresAt = computeExpiresAtIso(input.observedAt, input.replayRetentionMs);
+  const responseJson =
+    input.responseJson ??
+    JSON.stringify({
+      originalKey: input.originalKey,
+      disposition: input.disposition,
+      revision: input.revision ?? null,
+      stages: input.stages,
+      expiresAt,
+    });
+
+  if (input.ownerKind === 'nanohost-native-original-owner') {
+    if (hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits')) {
+      sqlite
+        .prepare(
+          `INSERT INTO lifecycle_original_commits (
+             original_key, owner_module, object_name, edge_id, request_id,
+             committed_state, intent_json, receipt_digest, committed_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          requestKey,
+          'NanoHost',
+          'CoreWriteReceipt',
+          null,
+          input.originalKey.key,
+          input.disposition,
+          responseJson,
+          input.inputDigest,
+          input.observedAt
+        );
+    }
+  } else if (hasReceiptOwnerTable(sqlite, 'idempotency_requests')) {
+    sqlite
+      .prepare(
+        `INSERT INTO idempotency_requests (
+           request_key, command_name, request_id, scope_json, input_hash,
+           response_kind, response_id, response_json, created_at, expires_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        requestKey,
+        CORE_WRITE_RECEIPT_COMMAND_NAME,
+        input.originalKey.key,
+        JSON.stringify(input.originalKey),
+        input.inputDigest,
+        input.disposition,
+        input.originalKey.key,
+        responseJson,
+        input.observedAt,
+        expiresAt
+      );
+  }
+
+  return {
+    ownerKind: input.ownerKind,
+    requestKey,
+    commandName: CORE_WRITE_RECEIPT_COMMAND_NAME,
+    originalKey: input.originalKey,
+    inputDigest: input.inputDigest,
+    disposition: input.disposition,
+    revision: input.revision ?? null,
+    stages: [...input.stages],
+    responseJson,
+    createdAt: input.observedAt,
+    expiresAt,
+  };
 }
 
-/** Prunes only settled, acknowledged receipts whose replay window has ended (F2/F3). */
+/** Prunes only settled, acknowledged receipts whose replay window has ended (SUP-W1-RECEIPTS-1214). */
 export function pruneSettledDecidingReceiptsInTx(
-  _sqlite: Database.Database,
-  _input: PruneDecidingReceiptsInput
+  sqlite: Database.Database,
+  input: PruneDecidingReceiptsInput
 ): number {
-  throw new Error('not built');
+  const limit = Math.max(0, Math.floor(input.maxDeleteRows));
+  if (limit === 0) return 0;
+  const excluded = new Set(input.excludeOriginalKeys ?? []);
+
+  if (input.ownerKind === 'nanohost-native-original-owner') {
+    if (!hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits')) return 0;
+    const rows = sqlite
+      .prepare(
+        `SELECT original_key AS requestKey, intent_json AS intentJson
+         FROM lifecycle_original_commits
+         WHERE object_name = 'CoreWriteReceipt'
+         ORDER BY committed_at ASC
+         LIMIT ?`
+      )
+      .all(limit * 2) as Array<{ readonly requestKey: string; readonly intentJson: string }>;
+    let deleted = 0;
+    const del = sqlite.prepare('DELETE FROM lifecycle_original_commits WHERE original_key = ?');
+    for (const row of rows) {
+      if (deleted >= limit) break;
+      if (excluded.has(row.requestKey)) continue;
+      const meta = parseReceiptMeta(row.intentJson);
+      if (meta.expiresAt && meta.expiresAt <= input.nowIso) {
+        deleted += del.run(row.requestKey).changes;
+      }
+    }
+    return deleted;
+  }
+
+  if (!hasReceiptOwnerTable(sqlite, 'idempotency_requests')) return 0;
+  const rows = sqlite
+    .prepare(
+      `SELECT request_key AS requestKey
+       FROM idempotency_requests
+       WHERE command_name = ? AND expires_at IS NOT NULL AND expires_at <= ?
+       ORDER BY expires_at ASC
+       LIMIT ?`
+    )
+    .all(CORE_WRITE_RECEIPT_COMMAND_NAME, input.nowIso, limit * 2) as Array<{
+    readonly requestKey: string;
+  }>;
+  let deleted = 0;
+  const del = sqlite.prepare(
+    'DELETE FROM idempotency_requests WHERE request_key = ? AND command_name = ?'
+  );
+  for (const row of rows) {
+    if (deleted >= limit) break;
+    if (excluded.has(row.requestKey)) continue;
+    deleted += del.run(row.requestKey, CORE_WRITE_RECEIPT_COMMAND_NAME).changes;
+  }
+  return deleted;
 }
 
-/** Reads deciding receipt evidence completely off Main (F1/F2). */
-export function readbackReceiptOffMain(
-  _input: OffMainReceiptReadbackInput
+/** Projects a deciding receipt lookup into `CoreWriteReadbackEvidence` (A-P5, B-P4, D3, D4, D6, D15). */
+export function readDecidingReceiptAsEvidence(
+  sqlite: Database.Database,
+  ownerKind: CoreWriteReceiptOwnerKind,
+  originalKey: CoreWriteOriginalKey,
+  expectedDigest?: string | undefined
+): CoreWriteReadbackEvidence | null {
+  const receipt = readDecidingReceiptRow(sqlite, ownerKind, originalKey);
+  if (!receipt) return null;
+  if (
+    expectedDigest !== undefined &&
+    expectedDigest.length > 0 &&
+    receipt.inputDigest !== expectedDigest
+  ) {
+    return {
+      kind: 'input-conflict',
+      originalKey,
+      expectedDigest,
+      observedDigest: receipt.inputDigest,
+    };
+  }
+  return {
+    kind: 'committed',
+    originalKey,
+    inputDigest: receipt.inputDigest,
+    historyComplete: true,
+    ...(receipt.revision !== null ? { revision: receipt.revision } : {}),
+    receiptRef: receipt.requestKey,
+    stages: [...receipt.stages],
+  };
+}
+
+/** Creates the concrete `CoreWriteReceiptStore` over existing database receipt owners. */
+export function createCoreWriteReceiptStore(): CoreWriteReceiptStore {
+  return Object.freeze({
+    lookupInTx: lookupDecidingReceiptInTx,
+    recordInTx: recordDecidingReceiptInTx,
+    pruneSettledInTx: pruneSettledDecidingReceiptsInTx,
+  });
+}
+
+/** Reads deciding receipt evidence off Main via a supplied readback executor, enforcing Static Rule 6 (`writerExitProof`). */
+export async function readbackReceiptOffMain(
+  input: OffMainReceiptReadbackInput,
+  executor?: (params: {
+    readonly databaseKey: string;
+    readonly originalKey: CoreWriteOriginalKey;
+    readonly inputDigest: string;
+    readonly writerRealEndObserved: boolean;
+  }) => Promise<CoreWriteReadbackEvidence>
 ): Promise<CoreWriteReadbackEvidence> {
-  throw new Error('not built');
+  if (!executor) {
+    return {
+      kind: 'still-unknown',
+      originalKey: input.originalKey,
+      reason: input.writerExitProof === null ? 'worker-alive' : 'incomplete-history',
+    };
+  }
+  const writerRealEndObserved = input.writerExitProof !== null;
+  const evidence = await executor({
+    databaseKey: input.databaseKey,
+    originalKey: input.originalKey,
+    inputDigest: input.inputDigest,
+    writerRealEndObserved,
+  });
+  if (evidence.kind === 'proved-not-committed' && !writerRealEndObserved) {
+    return {
+      kind: 'still-unknown',
+      originalKey: input.originalKey,
+      reason: 'worker-alive',
+    };
+  }
+  return evidence;
 }

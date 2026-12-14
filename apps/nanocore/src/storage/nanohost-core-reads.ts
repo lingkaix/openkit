@@ -43,6 +43,7 @@ import type {
   CoreWriteReadQueryName,
   SandboxRuntimeSnapshotRow,
 } from './core-write-reads.js';
+import { readDecidingReceiptAsEvidence } from './core-write-receipts.js';
 import type { CurrentHostReadyFacts } from './core-write-tenure.js';
 import { clampRemainingMs, hasRemainingTime } from './core-write-time.js';
 import { bindWorkspaceSqlite } from './db.js';
@@ -765,7 +766,7 @@ export function executeProductReadback(
   }
 ): CoreWriteReadbackEvidence {
   const { originalKey, inputDigest } = input;
-  const writerRealEndObserved = input.writerRealEndObserved ?? true;
+  const writerRealEndObserved = input.writerRealEndObserved ?? false;
   if (!verifyPhysicalFileIdentity(opening.path, opening.identity)) {
     return {
       kind: 'still-unknown',
@@ -795,21 +796,69 @@ export function executeProductReadback(
           .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
           .get(table) !== undefined;
 
+      // A-P5 / B-P4: Check existing deciding receipt owner (`idempotency_requests` internal verb scope) first.
+      if (hasTable('idempotency_requests')) {
+        const receiptEvidence = readDecidingReceiptAsEvidence(
+          sqlite,
+          'core-idempotency-requests',
+          originalKey,
+          inputDigest
+        );
+        if (receiptEvidence !== null) {
+          // Preserve D23: if a sync:* revision row's retained `last_sync_digest` was cleared, history is incomplete.
+          if (
+            receiptEvidence.kind === 'committed' &&
+            originalKey.kind === 'revision' &&
+            originalKey.key.startsWith('sync:') &&
+            hasTable('host_desired_revisions')
+          ) {
+            const revRow = sqlite
+              .prepare(
+                'SELECT last_sync_digest AS lastSyncDigest FROM host_desired_revisions WHERE target_id = ?'
+              )
+              .get(originalKey.scope) as { readonly lastSyncDigest: string | null } | undefined;
+            if (!revRow || revRow.lastSyncDigest === null) {
+              return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
+            }
+          }
+          // Preserve X6 incomplete-history witness: if an admitted host-desired-object row was deleted out from under its receipt, history is incomplete.
+          if (
+            receiptEvidence.kind === 'committed' &&
+            originalKey.kind === 'host-desired-object' &&
+            !originalKey.key.startsWith('advance-want:') &&
+            !originalKey.key.startsWith('withdraw:') &&
+            !originalKey.key.startsWith('complete-handoff:') &&
+            !originalKey.key.startsWith('withdraw-allocation:') &&
+            hasTable('host_desired_objects')
+          ) {
+            const desiredRow = readNanoHostDesiredObject(
+              sqlite,
+              originalKey.scope,
+              originalKey.key
+            );
+            if (!desiredRow) {
+              return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
+            }
+          }
+          return receiptEvidence;
+        }
+      }
+
       switch (originalKey.kind) {
         case 'receipt': {
           if (hasTable('idempotency_requests')) {
             const row = sqlite
               .prepare(
-                'SELECT request_key AS requestKey, request_hash AS requestHash FROM idempotency_requests WHERE request_key = ?'
+                'SELECT request_key AS requestKey, input_hash AS inputHash FROM idempotency_requests WHERE request_key = ?'
               )
-              .get(originalKey.key) as { requestKey: string; requestHash: string } | undefined;
+              .get(originalKey.key) as { requestKey: string; inputHash: string } | undefined;
             if (row) {
-              if (row.requestHash !== inputDigest) {
+              if (row.inputHash !== inputDigest) {
                 return {
                   kind: 'input-conflict',
                   originalKey,
                   expectedDigest: inputDigest,
-                  observedDigest: row.requestHash,
+                  observedDigest: row.inputHash,
                 };
               }
               return {
@@ -830,19 +879,19 @@ export function executeProductReadback(
               writerRealEndObserved,
             });
           }
-          if (hasTable('durable_original_commits') || hasTable('nanohost_runtime_targets')) {
+          if (hasTable('lifecycle_original_commits') || hasTable('nanohost_runtime_targets')) {
             return readbackNanoHostNativeByOriginalKey(sqlite, originalKey, {
               inputDigest,
               expectedDigest: input.expectedProductDigest,
               writerRealEndObserved,
             });
           }
-          return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
+          return writerRealEndObserved
+            ? { kind: 'proved-not-committed', originalKey, inputDigest, historyComplete: true }
+            : { kind: 'still-unknown', originalKey, reason: 'worker-alive' };
         }
 
         case 'revision': {
-          // W8 / B11: Host Sync writes use `kind: 'revision'` with `key: 'sync:<epoch>:<gen>:<seq>'`
-          // stored in `host_desired_revisions` (NOT App `app_metadata`).
           if (originalKey.key.startsWith('sync:') && hasTable('host_desired_revisions')) {
             return readbackHostDesiredSyncByOriginalKey(sqlite, originalKey, {
               inputDigest,
@@ -879,11 +928,22 @@ export function executeProductReadback(
         }
 
         case 'host-desired-object': {
+          // A-P5 / B-P4 / D12 / D15 / D22 / D25: Never certify a later mutation (`advance-want`,
+          // `withdraw`, `complete-handoff`, `withdraw-allocation`) from a pre-existing `host_desired_objects` row.
+          const key = originalKey.key;
+          if (
+            key.startsWith('advance-want:') ||
+            key.startsWith('withdraw:') ||
+            key.startsWith('complete-handoff:') ||
+            key.startsWith('withdraw-allocation:')
+          ) {
+            return writerRealEndObserved
+              ? { kind: 'proved-not-committed', originalKey, inputDigest, historyComplete: true }
+              : { kind: 'still-unknown', originalKey, reason: 'worker-alive' };
+          }
           if (!hasTable('host_desired_objects') || !hasTable('host_desired_revisions')) {
             return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
           }
-          // Single C2b readback path (01:15Z SUP-ANSWER X6): recompute product digest from original
-          // frozenCommand when supplied; otherwise fall back to explicit expectedProductDigest/inputDigest.
           return readbackHostDesiredObjectByOriginalKey(sqlite, originalKey, {
             inputDigest,
             frozenCommand: input.frozenCommand,
@@ -895,7 +955,7 @@ export function executeProductReadback(
         }
 
         case 'transport-occurrence': {
-          if (!hasTable('nanohost_runtime_targets') && !hasTable('durable_original_commits')) {
+          if (!hasTable('nanohost_runtime_targets') && !hasTable('lifecycle_original_commits')) {
             return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
           }
           return readbackNanoHostNativeByOriginalKey(sqlite, originalKey, {
@@ -926,30 +986,12 @@ export function executeProductReadback(
               writerRealEndObserved,
             });
           }
-          if (hasTable('durable_original_commits') || hasTable('sandbox_runtime_records')) {
-            const nativeEvidence = readbackNanoHostNativeByOriginalKey(sqlite, originalKey, {
+          if (hasTable('lifecycle_original_commits') || hasTable('nanohost_runtime_targets')) {
+            return readbackNanoHostNativeByOriginalKey(sqlite, originalKey, {
               inputDigest,
-              expectedDigest: input.expectedProductDigest,
+              expectedDigest: input.expectedProductDigest ?? inputDigest,
               writerRealEndObserved,
             });
-            if (nativeEvidence.kind !== 'proved-not-committed') {
-              return nativeEvidence;
-            }
-          }
-          if (hasTable('vault_grants')) {
-            const grant = sqlite
-              .prepare('SELECT grant_id FROM vault_grants WHERE grant_id = ?')
-              .get(originalKey.key) as { grant_id: string } | undefined;
-            if (grant) {
-              return {
-                kind: 'committed',
-                originalKey,
-                inputDigest,
-                historyComplete: true,
-                receiptRef: grant.grant_id,
-                stages: [{ stage: 'vault-tenant-sql', disposition: 'committed', originalKey }],
-              };
-            }
           }
           if (hasTable('control_executions')) {
             return readbackCoreJournalByOriginalKey({ sqlite }, originalKey, {
@@ -959,7 +1001,9 @@ export function executeProductReadback(
               writerRealEndObserved,
             });
           }
-          return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
+          return writerRealEndObserved
+            ? { kind: 'proved-not-committed', originalKey, inputDigest, historyComplete: true }
+            : { kind: 'still-unknown', originalKey, reason: 'worker-alive' };
         }
         default:
           return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };

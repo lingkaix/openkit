@@ -3013,20 +3013,45 @@ export function isCoreWriteTestSeamControlMessage(
 /** Validates a v101 `CoreWriteWireReplyEnvelope` sent from worker back to Main (A2). */
 export function isCoreWriteWireReplyEnvelope(value: unknown): value is CoreWriteWireReplyEnvelope {
   if (!isRecord(value)) return false;
-  return (
-    value.kind === 'core-write-reply' &&
-    value.protocolVersion === CONTROL_WORKER_VERSION &&
-    typeof value.hostIncarnation === 'string' &&
-    value.hostIncarnation.length > 0 &&
-    typeof value.id === 'number' &&
-    Number.isSafeInteger(value.id) &&
-    value.id >= 0 &&
-    typeof value.operation === 'string' &&
-    value.operation.length > 0 &&
-    isRecord(value.originalKey) &&
-    isRecord(value.ack) &&
-    isControlWorkerReply(value.reply)
-  );
+  if (
+    value.kind !== 'core-write-reply' ||
+    value.protocolVersion !== CONTROL_WORKER_VERSION ||
+    typeof value.hostIncarnation !== 'string' ||
+    value.hostIncarnation.length === 0 ||
+    typeof value.id !== 'number' ||
+    !Number.isSafeInteger(value.id) ||
+    value.id < 0 ||
+    typeof value.operation !== 'string' ||
+    value.operation.length === 0 ||
+    !isRecord(value.originalKey) ||
+    !isRecord(value.ack) ||
+    !isControlWorkerReply(value.reply)
+  ) {
+    return false;
+  }
+  const ack = value.ack;
+  const decisionValid =
+    ack.decisionState === 'COMMITTED' ||
+    ack.decisionState === 'NOT_COMMITTED' ||
+    ack.decisionState === 'UNKNOWN';
+  const productValid = typeof ack.productWritten === 'boolean' || ack.productWritten === 'unknown';
+  const auditValid = typeof ack.auditWritten === 'boolean' || ack.auditWritten === 'unknown';
+  if (
+    ack.hostIncarnation !== value.hostIncarnation ||
+    ack.commandId !== value.id ||
+    ack.operation !== value.operation ||
+    !isRecord(ack.originalKey) ||
+    !decisionValid ||
+    !productValid ||
+    !auditValid ||
+    !Array.isArray(ack.stages)
+  ) {
+    return false;
+  }
+  if (value.reply.status === 'ok' && ack.decisionState === 'UNKNOWN') {
+    return false;
+  }
+  return true;
 }
 
 /** Validates a v101 `CoreWriteWireBarrierReplyMessage` sent from worker back to Main (A5). */

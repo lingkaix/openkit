@@ -194,11 +194,115 @@ export interface HostIncarnationSupervisor {
 
 /**
  * Single authoritative settlement constructor mapping a verified worker `CoreWriteFinalAck`
- * into `CoreWriteSettlementResult` (A-P4, Static Rule 2). Implemented in F1.
+ * into `CoreWriteSettlementResult` (A-P4, Static Rule 2).
  */
 export function settleAttemptFromFinalAck<
   Value,
   Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
->(_ack: CoreWriteFinalAck<Op>, _value?: Value): CoreWriteSettlementResult<Value, Op> {
-  throw new Error('not built');
+>(ack: CoreWriteFinalAck<Op>, value?: Value): CoreWriteSettlementResult<Value, Op> {
+  switch (ack.ackKind) {
+    case 'product-committed':
+      if (value === undefined) {
+        return {
+          ok: false,
+          ack: null,
+          outcome: {
+            outcomeClass: 'unknown',
+            reason: 'partial-stage-unknown',
+            originalKey: ack.attempt.originalKey,
+            stages: [...ack.stages],
+            productWritten: 'unknown',
+            auditWritten: ack.auditWritten,
+          },
+        };
+      }
+      return { ok: true, disposition: 'product-committed', ack, value };
+    case 'audit-only-committed':
+      if (value === undefined) {
+        return {
+          ok: false,
+          ack: null,
+          outcome: {
+            outcomeClass: 'unknown',
+            reason: 'partial-stage-unknown',
+            originalKey: ack.attempt.originalKey,
+            stages: [...ack.stages],
+            productWritten: false,
+            auditWritten: 'unknown',
+          },
+        };
+      }
+      return { ok: true, disposition: 'audit-only-committed', ack, value };
+    case 'no-change':
+      if (value === undefined) {
+        return {
+          ok: false,
+          ack: null,
+          outcome: {
+            outcomeClass: 'unknown',
+            reason: 'partial-stage-unknown',
+            originalKey: ack.attempt.originalKey,
+            stages: [...ack.stages],
+            productWritten: false,
+            auditWritten: false,
+          },
+        };
+      }
+      return { ok: true, disposition: 'no-change', ack, value };
+    case 'exact-replay':
+      if (value === undefined) {
+        return {
+          ok: false,
+          ack: null,
+          outcome: {
+            outcomeClass: 'unknown',
+            reason: 'partial-stage-unknown',
+            originalKey: ack.attempt.originalKey,
+            stages: [...ack.stages],
+            productWritten: 'unknown',
+            auditWritten: false,
+          },
+        };
+      }
+      return { ok: true, disposition: 'exact-replay', ack, value };
+    case 'refusal-with-audit':
+      return {
+        ok: false,
+        ack,
+        outcome: {
+          outcomeClass: 'refused',
+          provedNotCommitted: true,
+          productWritten: false,
+          auditWritten: true,
+          domainCode: ack.domainCode,
+          message: ack.message,
+        },
+      };
+    case 'refused-no-write':
+      return {
+        ok: false,
+        ack,
+        outcome: {
+          outcomeClass: 'refused',
+          provedNotCommitted: true,
+          productWritten: false,
+          auditWritten: false,
+          domainCode: ack.domainCode,
+          message: ack.message,
+        },
+      };
+    case 'unknown':
+      return {
+        ok: false,
+        ack,
+        outcome: {
+          outcomeClass: 'unknown',
+          reason: ack.reason,
+          originalKey: ack.attempt.originalKey,
+          stages: [...ack.stages],
+          productWritten: ack.productWritten,
+          auditWritten: ack.auditWritten,
+        },
+      };
+  }
 }

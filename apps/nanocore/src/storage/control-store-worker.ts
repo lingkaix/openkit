@@ -405,6 +405,13 @@ import type {
   CoreWriteWireReplyEnvelope,
 } from './core-write-ports.js';
 import {
+  CoreWriteReceiptConflictError,
+  type CoreWriteReceiptOwnerKind,
+  DEFAULT_CORE_WRITE_RECEIPT_RETENTION_MS,
+  lookupDecidingReceiptInTx,
+  recordDecidingReceiptInTx,
+} from './core-write-receipts.js';
+import {
   type CurrentHostReadyFacts,
   HOST_AUTHORITY_OPERATION_DISCIPLINE,
   type HostTenureBinding,
@@ -2278,7 +2285,8 @@ function failureCode(error: unknown, ids: readonly number[] = []): ControlWorker
   if (
     error instanceof PreconditionError ||
     error instanceof ControlProductPreconditionError ||
-    error instanceof WorkerRawOutputAuthorityError
+    error instanceof WorkerRawOutputAuthorityError ||
+    error instanceof CoreWriteReceiptConflictError
   )
     return 'precondition';
   const original =
@@ -6574,9 +6582,66 @@ function flush(owner: OwnedDatabase): void {
           return refusal!;
         }
         enforceHostTenureInTx(owner, sqlite, request);
+        const receiptOwnerKind: CoreWriteReceiptOwnerKind | null = isAuditOnly
+          ? null
+          : owner.serverOwner === 'nanohost'
+            ? 'nanohost-native-original-owner'
+            : owner.scopeDb?.scope === 'core'
+              ? 'core-idempotency-requests'
+              : owner.scopeDb?.scope === 'workspace'
+                ? 'workspace-idempotency-requests'
+                : null;
+        const isLaterDesiredAdvanceSharingAdmissionKey =
+          request.operation === 'core-journal' &&
+          request.input.kind === 'host-desired-objects' &&
+          request.input.mutation.kind === 'advance-want' &&
+          request.input.mutation.advanceRequestId === undefined &&
+          v101.originalKey.key === request.input.mutation.objectId;
+        if (receiptOwnerKind !== null && !isLaterDesiredAdvanceSharingAdmissionKey) {
+          const existingReceipt = lookupDecidingReceiptInTx(
+            sqlite,
+            receiptOwnerKind,
+            v101.originalKey,
+            v101.inputDigest
+          );
+          if (existingReceipt.status === 'input-conflict') {
+            throw new CoreWriteReceiptConflictError(
+              v101.originalKey,
+              v101.inputDigest,
+              existingReceipt.observedDigest
+            );
+          }
+        }
+        const changesBefore =
+          receiptOwnerKind !== null && isApplySync
+            ? (sqlite.prepare('SELECT total_changes()').pluck().get() as number)
+            : 0;
         const result = applyRequest(request.operation, owner, sqlite, request);
         if (!isControlWorkerReply(result)) throw new Error('Invalid database writer result.');
         structuredClone(result);
+        if (
+          receiptOwnerKind !== null &&
+          !isLaterDesiredAdvanceSharingAdmissionKey &&
+          result.status === 'ok'
+        ) {
+          const changesAfter = isApplySync
+            ? (sqlite.prepare('SELECT total_changes()').pluck().get() as number)
+            : 1;
+          if (!isApplySync || changesAfter > changesBefore) {
+            recordDecidingReceiptInTx(sqlite, {
+              ownerKind: receiptOwnerKind,
+              originalKey: v101.originalKey,
+              inputDigest: v101.inputDigest,
+              disposition: 'product-committed',
+              stages: [
+                ...v101.stages,
+                { stage: sqlStage, disposition: 'committed', originalKey: v101.originalKey },
+              ],
+              observedAt: new Date().toISOString(),
+              replayRetentionMs: DEFAULT_CORE_WRITE_RECEIPT_RETENTION_MS,
+            });
+          }
+        }
         return result;
       },
     });
