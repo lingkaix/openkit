@@ -65,14 +65,33 @@ export interface CoreWritePerCallContext {
   readonly imageIntent?: CoreWriteImageIntentContext | undefined;
 }
 
+/** Exact persisted `control_execution_steps.state` domain values shared by worker, parser, and producers. */
+export const CORE_IMAGE_INTENT_STEP_STATES = [
+  'intent',
+  'completed',
+  'failed',
+  'unknown',
+  'cancelled',
+] as const;
+
+export type CoreImageIntentStepState = (typeof CORE_IMAGE_INTENT_STEP_STATES)[number];
+
+/** Type guard verifying a persisted `control_execution_steps.state` matches the exact closed domain set. */
+export function isCoreImageIntentStepState(value: unknown): value is CoreImageIntentStepState {
+  return (
+    typeof value === 'string' &&
+    (CORE_IMAGE_INTENT_STEP_STATES as readonly string[]).includes(value)
+  );
+}
+
 /**
  * Typed admission result decided atomically inside the Core worker transaction for `image-intent`
  * (rulings 2, 4a, 6). `admission` distinguishes fresh commit vs exact replay; `stepState` reports
- * the current durable step state so dispatch never performs a follow-up read-decide-write.
+ * the exact persisted durable step state so dispatch never performs a follow-up read-decide-write.
  */
 export interface CoreImageIntentAdmissionResult {
   readonly admission: 'fresh' | 'replay';
-  readonly stepState: 'intent' | 'succeeded' | 'failed' | 'unknown';
+  readonly stepState: CoreImageIntentStepState;
   readonly invocationJson: string;
 }
 
@@ -86,14 +105,7 @@ export function parseCoreImageIntentAdmissionResult(
   if (keys.length !== 3) return null;
   const { admission, stepState, invocationJson } = record;
   if (admission !== 'fresh' && admission !== 'replay') return null;
-  if (
-    stepState !== 'intent' &&
-    stepState !== 'succeeded' &&
-    stepState !== 'failed' &&
-    stepState !== 'unknown'
-  ) {
-    return null;
-  }
+  if (!isCoreImageIntentStepState(stepState)) return null;
   if (typeof invocationJson !== 'string' || invocationJson.length === 0) return null;
   return { admission, stepState, invocationJson };
 }

@@ -498,10 +498,13 @@
             "computeCanonicalOperationDigest",
             "readClassifiedWriteInputDigest",
             "CoreWriteClassifiedOutcome",
+            "CORE_IMAGE_INTENT_STEP_STATES",
             "CoreImageIntentAdmissionResult",
+            "CoreImageIntentStepState",
             "CoreWriteImageIntentContext",
             "CoreWriteOriginalKey",
             "CoreWritePerCallContext",
+            "isCoreImageIntentStepState",
             "parseCoreImageIntentAdmissionResult",
             "CoreWriteOwnerRef",
             "CoreWriteReadbackEvidence",
@@ -1314,7 +1317,9 @@
             "ControlCoreImageResult",
             "ControlCoreJournalInput",
             "ControlCoreNanoHostResultInput",
+            "CoreJournalDesiredBridge",
             "CoreJournalRefusal",
+            "CoreJournalWorkerHooks",
             "isNanoHostResultCoreJournalKind"
           ]
         },
@@ -1347,6 +1352,11 @@
           "id": "P97",
           "path": "apps/nanocore/src/runtime/native-resume-selection.ts",
           "exports": ["selectThreadSessionPlan", "ThreadNativeResumeSource"]
+        },
+        {
+          "id": "P102",
+          "path": "apps/nanocore/src/storage/core-journal-obligations.ts",
+          "exports": ["createCoreJournalDesiredBridge"]
         }
       ]
     },
@@ -2001,6 +2011,7 @@
         "apps/nanocore/src/storage/control-store-worker-client.ts"
       ],
       "targets": [
+        "apps/nanocore/src/storage/core-journal-obligations.ts",
         "apps/nanocore/src/storage/sandbox-participant-native.ts",
         "apps/nanocore/src/storage/task-execution-census.ts"
       ]

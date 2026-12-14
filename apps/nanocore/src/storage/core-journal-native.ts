@@ -204,7 +204,9 @@ import {
   type ControlNanoHostReadyBindingPreparationReleaseInput,
   type ControlNanoHostTerminalReleaseInput,
   type ControlNanoHostUnusedPreparationReleaseInput,
+  type CoreJournalDesiredBridge,
   CoreJournalRefusal,
+  type CoreJournalWorkerHooks,
   CoreNanoHostFinalIntakeSchema,
   type RetirementInspectionIntent,
   RetirementInspectionIntentSchema,
@@ -214,14 +216,6 @@ import {
   SECURITY_CONTAINMENT_LIMITS,
   type UndeliveredRefusalSuccessorSchema,
 } from './core-journal-codecs.js';
-import {
-  abandonCoreImageWithDecision,
-  applyCoreImageResultInDb,
-  buildCoreHostObligationHooksForJournal,
-  type CoreJournalWorkerHooks,
-  settleIdleDeleteWithDecision,
-  verifyFreshNativeIdleResident,
-} from './core-journal-obligations.js';
 import type { CoreWritePerCallContext, DesiredStepTransition } from './core-write-ports.js';
 import {
   type CoreDb,
@@ -231,18 +225,7 @@ import {
 } from './db.js';
 import { ExecutionAttemptRefusal } from './execution-attempt-codecs.js';
 import type { ControlHarnessLifecycleInput } from './harness-lifecycle-codecs.js';
-import {
-  commitRetirementInspectionSettlementInDb,
-  evaluateRetainedExactStopForIdleDelete,
-  isImageDesiredObjectAlreadyObservable,
-  withdrawCancelledImageDesiredObject,
-} from './host-desired-obligations.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads-factory.js';
-import {
-  applyNanoHostDesiredObjectsMutation,
-  readNanoHostDesiredObject,
-  reconcileNativeHandoffOutboxInTx,
-} from './nanohost-desired-objects-native.js';
 import {
   NanoHostWorkerRetirementCoveredSchema,
   nanoHostPhysicalCleanupFenceRef,
@@ -375,21 +358,6 @@ export function readCoreImageAcquisitionRef(
         stepId: row.step_id,
       }
     : null;
-}
-
-export {
-  applyCoreImageResultInDb,
-  type CoreJournalWorkerHooks,
-} from './core-journal-obligations.js';
-
-/** Settles an admitted result or inspects its original decision within the Core writer frame. */
-export function applyControlCoreImageResult(
-  db: CoreDb,
-  input: ControlCoreImageResult,
-  nanoHost: NanoHostCoreReads | undefined,
-  decision?: DesiredStepTransition
-): string {
-  return applyCoreImageResultInDb(db, input, nanoHost, undefined, decision);
 }
 
 /** Qualifies one Native anchor against the original Core preparation under pinned owner reads. */
@@ -4014,6 +3982,7 @@ export function reserveCoreIdleCleanupInDb(
   db: CoreDb,
   input: IdleCleanupIntent,
   native: CoreDb['sqlite'] | undefined,
+  desiredBridge: CoreJournalDesiredBridge,
   hooks?: CoreJournalWorkerHooks
 ): string {
   if (!db.sqlite.inTransaction || db.sqlite.readonly || !native?.readonly || !native.inTransaction)
@@ -4230,7 +4199,7 @@ export function reserveCoreIdleCleanupInDb(
     native.name &&
     native.name !== ':memory:'
   ) {
-    const stillValid = verifyFreshNativeIdleResident({
+    const stillValid = desiredBridge.verifyFreshNativeIdleResident({
       db,
       nativePath: native.name,
       hooks,
@@ -4253,7 +4222,7 @@ export function reserveCoreIdleCleanupInDb(
   }
 
   if (cleanup) {
-    const existingDesired = readNanoHostDesiredObject(db.sqlite, target.targetId, sandboxId);
+    const existingDesired = desiredBridge.readDesiredObject(db.sqlite, target.targetId, sandboxId);
     if (!existingDesired) {
       throw new CoreJournalRefusal(
         'Core idle cleanup has no durable Host desired Sandbox object to withdraw.'
@@ -4268,7 +4237,7 @@ export function reserveCoreIdleCleanupInDb(
         existingDesired.lastStatus.phase === 'absent' &&
         existingDesired.lastStatus.proof.kind === 'exact_stop');
     if (checkRetained) {
-      const coveredReceipt = evaluateRetainedExactStopForIdleDelete(existingDesired, {
+      const coveredReceipt = desiredBridge.evaluateRetainedExactStopForIdleDelete(existingDesired, {
         deleteRequestId: requestId,
         sandboxId,
         originPhysicalEpoch: input.originPhysicalEpoch,
@@ -4305,7 +4274,7 @@ export function reserveCoreIdleCleanupInDb(
                 ? { state: 'failed', owner: 'host', reason: outcome.failureCode, settledAt }
                 : { state: 'succeeded', settledAt },
           };
-          settleIdleDeleteWithDecision(
+          desiredBridge.settleIdleDelete(
             db,
             intent,
             outcome,
@@ -4326,7 +4295,7 @@ export function reserveCoreIdleCleanupInDb(
 
   const written = writeExecutionJournalIntent(db, intent, input.processWitness);
   if (cleanup) {
-    const withdrawn = applyNanoHostDesiredObjectsMutation(
+    const withdrawn = desiredBridge.applyDesiredObjectsMutation(
       db.sqlite,
       {
         kind: 'advance-want',
@@ -4338,7 +4307,7 @@ export function reserveCoreIdleCleanupInDb(
             ? { stopMode: 'idle', idleDeleteReceiptRequired: true }
             : { stopMode: 'idle' },
       },
-      buildCoreHostObligationHooksForJournal(db, {
+      desiredBridge.buildObligationHooks(db, {
         settleIdleDelete: settleCoreIdleDeleteReceipt,
         writeInspectionStep: writeRetirementInspectionStep,
         settleInspectionResult: settleRetirementInspectionResult,
@@ -4965,7 +4934,8 @@ export function readCoreIdleDeleteScope(db: CoreDb, requestId: string): string |
 export function applyCoreIdleDeleteResult(
   db: CoreDb,
   input: ControlCoreIdleDeleteResult,
-  native: CoreDb['sqlite']
+  native: CoreDb['sqlite'],
+  desiredBridge: CoreJournalDesiredBridge
 ): 'consumed' {
   assertControlProductWriter(db.sqlite);
   if (!native.readonly || !native.inTransaction) throw new ControlProductPreconditionError();
@@ -5008,7 +4978,7 @@ export function applyCoreIdleDeleteResult(
         ? { state: 'failed', owner: 'host', reason: outcome.failureCode, settledAt }
         : { state: 'succeeded', settledAt },
   };
-  settleIdleDeleteWithDecision(
+  desiredBridge.settleIdleDelete(
     db,
     intent,
     outcome,
@@ -5047,6 +5017,7 @@ export function applyControlCoreJournal(
         readonly objectId: string;
         readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
       },
+  desiredBridge: CoreJournalDesiredBridge,
   publication?: NativeRuntimePolicyPublication,
   nanoHost?: NanoHostCoreReads,
   idleCleanupNative?: CoreDb['sqlite'],
@@ -5055,10 +5026,10 @@ export function applyControlCoreJournal(
 ): string | null {
   assertControlProductWriter(db.sqlite);
   if (input.kind === '__internal-pump-native-handoff-outbox') {
-    const reconciled = reconcileNativeHandoffOutboxInTx(
+    const reconciled = desiredBridge.reconcileOutbox(
       db.sqlite,
       input,
-      buildCoreHostObligationHooksForJournal(
+      desiredBridge.buildObligationHooks(
         db,
         {
           settleIdleDelete: settleCoreIdleDeleteReceipt,
@@ -5079,7 +5050,7 @@ export function applyControlCoreJournal(
     throw new CoreJournalRefusal('Original Stop Workspace selection requires its worker entry.');
   if (input.kind === 'read-original-create-workspace')
     throw new CoreJournalRefusal('Original Create Workspace selection requires its worker entry.');
-  if (input.kind === 'image-result') return applyControlCoreImageResult(db, input, nanoHost);
+  if (input.kind === 'image-result') return desiredBridge.applyCoreImageResult(db, input, nanoHost);
   if (input.kind === 'sandbox-release-refusal')
     throw new CoreJournalRefusal('Core Sandbox release refusal owner cannot create a fence.');
   if (
@@ -5101,10 +5072,10 @@ export function applyControlCoreJournal(
   }
   if (input.kind === 'host-desired-objects') {
     return JSON.stringify(
-      applyNanoHostDesiredObjectsMutation(
+      desiredBridge.applyDesiredObjectsMutation(
         db.sqlite,
         input.mutation,
-        buildCoreHostObligationHooksForJournal(
+        desiredBridge.buildObligationHooks(
           db,
           {
             settleIdleDelete: settleCoreIdleDeleteReceipt,
@@ -5120,7 +5091,7 @@ export function applyControlCoreJournal(
   }
   if (input.kind === 'image-abandon') {
     const alreadyObservable =
-      !input.accepted && isImageDesiredObjectAlreadyObservable(db, input.ref);
+      !input.accepted && desiredBridge.isImageDesiredObjectAlreadyObservable(db, input.ref);
     // RB31 / WB1: When an image acquisition is already observable to Host (contactLevel >= 1),
     // local withdrawal (`accepted: false`) MUST leave the execution step `'intent'` and `settledAt: null`,
     // only advancing desired-object `want -> 'absent'`.
@@ -5133,13 +5104,13 @@ export function applyControlCoreJournal(
           ? { state: 'unknown', reason: 'Image acquisition outcome is unknown.', settledAt }
           : { state: 'cancelled', reason: 'Image acquisition was not delivered.', settledAt },
       };
-      abandonCoreImageWithDecision(db, input.ref, input.accepted, abandonDecision);
+      desiredBridge.abandonCoreImage(db, input.ref, input.accepted, abandonDecision);
     }
     if (!input.accepted) {
-      withdrawCancelledImageDesiredObject(
+      desiredBridge.withdrawCancelledImageDesiredObject(
         db,
         input.ref,
-        buildCoreHostObligationHooksForJournal(
+        desiredBridge.buildObligationHooks(
           db,
           {
             settleIdleDelete: settleCoreIdleDeleteReceipt,
@@ -5295,7 +5266,7 @@ export function applyControlCoreJournal(
       executionId: written.ref.execution.executionId,
       stepId: written.ref.stepId,
     };
-    applyNanoHostDesiredObjectsMutation(
+    desiredBridge.applyDesiredObjectsMutation(
       db.sqlite,
       {
         kind: 'upsert',
@@ -5312,7 +5283,7 @@ export function applyControlCoreJournal(
         },
         settlementMeta: { ...input.settlementMeta, originalExecutionRef },
       },
-      buildCoreHostObligationHooksForJournal(
+      desiredBridge.buildObligationHooks(
         db,
         {
           settleIdleDelete: settleCoreIdleDeleteReceipt,
@@ -5358,7 +5329,7 @@ export function applyControlCoreJournal(
     return null;
   }
   if (input.kind === 'idle-intent')
-    return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative, hooks);
+    return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative, desiredBridge, hooks);
   throw new CoreJournalRefusal('Unknown Core journal operation.');
 }
 
@@ -6723,7 +6694,8 @@ function detachedRetirementStopDigest({
 export function admitRetirementInspectionInDb(
   core: CoreDb,
   native: NativeDb['sqlite'],
-  input: ControlCoreRetirementInspectionIntent
+  input: ControlCoreRetirementInspectionIntent,
+  desiredBridge: CoreJournalDesiredBridge
 ): string | null {
   assertControlProductWriter(core.sqlite);
   if (!native.readonly || !native.inTransaction)
@@ -6824,7 +6796,7 @@ export function admitRetirementInspectionInDb(
       timestamp: input.timestamp,
     })
   );
-  applyNanoHostDesiredObjectsMutation(
+  desiredBridge.applyDesiredObjectsMutation(
     core.sqlite,
     {
       kind: 'upsert',
@@ -6842,7 +6814,7 @@ export function admitRetirementInspectionInDb(
       },
       settlementMeta: { retirementInspection: true },
     },
-    buildCoreHostObligationHooksForJournal(core, {
+    desiredBridge.buildObligationHooks(core, {
       settleIdleDelete: settleCoreIdleDeleteReceipt,
       writeInspectionStep: writeRetirementInspectionStep,
       settleInspectionResult: settleRetirementInspectionResult,
@@ -6908,7 +6880,8 @@ function readRetirementInspectionReceipt(
 export function receiveRetirementInspectionInDb(
   core: CoreDb,
   input: ControlCoreRetirementInspectionResult,
-  native: NativeDb['sqlite']
+  native: NativeDb['sqlite'],
+  desiredBridge: CoreJournalDesiredBridge
 ) {
   assertControlProductWriter(core.sqlite);
   if (!native.readonly || !native.inTransaction)
@@ -6947,7 +6920,7 @@ export function receiveRetirementInspectionInDb(
   }
   if (step.state !== 'intent' || root.phase === 'closed')
     throw new CoreJournalRefusal('NanoHost retirement inspection is no longer open.');
-  commitRetirementInspectionSettlementInDb(core, original, receipt, {
+  desiredBridge.commitRetirementInspectionSettlement(core, original, receipt, {
     writeInspectionStep: writeRetirementInspectionStep,
     settleInspectionResult: settleRetirementInspectionResult,
   });

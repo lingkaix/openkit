@@ -383,6 +383,7 @@ import {
   retainOriginalNanoHostStopInWorkspace,
   verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
+import { createCoreJournalDesiredBridge } from './core-journal-obligations.js';
 import type { OriginalSlotMessage } from './core-write-command.js';
 import {
   type CommandFinalAck,
@@ -411,7 +412,10 @@ import type {
   CoreWriteWireCommandEnvelope,
   CoreWriteWireReplyEnvelope,
 } from './core-write-ports.js';
-import { parseCoreImageIntentAdmissionResult } from './core-write-ports.js';
+import {
+  isCoreImageIntentStepState,
+  parseCoreImageIntentAdmissionResult,
+} from './core-write-ports.js';
 import {
   acknowledgeDecidingReceiptsInTx,
   CoreWriteReceiptConflictError,
@@ -4819,10 +4823,25 @@ const transactionHandlers: {
             sqlite
               .transaction(() => {
                 if (input.kind === 'idle-delete-result')
-                  return applyCoreIdleDeleteResult(db, input, sqlite);
+                  return applyCoreIdleDeleteResult(
+                    db,
+                    input,
+                    sqlite,
+                    createCoreJournalDesiredBridge()
+                  );
                 if (input.kind === 'retirement-inspection-intent')
-                  return admitRetirementInspectionInDb(db, sqlite, input);
-                return receiveRetirementInspectionInDb(db, input, sqlite);
+                  return admitRetirementInspectionInDb(
+                    db,
+                    sqlite,
+                    input,
+                    createCoreJournalDesiredBridge()
+                  );
+                return receiveRetirementInspectionInDb(
+                  db,
+                  input,
+                  sqlite,
+                  createCoreJournalDesiredBridge()
+                );
               })
               .deferred()
         );
@@ -4852,7 +4871,14 @@ const transactionHandlers: {
               nativeIdentity,
               (sqlite) => {
                 if (journalInput.kind === 'read-original-allocation')
-                  return applyControlCoreJournal(db, journalInput, undefined, undefined, sqlite);
+                  return applyControlCoreJournal(
+                    db,
+                    journalInput,
+                    createCoreJournalDesiredBridge(),
+                    undefined,
+                    undefined,
+                    sqlite
+                  );
                 const nanoHostReads = createNanoHostCoreReads({
                   read: (query) => {
                     try {
@@ -4934,6 +4960,7 @@ const transactionHandlers: {
                       applyControlCoreJournal(
                         db,
                         input,
+                        createCoreJournalDesiredBridge(),
                         owner.runtimePolicy,
                         nanoHostReads,
                         sqlite,
@@ -4946,6 +4973,7 @@ const transactionHandlers: {
                 return applyControlCoreJournal(
                   db,
                   input,
+                  createCoreJournalDesiredBridge(),
                   owner.runtimePolicy,
                   nanoHostReads,
                   sqlite,
@@ -4957,6 +4985,7 @@ const transactionHandlers: {
           : applyControlCoreJournal(
               db,
               journalInput,
+              createCoreJournalDesiredBridge(),
               owner.runtimePolicy,
               undefined,
               undefined,
@@ -6394,11 +6423,7 @@ function flush(owner: OwnedDatabase): void {
                   };
                   readonly state?: unknown;
                 };
-                let stepState = parsedAdmission
-                  ? parsedAdmission.stepState
-                  : typeof invObj.state === 'string'
-                    ? invObj.state
-                    : 'unknown';
+                let stepState: unknown = parsedAdmission ? parsedAdmission.stepState : invObj.state;
                 if (
                   typeof invObj.ref?.execution?.executionId === 'string' &&
                   typeof invObj.ref?.stepId === 'string'
@@ -6409,20 +6434,16 @@ function flush(owner: OwnedDatabase): void {
                     WHERE execution_id = ${invObj.ref.execution.executionId}
                       AND step_id = ${invObj.ref.stepId}
                   `);
-                  if (liveRow?.state) stepState = liveRow.state;
+                  if (liveRow !== undefined) stepState = liveRow.state;
                 }
-                const normalizedState =
-                  stepState === 'intent' ||
-                  stepState === 'succeeded' ||
-                  stepState === 'failed' ||
-                  stepState === 'unknown'
-                    ? stepState
-                    : 'unknown';
+                if (!isCoreImageIntentStepState(stepState)) {
+                  throw new ServerOwnerAdmissionError('corrupt');
+                }
                 replayedReply = {
                   ...replayedReply,
                   result: JSON.stringify({
                     admission: 'replay',
-                    stepState: normalizedState,
+                    stepState,
                     invocationJson,
                   }),
                 };

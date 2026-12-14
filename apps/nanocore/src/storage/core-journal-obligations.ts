@@ -21,39 +21,33 @@ import type {
 } from '../runtime/execution-step-journal.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import { commandInputHash } from './control-store-input.js';
-import { type ControlCoreImageResult, CoreJournalRefusal } from './core-journal-codecs.js';
+import {
+  type ControlCoreImageResult,
+  type CoreJournalDesiredBridge,
+  CoreJournalRefusal,
+  type CoreJournalWorkerHooks,
+} from './core-journal-codecs.js';
 import type {
   DesiredStepTransition,
   NanoHostCoreReads,
   StorageResult,
 } from './core-write-ports.js';
 import { type CoreDb, readWorkspaceLifecycle } from './db.js';
-import { createCoreHostObligationHooks } from './host-desired-obligations.js';
-import { readNanoHostDesiredObject } from './nanohost-desired-objects-native.js';
+import {
+  commitRetirementInspectionSettlementInDb,
+  createCoreHostObligationHooks,
+  evaluateRetainedExactStopForIdleDelete,
+  isImageDesiredObjectAlreadyObservable,
+  withdrawCancelledImageDesiredObject,
+} from './host-desired-obligations.js';
+import {
+  applyNanoHostDesiredObjectsMutation,
+  type HostDesiredSyncObligationHooks,
+  readNanoHostDesiredObject,
+  reconcileNativeHandoffOutboxInTx,
+} from './nanohost-desired-objects-native.js';
 
-/** Out-of-band worker runtime hooks for Core journal execution (never placed inside frozen commands, D1-W11-3). */
-export interface CoreJournalWorkerHooks {
-  readonly beforeWithdrawDecision?: (() => void) | undefined;
-  readonly withFreshReadOnlyNative?:
-    | (<Value>(path: string, read: (freshNative: Database.Database) => Value) => Value)
-    | undefined;
-  readonly readAuthoritativeTargetEpoch?:
-    | ((dataRoot: string, targetId: string) => string | null | undefined)
-    | undefined;
-  readonly verifyNativeHandoffReceipt?:
-    | ((
-        dataRoot: string,
-        input: {
-          readonly targetId: string;
-          readonly objectId: string;
-          readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
-          readonly originalKey: string;
-          readonly resultDigest: string;
-          readonly meta: Record<string, unknown>;
-        }
-      ) => boolean)
-    | undefined;
-}
+export type { CoreJournalWorkerHooks };
 
 export const IMAGE_TARGET_AUTHORITY_PREFIX = 'image-acquire-target/v1:';
 
@@ -411,4 +405,65 @@ export function abandonCoreImageWithDecision(
   decision: DesiredStepTransition
 ): void {
   abandonCoreImageJournal(db, ref, accepted, decision);
+}
+
+/** Builds the frozen worker-only desired-object and obligation bridge for Core journal handlers. */
+export function createCoreJournalDesiredBridge(): CoreJournalDesiredBridge {
+  return Object.freeze<CoreJournalDesiredBridge>({
+    applyDesiredObjectsMutation: (sqlite, rawInput, obligationHooks, observedAt) =>
+      applyNanoHostDesiredObjectsMutation(
+        sqlite,
+        rawInput,
+        obligationHooks as HostDesiredSyncObligationHooks | undefined,
+        observedAt
+      ),
+    readDesiredObject: readNanoHostDesiredObject,
+    reconcileOutbox: (sqlite, input, obligationHooks) =>
+      reconcileNativeHandoffOutboxInTx(
+        sqlite,
+        input,
+        obligationHooks as HostDesiredSyncObligationHooks | undefined
+      ),
+    buildObligationHooks: (db, writers, nanoHost, hooks) =>
+      buildCoreHostObligationHooksForJournal(
+        db,
+        writers as Parameters<typeof buildCoreHostObligationHooksForJournal>[1],
+        nanoHost,
+        hooks
+      ),
+    applyCoreImageResult: (db, input, nanoHost, expectedTarget, decision) =>
+      applyCoreImageResultInDb(
+        db,
+        input,
+        nanoHost,
+        expectedTarget as Parameters<typeof applyCoreImageResultInDb>[3],
+        decision
+      ),
+    abandonCoreImage: abandonCoreImageWithDecision,
+    settleIdleDelete: (db, intent, outcome, receipt, decision, settleIdleDelete) =>
+      settleIdleDeleteWithDecision(
+        db,
+        intent,
+        outcome,
+        receipt,
+        decision,
+        settleIdleDelete as Parameters<typeof settleIdleDeleteWithDecision>[5]
+      ),
+    verifyFreshNativeIdleResident,
+    evaluateRetainedExactStopForIdleDelete,
+    isImageDesiredObjectAlreadyObservable,
+    withdrawCancelledImageDesiredObject: (db, ref, obligationHooks) =>
+      withdrawCancelledImageDesiredObject(
+        db,
+        ref,
+        obligationHooks as HostDesiredSyncObligationHooks
+      ),
+    commitRetirementInspectionSettlement: (core, original, receipt, writers) =>
+      commitRetirementInspectionSettlementInDb(
+        core,
+        original as Parameters<typeof commitRetirementInspectionSettlementInDb>[1],
+        receipt as Parameters<typeof commitRetirementInspectionSettlementInDb>[2],
+        writers as Parameters<typeof commitRetirementInspectionSettlementInDb>[3]
+      ),
+  });
 }
