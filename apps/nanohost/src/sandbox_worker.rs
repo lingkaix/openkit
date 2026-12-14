@@ -2774,27 +2774,10 @@ async fn run_sandbox_stop_inner(
         };
     }
 
-    // Step 1: Close lent Worker Shim bridge natively async if open.
-    if let Some(bridge) = loans.bridge.take() {
-        let close_req_id = spec
-            .bridge_close_request_id
-            .as_deref()
-            .unwrap_or(&spec.delete_request_id)
-            .to_owned();
-        let request = LifecycleEffectRequest::new(
-            &close_req_id,
-            &spec.lease_id,
-            &locator,
-            LifecycleEffectKind::CloseBridge,
-        );
-        let _ = deps
-            .client
-            .execute_lifecycle_effect_with_ctx(&grant.ctx, &request, Some(bridge), None, None)
-            .await;
-    }
-
-    // Step 2: Run guarded Stop admission / pending recovery + physical absence proof loop.
+    // Step 1: Run guarded Stop admission / pending recovery + bridge close + physical absence proof.
     // H-P2: always derive Stop storage targets from the admitted spec (never override from facts).
+    // D6 / H-P4: bridge close runs strictly inside `issue_sandbox_stop` AFTER receipt admission
+    // and final `ctx.check()`, so cancellation/T22 during receipt wait returns `bridge` untouched.
     let parsed_targets: Vec<StorageTargetBinding> = spec
         .storage
         .targets
@@ -2812,6 +2795,7 @@ async fn run_sandbox_stop_inner(
         targets: parsed_targets,
     };
     let mut carrier = loans.carrier.take();
+    let mut bridge = loans.bridge.take();
     let native_id = grant
         .sandbox_facts
         .as_ref()
@@ -2820,6 +2804,7 @@ async fn run_sandbox_stop_inner(
     let disposition = match initial_state {
         ReadbackEvidence::PendingAdmitted => {
             let carrier_ref = &mut carrier;
+            let bridge_ref = &mut bridge;
             let spec_ref = &spec;
             let locator_ref = &locator;
             let storage_ref_req = &storage_req;
@@ -2840,6 +2825,7 @@ async fn run_sandbox_stop_inner(
                             storage_ref_req,
                             native_ref,
                             carrier_ref,
+                            bridge_ref,
                             &ctx,
                         )
                         .await
@@ -2850,6 +2836,7 @@ async fn run_sandbox_stop_inner(
         }
         ReadbackEvidence::Absent | ReadbackEvidence::Settled(_) => {
             let carrier_ref = &mut carrier;
+            let bridge_ref = &mut bridge;
             let spec_ref = &spec;
             let locator_ref = &locator;
             let storage_ref_req = &storage_req;
@@ -2881,6 +2868,7 @@ async fn run_sandbox_stop_inner(
                             storage_ref_req,
                             native_ref,
                             carrier_ref,
+                            bridge_ref,
                             &ctx,
                         )
                         .await
@@ -2894,7 +2882,7 @@ async fn run_sandbox_stop_inner(
     let returns = AttemptReturns {
         sandbox_id: loans.sandbox_id.take().or_else(|| Some(spec.sandbox_id.clone())),
         carrier,
-        bridge: None,
+        bridge,
         late_native_id: None,
         cleanup_facts: None,
     };
@@ -3018,8 +3006,32 @@ async fn issue_sandbox_stop(
     storage_req: &StorageAttachmentRequest,
     native_id: Option<&str>,
     carrier_slot: &mut Option<CredentialCarrier>,
+    bridge_slot: &mut Option<crate::openshell_client::OpenSandboxBridge>,
     ctx: &ExecCtx,
 ) -> IssueResult<HostObjectAbsenceProof> {
+    if ctx.check().is_err() {
+        return IssueResult::Uncertain {
+            what: "sandbox_stop_aborted_before_issue".to_owned(),
+            inspection: "epoch_replacement_required".to_owned(),
+        };
+    }
+    if let Some(bridge) = bridge_slot.take() {
+        let close_req_id = spec
+            .bridge_close_request_id
+            .as_deref()
+            .unwrap_or(&spec.delete_request_id)
+            .to_owned();
+        let request = LifecycleEffectRequest::new(
+            &close_req_id,
+            &spec.lease_id,
+            locator,
+            LifecycleEffectKind::CloseBridge,
+        );
+        let _ = deps
+            .client
+            .execute_lifecycle_effect_with_ctx(ctx, &request, Some(bridge), None, None)
+            .await;
+    }
     if grant
         .sandbox_facts
         .as_ref()

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::credential_slots::CredentialSelectionContext;
@@ -1696,10 +1697,15 @@ impl<T> WriterReply<T> {
     }
 }
 
+const WRITER_CMD_QUEUED: u8 = 0;
+const WRITER_CMD_STARTED: u8 = 1;
+const WRITER_CMD_CANCELLED: u8 = 2;
+
 enum ReceiptWriterCmd {
     WriteAdmitted {
         ctx: Option<crate::exec_ctx::ExecCtx>,
         key: ReceiptKey,
+        state: Option<Arc<AtomicU8>>,
         reply: WriterReply<
             Result<Result<GuardedReceiptAdmission, crate::exec_ctx::ExecAbortReason>, String>,
         >,
@@ -1754,7 +1760,24 @@ impl SharedReceiptStore {
         let _ = crate::attempt_runtime::spawn_epoch_thread("nanohost-receipt-writer", move || {
             while let Ok(cmd) = writer_rx.recv() {
                 match cmd {
-                    ReceiptWriterCmd::WriteAdmitted { ctx, key, reply } => {
+                    ReceiptWriterCmd::WriteAdmitted {
+                        ctx,
+                        key,
+                        state,
+                        reply,
+                    } => {
+                        if let Some(state) = &state
+                            && state
+                                .compare_exchange(
+                                    WRITER_CMD_QUEUED,
+                                    WRITER_CMD_STARTED,
+                                    AtomicOrdering::AcqRel,
+                                    AtomicOrdering::Acquire,
+                                )
+                                .is_err()
+                        {
+                            continue;
+                        }
                         if let Some(ctx) = ctx
                             && let Err(reason) = ctx.check()
                         {
@@ -1975,6 +1998,7 @@ impl ReceiptStoreAccess for SharedReceiptStore {
             .send(ReceiptWriterCmd::WriteAdmitted {
                 ctx: None,
                 key: key.clone(),
+                state: None,
                 reply: WriterReply::Sync(tx),
             })
             .map_err(|_| "receipt writer thread unavailable".to_owned())?;
@@ -1997,6 +2021,7 @@ impl ReceiptStoreAccess for SharedReceiptStore {
             .send(ReceiptWriterCmd::WriteAdmitted {
                 ctx: Some(ctx.clone()),
                 key: key.clone(),
+                state: None,
                 reply: WriterReply::Sync(tx),
             })
             .map_err(|_| "receipt writer thread unavailable".to_owned())?;
@@ -2023,16 +2048,39 @@ impl ReceiptStoreAccess for SharedReceiptStore {
         let ctx_owned = ctx.clone();
         let key_owned = key.clone();
         Box::pin(async move {
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            if let Err(reason) = ctx.check() {
+                return Ok(Err(reason));
+            }
+            let state = Arc::new(AtomicU8::new(WRITER_CMD_QUEUED));
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
             writer_tx
                 .send(ReceiptWriterCmd::WriteAdmitted {
                     ctx: Some(ctx_owned),
                     key: key_owned,
+                    state: Some(Arc::clone(&state)),
                     reply: WriterReply::Async(tx),
                 })
                 .map_err(|_| "receipt writer thread unavailable".to_owned())?;
-            rx.await
-                .map_err(|_| "receipt writer thread unavailable".to_owned())?
+            tokio::select! {
+                biased;
+                res = &mut rx => res.map_err(|_| "receipt writer thread unavailable".to_owned())?,
+                reason = ctx.wait_until_aborted() => {
+                    if state
+                        .compare_exchange(
+                            WRITER_CMD_QUEUED,
+                            WRITER_CMD_CANCELLED,
+                            AtomicOrdering::AcqRel,
+                            AtomicOrdering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        Ok(Err(reason))
+                    } else {
+                        rx.await
+                            .map_err(|_| "receipt writer thread unavailable".to_owned())?
+                    }
+                }
+            }
         })
     }
 
