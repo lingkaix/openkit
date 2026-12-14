@@ -1980,8 +1980,7 @@ class ControlStoreWorkerClient {
         command.operation
       ) ||
       (command.operation === 'journal' &&
-        (command.input.kind === 'aep-snapshot-record' ||
-          command.input.kind === 'aep-snapshot-read-named' ||
+        (command.input.kind === 'aep-snapshot-read-named' ||
           command.input.kind === 'aep-snapshot-require-by-id'))
     )
       return [];
