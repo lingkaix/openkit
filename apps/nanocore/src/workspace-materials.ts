@@ -63,7 +63,7 @@ import { readProduct } from './storage/control-store-product-records.js';
 import { assertControlProductWriter } from './storage/control-store-products.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { WorkspaceDb } from './storage/db.js';
-import { recordControlCommandRequestRecordInDb } from './storage/legacy-receipt-writes.js';
+import { recordControlCommandRequestRecordInDb } from './storage/receipt-table-writes.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
 
 /** Closed Material failure codes owned by S16. */

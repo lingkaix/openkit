@@ -68,7 +68,7 @@ import {
   getControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
-import { recordControlCommandRequestRecordInDb } from './storage/legacy-receipt-writes.js';
+import { recordControlCommandRequestRecordInDb } from './storage/receipt-table-writes.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
 import {
   ControlCoreSharingSchema,

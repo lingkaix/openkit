@@ -41,7 +41,7 @@ import {
   ControlPendingTransitionSchema,
 } from './control-store-publication-codecs.js';
 import type { WorkspaceDb } from './db.js';
-import { recordControlCommandRequestRecordInDb } from './legacy-receipt-writes.js';
+import { recordControlCommandRequestRecordInDb } from './receipt-table-writes.js';
 import { prepareWorkspaceQueueInputBatch } from './workspace-queue-inputs.js';
 
 export type { ControlPendingTransition } from './control-store-publication-codecs.js';

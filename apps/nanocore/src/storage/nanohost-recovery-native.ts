@@ -69,7 +69,6 @@ import {
   ControlProductPreconditionError,
 } from './control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
-import { commitInSingleFileTransaction } from './legacy-receipt-writes.js';
 import { ServerOwnerAdmissionError } from './migrate.js';
 import {
   type NanoHostCleanupOccurrence,
@@ -83,6 +82,7 @@ import {
   nanoHostPhysicalCleanupSchema,
   nanoHostRecoveryClockSchema,
 } from './nanohost-recovery-codecs.js';
+import { commitInSingleFileTransaction } from './receipt-table-writes.js';
 import {
   listBackendWorkspaceHandles,
   listWorkspaceMaterializationRecords,

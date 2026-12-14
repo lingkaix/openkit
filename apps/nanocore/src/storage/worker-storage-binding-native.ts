@@ -18,7 +18,7 @@ import { presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import type { CoreDb } from './db.js';
-import { commitInSingleFileTransaction } from './legacy-receipt-writes.js';
+import { commitInSingleFileTransaction } from './receipt-table-writes.js';
 import {
   allocateSandboxInTransaction,
   completeSandboxStopAtomicInTransaction,

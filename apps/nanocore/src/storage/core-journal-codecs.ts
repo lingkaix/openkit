@@ -477,13 +477,6 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
-      kind: z.literal('containment-intent'),
-      policy: PolicyDocumentV1Schema,
-      lineage: WorkerLineageSchema,
-    })
-    .strict(),
-  z
-    .object({
       kind: z.literal('containment-check'),
       policy: PolicyDocumentV1Schema,
       ref: stepRef,

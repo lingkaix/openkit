@@ -36,7 +36,7 @@ import { assertControlProductWriter } from './control-store-products.js';
 import type { ControlWorkspaceRestorePublication } from './control-store-worker-protocol.js';
 import { type CoreDb, readWorkspaceLifecycle } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
-import { insertWorkspaceStorageReceiptRow } from './legacy-receipt-writes.js';
+import { insertWorkspaceStorageReceiptRow } from './receipt-table-writes.js';
 import type { WorkspaceBackupManifest } from './workspace-backup-bundle.js';
 import { validateWorkspaceMoveMapping } from './workspace-move-mapping.js';
 import {

@@ -417,7 +417,6 @@ export const CORE_WRITE_PERMISSION_TABLE: CoreWritePermissionTable =
     'core-journal.containment-cancel': originalRecordPermission(),
     'core-journal.containment-check': originalRecordPermission(),
     'core-journal.containment-inspect': originalRecordPermission(),
-    'core-journal.containment-intent': originalRecordPermission(),
     'core-journal.containment-outcome': originalRecordPermission(),
     'core-journal.containment-review': originalRecordPermission(),
     'core-journal.containment-settle': originalRecordPermission(),

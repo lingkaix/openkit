@@ -3,11 +3,11 @@ import type Database from 'better-sqlite3';
 import { and, eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { advanceGoalForThread } from '../runtime/goal-native.js';
+import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import {
   commitInSingleFileTransaction,
   recordDurableOriginalCommitInTransaction,
-} from './legacy-receipt-writes.js';
-import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
+} from './receipt-table-writes.js';
 import { projectTurnStatus, TurnStateSchema, turnRowJson } from './retained-work-metadata-v1.js';
 import { controlProductEntries, controlTurns } from './schema/work-product.js';
 import { retainedTurnAgent, writeAgentScopes } from './workspace-agent-native.js';

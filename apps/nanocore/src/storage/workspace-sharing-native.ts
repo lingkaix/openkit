@@ -46,7 +46,7 @@ import { ControlProductPreconditionError } from './control-store-product-records
 import { assertControlProductWriter } from './control-store-products.js';
 import type { CoreDb } from './db.js';
 import { openWorkspaceGenerationSqliteForWorker, readWorkspaceLifecycle } from './db.js';
-import { recordControlCommandRequestRecordInDb } from './legacy-receipt-writes.js';
+import { recordControlCommandRequestRecordInDb } from './receipt-table-writes.js';
 import {
   type ControlCoreSharing,
   type ControlCoreSharingResult,

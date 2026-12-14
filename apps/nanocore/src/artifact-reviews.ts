@@ -56,7 +56,7 @@ import {
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { WorkspaceDb } from './storage/db.js';
 import { isActiveWorkspaceGeneration, resolveDataRootPath } from './storage/fs-layout.js';
-import { recordControlCommandRequestRecordInDb } from './storage/legacy-receipt-writes.js';
+import { recordControlCommandRequestRecordInDb } from './storage/receipt-table-writes.js';
 import { projectTurnEventRequestId } from './storage/retained-work-events-v1.js';
 import type { artifactReviews } from './storage/schema/artifact-reviews.js';
 import { launchForTurn } from './storage/turn-launch-records.js';

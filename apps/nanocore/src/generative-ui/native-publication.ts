@@ -22,7 +22,7 @@ import {
 import type { WorkspaceDb } from '../storage/db.js';
 import { isActiveWorkspaceGeneration, workspaceDbPath } from '../storage/fs-layout.js';
 import { prepareRetainedProductJson } from '../storage/immutable-content.js';
-import { recordControlCommandRequestRecordInDb } from '../storage/legacy-receipt-writes.js';
+import { recordControlCommandRequestRecordInDb } from '../storage/receipt-table-writes.js';
 import {
   ControlGenerativePresentationSchema,
   type ControlGenerativePresentationWire,

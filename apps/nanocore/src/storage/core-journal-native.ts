@@ -5088,7 +5088,6 @@ export function applyControlCoreJournal(
     throw new CoreJournalRefusal('Exact Native peer proof is unavailable.');
   if (
     input.kind === 'containment-inspect' ||
-    input.kind === 'containment-intent' ||
     input.kind === 'containment-check' ||
     input.kind === 'containment-settle' ||
     input.kind === 'containment-cancel' ||
@@ -5269,7 +5268,6 @@ type ContainmentInput = Extract<
   {
     kind:
       | 'containment-inspect'
-      | 'containment-intent'
       | 'containment-check'
       | 'containment-settle'
       | 'containment-cancel'
