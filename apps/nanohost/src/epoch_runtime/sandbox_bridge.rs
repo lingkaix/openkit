@@ -1127,7 +1127,7 @@ mod tests {
                 });
                 let (outer_sender, outer_connection) = h2::client::handshake(outer_client_io).await.unwrap();
                 let outer_driver = tokio::spawn(outer_connection);
-                projection.bind("http://core.test", outer_sender).await;
+                projection.bind(1, "http://core.test", outer_sender);
 
                 // Reuse the stock-frame adapter and in-memory H2 facilities from the admission regression below.
                 let (inbound_tx, inbound_rx) = mpsc::channel(16);

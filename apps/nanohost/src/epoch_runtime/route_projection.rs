@@ -1,7 +1,7 @@
 //! Outer H2 route projection owned by the Runtime Epoch (Rank 4 `epoch_runtime`).
 
-// Owner of outer route projection state locks and readiness clocks.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+// Owner of outer route projection readiness clocks.
+#![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use std::io::Write;
 use bytes::{Bytes, BytesMut};
 use h2::server::SendResponse;
 use http::{HeaderMap, Method, Request, Response, StatusCode};
-use tokio::sync::{RwLock, Semaphore, watch};
+use tokio::sync::{Semaphore, watch};
 
 use crate::contract::RouteFamily;
 
@@ -22,12 +22,12 @@ const HARNESS_RESULT_PATH: &str = "/worker-control/harness/result";
 /// Cloneable route projection bound to one authoritative outer H2 connection.
 #[derive(Clone)]
 pub struct OuterRouteProjection {
-    target: Arc<RwLock<Option<OuterRouteTarget>>>,
+    target: Arc<watch::Sender<Option<Arc<OuterRouteTarget>>>>,
 }
 
 /// Current authoritative outer target replaced in place across reconnects.
-#[derive(Clone)]
 struct OuterRouteTarget {
+    generation: u64,
     authority: String,
     predecessor_fenced: watch::Sender<bool>,
     sender: h2::client::SendRequest<Bytes>,
@@ -38,29 +38,58 @@ struct OuterRouteTarget {
 impl OuterRouteProjection {
     /// Creates one initially unbound projection retained for the Runtime Epoch.
     pub fn new() -> Self {
+        let (target, _rx) = watch::channel(None);
         Self {
-            target: Arc::new(RwLock::new(None)),
+            target: Arc::new(target),
         }
     }
 
-    /// Rebinds route carriage to one admitted authoritative successor connection.
-    pub async fn bind(&self, authority: &str, sender: h2::client::SendRequest<Bytes>) {
-        let mut target = self.target.write().await;
-        if let Some(predecessor) = target.as_ref() {
-            predecessor.predecessor_fenced.send_replace(true);
+    /// Rebinds route carriage synchronously on the session loop to one admitted authoritative
+    /// successor connection, strictly monotonic by `generation` (U8 / R2).
+    ///
+    /// Ignores stale (`generation == 0` or `<= current.generation`) binds without altering or
+    /// fencing the active target.
+    pub fn bind(
+        &self,
+        generation: u64,
+        authority: &str,
+        sender: h2::client::SendRequest<Bytes>,
+    ) -> bool {
+        if generation == 0 {
+            return false;
         }
-        let (predecessor_fenced, _) = watch::channel(false);
-        *target = Some(OuterRouteTarget {
-            authority: authority.trim_end_matches('/').to_string(),
-            predecessor_fenced,
-            sender,
-            route_permits: [
-                RouteFamily::WorkerControl,
-                RouteFamily::Inference,
-                RouteFamily::Capabilities,
-            ]
-            .map(|family| Arc::new(Semaphore::new(crate::contract::Contract::route_stream_limit(family)))),
+        let mut bound = false;
+        self.target.send_if_modified(|slot| {
+            if slot
+                .as_ref()
+                .is_some_and(|current| current.generation >= generation)
+            {
+                return false;
+            }
+            if let Some(predecessor) = slot.as_ref() {
+                predecessor.predecessor_fenced.send_replace(true);
+            }
+            let (predecessor_fenced, _) = watch::channel(false);
+            *slot = Some(Arc::new(OuterRouteTarget {
+                generation,
+                authority: authority.trim_end_matches('/').to_string(),
+                predecessor_fenced,
+                sender,
+                route_permits: [
+                    RouteFamily::WorkerControl,
+                    RouteFamily::Inference,
+                    RouteFamily::Capabilities,
+                ]
+                .map(|family| {
+                    Arc::new(Semaphore::new(
+                        crate::contract::Contract::route_stream_limit(family),
+                    ))
+                }),
+            }));
+            bound = true;
+            true
         });
+        bound
     }
 
     /// Projects one admitted nested request through the same ordinary outer path.
@@ -102,8 +131,7 @@ impl OuterRouteProjection {
         let result = async {
         let target = self
             .target
-            .read()
-            .await
+            .borrow()
             .clone()
             .ok_or("outer route connection unavailable")?;
         if request.method() != Method::POST {
@@ -187,6 +215,7 @@ impl OuterRouteProjection {
             .body(())
             .map_err(|_| "outer route request invalid")?;
         let mut predecessor_fenced = target.predecessor_fenced.subscribe();
+        let outer_sender = target.sender.clone();
         tokio::select! {
             biased;
             _ = predecessor_fenced.wait_for(|fenced| *fenced) => {
@@ -201,7 +230,7 @@ impl OuterRouteProjection {
                         return Err("nested route cancelled");
                     }
                     result = async move {
-                        let mut ready = target.sender.clone().ready().await
+                        let mut ready = outer_sender.ready().await
                             .map_err(|_| "outer route connection closed")?;
                         let (outer_response, mut outer_body) = ready
                             .send_request(outer_request, body.is_empty())

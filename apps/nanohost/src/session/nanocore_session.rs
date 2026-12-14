@@ -1342,7 +1342,17 @@ pub struct EstablishedOuterSession {
     _admission_response: h2::RecvStream,
     _inspection_lifetime: Option<crate::observe::ConnectionObservation>,
     connection_abort: tokio::task::AbortHandle,
+    close_watch_abort: tokio::task::AbortHandle,
     close_rx: tokio::sync::oneshot::Receiver<OuterSessionFailure>,
+}
+
+impl Drop for EstablishedOuterSession {
+    /// Aborts the close-watch task on session drop; physical H2 driver lifetime remains bound to
+    /// retained senders or explicit `close(self)` so future cancellation cannot prematurely break
+    /// an already-handed-out route sender.
+    fn drop(&mut self) {
+        self.close_watch_abort.abort();
+    }
 }
 
 impl EstablishedOuterSession {
@@ -1971,7 +1981,7 @@ where
     };
     let connection_abort = connection.abort_handle();
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
-    let _close_watch = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.close_watch", async move {
+    let close_watch_abort = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.close_watch", async move {
         if let Err(error) = connection.await {
             let outcome = if error.is_cancelled() {
                 "cancelled"
@@ -1992,7 +2002,8 @@ where
             "outer-session physical connection closed",
             Some(generation),
         ));
-    });
+    })
+    .abort_handle();
     Ok(EstablishedOuterSession {
         generation,
         sender,
@@ -2000,6 +2011,7 @@ where
         _admission_response: admission_response,
         _inspection_lifetime: inspection_lifetime,
         connection_abort,
+        close_watch_abort,
         close_rx,
     })
 }
@@ -5116,7 +5128,7 @@ mod tests {
                 .await
                 .expect("outer client");
             let outer_driver = tokio::spawn(outer_connection);
-            projection.bind("http://core.test", outer_sender).await;
+            projection.bind(1, "http://core.test", outer_sender);
             let (nested_client_io, nested_server_io) = tokio::io::duplex(1024 * 1024);
             let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
             let nested_server = tokio::spawn(async move {
@@ -5211,7 +5223,7 @@ mod tests {
             });
             let (outer_sender, outer_connection) = h2::client::handshake(outer_client_io).await.unwrap();
             let outer_driver = tokio::spawn(outer_connection);
-            projection.bind("http://core.test", outer_sender).await;
+            projection.bind(1, "http://core.test", outer_sender);
             let mut clients = Vec::new();
             let mut tasks = Vec::new();
             let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -5317,7 +5329,7 @@ mod tests {
             let (outer_sender, outer_connection) = h2::client::handshake(outer_client_io)
                 .await.unwrap();
             let outer_driver = tokio::spawn(outer_connection);
-            projection.bind("http://core.test", outer_sender).await;
+            projection.bind(1, "http://core.test", outer_sender);
             let (client_io, server_io) = tokio::io::duplex(64 * 1024);
             let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
             let nested_server = tokio::spawn(async move {
@@ -5420,9 +5432,7 @@ mod tests {
             .await
             .expect("outer client handshake");
         tokio::spawn(outer_connection);
-        projection
-            .bind("http://predecessor.test", outer_sender.clone())
-            .await;
+        projection.bind(1, "http://predecessor.test", outer_sender.clone());
 
         let (nested_client_io, nested_server_io) = tokio::io::duplex(4096);
         let projection_for_route = projection.clone();
@@ -5466,7 +5476,7 @@ mod tests {
             .expect("nested body send");
         outer_seen_rx.await.expect("outer route acceptance");
 
-        projection.bind("http://successor.test", outer_sender).await;
+        projection.bind(2, "http://successor.test", outer_sender);
 
         let route_result =
             tokio::time::timeout(std::time::Duration::from_millis(100), nested_server)

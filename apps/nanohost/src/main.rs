@@ -1082,6 +1082,22 @@ impl SessionControlLoop {
     }
 }
 
+/// Aborts a spawned session I/O task when its connection or wait ends so no detached session
+/// task survives a reconnect (U8 / R2).
+struct SessionTaskGuard(tokio::task::AbortHandle);
+
+impl SessionTaskGuard {
+    fn from_handle<T>(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(handle.abort_handle())
+    }
+}
+
+impl Drop for SessionTaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Interruption returned when `SessionControlLoop::await_io_result` observes an Epoch,
 /// connection-close, or control fault (U8).
 enum DriveInterrupt {
@@ -1209,20 +1225,22 @@ async fn run_object_exchange(
     let authority_owned = authority.to_owned();
     let mf = member_failure.clone();
     let (ex_tx, ex_rx) = tokio::sync::oneshot::channel();
-    let _exchange_task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.exchange", async move {
-        #[cfg(test)]
-        exec_core::test_points::record_exchange_task_id();
-        let res = session::scope_member_failure(
-            mf,
-            Box::pin(session::EstablishedOuterSession::exchange_objects(
-                &authority_owned,
-                &mut exchange_sender,
-                &inventory,
-            )),
-        )
-        .await;
-        let _ = ex_tx.send((generation, res));
-    });
+    let _exchange_task = SessionTaskGuard::from_handle(
+        crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.exchange", async move {
+            #[cfg(test)]
+            exec_core::test_points::record_exchange_task_id();
+            let res = session::scope_member_failure(
+                mf,
+                Box::pin(session::EstablishedOuterSession::exchange_objects(
+                    &authority_owned,
+                    &mut exchange_sender,
+                    &inventory,
+                )),
+            )
+            .await;
+            let _ = ex_tx.send((generation, res));
+        }),
+    );
     let ((result_gen, exchanged), mut should_exchange) = match session_loop
         .await_io_result(
             member_failure,
@@ -1420,7 +1438,7 @@ async fn run_sessions(
             let connect_url = session_inputs.rendezvous_url.clone();
             let connect_transport = session_inputs.transport.clone();
             let (conn_tx, conn_rx) = tokio::sync::oneshot::channel();
-            let _connect_task =
+            let _connect_task = SessionTaskGuard::from_handle(
                 crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.connect", async move {
                     #[cfg(test)]
                     exec_core::test_points::record_connect_task_id();
@@ -1430,7 +1448,8 @@ async fn run_sessions(
                     )
                     .await;
                     let _ = conn_tx.send(res);
-                });
+                }),
+            );
             let (connected, _) = match session_loop
                 .await_io_result(&member_failure, None, None, None, conn_rx)
                 .await
@@ -1486,11 +1505,12 @@ async fn run_sessions(
                     let retry_bound =
                         exec_core::ExecDeadline::from_std_deadline(retry_deadline.into_std());
                     let (backoff_tx, backoff_rx) = tokio::sync::oneshot::channel();
-                    let _backoff_task =
+                    let _backoff_task = SessionTaskGuard::from_handle(
                         crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.retry_backoff", async move {
                             let _ = retry_bound.wait_until_aborted().await;
                             let _ = backoff_tx.send(());
-                        });
+                        }),
+                    );
                     match session_loop
                         .await_io_result(&member_failure, None, None, None, backoff_rx)
                         .await
@@ -1542,16 +1562,18 @@ async fn run_sessions(
                     Ok(Some(input)) => {
                         let receipts_for_check = shared_receipts.clone();
                         let (rc_tx, rc_rx) = tokio::sync::oneshot::channel();
-                        let _readiness_task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
-                            "session.readiness_census",
-                            async move {
-                                let res = EpochCoordinator::execute_readiness_check_shared(
-                                    input,
-                                    receipts_for_check,
-                                )
-                                .await;
-                                let _ = rc_tx.send(res);
-                            },
+                        let _readiness_task = SessionTaskGuard::from_handle(
+                            crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+                                "session.readiness_census",
+                                async move {
+                                    let res = EpochCoordinator::execute_readiness_check_shared(
+                                        input,
+                                        receipts_for_check,
+                                    )
+                                    .await;
+                                    let _ = rc_tx.send(res);
+                                },
+                            ),
                         );
                         let checked = match session_loop
                             .await_io_result(&member_failure, None, None, None, rc_rx)
@@ -1571,25 +1593,7 @@ async fn run_sessions(
                         match checked {
                             Ok(output) => match coordinator.prepare_readiness_inventory_commit(output) {
                                 Ok((inspection, inventory)) => {
-                                    let rec_rx = crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
-                                        "session.readiness_record",
-                                        move || inspection.record_readiness_inventory(inventory),
-                                    );
-                                    match session_loop
-                                        .await_io_result(&member_failure, None, None, None, rec_rx)
-                                        .await
-                                    {
-                                        Ok((res, _)) => res,
-                                        Err(DriveInterrupt::MemberFailed) => {
-                                            let fault = coordinator.wait().await;
-                                            let _ = session_loop.control.close_epoch("nanohost epoch member failed");
-                                            return Err(attach_member_failure(readiness_member_failure(), fault));
-                                        }
-                                        Err(DriveInterrupt::ConnectionClosed(failure))
-                                        | Err(DriveInterrupt::ControlFailure(failure)) => {
-                                            return Err(failure.with_reconnect_after(reconnect_after));
-                                        }
-                                    }
+                                    inspection.record_readiness_inventory(inventory)
                                 }
                                 Err(reason) => Err(reason),
                             },
@@ -1650,7 +1654,7 @@ async fn run_sessions(
                 let hs_insp = inspection_state.clone();
                 let hs_mf = member_failure.clone();
                 let (hs_tx, hs_rx) = tokio::sync::oneshot::channel();
-                let _handshake_task =
+                let _handshake_task = SessionTaskGuard::from_handle(
                     crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.handshake", async move {
                         #[cfg(test)]
                         exec_core::test_points::record_handshake_task_id();
@@ -1701,7 +1705,8 @@ async fn run_sessions(
                         )
                         .await;
                         let _ = hs_tx.send(res);
-                    });
+                    }),
+                );
                 let mut established = match session_loop
                     .await_io_result(&member_failure, None, None, None, hs_rx)
                     .await
@@ -1726,13 +1731,20 @@ async fn run_sessions(
                 // U8: record_readiness runs on ReceiptStore's dedicated writer thread, awaited off-driver.
                 let receipts_for_ready = shared_receipts.clone();
                 let (rw_tx, rw_rx) = tokio::sync::oneshot::channel();
-                let _rw_task =
+                let _rw_task = SessionTaskGuard::from_handle(
                     crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.readiness_write", async move {
                         let res = receipts_for_ready.record_readiness_async(generation).await;
                         let _ = rw_tx.send(res);
-                    });
+                    }),
+                );
                 match session_loop
-                    .await_io_result(&member_failure, None, None, None, rw_rx)
+                    .await_io_result(
+                        &member_failure,
+                        None,
+                        None,
+                        Some(established.close_rx_mut()),
+                        rw_rx,
+                    )
                     .await
                 {
                     Ok((Ok(()), _)) => {}
@@ -1884,6 +1896,10 @@ async fn run_sessions(
 
                 // H-P6 sample point: apply every exit, owner event, and expired timer arrived up
                 // to this sample point BEFORE building the first inventory on the new connection.
+                // Never issue SessionConnected if the peer already closed during readiness commit.
+                if let Ok(closed) = established.close_rx_mut().try_recv() {
+                    return Err(closed.with_reconnect_after(Some(generation)));
+                }
                 let worker_sender = established.sender.clone();
                 let _ = drain_object_events(&mut session_loop, Some(authority), Some(&worker_sender))
                     .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
@@ -1913,51 +1929,10 @@ async fn run_sessions(
                     .await?;
                     last_exchange_at = SystemClock::tokio_now();
                 }
-                // Bind resident Harness and capability route projection off-loop after the initial
-                // reconnect object exchange reconciles this connection generation (R2 / U8).
-                let route_projection_for_bind = route_projection.clone();
-                let rp_authority = authority.to_owned();
-                let rp_sender = established.sender.clone();
-                let (rp_tx, rp_rx) = tokio::sync::oneshot::channel();
-                let _route_bind_task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
-                    "session.route_bind",
-                    async move {
-                        let route_projection = route_projection_for_bind;
-                        route_projection.bind(&rp_authority, rp_sender).await;
-                        let _ = rp_tx.send(());
-                    },
-                );
-                match session_loop
-                    .await_io_result(
-                        &member_failure,
-                        Some(authority),
-                        Some(&worker_sender),
-                        Some(established.close_rx_mut()),
-                        rp_rx,
-                    )
-                    .await
-                {
-                    Ok(((), dirty)) => exchange_due |= dirty,
-                    Err(DriveInterrupt::MemberFailed) => {
-                        let fault = coordinator.wait().await;
-                        let _ = session_loop.control.close_epoch("nanohost epoch member failed");
-                        return Err(attach_member_failure(
-                            OuterSessionFailure::terminal(
-                                OuterSessionStage::Poll,
-                                OuterSessionOperation::None,
-                                None,
-                                "nanohost epoch member failed",
-                            )
-                            .with_reconnect_after(Some(generation)),
-                            fault,
-                        ));
-                    }
-                    Err(DriveInterrupt::ConnectionClosed(closed)) => {
-                        return Err(closed.with_reconnect_after(Some(generation)));
-                    }
-                    Err(DriveInterrupt::ControlFailure(failure)) => {
-                        return Err(failure.with_reconnect_after(Some(generation)));
-                    }
+                // Bind resident Harness and capability route projection directly on the session
+                // loop under the current connection generation after initial reconcile (R2 / U8).
+                if session_loop.control.active_generation() == Some(generation) {
+                    route_projection.bind(generation, authority, established.sender.clone());
                 }
                 loop {
                     let worker_sender = established.sender.clone();
@@ -2072,12 +2047,14 @@ async fn run_sessions(
                         (SystemClock::tokio_now() + OUTER_SESSION_RECONNECT_DELAY).into_std(),
                     );
                     let (rb_tx, rb_rx) = tokio::sync::oneshot::channel();
-                    let _rb_task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
-                        "session.reconnect_backoff",
-                        async move {
-                            let _ = reconnect_bound.wait_until_aborted().await;
-                            let _ = rb_tx.send(());
-                        },
+                    let _rb_task = SessionTaskGuard::from_handle(
+                        crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+                            "session.reconnect_backoff",
+                            async move {
+                                let _ = reconnect_bound.wait_until_aborted().await;
+                                let _ = rb_tx.send(());
+                            },
+                        ),
                     );
                     match session_loop
                         .await_io_result(&member_failure, None, None, None, rb_rx)

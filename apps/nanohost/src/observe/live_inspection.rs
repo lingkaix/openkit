@@ -24,7 +24,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 const ENTRY: &[u8] = b"openkit.nanohost.inspection.v1";
@@ -146,7 +146,7 @@ pub struct InspectionState {
     coordinator: ProcessStamp,
     gateway: ProcessStamp,
     current: Mutex<Current>,
-    readiness_inventory: Mutex<ReadinessInventory>,
+    readiness_inventory: watch::Sender<ReadinessInventory>,
 }
 
 impl InspectionState {
@@ -157,6 +157,7 @@ impl InspectionState {
         if !crate::contract::Contract::canonical_v7(&epoch, "hepoch_") || gateway == coordinator {
             return Err(Failure::MeasurementUnavailable);
         }
+        let (readiness_inventory, _rx) = watch::channel(ReadinessInventory::default());
         Ok(Arc::new(Self {
             epoch,
             coordinator,
@@ -166,24 +167,29 @@ impl InspectionState {
                 version: 0,
                 binding: None,
             }),
-            readiness_inventory: Mutex::new(ReadinessInventory::default()),
+            readiness_inventory,
         }))
     }
 
-    /// Updates real Host-reported readiness inventory and monotonic per-Epoch sequence (r15, H2).
+    /// Updates real Host-reported readiness inventory strictly monotonically by `host_sequence`
+    /// without acquiring a worker-shared mutex (r15, H2, U8 / R2).
     pub fn record_readiness_inventory(
         &self,
         inventory: ReadinessInventory,
     ) -> Result<(), &'static str> {
-        let mut guard = self.readiness_inventory.lock()
-            .map_err(|_| "Sandbox readiness observation unavailable")?;
-        *guard = inventory;
+        self.readiness_inventory.send_if_modified(|slot| {
+            if slot.host_sequence > 0 && inventory.host_sequence < slot.host_sequence {
+                return false;
+            }
+            *slot = inventory;
+            true
+        });
         Ok(())
     }
 
     /// A missing or unreadable census cannot attest that the Epoch is empty.
     pub fn readiness_inventory(&self) -> Option<ReadinessInventory> {
-        let guard = self.readiness_inventory.lock().ok()?;
+        let guard = self.readiness_inventory.borrow();
         (guard.host_sequence > 0).then(|| guard.clone())
     }
 

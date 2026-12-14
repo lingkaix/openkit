@@ -1890,6 +1890,11 @@ impl HostControl {
         matches!(self.epoch_health, EpochHealth::Healthy) && !self.epoch_cancel.is_invalidated()
     }
 
+    /// Returns the currently active connection generation owned by the session loop, if connected.
+    pub fn active_generation(&self) -> Option<u64> {
+        self.active_generation
+    }
+
     /// Returns whether the control owner currently considers Host readiness established.
     pub fn is_ready(&self) -> bool {
         self.readiness_ready
