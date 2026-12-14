@@ -1,3 +1,4 @@
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import type { FrozenCoreWriteCommand } from './core-write-command.js';
 import {
@@ -13,22 +14,23 @@ import type {
   CoreWriteReadbackEvidence,
   IsolatedHostRecord,
 } from './core-write-original-key.js';
-import type {
-  CoreWriteTestSeams,
-  LostReplyLiveWorkerHandle,
-  LostReplyLiveWorkerObservation,
-  PostCommitKillHandle,
-  PostCommitKillObservation,
-  ProductReadbackRequest,
-  ReattachFailureHandle,
-  ReattachFailureObservation,
-  ReattachFailureTarget,
-  SqliteExternalLockHandle,
-  SqliteExternalLockMode,
-  WorkerPauseCutpoint,
-  WorkerPauseHandle,
-  WorkerPauseObservation,
-  WorkerSeamTarget,
+import {
+  CoreWriteTestSeamNotBoundError,
+  type CoreWriteTestSeams,
+  type LostReplyLiveWorkerHandle,
+  type LostReplyLiveWorkerObservation,
+  type PostCommitKillHandle,
+  type PostCommitKillObservation,
+  type ProductReadbackRequest,
+  type ReattachFailureHandle,
+  type ReattachFailureObservation,
+  type ReattachFailureTarget,
+  type SqliteExternalLockHandle,
+  type SqliteExternalLockMode,
+  type WorkerPauseCutpoint,
+  type WorkerPauseHandle,
+  type WorkerPauseObservation,
+  type WorkerSeamTarget,
 } from './core-write-test-seams.js';
 import { nowMonotonicMs } from './core-write-time.js';
 
@@ -55,6 +57,110 @@ function originalKeySignature(databaseKey: string, originalKey: CoreWriteOrigina
   return `${databaseKey}\0${originalKey.kind}\0${originalKey.scope}\0${originalKey.key}`;
 }
 
+function originalKeyDigestSignature(
+  databaseKey: string,
+  originalKey: CoreWriteOriginalKey,
+  inputDigest: string
+): string {
+  return `${originalKeySignature(databaseKey, originalKey)}\0${inputDigest}`;
+}
+
+function extractAdmissionSpecFromFrozen(command: FrozenCoreWriteCommand | null): unknown {
+  if (!command || command.operation !== 'core-journal') return undefined;
+  const payload = command.payload as Record<string, unknown> | null | undefined;
+  const input = payload?.input as Record<string, unknown> | null | undefined;
+  if (!input || input.kind !== 'host-desired-objects') return undefined;
+  const mutation = input.mutation as Record<string, unknown> | null | undefined;
+  if (!mutation || mutation.kind !== 'upsert') return undefined;
+  const obj = mutation.object as Record<string, unknown> | null | undefined;
+  return obj?.spec;
+}
+
+/**
+ * Default read-only Core SQLite product readback for `host-desired-object` per `01:15Z SUP-ANSWER` (X6).
+ * C2b may override this via `setProductReadbackExecutor`; C1 never compares `frozen.inputDigest` to `spec_digest`,
+ * instead recomputing the write-time canonical `sha256CanonicalJson(spec)` from the retained frozen command.
+ */
+function readCoreHostDesiredObjectEvidence(input: {
+  readonly databaseKey: string;
+  readonly originalKey: CoreWriteOriginalKey;
+  readonly inputDigest: string;
+  readonly originalCommand: FrozenCoreWriteCommand | null;
+  readonly workerRealExitObserved: boolean;
+}): CoreWriteReadbackEvidence {
+  if (!input.databaseKey.startsWith('core:')) {
+    return {
+      kind: 'still-unknown',
+      originalKey: input.originalKey,
+      reason: 'incomplete-history',
+    };
+  }
+  const dbPath = input.databaseKey.slice('core:'.length);
+  let db: Database.Database | undefined;
+  try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    const row = db
+      .prepare(
+        'SELECT spec_digest AS specDigest, desired_revision AS desiredRevision FROM host_desired_objects WHERE target_id = ? AND object_id = ?'
+      )
+      .get(input.originalKey.scope, input.originalKey.key) as
+      | { specDigest: string; desiredRevision: number }
+      | undefined;
+    if (row) {
+      const spec = extractAdmissionSpecFromFrozen(input.originalCommand);
+      if (spec !== undefined) {
+        const expectedDigest = sha256CanonicalJson(spec);
+        if (row.specDigest !== expectedDigest) {
+          return {
+            kind: 'input-conflict',
+            originalKey: input.originalKey,
+            expectedDigest,
+            observedDigest: row.specDigest,
+          };
+        }
+      }
+      return {
+        kind: 'committed',
+        originalKey: input.originalKey,
+        inputDigest: input.inputDigest,
+        revision: row.desiredRevision,
+        historyComplete: true,
+        stages: [
+          {
+            stage: 'outer-core-sql',
+            disposition: 'committed',
+            originalKey: input.originalKey,
+          },
+        ],
+      };
+    }
+    const revRow = db
+      .prepare('SELECT revision FROM host_desired_revisions WHERE target_id = ?')
+      .get(input.originalKey.scope) as { revision: number } | undefined;
+    if (!input.workerRealExitObserved || (revRow !== undefined && revRow.revision > 0)) {
+      return {
+        kind: 'still-unknown',
+        originalKey: input.originalKey,
+        reason: 'incomplete-history',
+      };
+    }
+    return {
+      kind: 'proved-not-committed',
+      originalKey: input.originalKey,
+      inputDigest: input.inputDigest,
+      historyComplete: true,
+    };
+  } catch {
+    return {
+      kind: 'still-unknown',
+      originalKey: input.originalKey,
+      reason: 'incomplete-history',
+    };
+  } finally {
+    db?.close();
+  }
+}
+
 function ackIdentityKey(ack: CommandFinalAck): string {
   return `${ack.hostIncarnation}\0${ack.commandId}\0${ack.operation}\0${ack.originalKey.kind}\0${ack.originalKey.scope}\0${ack.originalKey.key}`;
 }
@@ -72,6 +178,7 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   private readonly reattachFailedHosts = new Set<number>();
   private readonly settledLateAcks = new Set<string>();
   private readonly retainedCommands = new Map<string, FrozenCoreWriteCommand>();
+  private readonly retainedCommandsByDigest = new Map<string, FrozenCoreWriteCommand>();
   private productReadbackExecutor: ProductReadbackRouteExecutor | undefined;
 
   constructor(private readonly hooks: C1HostReconciliationHooks) {
@@ -87,6 +194,10 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   retainFrozenCommand(command: FrozenCoreWriteCommand): void {
     this.retainedCommands.set(
       originalKeySignature(command.databaseKey, command.originalKey),
+      command
+    );
+    this.retainedCommandsByDigest.set(
+      originalKeyDigestSignature(command.databaseKey, command.originalKey, command.inputDigest),
       command
     );
   }
@@ -175,17 +286,30 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
       }
     }
     const originalCommand =
-      this.retainedCommands.get(originalKeySignature(input.databaseKey, input.originalKey)) ?? null;
+      this.retainedCommandsByDigest.get(
+        originalKeyDigestSignature(input.databaseKey, input.originalKey, input.inputDigest)
+      ) ??
+      this.retainedCommands.get(originalKeySignature(input.databaseKey, input.originalKey)) ??
+      null;
+    const isolated = hostIndex !== undefined ? this.isolatedHosts.get(hostIndex) : undefined;
+    const workerRealExitObserved =
+      isolated === undefined ? false : this.hooks.isHostExited(isolated.hostIncarnation);
     if (!this.productReadbackExecutor) {
+      if (input.originalKey.kind === 'host-desired-object') {
+        return readCoreHostDesiredObjectEvidence({
+          databaseKey: input.databaseKey,
+          originalKey: input.originalKey,
+          inputDigest: input.inputDigest,
+          originalCommand,
+          workerRealExitObserved,
+        });
+      }
       return {
         kind: 'still-unknown',
         originalKey: input.originalKey,
         reason: 'incomplete-history',
       };
     }
-    const isolated = hostIndex !== undefined ? this.isolatedHosts.get(hostIndex) : undefined;
-    const workerRealExitObserved =
-      isolated === undefined ? true : this.hooks.isHostExited(isolated.hostIncarnation);
     const evidence = await this.productReadbackExecutor({
       databaseKey: input.databaseKey,
       originalKey: input.originalKey,
@@ -218,6 +342,7 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     this.reattachFailedHosts.clear();
     this.settledLateAcks.clear();
     this.retainedCommands.clear();
+    this.retainedCommandsByDigest.clear();
   }
 }
 
@@ -390,10 +515,13 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
   }
 
   pauseWorkerAt(cutpoint: WorkerPauseCutpoint, target?: WorkerSeamTarget): WorkerPauseHandle {
+    if (!this.workerDispatch.sendPauseArm) {
+      throw new CoreWriteTestSeamNotBoundError('pauseWorkerAt', 'C2');
+    }
     const armId = `pause-${++this.armCounter}`;
     const deferred = Promise.withResolvers<WorkerPauseObservation>();
     this.pauseWaiters.set(armId, deferred);
-    this.workerDispatch.sendPauseArm?.(armId, cutpoint, target);
+    this.workerDispatch.sendPauseArm(armId, cutpoint, target);
     let closed = false;
     return {
       reached: deferred.promise,
@@ -423,10 +551,13 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
   }
 
   armKillAfterCommitBeforeReply(target: WorkerSeamTarget): PostCommitKillHandle {
+    if (!this.workerDispatch.sendKillArm) {
+      throw new CoreWriteTestSeamNotBoundError('armKillAfterCommitBeforeReply', 'C2');
+    }
     const armId = `kill-${++this.armCounter}`;
     const deferred = Promise.withResolvers<PostCommitKillObservation>();
     this.killWaiters.set(armId, deferred);
-    this.workerDispatch.sendKillArm?.(armId, target);
+    this.workerDispatch.sendKillArm(armId, target);
     let disarmed = false;
     return {
       killed: deferred.promise,
@@ -488,10 +619,13 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
   }
 
   armDropReplyKeepWorkerAlive(target: WorkerSeamTarget): LostReplyLiveWorkerHandle {
+    if (!this.workerDispatch.sendDropReplyArm) {
+      throw new CoreWriteTestSeamNotBoundError('armDropReplyKeepWorkerAlive', 'C2');
+    }
     const armId = `drop-reply-${++this.armCounter}`;
     const deferred = Promise.withResolvers<LostReplyLiveWorkerObservation>();
     this.dropReplyWaiters.set(armId, deferred);
-    this.workerDispatch.sendDropReplyArm?.(armId, target);
+    this.workerDispatch.sendDropReplyArm(armId, target);
     let disarmed = false;
     return {
       dropped: deferred.promise,
