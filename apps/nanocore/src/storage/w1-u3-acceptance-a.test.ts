@@ -29,6 +29,7 @@ import {
   arm,
   journal,
   observe,
+  watchDecision,
   within,
 } from './core-write-witness-journal.fixture.js';
 import { openCoreDb } from './db.js';
@@ -792,6 +793,7 @@ it('RA09 a maintenance-pruned acknowledged SQL write is not proof of non-commit'
       rows: 1,
       evidence: 'still-unknown',
     });
+    expect(evidence).toMatchObject({ kind: 'still-unknown', reason: 'pruned-history' });
   } finally {
     kill.disarm();
   }
@@ -819,3 +821,137 @@ it('RA22 a withheld ACK cannot be reconciled while the original attempt is still
     loss.disarm();
   }
 }, 15000);
+
+it('receipt/readback matrix uses the original attempt, receipt and connection tenure', async () => {
+  const { f, client, publicationBarrier } = await closeSetup();
+  const saved = 'model-saved';
+  const rolledBack = 'model-rolled-back';
+  const tenure = f.admission(saved).options.expectedTenure;
+  publicationBarrier.registerActiveConnection(tenure);
+  const wire = observeEntries();
+  // Capture the actual digest. Only the conflict column uses a different input.
+  async function check(id: string, live: boolean, expected: readonly [string, string]) {
+    expect(publicationBarrier.isOriginalConnectionCurrent(tenure)).toBe(live);
+    const posts = wire.events.filter(
+      (e) => e.kind === 'post' && e.databaseKey === f.database && e.originalKey.key === id
+    );
+    expect(posts).toHaveLength(1);
+    const { originalKey, inputDigest } = posts[0]!;
+    const other = inputDigest.replace(/[a-f0-9]$/, (c) => (c === 'a' ? 'b' : 'a'));
+    expect(other).not.toBe(inputDigest);
+    const kinds = [];
+    for (const digest of [inputDigest, other]) {
+      const evidence = await client.reconciler.readbackByOriginalKey({
+        databaseKey: f.database,
+        originalKey,
+        inputDigest: digest,
+      });
+      kinds.push(evidence.kind);
+    }
+    expect.soft(kinds, id + ' / live=' + live).toEqual(expected);
+  }
+  const pending = ['still-unknown', 'still-unknown'] as const;
+  const committed = ['committed', 'input-conflict'] as const;
+  const drop = arm((s) => s.armDropReplyKeepWorkerAlive(f.target(saved)));
+  const write = f.submit(saved, undefined, 12000);
+  try {
+    await within(drop.dropped);
+    expect(f.object(saved)?.want).toBe('run');
+    await check(saved, true, pending);
+  } finally {
+    drop.deliverLateReply();
+    await within(write);
+    drop.disarm();
+  }
+  expect((await write).ok).toBe(true);
+  await check(saved, true, committed);
+
+  const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(rolledBack)));
+  const verifyJournal = watchDecision(f.database, 'core-journal');
+  const revoked = f.submit(rolledBack, undefined, 12000);
+  try {
+    await within(pause.reached);
+    await check(rolledBack, true, pending);
+    publicationBarrier.revokeSessionSynchronously(tenure, {
+      entry: 'session-close',
+      originalOccurrenceKey: randomUUID(),
+      closedGeneration: 1,
+      observedAuthorityGeneration: null,
+    });
+  } finally {
+    pause.release();
+    pause.disarm();
+    await within(revoked);
+  }
+  expect((await revoked).ok).toBe(false);
+  expect(f.object(rolledBack)).toBeNull();
+  await check(saved, false, committed);
+
+  const journalPost = wire.posted(rolledBack)[0];
+  if (journalPost?.kind !== 'post') throw new Error('missing journal post');
+  await verifyJournal(journalPost.attemptId);
+  const absent = ['proved-not-committed', 'still-unknown'] as const;
+  await check(rolledBack, false, absent);
+
+  // An unpruned SQL operation has no target revision or retained domain row.
+  const sqlKey = { kind: 'receipt' as const, scope: f.database, key: 'model-abort' };
+  const beforeCommit = arm((s) =>
+    s.pauseWorkerAt('before-deciding-cas', {
+      databaseKey: f.database,
+      operation: 'write',
+      originalKey: sqlKey,
+    })
+  );
+  const caller = new AbortController();
+  const verifySql = watchDecision(f.database, 'write');
+  const sql = observe(
+    client.write(
+      f.database,
+      [{ mode: 'run', sql: 'CREATE TABLE model_abort (n INTEGER)', parameters: [] }],
+      undefined,
+      { originalKey: sqlKey, signal: caller.signal }
+    )
+  );
+  try {
+    await within(beforeCommit.reached);
+    caller.abort();
+  } finally {
+    beforeCommit.release();
+    beforeCommit.disarm();
+    await within(sql);
+  }
+  expect(await sql).toMatchObject({ ok: false, error: { commit: 'not-committed' } });
+  const sqlPost = wire.events.find((e) => e.kind === 'post' && e.originalKey.key === sqlKey.key);
+  if (sqlPost?.kind !== 'post') throw new Error('missing SQL post');
+  await verifySql(sqlPost.attemptId);
+  await check(sqlKey.key, false, absent);
+
+  // End the original writer without issuing another request under the revoked tenure.
+  const originalKey = { kind: 'receipt' as const, scope: f.database, key: 'model-exit' };
+  const kill = arm((s) =>
+    s.armKillAfterCommitBeforeReply({ databaseKey: f.database, operation: 'write', originalKey })
+  );
+  const ending = observe(
+    client.write(
+      f.database,
+      [{ mode: 'run', sql: 'CREATE TABLE model_exit (n INTEGER)', parameters: [] }],
+      undefined,
+      { originalKey }
+    )
+  );
+  try {
+    const { hostIncarnation } = await within(kill.killed);
+    await within(ending);
+    await client.reconciler.awaitWorkerExit(hostIncarnation);
+    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+      timeout: 5000,
+    });
+    await check(saved, false, committed);
+    // Only the original digest binds this missing receipt to the writer that ended.
+    await check(sqlKey.key, false, absent);
+    await check(rolledBack, false, absent);
+  } finally {
+    kill.disarm();
+    await ending;
+  }
+}, 20000);

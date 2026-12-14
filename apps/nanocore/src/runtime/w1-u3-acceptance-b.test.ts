@@ -771,7 +771,9 @@ it('RB30 WB5 loss of a committed withdrawal receipt does not prove non-commit', 
         )
         .run(originalKey.key, post!.inputDigest).changes
     ).toBe(1);
-    expect((await read(post!.inputDigest)).kind).toBe('still-unknown');
+    const missing = await read(post!.inputDigest);
+    expect(missing.kind).toBe('still-unknown');
+    expect(missing).toMatchObject({ reason: 'decided-without-receipt' });
   } finally {
     kill.disarm();
     await pending;
