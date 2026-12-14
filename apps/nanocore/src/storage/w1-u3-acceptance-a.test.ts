@@ -34,7 +34,7 @@ import {
   within,
 } from './core-write-witness-journal.fixture.js';
 import { transport } from './core-write-witness-transport.fixture.js';
-import { openCoreDb } from './db.js';
+import { openCoreDb, serverStoragePath } from './db.js';
 import { createTargetPublicationBarrier } from './nanohost-transport-owner.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
@@ -127,7 +127,7 @@ async function sqlSetup(large = false) {
     events.filter(
       (e) => e.kind === 'post' && e.operation === 'write' && e.originalKey.key === originalKey.key
     );
-  const insert = () =>
+  const insert = (signal?: AbortSignal) =>
     client.write(
       f.database,
       [
@@ -139,11 +139,197 @@ async function sqlSetup(large = false) {
         },
       ],
       undefined,
-      { originalKey, deadline: deadlineFromTimeoutMs(5000) }
+      { originalKey, signal, deadline: deadlineFromTimeoutMs(5000) }
     );
   const count = () => h.core.sqlite.prepare('SELECT COUNT(*) FROM replay_probe').pluck().get();
   return { ...context, originalKey, insert, count, posts };
 }
+
+// SUP-W1-RECEIPT-WRITERS-1214: even a proved absence at Main cannot authorize an effect.
+it('the worker rechecks idempotency_requests after a competing commit overtakes Main’s absent read', async () => {
+  const { client, f, h, originalKey, posts, count, insert } = await sqlSetup();
+  const databaseKey = f.database;
+  const receipts = () =>
+    h.core.sqlite
+      .prepare(
+        "SELECT input_hash FROM idempotency_requests WHERE command_name='core-write.receipt' AND request_id=?"
+      )
+      .pluck()
+      .all(originalKey.key);
+  const verify = watchDecision(databaseKey, 'write');
+  const caller = new AbortController();
+  const pause = arm((s) =>
+    s.pauseWorkerAt('before-deciding-cas', { databaseKey, operation: 'write', originalKey })
+  );
+  const aborted = observe(insert(caller.signal));
+  try {
+    await within(pause.reached);
+    caller.abort();
+  } finally {
+    pause.release();
+    pause.disarm();
+    await within(aborted);
+  }
+  expect(await aborted).toMatchObject({ ok: false, error: { commit: 'not-committed' } });
+  expect(posts()).toHaveLength(1);
+  const post = posts()[0]!;
+  if (post.kind !== 'post') throw new Error('missing original attempt');
+  await verify(post.attemptId);
+  const inputDigest = post.inputDigest;
+  const read = () =>
+    client.reconciler.readbackByOriginalKey({ databaseKey, originalKey, inputDigest });
+  const resume = Promise.withResolvers<void>();
+  const absent = read();
+  const retry = (async () => {
+    const observed = await absent;
+    await resume.promise;
+    if (observed.kind !== 'proved-not-committed') throw new Error('missing absence proof');
+    return insert();
+  })();
+  try {
+    expect(await absent).toMatchObject({ kind: 'proved-not-committed', originalKey, inputDigest });
+    expect(count()).toBe(0);
+    expect(receipts()).toEqual([]);
+    const winner = await insert();
+    expect(winner.disposition).toBe('committed');
+    expect(count()).toBe(1);
+    expect(receipts()).toEqual([inputDigest]);
+    resume.resolve();
+    const replay = await retry;
+    expect(replay.disposition).toBe('exact-replay');
+    expect(replay.results).toEqual(winner.results);
+  } finally {
+    resume.resolve();
+    await Promise.allSettled([retry]);
+  }
+  expect(posts().map((e) => e.inputDigest)).toEqual([inputDigest, inputDigest, inputDigest]);
+  expect(count()).toBe(1);
+  expect(receipts()).toEqual([inputDigest]);
+  expect(await read()).toMatchObject({ kind: 'committed', originalKey, inputDigest });
+}, 15000);
+
+it('the worker rechecks lifecycle_original_commits after a competing commit overtakes Main’s absent read', async () => {
+  const { h, client, native } = await closeSetup();
+  const path = serverStoragePath(h.core.dataRoot, 'nanohost');
+  const databaseKey = 'server-owner:' + path;
+  const db = new Database(path, { fileMustExist: true });
+  onTestFinished(() => {
+    db.close();
+  });
+  db.exec(`CREATE TABLE race_probe(ready INTEGER);
+ CREATE TRIGGER count_close AFTER UPDATE OF ready ON nanohost_runtime_targets BEGIN
+ INSERT INTO race_probe VALUES (NEW.ready); END;`);
+  const occurrenceKey = 'close-disconnected:' + targetId + ':1:' + randomUUID();
+  const originalKey = {
+    kind: 'transport-occurrence' as const,
+    scope: targetId,
+    key: occurrenceKey,
+  };
+  const receipts = () =>
+    db
+      .prepare(
+        "SELECT receipt_digest FROM lifecycle_original_commits WHERE object_name='CoreWriteReceipt' AND request_id=?"
+      )
+      .pluck()
+      .all(occurrenceKey);
+  const effects = () => db.prepare('SELECT ready FROM race_probe').pluck().all();
+  const { events } = observeEntries();
+  const posts = () =>
+    events.filter(
+      (e) =>
+        e.kind === 'post' && e.databaseKey === databaseKey && e.originalKey.key === occurrenceKey
+    );
+  const submit = (
+    owner: typeof native,
+    signal?: AbortSignal,
+    observedAuthorityGeneration: number | null = null
+  ) =>
+    owner.submitTargetClose({
+      targetId,
+      expectedTenure: null,
+      deadline: deadlineFromTimeoutMs(5000),
+      liveControl: { signal },
+      closeIdentity: {
+        entry: 'close-disconnected',
+        originalOccurrenceKey: occurrenceKey,
+        closedGeneration: 1,
+        observedAuthorityGeneration,
+      },
+    });
+  const verify = watchDecision(databaseKey, 'nanohost-owner');
+  const caller = new AbortController();
+  const pause = arm((s) =>
+    s.pauseWorkerAt('before-deciding-cas', {
+      databaseKey,
+      operation: 'nanohost-owner',
+      originalKey,
+    })
+  );
+  const aborted = submit(native, caller.signal);
+  try {
+    await within(pause.reached);
+    caller.abort();
+  } finally {
+    pause.release();
+    pause.disarm();
+    await within(aborted);
+  }
+  expect(await aborted).toMatchObject({ ok: false });
+  expect(posts()).toHaveLength(1);
+  const post = posts()[0]!;
+  if (post.kind !== 'post') throw new Error('no Native post');
+  await verify(post.attemptId);
+  const inputDigest = post.inputDigest;
+  const read = () =>
+    client.reconciler.readbackByOriginalKey({ databaseKey, originalKey, inputDigest });
+  const bound = await client.bindAdmittedNanoHostOwnerV2({
+    dataRoot: h.core.dataRoot,
+    publicationBarrier: createTargetPublicationBarrier({
+      revokeConnectionCommands: (id) => client.revokeConnectionCommands(id),
+    }),
+  });
+  if (bound.state !== 'ready') throw new Error('Native reopen failed');
+  const absent = read();
+  const resume = Promise.withResolvers<void>();
+  const retry = (async () => {
+    const observed = await absent;
+    await resume.promise;
+    if (observed.kind !== 'proved-not-committed') throw new Error('missing absence proof');
+    return submit(bound.value);
+  })();
+  try {
+    expect(await absent).toMatchObject({ kind: 'proved-not-committed', originalKey, inputDigest });
+    expect(receipts()).toEqual([]);
+    expect(effects()).toEqual([]);
+    // The competing caller observed authority at generation 1. The pending caller had no authority observation.
+    const winner = await submit(bound.value, undefined, 1);
+    expect(winner).toMatchObject({ ok: true, writeDisposition: 'committed' });
+    expect(effects()).toEqual([0]);
+    const committedDigest = posts()[1]!.inputDigest;
+    expect(receipts()).toEqual([committedDigest]);
+    resume.resolve();
+    const replay = await retry;
+    expect(replay).toMatchObject({
+      ok: false,
+      outcome: { outcomeClass: 'refused', domainCode: 'input-conflict', productWritten: false },
+    });
+  } finally {
+    resume.resolve();
+    await Promise.allSettled([retry]);
+  }
+  expect(posts()).toHaveLength(3);
+  const committedDigest = posts()[1]!.inputDigest;
+  expect(posts()[2]!.inputDigest).not.toBe(committedDigest);
+  expect(effects()).toEqual([0]);
+  expect(receipts()).toEqual([committedDigest]);
+  expect(
+    await client.reconciler.readbackByOriginalKey({
+      databaseKey,
+      originalKey,
+      inputDigest: committedDigest,
+    })
+  ).toMatchObject({ kind: 'committed', originalKey, inputDigest: committedDigest });
+}, 15000);
 
 it('RA06 an exact replay has its own outcome and does not claim a new product write', async () => {
   const { insert, count } = await sqlSetup();
@@ -177,6 +363,58 @@ it('a lost SQL ACK replays the same original key without another insert', async 
     expect(count()).toBe(1);
     expect(posts().map((e) => e.originalKey)).toEqual([originalKey, originalKey]);
     expect(posts()[1]!.inputDigest).toBe(posts()[0]!.inputDigest);
+  } finally {
+    kill.disarm();
+  }
+}, 15000);
+
+it('a keyless SQL write with a lost ACK stays unknown after COMMITTED', async () => {
+  const { client, f, h, count } = await sqlSetup();
+  const { events } = observeEntries();
+  const receipts = () =>
+    h.core.sqlite
+      .prepare(
+        "SELECT request_key FROM idempotency_requests WHERE command_name='core-write.receipt' ORDER BY request_key"
+      )
+      .pluck()
+      .all();
+  const before = receipts();
+  const kill = arm((s) =>
+    s.armKillAfterCommitBeforeReply({ databaseKey: f.database, operation: 'write' })
+  );
+  try {
+    const pending = observe(
+      client.write(f.database, [
+        { mode: 'run', sql: 'INSERT INTO replay_probe VALUES (1)', parameters: [] },
+      ])
+    );
+    const ended = await within(kill.killed);
+    kill.disarm();
+    expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
+    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+      timeout: 5000,
+    });
+    expect(count()).toBe(1);
+    expect.soft(receipts()).toEqual(before);
+    const posts = events.filter(
+      (e) => e.kind === 'post' && e.operation === 'write' && e.databaseKey === f.database
+    );
+    expect(posts).toHaveLength(1);
+    const { originalKey, inputDigest } = posts[0]!;
+    expect(originalKey).toEqual(ended.originalKey);
+    expect(
+      await client.reconciler.readbackByOriginalKey({
+        databaseKey: f.database,
+        originalKey,
+        inputDigest,
+      })
+    ).toMatchObject({
+      kind: 'still-unknown',
+      reason: 'decided-without-receipt',
+      originalKey,
+    });
+    expect(count()).toBe(1);
   } finally {
     kill.disarm();
   }

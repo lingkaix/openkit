@@ -10,6 +10,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { controlStoreFor } from './control-store.js';
+import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import {
   CONTROL_WORKER_VERSION,
   type CoreWriteTestSeamControlMessage,
@@ -36,11 +37,12 @@ import type {
   CoreWriteWireReplyEnvelope,
 } from './core-write-ports.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
+import { host } from './core-write-witness-host.fixture.js';
+import { journal } from './core-write-witness-journal.fixture.js';
 import { openCoreDb, openUserDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { applyScopedMigrations, applyServerOwnerJournal } from './migrate.js';
 import {
-  executeProductReadback,
   readCurrentHostReadyFactsFromNative,
   type VerifiedReadOpening,
 } from './nanohost-core-reads.js';
@@ -573,7 +575,7 @@ describe('Lane C2a — Multi-stage Vault tenant & Policy publication gates (D1-W
 });
 
 describe('Lane C2a — W6 bounded off-Main snapshot reads, W5 Ready reader, and W8 readback', () => {
-  it('completes bounded snapshot reads & capture-gate [] while an external IMMEDIATE write lock is held', () => {
+  it('completes bounded snapshot reads & capture-gate [] while an external IMMEDIATE write lock is held', async () => {
     const dataRoot = makeTempDir('c2a-reads-');
     ensureLayout(dataRoot);
     const coreDb = openCoreDb(dataRoot);
@@ -714,40 +716,54 @@ describe('Lane C2a — W6 bounded off-Main snapshot reads, W5 Ready reader, and 
     // W5 Ready reader returns null on empty target table.
     expect(readCurrentHostReadyFactsFromNative(nativeDb)).toBeNull();
 
-    // W8 product readback: committed, input-conflict, and incomplete-history when test row deleted with revision > 0.
-    const key: CoreWriteOriginalKey = {
-      kind: 'host-desired-object',
-      scope: 'target_1',
-      key: 'obj_1',
-    };
-    const evCommitted = executeProductReadback(coreOpening, {
-      originalKey: key,
-      inputDigest: specDigest,
-    });
-    expect(evCommitted.kind).toBe('committed');
-
-    const evConflict = executeProductReadback(coreOpening, {
-      originalKey: key,
-      inputDigest: sha256CanonicalJson({ imageRef: 'different:1' }),
-    });
-    expect(evConflict.kind).toBe('input-conflict');
-
-    // Delete row leaving revision > 0 -> MUST return still-unknown (incomplete-history), NEVER proved-not-committed!
-    coreDb.sqlite
-      .prepare('DELETE FROM host_desired_objects WHERE target_id = ? AND object_id = ?')
-      .run('target_1', 'obj_1');
-    const evIncomplete = executeProductReadback(coreOpening, {
-      originalKey: key,
-      inputDigest: specDigest,
-    });
-    expect(evIncomplete).toEqual({
-      kind: 'still-unknown',
-      originalKey: key,
-      reason: 'incomplete-history',
-    });
-
     coreDb.sqlite.close();
     nativeDb.close();
+
+    // W8 uses the actual posted command digest, not the projection's spec digest.
+    const owner = await host();
+    const f = journal(owner);
+    const wire = f.observePosts();
+    const id = 'c2a-readback';
+    expect(await f.submit(id)).toMatchObject({ ok: true });
+    const [post] = wire.posted(id);
+    expect(post).toBeDefined();
+    const client = getControlStoreWorkerClient();
+    const originalKey = f.target(id).originalKey;
+    const read = (inputDigest = post!.inputDigest) =>
+      client.reconciler.readbackByOriginalKey({
+        databaseKey: f.database,
+        originalKey,
+        inputDigest,
+      });
+    expect(await read()).toMatchObject({
+      kind: 'committed',
+      originalKey,
+      inputDigest: post!.inputDigest,
+    });
+    expect(await read(sha256CanonicalJson({ imageRef: 'different:1' }))).toMatchObject({
+      kind: 'input-conflict',
+      originalKey,
+    });
+    const rows = () =>
+      owner.core.sqlite
+        .prepare(
+          "SELECT count(*) FROM idempotency_requests WHERE command_name='core-write.receipt' AND request_id=? AND input_hash=?"
+        )
+        .pluck()
+        .get(id, post!.inputDigest);
+    expect(rows()).toBe(1);
+    await client.transition(f.database, {
+      kind: 'command-receipt',
+      stage: 'maintenance',
+      scope: { coreId: 'server' },
+      referenceTime: new Date(Date.now() + 90 * 86400000).toISOString(),
+    });
+    expect(rows()).toBe(0);
+    expect(await read()).toMatchObject({
+      kind: 'still-unknown',
+      originalKey,
+      reason: 'pruned-history',
+    });
   });
 });
 
