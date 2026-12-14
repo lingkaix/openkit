@@ -3105,3 +3105,51 @@ async fn r2_06_inspection_reply_does_not_stall_restart() {
     assert!(matches!(next, Waited::Met), "missing successor exchange");
     monitor.kill().await.unwrap();
 }
+
+#[test]
+fn r2_01_forget_keeps_create_for_another_incarnation() {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+    use crate::contract::{HostDesiredObject, HostObjectWant};
+
+    witness(|| {
+        Box::pin(async {
+            let root = WitnessRoot::new("same-create");
+            let run = root.run(1);
+            let receipts = receipt_root(&root.0);
+            let host = witness_coordinator(&receipts, &run);
+            let mut s = open_session(&run, &receipts, &host);
+            let (request, body) = retained_command(129, 129);
+            let original: HostDesiredObject =
+                serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+            h::send(&mut s, 1, vec![original.clone()]).await;
+            h::join(&mut s).await;
+            assert_eq!(s.shared_receipts.lookup_receipt(&request).0, "settled");
+            let path = receipts.join(format!("{request}.json"));
+            let committed = std::fs::read(&path).unwrap();
+
+            // Match the original Create fields except for incarnation.
+            let mut other: HostDesiredObject =
+                serde_json::from_value(sandbox_object(retained_command(130, 130).1, EPOCH)).unwrap();
+            for field in ["sandboxId", "createRequestId", "leaseId", "storage"] {
+                other.spec[field] = original.spec[field].clone();
+            }
+            assert_eq!(other.spec["createRequestId"], request);
+            assert_ne!(original.spec["incarnationId"], other.spec["incarnationId"]);
+            other.want = HostObjectWant::Absent;
+            h::send(&mut s, 2, vec![original.clone(), other.clone()]).await;
+            assert_eq!(h::status(&mut s, &other.id)["phase"], "absent");
+            other.want = HostObjectWant::Forget;
+            h::send(&mut s, 3, vec![original.clone(), other]).await;
+            s.shared_receipts.check_identity().unwrap();
+            assert_eq!(h::status(&mut s, &original.id)["phase"], "failed");
+            assert_eq!(
+                s.shared_receipts.lookup_receipt(&request).0,
+                "settled",
+                "Forget retired another incarnation's Create"
+            );
+            assert_eq!(std::fs::read(path).unwrap(), committed);
+            let record: Value = serde_json::from_slice(&committed).unwrap();
+            assert_eq!(record["incarnationId"], original.spec["incarnationId"]);
+        })
+    });
+}
