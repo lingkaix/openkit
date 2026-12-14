@@ -1366,26 +1366,6 @@ pub(crate) struct ReadinessCheckOutput {
     has_containers_or_mounts: bool,
 }
 
-/// Immutable per-Epoch backend handles cloned into all L4a/L4b workers (zero shared mutexes, D2).
-#[derive(Clone)]
-pub(crate) struct WorkerEnv {
-    pub physical_epoch: String,
-    pub client: NanoHostOpenShellClient,
-    pub image_store: ImageStore,
-    pub image_backend: Arc<DockerImageBackend>,
-    pub persistent_volumes: PersistentVolumeStore,
-    pub docker_socket: PathBuf,
-    pub epoch_root: PathBuf,
-    pub run_root: PathBuf,
-    pub file_staging_root: PathBuf,
-    pub collection_scan_root: PathBuf,
-    pub startup_context: opentelemetry::trace::SpanContext,
-    /// H-P4: single shared Epoch permit owned by `EpochMemberMonitor` and shared with `HostControl`.
-    pub epoch_cancel: crate::exec_core::EpochCancelToken,
-    #[cfg(test)]
-    pub fixture_incarnation_names: BTreeMap<String, String>,
-}
-
 impl EpochCoordinator {
     #[cfg(test)]
     fn test_observe_ctx(&self, budget: Duration) -> crate::exec_core::ExecCtx {
@@ -1400,11 +1380,26 @@ impl EpochCoordinator {
         )
     }
 
-    /// Captures immutable per-Epoch worker handles for Image, Storage, and Transfer workers (D2).
-    pub(crate) fn worker_env(&self) -> WorkerEnv {
-        #[cfg(test)]
-        let fixture_incarnation_names = self
-            .incarnation_bindings()
+    /// Narrow port getters for root and workers (U10 Ruling 7: no facility bundle crosses a group).
+    pub(crate) fn image_store_handle(&self) -> ImageStore {
+        self.image_store.clone()
+    }
+
+    pub(crate) fn image_backend_handle(&self) -> Arc<DockerImageBackend> {
+        Arc::new(self.image_backend.clone())
+    }
+
+    pub(crate) fn epoch_root(&self) -> &Path {
+        &self.epoch_root
+    }
+
+    pub(crate) fn epoch_cancel_token(&self) -> crate::exec_core::EpochCancelToken {
+        self.monitor.member_failure_signal.epoch_cancel_token()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_incarnation_names(&self) -> BTreeMap<String, String> {
+        self.incarnation_bindings()
             .map(|bindings| {
                 bindings
                     .admitted_slots
@@ -1416,23 +1411,7 @@ impl EpochCoordinator {
                     })
                     .collect()
             })
-            .unwrap_or_default();
-        WorkerEnv {
-            physical_epoch: self.physical_epoch.clone(),
-            client: self.client.clone(),
-            image_store: self.image_store.clone(),
-            image_backend: Arc::new(self.image_backend.clone()),
-            persistent_volumes: self.persistent_volumes.clone(),
-            docker_socket: self.image_backend.docker_socket().to_path_buf(),
-            epoch_root: self.epoch_root.clone(),
-            run_root: self.run_root.clone(),
-            file_staging_root: self.file_staging_root.clone(),
-            collection_scan_root: self.collection_scan_root().to_path_buf(),
-            startup_context: self.startup_context.clone(),
-            epoch_cancel: self.monitor.member_failure_signal.epoch_cancel_token(),
-            #[cfg(test)]
-            fixture_incarnation_names,
-        }
+            .unwrap_or_default()
     }
 
     /// Narrow port getters used by `workers::sandbox_worker` to build `SandboxWorkerDeps`

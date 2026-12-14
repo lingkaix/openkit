@@ -42,6 +42,10 @@ pub(crate) struct StopContainers {
 
 impl StopContainers {
     /// Mints a verified `ExactStopProof` after exact physical absence and writer detachment (U3 / U10 R5).
+    ///
+    /// Decides once inside the `stop_verifier` inner ring: refuses cross-Epoch requests,
+    /// non-detached/attached writers, missing or mismatched `attachmentGeneration`,
+    /// mismatched `storageRef`/`scopeDigest`/`layoutDigest`, and unexpected observation keys.
     pub(crate) fn mint_exact_stop_proof(
         spec: &crate::contract::HostSandboxObjectSpec,
         observing_physical_epoch: &str,
@@ -50,6 +54,45 @@ impl StopContainers {
     ) -> Result<crate::exec_core::ExactStopProof, &'static str> {
         if spec.origin_physical_epoch != observing_physical_epoch {
             return Err("cross_epoch_exact_stop_refused");
+        }
+        let Some(obs) = writer_observation.as_object() else {
+            return Err("exact_stop_writer_observation_invalid");
+        };
+        const ALLOWED_WRITER_KEYS: [&str; 5] = [
+            "state",
+            "storageRef",
+            "scopeDigest",
+            "attachmentGeneration",
+            "layoutDigest",
+        ];
+        if obs
+            .keys()
+            .any(|key| !ALLOWED_WRITER_KEYS.contains(&key.as_str()))
+        {
+            return Err("exact_stop_writer_observation_unexpected_key");
+        }
+        if obs.get("state").and_then(serde_json::Value::as_str) != Some("detached") {
+            return Err("exact_stop_writer_not_detached");
+        }
+        if obs.get("storageRef").and_then(serde_json::Value::as_str)
+            != Some(spec.storage.storage_ref.as_str())
+        {
+            return Err("exact_stop_storage_ref_mismatch");
+        }
+        if obs.get("scopeDigest").and_then(serde_json::Value::as_str)
+            != Some(spec.storage.scope_digest.as_str())
+        {
+            return Err("exact_stop_scope_digest_mismatch");
+        }
+        if obs.get("attachmentGeneration").and_then(serde_json::Value::as_u64)
+            != Some(spec.storage.attachment_generation)
+        {
+            return Err("exact_stop_attachment_generation_missing_or_mismatch");
+        }
+        if let Some(layout) = obs.get("layoutDigest")
+            && layout.as_str() != Some(spec.storage.layout_digest.as_str())
+        {
+            return Err("exact_stop_layout_digest_mismatch");
         }
         let proof = crate::contract::HostObjectAbsenceProof::ExactStop {
             incarnation_id: spec.incarnation_id.clone(),

@@ -2420,7 +2420,7 @@ mod tests {
         );
         let (runtime, mut exit_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
-            runtime.spawn(grant, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 run_transfer_import_attempt(deps, g, l, h)
             }),
             SpawnOutcome::Registered { .. }
@@ -2477,7 +2477,7 @@ mod tests {
         );
         let (runtime, mut exit_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
-            runtime.spawn(grant, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 run_transfer_export_attempt(deps, g, l, h)
             }),
             SpawnOutcome::Registered { .. }
@@ -2523,7 +2523,7 @@ mod tests {
             Some(test_sandbox_facts(inc_id)),
         );
         assert!(matches!(
-            runtime.spawn(grant_nr, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant_nr, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 run_transfer_export_attempt(deps_nr, g, l, h)
             }),
             SpawnOutcome::Registered { .. }

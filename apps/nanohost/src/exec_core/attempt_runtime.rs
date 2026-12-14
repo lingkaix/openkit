@@ -116,8 +116,7 @@ impl AttemptGrant {
 /// Complete set of admission-bound loans matched once at T04 against full identity (U4 / U10 R4).
 ///
 /// Carries only lightweight custody handles (`StandingCustodyHandle`); heavy I/O handles
-/// stay in `epoch_runtime::StandingResourceVault`.
-#[derive(Default)]
+/// stay in `epoch_runtime::StandingResourceVault`. Rights type: no `Clone`/`Copy`/`Default`.
 pub(crate) struct AttemptLoans {
     pub sandbox_id: Option<String>,
     pub carrier: Option<StandingCustodyHandle>,
@@ -125,6 +124,20 @@ pub(crate) struct AttemptLoans {
     pub static_provider_bindings: Vec<StaticProviderBinding>,
     pub provider_secret_views: Vec<RevocableView>,
     pub has_live_sandbox_named: bool,
+}
+
+impl AttemptLoans {
+    /// Internal empty loan set constructed solely inside `exec_core` (U4).
+    pub(super) fn empty() -> Self {
+        Self {
+            sandbox_id: None,
+            carrier: None,
+            bridge: None,
+            static_provider_bindings: Vec::new(),
+            provider_secret_views: Vec::new(),
+            has_live_sandbox_named: false,
+        }
+    }
 }
 
 /// Handles and late physical evidence returned by an attempt on exit (Delta 1 D2, D7, O2).
@@ -1691,7 +1704,7 @@ mod tests {
         let grant = test_grant(2, "img-panic");
         let key = grant.key.clone();
 
-        let outcome = runtime.spawn(grant, AttemptLoans::default(), |_grant, _loans, _handle| async {
+        let outcome = runtime.spawn(grant, AttemptLoans::empty(), |_grant, _loans, _handle| async {
             panic!("simulated worker panic");
         });
         assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
@@ -1717,7 +1730,7 @@ mod tests {
             sandbox_id: Some("sbx-loan".to_owned()),
             carrier: None,
             bridge: None,
-            ..AttemptLoans::default()
+            ..AttemptLoans::empty()
         };
         let outcome = runtime.spawn(test_grant(3, "sbx-loan"), loans, |_g, _l, _h| async {
             AttemptWorkResult::simple(
@@ -1753,7 +1766,7 @@ mod tests {
             let mut rx = release_rx.clone();
             let outcome = runtime.spawn(
                 test_grant(idx, &format!("blocker-{idx}")),
-                AttemptLoans::default(),
+                AttemptLoans::empty(),
                 move |_g, _l, _h| async move {
                     let _ = rx.wait_for(|v| *v).await;
                     AttemptWorkResult::simple(
@@ -1768,7 +1781,7 @@ mod tests {
         // 3rd attempt occupies the last exec lane, schedules cleanup on isolated lane, and drops its returned ticket.
         let outcome = runtime.spawn(
             test_grant(3, "cleaner"),
-            AttemptLoans::default(),
+            AttemptLoans::empty(),
             move |_g, _l, handle| async move {
                 let ticket = handle.cleanup(stage).expect("schedule cleanup stage");
                 // Dropping the returned observer ticket must NOT wedge exit or fire a panic ReapSignal!
@@ -1802,7 +1815,7 @@ mod tests {
         let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
         let (_tx2, rx2) = tokio::sync::oneshot::channel::<()>();
         assert!(matches!(
-            runtime.spawn(test_grant(10, "a1"), AttemptLoans::default(), move |_g, _l, _h| async move {
+            runtime.spawn(test_grant(10, "a1"), AttemptLoans::empty(), move |_g, _l, _h| async move {
                 let _ = rx1.await;
                 AttemptWorkResult::simple(
                     ExecutorOutcome::Succeeded { result: json!({}) },
@@ -1812,7 +1825,7 @@ mod tests {
             SpawnOutcome::Registered { .. }
         ));
         assert!(matches!(
-            runtime.spawn(test_grant(11, "a2"), AttemptLoans::default(), move |_g, _l, _h| async move {
+            runtime.spawn(test_grant(11, "a2"), AttemptLoans::empty(), move |_g, _l, _h| async move {
                 let _ = rx2.await;
                 AttemptWorkResult::simple(
                     ExecutorOutcome::Succeeded { result: json!({}) },
@@ -1823,7 +1836,7 @@ mod tests {
         ));
         // Both lanes are occupied now.
         assert!(matches!(
-            runtime.spawn(test_grant(12, "a3"), AttemptLoans::default(), |_g, _l, _h| async {
+            runtime.spawn(test_grant(12, "a3"), AttemptLoans::empty(), |_g, _l, _h| async {
                 AttemptWorkResult::simple(
                     ExecutorOutcome::Succeeded { result: json!({}) },
                     AttemptResidue::None,
@@ -1835,7 +1848,7 @@ mod tests {
         let _ = tx1.send(());
         let notice = done_rx.recv().await.expect("a1 exit notice");
         assert_eq!(notice.key().object_id, "a1");
-        let respawn = runtime.spawn(test_grant(13, "a4"), AttemptLoans::default(), |_g, _l, _h| async {
+        let respawn = runtime.spawn(test_grant(13, "a4"), AttemptLoans::empty(), |_g, _l, _h| async {
             AttemptWorkResult::simple(
                 ExecutorOutcome::Succeeded { result: json!({}) },
                 AttemptResidue::None,
@@ -1855,7 +1868,7 @@ mod tests {
         let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<libc::pid_t>();
         let outcome = runtime.spawn(
             test_grant(20, "panic-with-child"),
-            AttemptLoans::default(),
+            AttemptLoans::empty(),
             move |_g, _l, handle| async move {
                 let child = std::process::Command::new("/bin/sleep")
                     .arg("30")
@@ -1891,7 +1904,7 @@ mod tests {
         let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(1, 1));
         let outcome = runtime.spawn(
             test_grant(21, "sbx-standing"),
-            AttemptLoans::default(),
+            AttemptLoans::empty(),
             |_g, _l, handle| async move {
                 handle
                     .adopt_standing(StandingServiceRecord {
@@ -1929,7 +1942,7 @@ mod tests {
         let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(1, 1));
         let outcome = runtime.spawn(
             test_grant(30, "blocking-ok"),
-            AttemptLoans::default(),
+            AttemptLoans::empty(),
             |_g, _l, handle| async move {
                 let value = handle
                     .run_blocking("compute", || 42usize)
@@ -1954,7 +1967,7 @@ mod tests {
         let (runtime2, mut done_rx2, mut reaper_rx2) = AttemptRuntime::new(LaneConfig::new(1, 1));
         let grant2 = test_grant(31, "blocking-panic");
         let key2 = grant2.key.clone();
-        let outcome2 = runtime2.spawn(grant2, AttemptLoans::default(), |_g, _l, handle| async move {
+        let outcome2 = runtime2.spawn(grant2, AttemptLoans::empty(), |_g, _l, handle| async move {
             let res: Result<(), String> = handle
                 .run_blocking("boom", || panic!("simulated blocking child panic"))
                 .await;
@@ -1989,7 +2002,7 @@ mod tests {
         let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
         let outcome = runtime.spawn(
             test_grant(32, "sbx-standing-spawn"),
-            AttemptLoans::default(),
+            AttemptLoans::empty(),
             move |_g, _l, handle| async move {
                 let join = handle
                     .spawn_standing_service(

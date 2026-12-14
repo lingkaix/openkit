@@ -5040,7 +5040,7 @@ pub(crate) mod tests {
             5_000,
         );
         assert!(matches!(
-            runtime.spawn(grant, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 run_storage_inspect_attempt(deps, g, l, h)
             }),
             SpawnOutcome::Registered { .. }
@@ -5071,7 +5071,7 @@ pub(crate) mod tests {
             5_000,
         );
         assert!(matches!(
-            runtime.spawn(grant_missing, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant_missing, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 run_storage_inspect_attempt(deps_missing, g, l, h)
             }),
             SpawnOutcome::Registered { .. }
@@ -5120,7 +5120,7 @@ pub(crate) mod tests {
             incarnation_by_sandbox_name: BTreeMap::new(),
         };
         assert!(matches!(
-            runtime.spawn(grant_cancel, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant_cancel, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 run_storage_purge_attempt(deps_cancel, g, l, h)
             }),
             SpawnOutcome::Registered { .. }
@@ -5153,7 +5153,7 @@ pub(crate) mod tests {
             incarnation_by_sandbox_name: BTreeMap::new(),
         };
         assert!(matches!(
-            runtime.spawn(grant_ok, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant_ok, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 run_storage_purge_attempt(deps_ok, g, l, h)
             }),
             SpawnOutcome::Registered { .. }

@@ -4168,7 +4168,7 @@ mod tests {
         };
         let (runtime, mut exit_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
-            runtime.spawn(grant, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 run_transfer_collect_attempt(deps, g, l, h)
             }),
             SpawnOutcome::Registered { .. }
@@ -4212,7 +4212,7 @@ mod tests {
             candidate_uploader: None,
         };
         assert!(matches!(
-            runtime.spawn(grant2, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant2, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 run_transfer_collect_attempt(deps2, g, l, h)
             }),
             SpawnOutcome::Registered { .. }
