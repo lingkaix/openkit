@@ -4,6 +4,7 @@ import {
   ControlProductPreconditionError,
 } from './control-product-writer.js';
 import {
+  createCommandDecisionCell,
   type DecisionCellRef,
   readDecisionWord,
   type StageCommitOutcome,
@@ -38,9 +39,10 @@ export class VaultTenantStagePreCommitAbortError extends Error {
   }
 }
 
-/** Synchronous worker-scoped multi-stage context bound to `core.sqlite` while a Vault command executes (D1-W4, A6). */
+/** Synchronous worker-scoped multi-stage context bound to `core.sqlite` while a Vault command executes (D1-W4, A6, A19). */
 export interface ActiveVaultTenantStageContext {
   readonly cell: DecisionCellRef;
+  readonly outerCell?: DecisionCellRef | undefined;
   readonly deadline: AbsoluteMonotonicDeadline;
   readonly originalKey: CoreWriteOriginalKey;
   readonly stages: StageCommitOutcome[];
@@ -86,14 +88,37 @@ export function writeVaultHome<T>(
   if (!isScopeAdmitted(core.dataRoot, origin.scope, origin.id))
     throw new ControlProductPreconditionError();
   const stageContext = activeTenantStageContexts.get(core.sqlite);
-  const alreadyCommittedEarlierTenantStage =
-    stageContext !== undefined && readDecisionWord(stageContext.cell).state === 'COMMITTED';
-  if (stageContext && !alreadyCommittedEarlierTenantStage) {
-    const preWord = readDecisionWord(stageContext.cell);
-    if (preWord.generation !== stageContext.cell.generation || preWord.state === 'REVOKED') {
-      if (preWord.generation === stageContext.cell.generation && preWord.state === 'REVOKED') {
-        sealDecisionFinal(stageContext.cell, 'REVOKED', 'NOT_COMMITTED');
-      }
+  // Class 3 / A19: Every tenant commit point gets its OWN decision cell and independent clock/revoke checks.
+  // Never reuse an earlier COMMITTED tenant cell to skip expiry or revocation on a second transaction.
+  const hasPriorTenantCommit =
+    stageContext !== undefined &&
+    (readDecisionWord(stageContext.cell).state === 'COMMITTED' ||
+      stageContext.stages.some(
+        (stage) => stage.stage === 'vault-tenant-sql' && stage.disposition === 'committed'
+      ));
+  const txCell =
+    stageContext === undefined
+      ? undefined
+      : hasPriorTenantCommit
+        ? createCommandDecisionCell()
+        : stageContext.cell;
+  const isCommandRevoked = (): boolean => {
+    if (!stageContext || !txCell) return false;
+    const txWord = readDecisionWord(txCell);
+    if (txWord.generation !== txCell.generation || txWord.state === 'REVOKED') return true;
+    if (stageContext.outerCell) {
+      const outerWord = readDecisionWord(stageContext.outerCell);
+      if (
+        outerWord.generation !== stageContext.outerCell.generation ||
+        outerWord.state === 'REVOKED'
+      )
+        return true;
+    }
+    return false;
+  };
+  if (stageContext && txCell) {
+    if (isCommandRevoked()) {
+      finalizeTenantCellNotCommitted(txCell);
       stageContext.stages.push({
         stage: 'vault-tenant-sql',
         disposition: 'proved-not-committed',
@@ -105,7 +130,7 @@ export function writeVaultHome<T>(
       );
     }
     if (!hasRemainingTime(stageContext.deadline)) {
-      finalizeTenantCellNotCommitted(stageContext.cell);
+      finalizeTenantCellNotCommitted(txCell);
       stageContext.stages.push({
         stage: 'vault-tenant-sql',
         disposition: 'proved-not-committed',
@@ -124,14 +149,14 @@ export function writeVaultHome<T>(
   const sqlite = user?.sqlite ?? openWorkspaceGenerationSqliteForWorker(path, { readonly: false });
   try {
     if (user && !present) applyScopedMigrations(user);
-    if (!stageContext) {
+    if (!stageContext || !txCell) {
       const result = sqlite.transaction(() => write(sqlite)).immediate();
       return result;
     }
-    const { cell, deadline, originalKey } = stageContext;
+    const { deadline, originalKey } = stageContext;
     const remainingMs = clampRemainingMs(deadline, 1_000);
-    if (!alreadyCommittedEarlierTenantStage && !hasRemainingTime(deadline)) {
-      finalizeTenantCellNotCommitted(cell);
+    if (!hasRemainingTime(deadline)) {
+      finalizeTenantCellNotCommitted(txCell);
       stageContext.stages.push({
         stage: 'vault-tenant-sql',
         disposition: 'proved-not-committed',
@@ -143,84 +168,88 @@ export function writeVaultHome<T>(
       );
     }
     const previousBusy = sqlite.pragma('busy_timeout', { simple: true });
-    let decided = alreadyCommittedEarlierTenantStage;
+    let decided = false;
     let committing = false;
     try {
       sqlite.pragma(`busy_timeout = ${Math.floor(remainingMs)}`);
       sqlite.exec('BEGIN IMMEDIATE');
-      if (!alreadyCommittedEarlierTenantStage) {
-        const afterLockWord = readDecisionWord(cell);
-        if (afterLockWord.generation !== cell.generation || afterLockWord.state === 'REVOKED') {
-          sqlite.exec('ROLLBACK');
-          if (afterLockWord.generation === cell.generation && afterLockWord.state === 'REVOKED') {
-            sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');
-          }
-          stageContext.stages.push({
-            stage: 'vault-tenant-sql',
-            disposition: 'proved-not-committed',
-            originalKey,
-          });
-          throw new VaultTenantStagePreCommitAbortError(
-            'revoked',
-            'Vault tenant stage was revoked before tenant handler ran.'
-          );
-        }
-        if (!hasRemainingTime(deadline)) {
-          sqlite.exec('ROLLBACK');
-          finalizeTenantCellNotCommitted(cell);
-          stageContext.stages.push({
-            stage: 'vault-tenant-sql',
-            disposition: 'proved-not-committed',
-            originalKey,
-          });
-          throw new VaultTenantStagePreCommitAbortError(
-            'expired',
-            'Vault tenant stage deadline expired after tenant lock acquisition.'
-          );
-        }
+      if (isCommandRevoked()) {
+        sqlite.exec('ROLLBACK');
+        finalizeTenantCellNotCommitted(txCell);
+        stageContext.stages.push({
+          stage: 'vault-tenant-sql',
+          disposition: 'proved-not-committed',
+          originalKey,
+        });
+        throw new VaultTenantStagePreCommitAbortError(
+          'revoked',
+          'Vault tenant stage was revoked before tenant handler ran.'
+        );
+      }
+      if (!hasRemainingTime(deadline)) {
+        sqlite.exec('ROLLBACK');
+        finalizeTenantCellNotCommitted(txCell);
+        stageContext.stages.push({
+          stage: 'vault-tenant-sql',
+          disposition: 'proved-not-committed',
+          originalKey,
+        });
+        throw new VaultTenantStagePreCommitAbortError(
+          'expired',
+          'Vault tenant stage deadline expired after tenant lock acquisition.'
+        );
       }
       const result = write(sqlite);
-      if (!alreadyCommittedEarlierTenantStage) {
-        // Close the revoke window BEFORE the first irrevocable tenant COMMIT (D1-W4, A6).
-        const decision = tryWorkerDecide(cell);
-        if (!decision.won) {
-          sqlite.exec('ROLLBACK');
-          if (
-            decision.observed.generation === cell.generation &&
-            decision.observed.state === 'REVOKED'
-          ) {
-            sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');
-          }
-          stageContext.stages.push({
-            stage: 'vault-tenant-sql',
-            disposition: 'proved-not-committed',
-            originalKey,
-          });
-          throw new VaultTenantStagePreCommitAbortError(
-            'revoked',
-            'Vault tenant stage was revoked immediately before tenant COMMIT.'
-          );
+      // Close the revoke window BEFORE EVERY irrevocable tenant COMMIT (D1-W4, A6, A19).
+      if (isCommandRevoked()) {
+        sqlite.exec('ROLLBACK');
+        finalizeTenantCellNotCommitted(txCell);
+        stageContext.stages.push({
+          stage: 'vault-tenant-sql',
+          disposition: 'proved-not-committed',
+          originalKey,
+        });
+        throw new VaultTenantStagePreCommitAbortError(
+          'revoked',
+          'Vault tenant stage was revoked immediately before tenant COMMIT.'
+        );
+      }
+      const decision = tryWorkerDecide(txCell);
+      if (!decision.won) {
+        sqlite.exec('ROLLBACK');
+        if (
+          decision.observed.generation === txCell.generation &&
+          decision.observed.state === 'REVOKED'
+        ) {
+          sealDecisionFinal(txCell, 'REVOKED', 'NOT_COMMITTED');
         }
-        decided = true;
-        if (!hasRemainingTime(deadline)) {
-          sqlite.exec('ROLLBACK');
-          sealDecisionFinal(cell, 'DECIDING', 'NOT_COMMITTED');
-          stageContext.stages.push({
-            stage: 'vault-tenant-sql',
-            disposition: 'proved-not-committed',
-            originalKey,
-          });
-          throw new VaultTenantStagePreCommitAbortError(
-            'expired',
-            'Vault tenant stage deadline expired immediately before tenant COMMIT.'
-          );
-        }
+        stageContext.stages.push({
+          stage: 'vault-tenant-sql',
+          disposition: 'proved-not-committed',
+          originalKey,
+        });
+        throw new VaultTenantStagePreCommitAbortError(
+          'revoked',
+          'Vault tenant stage was revoked immediately before tenant COMMIT.'
+        );
+      }
+      decided = true;
+      if (!hasRemainingTime(deadline)) {
+        sqlite.exec('ROLLBACK');
+        sealDecisionFinal(txCell, 'DECIDING', 'NOT_COMMITTED');
+        stageContext.stages.push({
+          stage: 'vault-tenant-sql',
+          disposition: 'proved-not-committed',
+          originalKey,
+        });
+        throw new VaultTenantStagePreCommitAbortError(
+          'expired',
+          'Vault tenant stage deadline expired immediately before tenant COMMIT.'
+        );
       }
       committing = true;
       sqlite.exec('COMMIT');
-      if (!alreadyCommittedEarlierTenantStage) {
-        sealDecisionFinal(cell, 'DECIDING', 'COMMITTED');
-      }
+      sealDecisionFinal(txCell, 'DECIDING', 'COMMITTED');
       stageContext.stages.push({
         stage: 'vault-tenant-sql',
         disposition: 'committed',
@@ -241,22 +270,16 @@ export function writeVaultHome<T>(
           rolledBack = false;
         }
       }
-      if (decided && !alreadyCommittedEarlierTenantStage) {
-        sealDecisionFinal(cell, 'DECIDING', rolledBack ? 'NOT_COMMITTED' : 'UNKNOWN');
+      if (decided) {
+        sealDecisionFinal(txCell, 'DECIDING', rolledBack ? 'NOT_COMMITTED' : 'UNKNOWN');
         stageContext.stages.push({
           stage: 'vault-tenant-sql',
           disposition: rolledBack ? 'proved-not-committed' : 'unknown',
           originalKey,
         });
-      } else if (alreadyCommittedEarlierTenantStage) {
-        stageContext.stages.push({
-          stage: 'vault-tenant-sql',
-          disposition: 'unknown',
-          originalKey,
-        });
       } else {
         if (rolledBack) {
-          finalizeTenantCellNotCommitted(cell);
+          finalizeTenantCellNotCommitted(txCell);
         }
         stageContext.stages.push({
           stage: 'vault-tenant-sql',

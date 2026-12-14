@@ -28,6 +28,7 @@ import type {
 import type {
   AsyncReadResult,
   BoundedSnapshotReadRequest,
+  CaptureGateReadRequest,
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
 } from './core-write-reads.js';
@@ -55,12 +56,13 @@ import {
   nowMonotonicMs,
 } from './core-write-time.js';
 
-/** Product readback delegate invoked by C1 after a host's real worker exit + reattach (W8, 01:15Z SUP-ANSWER). */
+/** Product readback delegate invoked by C1 off Main via the bounded read worker (W8, A5, A6, A21, 01:15Z SUP-ANSWER). */
 export type ProductReadbackRouteExecutor = (input: {
   readonly databaseKey: string;
   readonly originalKey: CoreWriteOriginalKey;
   readonly inputDigest: string;
   readonly originalCommand: FrozenCoreWriteCommand | null;
+  readonly expectedProductDigest?: string | undefined;
   readonly workerRealExitObserved: boolean;
 }) => Promise<CoreWriteReadbackEvidence>;
 
@@ -97,91 +99,6 @@ function extractAdmissionSpecFromFrozen(command: FrozenCoreWriteCommand | null):
   return obj?.spec;
 }
 
-/**
- * Default read-only Core SQLite product readback for `host-desired-object` per `01:15Z SUP-ANSWER` (X6).
- * C2b may override this via `setProductReadbackExecutor`; C1 never compares `frozen.inputDigest` to `spec_digest`,
- * instead recomputing the write-time canonical `sha256CanonicalJson(spec)` from the retained frozen command.
- */
-function readCoreHostDesiredObjectEvidence(input: {
-  readonly databaseKey: string;
-  readonly originalKey: CoreWriteOriginalKey;
-  readonly inputDigest: string;
-  readonly originalCommand: FrozenCoreWriteCommand | null;
-  readonly workerRealExitObserved: boolean;
-}): CoreWriteReadbackEvidence {
-  if (!input.databaseKey.startsWith('core:')) {
-    return {
-      kind: 'still-unknown',
-      originalKey: input.originalKey,
-      reason: 'incomplete-history',
-    };
-  }
-  const dbPath = input.databaseKey.slice('core:'.length);
-  let db: Database.Database | undefined;
-  try {
-    db = new Database(dbPath, { readonly: true, fileMustExist: true });
-    const row = db
-      .prepare(
-        'SELECT spec_digest AS specDigest, desired_revision AS desiredRevision FROM host_desired_objects WHERE target_id = ? AND object_id = ?'
-      )
-      .get(input.originalKey.scope, input.originalKey.key) as
-      | { specDigest: string; desiredRevision: number }
-      | undefined;
-    if (row) {
-      const spec = extractAdmissionSpecFromFrozen(input.originalCommand);
-      if (spec !== undefined) {
-        const expectedDigest = sha256CanonicalJson(spec);
-        if (row.specDigest !== expectedDigest) {
-          return {
-            kind: 'input-conflict',
-            originalKey: input.originalKey,
-            expectedDigest,
-            observedDigest: row.specDigest,
-          };
-        }
-      }
-      return {
-        kind: 'committed',
-        originalKey: input.originalKey,
-        inputDigest: input.inputDigest,
-        revision: row.desiredRevision,
-        historyComplete: true,
-        stages: [
-          {
-            stage: 'outer-core-sql',
-            disposition: 'committed',
-            originalKey: input.originalKey,
-          },
-        ],
-      };
-    }
-    const revRow = db
-      .prepare('SELECT revision FROM host_desired_revisions WHERE target_id = ?')
-      .get(input.originalKey.scope) as { revision: number } | undefined;
-    if (!input.workerRealExitObserved || (revRow !== undefined && revRow.revision > 0)) {
-      return {
-        kind: 'still-unknown',
-        originalKey: input.originalKey,
-        reason: 'incomplete-history',
-      };
-    }
-    return {
-      kind: 'proved-not-committed',
-      originalKey: input.originalKey,
-      inputDigest: input.inputDigest,
-      historyComplete: true,
-    };
-  } catch {
-    return {
-      kind: 'still-unknown',
-      originalKey: input.originalKey,
-      reason: 'incomplete-history',
-    };
-  } finally {
-    db?.close();
-  }
-}
-
 function ackIdentityKey(ack: CommandFinalAck): string {
   return `${ack.hostIncarnation}\0${ack.commandId}\0${ack.operation}\0${ack.originalKey.kind}\0${ack.originalKey.scope}\0${ack.originalKey.key}`;
 }
@@ -200,6 +117,16 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   private readonly settledLateAcks = new Set<string>();
   private readonly retainedCommands = new Map<string, FrozenCoreWriteCommand>();
   private readonly retainedCommandsByDigest = new Map<string, FrozenCoreWriteCommand>();
+  private readonly retainedDigestsByKey = new Map<string, Set<string>>();
+  /** Bounded string-only metadata for settled commands (zero command payload retention; cleared on close — A5, A18). */
+  private readonly settledMetadataByKey = new Map<
+    string,
+    {
+      readonly databaseKey: string;
+      readonly inputDigest: string;
+      readonly expectedProductDigest?: string | undefined;
+    }
+  >();
   private productReadbackExecutor: ProductReadbackRouteExecutor | undefined;
 
   constructor(private readonly hooks: C1HostReconciliationHooks) {
@@ -213,19 +140,75 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
 
   /** Retains the original frozen command so C1 can route it to C2b product readback on W8 loss (01:15Z SUP-ANSWER). */
   retainFrozenCommand(command: FrozenCoreWriteCommand): void {
-    this.retainedCommands.set(
-      originalKeySignature(command.databaseKey, command.originalKey),
-      command
+    const keySig = originalKeySignature(command.databaseKey, command.originalKey);
+    const digestSig = originalKeyDigestSignature(
+      command.databaseKey,
+      command.originalKey,
+      command.inputDigest
     );
-    this.retainedCommandsByDigest.set(
-      originalKeyDigestSignature(command.databaseKey, command.originalKey, command.inputDigest),
-      command
-    );
+    this.retainedCommands.set(keySig, command);
+    this.retainedCommandsByDigest.set(digestSig, command);
+    let digests = this.retainedDigestsByKey.get(keySig);
+    if (!digests) {
+      digests = new Set();
+      this.retainedDigestsByKey.set(keySig, digests);
+    }
+    digests.add(digestSig);
   }
 
-  /** Releases retained command reference once settled and no longer unknown. */
-  releaseRetainedCommand(databaseKey: string, originalKey: CoreWriteOriginalKey): void {
-    this.retainedCommands.delete(originalKeySignature(databaseKey, originalKey));
+  /** Releases retained command payloads from EVERY index once settled and records bounded digest metadata (A5, A18). */
+  releaseRetainedCommand(
+    databaseKey: string,
+    originalKey: CoreWriteOriginalKey,
+    settled?: { readonly inputDigest: string; readonly committed: boolean }
+  ): void {
+    const keySig = originalKeySignature(databaseKey, originalKey);
+    const existing = this.retainedCommands.get(keySig);
+    if (settled?.committed && existing) {
+      const spec = extractAdmissionSpecFromFrozen(existing);
+      const expectedProductDigest = spec !== undefined ? sha256CanonicalJson(spec) : undefined;
+      this.settledMetadataByKey.set(keySig, {
+        databaseKey,
+        inputDigest: settled.inputDigest,
+        ...(expectedProductDigest !== undefined ? { expectedProductDigest } : {}),
+      });
+    }
+    this.retainedCommands.delete(keySig);
+    const digests = this.retainedDigestsByKey.get(keySig);
+    if (digests) {
+      for (const digestSig of digests) {
+        this.retainedCommandsByDigest.delete(digestSig);
+      }
+      this.retainedDigestsByKey.delete(keySig);
+    }
+  }
+
+  /** Releases all retained commands and bounded settled metadata owned by a closed database (A18). */
+  releaseDatabase(databaseKey: string): void {
+    const prefix = `${databaseKey}\0`;
+    for (const keySig of [...this.retainedCommands.keys()]) {
+      if (keySig.startsWith(prefix)) {
+        this.retainedCommands.delete(keySig);
+      }
+    }
+    for (const [keySig, digests] of [...this.retainedDigestsByKey.entries()]) {
+      if (keySig.startsWith(prefix)) {
+        for (const digestSig of digests) {
+          this.retainedCommandsByDigest.delete(digestSig);
+        }
+        this.retainedDigestsByKey.delete(keySig);
+      }
+    }
+    for (const digestSig of [...this.retainedCommandsByDigest.keys()]) {
+      if (digestSig.startsWith(prefix)) {
+        this.retainedCommandsByDigest.delete(digestSig);
+      }
+    }
+    for (const [keySig, meta] of [...this.settledMetadataByKey.entries()]) {
+      if (meta.databaseKey === databaseKey) {
+        this.settledMetadataByKey.delete(keySig);
+      }
+    }
   }
 
   /** Returns whether `hostIndex` is currently isolated and must reject new conflicting posts. */
@@ -312,25 +295,26 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
         };
       }
     }
-    const originalCommand =
-      this.retainedCommandsByDigest.get(
-        originalKeyDigestSignature(input.databaseKey, input.originalKey, input.inputDigest)
-      ) ??
-      this.retainedCommands.get(originalKeySignature(input.databaseKey, input.originalKey)) ??
-      null;
+    const keySig = originalKeySignature(input.databaseKey, input.originalKey);
+    const digestSig = originalKeyDigestSignature(
+      input.databaseKey,
+      input.originalKey,
+      input.inputDigest
+    );
+    // Class 2 / A5 + Class 4 / A6: Never fall back across different input digests; always execute readback off Main.
+    const exactCommand = this.retainedCommandsByDigest.get(digestSig) ?? null;
+    const settledMeta = this.settledMetadataByKey.get(keySig);
+    const spec = extractAdmissionSpecFromFrozen(exactCommand);
+    const expectedProductDigest =
+      spec !== undefined
+        ? sha256CanonicalJson(spec)
+        : settledMeta && settledMeta.inputDigest === input.inputDigest
+          ? settledMeta.expectedProductDigest
+          : undefined;
     const isolated = hostIndex !== undefined ? this.isolatedHosts.get(hostIndex) : undefined;
     const workerRealExitObserved =
-      isolated === undefined ? false : this.hooks.isHostExited(isolated.hostIncarnation);
+      isolated === undefined ? true : this.hooks.isHostExited(isolated.hostIncarnation);
     if (!this.productReadbackExecutor) {
-      if (input.originalKey.kind === 'host-desired-object') {
-        return readCoreHostDesiredObjectEvidence({
-          databaseKey: input.databaseKey,
-          originalKey: input.originalKey,
-          inputDigest: input.inputDigest,
-          originalCommand,
-          workerRealExitObserved,
-        });
-      }
       return {
         kind: 'still-unknown',
         originalKey: input.originalKey,
@@ -341,7 +325,8 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
       databaseKey: input.databaseKey,
       originalKey: input.originalKey,
       inputDigest: input.inputDigest,
-      originalCommand,
+      originalCommand: exactCommand,
+      ...(expectedProductDigest !== undefined ? { expectedProductDigest } : {}),
       workerRealExitObserved,
     });
     // W8: missing row cannot be `proved-not-committed` unless real worker exit was observed.
@@ -370,6 +355,8 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     this.settledLateAcks.clear();
     this.retainedCommands.clear();
     this.retainedCommandsByDigest.clear();
+    this.retainedDigestsByKey.clear();
+    this.settledMetadataByKey.clear();
   }
 }
 
@@ -380,8 +367,21 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
  */
 export class CoreWriteC1ConnectionRegistry {
   private readonly byConnection = new Map<string, Set<DecisionCellRef | MultiStageDecisionPlan>>();
+  private readonly revokedConnections = new Set<string>();
+
+  isRevoked(connectionId: string): boolean {
+    return this.revokedConnections.has(connectionId);
+  }
 
   register(connectionId: string, cell: DecisionCellRef | MultiStageDecisionPlan): () => void {
+    if (this.revokedConnections.has(connectionId)) {
+      if ('stages' in cell) {
+        tryMainRevokeStagePlan(cell);
+      } else {
+        tryMainRevoke(cell);
+      }
+      return () => {};
+    }
     let set = this.byConnection.get(connectionId);
     if (!set) {
       set = new Set();
@@ -400,6 +400,7 @@ export class CoreWriteC1ConnectionRegistry {
   }
 
   revoke(connectionId: string): number {
+    this.revokedConnections.add(connectionId);
     const set = this.byConnection.get(connectionId);
     if (!set || set.size === 0) return 0;
     let revokedCount = 0;
@@ -421,6 +422,7 @@ export class CoreWriteC1ConnectionRegistry {
 
   clear(): void {
     this.byConnection.clear();
+    this.revokedConnections.clear();
   }
 }
 
@@ -848,6 +850,60 @@ export class CoreWriteC1ReadWorkerClient {
     });
   }
 
+  private async ensureRegistered(
+    opening: {
+      readonly databaseKey: string;
+      readonly path: string;
+      readonly identity?: string | undefined;
+      readonly openingGeneration: OpeningGeneration;
+      readonly dataRoot?: string | undefined;
+    },
+    deadline: AbsoluteMonotonicDeadline,
+    signal?: AbortSignal
+  ): Promise<
+    | { readonly ok: true }
+    | {
+        readonly ok: false;
+        readonly result: AsyncReadResult<never>;
+      }
+  > {
+    if (this.registered.get(opening.databaseKey) === opening.openingGeneration) {
+      return { ok: true };
+    }
+    let identity = opening.identity;
+    if (!identity) {
+      const stat = lstatSync(opening.path, { bigint: true, throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) {
+        return {
+          ok: false,
+          result: {
+            state: 'unavailable',
+            kind: 'recovery-required',
+            reason: `Unable to verify physical file identity for ${opening.path}.`,
+          },
+        };
+      }
+      identity = `${stat.dev}:${stat.ino}`;
+    }
+    await this.sendRequest(
+      (id) => ({
+        kind: 'read-register-opening',
+        id,
+        opening: {
+          databaseKey: opening.databaseKey,
+          path: opening.path,
+          identity,
+          openingGeneration: opening.openingGeneration,
+          ...(opening.dataRoot ? { dataRoot: opening.dataRoot } : {}),
+        },
+      }),
+      deadline,
+      signal
+    );
+    this.registered.set(opening.databaseKey, opening.openingGeneration);
+    return { ok: true };
+  }
+
   async readSnapshot<QueryName extends CoreWriteReadQueryName>(
     opening: {
       readonly databaseKey: string;
@@ -860,36 +916,8 @@ export class CoreWriteC1ReadWorkerClient {
     signal?: AbortSignal
   ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>> {
     try {
-      if (this.registered.get(opening.databaseKey) !== opening.openingGeneration) {
-        let identity = opening.identity;
-        if (!identity) {
-          const stat = lstatSync(opening.path, { bigint: true, throwIfNoEntry: false });
-          if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) {
-            return {
-              state: 'unavailable',
-              kind: 'recovery-required',
-              reason: `Unable to verify physical file identity for ${opening.path}.`,
-            };
-          }
-          identity = `${stat.dev}:${stat.ino}`;
-        }
-        await this.sendRequest(
-          (id) => ({
-            kind: 'read-register-opening',
-            id,
-            opening: {
-              databaseKey: opening.databaseKey,
-              path: opening.path,
-              identity,
-              openingGeneration: opening.openingGeneration,
-              ...(opening.dataRoot ? { dataRoot: opening.dataRoot } : {}),
-            },
-          }),
-          request.deadline,
-          signal
-        );
-        this.registered.set(opening.databaseKey, opening.openingGeneration);
-      }
+      const reg = await this.ensureRegistered(opening, request.deadline, signal);
+      if (!reg.ok) return reg.result;
       const reply = await this.sendRequest(
         (id) => ({
           kind: 'read-snapshot',
@@ -919,6 +947,138 @@ export class CoreWriteC1ReadWorkerClient {
         kind: 'recovery-required',
         reason: error instanceof Error ? error.message : 'Bounded read worker failed.',
       };
+    }
+  }
+
+  /** Dispatches a bounded capture-gate read to the dedicated off-Main read worker (Class 4 / A15). */
+  async readCaptureGate(
+    opening: {
+      readonly databaseKey: string;
+      readonly path: string;
+      readonly identity?: string | undefined;
+      readonly openingGeneration: OpeningGeneration;
+      readonly dataRoot?: string | undefined;
+    },
+    request: CaptureGateReadRequest,
+    signal?: AbortSignal
+  ): Promise<AsyncReadResult<CoreWriteReadQueryMap['nanohost.capture-gate']['result']>> {
+    try {
+      const reg = await this.ensureRegistered(opening, request.deadline, signal);
+      if (!reg.ok) return reg.result;
+      const reply = await this.sendRequest(
+        (id) => ({
+          kind: 'read-capture-gate',
+          id,
+          request,
+        }),
+        request.deadline,
+        signal
+      );
+      if (reply.kind !== 'read-capture-gate-reply') {
+        return {
+          state: 'unavailable',
+          kind: 'reader-pool-exhausted',
+          reason: `Unexpected bounded read worker reply kind: ${reply.kind}.`,
+        };
+      }
+      return reply.result;
+    } catch (error) {
+      if (signal?.aborted) {
+        return {
+          state: 'unavailable',
+          kind: 'closing',
+          reason: 'Capture-gate read signal aborted.',
+        };
+      }
+      if (!hasRemainingTime(request.deadline, nowMonotonicMs())) {
+        return {
+          state: 'unavailable',
+          kind: 'busy-timeout',
+          reason: 'Capture-gate read deadline expired.',
+        };
+      }
+      return {
+        state: 'unavailable',
+        kind: 'recovery-required',
+        reason: error instanceof Error ? error.message : 'Bounded capture-gate read failed.',
+      };
+    }
+  }
+
+  /** Dispatches original-key product readback completely off Main (Class 2 + Class 4: A5, A6, A21). */
+  async readProductReadback(input: {
+    readonly databaseKey: string;
+    readonly fallbackPath?: string | undefined;
+    readonly originalKey: CoreWriteOriginalKey;
+    readonly inputDigest: string;
+    readonly frozenCommand?: unknown;
+    readonly expectedProductDigest?: string | undefined;
+    readonly writerRealEndObserved: boolean;
+    readonly deadline?: AbsoluteMonotonicDeadline | undefined;
+  }): Promise<CoreWriteReadbackEvidence> {
+    try {
+      const reply = await this.sendRequest(
+        (id) => ({
+          kind: 'read-product-readback',
+          id,
+          databaseKey: input.databaseKey,
+          ...(input.fallbackPath !== undefined ? { fallbackPath: input.fallbackPath } : {}),
+          originalKey: input.originalKey,
+          inputDigest: input.inputDigest,
+          ...(input.frozenCommand !== undefined ? { frozenCommand: input.frozenCommand } : {}),
+          ...(input.expectedProductDigest !== undefined
+            ? { expectedProductDigest: input.expectedProductDigest }
+            : {}),
+          writerRealEndObserved: input.writerRealEndObserved,
+        }),
+        input.deadline
+      );
+      if (reply.kind !== 'read-product-readback-reply') {
+        return {
+          kind: 'still-unknown',
+          originalKey: input.originalKey,
+          reason: 'incomplete-history',
+        };
+      }
+      return reply.evidence;
+    } catch {
+      return {
+        kind: 'still-unknown',
+        originalKey: input.originalKey,
+        reason: 'incomplete-history',
+      };
+    }
+  }
+
+  /** Marks an opening closing on the read worker, drains queued reads, and unregisters that generation (Class 6 / A11). */
+  async drainAndUnregisterOpening(
+    databaseKey: string,
+    openingGeneration: OpeningGeneration
+  ): Promise<void> {
+    if (!this.worker) {
+      if (this.registered.get(databaseKey) === openingGeneration) {
+        this.registered.delete(databaseKey);
+      }
+      return;
+    }
+    try {
+      await this.sendRequest((id) => ({
+        kind: 'read-drain',
+        id,
+        databaseKey,
+      }));
+      await this.sendRequest((id) => ({
+        kind: 'read-unregister-opening',
+        id,
+        databaseKey,
+        openingGeneration,
+      }));
+    } catch {
+      // Read worker exited or closed concurrently; registration is cleared below.
+    } finally {
+      if (this.registered.get(databaseKey) === openingGeneration) {
+        this.registered.delete(databaseKey);
+      }
     }
   }
 

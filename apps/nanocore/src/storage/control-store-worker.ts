@@ -518,7 +518,6 @@ import {
   prepareResolvedAgentSetup,
 } from './resolved-agent-setup-native.js';
 import {
-  applyRuntimePolicyPublication,
   applyRuntimePolicyPublicationWithDecision,
   createNativeRuntimePolicyPublication,
   type NativeRuntimePolicyPublication,
@@ -1117,9 +1116,58 @@ function invokeHostTenurePredicate<Family extends keyof HostTenurePredicateRegis
   });
 }
 
+/** Extracts the actual RuntimeTarget id addressed by the mutation payload itself (D1-W5, A12). */
+function extractActualTargetIdFromRequest(request: WriteRequest): string | undefined {
+  if (request.operation === 'core-journal') {
+    const input = request.input;
+    if (input.kind === 'host-desired-objects') {
+      return 'targetId' in input.mutation && typeof input.mutation.targetId === 'string'
+        ? input.mutation.targetId
+        : undefined;
+    }
+    if (input.kind === 'image-intent' || input.kind === 'sandbox-release-refusal') {
+      return input.target.targetId;
+    }
+    if (input.kind === 'idle-intent') {
+      return input.identity.runtimeTargetId;
+    }
+    if (
+      input.kind === 'containment-intent' &&
+      'targetId' in input &&
+      typeof input.targetId === 'string'
+    ) {
+      return input.targetId;
+    }
+    return undefined;
+  }
+  if (request.operation === 'nanohost-owner') {
+    const mutation = request.mutation;
+    if (mutation.kind === 'runtime-target') {
+      return 'targetId' in mutation.input.input ? mutation.input.input.targetId : undefined;
+    }
+    if (mutation.kind === 'harness-lifecycle') {
+      return 'runtimeTargetId' in mutation.input &&
+        typeof mutation.input.runtimeTargetId === 'string'
+        ? mutation.input.runtimeTargetId
+        : undefined;
+    }
+    if (
+      (mutation.kind === 'stage-invalidation' ||
+        mutation.kind === 'settle-invalidation' ||
+        mutation.kind === 'begin-retirement') &&
+      'targetId' in mutation.input &&
+      typeof mutation.input.targetId === 'string'
+    ) {
+      return mutation.input.targetId;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Invokes C2b's imported `HOST_TENURE_PREDICATE_REGISTRY` synchronously inside the transaction (W5, D1-W5, A11).
- * Fails closed if a `current-ready-and-connection` operation arrives without an expected tenure binding.
+ * Invokes C2b's imported `HOST_TENURE_PREDICATE_REGISTRY` synchronously inside the transaction (W5, D1-W5, A11, A12).
+ * Extracts the actual mutation target from the payload, verifies agreement with the frozen tenure binding and
+ * original key scope, and checks Ready facts for that exact target.
  */
 function enforceHostTenureInTx(
   owner: OwnedDatabase,
@@ -1137,7 +1185,29 @@ function enforceHostTenureInTx(
       `Host-authority operation ${family} requires an authenticated HostTenureBinding.`
     );
   }
-  const current = readHost0CurrentReadyFactsInTx(owner, sqlite, expected?.targetId);
+  const actualTargetId = extractActualTargetIdFromRequest(request);
+  if (actualTargetId !== undefined) {
+    if (expected !== null && expected.targetId !== actualTargetId) {
+      throw new HostTenureCheckRefusalError(
+        'tenure_mismatch',
+        `Host-authority mutation target (${actualTargetId}) disagrees with expected Host tenure (${expected.targetId}).`
+      );
+    }
+    if (
+      (request.v101.originalKey.kind === 'host-desired-object' ||
+        (request.operation === 'core-journal' &&
+          request.input.kind === 'host-desired-objects' &&
+          request.v101.originalKey.kind === 'revision')) &&
+      request.v101.originalKey.scope !== actualTargetId
+    ) {
+      throw new HostTenureCheckRefusalError(
+        'tenure_mismatch',
+        `Host-authority original key scope (${request.v101.originalKey.scope}) disagrees with mutation target (${actualTargetId}).`
+      );
+    }
+  }
+  const lookupTargetId = actualTargetId ?? expected?.targetId;
+  const current = readHost0CurrentReadyFactsInTx(owner, sqlite, lookupTargetId);
   const verdict = invokeHostTenurePredicate(
     HOST_TENURE_PREDICATE_REGISTRY,
     family,
@@ -5823,6 +5893,7 @@ const transactionHandlers: {
             db.sqlite,
             {
               cell: stageCellFor(v101, 'vault-tenant-sql'),
+              outerCell: stageCellFor(v101, 'outer-core-sql'),
               deadline: v101.deadline,
               originalKey: v101.originalKey,
               stages: v101.stages,
@@ -6231,61 +6302,56 @@ function flush(owner: OwnedDatabase): void {
         throw new ControlProductPreconditionError();
       if (owner.scopeDb?.scope !== 'core' || !owner.runtimePolicy)
         throw new ControlProductPreconditionError();
-      if (request.v101) {
-        const v101 = request.v101;
-        const policyCell = stageCellFor(v101, 'policy-state');
-        const decided = applyRuntimePolicyPublicationWithDecision(
-          owner.runtimePolicy,
-          request.input,
-          {
-            cell: policyCell,
-            deadline: v101.deadline,
-            originalKey: v101.originalKey,
-          }
-        );
-        v101.stages.push(decided.stageOutcome);
-        if (!decided.ok) {
-          v101.decisionState = 'NOT_COMMITTED';
-          v101.productWritten = false;
-          v101.auditWritten = false;
-          v101.classifiedOutcome = buildCandidateClassifiedOutcome({
-            v101,
-            provedNotStarted: true,
-            reason: decided.reason,
-            auditWritten: false,
-          });
-          complete(owner, request, failure(request.id, 'precondition', 'not-committed'));
-          schedule(owner);
-          return;
+      if (!request.v101) {
+        complete(owner, request, failure(request.id, 'invalid-request', 'not-committed'));
+        schedule(owner);
+        return;
+      }
+      const v101 = request.v101;
+      const policyCell = stageCellFor(v101, 'policy-state');
+      const decided = applyRuntimePolicyPublicationWithDecision(
+        owner.runtimePolicy,
+        request.input,
+        {
+          cell: policyCell,
+          deadline: v101.deadline,
+          originalKey: v101.originalKey,
         }
-        v101.decisionState = decided.mutated ? 'COMMITTED' : 'NOT_COMMITTED';
-        v101.productWritten = decided.mutated;
+      );
+      v101.stages.push(decided.stageOutcome);
+      if (!decided.ok) {
+        v101.decisionState = 'NOT_COMMITTED';
+        v101.productWritten = false;
         v101.auditWritten = false;
-        outcome = {
-          version: CONTROL_WORKER_VERSION,
-          id: request.id,
-          status: 'ok',
-          operation: 'runtime-policy-publication',
-          result: decided.result,
-        };
-        if (decided.mutated) {
-          maybePauseSyncAtCutpoint('after-commit-before-reply', {
-            hostIncarnation: v101.hostIncarnation,
-            databaseKey: request.database,
-            commandId: request.id,
-            operation: request.operation,
-            originalKey: v101.originalKey,
-            decisionCell: policyCell,
-          });
-        }
-      } else {
-        outcome = {
-          version: CONTROL_WORKER_VERSION,
-          id: request.id,
-          status: 'ok',
-          operation: 'runtime-policy-publication',
-          result: applyRuntimePolicyPublication(owner.runtimePolicy, request.input),
-        };
+        v101.classifiedOutcome = buildCandidateClassifiedOutcome({
+          v101,
+          provedNotStarted: true,
+          reason: decided.reason,
+          auditWritten: false,
+        });
+        complete(owner, request, failure(request.id, 'precondition', 'not-committed'));
+        schedule(owner);
+        return;
+      }
+      v101.decisionState = decided.mutated ? 'COMMITTED' : 'NOT_COMMITTED';
+      v101.productWritten = decided.mutated;
+      v101.auditWritten = false;
+      outcome = {
+        version: CONTROL_WORKER_VERSION,
+        id: request.id,
+        status: 'ok',
+        operation: 'runtime-policy-publication',
+        result: decided.result,
+      };
+      if (decided.mutated) {
+        maybePauseSyncAtCutpoint('after-commit-before-reply', {
+          hostIncarnation: v101.hostIncarnation,
+          databaseKey: request.database,
+          commandId: request.id,
+          operation: request.operation,
+          originalKey: v101.originalKey,
+          decisionCell: policyCell,
+        });
       }
       if (!isControlWorkerReply(outcome)) throw new ControlProductPreconditionError();
     } catch (error) {
@@ -8467,6 +8533,18 @@ function receive(value: unknown, privateResultPort = false): void {
         throw new Error('Invalid database writer protocol.');
       }
       reply(failure(id, 'invalid-request'));
+      return;
+    }
+    // W12 / A16: Refuse any mutating operation outside the v101 decision protocol at the worker receiver.
+    if (
+      value.operation !== 'shutdown' &&
+      value.operation !== 'shutdown-readers' &&
+      value.operation !== 'open' &&
+      value.operation !== 'close' &&
+      value.operation !== 'checkpoint' &&
+      value.operation !== 'reclaim'
+    ) {
+      reply(failure(value.id, 'invalid-request', 'not-committed'));
       return;
     }
     incoming = value;

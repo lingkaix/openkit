@@ -68,7 +68,7 @@ export const HOST_AUTHORITY_OPERATION_DISCIPLINE = Object.freeze({
   'nanohost-owner.settle-invalidation': 'original-record-or-allocation',
   'nanohost-owner.begin-retirement': 'original-record-or-allocation',
   'nanohost-owner.harness-lifecycle': 'current-ready-and-connection',
-  'nanohost-owner.harness-turn-lifecycle': 'current-ready-and-connection',
+  'nanohost-owner.harness-turn-lifecycle': 'original-record-or-allocation',
   'nanohost-owner.harness-idle-sandbox': 'original-record-or-allocation',
   'nanohost-owner.worker-storage-binding': 'original-record-or-allocation',
   'nanohost-owner.worker-storage-purge': 'original-record-or-allocation',
