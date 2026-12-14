@@ -66,7 +66,6 @@ const ownerExports = new Map([
     [
       'ControlStorePublicationGuard',
       'CoreWriteCallOptions',
-      'CoreWriteSqlOutcome',
       'CoreWriteDatabaseHold',
       'CoreWriteEntry',
       'CoreWriteEntryOpening',
@@ -74,7 +73,25 @@ const ownerExports = new Map([
       'createCoreWriteEntry',
     ],
   ],
-  [types, ['ControlSqlStatement', 'ControlWorkerFailureCode', 'ControlPhysicalForecastFiles']],
+  [
+    types,
+    [
+      'ControlInitializationScope',
+      'ControlPhysicalForecastFiles',
+      'ControlProvenanceInput',
+      'ControlSqlResult',
+      'ControlSqlRow',
+      'ControlSqlStatement',
+      'ControlSqlValue',
+      'ControlWorkerDomainRefusal',
+      'ControlWorkerFailureCode',
+      'CoreWriteOpenCommand',
+      'CoreWriteOperationName',
+      'CoreWriteSqlOutcome',
+      'ServerOwnerDescriptor',
+      'UnscopedOpenFile',
+    ],
+  ],
   [receipt, ['lookupDecidingReceiptInTx']],
   [desired, ['applyNanoHostDesiredObjectsMutation']],
   [decide, ['decideDesiredObjectTransition']],
@@ -374,7 +391,7 @@ function check(input, mainModules = []) {
           ? literal(node.name.expression)
           : node.name.text;
         if (
-          /^(?:attemptId|requestId|commandId|wireEnvelope|envelope|protocolVersion|transferList|framing|decisionCell)$/i.test(
+          /^(?:id|attemptId|requestId|commandId|hostIncarnation|wireEnvelope|envelope|protocolVersion|transferList|framing|decisionCell)$/i.test(
             name
           )
         )
@@ -518,6 +535,7 @@ function examples() {
       'import "./storage/core-write-c2a-read-worker.js";',
       'import type { Read } from "./storage/core-write-c2a-read-worker.js";',
     ],
+    ['a', types, 'interface Wrapper { envelope: unknown }', 'interface Wrapper { value: unknown }'],
     ['a', client, 'export { request as leak };', 'const local = 1;'],
     [
       'a',
