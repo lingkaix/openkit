@@ -5,6 +5,8 @@
 mod live_inspection;
 mod resource_summary;
 mod telemetry;
+#[cfg(test)]
+mod fixtures;
 
 #[allow(unused_imports)]
 pub(crate) use live_inspection::{
@@ -28,6 +30,8 @@ pub(crate) use telemetry::{Observation, initialize, shutdown};
 #[cfg(test)]
 pub(crate) use telemetry::{extract, inject};
 
+#[cfg(test)]
+pub(crate) use fixtures::provider_for_endpoint;
 #[cfg(test)]
 pub(crate) use live_inspection::test_support;
 #[cfg(test)]
