@@ -12,7 +12,6 @@ import {
   AdministratorCleanupWorkspaceRegistryItemSchema,
 } from '@openkit/app-api-schemas';
 import { isEntityId, RequestIdSchema } from '@openkit/protocol';
-import Database from 'better-sqlite3';
 import { listServerAuditEvents } from './audit-events.js';
 import { requireCurrentDeploymentAdmin } from './auth/access-token-store.js';
 import type { Actor } from './auth/identity.js';
@@ -23,7 +22,7 @@ import {
 import { scopeAdmissionFailures } from './bootstrap/readiness.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
 import { type FamilyImplementations, publicOperationActor } from './operation-contract.js';
-import { OperationError } from './operation-error.js';
+import { isSqliteError, OperationError } from './operation-error.js';
 import { readRuntimeCleanupView } from './runtime/administrator-cleanup-view.js';
 import {
   listSchedulerExecutionAttemptsForTurn,
@@ -404,7 +403,7 @@ function readSandboxHolds(coreDb: CoreDb, cursor: string | undefined) {
         )
           continue;
       } catch (error) {
-        if (error instanceof Database.SqliteError || !coreDb.sqlite.open) throw error;
+        if (isSqliteError(error) || !coreDb.sqlite.open) throw error;
         // Retain unproved handoffs for the per-hold fence and lineage checks.
       }
     }
@@ -642,7 +641,7 @@ function originalRefusalProblem(
     }
     return null;
   } catch (error) {
-    if (error instanceof Database.SqliteError) throw error;
+    if (isSqliteError(error)) throw error;
     return 'original-refusal-conflicting';
   }
 }
@@ -660,7 +659,7 @@ function requireAdministrator(coreDb: CoreDb, actor: Actor): void {
         { cause: error }
       );
     }
-    if (error instanceof Database.SqliteError || !coreDb.sqlite.open) throw unavailable(error);
+    if (isSqliteError(error) || !coreDb.sqlite.open) throw unavailable(error);
     throw error;
   }
 }

@@ -27,7 +27,6 @@ import {
   UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
-import Database from 'better-sqlite3';
 import { z } from 'zod';
 import { recordUserAuditEvent, recordWorkspaceAuditEvent } from '../audit-events.js';
 import {
@@ -43,7 +42,11 @@ import {
   writeCapabilityCallCacheInDb,
   writeGatewayRouteLineageInDb,
 } from '../capability/usage-ledger-native.js';
-import { OperationError, projectControlCapabilityFailure } from '../operation-error.js';
+import {
+  isSqliteError,
+  OperationError,
+  projectControlCapabilityFailure,
+} from '../operation-error.js';
 import {
   prepareCapturedCapabilityAdmission,
   recordBootPolicySelfCheckDecisionsInDb,
@@ -970,7 +973,7 @@ export function applyControlCapabilityCommand(
     } catch (error) {
       // Integrity failures must reach the native handle fence, even after actual admission.
       if (
-        error instanceof Database.SqliteError &&
+        isSqliteError(error) &&
         (error.code === 'SQLITE_NOTADB' || error.code.startsWith('SQLITE_CORRUPT'))
       )
         throw error;

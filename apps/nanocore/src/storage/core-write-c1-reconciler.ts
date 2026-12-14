@@ -241,23 +241,10 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
       };
     }
     const hostIndex = this.hooks.hostIndexForDatabase(input.databaseKey);
-    if (hostIndex !== undefined) {
-      if (this.reattachFailedHosts.has(hostIndex)) {
-        return {
-          kind: 'still-unknown',
-          originalKey: input.originalKey,
-          reason: 'reattach-failed',
-        };
-      }
-      const isolated = this.isolatedHosts.get(hostIndex);
-      if (isolated && !this.hooks.isHostExited(isolated.hostIncarnation)) {
-        return {
-          kind: 'still-unknown',
-          originalKey: input.originalKey,
-          reason: 'worker-alive',
-        };
-      }
-    }
+    const reattachFailed = hostIndex !== undefined && this.reattachFailedHosts.has(hostIndex);
+    const isolated = hostIndex !== undefined ? this.isolatedHosts.get(hostIndex) : undefined;
+    const isolatedWorkerAlive =
+      isolated !== undefined && !this.hooks.isHostExited(isolated.hostIncarnation);
     const liveInFlight =
       hostIndex !== undefined &&
       this.hooks.hasLiveInFlight?.(hostIndex, input.databaseKey, input.originalKey) === true;
@@ -284,18 +271,26 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
       );
     const allFinalizedCommitted =
       cellStates.length > 0 && cellStates.every((state) => state === 'COMMITTED');
-    // Ruling 4a (16:50Z): A final COMMITTED cell counts as ended even while worker is alive.
-    // If no posted cell exists in this process (e.g., after restart) and nothing is live in-flight, the attempt is not running.
+    // Ruling 4a (16:50Z / 17:19Z): Read receipt + prune horizon FIRST; a durable receipt answers
+    // committed/input-conflict even while an isolated worker is alive. An isolated live worker only
+    // means attempt-running when its cell is still OPEN (or absent in-process); a final cell is ended.
+    const isolatedAttemptRunning =
+      isolatedWorkerAlive && !allEndedWithoutDeciding && !allFinalizedCommitted;
     const attemptEnded =
-      workerRealExitObserved ||
-      allEndedWithoutDeciding ||
-      allFinalizedCommitted ||
-      (posted === undefined && !liveInFlight);
+      !isolatedAttemptRunning &&
+      (workerRealExitObserved ||
+        allEndedWithoutDeciding ||
+        allFinalizedCommitted ||
+        (posted === undefined && !liveInFlight));
     if (!this.productReadbackExecutor) {
       return {
         kind: 'still-unknown',
         originalKey: input.originalKey,
-        reason: liveInFlight ? 'attempt-running' : 'incomplete-history',
+        reason: reattachFailed
+          ? 'reattach-failed'
+          : liveInFlight || isolatedAttemptRunning
+            ? 'attempt-running'
+            : 'incomplete-history',
       };
     }
     const evidence = await this.productReadbackExecutor({
@@ -314,6 +309,13 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     ) {
       return evidence;
     }
+    if (reattachFailed) {
+      return {
+        kind: 'still-unknown',
+        originalKey: input.originalKey,
+        reason: 'reattach-failed',
+      };
+    }
     // Ruling 4a Step 3: No receipt and horizon does not cover, but cell reached DECIDING/COMMITTED -> decided-without-receipt.
     if (anyReachedDecidingOrCommitted) {
       return {
@@ -324,6 +326,13 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     }
     // Ruling 4a Step 4 & 5: Missing receipt proves non-commit ONLY when the attempt ended without reaching DECIDING
     // (or cell is gone after restart) and inputDigest binds to the posted attempt.
+    if (evidence.kind === 'still-unknown' && evidence.reason === 'worker-alive') {
+      return {
+        kind: 'still-unknown',
+        originalKey: input.originalKey,
+        reason: 'attempt-running',
+      };
+    }
     if (evidence.kind === 'proved-not-committed') {
       if (liveInFlight || !attemptEnded) {
         return {
