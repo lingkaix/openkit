@@ -333,6 +333,7 @@ export interface CreateNanoHostObjectExchangeInput {
     readonly settlementMeta: HostImageSettlementMeta;
   }) => Promise<{
     readonly originalExecutionRef: DurableExecutionStepRefMeta;
+    readonly desiredCommitted?: boolean | undefined;
     readonly abandon: (accepted: boolean) => Promise<void>;
   }>;
   /** Reads an already-durable prepared image settlement from worker_image_settlements. */
@@ -1509,6 +1510,7 @@ export function createNanoHostObjectExchange(
     // Write order (R4): durable Core execution journal FIRST, then durable desired object SECOND.
     let journal: {
       readonly originalExecutionRef: DurableExecutionStepRefMeta;
+      readonly desiredCommitted?: boolean | undefined;
       readonly abandon: (accepted: boolean) => Promise<void>;
     } | null = null;
     if (
@@ -1541,24 +1543,37 @@ export function createNanoHostObjectExchange(
         : null;
     try {
       // Production `admitCoreImageJournal` commits both `control_execution_steps` and
-      // `host_desired_objects` atomically in one `core.sqlite` transaction; avoid a duplicate write
-      // when already committed.
-      const committed = journal ? readDesiredObject(targetId, request.objectId) : null;
-      const revision = committed
-        ? committed.desiredRevision
-        : await upsertDesiredObject(
-            targetId,
-            {
-              id: request.objectId,
-              kind: 'image',
-              want: 'run',
-              spec: request.spec,
-            },
-            metaPayload,
-            buildBlob,
-            readiness?.physicalEpoch ?? null
+      // `host_desired_objects` atomically in one `core.sqlite` transaction; never perform a
+      // second repair upsert if the committed desired row is missing (W1-U2 A3).
+      if (journal?.desiredCommitted) {
+        const committed = readDesiredObject(targetId, request.objectId);
+        if (!committed) {
+          throw new NanoHostObjectExchangeError(
+            500,
+            'nanohost_object_store_unavailable',
+            `Core image intent ${request.objectId} committed without its durable desired object.`
           );
-      const record = committed ?? readDesiredObject(targetId, request.objectId);
+        }
+        return {
+          targetId,
+          objectId: request.objectId,
+          revision: committed.desiredRevision,
+          status: committed.lastStatus ?? null,
+        };
+      }
+      const revision = await upsertDesiredObject(
+        targetId,
+        {
+          id: request.objectId,
+          kind: 'image',
+          want: 'run',
+          spec: request.spec,
+        },
+        metaPayload,
+        buildBlob,
+        readiness?.physicalEpoch ?? null
+      );
+      const record = readDesiredObject(targetId, request.objectId);
       return {
         targetId,
         objectId: request.objectId,

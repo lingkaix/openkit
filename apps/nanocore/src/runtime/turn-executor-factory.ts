@@ -260,6 +260,7 @@ import {
   requireStoredNanoHostPhysicalEpoch,
 } from './nanohost-runtime-target.js';
 import {
+  buildTurnSandboxObjectSpec,
   executeTurnSandboxObject,
   isTurnSandboxObjectOperation,
   recoverTurnSandboxCleanup,
@@ -6620,12 +6621,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       )
         throw new Error('NanoHost Create lacks original readiness.');
       const createAttempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
-      const requestId = createNanoHostEffectRequest(
+      const createRequest = createNanoHostEffectRequest(
         identity,
         attemptId,
         'sandbox.create',
         createInput
-      ).requestId!;
+      );
+      const requestId = createRequest.requestId!;
       const store = this.sharedStore ?? new FsStore({ dataRoot: this.coreDb.dataRoot });
       const scope = { dataRoot: this.coreDb.dataRoot, workspaceId: createAttempt.workspaceId };
       const preparedReservation = nanoHostCreateReservationRef(
@@ -6667,6 +6669,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
       let storageBinding: WorkerStorageBinding;
       let attachment: AdmittedWorkerStorageAttachment | undefined;
+      let coreAllocationCommitted = false;
       try {
         attachment = this.storageAttachmentAdmission(
           identity,
@@ -6690,7 +6693,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             ),
           },
         };
-        // The Workspace owner acknowledges the request record before Native can see the reserve.
+        // The Workspace owner acknowledges the request record before Core or Native can proceed.
         const recorded = await store.writeWorkspaceExecutionJournalIntent(
           scope.workspaceId,
           requestIntent
@@ -6717,6 +6720,29 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               : new Date(Date.now() + 300_000).toISOString(),
           maxActiveTurns: this.configuredActiveTurnCapacity(),
         };
+        // W1-U2 A1: Core commits the allocation decision and desired Run together FIRST in one
+        // core.sqlite transaction; Native storage/allocating records follow carrying `createRequestId`.
+        const allocationSpec = buildTurnSandboxObjectSpec({
+          identity,
+          attemptId,
+          originPhysicalEpoch,
+          createRequestId: requestId,
+          carriage: createRequest.input,
+          binding: {
+            sandboxBindingRef,
+            sandboxIntegrationBindingRef: sandboxAllocation.sandboxIntegrationBindingRef,
+          },
+        });
+        await publishCoreJournal(this.coreDb, {
+          kind: 'host-desired-objects',
+          mutation: {
+            kind: 'admit-sandbox-allocation',
+            targetId: target.targetId,
+            spec: allocationSpec,
+            observedAt: new Date().toISOString(),
+          },
+        });
+        coreAllocationCommitted = true;
         storageBinding = selectedChoice
           ? await reserveWorkerStorageAttachment(
               this.coreDb,
@@ -6765,7 +6791,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               attachment
             );
       } catch (error) {
-        if (isProvedPreAllocationFailure(error)) {
+        if (coreAllocationCommitted) {
+          await publishCoreJournal(this.coreDb, {
+            kind: 'host-desired-objects',
+            mutation: {
+              kind: 'advance-want',
+              targetId: target.targetId,
+              objectId: incarnationId,
+              want: 'absent',
+              observedAt: new Date().toISOString(),
+            },
+          }).catch(() => undefined);
+        }
+        if (!coreAllocationCommitted || isProvedPreAllocationFailure(error)) {
           this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
         }
         throw error;
@@ -6792,6 +6830,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         }
       } catch (error) {
         this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
+        await publishCoreJournal(this.coreDb, {
+          kind: 'host-desired-objects',
+          mutation: {
+            kind: 'advance-want',
+            targetId: target.targetId,
+            objectId: incarnationId,
+            want: 'absent',
+            observedAt: new Date().toISOString(),
+          },
+        }).catch(() => undefined);
         await releaseWorkerStorageAttachment(
           this.coreDb,
           {

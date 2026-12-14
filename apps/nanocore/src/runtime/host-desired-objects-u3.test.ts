@@ -1589,7 +1589,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           definitionVersion: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
           workId: 'work-u3-a4',
           fingerprint: 'f'.repeat(64),
-          exclusionRefs: [bindingRef],
+          exclusionRefs: [`native-image-invocation/v1:${executionId}:${stepId}`],
           span: span('4'.repeat(16), 'image.acquire.root'),
         },
         stepId,
@@ -1655,6 +1655,185 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const desiredAfter = readNanoHostDesiredSet(coreDb.sqlite, targetId);
       expect(desiredAfter.revision).toBe(2);
       expect(desiredAfter.objects.find((entry) => entry.id === requestId)?.want).toBe('absent');
+
+      // A4 second cut: once the Host has observed/contacted a published Run, `image-abandon(accepted:false)`
+      // must NEVER mark the step `cancelled` (definitely unsent) — it records `unknown` and still withdraws.
+      const requestId2 = 'a5'.repeat(32);
+      const executionId2 = 'exec-u3-a4-2';
+      const stepId2 = 'step-u3-a4-2';
+      const intent2: ExecutionJournalIntent = {
+        ...intent,
+        execution: {
+          ...intent.execution,
+          ref: { owner: { kind: 'server' }, executionId: executionId2 },
+          workId: 'work-u3-a4-2',
+          exclusionRefs: [`native-image-invocation/v1:${executionId2}:${stepId2}`],
+          span: span('6'.repeat(16), 'image.acquire.root.2'),
+        },
+        stepId: stepId2,
+        carriage: {
+          ...intent.carriage,
+          requestId: requestId2,
+        },
+        control: {
+          ...intent.control,
+          workId: 'work-u3-a4-2',
+          invocationId: 'inv-u3-a4-2',
+          authorityRefs: ['turn/v1:work-u3-a4-2', bindingRef],
+        },
+        span: span('7'.repeat(16), 'image.acquire.step.2', '6'.repeat(16)),
+      };
+      await publishCoreJournal(coreDb, {
+        kind: 'image-intent',
+        intentJson: encodeExecutionJournalValue(intent2),
+        processWitness: executionJournalProcessWitness(),
+        target: {
+          targetId,
+          identityId: targetId,
+          deploymentId,
+          connectionGeneration: 1,
+          physicalEpoch: TEST_EPOCH,
+        },
+      });
+      const revBeforeSync = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
+      await publishCoreJournal(coreDb, {
+        kind: 'host-desired-objects',
+        mutation: {
+          kind: 'apply-sync',
+          targetId,
+          inventory: HostObjectInventorySchema.parse({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 1,
+            appliedRevision: revBeforeSync,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+            objects: [
+              { id: requestId, kind: 'image', phase: 'queued', waitsFor: [] },
+              {
+                id: requestId2,
+                kind: 'image',
+                phase: 'attempting',
+                attempt: 1,
+                step: 'pulling',
+                startedAtMs: 1_000,
+                deadlineMs: 60_000,
+              },
+            ],
+          }),
+          observedAt: '2026-12-14T00:01:00.000Z',
+        },
+      });
+      await publishCoreJournal(coreDb, {
+        kind: 'image-abandon',
+        ref: {
+          execution: { owner: { kind: 'server' }, executionId: executionId2 },
+          stepId: stepId2,
+        },
+        accepted: false,
+      });
+      const stepAfterObserved = readExecutionJournalInvocation(coreDb, {
+        execution: { owner: { kind: 'server' }, executionId: executionId2 },
+        stepId: stepId2,
+      });
+      expect(stepAfterObserved.state).toBe('unknown');
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, requestId2)?.want).toBe('absent');
+
+      // A3: image-intent without imageReference is refused as a whole (0 intent, 0 desired row),
+      // and admitImageObject never performs a second repair upsert when desiredCommitted is true.
+      const requestId3 = 'a3'.repeat(32);
+      const executionId3 = 'exec-u3-a3-missing-ref';
+      const stepId3 = 'step-u3-a3-missing-ref';
+      const missingRefIntent: ExecutionJournalIntent = {
+        ...intent,
+        execution: {
+          ...intent.execution,
+          ref: { owner: { kind: 'server' }, executionId: executionId3 },
+          workId: 'work-u3-a3',
+          span: span('8'.repeat(16), 'image.acquire.root.3'),
+        },
+        stepId: stepId3,
+        carriage: {
+          operation: 'image.acquire',
+          requestId: requestId3,
+          sequence: null,
+          bindingRef,
+        },
+        control: {
+          ...intent.control,
+          workId: 'work-u3-a3',
+          invocationId: 'inv-u3-a3',
+          authorityRefs: ['turn/v1:work-u3-a3', bindingRef],
+        },
+        span: span('9'.repeat(16), 'image.acquire.step.3', '8'.repeat(16)),
+      };
+      await expect(
+        publishCoreJournal(coreDb, {
+          kind: 'image-intent',
+          intentJson: encodeExecutionJournalValue(missingRefIntent),
+          processWitness: executionJournalProcessWitness(),
+          target: {
+            targetId,
+            identityId: targetId,
+            deploymentId,
+            connectionGeneration: 1,
+            physicalEpoch: TEST_EPOCH,
+          },
+        })
+      ).rejects.toThrow();
+      expect(
+        coreDb.sqlite.prepare('SELECT 1 FROM control_executions WHERE id = ?').get(executionId3)
+      ).toBeUndefined();
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, requestId3)).toBeNull();
+
+      const readiness = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: admitted.value,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: () => readiness,
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => admitted.value,
+        readCoreDb: () => coreDb,
+        onHealthySync: () => {},
+        admitCoreImageJournal: async () => ({
+          originalExecutionRef: { executionId: executionId3, stepId: stepId3 },
+          desiredCommitted: true,
+          abandon: async () => {},
+        }),
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, message) => new Error(message),
+      });
+      await expect(
+        exchange.admitImageObject({
+          operation: 'image.acquire',
+          objectId: requestId3,
+          spec: { operation: 'acquire', imageReference: `ghcr.io/openkit/worker@${TEST_DIGEST}` },
+          settlementMeta: {
+            operation: 'image.acquire',
+            authoredArtifactId: 'art-a3',
+            authoredArtifactVersion: 1,
+            authoredContentDigest: TEST_DIGEST,
+            inputDigest: TEST_DIGEST,
+          },
+          imageExecution: {
+            actor: { kind: 'user', id: ensureLocalUser(coreDb) },
+            workId: 'work-u3-a3',
+            authorize: () => true,
+          },
+        })
+      ).rejects.toMatchObject({ status: 500, code: 'nanohost_object_store_unavailable' });
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, requestId3)).toBeNull();
     } finally {
       coreDb.sqlite.close();
     }

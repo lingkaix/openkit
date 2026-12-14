@@ -688,6 +688,7 @@ export function createNanoHostSessionDispatch(
         if (original.state === 'intent') {
           return {
             originalExecutionRef: { executionId: original.executionId, stepId: original.stepId },
+            desiredCommitted: true,
             abandon: (accepted) => abandonImageExecution(coreDb, ref, accepted),
           };
         }
@@ -786,6 +787,7 @@ export function createNanoHostSessionDispatch(
           executionId: admitted.ref.execution.executionId,
           stepId: admitted.ref.stepId,
         },
+        desiredCommitted: true,
         abandon: (accepted) => abandonImageExecution(coreDb, admitted.ref, accepted),
       };
     },

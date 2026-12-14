@@ -222,6 +222,7 @@ import type { ControlHarnessLifecycleInput } from './harness-lifecycle-codecs.js
 import {
   commitRetirementInspectionSettlementInDb,
   createCoreHostObligationHooks,
+  isImageDesiredObjectAlreadyObservable,
   withdrawCancelledImageDesiredObject,
 } from './host-desired-obligations.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
@@ -5049,7 +5050,9 @@ export function applyControlCoreJournal(
     );
   }
   if (input.kind === 'image-abandon') {
-    abandonCoreImageJournal(db, input.ref, input.accepted);
+    const alreadyObservable =
+      !input.accepted && isImageDesiredObjectAlreadyObservable(db, input.ref);
+    abandonCoreImageJournal(db, input.ref, input.accepted || alreadyObservable);
     if (!input.accepted) {
       withdrawCancelledImageDesiredObject(db, input.ref);
     }

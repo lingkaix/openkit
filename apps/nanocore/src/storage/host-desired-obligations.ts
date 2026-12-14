@@ -41,6 +41,7 @@ import {
   applyNanoHostDesiredObjectsMutation,
   type HostDesiredSyncObligationHooks,
   NanoHostDesiredObjectsRefusal,
+  readNanoHostDesiredObject,
 } from './nanohost-desired-objects-native.js';
 import { controlExecutions } from './schema/execution-journal.js';
 import type { CoreDb } from './vault-homes.js';
@@ -234,7 +235,18 @@ export function commitRetirementInspectionSettlementInDb(
   });
 }
 
-/** Withdraws an image desired object atomically when its Core intent is cancelled before contact. */
+/** Returns whether an image desired object was already observed/contacted by a Host Sync (W1-U2 A4). */
+export function isImageDesiredObjectAlreadyObservable(db: CoreDb, ref: ExecutionStepRef): boolean {
+  const invocation = readExecutionJournalInvocation(db, ref);
+  const targetId = invocation.control.target?.targetId;
+  const requestId = invocation.carriage.requestId;
+  if (!targetId || !requestId) return false;
+  const desired = readNanoHostDesiredObject(db.sqlite, targetId, requestId);
+  if (!desired) return false;
+  return desired.everContacted || desired.lastObservedSeq !== null || desired.lastStatus !== null;
+}
+
+/** Withdraws an image desired object atomically when its Core intent is cancelled or abandoned. */
 export function withdrawCancelledImageDesiredObject(db: CoreDb, ref: ExecutionStepRef): void {
   const invocation = readExecutionJournalInvocation(db, ref);
   const targetId = invocation.control.target?.targetId;
