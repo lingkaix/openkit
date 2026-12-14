@@ -1,8 +1,8 @@
 import { HTTPException } from 'hono/http-exception';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { ControlAccessTokenIssuerRefSchema } from '../storage/access-token-verification-codecs.js';
+import { ControlProductPreconditionError } from '../storage/control-product-writer.js';
 import { presentControlFacts } from '../storage/control-store-input.js';
-import { ControlProductPreconditionError } from '../storage/control-store-product-records.js';
 import type { CoreDb } from '../storage/db.js';
 import { resolveWorkspaceMembershipRelation } from '../workspace-sharing.js';
 import type {

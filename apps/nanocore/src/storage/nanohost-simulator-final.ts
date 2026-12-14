@@ -3,11 +3,11 @@ import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-r
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import { writeWorkerControlAcceptedRecord } from '../runtime/worker-control-records.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
-import { commandInputHash } from './control-store-input.js';
 import {
   assertControlProductWriter,
   ControlProductPreconditionError,
-} from './control-store-product-records.js';
+} from './control-product-writer.js';
+import { commandInputHash } from './control-store-input.js';
 import type { CoreDb } from './db.js';
 import type { ControlExecutionAttemptCommand } from './execution-attempt-codecs.js';
 

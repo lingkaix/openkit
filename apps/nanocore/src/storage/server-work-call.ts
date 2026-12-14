@@ -10,10 +10,12 @@ import {
   startCapabilityCallInDb,
   writeGatewayRouteLineageInDb,
 } from '../capability/usage-ledger-native.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import { ControlCapabilityCommandInputSchema } from './control-store-capability.js';
 import { presentControlFacts } from './control-store-input.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
 import type { StorageResult } from './core-write-ports.js';
 import { publishServerWorkCommand } from './server-work-command.js';
 import {

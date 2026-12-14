@@ -17,15 +17,12 @@ import { BootConfigError } from '../config/mode.js';
 import { KernelCommandError } from '../generative-kernel/errors.js';
 import { OperationError } from '../operation-error.js';
 import {
-  ownMainScopeReadHandle,
-  reserveMainScopeReadAcquisition,
-} from './control-store-product-records.js';
-import {
   assertExistingAppReadReady,
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import { resolveDataRootPath } from './fs-layout.js';
+import { ownMainScopeReadHandle, reserveMainScopeReadAcquisition } from './main-read-handles.js';
 import { assertSupportedNativeLedger } from './migrate.js';
 
 /** Open app-scoped SQLite handle collocating Kernel data, receipts, and audit. */

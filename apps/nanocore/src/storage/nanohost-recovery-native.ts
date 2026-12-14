@@ -63,11 +63,11 @@ import {
 import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import type { ExecutionGrant } from './control-kernel-port.js';
-import { commandInputHash } from './control-store-input.js';
 import {
   assertControlProductWriter,
   ControlProductPreconditionError,
-} from './control-store-product-records.js';
+} from './control-product-writer.js';
+import { commandInputHash } from './control-store-input.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
 import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
 import { ServerOwnerAdmissionError } from './migrate.js';

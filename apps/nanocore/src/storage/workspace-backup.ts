@@ -114,7 +114,6 @@ import { readSingleFileSnapshot } from './lifecycle-commit-p03.js';
 export { FileAdmissionError };
 
 import {
-  closeWorkspaceProductReadHandles,
   getWorkspaceProductReadHandle,
   openControlStoreProductReadHandle,
 } from './control-store-product-records.js';
@@ -143,6 +142,7 @@ import {
 } from './db.js';
 import { readDataRootLayoutMarker, workspaceDbPath, workspaceFileDbPath } from './fs-layout.js';
 import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { assertNativeBaseline, assertSupportedNativeLedger } from './migrate.js';
 import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import {

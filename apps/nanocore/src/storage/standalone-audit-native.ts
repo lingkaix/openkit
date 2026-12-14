@@ -1,6 +1,8 @@
 import { prepareAuditEventStatement } from '../audit-events.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import { captureSecurityCanaryAuditObservation } from './core-journal-native.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
 import { prepareSecurityCanaryAuditInDb } from './security-canary-audit-native.js';

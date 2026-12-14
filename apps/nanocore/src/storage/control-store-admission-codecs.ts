@@ -31,8 +31,8 @@ import { ControlPendingCommandInputSchema } from '../runtime/pending-request-cod
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import type { CommandRequestName, CommandRequestResponse } from './command-request-codecs.js';
 import { SchedulerCredentialRefSchema } from './command-request-codecs.js';
+import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
 import {
-  CONTROL_PRODUCT_LIMITS,
   ControlProductEntrySchema,
   ControlProductMutationSchema,
 } from './control-store-product-records.js';

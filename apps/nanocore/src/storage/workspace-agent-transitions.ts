@@ -2,8 +2,9 @@ import { verifyLifecycleGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { and, eq, inArray, or, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import type { ControlAgentStart } from './control-store-product-records.js';
-import { ControlProductPreconditionError, readProduct } from './control-store-product-records.js';
+import { readProduct } from './control-store-product-records.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import {
   commitInSingleFileTransaction,

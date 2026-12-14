@@ -13,21 +13,20 @@ import { commandRequestOwner } from './command-request-codecs.js';
 import { commandRequestKey } from './command-request-records.js';
 import type { WorkInputRef } from './control-kernel-port.js';
 import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
+import {
   type ControlKnowledgeAdmissionInput,
   ControlKnowledgeAdmissionInputSchema,
 } from './control-store-admission-codecs.js';
 import { frameControlScalarText } from './control-store-input.js';
 import {
   type ControlProductMutation,
-  ControlProductPreconditionError,
   decode,
   readProduct,
 } from './control-store-product-records.js';
-import {
-  applyControlProducts,
-  applyServerBusyKnowledgeSkip,
-  assertControlProductWriter,
-} from './control-store-products.js';
+import { applyControlProducts, applyServerBusyKnowledgeSkip } from './control-store-products.js';
 import {
   parseServerProductAdmissionDraft,
   readPublishedServerWorkPayload,

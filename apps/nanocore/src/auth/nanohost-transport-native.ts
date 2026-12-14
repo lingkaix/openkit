@@ -3,7 +3,7 @@ import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { recordServerAuditEvent } from '../audit-events.js';
 import { OperationError } from '../operation-error.js';
-import { assertControlProductWriter } from '../storage/control-store-products.js';
+import { assertControlProductWriter } from '../storage/control-product-writer.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   DeploymentAdminRequiredError,

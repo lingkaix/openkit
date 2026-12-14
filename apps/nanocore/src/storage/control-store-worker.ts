@@ -211,6 +211,11 @@ import {
   CommunicationWriterCommandSchema,
 } from './communication-writer.js';
 import { hasExecutionRoot } from './control-execution-presence.js';
+import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import {
   ControlStoreBusyError,
   type ControlStoreDecisionCutpoint,
@@ -264,13 +269,9 @@ import {
 } from './control-store-pending-plan-worker.js';
 import { ControlStorePressureTelemetry } from './control-store-pressure-telemetry.js';
 import {
-  assertControlProductWriter,
-  CONTROL_PRODUCT_LIMITS,
   type ControlProductContentMount,
   type ControlProductOwner,
-  ControlProductPreconditionError,
   type ControlProductTransition,
-  closeWorkspaceProductReadHandles,
   decode as decodeControlProduct,
   readProduct,
 } from './control-store-product-records.js';
@@ -410,6 +411,7 @@ import type {
   CoreWriteWireCommandEnvelope,
   CoreWriteWireReplyEnvelope,
 } from './core-write-ports.js';
+import { parseCoreImageIntentAdmissionResult } from './core-write-ports.js';
 import {
   acknowledgeDecidingReceiptsInTx,
   CoreWriteReceiptConflictError,
@@ -440,7 +442,6 @@ import {
   hasRemainingTime,
   nowMonotonicMs,
 } from './core-write-time.js';
-import { parseCoreImageIntentAdmissionResult } from './core-write-types.js';
 import {
   ALWAYS_TRUE,
   buildCandidateClassifiedOutcome,
@@ -498,6 +499,7 @@ import {
 import { HarnessLifecycleRefusal } from './harness-lifecycle-codecs.js';
 import { applyControlHarnessLifecycle } from './harness-lifecycle-native.js';
 import { pendingPlanStagePath, prepareRetainedProductJson } from './immutable-content.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import {
   applyAppMigrations,
   applyNativeScopeMigrations,

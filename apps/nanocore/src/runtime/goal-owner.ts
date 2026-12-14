@@ -50,18 +50,20 @@ import {
   readCommandRequestRecordsFromSqlite,
   readRawCommandRequestRowByKey,
 } from '../storage/command-request-records.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from '../storage/control-product-writer.js';
 import { prepareControlPendingCommands } from '../storage/control-store-pending.js';
 import {
   type ControlProductContentMount,
   ControlProductEntrySchema,
-  ControlProductPreconditionError,
   openControlStoreProductReadHandle,
   readProduct,
 } from '../storage/control-store-product-records.js';
 import type { ControlContentPreparation } from '../storage/control-store-products.js';
 import {
   applyControlProducts,
-  assertControlProductWriter,
   type PreparedControlEntry,
   prepareControlEntries,
   prepareRetainedControlEntries,

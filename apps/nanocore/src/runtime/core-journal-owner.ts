@@ -6,8 +6,11 @@ import type {
   ControlCoreImageResult,
   ControlCoreJournalInput,
 } from '../storage/core-journal-codecs.js';
-import { freezeCallOptions, freezeEntry } from '../storage/core-write-ports.js';
-import type { CoreWritePerCallContext } from '../storage/core-write-types.js';
+import {
+  type CoreWritePerCallContext,
+  freezeCallOptions,
+  freezeEntry,
+} from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 /** Joins the original Core producer through the existing FIFO until its covering FULL acknowledgement. */

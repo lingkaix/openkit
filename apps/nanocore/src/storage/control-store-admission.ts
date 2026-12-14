@@ -64,6 +64,10 @@ import type {
   PairingAuditReceipt,
 } from './communication-port.js';
 import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
+import {
   ChannelInboundEnvelopeSchema,
   ChannelInboundOriginSchema,
   ChannelInboundOutcomeSchema,
@@ -94,14 +98,12 @@ import {
   applyArtifactVersionCommit,
   type ControlProductMutation,
   type ControlProductOwner,
-  ControlProductPreconditionError,
   decode as decodeControlProduct,
   readProduct,
 } from './control-store-product-records.js';
 import {
   appendProductEntry,
   applyControlProducts,
-  assertControlProductWriter,
   insertSkippedControlTurn,
   type PreparedControlEntry,
   readPreparedControlEntry,

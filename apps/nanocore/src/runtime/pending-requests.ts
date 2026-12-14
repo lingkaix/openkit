@@ -38,9 +38,9 @@ type ApprovalRequest = import('zod').infer<typeof ApprovalRequestSchema>;
 type Turn = import('zod').infer<typeof TurnSchema>;
 
 import type Database from 'better-sqlite3';
+import { assertControlProductWriter } from '../storage/control-product-writer.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import {
-  assertControlProductWriter,
   type PreparedControlEntry,
   readPreparedControlEntry,
 } from '../storage/control-store-products.js';

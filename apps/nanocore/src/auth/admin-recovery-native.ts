@@ -4,7 +4,7 @@ import {
   recoveryAuditSummary,
   recoveryRequired,
 } from '../storage/admin-recovery-codecs.js';
-import { assertControlProductWriter } from '../storage/control-store-products.js';
+import { assertControlProductWriter } from '../storage/control-product-writer.js';
 import type { CoreDb } from '../storage/db.js';
 import { insertOpenKitAccessTokenRecord } from './access-token-store.js';
 import { isCanonicalUserActive } from './canonical-user-records.js';

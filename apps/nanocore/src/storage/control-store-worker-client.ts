@@ -195,13 +195,8 @@ import type {
   CommunicationWriterReply,
 } from './communication-writer.js';
 import type { ControlKernelStore, WorkInputRef } from './control-kernel-port.js';
+import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
 import type { ControlWriteReceiptAction } from './control-product-writer.js';
-import {
-  CONTROL_PRODUCT_LIMITS,
-  closeWorkspaceProductReadHandles,
-  drainMainScopeReadHandles,
-  reserveMainScopeReadAcquisition,
-} from './control-product-writer.js';
 import {
   type CommandReceipt,
   CommandReceiptSchema,
@@ -290,7 +285,7 @@ import type {
   OpeningGeneration,
   ReaderGeneration,
 } from './core-write-lifecycle.js';
-import type { CoreWriteClientPort } from './core-write-ports.js';
+import type { CoreWriteClientPort, CoreWritePerCallContext } from './core-write-ports.js';
 import type { BoundedSnapshotReader, NanoHostCaptureGateInput } from './core-write-reads.js';
 import type { CoreHostPlacementRule } from './core-write-tenure.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
@@ -298,11 +293,15 @@ import type {
   ControlProvenanceInput,
   ControlSqlStatement,
   CoreWriteOperationOutcome,
-  CoreWritePerCallContext,
   CoreWriteSqlOutcome,
   ServerOwnerDescriptor,
   UnscopedOpenFile,
 } from './core-write-types.js';
+import {
+  closeWorkspaceProductReadHandles,
+  drainMainScopeReadHandles,
+  reserveMainScopeReadAcquisition,
+} from './main-read-handles.js';
 import {
   readTaskIngressProof,
   readTaskRetirementAddressesForHarnessClose,

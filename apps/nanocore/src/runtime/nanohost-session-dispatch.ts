@@ -43,10 +43,10 @@ import type { HostTenureBinding, StorageResult } from '../storage/core-write-por
 import {
   type CoreWriteRouteKind,
   deadlineFromTimeoutMs,
+  parseCoreImageIntentAdmissionResult,
   projectOutcomeForRoute,
   type RouteResponseWritability,
 } from '../storage/core-write-ports.js';
-import { parseCoreImageIntentAdmissionResult } from '../storage/core-write-types.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   readNanoHostObservation,

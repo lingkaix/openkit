@@ -9,7 +9,7 @@ import {
   type ControlAccessTokenRunSubject,
   ControlAccessTokenRunSubjectSchema,
 } from '../storage/access-token-verification-codecs.js';
-import { assertControlProductWriter } from '../storage/control-store-products.js';
+import { assertControlProductWriter } from '../storage/control-product-writer.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   createOpenKitAccessTokenSecret,

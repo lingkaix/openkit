@@ -4,9 +4,11 @@ import {
   isWorkspaceOperationAuthorized,
 } from '../auth/operation-authorizer.js';
 import { beginWorkspaceDeletion, completeWorkspaceDeletion } from '../workspace-sharing.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import { presentControlFacts } from './control-store-input.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
 import type { CoreDb } from './db.js';
 import { sealWorkspaceVault } from './vault-derived-native.js';
 import {

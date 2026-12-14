@@ -35,10 +35,7 @@ import { reserveCanonicalFileWrite } from './canonical-write-capacity.js';
 import { configuredFileStorageAdmission } from './configured-file-admission.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import { commandInputHash } from './control-store-input.js';
-import {
-  closeWorkspaceProductReadHandles,
-  fileContentSchema,
-} from './control-store-product-records.js';
+import { fileContentSchema } from './control-store-product-records.js';
 import {
   type ReadCheckpointNativeEvidence,
   withStoppedWorkspaceTaskEvidence,
@@ -54,6 +51,7 @@ import {
 import { type CoreDb, openExistingCoreDbWithIntegrityCheck, openWorkspaceReadDb } from './db.js';
 import { coreDbPath } from './fs-layout.js';
 import { readImmutableContentBytes } from './immutable-content-read.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import type { WorkspaceBackupCreateInput, WorkspaceBackupReport } from './workspace-backup.js';
 import {
   parseWorkspaceBackupManifest,

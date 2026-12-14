@@ -19,9 +19,9 @@ import {
 } from '../evidence-bundles.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import { OperationError } from '../operation-error-core.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import {
   type ControlProductOwner,
-  ControlProductPreconditionError,
   getWorkspaceProductReadHandle,
   writeControlTurnObservationPatch,
 } from './control-store-product-records.js';

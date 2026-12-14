@@ -23,10 +23,8 @@ import { resolveDataRoot } from '../config/data-root.js';
 import { BootConfigError } from '../config/mode.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import {
-  bindWorkspaceProductReaderResetHook,
   getWorkspaceProductReadHandle,
   openControlStoreProductReadHandle,
-  ownMainScopeReadHandle,
 } from './control-store-product-records.js';
 import {
   bindWorkspaceGenerationReader,
@@ -44,6 +42,10 @@ import {
   userDbPath,
   workspaceDbPath,
 } from './fs-layout.js';
+import {
+  bindWorkspaceProductReaderResetHook,
+  ownMainScopeReadHandle,
+} from './main-read-handles.js';
 import {
   assertCurrentCoreBaseline,
   assertCurrentServerOwnerSchema,

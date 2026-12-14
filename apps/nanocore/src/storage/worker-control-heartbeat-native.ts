@@ -12,8 +12,10 @@ import {
   acceptWorkerControlSequence,
   matchesAcceptedWorkerControlSequence,
 } from '../runtime/worker-control-sequences.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import type { CoreDb } from './db.js';
 import { recordNanoHostRecoveryHeartbeat } from './nanohost-recovery-native.js';
 import type { NanoHostWorkerCoordinates } from './nanohost-submitted-lease.js';

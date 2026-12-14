@@ -83,6 +83,7 @@ import type {
   CommunicationWriterReply,
 } from './communication-writer.js';
 import type { ControlKernelStore } from './control-kernel-port.js';
+import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
 import type { ControlWriteReceiptAction } from './control-product-writer.js';
 import {
   ChannelInboundEnvelopeSchema,
@@ -117,13 +118,12 @@ import {
   decodeControlKnowledgeHead,
 } from './control-store-knowledge-heads.js';
 import type { ControlPendingPlan } from './control-store-pending-plan.js';
-import {
-  CONTROL_PRODUCT_LIMITS,
-  type ControlProductContentMount,
-  type ControlProductEntrySchema,
-  type ControlProductMutationSchema,
-  type ControlProductOwner,
-  type ControlProductTransition,
+import type {
+  ControlProductContentMount,
+  ControlProductEntrySchema,
+  ControlProductMutationSchema,
+  ControlProductOwner,
+  ControlProductTransition,
 } from './control-store-product-records.js';
 import type {
   ControlEventAppend,
@@ -177,6 +177,7 @@ import type {
   WorkerBarrierReply,
 } from './core-write-lifecycle.js';
 import {
+  type CoreWritePerCallContext,
   type CoreWriteWireCommandEnvelope,
   type CoreWriteWireReplyEnvelope,
   isCoreWriteWireCommandEnvelope,
@@ -191,7 +192,6 @@ import type {
   ControlSqlStatement,
   ControlSqlValue,
   ControlWorkerFailureCode,
-  CoreWritePerCallContext,
   ServerOwnerDescriptor,
   UnscopedOpenFile,
 } from './core-write-types.js';

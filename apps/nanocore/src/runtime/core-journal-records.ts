@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalJsonText } from '@openkit/protocol';
 import { z } from 'zod';
+import { assertControlProductWriter } from '../storage/control-product-writer.js';
 import { commandInputHash } from '../storage/control-store-input.js';
-import { assertControlProductWriter } from '../storage/control-store-product-records.js';
 import {
   type ControlCoreIdleHarnessConsumptionInput,
   type CoreIdleHarnessConsumptionEvidence,

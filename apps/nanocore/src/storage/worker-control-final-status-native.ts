@@ -15,7 +15,7 @@ import {
 import {
   assertControlProductWriter,
   ControlProductPreconditionError,
-} from './control-store-product-records.js';
+} from './control-product-writer.js';
 import type { CoreDb } from './db.js';
 import {
   type NanoHostWorkerCoordinates,

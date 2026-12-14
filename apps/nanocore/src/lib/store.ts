@@ -269,6 +269,7 @@ import {
   normalizeCommandRequestResponse,
   readCommandRequestRecordsFromSqlite,
 } from '../storage/command-request-records.js';
+import { ControlProductPreconditionError } from '../storage/control-product-writer.js';
 import {
   type ControlAdmission,
   type ControlAdmissionResult,
@@ -290,12 +291,9 @@ import {
   ControlProductEntrySchema,
   type ControlProductMutation,
   type ControlProductOwner,
-  ControlProductPreconditionError,
   type ControlStoreProductReadHandle,
-  closeWorkspaceProductReadHandles,
   decode as decodeControlProduct,
   getWorkspaceProductReadHandle,
-  hasActiveWorkspaceMainReadHandle,
   openControlStoreProductReadHandle,
   readActiveTurnId,
   readArtifactVersionCommit,
@@ -345,6 +343,10 @@ import {
   prepareRetainedProductJson,
   publishImmutableProductJson,
 } from '../storage/immutable-content.js';
+import {
+  closeWorkspaceProductReadHandles,
+  hasActiveWorkspaceMainReadHandle,
+} from '../storage/main-read-handles.js';
 import { StoredServerEventPayloadV1Schema } from '../storage/retained-server-work-v1.js';
 import {
   projectTurnEventRequestId,

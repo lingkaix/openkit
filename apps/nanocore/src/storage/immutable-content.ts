@@ -11,13 +11,13 @@ import {
   type StorageContent,
 } from '@openkit/storage';
 
+import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import {
-  CONTROL_PRODUCT_LIMITS,
   type ControlProductContentMount,
   type ControlProductEntry,
   ControlProductEntrySchema,
   type ControlProductOwner,
-  ControlProductPreconditionError,
   inlineControlContentBytes,
 } from './control-store-product-records.js';
 import {

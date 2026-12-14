@@ -1,9 +1,7 @@
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
-import {
-  ControlProductPreconditionError,
-  workspaceHistoryWrites,
-} from './control-store-product-records.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
+import { workspaceHistoryWrites } from './control-store-product-records.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import { commitInSingleFileTransaction } from './receipt-table-writes.js';
 import type { WorkspaceAgentBootstrap } from './workspace-agent-bootstrap-codec.js';

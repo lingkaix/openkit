@@ -1,19 +1,21 @@
 import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
+import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
 import {
-  CONTROL_PRODUCT_LIMITS,
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
+import {
   type ControlProductContentMount,
   ControlProductEntrySchema,
   ControlProductMutationSchema,
-  ControlProductPreconditionError,
   decode,
   readProduct,
 } from './control-store-product-records.js';
 import {
   applyControlProducts,
   applyServerTerminalProducts,
-  assertControlProductWriter,
   type PreparedControlEntry,
   prepareControlEntries,
   prepareServerProductContent,

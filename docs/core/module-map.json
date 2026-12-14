@@ -198,7 +198,9 @@
         "apps/nanocore/src/storage/data-root-backup.ts",
         "apps/nanocore/src/storage/data-root-restore-cli.ts",
         "apps/nanocore/src/storage/db.ts",
+        "apps/nanocore/src/storage/control-product-limits.ts",
         "apps/nanocore/src/storage/control-product-writer.ts",
+        "apps/nanocore/src/storage/main-read-handles.ts",
         "apps/nanocore/src/storage/vault-home-boot.ts",
         "apps/nanocore/src/storage/vault-home-readers.ts",
         "apps/nanocore/src/storage/vault-home-transaction.ts",
@@ -326,11 +328,21 @@
           "id": "P64",
           "path": "apps/nanocore/src/storage/control-product-writer.ts",
           "exports": [
-            "CONTROL_PRODUCT_LIMITS",
             "assertControlProductWriter",
-            "bindWorkspaceProductReaderResetHook",
             "ControlProductPreconditionError",
-            "ControlWriteReceiptAction",
+            "ControlWriteReceiptAction"
+          ]
+        },
+        {
+          "id": "P100",
+          "path": "apps/nanocore/src/storage/control-product-limits.ts",
+          "exports": ["CONTROL_PRODUCT_LIMITS"]
+        },
+        {
+          "id": "P101",
+          "path": "apps/nanocore/src/storage/main-read-handles.ts",
+          "exports": [
+            "bindWorkspaceProductReaderResetHook",
             "closeWorkspaceProductReadHandles",
             "drainMainScopeReadHandles",
             "getRegisteredWorkspaceProductReader",
@@ -467,15 +479,11 @@
             "ControlSqlValue",
             "ControlWorkerDomainRefusal",
             "ControlWorkerFailureCode",
-            "CoreImageIntentAdmissionResult",
-            "CoreWriteImageIntentContext",
             "CoreWriteOpenCommand",
             "CoreWriteOperationDisposition",
             "CoreWriteOperationName",
             "CoreWriteOperationOutcome",
-            "CoreWritePerCallContext",
             "CoreWriteSqlOutcome",
-            "parseCoreImageIntentAdmissionResult",
             "ServerOwnerDescriptor",
             "UnscopedOpenFile"
           ]
@@ -490,7 +498,11 @@
             "computeCanonicalOperationDigest",
             "readClassifiedWriteInputDigest",
             "CoreWriteClassifiedOutcome",
+            "CoreImageIntentAdmissionResult",
+            "CoreWriteImageIntentContext",
             "CoreWriteOriginalKey",
+            "CoreWritePerCallContext",
+            "parseCoreImageIntentAdmissionResult",
             "CoreWriteOwnerRef",
             "CoreWriteReadbackEvidence",
             "CoreWriteRouteKind",
@@ -857,7 +869,6 @@
             "readArtifactVersionCommit",
             "readArtifactVersionCommits",
             "openControlStoreProductReadHandle",
-            "assertControlProductWriter",
             "getWorkspaceProductReadHandle"
           ]
         },

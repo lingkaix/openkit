@@ -34,6 +34,7 @@ import {
   renderPendingInvalidationItem,
   renderPendingOutcomeItems,
 } from '../runtime/pending-requests.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import { commandInputHash } from './control-store-input.js';
 import {
   applyControlPendingTransition,
@@ -52,7 +53,6 @@ import {
   type ControlProductContentMount,
   type ControlProductEntry,
   type ControlProductOwner,
-  ControlProductPreconditionError,
   type ControlProductTransition,
   readActiveTurnId,
   readProduct,

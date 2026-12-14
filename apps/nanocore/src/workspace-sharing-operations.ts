@@ -62,7 +62,7 @@ import {
   runIdempotentCommand,
 } from './runtime/idempotent-command.js';
 import { getCommandRequestRecordFromDb } from './storage/command-request-records.js';
-import { assertControlProductWriter } from './storage/control-store-products.js';
+import { assertControlProductWriter } from './storage/control-product-writer.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,

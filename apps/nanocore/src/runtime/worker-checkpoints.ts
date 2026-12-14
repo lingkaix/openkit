@@ -14,12 +14,10 @@ import {
   startCapabilityCallInDb as startCapabilityCall,
 } from '../capability/usage-ledger-native.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { ControlProductPreconditionError } from '../storage/control-product-writer.js';
 import type { ControlCheckpointCommandInput } from '../storage/control-store-checkpoints.js';
 import { presentControlFacts } from '../storage/control-store-input.js';
-import {
-  ControlProductPreconditionError,
-  readProduct,
-} from '../storage/control-store-product-records.js';
+import { readProduct } from '../storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import { StoredTurnV1Schema } from '../storage/retained-work-metadata-v1.js';

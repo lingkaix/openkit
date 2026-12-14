@@ -42,7 +42,6 @@ import {
   retainDataRootLock,
 } from '../bootstrap/lock.js';
 import { writeFileAtomic } from './canonical-write-capacity.js';
-import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import {
   assertCoreBaseline,
   inspectServerOwnerFile,
@@ -50,6 +49,7 @@ import {
   verifyServerOwnerRestoreCopy,
 } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import {
   assertNativeBaseline,
   SPLIT_STORAGE_JOURNALS,

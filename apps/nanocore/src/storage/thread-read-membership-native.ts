@@ -5,7 +5,7 @@ import {
   WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
-import { assertControlProductWriter } from './control-store-products.js';
+import { assertControlProductWriter } from './control-product-writer.js';
 import type { UserDb } from './db.js';
 import { THREAD_READ_RECEIPT_INVALID } from './thread-read-membership-codecs.js';
 

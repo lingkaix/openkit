@@ -1,6 +1,6 @@
 import { and, eq, gte, lt, ne, sql } from 'drizzle-orm';
+import { assertControlProductWriter } from '../storage/control-product-writer.js';
 import { presentControlFacts } from '../storage/control-store-input.js';
-import { assertControlProductWriter } from '../storage/control-store-products.js';
 import type { CoreDb } from '../storage/db.js';
 import { account, session, users, verification } from '../storage/schema/better-auth/index.js';
 import {
