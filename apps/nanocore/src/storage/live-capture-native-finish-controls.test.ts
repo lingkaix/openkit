@@ -120,9 +120,14 @@ vi.mock('node:worker_threads', async (load) => {
         });
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
+        const frame = args[0] as Record<string, unknown>;
+        const message =
+          frame.kind === 'core-write-command'
+            ? { ...(frame.command as Record<string, unknown>), id: frame.id }
+            : frame;
         probe.posts.push({
           worker: this,
-          message: args[0] as Record<string, unknown>,
+          message,
           order: ++probe.order,
         });
         super.postMessage(...args);
@@ -130,7 +135,9 @@ vi.mock('node:worker_threads', async (load) => {
       override emit(event: string | symbol, ...args: unknown[]): boolean {
         const value = args[0];
         if (event === 'message' && typeof value === 'object' && value !== null) {
-          const message = value as Record<string, unknown>;
+          const frame = value as Record<string, unknown>;
+          const message =
+            frame.kind === 'core-write-reply' ? (frame.reply as Record<string, unknown>) : frame;
           if (message.__finishControl) {
             probe.events.push({ ...message, order: ++probe.order });
             const action = probe.onFinish?.(this, message);
@@ -174,8 +181,8 @@ vi.mock('node:worker_threads', async (load) => {
   };
 });
 // A call-through notification witnesses the real tracked-reader drain, not a fabricated close barrier.
-vi.mock('./control-store-product-records.js', async (load) => {
-  const actual = await load<typeof import('./control-store-product-records.js')>();
+vi.mock('./control-product-writer.js', async (load) => {
+  const actual = await load<typeof import('./control-product-writer.js')>();
   return {
     ...actual,
     drainMainScopeReadHandles: (paths: readonly string[]) => {
