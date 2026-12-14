@@ -670,17 +670,48 @@ for (const rule of ['MG1', 'MG2', 'MG3', 'MG4', 'SC3', 'SC4', 'SC6'])
 // type or the named ports on the session loop. Dynamic dispatch needs review.
 function checkSessionLoop(sources, fixtures) {
   const functions = new Map();
+  const fields = new Map();
+  const deref = new Map();
+  const destructors = new Map();
   const roots = [];
   for (const [file, source] of sources) {
     if (fixtures.has(file)) continue;
     const text = production(source);
     const aliases = imports(text);
-    const impls = [...text.matchAll(/\bimpl(?:\s*<[^{};]*?>)?\s+(\w+)(?:\s*<[^{};]*?>)?\s*\{/g)].map(
-      (m) => ({ type: m[1], begin: m.index, end: closing(text, m.index + m[0].length - 1) })
-    );
+    // Rust drops owned fields even without a Drop impl. For discarded
+    // actions, any variant can carry the last handle to a buffer.
+    for (const m of text.matchAll(/\b(?:struct|enum)\s+(\w+)(?:\s*<[^{};]*?>)?\s*\{/g)) {
+      const begin = m.index + m[0].length - 1;
+      const members = new Map();
+      const body = text.slice(begin + 1, closing(text, begin));
+      for (const field of body.matchAll(
+        /\b(\w+)\s*:\s*(?!:)(?:(?:Option|Vec|Box|Arc)\s*<\s*)*(?:\w+::)*(\w+)/g
+      )) {
+        const type = (aliases.get(field[2]) ?? field[2]).split('::').at(-1);
+        members.set(field[1], type);
+      }
+      fields.set(m[1], members);
+    }
+    for (const m of text.matchAll(/\bstruct\s+(\w+)\s*\(\s*Arc\s*<\s*(\w+)\s*>\s*\)/g))
+      fields.set(m[1], new Map([['0', m[2]]]));
+    for (const m of text.matchAll(
+      /\bimpl\s+(?:\w+::)*Deref\s+for\s+(\w+)\s*\{\s*type\s+Target\s*=\s*(\w+)/g
+    ))
+      deref.set(m[1], m[2]);
+    const impls = [
+      ...text.matchAll(
+        /\bimpl(?:\s*<[^{};]*?>)?\s+((?:[\w:]+::)?Drop\s+for\s+)?(\w+)(?:\s*<[^{};]*?>)?\s*\{/g
+      ),
+    ].map((m) => ({
+      type: m[2],
+      drop: !!m[1],
+      begin: m.index,
+      end: closing(text, m.index + m[0].length - 1),
+    }));
     for (const m of text.matchAll(/\bfn\s+(\w+)\b[^;{}]*\{/g)) {
       const start = m.index + m[0].length - 1;
-      const type = impls.find((i) => i.begin < start && start < i.end)?.type;
+      const impl = impls.find((i) => i.begin < start && start < i.end);
+      const type = impl?.type;
       const name = m[1];
       const fn = {
         file,
@@ -692,12 +723,29 @@ function checkSessionLoop(sources, fixtures) {
         signature: m[0],
         body: text.slice(start, closing(text, start) + 1),
       };
+      if (impl?.drop && name === 'drop') {
+        destructors.set(type, fn);
+        continue;
+      }
       if (!functions.has(name)) functions.set(name, []);
       functions.get(name).push(fn);
-      if (file === 'main.rs' && (type === 'SessionControlLoop' || name === 'run_sessions'))
-        roots.push(fn);
+      if (file === 'main.rs' && name === 'run_sessions') roots.unshift(fn);
+      else if (file === 'main.rs' && type === 'SessionControlLoop') roots.push(fn);
     }
   }
+  // The coordinator parameter lives until process shutdown only while main
+  // runs the service once and run tail-calls run_sessions. Re-entry puts
+  // Epoch cleanup on the path to the next service.
+  const entryBody = (name) =>
+    functions.get(name)?.find((f) => f.file === 'main.rs' && !f.type)?.body ?? '';
+  const main = entryBody('main');
+  const run = entryBody('run');
+  const terminalEpoch =
+    /\bblock_on\s*\(\s*run\s*\(\s*\)\s*\)/.test(main) &&
+    !/\b(?:loop|while|for)\b/.test(main) &&
+    main.match(/\brun\s*\(/g)?.length === 1 &&
+    run.match(/\brun_sessions\s*\(/g)?.length === 1 &&
+    /\brun_sessions\s*\([^()]*\)\s*\.await\s*}$/.test(run);
   const ports = {
     control: 'HostControl',
     attempt_runtime: 'AttemptRuntime',
@@ -709,6 +757,18 @@ function checkSessionLoop(sources, fixtures) {
   const findings = [];
   const seen = new Set();
   const queue = roots.map((fn) => [fn, []]);
+  const dropped = new Set();
+  function traceDrop(type, via) {
+    if (dropped.has(type)) return;
+    dropped.add(type);
+    const destructor = destructors.get(type);
+    if (destructor) queue.push([destructor, via]);
+    // Prefer direct cleanup owners over a longer path through another variant.
+    const members = [...(fields.get(type) ?? [])];
+    members.sort((a, b) => Number(destructors.has(b[1])) - Number(destructors.has(a[1])));
+    for (const [field, member] of members) traceDrop(member, [...via, `${type}.${field}`]);
+  }
+  if (roots.length && !terminalEpoch) traceDrop('SessionControlLoop', ['SessionControlLoop']);
   for (const [fn, callers] of queue) {
     if (seen.has(fn)) continue;
     seen.add(fn);
@@ -721,6 +781,7 @@ function checkSessionLoop(sources, fixtures) {
     }
     // Only deferred work leaves the loop. Eager argument evaluation and the
     // synchronous admission code in AttemptRuntime::spawn remain in scope.
+    const transfers = [];
     for (const m of body.matchAll(
       /\b(?:spawn(?:_blocking|_epoch_blocking|_epoch_standing_task)?|dispatch_release_blocking)\s*\(/g
     )) {
@@ -733,24 +794,99 @@ function checkSessionLoop(sources, fixtures) {
       );
       if (!callback) continue;
       const open = from + callback.index;
+      if (/\bmove\b/.test(callback[0]))
+        transfers.push({ at: m.index, task: body.slice(open, end) });
       body = body.slice(0, open) + ' '.repeat(end - open) + body.slice(end);
     }
     const types = new Map();
-    for (const m of fn.signature.matchAll(/\b(\w+)\s*:\s*(?:&\s*(?:mut\s+)?)?(?:\w+::)*(\w+)/g))
-      types.set(m[1], m[2]);
-    for (const m of fn.body.matchAll(/\blet\s+(?:mut\s+)?(\w+)\s*=\s*(?:\w+::)*([A-Z]\w*)::\w+\s*\(/g))
-      types.set(m[1], m[2]);
-    for (const call of body.matchAll(/(\.\s*)?((?:\w+\s*::\s*)*\w+)\s*(?:\(|!\s*[({\[])/g)) {
+    const lineAt = (index) => source.slice(0, start + index).split('\n').length;
+    const location = (line) => {
+      const name = fn.name === 'drop' ? `${fn.type}::drop` : fn.name;
+      return [...callers, `${name}@${file}:${line}`];
+    };
+    function owned(name, type, index) {
+      if (!fields.has(type) && !destructors.has(type)) return;
+      // Moving a guard into a worker transfers ownership. An earlier exit
+      // still drops it on the loop.
+      const beforeExit = (at) =>
+        at >= index &&
+        !/\b(?:if|match|return|break|continue|drop)\b|\?/.test(body.slice(Math.max(index, 0), at));
+      for (const { at, task } of transfers) {
+        if (!beforeExit(at)) continue;
+        if (
+          new RegExp(`(?<![\\w.])${name}\\b`).test(task) &&
+          !new RegExp(`\\blet\\s+(?:mut\\s+)?${name}\\b`).test(task)
+        )
+          return;
+      }
+      traceDrop(type, location(lineAt(index)));
+    }
+    for (const m of fn.signature.matchAll(/\b(\w+)\s*:\s*(&\s*(?:mut\s+)?)?(?:\w+::)*(\w+)/g)) {
+      const type = (aliases.get(m[3]) ?? m[3]).split('::').at(-1);
+      types.set(m[1], type);
+      if (
+        terminalEpoch &&
+        fn.name === 'run_sessions' &&
+        type === 'EpochCoordinator' &&
+        !new RegExp(`\\bdrop\\s*\\(\\s*${m[1]}\\b|\\b${m[1]}\\s*=(?!=)`).test(body)
+      )
+        continue;
+      // Track parameters retained here. A by-value argument passed on to
+      // a helper is checked in that helper, not at the forwarding site.
+      if (
+        !m[2] &&
+        (fn.name === 'run_sessions' || !new RegExp(`\\b${m[1]}\\b(?!\\s*\\.)`).test(body))
+      )
+        owned(m[1], type, m.index - fn.signature.length + 1);
+    }
+    // An early return inside the drain loop drops any remaining actions.
+    for (const m of fn.signature.matchAll(/\b(\w+)\s*:\s*Vec\s*<\s*(\w+)\s*>/g)) {
+      const queue = new RegExp(
+        `let\\s+mut\\s+(\\w+)\\s*=\\s*(?:\\w+::)*VecDeque::from\\(\\s*${m[1]}\\s*\\)`
+      ).exec(body);
+      if (!queue) continue;
+      const drain = new RegExp(
+        `while\\s+let\\s+Some\\([^)]+\\)\\s*=\\s*${queue[1]}\\.pop_front\\(\\)\\s*\\{`
+      ).exec(body);
+      if (!drain) continue;
+      const open = drain.index + drain[0].length - 1;
+      const exit = /\breturn\b/.exec(body.slice(open, closing(body, open)));
+      if (exit) traceDrop(m[2], [...location(lineAt(open + exit.index)), `remaining ${queue[1]}`]);
+    }
+    for (const m of body.matchAll(
+      /\blet\s+(?:mut\s+)?(\w+)(?:\s*:\s*(?:\w+::)*(\w+)\s*=|\s*=\s*(?:\w+::)*([A-Z]\w*)(?:::\w+\s*\(|\s*\{))/g
+    )) {
+      const type = (aliases.get(m[2] ?? m[3]) ?? m[2] ?? m[3]).split('::').at(-1);
+      types.set(m[1], type);
+      if (m[2] || /::new\s*\($/.test(m[0]) || (m[0].endsWith('{') && destructors.has(type)))
+        owned(m[1], type, m.index);
+    }
+    // A worker builds the handshake result, but the loop owns it once received.
+    // Infer the concrete type from an unambiguous method on the result binding.
+    const received = new Map();
+    for (const m of body.matchAll(
+      /\blet\s+(?:mut\s+)?(\w+)\s*=\s*(?:match\s+)?\w+\s*\.\s*await_io_result\s*\(/g
+    ))
+      received.set(m[1], m.index);
+    for (const call of body.matchAll(/(\.\s*)?((?:\w+\s*::\s*)*\w+)\s*(?:\(|!\s*[({[])/g)) {
       const index = call.index;
-      const receiver = call[1] ? /(\w+)\s*$/.exec(body.slice(0, index))?.[1] : undefined;
+      const access = call[1] ? /(\bself\s*\.\s*)?(\w+)\s*$/.exec(body.slice(0, index)) : undefined;
+      const receiver = access?.[2];
       const parts = call[2].replace(/\s/g, '').split('::');
       const path = [aliases.get(parts[0]) ?? parts[0], ...parts.slice(1)].join('::');
       const name = path.split('::').at(-1);
+      if (!call[1] && name === 'drop') {
+        const arg = /^\s*(\w+)(::new\s*\(|\s*\))/.exec(body.slice(index + call[0].length));
+        if (arg)
+          traceDrop(arg[2].startsWith('::') ? arg[1] : types.get(arg[1]), location(lineAt(index)));
+        continue;
+      }
       const owner =
         receiver === 'self' || parts[0] === 'Self'
           ? fn.type
           : call[1]
-            ? (types.get(receiver) ?? ports[receiver])
+            ? ((access?.[1] ? fields.get(fn.type)?.get(receiver) : types.get(receiver)) ??
+              ports[receiver])
             : path.split('::').at(-2);
       // The coordinator is moved into run_sessions and never shared with a worker.
       if (
@@ -775,22 +911,26 @@ function checkSessionLoop(sources, fixtures) {
         ) ||
         (call[1] && /^(?:write|read|try_read|try_write|flush)$/.test(name)) ||
         (call[1] &&
+          name === 'join' &&
+          /^\s*\)/.test(body.slice(index + call[0].length)) &&
+          !(terminalEpoch && fn.type === 'EpochMemberMonitor' && fn.name === 'fence')) ||
+        (call[1] &&
           /^(?:wait|recv)$/.test(name) &&
           /^\s*\)\s*(?:\?|;)/.test(body.slice(index + call[0].length))) ||
         ((name === 'writeln' || name === 'write') &&
           call[0].includes('!') &&
           types.get(/^\s*(\w+)/.exec(body.slice(index + call[0].length))?.[1]) !== 'String');
-      const line = source.slice(0, start + index).split('\n').length;
-      const via = [...callers, fn.name + '@' + file + ':' + line];
+      const line = lineAt(index);
+      const via = location(line);
       if (forbidden) {
-        if (findings.at(-1)?.file === 'apps/nanohost/src/' + file && findings.at(-1)?.line === line)
+        if (findings.at(-1)?.file === `apps/nanohost/src/${file}` && findings.at(-1)?.line === line)
           continue;
         findings.push({
           rule: 'MG4',
-          file: 'apps/nanohost/src/' + file,
+          file: `apps/nanohost/src/${file}`,
           line,
           scope: groupOf(file) === 'exec_core' ? 'l0-module' : 'legacy-module',
-          message: 'session loop calls ' + path + ' via ' + via.join(' -> '),
+          message: `session loop calls ${path} via ${via.join(' -> ')}`,
         });
         continue;
       }
@@ -798,9 +938,10 @@ function checkSessionLoop(sources, fixtures) {
         call[1] ? !!f.type : !f.type || !!owner
       );
       const exact = candidates.filter((f) =>
-        owner ? f.type === owner : !call[1] && f.file === file && !f.type
+        owner
+          ? f.type === owner || (call[1] && f.type === deref.get(owner))
+          : !call[1] && f.file === file && !f.type
       );
-      if (!call[1] && path === 'drop') continue;
       // Unqualified collection calls are not evidence of a same-named Host method.
       const ambiguous = call[1] && ['clear', 'remove', 'collect'].includes(name);
       const targets = exact.length
@@ -808,6 +949,19 @@ function checkSessionLoop(sources, fixtures) {
         : !ambiguous && candidates.length === 1 && (!owner || call[1] || !candidates[0].type)
           ? candidates
           : [];
+      if (received.has(receiver) && targets.length === 1)
+        owned(receiver, targets[0].type, received.get(receiver));
+      // A discarded result is dropped here, including each element of a
+      // returned action vector. A named result can instead go to a worker.
+      if (
+        targets.length === 1 &&
+        /(?:\blet\s+_\s*=|\bdrop\s*\()\s*(?:\w+\s*\.\s*)*\w*\s*$/.test(body.slice(0, index))
+      ) {
+        const result = /->\s*(?:(?:Vec|Option|Box)\s*<\s*)*(?:\w+::)*(\w+)/.exec(
+          targets[0].signature
+        );
+        if (result) traceDrop(result[1], [...via, `${name} result`]);
+      }
       for (const target of targets) if (!seen.has(target)) queue.push([target, via]);
     }
   }
@@ -1014,8 +1168,8 @@ for (const operation of [
   'unsafe { libc::kill(pid, signal); }',
 ]) {
   loopPair(
-    'async fn run_sessions() { on_result(); } fn on_result() { ' + operation + ' }',
-    'async fn run_sessions() { spawn_epoch_blocking("worker", move || { ' + operation + ' }); }'
+    `async fn run_sessions() { on_result(); } fn on_result() { ${operation} }`,
+    `async fn run_sessions() { spawn_epoch_blocking("worker", move || { ${operation} }); }`
   );
 }
 loopPair(
@@ -1037,6 +1191,61 @@ loopPair(
 loopPair(
   'async fn run_sessions() { logger.lock(); spawn_epoch_blocking("a", move || {}); }',
   'async fn run_sessions() { spawn_epoch_standing_task("a", async move { spawn_epoch_blocking("b", move || logger.lock()); }); }'
+);
+
+// The worker creates the session. Its lifetime guard ends on the loop.
+const receiveSession =
+  'let mut next = match driver.await_io_result(rx).await { Ok(v) => v, Err(_) => return }; next.wait_closed().await;';
+loopPair(
+  `async fn run_sessions() { ${receiveSession} }`,
+  `async fn run_sessions() { tokio::spawn(async move { ${receiveSession} }); }`,
+  {
+    'session/session.rs':
+      'struct Session { lifetime: Option<crate::observe::Lifetime> } impl Session { async fn wait_closed(&mut self) {} }',
+    'observe/state.rs':
+      'struct Lifetime { state: Arc<State> } impl Drop for Lifetime { fn drop(&mut self) { self.state.clear(); } } impl State { fn clear(&self) { self.current.lock(); } }',
+  }
+);
+const cleanup = {
+  'observe/cleanup.rs':
+    'impl Drop for Guard { fn drop(&mut self) { std::fs::remove_file(path); } }',
+};
+loopPair('fn run_sessions(value: Guard) {}', 'fn run_sessions(value: &Guard) {}', cleanup);
+loopPair(
+  'fn run_sessions() { let guard = Guard::new(); if end { return; } tokio::spawn(async move { guard.finish(); }); }',
+  'fn run_sessions() { let guard = Guard::new(); tokio::spawn(async move { guard.finish(); }); }',
+  cleanup
+);
+loopPair(
+  'fn run_sessions() { drop(Guard::new()); }',
+  'fn run_sessions() { spawn_epoch_blocking("end", move || drop(Guard::new())); }',
+  cleanup
+);
+// Both the action and its last shared slot can run cleanup.
+for (const end of [
+  'impl Drop for Buffer { fn drop(&mut self) { self.slot.clear(); } } impl Slot { fn clear(&self) { self.bytes.try_lock(); } }',
+  'impl Drop for Slot { fn drop(&mut self) { self.bytes.lock(); } }',
+]) {
+  loopPair(
+    'fn run_sessions() { let _ = driver.control.step(event); }',
+    'fn run_sessions() { let pending = driver.control.step(event); spawn_epoch_blocking("end", move || drop(pending)); }',
+    {
+      'exec_core/actions.rs':
+        'impl HostControl { fn step(&mut self, event: Event) -> Vec<Action> { todo!() } } enum Action { Cleanup { buffers: Vec<Buffer> } }',
+      'exec_core/storage.rs':
+        'struct Buffer { slot: Handle } struct Handle(Arc<Slot>); impl std::ops::Deref for Handle { type Target = Slot; } ' +
+        end,
+    }
+  );
+}
+const drainActions =
+  'impl SessionControlLoop { fn apply(&self, items: Vec<Guard>) { let mut queue = VecDeque::from(items); while let Some(item) = queue.pop_front() { spawn_epoch_blocking("end", move || drop(item));';
+loopPair(`${drainActions} if stopped { return; } } } }`, `${drainActions} } } }`, cleanup);
+const epochService =
+  'async fn run() { run_sessions(epoch).await } async fn run_sessions(epoch: EpochCoordinator) {} impl Drop for EpochCoordinator { fn drop(&mut self) { self.worker.join(); } }';
+loopPair(
+  `fn main() { loop { runtime.block_on(run()); } } ${epochService}`,
+  `fn main() { runtime.block_on(run()); } ${epochService}`
 );
 
 const sampleTotal = red;
