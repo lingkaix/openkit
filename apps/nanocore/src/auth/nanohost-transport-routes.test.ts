@@ -30,7 +30,6 @@ import type {
   RecordNanoHostRuntimeTargetConnectionCloseInput,
   UpsertNanoHostRuntimeTargetInput,
 } from '../runtime/nanohost-runtime-target.js';
-import { mutateNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -46,7 +45,6 @@ import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs
 import { storageRequestId } from '../storage/storage-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
-  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
@@ -56,6 +54,7 @@ import {
 } from '../test-support/app.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import {
   postStockNanoHost,
   TEST_CREATE_RECEIPT_STORE_ID,
@@ -141,9 +140,7 @@ async function admitTransportFixture(coreDb: CoreDb) {
 
 /** Stages the observation record for these read-route cases through the Native record owner. */
 function transitionFixtureTarget(coreDb: CoreDb, input: ControlRuntimeTargetInput) {
-  return mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-    mutateNanoHostRuntimeTarget({ sqlite }, input)
-  );
+  return sandboxFixture(coreDb)('target', input);
 }
 
 async function allocateFixtureTarget(

@@ -10,7 +10,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
 import { registerOperationJsonRoutes } from '../operation-json-routes.js';
 import {
-  createNanoHostHarnessRuntime,
   openNanoHostHarnessHandle,
   prepareNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness-records.js';
@@ -21,13 +20,12 @@ import {
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { joinSandboxParticipantInTransaction } from '../storage/sandbox-participant-native.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { operationRequest } from '../test-support/operation-request.js';
-import { prepareTestReadySandbox } from '../test-support/sandbox-volume-fixture.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createAgentNativeEnvironmentService } from './agent-native-environment.js';
 import {
@@ -226,10 +224,7 @@ describe('Agent public native environment administration', () => {
       runtimeTargetId: 'target-native',
       timestamp: now,
     } as const;
-    f.native.setup((sqlite) => {
-      prepareTestReadySandbox(sqlite, runtime);
-      createNanoHostHarnessRuntime({ sqlite }, runtime);
-    });
+    sandboxFixture(f.native.sqlite.name)('register', { runtimes: [runtime] });
     const environment = f.service.view(actor, f.fileId).desired;
     expect(() =>
       f.native.setup((sqlite) =>
@@ -253,21 +248,22 @@ describe('Agent public native environment administration', () => {
         )
       )
     ).toThrow('measured Sandbox');
-    for (const row of [thread, hidden])
-      f.native.setup((sqlite) => {
-        const handle = {
-          launchId: testEntityId('launch', `as_${row.id.slice(3)}`),
-          harnessHandleId: `binding-${row.id}`,
-          bindingCompatibilityKey: 'c'.repeat(64),
-          effectiveSetupGeneration: 1,
-          harnessInstanceId: 'harness-native',
-          workspaceId: workspaceIdForOwner(row.owner),
-          threadId: row.id,
-          nativeEnvironment: { agentId: 'agent_native', ...environment },
-          timestamp: now,
-        };
-        openNanoHostHarnessHandle({ sqlite }, handle);
-        joinSandboxParticipantInTransaction(sqlite, {
+    for (const row of [thread, hidden]) {
+      const handle = {
+        launchId: testEntityId('launch', `as_${row.id.slice(3)}`),
+        harnessHandleId: `binding-${row.id}`,
+        bindingCompatibilityKey: 'c'.repeat(64),
+        effectiveSetupGeneration: 1,
+        harnessInstanceId: 'harness-native',
+        workspaceId: workspaceIdForOwner(row.owner),
+        threadId: row.id,
+        nativeEnvironment: { agentId: 'agent_native', ...environment },
+        timestamp: now,
+      };
+      sandboxFixture(f.native.sqlite.name)('register', {
+        runtimes: [],
+        handles: [handle],
+        claim: {
           ...handle,
           sandboxRuntimeId: runtime.sandboxRuntimeId,
           participantId: testEntityId('sp', row.id),
@@ -286,8 +282,9 @@ describe('Agent public native environment administration', () => {
           originalPlacementRef: `placement-${row.id}`,
           attemptId: testEntityId('attempt', row.id),
           harnessSequence: 1,
-        });
+        },
       });
+    }
     expect(f.service.view(actor, f.fileId).applied).toEqual([
       {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',

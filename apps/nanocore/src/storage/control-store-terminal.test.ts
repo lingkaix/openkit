@@ -82,6 +82,7 @@ function nativeBody(
       // Load the same production graph compiled by the existing invocation-private setup.
       // No database is opened through its transport; the actual body remains on this thread.
       const p = await import(${JSON.stringify(compiled)});
+      const {CONTROL_RECEIPT_WRITERS}=await import(new URL('./receipt-table-writes.js',${JSON.stringify(compiled)}));
       const handles = p;
       const db = handles.openWorkspaceDb(root, input.owner.workspaceId);
       try {
@@ -94,7 +95,7 @@ function nativeBody(
             db.sqlite.prepare("UPDATE control_product_entries SET content_json=json_set(content_json,'$.byteLength',json_extract(content_json,'$.byteLength')+1) WHERE kind='event' AND turn_id=?").run(input.turn.record.id);
           const result = mode === 'generic-products'
             ? p.applyControlProducts(db.sqlite, input.owner, [input.turn], [])
-            : p.applyControlTerminal(db, input, prepared, false, p.createWorkLifecycleOwner());
+            : p.applyControlTerminal(db, input, prepared, CONTROL_RECEIPT_WRITERS, false, p.createWorkLifecycleOwner());
           db.sqlite.exec('RELEASE terminal_body');
           if (mode === 'rollback') throw new Error('outer rollback');
           return result;

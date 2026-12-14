@@ -3,20 +3,14 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { connect as connectHttp2, createServer as createHttp2Server } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
 import { commandRequestExpiresAt, commandRequestKey } from '../lib/store.js';
-import { settleCoreIdleJournal } from '../runtime/core-journal-records.js';
 import {
-  closeSchedulerExecutionAttemptWithFence,
-  markSchedulerExecutionAttemptClosing,
   requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
 } from '../runtime/execution-attempt-records.js';
@@ -26,8 +20,6 @@ import {
   createExecutionStepJournalReader,
   executionJournalProcessWitness,
   hasIdleCleanupExecution,
-  settleExecutionJournalStep,
-  writeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
 import { ExecutionReconciler } from '../runtime/execution-reconciler.js';
 import type {
@@ -41,36 +33,33 @@ import {
   drainNanoHostSandboxAdmission,
   isRc2SandboxIngressSealed,
 } from '../runtime/nanohost-harness-records.js';
-import {
-  allocateNanoHostRuntimeTargetConnectionGeneration,
-  mutateNanoHostRuntimeTarget,
-} from '../runtime/nanohost-runtime-target-records.js';
 import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
 import {
   admitWorkerImageEnvironment,
   insertWorkerImageSettlementInTransaction,
   readWorkerImageSettlement,
 } from '../runtime/worker-image-settlements-records.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import {
   fixtureSandboxIdentity as nanoHostBackendSessionId,
   fixtureSandboxIdentity as nanoHostSandboxId,
 } from '../test-support/sandbox-identity.js';
-import { prepareTestReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import type { NanoHostCoreReads } from './control-kernel-port.js';
-import { controlStoreFor } from './control-store.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
+import { prepareNanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-native.js';
 import type { AdmittedNanoHostTransportStorage } from './nanohost-transport-owner.js';
 
 /** Supplies journal primitive inputs only; no resident, receiver result or physical authority. */
@@ -183,9 +172,10 @@ describe('Core execution candidate discovery', () => {
         if (page.next === null && page.candidates.length === 0 && !queued) {
           queued = true;
           queueMicrotask(() => {
-            const invocation = controlStoreFor(db.sqlite).write(() =>
-              writeExecutionJournalIntent(db, committed)
-            );
+            const invocation = sandboxFixture(db.sqlite.name)('intent', {
+              dataRoot: db.dataRoot,
+              intent: committed,
+            });
             projection = { ref: invocation.ref, revision: 1 };
             reconciler.wake();
           });
@@ -234,9 +224,10 @@ describe('Core execution candidate discovery', () => {
     const earlier = collection(2);
     const exhausted = collection(3);
     const commitProjection = (intent: ExecutionJournalIntent) => {
-      const invocation = controlStoreFor(db.sqlite).write(() =>
-        writeExecutionJournalIntent(db, intent)
-      );
+      const invocation = sandboxFixture(db.sqlite.name)('intent', {
+        dataRoot: db.dataRoot,
+        intent: intent,
+      });
       projections.push({ ref: invocation.ref, revision: 1 });
     };
     const discovery = vi
@@ -280,6 +271,8 @@ describe('Core execution candidate discovery', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-execution-pending-selection-'));
     ensureLayout(dataRoot);
     const db = openCoreDb(dataRoot);
+    applyMigrations(db);
+    await openAdmittedTestNanoHost(db);
     const nanoHostPath = join(dataRoot, 'server/extensions/nanohost/state.sqlite');
     mkdirSync(dirname(nanoHostPath), { recursive: true });
     const writer = new Database(nanoHostPath);
@@ -301,13 +294,7 @@ describe('Core execution candidate discovery', () => {
     let physicalConnection: object | undefined;
     let client: ReturnType<typeof connectHttp2> | undefined;
     try {
-      applyMigrations(db);
       writer.pragma('foreign_keys = ON');
-      migrate(drizzle(writer), {
-        migrationsFolder: fileURLToPath(
-          new URL('../../drizzle/extensions/nanohost/', import.meta.url)
-        ),
-      });
       const ownerUserId = ensureLocalUser(db);
       const store = await createDemoStore({ dataRoot });
       recordWorkspaceOwnerMembership({ coreDb: db, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
@@ -376,9 +363,10 @@ describe('Core execution candidate discovery', () => {
         status: 'completed',
         completedAt: createdAt,
       });
-      const attempt = controlStoreFor(db.sqlite).write(() => {
-        markSchedulerExecutionAttemptClosing(db, { attemptId, cause: 'terminal-publication' });
-        return closeSchedulerExecutionAttemptWithFence(db, {
+      const attempt = sandboxFixture(db.sqlite.name)('closeAttempt', {
+        dataRoot: db.dataRoot,
+        attemptId,
+        fence: {
           correlation: schedulerExecutionCorrelation(prepared),
           fenceRef: 'fence:pending-selection',
           proof: {
@@ -389,7 +377,7 @@ describe('Core execution candidate discovery', () => {
             integrationDrain: true,
             routesRevoked: true,
           },
-        });
+        },
       });
       const originPhysicalEpoch = 'hepoch_019af584-eeee-7abc-8123-456789abcdef';
       const imageDigest = `sha256:${'a'.repeat(64)}`;
@@ -398,14 +386,10 @@ describe('Core execution candidate discovery', () => {
         identityId: 'pending-selection-owner',
         deploymentId: 'pending-selection-deployment',
       };
-      const { connectionGeneration } = writer
-        .transaction(() =>
-          allocateNanoHostRuntimeTargetConnectionGeneration(owner, {
-            ...target,
-            observedAt: createdAt,
-          })
-        )
-        .immediate();
+      const { connectionGeneration } = sandboxFixture(writer.name)('allocateTarget', {
+        ...target,
+        observedAt: createdAt,
+      });
       server.listen(0, '127.0.0.1');
       await once(server, 'listening');
       const address = server.address();
@@ -430,14 +414,14 @@ describe('Core execution candidate discovery', () => {
             read((sqlite) => isRc2SandboxIngressSealed({ sqlite }, incarnationId)),
           transport: unused,
           harnessLifecycle: unused,
+          prepareRuntimeTarget: async (input, occurrenceId) =>
+            read((sqlite) => prepareNanoHostRuntimeTargetTransition(sqlite, input, occurrenceId)),
           async transitionRuntimeTarget(_kernel, original) {
             expect(original.retirement).toBeNull();
             expect(original.input.kind).toBe('ready');
             return {
               state: 'ready',
-              value: writer
-                .transaction(() => mutateNanoHostRuntimeTarget(owner, original.input))
-                .immediate(),
+              value: sandboxFixture(writer.name)('target', original.input),
             };
           },
         },
@@ -495,27 +479,43 @@ describe('Core execution candidate discovery', () => {
             defaultsDigest: commandInputHash({}),
             values: {},
           });
-          const runtimeInput = {
-            adapterId: 'codex',
-            adapterVersion: 'fixture',
-            harnessBindingRef: 'harness-binding:pending-selection',
-            harnessCompatibilityKey: 'f'.repeat(64),
-            harnessInstanceId: 'harness:pending-selection',
-            imageDigest,
-            originPhysicalEpoch,
-            runtimeTargetId: identity.runtimeTargetId,
-            sandboxBindingRef,
-            sandboxCompatibilityKey,
-            sandboxIntegrationBindingRef: 'integration-binding:pending-selection',
-            sandboxRuntimeId: incarnationId,
-            timestamp: createdAt,
-          };
-          prepareTestReadySandbox(writer, runtimeInput, {
-            workspaceId: entry.workspaceId,
-            threadId: entry.threadId,
-            responsibleUserId: FIXTURE_LOCAL_USER_ID,
-            launchId,
-          });
+        })
+        .immediate();
+      const runtimeInput = {
+        adapterId: 'codex',
+        adapterVersion: 'fixture',
+        harnessBindingRef: 'harness-binding:pending-selection',
+        harnessCompatibilityKey: 'f'.repeat(64),
+        harnessInstanceId: 'harness:pending-selection',
+        imageDigest,
+        originPhysicalEpoch,
+        runtimeTargetId: identity.runtimeTargetId,
+        sandboxBindingRef,
+        sandboxCompatibilityKey,
+        sandboxIntegrationBindingRef: 'integration-binding:pending-selection',
+        sandboxRuntimeId: incarnationId,
+        timestamp: createdAt,
+      };
+      sandboxFixture(writer.name)('harness', {
+        runtime: runtimeInput,
+        volume: {
+          workspaceId: entry.workspaceId,
+          threadId: entry.threadId,
+          responsibleUserId: FIXTURE_LOCAL_USER_ID,
+          launchId,
+          layout: {
+            family: 'fixture',
+            version: '1',
+            uid: 1000,
+            gid: 1000,
+            workingDirectory: '/workspace',
+            platform: { architecture: 'amd64', os: 'linux' },
+            targets: [{ target: '/workspace' }],
+          },
+        },
+      });
+      writer
+        .transaction(() => {
           createNanoHostHarnessRuntime(owner, runtimeInput);
           const storage = writer
             .prepare(
@@ -616,33 +616,32 @@ describe('Core execution candidate discovery', () => {
         return { intent, requestId, ref: { execution, stepId: intent.stepId } };
       };
       const bridge = buildIntent('bridge.close', 1000);
-      controlStoreFor(db.sqlite).write(() => {
-        expect(requireSchedulerExecutionAttempt(db, attemptId)).toEqual(attempt);
-        expect(nanoHost.readBackendSession({ attemptId })).toMatchObject({
-          state: 'ready',
-          value: { ...identity, attemptId, originPhysicalEpoch },
-        });
-        expect(nanoHost.readResident(sandboxBindingRef)).toEqual({
-          state: 'ready',
-          value: {
-            binding: sandboxBindingRef,
-            origin: originPhysicalEpoch,
-            target: identity.runtimeTargetId,
-            drain: 'draining',
-            refusalDrained: true,
-          },
-        });
-        writeExecutionJournalIntent(db, bridge.intent, executionJournalProcessWitness());
+      expect(requireSchedulerExecutionAttempt(db, attemptId)).toEqual(attempt);
+      expect(nanoHost.readBackendSession({ attemptId })).toMatchObject({
+        state: 'ready',
+        value: { ...identity, attemptId, originPhysicalEpoch },
       });
-      controlStoreFor(db.sqlite).write(() =>
-        settleCoreIdleJournal(
-          db,
-          bridge.intent,
-          'completed',
-          commandInputHash({ sandboxId, state: 'closed' }),
-          executionJournalProcessWitness()
-        )
-      );
+      expect(nanoHost.readResident(sandboxBindingRef)).toEqual({
+        state: 'ready',
+        value: {
+          binding: sandboxBindingRef,
+          origin: originPhysicalEpoch,
+          target: identity.runtimeTargetId,
+          drain: 'draining',
+          refusalDrained: true,
+        },
+      });
+      sandboxFixture(db.sqlite.name)('intent', {
+        dataRoot: db.dataRoot,
+        intent: bridge.intent,
+        witness: executionJournalProcessWitness(),
+      });
+      sandboxFixture(db.sqlite.name)('settleIdle', {
+        dataRoot: db.dataRoot,
+        intent: bridge.intent,
+        witness: executionJournalProcessWitness(),
+        fingerprint: commandInputHash({ sandboxId, state: 'closed' }),
+      });
       const root = await reader.readExecution(bridge.ref.execution);
       const completed = await reader.readInvocation(bridge.ref);
       expect(root.phase).toBe('closed');
@@ -665,9 +664,11 @@ describe('Core execution candidate discovery', () => {
         BEGIN SELECT RAISE(ABORT, 'injected discovery pre-delete cut'); END`);
       const deletion = buildIntent('sandbox.delete', 1001);
       expect(() =>
-        controlStoreFor(db.sqlite).write(() =>
-          writeExecutionJournalIntent(db, deletion.intent, executionJournalProcessWitness())
-        )
+        sandboxFixture(db.sqlite.name)('intent', {
+          dataRoot: db.dataRoot,
+          intent: deletion.intent,
+          witness: executionJournalProcessWitness(),
+        })
       ).toThrow('injected discovery pre-delete cut');
       db.sqlite.exec('DROP TRIGGER reject_discovery_delete_intent');
 
@@ -675,12 +676,14 @@ describe('Core execution candidate discovery', () => {
       const historical = [];
       for (let index = 1; index <= 160; index += 1) {
         const intent = discoveryIntent(index);
-        const original = controlStoreFor(db.sqlite).write(() =>
-          writeExecutionJournalIntent(db, intent)
-        );
+        const original = sandboxFixture(db.sqlite.name)('intent', {
+          dataRoot: db.dataRoot,
+          intent: intent,
+        });
         const historicalRoot = await reader.readExecution(original.ref.execution);
-        controlStoreFor(db.sqlite).write(() =>
-          settleExecutionJournalStep(db, {
+        sandboxFixture(db.sqlite.name)('settleStep', {
+          dataRoot: db.dataRoot,
+          input: {
             ref: original.ref,
             expectedExecutionRevision: historicalRoot.revision,
             state: 'completed',
@@ -693,8 +696,8 @@ describe('Core execution candidate discovery', () => {
             nextPhase: 'closed',
             terminalCause: null,
             exclusionRefs: [],
-          })
-        );
+          },
+        });
         historical.push(original.ref);
       }
       const poisoned = historical[0]!;

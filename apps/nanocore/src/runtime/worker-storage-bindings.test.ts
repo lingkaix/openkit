@@ -14,7 +14,6 @@ import {
   listSchedulerAdmissionEntriesForWorkspace,
   requireSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
-import { admitCoreScheduler } from '../storage/control-store-admission.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { arm, observe, within } from '../storage/core-write-witness-journal.fixture.js';
@@ -32,6 +31,7 @@ import {
   markSchedulerExecutionAttemptClosing,
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
+import { admitCoreScheduler } from './scheduler-admission-operations.js';
 import { stageSchedulerStartInput } from './scheduler-input-staging.js';
 import { workerStorageWorkSlotRef } from './worker-governance-turn-executor.js';
 import {

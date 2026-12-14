@@ -68,6 +68,7 @@ import {
   hasQueuedNanoHostHarnessOperation,
   prepareNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness-records.js';
+import { admitCoreScheduler } from '../runtime/scheduler-admission-operations.js';
 import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
@@ -99,7 +100,6 @@ import {
 import { requireChannelStorage } from './communication-inbound.js';
 import { communicationOwner } from './communication-owner.js';
 import type { ControlKernelStore } from './control-kernel-port.js';
-import { admitCoreScheduler } from './control-store-admission.js';
 import { WorkspaceQueueInputRefSchema } from './control-store-admission-codecs.js';
 import { commandInputHash, frameControlScalarText } from './control-store-input.js';
 import {

@@ -12,17 +12,13 @@ import { expect, it } from 'vitest';
 import { listNanoHostTransportTokenRecords } from '../auth/nanohost-transport-token-store.js';
 import { openNanoHostHarnessHandle } from '../runtime/nanohost-harness.js';
 import { readNanoHostMeasuredHarnessIdentity } from '../runtime/nanohost-harness-records.js';
-import {
-  allocateNanoHostRuntimeTargetConnectionGeneration,
-  upsertNanoHostRuntimeTarget,
-} from '../runtime/nanohost-runtime-target-records.js';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { readWorkerImageSettlement } from '../runtime/worker-image-settlements-records.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import {
   createTestHarnessOnReadySandbox,
-  prepareTestReadySandbox,
   setTestNanoHostSandboxSlots,
 } from '../test-support/sandbox-volume-fixture.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
@@ -30,9 +26,10 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { openCoreReadDb } from './db.js';
+import { openCoreDb, openCoreReadDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
+import { applyMigrations } from './migrate.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import {
   inspectNanoHostRuntimeTargetTransition,
@@ -44,6 +41,7 @@ import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 import type { StorageResult } from './storage-owner.js';
 import { ControlWorkerImageInputSchema } from './worker-image-codecs.js';
+import { nativeProductScope } from './workspace-file-records.js';
 
 it('commits local Harness and image tuples without admitting mixed Core operations', async () => {
   const timestamp = '2026-11-21T00:00:00.000Z';
@@ -112,37 +110,30 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
           new URL('../../drizzle/extensions/nanohost/', import.meta.url)
         ),
       });
-      const owner = { sqlite };
-      const target = allocateNanoHostRuntimeTargetConnectionGeneration(owner, {
-        deploymentId: 'deployment-native',
-        identityId: 'identity-native',
-        observedAt: timestamp,
-        targetId,
-      });
-      upsertNanoHostRuntimeTarget(owner, {
-        ...target,
-        freshEmpty: true,
+      sandboxFixture(path)('readyTarget', {
+        allocation: {
+          deploymentId: 'deployment-native',
+          identityId: 'identity-native',
+          observedAt: timestamp,
+          targetId,
+        },
         physicalEpoch,
         receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-        predecessorFenced: true,
-        ready: true,
       });
       setTestNanoHostSandboxSlots(sqlite, targetId, 3);
       const setup = inputs[0] as Extract<(typeof inputs)[number], { kind: 'runtime.create' }>;
-      sqlite
-        .transaction(() => {
-          for (const suffix of ['', '-later', '-accepting']) {
-            prepareTestReadySandbox(sqlite, {
-              ...setup,
-              harnessBindingRef: setup.harnessBindingRef + suffix,
-              harnessInstanceId: setup.harnessInstanceId + suffix,
-              sandboxBindingRef: setup.sandboxBindingRef + suffix,
-              sandboxIntegrationBindingRef: setup.sandboxIntegrationBindingRef + suffix,
-              sandboxRuntimeId: setup.sandboxRuntimeId + suffix,
-            });
-          }
-        })
-        .immediate();
+      sandboxFixture(path)(
+        'harnesses',
+        ['', '-later', '-accepting'].map((suffix) => ({
+          ...setup,
+          maxActiveTurns: setup.maxActiveTurns ?? 1,
+          harnessBindingRef: setup.harnessBindingRef + suffix,
+          harnessInstanceId: setup.harnessInstanceId + suffix,
+          sandboxBindingRef: setup.sandboxBindingRef + suffix,
+          sandboxIntegrationBindingRef: setup.sandboxIntegrationBindingRef + suffix,
+          sandboxRuntimeId: setup.sandboxRuntimeId + suffix,
+        }))
+      );
     } finally {
       sqlite.close();
     }
@@ -284,10 +275,17 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
   try {
     ensureLayout(root);
     const corePath = join(root, 'server/db/core.sqlite');
+    const initial = openCoreDb(root);
+    try {
+      applyMigrations(initial);
+    } finally {
+      initial.sqlite.close();
+    }
     await worker.open({
       database: `core:${corePath}`,
       path: corePath,
-      create: true,
+      contentMount: nativeProductScope(root, { kind: 'server' }).contentMount,
+      create: false,
       initialize: 'core',
       productOwner: { kind: 'server' },
       dataRoot: root,
@@ -304,6 +302,7 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
       owner: 'nanohost',
     });
 
+    await worker.closeServerOwner(root, 'nanohost');
     const bind = async () => {
       const bound = await worker.bindNanoHostOwner(
         root,

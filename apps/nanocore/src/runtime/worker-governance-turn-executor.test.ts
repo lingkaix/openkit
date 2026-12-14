@@ -1,3 +1,4 @@
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 // openkit-test-platform: posix
 
 import { execFile, execFileSync } from 'node:child_process';
@@ -239,11 +240,7 @@ import {
   fixtureSandboxIdentity as nanoHostBackendSessionId,
   fixtureSandboxIdentity as nanoHostSandboxId,
 } from '../test-support/sandbox-identity.js';
-import {
-  prepareTestReadySandbox,
-  stopTestReadySandbox,
-  testVolumeAllocation,
-} from '../test-support/sandbox-volume-fixture.js';
+import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import {
   createTestQueueEntry,
   schedulerFixtureInput,
@@ -909,8 +906,9 @@ function releasedFixtureVolume(
     runtimeTargetId: target.targetId,
     timestamp: new Date().toISOString(),
   };
-  return mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-    prepareTestReadySandbox(sqlite, runtime, {
+  return sandboxFixture(coreDb)('released', {
+    runtime,
+    volume: {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId,
       responsibleUserId: LOCAL_USER_ID,
@@ -924,9 +922,7 @@ function releasedFixtureVolume(
         platform: { architecture: 'amd64', os: 'linux' },
         targets: [{ target: '/sandbox' }, { target: '/workspace' }],
       },
-    });
-    const { storageRef } = stopTestReadySandbox(sqlite, runtime);
-    return getWorkerStorageBinding({ sqlite }, { storageRef })!;
+    },
   });
 }
 

@@ -72,6 +72,7 @@ import { createSchedulerExecutionAttempt } from '../runtime/execution-attempt-re
 import { raiseRecordedPendingRequest } from '../runtime/pending-request-flow.js';
 import { claimOrRefuseGrant, pendingRequestItemId } from '../runtime/pending-requests.js';
 import { startRecurringScheduleService } from '../runtime/recurring-schedule-service.js';
+import * as schedulerPublication from '../runtime/scheduler-admission-operations.js';
 import {
   type SchedulerAttemptMaintenanceInput,
   startSchedulerAttemptMaintenanceService,
@@ -113,7 +114,6 @@ import {
 } from '../workspace-sharing.js';
 import { lightAppDbPath } from './app-db.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
-import * as schedulerPublication from './control-store-admission.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import type { ControlTerminalTransition } from './control-store-products.js';
 import {

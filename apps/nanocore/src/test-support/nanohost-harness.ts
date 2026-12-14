@@ -1,25 +1,10 @@
 import type { AdmittedNanoHostHarnessTurnLifecycle } from '../runtime/nanohost-harness.js';
-import type { NanoHostParticipantOwner } from '../runtime/nanohost-harness-records.js';
 import type { CoreDb } from '../storage/db.js';
-import {
-  closeSandboxParticipantInTransaction,
-  joinSandboxParticipantInTransaction,
-  settleP3UnknownOperationInTransaction,
-  settleParticipantRun,
-  withdrawOrContradictP3InspectionInTransaction,
-} from '../storage/sandbox-participant-native.js';
+import type { joinSandboxParticipantInTransaction } from '../storage/sandbox-participant-native.js';
 import { reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
 import { testEntityId } from './entity-ids.js';
 
-/** The same SandboxParticipant owner the Harness lifecycle assembly passes. */
-export const testNanoHostParticipantOwner: NanoHostParticipantOwner = {
-  settleParticipantRun,
-  joinParticipant: (sqlite, input) => joinSandboxParticipantInTransaction(sqlite, input),
-  closeParticipant: (sqlite, input) => closeSandboxParticipantInTransaction(sqlite, input),
-  withdrawP3Inspection: (sqlite, input) =>
-    withdrawOrContradictP3InspectionInTransaction(sqlite, input),
-  settleP3Operation: (sqlite, input) => settleP3UnknownOperationInTransaction(sqlite, input),
-};
+export { testNanoHostParticipantOwner } from './harness-participant.js';
 
 import {
   acknowledgeTestExternalWorkspaceConsumer as acknowledgeExternal,
@@ -62,9 +47,8 @@ export async function acknowledgeTestExternalWorkspaceConsumer(
   return acknowledgeExternal(coreDb, input, await harnessOwner(coreDb));
 }
 
-/** Claims an isolated fixture's original worker run using the same JOIN as Harness submission. */
-export function joinTestHarnessRun(
-  sqlite: Parameters<typeof joinSandboxParticipantInTransaction>[0],
+/** Builds the claim for an isolated fixture's original worker run using the same JOIN as Harness submission. */
+export function testHarnessJoin(
   input: Pick<
     Parameters<typeof joinSandboxParticipantInTransaction>[1],
     | 'workspaceId'
@@ -81,7 +65,7 @@ export function joinTestHarnessRun(
   > & { agentId?: string }
 ) {
   const participantId = testEntityId('sp', input.attemptId);
-  joinSandboxParticipantInTransaction(sqlite, {
+  return {
     ...input,
     participantId,
     dbGeneration: 1,
@@ -95,6 +79,5 @@ export function joinTestHarnessRun(
     exposureVersion: '1',
     launchSpecDigest: 'spec',
     originalPlacementRef: input.sandboxRuntimeId,
-  });
-  return participantId;
+  } satisfies Parameters<typeof joinSandboxParticipantInTransaction>[1];
 }

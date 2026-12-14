@@ -23,6 +23,7 @@ import {
 } from '../runtime/execution-journal.js';
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
 import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
+import { restoreNanoHostSandboxAdmissionIfSafe } from '../runtime/nanohost-harness.js';
 import { drainNanoHostSandboxAdmission } from '../runtime/nanohost-harness-records.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
@@ -286,6 +287,38 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
     sandboxBindingRef,
     sandboxId,
   };
+  const currentDrain = () =>
+    readAdmittedTestNanoHost(
+      core,
+      (sqlite) =>
+        sqlite
+          .prepare(
+            'SELECT drain_state AS drain, updated_at AS claimedAt FROM sandbox_runtime_records WHERE sandbox_runtime_id=? AND sandbox_binding_ref=?'
+          )
+          .get(sandboxId, sandboxBindingRef) as { drain: string; claimedAt: string }
+    );
+  async function restoreAdmission() {
+    const before = currentDrain();
+    expect(before.drain).toBe('draining');
+    await restoreNanoHostSandboxAdmissionIfSafe(
+      core,
+      { sandboxRuntimeId: sandboxId },
+      {
+        write: f.storage.owner.writeIdleHarnessDrain,
+        authority: {
+          target: {
+            targetId,
+            identityId: targetId,
+            deploymentId,
+            connectionGeneration: 1,
+            physicalEpoch,
+          },
+          rollback: { sandboxBindingRef, claimedAt: before.claimedAt },
+        },
+      }
+    );
+    expect(currentDrain().drain).toBe('accepting');
+  }
   async function rebind() {
     const successor = allocateEntityId('sbxi');
     await seedSandbox(nativePath, {
@@ -325,6 +358,7 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
     ...f,
     command,
     rebind,
+    restoreAdmission,
     decision,
     sandboxId,
     original,
@@ -467,4 +501,17 @@ it('X8 W11 withdrawal committed before rebind retains the original idle delete r
   await f.rebind();
   await f.exchange.exchange(f.connection, inventory());
   expect(f.object(f.sandboxId)).toMatchObject(expected);
+});
+
+it('X8 W11 real Native drain restoration before public idle intent refuses withdrawal without a pause', async () => {
+  const f = await idleResident();
+  await f.restoreAdmission();
+  await expect(publishCoreJournal(f.core, f.command)).rejects.toThrow(
+    /idle cleanup resident is stale/i
+  );
+  expect(f.decision()).toBeUndefined();
+  expect(f.object(f.sandboxId)).toEqual(f.original);
+  await f.exchange.exchange(f.connection, inventory());
+  expect(f.object(f.sandboxId)?.want).toBe('run');
+  expect(f.object(f.sandboxId)?.settlementMeta?.idleDeleteReceiptRequired).not.toBe(true);
 });

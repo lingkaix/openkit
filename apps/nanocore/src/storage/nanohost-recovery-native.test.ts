@@ -92,11 +92,9 @@ import {
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import {
-  joinTestHarnessRun,
-  testNanoHostParticipantOwner,
-} from '../test-support/nanohost-harness.js';
+import { testHarnessJoin } from '../test-support/nanohost-harness.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { fixtureSandboxIdentity as nanoHostBackendSessionId } from '../test-support/sandbox-identity.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
@@ -140,7 +138,6 @@ import {
   resolveAdmittedNanoHostFinalBinding,
   resolveAdmittedNanoHostWorkerBinding,
 } from './nanohost-worker-binding.js';
-import { beginSandboxStopInTransaction } from './sandbox-stop-atomic.js';
 import {
   type ControlWorkerFinalStatusCommand,
   WorkerFinalStatusRefusal,
@@ -474,34 +471,11 @@ async function queuedSubmission(seedHarness = true) {
     capabilityTokenHash: 'c'.repeat(64),
   });
   if (seedHarness)
-    f.owner.setup((sqlite) => {
-      sqlite
-        .prepare(`INSERT INTO sandbox_runtime_records (
-      sandbox_runtime_id,runtime_target_id,origin_physical_epoch,sandbox_binding_ref,
-      sandbox_integration_binding_ref,sandbox_compatibility_key,image_digest,environment_class,
-      max_open_sessions,max_harnesses,max_active_turns,lifecycle_state,health_state,drain_state,
-      cleanup_state,created_at,updated_at
-    ) VALUES (?,?,?,'sandbox-binding','sandbox-integration','compat','image','local',
-      2,2,1,'open','ready','accepting','clean',?,?)`)
-        .run(sandboxIncarnation, targetId, physicalEpoch, created, created);
-      sqlite
-        .prepare(`INSERT INTO harness_instance_records (
-      harness_instance_id,sandbox_runtime_id,harness_binding_ref,harness_compatibility_key,
-      runtime_family,adapter_id,adapter_version,protocol_version,capabilities_json,
-      max_open_sessions,max_active_turns,open_session_count,active_turn_count,lifecycle_state,
-      drain_state,next_sequence,operation_state,operation_id,operation_sequence,operation,
-      command_body_json,command_fingerprint,created_at,updated_at
-    ) VALUES ('harness',?,'harness-binding','compat','local','adapter','version',1,'[]',
-      2,1,1,0,'open','accepting',1,'queued',?,1,'turn.start',?,?,?,?)`)
-        .run(sandboxIncarnation, operationId, body, sha256Hex(body), created, created);
-      sqlite
-        .prepare(`INSERT INTO harness_handles (
-      harness_handle_id,harness_instance_id,launch_id,workspace_id,thread_id,
-      binding_compatibility_key,effective_setup_generation,native_handle_state,
-      next_turn_sequence,cleanup_state,created_at,updated_at,image_digest
-    ) VALUES ('session-binding','harness',?,?,?,'compat',1,'ready',0,'clean',?,?,'image')`)
-        .run(launchId, workspaceId, threadId, created, created);
-      joinTestHarnessRun(sqlite, {
+    sandboxFixture(f.owner.sqlite.name)('queued', {
+      targetId,
+      physicalEpoch,
+      body,
+      claim: testHarnessJoin({
         workspaceId,
         threadId,
         launchId,
@@ -513,7 +487,7 @@ async function queuedSubmission(seedHarness = true) {
         harnessSequence: 1,
         timestamp: created,
         originalLaunchRef: operationId,
-      });
+      }),
     });
   const input = {
     lease,
@@ -1511,13 +1485,11 @@ function attachOriginalStorage(
 it('releases only the cleaned Sandbox attachment and exact revision on the admitted Native owner', async () => {
   const { f, core, actor } = await admitOriginal();
   const attached = attachOriginalStorage(f, actor.id, 'sandbox-binding');
-  f.owner.setup((sqlite) =>
-    beginSandboxStopInTransaction(sqlite, {
-      sandboxRuntimeId: sandboxIncarnation,
-      stopRequestId: 'native-storage-release',
-      timestamp: acceptedAt,
-    })
-  );
+  sandboxFixture(f.owner.sqlite.name)('beginStop', {
+    sandboxRuntimeId: sandboxIncarnation,
+    stopRequestId: 'native-storage-release',
+    timestamp: acceptedAt,
+  });
   const original = {
     workspaceCleanupReadbackVerified: true,
     proofKind: 'stopped_ack' as const,
@@ -1869,7 +1841,7 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
               this: Worker,
               ...args: Parameters<Worker['postMessage']>
             ) {
-              const request = args[0];
+              const request = args[0]?.kind === 'core-write-command' ? args[0].command : undefined;
               if (
                 request?.operation === 'nanohost-owner' &&
                 request.mutation?.kind === 'recovery-classification' &&
@@ -2699,27 +2671,25 @@ it.each([
     pkg,
     { kind: 'openshell', capabilities: [], dynamicCapabilities: [] }
   );
-  f.owner.setup((sqlite) => {
-    sqlite.prepare("UPDATE harness_instance_records SET operation_state='settled'").run();
-    const run = {
-      incarnationId: sandboxIncarnation,
-      harnessId: 'harness',
-      handleId: 'session-binding',
-      sequence: 1,
-      timestamp: created,
-    };
-    testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
+  const run = {
+    incarnationId: sandboxIncarnation,
+    harnessId: 'harness',
+    handleId: 'session-binding',
+    sequence: 1,
+    timestamp: created,
+  };
+  sandboxFixture(f.owner.sqlite.name)('terminal', {
+    start: {
       ...run,
       originalKey: operationId,
       result: { operation: 'turn.start', attemptId, turnId },
-    });
-    testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
+    },
+    end: {
       ...run,
       sequence: 2,
       originalKey: 'terminal-inspect',
       result: { operation: 'session.inspect', state: 'open', cleanupState: 'clean' },
-    });
-    sqlite.prepare("UPDATE harness_handles SET cleanup_state='pending'").run();
+    },
   });
   // biome-ignore lint/complexity/useLiteralKeys: Exercise the original product terminal publication.
   await executor['completeTurn'](store, turn, null, 'completed', attemptId);

@@ -18,6 +18,7 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { publishImmutableContent } from '../storage/immutable-content.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { CONTROL_RECEIPT_WRITERS } from '../storage/receipt-table-writes.js';
 import { testGoalDomainProposal } from '../test-support/goal-domain.js';
 import {
   type ControlGoalCommandInput,
@@ -61,6 +62,7 @@ async function fixture() {
     import(${JSON.stringify(loader)}).then(async ({ register }) => {
       register();
       const goal = await import(${JSON.stringify(moduleUrl)});
+      const {CONTROL_RECEIPT_WRITERS}=await import(${JSON.stringify(new URL('../storage/receipt-table-writes.ts', import.meta.url).href)});
       const { ControlGoalInputSchema } = await import(${JSON.stringify(new URL('./goal-codecs.ts', import.meta.url).href)});
       const storage = await import(${JSON.stringify(dbUrl)});
       const migrations = await import(${JSON.stringify(migrationsUrl)});
@@ -84,7 +86,7 @@ async function fixture() {
           else {
             const admitted = ControlGoalInputSchema.parse(input);
             const prepared = await goal.prepareControlGoalCommand(db, admitted, workerData.mount);
-            result = db.sqlite.transaction(() => goal.applyControlGoalCommand(db, admitted, prepared))();
+            result = db.sqlite.transaction(() => goal.applyControlGoalCommand(db, admitted, CONTROL_RECEIPT_WRITERS, prepared))();
           }
           parentPort.postMessage({ id, result });
         } catch (error) { parentPort.postMessage({ id, error: { code: error.code, message: error.message, status: error.status } }); }
@@ -782,9 +784,9 @@ describe('native Goal command deciding body', () => {
     roots.push(root);
     const db = openWorkspaceDb(root, workspaceId);
     try {
-      expect(() => db.sqlite.transaction(() => applyControlGoalCommand(db, input))()).toThrow(
-        'Control product transition precondition failed.'
-      );
+      expect(() =>
+        db.sqlite.transaction(() => applyControlGoalCommand(db, input, CONTROL_RECEIPT_WRITERS))()
+      ).toThrow('Control product transition precondition failed.');
     } finally {
       db.sqlite.close();
     }

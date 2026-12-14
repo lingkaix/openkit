@@ -20,7 +20,6 @@ import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-tra
 import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
 import { launchesRoot, nativeProductScope } from '../storage/workspace-file-records.js';
 import {
-  mutateAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
@@ -32,8 +31,8 @@ import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js
 import { ensureLocalUser } from '../test-support/local-user.js';
 import {
   dispatchNanoHostHarnessOperation,
-  joinTestHarnessRun,
   queueNanoHostHarnessOperation,
+  testHarnessJoin,
 } from '../test-support/nanohost-harness.js';
 import {
   retainPreparedTestNanoHostSubmission,
@@ -43,6 +42,7 @@ import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import {
@@ -356,8 +356,9 @@ async function fixture(
     threadId: thread.id,
     timestamp,
   });
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-    joinTestHarnessRun(sqlite, {
+  sandboxFixture(coreDb)(
+    'join',
+    testHarnessJoin({
       agentId: 'agent_codex_host',
       attemptId: preparedAttempt.attemptId,
       harnessHandleId: bindingId,

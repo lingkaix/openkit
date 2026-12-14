@@ -79,10 +79,10 @@ import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser } from './test-support/local-user.js';
+import { sandboxFixture } from './test-support/sandbox-fixture.js';
 import {
   createTestHarnessOnReadySandbox,
   setTestNanoHostSandboxSlots,
-  stopTestReadySandbox,
 } from './test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from './test-support/stock-nanohost-peer.js';
@@ -770,13 +770,13 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
   expect(payload).toEqual(expected);
   expect(snapshot(f.coreDb)).toEqual(before);
 
+  sandboxFixture(f.coreDb)('stopHarness', {
+    sandboxRuntimeId,
+    sandboxBindingRef: oldBinding,
+    originPhysicalEpoch: EPOCH,
+    timestamp: CHANGED,
+  });
   seedNanoHost(f, (sqlite) => {
-    stopTestReadySandbox(sqlite, {
-      sandboxRuntimeId,
-      sandboxBindingRef: oldBinding,
-      originPhysicalEpoch: EPOCH,
-      timestamp: CHANGED,
-    });
     // Inject loss of the stopped Native record. The Core hold must still be discoverable.
     expect(
       sqlite

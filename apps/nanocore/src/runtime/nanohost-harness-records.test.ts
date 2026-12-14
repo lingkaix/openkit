@@ -15,6 +15,10 @@ import {
   ControlStoreWorkerError,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import {
+  isControlWorkerReply,
+  isCoreWriteWireReplyEnvelope,
+} from '../storage/control-store-worker-protocol.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
@@ -853,23 +857,17 @@ describe('private NanoHost Harness records', () => {
         event: string | symbol,
         ...args: unknown[]
       ) {
-        const reply = args[0];
+        const envelope = args[0];
         if (
           termination === undefined &&
           event === 'message' &&
-          typeof reply === 'object' &&
-          reply !== null &&
-          'operation' in reply &&
-          reply.operation === 'nanohost-owner' &&
-          'status' in reply &&
-          reply.status === 'ok' &&
-          'result' in reply &&
-          typeof reply.result === 'object' &&
-          reply.result !== null &&
-          'kind' in reply.result &&
-          reply.result.kind === 'harness-turn-lifecycle' &&
-          'value' in reply.result &&
-          reply.result.value === 'settled'
+          isCoreWriteWireReplyEnvelope(envelope) &&
+          envelope.operation === 'nanohost-owner' &&
+          isControlWorkerReply(envelope.reply) &&
+          envelope.reply.status === 'ok' &&
+          envelope.reply.operation === 'nanohost-owner' &&
+          envelope.reply.result.kind === 'harness-turn-lifecycle' &&
+          envelope.reply.result.value === 'settled'
         ) {
           termination = this.terminate();
           return true;

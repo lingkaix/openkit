@@ -16,7 +16,6 @@ import {
   createConfiguredWorkerLifecycleRuntime,
   QUALIFIED_STEER_PINS,
 } from '../runtime/turn-executor-factory.js';
-import { mutateAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -25,7 +24,6 @@ import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { testNanoHostParticipantOwner } from '../test-support/nanohost-harness.js';
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import {
   createNativeCommandTurn,
@@ -34,6 +32,7 @@ import {
 import { operationRequest } from '../test-support/operation-request.js';
 import { stageTestResidentWorker } from '../test-support/poll-worker.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -256,14 +255,12 @@ describe('Conversation target live-steer availability', () => {
       const other = await catalog(f.app, foreign.id);
       expect(other.targets.some((target) => target.kind === 'running-worker')).toBe(false);
       expect(other.targets.every((target) => target.activeTurnId === null)).toBe(true);
-      mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-        testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
-          incarnationId: resident.incarnationId,
-          participantId: resident.participantId,
-          timestamp: new Date().toISOString(),
-          originalKey: 'steer-run-end',
-        })
-      );
+      sandboxFixture(f.coreDb)('settleRun', {
+        incarnationId: resident.incarnationId,
+        participantId: resident.participantId,
+        timestamp: new Date().toISOString(),
+        originalKey: 'steer-run-end',
+      });
       const stale = await catalog(f.app, DEMO_THREAD_ID);
       expect(
         stale.targets.find((target) => target.kind === 'running-worker')?.steerAvailability

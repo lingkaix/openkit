@@ -11,7 +11,7 @@ import {
 } from '../runtime/nanohost-harness.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
-import { prepareTestReadySandbox } from '../test-support/sandbox-volume-fixture.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultInjectionPlan } from '../vault-injection-plans.js';
@@ -122,7 +122,7 @@ async function fixture() {
     runtimeTargetId: target!.targetId,
     timestamp,
   } as const;
-  nanoHost.setup((sqlite) => prepareTestReadySandbox(sqlite, runtime));
+  sandboxFixture(nanoHost.sqlite.name)('harness', { runtime });
   await createNanoHostHarnessRuntime(nanoHost.storage.owner, runtime);
   await openNanoHostHarnessHandle(nanoHost.storage.owner, {
     ...identity,

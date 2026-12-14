@@ -1,11 +1,22 @@
 import { type MessagePort, parentPort } from 'node:worker_threads';
 import Database from 'better-sqlite3';
+import { settleCoreIdleJournal } from '../runtime/core-journal-records.js';
+import {
+  closeSchedulerExecutionAttemptWithFence,
+  markSchedulerExecutionAttemptClosing,
+} from '../runtime/execution-attempt-records.js';
+import {
+  settleExecutionJournalStep,
+  writeExecutionJournalIntent,
+} from '../runtime/execution-journal.js';
 import {
   activateWorkerStorageAttachment,
   createWorkerStorageBinding,
   getWorkerStorageBinding,
+  getWorkerStorageBindingForSandbox,
   reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
+import { bindCoreSqlite } from '../storage/db.js';
 import {
   allocateSandboxInTransaction,
   markSandboxStopLostInTransaction,
@@ -27,6 +38,12 @@ import {
   beginSandboxStopInTransaction,
   completeSandboxStopAtomicInTransaction,
 } from '../storage/sandbox-stop-atomic.js';
+import {
+  admitTurnWithThreadBindingInTransaction,
+  recordSandboxTurnSessionReport,
+  transitionTurnLifecycleInTransaction,
+} from '../storage/work-lifecycle-native.js';
+import { harnessWrites } from './harness-fixture-writes.js';
 import {
   prepareTestReadySandbox,
   setTestNanoHostSandboxSlots,
@@ -53,7 +70,113 @@ function reserveVolume(sqlite: Database.Database, { facts, allocation }: VolumeR
     authorizeContributor: () => true,
   });
 }
+type HarnessSetup = {
+  runtime: Parameters<typeof prepareTestReadySandbox>[1];
+  volume?: Parameters<typeof prepareTestReadySandbox>[2];
+};
+type Join = Parameters<typeof joinSandboxParticipantInTransaction>[1];
+type Run = Parameters<typeof settleParticipantRun>[1];
+type Intent = Parameters<typeof writeExecutionJournalIntent>[1];
 const writes = {
+  stopMember(
+    sqlite: Database.Database,
+    {
+      begin,
+      complete,
+      repeat,
+    }: {
+      begin: Parameters<typeof beginSandboxStopInTransaction>[1];
+      complete: Parameters<typeof completeSandboxStopAtomicInTransaction>[1];
+      repeat?: boolean;
+    }
+  ) {
+    beginSandboxStopInTransaction(sqlite, begin);
+    completeSandboxStopAtomicInTransaction(sqlite, complete);
+    if (repeat) completeSandboxStopAtomicInTransaction(sqlite, complete);
+  },
+  closeAttempt(
+    sqlite: Database.Database,
+    {
+      dataRoot,
+      attemptId,
+      fence,
+    }: {
+      dataRoot: string;
+      attemptId: string;
+      fence: Parameters<typeof closeSchedulerExecutionAttemptWithFence>[1];
+    }
+  ) {
+    const db = bindCoreSqlite(sqlite, dataRoot);
+    markSchedulerExecutionAttemptClosing(db, { attemptId, cause: 'terminal-publication' });
+    return closeSchedulerExecutionAttemptWithFence(db, fence);
+  },
+  intent(
+    sqlite: Database.Database,
+    { dataRoot, intent, witness }: { dataRoot: string; intent: Intent; witness?: string }
+  ) {
+    return writeExecutionJournalIntent(bindCoreSqlite(sqlite, dataRoot), intent, witness);
+  },
+  settleIdle(
+    sqlite: Database.Database,
+    {
+      dataRoot,
+      intent,
+      fingerprint,
+      witness,
+    }: { dataRoot: string; intent: Intent; fingerprint: string; witness: string }
+  ) {
+    settleCoreIdleJournal(
+      bindCoreSqlite(sqlite, dataRoot),
+      intent,
+      'completed',
+      fingerprint,
+      witness
+    );
+  },
+  settleStep(
+    sqlite: Database.Database,
+    {
+      dataRoot,
+      input,
+    }: { dataRoot: string; input: Parameters<typeof settleExecutionJournalStep>[1] }
+  ) {
+    return settleExecutionJournalStep(bindCoreSqlite(sqlite, dataRoot), input);
+  },
+  ...harnessWrites,
+  admitTurn: admitTurnWithThreadBindingInTransaction,
+  reportSession: recordSandboxTurnSessionReport,
+  finishTurn: transitionTurnLifecycleInTransaction,
+  peers(sqlite: Database.Database, claims: Join[]) {
+    for (const claim of claims) joinSandboxParticipantInTransaction(sqlite, claim);
+  },
+  released(sqlite: Database.Database, { runtime, volume }: HarnessSetup) {
+    prepareTestReadySandbox(sqlite, runtime, volume);
+    const { storageRef } = stopTestReadySandbox(sqlite, runtime);
+    return getWorkerStorageBinding({ sqlite }, { storageRef })!;
+  },
+  claimRun(
+    sqlite: Database.Database,
+    { claim, run, storageBinding }: { claim: Join; run: Run; storageBinding?: string }
+  ) {
+    const volume = storageBinding
+      ? getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef: storageBinding })
+      : null;
+    if (storageBinding && !volume?.currentWorkSlotRef)
+      throw new Error('Missing test participant storage.');
+    joinSandboxParticipantInTransaction(sqlite, {
+      ...claim,
+      ...(volume
+        ? {
+            volumeId: volume.storageRef,
+            storageRef: volume.storageRef,
+            workSlotRef: volume.currentWorkSlotRef,
+            attachmentGeneration: volume.attachmentGeneration,
+            volumeGeneration: volume.attachmentGeneration,
+          }
+        : {}),
+    });
+    settleParticipantRun(sqlite, run);
+  },
   reserveVolume(sqlite: Database.Database, input: VolumeReservation) {
     const attachment = reserveVolume(sqlite, input);
     allocateSandboxInTransaction(sqlite, {
@@ -427,6 +550,7 @@ const writes = {
   },
   settle: settleAllocatedSandboxInTransaction,
   beginStop: beginSandboxStopInTransaction,
+  markLost: markSandboxStopLostInTransaction,
   stop: completeSandboxStopAtomicInTransaction,
   repeat: reserveSandboxDeleteRepeatInTransaction,
   resolveHold: resolveWorkerStorageWriterHoldInTransaction,

@@ -13,16 +13,13 @@ import {
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import {
   createTestCoreDb,
   createTestWorkspaceDb,
   disposeTestStore,
 } from '../test-support/store.js';
-import {
-  beginSandboxStopInTransaction,
-  completeSandboxStopAtomicInTransaction,
-} from './sandbox-stop-atomic.js';
 import { harnessHandles, harnessInstanceRecords } from './schema/nanohost-harness-runtime.js';
 import {
   initialWorkspaceAgentScope,
@@ -121,19 +118,19 @@ it('S12 clears both Harness counts with the last binding and replays the same St
       bindings: 1,
     });
     const stopRequestId = 'a'.repeat(64);
-    mutateAdmittedTestNanoHost(core, (sqlite) => {
-      beginSandboxStopInTransaction(sqlite, { sandboxRuntimeId, stopRequestId, timestamp });
-      for (let i = 0; i < 2; i++)
-        completeSandboxStopAtomicInTransaction(sqlite, {
-          sandboxBindingRef,
-          sandboxRuntimeId,
-          originPhysicalEpoch,
-          workspaceCleanupReadbackVerified: true,
-          proofKind: 'stopped_ack',
-          stopRequestId,
-          receiptDigest: `sha256:${'b'.repeat(64)}`,
-          timestamp,
-        });
+    sandboxFixture(core)('stopMember', {
+      begin: { sandboxRuntimeId, stopRequestId, timestamp },
+      complete: {
+        sandboxBindingRef,
+        sandboxRuntimeId,
+        originPhysicalEpoch,
+        workspaceCleanupReadbackVerified: true,
+        proofKind: 'stopped_ack',
+        stopRequestId,
+        receiptDigest: `sha256:${'b'.repeat(64)}`,
+        timestamp,
+      },
+      repeat: true,
     });
     expect(read()).toMatchObject({
       harness: { openSessionCount: 0, activeTurnCount: 0 },

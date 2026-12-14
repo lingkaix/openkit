@@ -260,7 +260,7 @@ import {
 } from '../storage/control-store-admission-codecs.js';
 import {
   admitCoreScheduler,
-} from '../storage/control-store-admission.js';
+} from './scheduler-admission-operations.js';
 import {
   readWorkObservations,
 } from '../storage/work-observations.js';
@@ -290,7 +290,6 @@ import {
   testEntityId,
 } from '../test-support/entity-ids.js';
 import { pinBusySurvivingSandboxesAtBootInTransaction } from '../storage/sandbox-allocation-native.js';
-import { joinSandboxParticipantInTransaction } from '../storage/sandbox-participant-native.js';
 import { SandboxTurnAdmissionSchema } from '../storage/sandbox-turn-admission-codecs.js';
 import { retainedTurnAgent } from '../storage/workspace-agent-native.js';
 import {
@@ -321,7 +320,7 @@ import {
 import { readPublishedTurnRun, readThreadResumeProof } from '../storage/work-turn-admission-read.js';
 import { readResidentWorker, observeResidentWorker } from './nanohost-attempt-records.js';
 import { admitTestThreadRun } from '../test-support/thread-session-report.js';
-import { joinTestHarnessRun, testNanoHostParticipantOwner } from '../test-support/nanohost-harness.js';
+import { testNanoHostParticipantOwner } from '../test-support/nanohost-harness.js';
 import {
   ensureLocalUser,
 } from '../test-support/local-user.js';
@@ -19817,8 +19816,7 @@ describe('createConfiguredTurnExecutor', () => {
       incarnationId: sandboxRuntimeId, originalKey: `start-${attemptId}`, timestamp,
       harnessId: 'harness-capacity-guard', handleId: 'binding-capacity-guard', sequence: 1,
     };
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-      joinSandboxParticipantInTransaction(sqlite, {
+    sandboxFixture(coreDb)('join', {
         participantId: testEntityId('sp', attemptId),
         dbGeneration: 1,
         workspaceId: 'ws_00000000-0000-7ba9-891a-e2ba53e69f41',
@@ -19852,7 +19850,6 @@ describe('createConfiguredTurnExecutor', () => {
           : {}),
         timestamp,
       });
-    });
     return proof;
   }
 
@@ -21070,9 +21067,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           const attemptId = testEntityId('attempt', 'lease_busy');
           const turnId = 'tu_00000000-0000-7c04-875c-717df339cee2';
           const proof = claimCapacityResident(coreDb, testEntityId('sbxi','sandbox-runtime-capacity-guard'),attemptId, turnId, '2026-09-06T00:00:00.000Z');
-          mutateAdmittedTestNanoHost(coreDb, sqlite => testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
+          sandboxFixture(coreDb)('settleRun', {
             ...proof, result: {operation:'turn.start',attemptId,turnId},
-          }));
+          });
         } else {
           mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
             .prepare(
