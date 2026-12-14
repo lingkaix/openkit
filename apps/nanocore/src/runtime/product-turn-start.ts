@@ -132,8 +132,6 @@ interface StartProductTurnInput
     turn: z.infer<typeof TurnSchema>,
     launchId: string | null
   ) => void | Promise<void>;
-  /** Optional caller publication promise that must settle before triggering initial scheduler dispatch. */
-  readonly awaitBeforeDispatch?: Promise<void>;
 }
 
 /** Resolves the exact explicit or inherited Agent selection used by product Turn admission. */
@@ -583,7 +581,6 @@ export async function startProductTurn(input: StartProductTurnInput) {
   await input.onTurnCreated?.(turn, null);
   // The command owner completes its receipt before dispatch. Dispatch also checks it
   // durably, so a crash or partial cross-store publication cannot authorize preparation effects.
-  if (input.awaitBeforeDispatch) await input.awaitBeforeDispatch;
   await new Promise<void>((resolve) => setImmediate(resolve));
   void runSchedulerDispatchLoop({
     agentWorkPaused: paused,

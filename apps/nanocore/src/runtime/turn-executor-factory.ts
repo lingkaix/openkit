@@ -3958,7 +3958,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         throw new WorkspaceCaptureRecoveryRequired('Original Workspace capture is still present.');
       const admitted = isScopeAdmitted(this.coreDb.dataRoot, 'workspace', anchor.workspaceId);
       const db = admitted
-        ? borrowAdmittedWorkspaceReadDb(this.coreDb.dataRoot, anchor.workspaceId)
+        ? openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, anchor.workspaceId)
         : this.openRetiringWorkspaceDb(anchor.workspaceId);
       try {
         if (
@@ -3998,7 +3998,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           { cause: error }
         );
       } finally {
-        if (!admitted) db.sqlite.close();
+        db.sqlite.close();
       }
     }
     return disposed;

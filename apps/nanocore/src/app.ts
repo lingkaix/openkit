@@ -2127,7 +2127,6 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
       turn: z.infer<typeof TurnSchema>,
       launchId: string | null
     ) => void | Promise<void>;
-    readonly awaitBeforeDispatch?: Promise<void>;
   }): Promise<z.infer<typeof TurnSchema>> {
     const snapshot = runtimeConfig();
     const handle = await startProductTurn({
@@ -2169,7 +2168,6 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
       workerPlacement,
       ...(options.coreDb ? { coreDb: options.coreDb } : {}),
       ...(input.onTurnCreated ? { onTurnCreated: input.onTurnCreated } : {}),
-      ...(input.awaitBeforeDispatch ? { awaitBeforeDispatch: input.awaitBeforeDispatch } : {}),
     });
 
     await markSchedulerAttemptForTerminalTurn(options.coreDb, handle.turn);
