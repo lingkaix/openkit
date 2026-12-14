@@ -15,13 +15,6 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
-import { freezeCoreWriteCommand } from './core-write-command.js';
-import {
-  createCommandDecisionCell,
-  createMultiStageDecisionPlan,
-  readDecisionWord,
-  tryMainRevoke,
-} from './core-write-decision-word.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
 import { type CoreWriteEntryObservation, observeCoreWriteEntry } from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
@@ -48,27 +41,7 @@ async function setup() {
   const f = journal(h, randomUUID());
   await client.runtimePolicyPublication(h.core, { kind: 'inspect' });
   const owner = client.getOpeningRef(f.database)!;
-  const barrier = () => ({
-    commandClass: 'lifecycle-barrier' as const,
-    barrierId: randomUUID(),
-    databaseKey: f.database,
-    openingGeneration: owner.openingGeneration as OpeningGeneration,
-    deadline: deadlineFromTimeoutMs(5000),
-    decisionCell: createCommandDecisionCell(),
-    crossPortOrder: { causalLaneKey: f.database, barrierEpoch: 1 },
-  });
-  const command = (key: string, commandId = 987651) => {
-    const { input, options } = f.admission(key, undefined, 10000);
-    return freezeCoreWriteCommand({
-      family: 'host-desired-objects',
-      operation: 'core-journal',
-      commandId,
-      owner,
-      ...options,
-      payload: { database: f.database, operation: 'core-journal' as const, input },
-    });
-  };
-  return { client, f, h, owner, barrier, command };
+  return { client, f, h, owner };
 }
 
 it('RA01 snapshot entry refuses a request class with an accessor before reading it', async () => {
@@ -106,103 +79,118 @@ it('RA02 readback never evaluates caller getters on the evidence request', async
 });
 
 it('RA03 overlapping command IDs cannot strand an earlier caller beyond its deadline', async () => {
-  const { f, client, owner } = await setup();
+  const { f, client } = await setup();
   const wire = observeEntries();
-  expect((await f.submit('prior-id')).ok).toBe(true);
-  const prior = wire.posted('prior-id')[0];
-  if (!prior || prior.kind === 'readback') throw new Error('Missing prior post');
-  const commandId = prior.attemptId + 1;
-  const { input, options } = f.admission('first', undefined, 900);
-  const first = freezeCoreWriteCommand({
-    family: 'host-desired-objects',
-    operation: 'core-journal',
-    commandId,
-    owner,
-    ...options,
-    payload: { operation: 'core-journal' as const, database: f.database, input },
-  });
+  const submit = () => {
+    const { input, options } = f.admission('overlap', undefined, 900);
+    return client.coreJournalClassified(f.database, input, options);
+  };
   const release = await f.pause();
-  const a = client.submitWrite(first);
-  const second = f.admission('second', undefined, 900);
-  const b = client.submitWrite(
-    freezeCoreWriteCommand({
-      family: 'host-desired-objects',
-      operation: 'core-journal',
-      commandId,
-      owner,
-      ...second.options,
-      payload: { operation: 'core-journal' as const, database: f.database, input: second.input },
-    })
-  );
+  const a = submit();
+  const b = submit();
   release();
   const bounded = async (pending: Promise<unknown>) =>
     Promise.race([pending.then(() => 'settled'), delay(2000, 'stranded')]);
   const results = await Promise.all([bounded(a), bounded(b)]);
   expect(results).toEqual(['settled', 'settled']);
-  const attempts = wire.events.filter(
-    (e) => e.kind === 'post' && ['first', 'second'].includes(e.originalKey.key)
-  );
+  const attempts = wire.events.filter((e) => e.kind === 'post' && e.originalKey.key === 'overlap');
   expect(attempts).toHaveLength(2);
   expect(new Set(attempts.map((e) => e.kind !== 'readback' && e.attemptId)).size).toBe(2);
 }, 10000);
 
 async function sqlSetup(large = false) {
   const context = await setup();
-  const { client, f, h, owner } = context;
+  const { client, f, h } = context;
   await client.write(f.database, [
     { mode: 'run', sql: 'CREATE TABLE replay_probe (n INTEGER)', parameters: [] },
   ]);
-  const insert = (commandId: number) =>
-    freezeCoreWriteCommand({
-      family: 'workspace-write',
-      operation: 'write',
-      commandId,
-      owner,
-      deadline: deadlineFromTimeoutMs(5000),
-      originalKey: { kind: 'receipt', scope: f.database, key: 'replay-probe' },
-      payload: {
-        operation: 'write' as const,
-        database: f.database,
-        statements: [
-          { mode: 'run' as const, sql: 'INSERT INTO replay_probe VALUES (1)', parameters: [] },
-          {
-            mode: 'get' as const,
-            sql: large ? "SELECT printf('%070000d',1) AS n" : 'SELECT 1 AS n',
-            parameters: [],
-          },
-        ],
-      },
-    });
+  const originalKey = { kind: 'receipt' as const, scope: f.database, key: 'replay-probe' };
+  const { events } = observeEntries();
+  const posts = () =>
+    events.filter(
+      (e) => e.kind === 'post' && e.operation === 'write' && e.originalKey.key === originalKey.key
+    );
+  const insert = () =>
+    client.write(
+      f.database,
+      [
+        { mode: 'run', sql: 'INSERT INTO replay_probe VALUES (1)', parameters: [] },
+        {
+          mode: 'get',
+          sql: large ? "SELECT printf('%070000d',1) AS n" : 'SELECT 1 AS n',
+          parameters: [],
+        },
+      ],
+      undefined,
+      { originalKey, deadline: deadlineFromTimeoutMs(5000) }
+    );
   const count = () => h.core.sqlite.prepare('SELECT COUNT(*) FROM replay_probe').pluck().get();
-  return { ...context, insert, count };
+  return { ...context, originalKey, insert, count, posts };
 }
 
 it('RA06 an exact replay has its own outcome and does not claim a new product write', async () => {
-  const { client, insert, count } = await sqlSetup();
-  expect((await client.submitWrite(insert(970011))).ok).toBe(true);
-  const replay = await client.submitWrite(insert(970012));
+  const { insert, count } = await sqlSetup();
+  const first = await insert();
+  expect(first.disposition).toBe('committed');
+  const replay = await insert();
   expect(count()).toBe(1);
-  expect(replay.ok && replay.writeDisposition).toBe('exact-replay');
+  expect(replay.disposition).toBe('exact-replay');
+  expect(replay.results).toEqual(first.results);
 });
 
+it('a lost SQL ACK replays the same original key without another insert', async () => {
+  const { client, f, originalKey, insert, count, posts } = await sqlSetup();
+  const kill = arm((s) =>
+    s.armKillAfterCommitBeforeReply({ databaseKey: f.database, operation: 'write', originalKey })
+  );
+  try {
+    const pending = observe(insert());
+    const ended = await within(kill.killed);
+    kill.disarm();
+    expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
+    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+      timeout: 5000,
+    });
+    expect(count()).toBe(1);
+    expect(await observe(insert())).toMatchObject({
+      ok: true,
+      value: { disposition: 'exact-replay', replyNotRetained: false },
+    });
+    expect(count()).toBe(1);
+    expect(posts().map((e) => e.originalKey)).toEqual([originalKey, originalKey]);
+    expect(posts()[1]!.inputDigest).toBe(posts()[0]!.inputDigest);
+  } finally {
+    kill.disarm();
+  }
+}, 15000);
+
 it('RA07 an oversized cached SQL reply cannot cause the mutation to run twice', async () => {
-  const { client, insert, count } = await sqlSetup(true);
-  const a = insert(970021);
-  const b = insert(970022);
-  expect(a.inputDigest).toBe(b.inputDigest);
-  expect((await client.submitWrite(a)).ok).toBe(true);
+  const { insert, count, posts } = await sqlSetup(true);
+  const first = await insert();
+  expect(first.disposition).toBe('committed');
+  const selected = first.results?.[1];
+  if (selected?.mode !== 'get') throw new Error('Missing oversized result');
+  expect(selected.row?.n).toHaveLength(70_000);
   expect(count()).toBe(1);
-  const replay = await client.submitWrite(b);
-  expect({ rows: count(), ok: replay.ok }).toEqual({ rows: 1, ok: true });
+  const replay = await insert();
+  expect(posts()).toHaveLength(2);
+  expect(posts()[0]!.inputDigest).toBe(posts()[1]!.inputDigest);
+  expect(count()).toBe(1);
+  expect(replay).toMatchObject({
+    disposition: 'exact-replay',
+    replyNotRetained: true,
+    results: null,
+  });
 });
 
 it('RA10 an advance under an admission key must not bypass digest conflict', async () => {
-  const { client, f, command } = await setup();
+  const { client, f } = await setup();
   const id = 'same-key';
-  const first = command(id);
-  expect((await client.submitWrite(first)).ok).toBe(true);
+  const first = f.admission(id);
+  expect((await first.send()).ok).toBe(true);
   const { options } = f.admission(id);
-  expect(options.originalKey).toEqual(first.originalKey);
+  expect(options.originalKey).toEqual(first.options.originalKey);
   const result = await observe(
     client.coreJournal(
       f.database,
@@ -225,21 +213,21 @@ it('RA10 an advance under an admission key must not bypass digest conflict', asy
 it('RA13 a second stage plan cannot replace the revoked decision of a journal submission', async () => {
   const { f, client } = await setup();
   const { input, options } = f.admission('revoked-primary');
-  const decisionCell = createCommandDecisionCell();
-  tryMainRevoke(decisionCell);
-  const stagePlan = createMultiStageDecisionPlan(['outer-core-sql']);
+  const abort = new AbortController();
+  abort.abort();
   const result = await observe(
-    client.coreJournal(f.database, input, { ...options, decisionCell, stagePlan })
+    client.coreJournal(f.database, input, { ...options, signal: abort.signal })
   );
+  expect(abort.signal.aborted).toBe(true);
   expect({
     ok: result.ok,
-    word: readDecisionWord(decisionCell).state,
+    revoked: abort.signal.aborted,
     row: f.object('revoked-primary')?.want,
-  }).toEqual({ ok: false, word: 'REVOKED', row: undefined });
+  }).toEqual({ ok: false, revoked: true, row: undefined });
 });
 
-it('RA14 public SQL and submitWrite share a digest for the same key and body', async () => {
-  const { f, client, owner, h } = await setup();
+it('RA14 generated and explicit SQL keys share a digest for the same key and body', async () => {
+  const { f, client, h } = await setup();
   const { events } = observeEntries();
   const statements = [
     { mode: 'run' as const, sql: 'CREATE TABLE cross_entry (n INTEGER)', parameters: [] },
@@ -249,26 +237,22 @@ it('RA14 public SQL and submitWrite share a digest for the same key and body', a
     (e) => e.kind === 'post' && e.operation === 'write' && e.databaseKey === f.database
   );
   if (!first) throw new Error('Missing first SQL post');
-  const replay = freezeCoreWriteCommand({
-    family: 'workspace-write',
-    operation: 'write',
-    owner,
-    commandId: 970062,
+  const result = await client.write(f.database, statements, undefined, {
     originalKey: first.originalKey,
-    deadline: deadlineFromTimeoutMs(5000),
-    payload: { operation: 'write' as const, database: f.database, statements },
   });
-  const result = await client.submitWrite(replay);
+  const attempts = events.filter(
+    (e) => e.kind === 'post' && e.operation === 'write' && e.databaseKey === f.database
+  );
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]!.originalKey).toEqual(first.originalKey);
   expect(
     h.core.sqlite
       .prepare("SELECT count(*) FROM sqlite_schema WHERE name='cross_entry'")
       .pluck()
       .get()
   ).toBe(1);
-  expect({ accepted: result.ok, sameDigest: replay.inputDigest === first.inputDigest }).toEqual({
-    accepted: true,
-    sameDigest: true,
-  });
+  expect(result.disposition).toBe('exact-replay');
+  expect(attempts[1]!.inputDigest).toBe(first.inputDigest);
 });
 
 const imageDigest = `sha256:${'d'.repeat(64)}`;
@@ -390,17 +374,17 @@ it('RA15 concurrent retries of one Turn Sandbox allocation have one receipt dige
   }).toEqual({ ok: [true, true], digests: 1, stored: 'run' });
 }, 15000);
 
-it('RA17 a posted command from submitWrite obeys connection revocation before the deciding CAS', async () => {
-  const { f, client, command } = await setup();
+it('RA17 a posted journal command obeys connection revocation before the deciding CAS', async () => {
+  const { f, client } = await setup();
   const id = 'frozen-live';
-  const cmd = command(id);
+  const { input, options } = f.admission(id);
   const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(id)));
-  const pending = client.submitWrite(cmd);
+  const pending = client.coreJournalClassified(f.database, input, options);
   try {
     await within(pause.reached);
-    const revoked = client.revokeConnectionCommands(cmd.expectedTenure!.connectionId);
+    const revoked = client.revokeConnectionCommands(options.expectedTenure.connectionId);
     pause.release();
-    const result = await pending;
+    const { result } = await pending;
     expect({ revoked, ok: result.ok, row: f.object(id)?.want }).toEqual({
       revoked: 1,
       ok: false,
@@ -414,25 +398,19 @@ it('RA17 a posted command from submitWrite obeys connection revocation before th
 });
 
 it('RA18 checkpoint cannot execute with an expired stage permit', async () => {
-  const { f, client, owner } = await setup();
-  const cell = createCommandDecisionCell();
+  const { f, client } = await setup();
+  const { events } = observeEntries();
   const deadline = deadlineFromTimeoutMs(1);
   await delay(15);
-  const result = await observe(
-    client.checkpoint(f.database, {
-      stagePermit: {
-        permitKind: 'checkpoint',
-        databaseKey: f.database,
-        openingGeneration: owner.openingGeneration as OpeningGeneration,
-        originalKey: { kind: 'receipt', scope: f.database, key: 'expired-checkpoint' },
-        deadline,
-        decisionCell: cell,
-      },
-    })
-  );
-  expect({ ok: result.ok, decided: readDecisionWord(cell).state === 'COMMITTED' }).toEqual({
+  const result = await observe(client.checkpoint(f.database, { deadline }));
+  const cut = events.length;
+  await client.checkpoint(f.database);
+  const isCheckpoint = (e: CoreWriteEntryObservation) =>
+    e.kind === 'post' && e.operation === 'checkpoint';
+  expect(events.slice(cut).some(isCheckpoint)).toBe(true);
+  expect({ ok: result.ok, posted: events.slice(0, cut).some(isCheckpoint) }).toEqual({
     ok: false,
-    decided: false,
+    posted: false,
   });
 });
 
@@ -464,23 +442,17 @@ it('RA25 the first exposing Sync cannot write under an existing key for another 
 });
 
 it('RA26 checkpoint cannot invoke an accessor on a nested caller stage permit', async () => {
-  const { client, owner, f } = await setup();
-  const cell = createCommandDecisionCell();
+  const { client, f } = await setup();
   let reads = 0;
-  await observe(
-    client.checkpoint(f.database, {
-      stagePermit: {
-        permitKind: 'checkpoint',
-        databaseKey: f.database,
-        openingGeneration: owner.openingGeneration as OpeningGeneration,
-        originalKey: { kind: 'receipt', scope: f.database, key: 'getter-checkpoint' },
-        deadline: deadlineFromTimeoutMs(5000),
-        get decisionCell() {
-          reads++;
-          return cell;
-        },
+  const options = {
+    deadline: deadlineFromTimeoutMs(5000),
+    stagePermit: {
+      get decisionCell() {
+        reads++;
+        throw new Error('nested control accessor ran');
       },
-    })
-  );
+    },
+  };
+  await observe(client.checkpoint(f.database, options));
   expect(reads).toBe(0);
 });

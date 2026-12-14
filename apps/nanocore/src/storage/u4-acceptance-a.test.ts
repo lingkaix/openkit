@@ -15,13 +15,8 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { CONTROL_WORKER_VERSION } from './control-store-worker-protocol.js';
-import { freezeCoreWriteCommand } from './core-write-command.js';
-import {
-  type CommandFinalAck,
-  createCommandDecisionCell,
-  readDecisionWord,
-} from './core-write-decision-word.js';
-import type { CaptureGeneration, OpeningGeneration } from './core-write-lifecycle.js';
+import { type CommandFinalAck, createCommandDecisionCell } from './core-write-decision-word.js';
+import type { OpeningGeneration } from './core-write-lifecycle.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, inventory, targetId } from './core-write-witness-host.fixture.js';
 import { arm, journal, observe, within } from './core-write-witness-journal.fixture.js';
@@ -39,50 +34,15 @@ async function setup() {
   const state = await inspect();
   const owner = client.getOpeningRef(f.database);
   if (!owner) throw new Error('Core opening unavailable');
-  let seq = 987650;
-  const command = (key: string, commandId = ++seq) => {
-    const { input, options } = f.admission(key);
-    return freezeCoreWriteCommand({
-      family: 'host-desired-objects',
-      operation: 'core-journal',
-      commandId,
-      owner,
-      ...options,
-      payload: { database: f.database, operation: 'core-journal' as const, input },
-    });
-  };
-  const barrier = () => ({
-    commandClass: 'lifecycle-barrier' as const,
-    barrierId: randomUUID(),
-    databaseKey: f.database,
-    openingGeneration: owner.openingGeneration as OpeningGeneration,
-    deadline: deadlineFromTimeoutMs(5000),
-    decisionCell: createCommandDecisionCell(),
-    crossPortOrder: { causalLaneKey: f.database, barrierEpoch: 1 },
-  });
-  return { h, client, f, inspect, state, owner, command, barrier };
+  return { h, client, f, inspect, state, owner };
 }
 
-it('A1 refuses an original command after close and reopen of the same Core file', async () => {
-  const { client, f, command, inspect, owner } = await setup();
-  const original = command('old-opening');
-  await client.close(f.database);
-  await inspect();
-  expect(client.getOpeningRef(f.database)?.openingGeneration).toBeGreaterThan(
-    owner.openingGeneration
-  );
-  const reply = await client.submitWrite(original);
-  expect({ ok: reply.ok, persisted: f.object('old-opening')?.want }).toEqual({
-    ok: false,
-    persisted: undefined,
-  });
-});
-
+// A1 stale frozen command and A4 policy close via a raw barrier are negative
+// type witnesses in test-support/w1-u3-entry-contract.ts.
 it('A2 returns the final ACK for the command that the worker actually settled', async () => {
-  const { client, command, f } = await setup();
-  // Two issuers have independent sequences. A collision may be refused or remapped.
-  const first = command('first');
-  const original = command('ack', first.commandId);
+  const { client, f } = await setup();
+  const first = f.admission('first');
+  const original = f.admission('ack');
   const acks: CommandFinalAck[] = [];
   const stop = arm((s) =>
     s.observeAck((a) => {
@@ -91,11 +51,11 @@ it('A2 returns the final ACK for the command that the worker actually settled', 
   );
   try {
     const resume = await f.pause();
-    const prior = client.submitWrite(first);
-    const pending = client.submitWrite(original);
+    const prior = client.coreJournalClassified(f.database, first.input, first.options);
+    const pending = client.coreJournalClassified(f.database, original.input, original.options);
     resume();
-    expect((await within(prior)).ok).toBe(true);
-    const result = await within(pending);
+    expect((await within(prior)).result.ok).toBe(true);
+    const { result } = await within(pending);
     if (!result.ok) {
       expect(f.object('ack')).toBeNull();
       return;
@@ -109,95 +69,50 @@ it('A2 returns the final ACK for the command that the worker actually settled', 
 });
 
 it('A3 a stale opening cannot consume the live backup pause token', async () => {
-  const initial = await setup();
-  const { client, h, f, inspect } = initial;
-  const staleGeneration = initial.owner.openingGeneration as OpeningGeneration;
+  const { f, client, owner, inspect } = await setup();
+  const stale = await f.pause();
+  stale();
   await client.close(f.database);
   await inspect();
-  const currentGeneration = client.getOpeningRef(f.database)?.openingGeneration;
-  if (!currentGeneration || currentGeneration === staleGeneration)
-    throw new Error('Core did not reopen');
-  const barrier = () => ({
-    ...initial.barrier(),
-    openingGeneration: currentGeneration as OpeningGeneration,
-  });
-  const common = { pauseTokenId: randomUUID(), rootScope: h.core.dataRoot };
-  const paused = await client.submitBarrier({
-    ...barrier(),
-    ...common,
-    barrierKind: 'backup-pause',
-  });
-  expect(paused.ok).toBe(true);
-  const resume = () => ({
-    ...barrier(),
-    ...common,
-    reason: 'completed' as const,
-    barrierKind: 'backup-resume' as const,
-  });
-  const stale = await client.submitBarrier({ ...resume(), openingGeneration: staleGeneration });
-  const current = await client.submitBarrier(resume());
-  expect([stale.ok, current.ok]).toEqual([false, true]);
-});
-
-it('A4 revoked policy close cannot publish after a backup resumes', async () => {
-  const { client, f, inspect, state, barrier } = await setup();
-  const resume = await f.pause();
-  const controller = new AbortController();
-  const b = barrier();
-  const pending = client.submitBarrier(
-    {
-      ...b,
-      barrierKind: 'policy-publication',
-      input: {
-        kind: 'close',
-        openingId: state.openingId,
-        expectedTransitionId: state.transitionId,
-        transitionId: randomUUID(),
-        publisherId: randomUUID(),
-      },
-    },
-    { signal: controller.signal }
+  expect(client.getOpeningRef(f.database)?.openingGeneration).toBeGreaterThan(
+    owner.openingGeneration
   );
-  controller.abort();
-  const word = readDecisionWord(b.decisionCell);
-  resume();
-  const result = await within(pending);
-  const after = await inspect();
-  expect({ word: word.state, ok: result.ok, after }).toEqual({
-    word: 'REVOKED',
-    ok: false,
-    after: state,
-  });
+  const current = await f.pause();
+  try {
+    stale();
+    const blocked = await f.submit('stale-resume', undefined, 150);
+    expect(blocked.ok).toBe(false);
+    expect(f.object('stale-resume')).toBeNull();
+  } finally {
+    current();
+  }
+  expect((await f.submit('live-resume')).ok).toBe(true);
 });
 
 it('A5 readback does not certify a different input for the same object', async () => {
-  const { client, command, f, owner } = await setup();
-  const first = command('same');
-  expect((await client.submitWrite(first)).ok).toBe(true);
+  const { client, f } = await setup();
+  const primary = f.admission('same');
+  const first = await client.coreJournalClassified(f.database, primary.input, primary.options);
+  expect(first.result.ok).toBe(true);
   const { input, options } = f.admission('same', undefined, 5000, 'b');
-  const second = freezeCoreWriteCommand({
-    family: 'host-desired-objects',
-    operation: 'core-journal',
-    commandId: 987652,
-    owner,
-    ...options,
-    payload: { database: f.database, operation: 'core-journal' as const, input },
-  });
+  const second = await client.coreJournalClassified(f.database, input, options);
+  expect(second.result.ok).toBe(false);
   expect(first.inputDigest).not.toEqual(second.inputDigest);
   const evidence = await client.reconciler.readbackByOriginalKey({
     databaseKey: f.database,
-    originalKey: second.originalKey,
+    originalKey: options.originalKey,
     inputDigest: second.inputDigest,
   });
   expect(evidence.kind).not.toBe('committed');
 });
 
 it('A6 readback returns control to Main before waiting for SQLite', async () => {
-  const { client, h, command } = await setup();
-  const original = command('read-timing');
-  expect((await client.submitWrite(original)).ok).toBe(true);
+  const { client, h, f } = await setup();
+  const { input, options } = f.admission('read-timing');
+  const original = await client.coreJournalClassified(f.database, input, options);
+  expect(original.result.ok).toBe(true);
   const path = h.core.sqlite.name;
-  await client.close(original.databaseKey);
+  await client.close(f.database);
   h.core.sqlite.close();
   const lock = new Database(path, { fileMustExist: true });
   try {
@@ -208,7 +123,7 @@ it('A6 readback returns control to Main before waiting for SQLite', async () => 
     const start = performance.now();
     const result = client.reconciler.readbackByOriginalKey({
       databaseKey: `core:${path}`,
-      originalKey: original.originalKey,
+      originalKey: options.originalKey,
       inputDigest: original.inputDigest,
     });
     const elapsed = performance.now() - start;
@@ -259,7 +174,7 @@ it('A8 a Host write without the original connection cannot borrow current Ready'
 });
 
 it('A9 capture cannot confirm an authorized open of a missing file with create false', async () => {
-  const { h, client, barrier } = await setup();
+  const { h, client } = await setup();
   const dataRoot = join(h.core.dataRoot, 'capture');
   await createDemoStore({ dataRoot, knowledge: [] });
   const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
@@ -275,40 +190,19 @@ it('A9 capture cannot confirm an authorized open of a missing file with create f
   });
   const opening = client.getOpeningRef(databaseKey);
   if (!opening) throw new Error('workspace not open');
-  const cut = {
-    databaseKey,
-    openingGeneration: opening.openingGeneration as OpeningGeneration,
-    cutId: randomUUID(),
-    workspaceId,
-    captureGeneration: 1 as CaptureGeneration,
-  };
-  const paused = await client.submitBarrier({
-    ...barrier(),
-    ...cut,
-    barrierKind: 'capture-cut',
-    enrolledChildAppIds: [],
-    rawCaptureExcludesColdOpen: false,
-  });
-  expect(paused.ok).toBe(true);
+  const pause = client.tryPauseForWorkspaceCapture(databaseKey);
+  if (!pause) throw new Error('Expected capture');
+  const release = await pause;
   try {
     const path = join(dataRoot, 'absent.sqlite');
-    const result = await client.submitBarrier({
-      ...barrier(),
-      ...cut,
-      barrierKind: 'capture-cut-action',
-      action: 'authorized-open',
-      bypassesOwnPause: true,
-      openInput: { database: `app:${path}`, operation: 'open', path, create: false },
-    });
+    const result = await observe(
+      client.open({ database: `app:${path}`, path, create: false }, undefined, {
+        deadline: deadlineFromTimeoutMs(500),
+      })
+    );
     expect(result.ok).toBe(false);
   } finally {
-    await client.submitBarrier({
-      ...barrier(),
-      ...cut,
-      barrierKind: 'capture-cut-release',
-      bypassesOwnPause: true,
-      reason: 'completed',
-    });
+    release();
   }
 });
 
@@ -376,7 +270,7 @@ it('A12 the transaction checks Ready for the target of the actual mutation', asy
 });
 
 it('A13 a command frozen before connection end cannot start after synchronous revocation', async () => {
-  const { client, h, command, f } = await setup();
+  const { client, h, f } = await setup();
   const publicationBarrier = createTargetPublicationBarrier({
     revokeConnectionCommands: (id) => client.revokeConnectionCommands(id),
   });
@@ -385,8 +279,8 @@ it('A13 a command frozen before connection end cannot start after synchronous re
     publicationBarrier,
   });
   if (bound.state !== 'ready') throw new Error('owner unavailable');
-  const original = command('ended');
-  const tenure = original.expectedTenure;
+  const original = f.admission('ended');
+  const tenure = original.options.expectedTenure;
   if (!tenure) throw new Error('tenure missing');
   publicationBarrier.registerActiveConnection(tenure);
   expect(publicationBarrier.isOriginalConnectionCurrent(tenure)).toBe(true);
@@ -397,7 +291,11 @@ it('A13 a command frozen before connection end cannot start after synchronous re
     observedAuthorityGeneration: null,
   });
   expect(publicationBarrier.isOriginalConnectionCurrent(tenure)).toBe(false);
-  const result = await bound.value.client.submitWrite(original);
+  const { result } = await bound.value.client.coreJournalClassified(
+    f.database,
+    original.input,
+    original.options
+  );
   expect({ accepted: result.ok, persisted: f.object('ended')?.want }).toEqual({
     accepted: false,
     persisted: undefined,
@@ -405,8 +303,7 @@ it('A13 a command frozen before connection end cannot start after synchronous re
 });
 
 it('A14 a no-change Sync retains the worker no-write disposition', async () => {
-  const { client, f, owner } = await setup();
-  const { options } = f.admission('sync');
+  const { client, f } = await setup();
   const payload = {
     database: f.database,
     operation: 'core-journal' as const,
@@ -420,20 +317,11 @@ it('A14 a no-change Sync retains the worker no-write disposition', async () => {
       },
     },
   };
-  const make = (commandId: number) =>
-    freezeCoreWriteCommand({
-      family: 'host-desired-objects',
-      operation: 'core-journal',
-      commandId,
-      owner,
-      ...options,
-      originalKey: { ...options.originalKey, key: `sync-${commandId}` },
-      payload,
-    });
-  expect((await client.submitWrite(make(81))).ok).toBe(true);
-  const again = make(82);
-  const result = await client.submitWrite(again);
-  expect(readDecisionWord(again.decisionCell).state).toBe('NOT_COMMITTED');
+  const make = (id: number) =>
+    client.coreJournalClassified(f.database, payload.input, f.admission(`sync-${id}`).options);
+  expect((await make(81)).result.ok).toBe(true);
+  const { result } = await make(82);
+  expect(result.ack?.decisionState).toBe('NOT_COMMITTED');
   expect(result).toMatchObject({
     ok: true,
     writeDisposition: 'no-write-verified',
@@ -587,11 +475,11 @@ it('A17 Vault entry retains the original key across the asynchronous open', asyn
 });
 
 it('A18 settled commands release their payloads after close', async () => {
-  const { client, command, f } = await setup();
+  const { client, f } = await setup();
   async function write(index: number) {
-    const c = command(`settled-${index}`);
-    const weak = new WeakRef(c);
-    const result = await client.submitWrite(c);
+    const { input, options } = f.admission(`settled-${index}`);
+    const weak = new WeakRef(input);
+    const { result } = await client.coreJournalClassified(f.database, input, options);
     if (!result.ok) throw new Error('unexpected refusal');
     return weak;
   }
@@ -697,28 +585,18 @@ it('A19 a first tenant commit cannot authorize a second transaction after expiry
 }, 20000);
 
 it('A20 a backup pause whose drain exceeds its budget cannot acquire the hold later', async () => {
-  const { client, h, f, barrier } = await setup();
+  const { client, f } = await setup();
   const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('drain-pause')));
   const write = f.submit('drain-pause');
   try {
     await within(pause.reached);
-    const common = { pauseTokenId: randomUUID(), rootScope: h.core.dataRoot };
-    const pending = client.submitBarrier({
-      ...barrier(),
-      ...common,
-      barrierKind: 'backup-pause',
-      deadline: deadlineFromTimeoutMs(100),
-    });
+    const pending = observe(
+      client.pauseForDataRootBackup(f.database, { deadline: deadlineFromTimeoutMs(100) })
+    );
     const early = await Promise.race([pending, delay(350, 'waiting' as const)]);
     pause.release();
     const reply = await within(pending);
-    if (reply.ok)
-      await client.submitBarrier({
-        ...barrier(),
-        ...common,
-        barrierKind: 'backup-resume',
-        reason: 'completed',
-      });
+    if (reply.ok) reply.value();
     expect({ early: early === 'waiting' ? 'waiting' : early.ok, final: reply.ok }).toEqual({
       early: false,
       final: false,

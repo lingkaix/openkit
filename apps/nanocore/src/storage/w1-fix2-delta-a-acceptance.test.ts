@@ -16,16 +16,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import { type CoreWriteOwnerRef, freezeCoreWriteCommand } from './core-write-command.js';
-import {
-  createCommandDecisionCell,
-  readDecisionWord,
-  tryMainRevoke,
-} from './core-write-decision-word.js';
-import type {
-  CaptureGeneration,
-  OpeningGeneration,
-  ReaderGeneration,
-} from './core-write-lifecycle.js';
+import type { OpeningGeneration } from './core-write-lifecycle.js';
 import { observeCoreWriteEntry } from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, targetId } from './core-write-witness-host.fixture.js';
@@ -41,41 +32,30 @@ async function setup() {
   const inspect = () => client.runtimePolicyPublication(h.core, { kind: 'inspect' });
   await inspect();
   const owner = client.getOpeningRef(f.database)!;
-  const barrier = () => ({
-    commandClass: 'lifecycle-barrier' as const,
-    barrierId: randomUUID(),
-    databaseKey: f.database,
-    openingGeneration: owner.openingGeneration as OpeningGeneration,
-    deadline: deadlineFromTimeoutMs(5000),
-    decisionCell: createCommandDecisionCell(),
-    crossPortOrder: { causalLaneKey: f.database, barrierEpoch: 1 },
-  });
-  const command = (key: string, commandId = 987651) => {
-    const { input, options } = f.admission(key, undefined, 10000);
-    return freezeCoreWriteCommand({
-      family: 'host-desired-objects',
-      operation: 'core-journal',
-      commandId,
-      owner,
-      ...options,
-      payload: { database: f.database, operation: 'core-journal' as const, input },
-    });
-  };
-  return { client, f, h, owner, barrier, command, inspect };
+  return { client, f, h, owner, inspect };
 }
 
 it('DA01 a journal body cannot commit under another frozen payload digest', async () => {
-  const { f, client, command } = await setup();
+  const { f, client } = await setup();
   const wire = f.observePosts();
   const { input, options } = f.admission('mixed');
-  const originalDigest = command('mixed').inputDigest;
+  const originalSpec = structuredClone(input.mutation.object.spec);
   const second = f.admission('mixed', undefined, 5000, 'b');
   const resume = await f.pause();
-  const pending = client.coreJournal(f.database, input, options);
+  const pending = client.coreJournalClassified(f.database, input, options);
   input.mutation.object.spec = second.input.mutation.object.spec;
   resume();
-  await pending;
-  const evidence = await wire.readback('mixed', originalDigest);
+  const { result, inputDigest } = await pending;
+  expect(result.ok).toBe(true);
+  const secondAttempt = f.admission('mixed');
+  expect(secondAttempt.input.mutation.object.spec).toEqual(originalSpec);
+  const replay = await client.coreJournalClassified(
+    f.database,
+    secondAttempt.input,
+    secondAttempt.options
+  );
+  expect(replay.inputDigest).toBe(inputDigest);
+  const evidence = await wire.readback('mixed', replay.inputDigest);
   expect({ stored: f.object('mixed')?.spec, certified: evidence.kind }).toEqual({
     stored: f.admission('mixed').input.mutation.object.spec,
     certified: 'committed',
@@ -128,55 +108,15 @@ it('DA03 the public snapshot port refuses caller accessors without evaluating th
   });
 });
 
-it('DA04 a pre-crash frozen command cannot post to the replacement incarnation', async () => {
-  const { f, client, command } = await setup();
-  const old = command('prior');
-  const kill = arm((s) => s.armKillAfterCommitBeforeReply(f.target('crash')));
-  try {
-    const pending = f.submit('crash');
-    const ended = await within(kill.killed);
-    expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
-      timeout: 5000,
-    });
-    const wire = f.observePosts();
-    const result = await client.submitWrite(old);
-    expect({
-      accepted: result.ok,
-      postedTo: wire.posted('prior')[0]?.hostIncarnation,
-      row: f.object('prior')?.want,
-    }).toEqual({ accepted: false, postedTo: undefined, row: undefined });
-  } finally {
-    kill.disarm();
-  }
-});
-
-it('DA05 a stale checkpoint barrier cannot operate on a reopened database', async () => {
-  const { f, client, barrier, inspect } = await setup();
-  const old = barrier();
-  await client.close(f.database);
-  await inspect();
-  expect(client.getOpeningRef(f.database)!.openingGeneration).toBeGreaterThan(
-    old.openingGeneration
+// DA04 and DA05 cannot select a retired writer or checkpoint generation.
+// See PriorCommand, PriorHost and OldCheckpoint in w1-u3-entry-contract.
+it('DA06 revoking close before entry cannot retire the live opening', async () => {
+  const { client, f } = await setup();
+  const controller = new AbortController();
+  controller.abort();
+  const result = await observe(
+    client.close(f.database, undefined, undefined, { signal: controller.signal })
   );
-  expect(
-    await client.submitBarrier({ ...old, barrierKind: 'checkpoint', mode: 'PASSIVE' })
-  ).toMatchObject({ ok: false, code: 'generation-mismatch' });
-});
-
-it('DA06 a revoked close permit cannot retire the live opening', async () => {
-  const { f, client, barrier } = await setup();
-  const b = barrier();
-  tryMainRevoke(b.decisionCell);
-  expect(readDecisionWord(b.decisionCell).state).toBe('REVOKED');
-  const result = await client.submitBarrier({
-    ...b,
-    barrierKind: 'close',
-    expectedReaderGeneration: 0 as ReaderGeneration,
-    drainReadersBeforeClose: true,
-    childAppDatabaseKeys: [],
-  });
   expect({ ok: result.ok, retired: !client.getOpeningRef(f.database) }).toEqual({
     ok: false,
     retired: false,
@@ -269,7 +209,7 @@ it('DA07 losing just the final ACK cannot turn Audit-only into a product write',
 });
 
 it('DA08 two late ACKs for different attempts cannot be merged after ID reuse', async () => {
-  const { f, client, owner } = await setup();
+  const { f, client } = await setup();
   const id = 'twice';
   const acks: number[] = [];
   const stop = arm((s) =>
@@ -280,17 +220,11 @@ it('DA08 two late ACKs for different attempts cannot be merged after ID reuse', 
   try {
     for (let i = 0; i < 2; i++) {
       const { input, options } = f.admission(id, undefined, 500);
-      const cmd = freezeCoreWriteCommand({
-        family: 'host-desired-objects',
-        operation: 'core-journal',
-        commandId: 987654,
-        owner,
-        ...options,
-        payload: { database: f.database, operation: 'core-journal' as const, input },
-      });
       const loss = arm((s) => s.armDropReplyKeepWorkerAlive(f.target(id)));
       try {
-        const pending = client.submitWrite(cmd);
+        const pending = client
+          .coreJournalClassified(f.database, input, options)
+          .then((out) => out.result);
         const dropped = await within(loss.dropped);
         expect(await pending).toMatchObject({ ok: false, outcome: { outcomeClass: 'unknown' } });
         expect(dropped.originalKey.key).toBe(id);
@@ -326,37 +260,40 @@ it('DA09 a permanently missing ACK leads to actual writer exit without caller in
 });
 
 it('DA10 exact replay of a decided SQL command cannot apply its effect twice', async () => {
-  const { client, owner, f, h } = await setup();
+  const { client, f, h } = await setup();
   await client.write(f.database, [
     { mode: 'run', sql: 'CREATE TABLE replay_check (n INTEGER)', parameters: [] },
   ]);
-  const insert = (commandId: number) =>
-    freezeCoreWriteCommand({
-      family: 'workspace-write',
-      operation: 'write',
-      commandId,
-      owner,
-      deadline: deadlineFromTimeoutMs(5000),
-      originalKey: { kind: 'receipt', scope: f.database, key: 'insert-once' },
-      payload: {
-        operation: 'write' as const,
-        database: f.database,
-        statements: [
-          { mode: 'run' as const, sql: 'INSERT INTO replay_check VALUES (1)', parameters: [] },
-        ],
-      },
+  const digests: string[] = [];
+  const stop = observeCoreWriteEntry((e) => {
+    if (e.kind === 'post' && e.operation === 'write' && e.originalKey.key === 'insert-once')
+      digests.push(e.inputDigest);
+  });
+  const insert = () =>
+    client.write(
+      f.database,
+      [{ mode: 'run', sql: 'INSERT INTO replay_check VALUES (1)', parameters: [] }],
+      undefined,
+      { originalKey: { kind: 'receipt', scope: f.database, key: 'insert-once' } }
+    );
+  try {
+    expect((await insert()).disposition).toBe('committed');
+    const replay = await insert();
+    expect(digests).toHaveLength(2);
+    expect(digests[0]).toBe(digests[1]);
+    const rows = h.core.sqlite.prepare('SELECT COUNT(*) FROM replay_check').pluck().get();
+    const receipts = h.core.sqlite
+      .prepare("SELECT count(*) FROM idempotency_requests WHERE request_id='insert-once'")
+      .pluck()
+      .get();
+    expect({ rows, receipts, replay: replay.disposition }).toEqual({
+      rows: 1,
+      receipts: 1,
+      replay: 'exact-replay',
     });
-  const first = insert(999002);
-  const second = insert(999003);
-  expect(first.inputDigest).toBe(second.inputDigest);
-  expect((await client.submitWrite(first)).ok).toBe(true);
-  const replay = await client.submitWrite(second);
-  const rows = h.core.sqlite.prepare('SELECT COUNT(*) FROM replay_check').pluck().get();
-  const receipts = h.core.sqlite
-    .prepare("SELECT count(*) FROM idempotency_requests WHERE request_id='insert-once'")
-    .pluck()
-    .get();
-  expect({ rows, receipts, replay: replay.ok }).toEqual({ rows: 1, receipts: 1, replay: true });
+  } finally {
+    stop();
+  }
 });
 
 it('DA11 a fresh writer lifetime cannot reuse an unrelated SQL receipt from the previous lifetime', async () => {
@@ -526,7 +463,7 @@ it('DA15 admitted close preparation does not query Native SQLite on Main', async
 });
 
 it('DA16 a cut whose deadline passed during drain cannot acquire the hold later', async () => {
-  const { client, h, barrier } = await setup();
+  const { client, h } = await setup();
   const dataRoot = join(h.core.dataRoot, 'capture');
   await createDemoStore({ dataRoot, knowledge: [] });
   const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
@@ -546,34 +483,17 @@ it('DA16 a cut whose deadline passed during drain cannot acquire the hold later'
   const pending = client.write(databaseKey, [
     { mode: 'run', sql: 'CREATE TABLE draining (n INTEGER)', parameters: [] },
   ]);
-  const cut = {
-    databaseKey,
-    openingGeneration: client.getOpeningRef(databaseKey)!.openingGeneration as OpeningGeneration,
-    cutId: randomUUID(),
-    workspaceId,
-    captureGeneration: 1 as CaptureGeneration,
-  };
   try {
     await within(pause.reached);
-    const acquire = client.submitBarrier({
-      ...barrier(),
-      ...cut,
-      barrierKind: 'capture-cut',
+    const request = client.tryPauseForWorkspaceCapture(databaseKey, undefined, {
       deadline: deadlineFromTimeoutMs(80),
-      enrolledChildAppIds: [],
-      rawCaptureExcludesColdOpen: false,
     });
+    if (!request) throw new Error('Capture did not enter drain');
+    const acquire = observe(request);
     await delay(200);
     pause.release();
     const result = await within(acquire);
-    if (result.ok)
-      await client.submitBarrier({
-        ...barrier(),
-        ...cut,
-        barrierKind: 'capture-cut-release',
-        bypassesOwnPause: true,
-        reason: 'completed',
-      });
+    if (result.ok) result.value();
     expect(result.ok).toBe(false);
   } finally {
     pause.disarm();
@@ -582,7 +502,7 @@ it('DA16 a cut whose deadline passed during drain cannot acquire the hold later'
 });
 
 it('DA17 revoked open barrier cannot migrate a fresh Core using another cell', async () => {
-  const { client, h, barrier } = await setup();
+  const { client, h } = await setup();
   const dataRoot = join(h.core.dataRoot, 'fresh');
   const core = openCoreDb(dataRoot);
   try {
@@ -591,65 +511,65 @@ it('DA17 revoked open barrier cannot migrate a fresh Core using another cell', a
     const tables = () =>
       core.sqlite.prepare("SELECT count(*) FROM sqlite_schema WHERE type='table'").pluck().get();
     const prior = tables();
-    const b = barrier();
-    tryMainRevoke(b.decisionCell);
-    const result = await client.submitBarrier({
-      ...b,
-      databaseKey,
-      barrierKind: 'open',
-      hostIndex: 0,
-      crossPortOrder: { barrierEpoch: 1 },
-      readOnlyProbeOnRefusal: false,
-      forbidSyntheticReplacement: true,
-      openInput: {
-        database: databaseKey,
-        operation: 'open',
-        path: scope.path,
-        create: false,
-        initialize: 'core',
-        dataRoot,
-        productOwner: scope.owner,
-        contentMount: scope.contentMount,
-      },
+    const controller = new AbortController();
+    controller.abort();
+    const result = await observe(
+      client.open(
+        {
+          database: databaseKey,
+          path: scope.path,
+          create: false,
+          initialize: 'core',
+          dataRoot,
+          productOwner: scope.owner,
+          contentMount: scope.contentMount,
+        },
+        undefined,
+        { signal: controller.signal }
+      )
+    );
+    expect({ ok: result.ok, tables: tables(), revoked: controller.signal.aborted }).toEqual({
+      ok: false,
+      tables: prior,
+      revoked: true,
     });
-    expect({
-      ok: result.ok,
-      tables: tables(),
-      permit: readDecisionWord(b.decisionCell).state,
-    }).toEqual({ ok: false, tables: prior, permit: 'REVOKED' });
   } finally {
     core.sqlite.close();
   }
 });
 
 it('DA18 receipt readback must compare the entire original key even across colon boundaries', async () => {
-  const { owner, f, client } = await setup();
-  const cmd = freezeCoreWriteCommand({
-    family: 'workspace-write',
-    operation: 'write',
-    commandId: 910012,
-    owner,
-    deadline: deadlineFromTimeoutMs(5000),
-    originalKey: { kind: 'receipt', scope: 'project:a', key: 'b' },
-    payload: {
-      operation: 'write' as const,
-      database: f.database,
-      statements: [
-        { mode: 'run' as const, sql: 'CREATE TABLE one_scope (n INTEGER)', parameters: [] },
-      ],
-    },
+  const { client, f } = await setup();
+  const originalKey = { kind: 'receipt' as const, scope: 'project:a', key: 'b' };
+  let digest: string | undefined;
+  const stop = observeCoreWriteEntry((e) => {
+    if (
+      e.kind === 'post' &&
+      e.operation === 'write' &&
+      e.originalKey.scope === 'project:a' &&
+      e.originalKey.key === 'b'
+    )
+      digest = e.inputDigest;
   });
   const kill = arm((s) =>
     s.armKillAfterCommitBeforeReply({
       databaseKey: f.database,
       operation: 'write',
-      originalKey: cmd.originalKey,
+      originalKey,
     })
   );
   try {
-    const pending = client.submitWrite(cmd);
+    const pending = observe(
+      client.write(
+        f.database,
+        [{ mode: 'run', sql: 'CREATE TABLE one_scope (n INTEGER)', parameters: [] }],
+        undefined,
+        { originalKey }
+      )
+    );
     const ended = await within(kill.killed);
-    expect(await pending).toMatchObject({ ok: false, outcome: { outcomeClass: 'unknown' } });
+    expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
+    if (!digest) throw new Error('Missing original SQL post');
     await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
     await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
       timeout: 5000,
@@ -657,10 +577,11 @@ it('DA18 receipt readback must compare the entire original key even across colon
     const read = await client.reconciler.readbackByOriginalKey({
       databaseKey: f.database,
       originalKey: { kind: 'receipt', scope: 'project', key: 'a:b' },
-      inputDigest: cmd.inputDigest,
+      inputDigest: digest,
     });
     expect(read.kind).not.toBe('committed');
   } finally {
+    stop();
     kill.disarm();
   }
 });
@@ -700,22 +621,13 @@ it('DA19 one writer exit is not proof that its replacement has ended', async () 
 
 it('DA20 the receipt owner prunes acknowledged SQL writes after the replay window', async () => {
   const { client, f, h } = await setup();
-  const probe = freezeCoreWriteCommand({
-    family: 'workspace-write',
-    operation: 'write',
-    commandId: 981023,
-    owner: client.getOpeningRef(f.database)!,
-    deadline: deadlineFromTimeoutMs(5000),
-    originalKey: { kind: 'receipt', scope: f.database, key: 'expired-sql' },
-    payload: {
-      operation: 'write' as const,
-      database: f.database,
-      statements: [
-        { mode: 'run' as const, sql: 'CREATE TABLE prune_probe (n INTEGER)', parameters: [] },
-      ],
-    },
-  });
-  expect((await client.submitWrite(probe)).ok).toBe(true);
+  const probe = await client.write(
+    f.database,
+    [{ mode: 'run', sql: 'CREATE TABLE prune_probe (n INTEGER)', parameters: [] }],
+    undefined,
+    { originalKey: { kind: 'receipt', scope: f.database, key: 'expired-sql' } }
+  );
+  expect(probe.disposition).toBe('committed');
   const read = () =>
     h.core.sqlite
       .prepare(`SELECT expires_at FROM idempotency_requests

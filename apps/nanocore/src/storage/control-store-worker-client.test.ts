@@ -5042,7 +5042,7 @@ describe('control writer parent admission', () => {
     let waiting: Promise<unknown> | undefined;
     let postedDuringCapture = -1;
     vi.spyOn(dataRootBackup, 'writeHotDataRootBackup').mockImplementationOnce((input) => {
-      waiting = f.client.write('user', metadata('resumed'));
+      waiting = f.client.write('user', metadata('resumed')).then((outcome) => outcome.results);
       postedDuringCapture = posted.mock.calls.length;
       return capture(input);
     });
@@ -5053,9 +5053,9 @@ describe('control writer parent admission', () => {
     ).rejects.toMatchObject({ code: 'data_root_backup_failed', status: 400 });
     expect(await waiting).toMatchObject([{ mode: 'run', changes: 1 }]);
     expect(postedDuringCapture).toBe(0);
-    await expect(f.client.write('user', metadata('later'))).resolves.toMatchObject([
-      { mode: 'run', changes: 1 },
-    ]);
+    await expect(
+      f.client.write('user', metadata('later')).then((outcome) => outcome.results)
+    ).resolves.toMatchObject([{ mode: 'run', changes: 1 }]);
     expect(count(f.path)).toBe(2);
   });
 
@@ -5117,7 +5117,9 @@ describe('control writer parent admission', () => {
         initialize: 'app' as never,
       })
     ).rejects.toMatchObject({ code: 'invalid-request', commit: 'not-committed' });
-    await expect(f.client.write('user', metadata('healthy'))).resolves.toHaveLength(1);
+    await expect(
+      f.client.write('user', metadata('healthy')).then((outcome) => outcome.results)
+    ).resolves.toHaveLength(1);
   });
 });
 
