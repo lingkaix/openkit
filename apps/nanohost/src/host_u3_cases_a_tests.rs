@@ -665,3 +665,42 @@ async fn r1_h08_accepted_revision_does_not_run_deadlines_until_tick() {
         "accepted input ran T24 before Tick"
     );
 }
+
+#[tokio::test]
+async fn r1_h11_move_does_not_report_wipe_before_delivery_ends() {
+    use crate::exec_core::{MaterialRevocationScope, MaterialUnit};
+    let dir = root("wipe");
+    let (_host, mut s) = session(&dir.0);
+    let e = frame(&mut s, 1, vec![sandbox(ID, Run)]).await;
+    let ctx = s
+        .control
+        .step(e, s.clock.now())
+        .into_iter()
+        .find_map(|a| match a {
+            crate::exec_core::ControlAction::SpawnAttempt { grant, .. } => Some(grant.ctx),
+            _ => None,
+        })
+        .unwrap();
+    let unit = MaterialUnit::new(
+        MaterialRevocationScope::from_flags(
+            ctx.epoch_material_revoked_flag(),
+            ctx.attempt_material_revoked_flag(),
+            Default::default(),
+        ),
+        8,
+        "test-only",
+    );
+    unit.write_chunk(&[1]).unwrap();
+    let observer = unit.wipe_observer();
+    let source = unit.into_secret_buf().unwrap();
+    assert!(!source.is_scrubbed());
+    let delivery = source.seal_for_delivery().unwrap();
+    ctx.invalidate_epoch("cancel");
+    assert!(ctx.check().is_err());
+    let early = (source.is_scrubbed(), observer.is_wiped());
+    assert_eq!(delivery.as_bytes(), &[1]);
+    drop(delivery);
+    assert!(observer.is_wiped());
+    assert!(source.is_scrubbed());
+    assert_eq!(early, (false, false), "reported scrub before drop");
+}
