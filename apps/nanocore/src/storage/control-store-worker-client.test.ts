@@ -165,6 +165,7 @@ import type { ServerCallAdmission, ServerWorkIntent } from './server-work-port.j
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
 import { storageReceipt, storageRequestId } from './storage-owner.js';
 import { advanceThreadReadReceipt, readThreadReadReceipt } from './thread-read-receipts.js';
+import type { ControlVaultMainInputMap } from './vault-native-codecs.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 /** These roots have no independently admitted file publishers outside their native fixture. */
@@ -1703,36 +1704,44 @@ describe('admitted NanoHost owner worker', () => {
     nativeHandles.push(core);
     const runtimeBinding = 'original-runtime-binding';
     const now = nanoHostTarget.observedAt;
+    const observation = {
+      context: {
+        workspaceId: DEMO_WORKSPACE_ID,
+        threadId: DEMO_THREAD_ID,
+        launchId: allocateEntityId('launch'),
+        harnessHandleId: runtimeBinding,
+        packageSnapshotId: 'original-package',
+        turnId: allocateEntityId('tu'),
+        leaseId: allocateEntityId('attempt'),
+        turnSequence: 0,
+        runtimeTargetId: nanoHostTarget.targetId,
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+        connectionGeneration: 1,
+      },
+      referenceId: allocateEntityId('vault'),
+      grantId: 'original-grant',
+      planId: 'original-plan',
+      receiptId: 'original-receipt',
+      materialGeneration: 1,
+      accountId: 'original-test-account',
+      now,
+      observations: {
+        state: 'unknown',
+        windows: [],
+        source: 'native-read',
+        observedAt: now,
+        bindingId: runtimeBinding,
+        materialGeneration: 1,
+      },
+    } satisfies ControlVaultMainInputMap['reference-login-observe'];
+    await expect(
+      f.writer.vault(core, 'reference-login-observe', observation)
+    ).rejects.toMatchObject({ code: 'owner-recovery-required', commit: 'not-committed' });
     await expect(
       f.writer.vault(core, 'reference-login-observe', {
-        context: {
-          workspaceId: DEMO_WORKSPACE_ID,
-          threadId: DEMO_THREAD_ID,
-          launchId: allocateEntityId('launch'),
-          harnessHandleId: runtimeBinding,
-          packageSnapshotId: 'original-package',
-          turnId: allocateEntityId('tu'),
-          leaseId: allocateEntityId('attempt'),
-          turnSequence: 0,
-          runtimeTargetId: nanoHostTarget.targetId,
-          physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
-          connectionGeneration: 1,
-        },
-        referenceId: allocateEntityId('vault'),
-        grantId: 'original-grant',
-        planId: 'original-plan',
-        receiptId: 'original-receipt',
-        materialGeneration: 1,
-        accountId: 'original-test-account',
+        ...observation,
+        // @ts-expect-error The public Vault input accepts only the observed ISO clock value.
         now: () => now,
-        observations: {
-          state: 'unknown',
-          windows: [],
-          source: 'native-read',
-          observedAt: now,
-          bindingId: runtimeBinding,
-          materialGeneration: 1,
-        },
       })
     ).rejects.toMatchObject({ code: 'invalid-request', commit: 'not-committed' });
   });
