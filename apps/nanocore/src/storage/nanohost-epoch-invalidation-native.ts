@@ -768,26 +768,35 @@ export function applyNanoHostRuntimeTargetMutation(
 }
 
 /**
+ * Dispatches standard tenure checks strictly from the single C0 discipline table
+ * (`HOST_AUTHORITY_OPERATION_DISCIPLINE` in `core-write-tenure.ts`), removing any second
+ * copy of the discipline choice in `HOST_TENURE_PREDICATE_REGISTRY` (`04:30Z SUP-ANSWER`).
+ */
+function evaluateHostTenureByDiscipline(input: {
+  readonly discipline: 'current-ready-and-connection' | 'original-record-or-allocation';
+  readonly expected: Parameters<typeof evaluateCurrentReadyHostTenure>[0];
+  readonly current: Parameters<typeof evaluateCurrentReadyHostTenure>[1];
+}) {
+  return input.discipline === 'current-ready-and-connection'
+    ? evaluateCurrentReadyHostTenure(input.expected, input.current)
+    : evaluateOriginalRecordHostTenure(input.expected, input.current);
+}
+
+/**
  * Exhaustive 39-operation Host-authority tenure predicate registry (W5, D1-W5, D1-W11-5, A11).
  * Single authoritative owner in C2b (`01:10Z SUP-ANSWER (3)`); imported directly by `control-store-worker.ts`.
- * Every entry in `HOST_AUTHORITY_OPERATION_DISCIPLINE` is registered explicitly with ZERO default fallback.
+ * Every entry in `HOST_AUTHORITY_OPERATION_DISCIPLINE` is registered explicitly with ZERO default fallback,
+ * reading its discipline from the one C0 table in `core-write-tenure.ts`.
  */
 export const HOST_TENURE_PREDICATE_REGISTRY: HostTenurePredicateRegistry =
   defineHostTenurePredicateRegistry({
-    'core-journal.host-desired-objects.apply-sync': ({ expected, current }) =>
-      evaluateCurrentReadyHostTenure(expected, current),
-    'core-journal.host-desired-objects.upsert': ({ expected, current }) =>
-      evaluateCurrentReadyHostTenure(expected, current),
-    'core-journal.host-desired-objects.advance-want': ({ expected, current }) =>
-      evaluateCurrentReadyHostTenure(expected, current),
-    'core-journal.host-desired-objects.admit-sandbox-allocation': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'core-journal.image-intent': ({ expected, current }) =>
-      evaluateCurrentReadyHostTenure(expected, current),
-    'core-journal.image-result': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'core-journal.image-abandon': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
+    'core-journal.host-desired-objects.apply-sync': evaluateHostTenureByDiscipline,
+    'core-journal.host-desired-objects.upsert': evaluateHostTenureByDiscipline,
+    'core-journal.host-desired-objects.advance-want': evaluateHostTenureByDiscipline,
+    'core-journal.host-desired-objects.admit-sandbox-allocation': evaluateHostTenureByDiscipline,
+    'core-journal.image-intent': evaluateHostTenureByDiscipline,
+    'core-journal.image-result': evaluateHostTenureByDiscipline,
+    'core-journal.image-abandon': evaluateHostTenureByDiscipline,
     'core-journal.idle-intent': ({ expected, current }) => {
       // 02:12Z SUP-ANSWER INT1 (2): idle-intent is a server-side cleanup write with no Host-session
       // connection binding; enforce exact Ready + predecessorFenced + physicalEpoch without weakening.
@@ -827,70 +836,37 @@ export const HOST_TENURE_PREDICATE_REGISTRY: HostTenurePredicateRegistry =
       }
       return { ok: true };
     },
-    'core-journal.idle-delete-scope': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'core-journal.idle-delete-result': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'core-journal.idle-settle': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'core-journal.retirement-inspection-intent': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'core-journal.retirement-inspection-scope': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'core-journal.retirement-inspection-result': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'core-journal.containment-intent': ({ expected, current }) =>
-      evaluateCurrentReadyHostTenure(expected, current),
-    'core-journal.containment-stop-outcome': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'core-journal.sandbox-release-refusal': ({ expected, current }) =>
-      evaluateCurrentReadyHostTenure(expected, current),
-    'core-journal.sandbox-release-refusal-handoff': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.runtime-target': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.transport': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.stage-invalidation': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.settle-invalidation': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.begin-retirement': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.harness-lifecycle': ({ expected, current }) =>
-      evaluateCurrentReadyHostTenure(expected, current),
-    'nanohost-owner.harness-turn-lifecycle': ({ discipline, expected, current }) =>
-      discipline === 'current-ready-and-connection'
-        ? evaluateCurrentReadyHostTenure(expected, current)
-        : evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.harness-idle-sandbox': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.worker-storage-binding': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.worker-storage-purge': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.backend-session': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.backend-session-materialize': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.worker-image': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.prepared-image-result': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.task-ingress-close': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.recovery-classification': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-owner.cleanup-only-classification': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'nanohost-epoch-kernel.transition': ({ expected, current }) =>
-      evaluateOriginalRecordHostTenure(expected, current),
-    'worker-control-heartbeat': ({ expected, current }) =>
-      evaluateCurrentReadyHostTenure(expected, current),
-    'worker-control-record': ({ expected, current }) =>
-      evaluateCurrentReadyHostTenure(expected, current),
-    'worker-control-final-status': ({ expected, current }) =>
-      evaluateCurrentReadyHostTenure(expected, current),
+    'core-journal.idle-delete-scope': evaluateHostTenureByDiscipline,
+    'core-journal.idle-delete-result': evaluateHostTenureByDiscipline,
+    'core-journal.idle-settle': evaluateHostTenureByDiscipline,
+    'core-journal.retirement-inspection-intent': evaluateHostTenureByDiscipline,
+    'core-journal.retirement-inspection-scope': evaluateHostTenureByDiscipline,
+    'core-journal.retirement-inspection-result': evaluateHostTenureByDiscipline,
+    'core-journal.containment-intent': evaluateHostTenureByDiscipline,
+    'core-journal.containment-stop-outcome': evaluateHostTenureByDiscipline,
+    'core-journal.sandbox-release-refusal': evaluateHostTenureByDiscipline,
+    'core-journal.sandbox-release-refusal-handoff': evaluateHostTenureByDiscipline,
+    'nanohost-owner.runtime-target': evaluateHostTenureByDiscipline,
+    'nanohost-owner.transport': evaluateHostTenureByDiscipline,
+    'nanohost-owner.stage-invalidation': evaluateHostTenureByDiscipline,
+    'nanohost-owner.settle-invalidation': evaluateHostTenureByDiscipline,
+    'nanohost-owner.begin-retirement': evaluateHostTenureByDiscipline,
+    'nanohost-owner.harness-lifecycle': evaluateHostTenureByDiscipline,
+    'nanohost-owner.harness-turn-lifecycle': evaluateHostTenureByDiscipline,
+    'nanohost-owner.harness-idle-sandbox': evaluateHostTenureByDiscipline,
+    'nanohost-owner.worker-storage-binding': evaluateHostTenureByDiscipline,
+    'nanohost-owner.worker-storage-purge': evaluateHostTenureByDiscipline,
+    'nanohost-owner.backend-session': evaluateHostTenureByDiscipline,
+    'nanohost-owner.backend-session-materialize': evaluateHostTenureByDiscipline,
+    'nanohost-owner.worker-image': evaluateHostTenureByDiscipline,
+    'nanohost-owner.prepared-image-result': evaluateHostTenureByDiscipline,
+    'nanohost-owner.task-ingress-close': evaluateHostTenureByDiscipline,
+    'nanohost-owner.recovery-classification': evaluateHostTenureByDiscipline,
+    'nanohost-owner.cleanup-only-classification': evaluateHostTenureByDiscipline,
+    'nanohost-epoch-kernel.transition': evaluateHostTenureByDiscipline,
+    'worker-control-heartbeat': evaluateHostTenureByDiscipline,
+    'worker-control-record': evaluateHostTenureByDiscipline,
+    'worker-control-final-status': evaluateHostTenureByDiscipline,
   });
 
 /**
