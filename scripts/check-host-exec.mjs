@@ -252,6 +252,43 @@ function unitImports(owner, text, report) {
     inspect(m[0].replace(/\s/g, ''), m.index);
 }
 
+// A worker holding a watch read guard can stall publication on the loop.
+// Check the readers, including those outside the synchronous call graph.
+function checkWatchBorrows(text, flag) {
+  if (!/\bwatch\b/.test(text)) return;
+  const blocking =
+    /\.\s*await\b|\b(?:lock|read|read_exact|read_to_end|read_to_string|write|write_all|flush|wait|join|recv|blocking_recv|blocking_send|block_on|sleep|park|recv_timeout)\s*\(|\b(?:fs|io)\s*::|\b(?:write|writeln|e?print(?:ln)?)!/;
+  for (const m of text.matchAll(/\.\s*borrow(?:_and_update)?\s*\(\s*\)/g)) {
+    const start = m.index + m[0].length;
+    const tail = text.slice(start);
+    const prefix = text.slice(0, m.index).split(/[;{}]/).at(-1);
+    const binding =
+      /\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=]+)?=\s*(?:&\s*\*?\s*)?(?:\w+\s*\.\s*)*\w+\s*$/.exec(
+        prefix
+      );
+    let end = start;
+    if (/\b(?:if\s+let|while\s+let|match)\b/.test(prefix) && /^[^;{}]*\{/.test(tail)) {
+      end = closing(text, start + tail.indexOf('{'));
+    } else {
+      // Temporaries end at the statement. Bound guards live to the end of
+      // the enclosing block unless explicitly dropped first.
+      const guard = binding?.[1];
+      const held = guard && guard !== '_' && !/^\s*\.\s*(?:clone|to_owned)\s*\(\s*\)/.test(tail);
+      const release = held && new RegExp(`\\bdrop\\s*\\(\\s*${guard}\\s*\\)`, 'y');
+      for (; end < text.length && text[end] !== '}'; end++) {
+        if (!held && text[end] === ';') break;
+        if (release && text.startsWith('drop', end)) {
+          release.lastIndex = end;
+          if (release.test(text)) break;
+        }
+        if (text[end] === '{') end = closing(text, end);
+      }
+    }
+    const wait = blocking.exec(text.slice(start, end));
+    if (wait) flag('MG4', m.index, `watch borrow held across ${wait[0].trim()}`);
+  }
+}
+
 function check(file, source, graph, allows = approvals) {
   const findings = [];
   const group = groupOf(file);
@@ -411,6 +448,7 @@ function check(file, source, graph, allows = approvals) {
   }
 
   // MG4. A renamed import or helper body is still part of the owner.
+  checkWatchBorrows(text, flag);
   if (control) {
     reject(
       'MG4',
@@ -591,6 +629,42 @@ const samples = [
   ],
   ['MG4', 'contract/decode.rs', 'use std::{fs as files};', 'use std::{fmt as show};'],
   ['MG4', 'exec_core/driver.rs', 'use tokio::net::TcpStream;', 'use crate::contract::Spec;'],
+  [
+    'MG4',
+    'epoch_runtime/route.rs',
+    'async fn read(rx: watch::Receiver<Route>) { let view = rx.borrow(); next().await; }',
+    'async fn read(rx: watch::Receiver<Route>) { let view = rx.borrow().clone(); next().await; }',
+  ],
+  [
+    'MG4',
+    'observe/state.rs',
+    'fn read(rx: watch::Receiver<State>) { let g = rx.borrow_and_update(); log.lock(); }',
+    'fn read(rx: watch::Receiver<State>) { let g = rx.borrow_and_update(); drop(g); log.lock(); }',
+  ],
+  [
+    'MG4',
+    'epoch_runtime/route.rs',
+    'async fn read(rx: watch::Receiver<Route>) { if let Some(v) = rx.borrow().as_ref() { send(v).await; } }',
+    'async fn read(rx: watch::Receiver<Route>) { let v = { let g = rx.borrow(); g.clone() }; send(v).await; }',
+  ],
+  [
+    'MG4',
+    'observe/state.rs',
+    'fn check(rx: watch::Receiver<State>) { let g = rx.borrow(); if done { drop(g); } fs::read(path); }',
+    'fn check(rx: watch::Receiver<State>) { let g = rx.borrow(); drop(g); fs::read(path); }',
+  ],
+  [
+    'MG4',
+    'epoch_runtime/route.rs',
+    'async fn relay(rx: watch::Receiver<Route>) { send(&rx.borrow()).await; }',
+    'async fn relay(rx: watch::Receiver<Route>) { let v = rx.borrow().clone(); send(&v).await; }',
+  ],
+  [
+    'MG4',
+    'observe/state.rs',
+    'fn check(rx: watch::Receiver<State>) { let g = rx.borrow(); sink.write_all(&g); }',
+    'fn check(rx: watch::Receiver<State>) { let v = rx.borrow().clone(); sink.write_all(&v); }',
+  ],
   [
     'SC3',
     'workers/transfer.rs',
