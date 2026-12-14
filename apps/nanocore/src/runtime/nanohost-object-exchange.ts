@@ -1,7 +1,7 @@
 import { addAbortListener } from 'node:events';
 import { join } from 'node:path';
 import { canonicalJsonText, isEntityId } from '@openkit/protocol';
-import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { sha256Hex } from '@openkit/protocol/digest';
 import {
   type HostDesiredObject,
   type HostDesiredSet,
@@ -1451,6 +1451,13 @@ export function createNanoHostObjectExchange(
     const effectiveReadiness = writeOptions?.readinessFrozen
       ? (writeOptions.readiness ?? null)
       : (writeOptions?.readiness ?? entry?.readiness ?? null);
+    if (want === 'run' && !effectiveReadiness?.connectionId) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_session_mismatch',
+        'Host desired-object advance to run requires an authenticated live connection.'
+      );
+    }
     let normalizedPatch: Record<string, unknown> | null | undefined = settlementMetaPatch;
     if (settlementMetaPatch && typeof settlementMetaPatch === 'object') {
       const cleaned: Record<string, unknown> = {};
@@ -2760,26 +2767,8 @@ export function createNanoHostObjectExchange(
     }
     assertFrozenEntryActive(entry, 'sandbox.create', spec.createRequestId);
     try {
-      const existing = await readDesiredObjectAsync(
-        targetId,
-        spec.incarnationId,
-        entry.signal
-      ).catch(() => null);
-      if (
-        existing !== null &&
-        existing.kind === 'sandbox' &&
-        existing.want === 'run' &&
-        existing.originEpochId === spec.originPhysicalEpoch &&
-        existing.specDigest === sha256CanonicalJson(spec)
-      ) {
-        cacheCommittedRecord(existing);
-        return {
-          targetId,
-          objectId: spec.incarnationId,
-          revision: existing.desiredRevision,
-          status: committedStatusOf(existing),
-        };
-      }
+      // R3 / RB07 / RB08: No Main-side pre-read short-circuit — every live admission enters the
+      // worker transaction so live connection tenure, abort revocation, and receipt conflicts decide atomically.
       const coreDb = requireCoreDb();
       const reply = await mutateHostDesiredObjects(
         coreDb,
@@ -3312,24 +3301,8 @@ export function createNanoHostObjectExchange(
     if (typeof recheckAfter === 'function') recheckAfter();
     assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
 
-    const existing = await readDesiredObjectAsync(targetId, frozen.objectId, entry.signal).catch(
-      () => null
-    );
-    if (
-      existing !== null &&
-      existing.kind === 'storage' &&
-      existing.want === 'run' &&
-      existing.specDigest === sha256CanonicalJson(spec)
-    ) {
-      cacheCommittedRecord(existing);
-      return {
-        targetId,
-        objectId: frozen.objectId,
-        revision: existing.desiredRevision,
-        status: committedStatusOf(existing),
-      };
-    }
-
+    // R3 / RB22: No Main-side pre-read short-circuit — every live Storage admission enters the
+    // worker transaction so live connection tenure and receipt conflicts decide atomically.
     const metaPayload: Record<string, unknown> | null =
       frozen.retirementInspection || admission?.writerHold
         ? {
@@ -3565,7 +3538,10 @@ export function createNanoHostObjectExchange(
 
   async function withdrawTransferObject(objectId: string, targetId?: string): Promise<number> {
     releaseEphemeralTransferStream(objectId);
-    const resolved = resolveTargetId(targetId);
+    // R3 / RB29: Freeze readiness synchronously at entry before awaiting snapshot readback
+    // so withdrawal never adopts a successor connection after the snapshot wait.
+    const entry = freezeExchangeEntry({ explicitTargetId: targetId });
+    const resolved = entry.targetId;
     if (!resolved) {
       throw new NanoHostObjectExchangeError(
         503,
@@ -3581,7 +3557,11 @@ export function createNanoHostObjectExchange(
         `Transfer object ${objectId} does not exist.`
       );
     }
-    return advanceDesiredWant(resolved, objectId, 'absent');
+    return advanceDesiredWant(resolved, objectId, 'absent', undefined, {
+      readiness: entry.readiness,
+      readinessFrozen: true,
+      deadline: entry.deadline,
+    });
   }
 
   function projectTransferSucceededResult(

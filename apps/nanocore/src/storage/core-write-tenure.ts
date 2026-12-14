@@ -164,7 +164,13 @@ export function resolveHostAuthorityWriteFamily(command: {
       const mutKind = typeof mutation?.kind === 'string' ? mutation.kind : null;
       if (mutKind === 'apply-sync') return 'core-journal.host-desired-objects.apply-sync';
       if (mutKind === 'upsert') return 'core-journal.host-desired-objects.upsert';
-      if (mutKind === 'advance-want') return 'core-journal.host-desired-objects.advance-want';
+      if (mutKind === 'advance-want') {
+        // R3 / RB21: `advance-want` with `want: 'run'` requires a live authenticated connection;
+        // monotone withdrawals (`absent` / `forget`) stay `original-record-or-allocation`.
+        return mutation?.want === 'run'
+          ? 'core-journal.host-desired-objects.upsert'
+          : 'core-journal.host-desired-objects.advance-want';
+      }
       if (mutKind === 'admit-sandbox-allocation')
         return 'core-journal.host-desired-objects.admit-sandbox-allocation';
       if (mutKind === 'withdraw-core-sandbox-allocation')
