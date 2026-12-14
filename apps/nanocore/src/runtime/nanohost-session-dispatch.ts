@@ -43,6 +43,7 @@ import type { HostTenureBinding, StorageResult } from '../storage/core-write-por
 import {
   type CoreWriteRouteKind,
   deadlineFromTimeoutMs,
+  type OpeningGeneration,
   projectOutcomeForRoute,
   type RouteResponseWritability,
 } from '../storage/core-write-ports.js';
@@ -830,8 +831,31 @@ export function createNanoHostSessionDispatch(
       );
       if (admittedJson === null) throw new Error('Image intent acknowledgement is missing.');
       const admitted = decodeExecutionJournalInvocation(admittedJson);
-      if (admitted.state !== 'intent') {
-        await abandonImageExecution(coreDb, admitted.ref, true);
+      let liveState: string = admitted.state;
+      const v2 = readNativeStorageForObjects()?.v2;
+      if (liveState === 'intent' && v2) {
+        const stepRead = await v2.client.reader.readSnapshot(
+          {
+            commandClass: 'read',
+            databaseKey: v2.coreOpening.databaseKey,
+            expectedOpeningGeneration: v2.coreOpening.openingGeneration as OpeningGeneration,
+            queryName: 'core.execution-step-raw',
+            params: {
+              executionId: admitted.ref.execution.executionId,
+              stepId: admitted.ref.stepId,
+            },
+            deadline: deadline ?? deadlineFromTimeoutMs(5_000),
+          },
+          signal
+        );
+        if (stepRead.state === 'value' && stepRead.value !== null) {
+          liveState = stepRead.value.state;
+        }
+      }
+      if (liveState !== 'intent') {
+        if (admitted.state !== 'intent') {
+          await abandonImageExecution(coreDb, admitted.ref, true);
+        }
         throw new Error('Image intent already exists; only result reconciliation is permitted.');
       }
       if (signal?.aborted) {
