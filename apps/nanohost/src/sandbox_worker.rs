@@ -3107,16 +3107,15 @@ fn build_exact_stop_issue_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attempt_runtime::{AttemptRuntime, LaneConfig, SpawnOutcome};
-    use crate::exec_ctx::{Clock, EpochCancelToken, ManualClock};
+    use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
+    use crate::exec_core::{Clock, EpochCancelToken, ManualClock};
     use crate::credential_slots::CredentialSelectionContext;
-    use crate::guarded_mutation::ReceiptStoreAccess;
     use crate::object_contract::{
         HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
         canonical_json_string,
     };
-    use crate::receipt_store::ReceiptStore;
-    use crate::staging::StagedTempDir;
+    use crate::exec_core::ReceiptStore;
+    use crate::exec_core::StagedTempDir;
 
     fn test_temp_dir(prefix: &str) -> StagedTempDir {
         StagedTempDir::create(&std::env::temp_dir(), prefix).expect("create test temp dir")
@@ -3155,7 +3154,7 @@ mod tests {
             docker_ingress: None,
             source_projection: None,
             route_projection: OuterRouteProjection::new(),
-            receipts: SharedReceiptStore::new(store),
+            receipts: SharedReceiptStore::try_new(store).expect("open shared store"),
             owner,
             epoch_fence: None,
             startup_context: SpanContext::empty_context(),
@@ -3270,8 +3269,8 @@ mod tests {
         ));
         let notice = done_rx.recv().await.expect("attempt exit");
         assert!(matches!(
-            notice.outcome,
-            ExecutorOutcome::Failed { ref cause, residue: FailureResidue::None, .. }
+            notice.outcome(),
+            ExecutorOutcome::Failed { cause, residue: FailureResidue::None, .. }
                 if cause == "prior_epoch_receipt"
         ));
     }
@@ -3289,10 +3288,10 @@ mod tests {
             incarnation_id: inc.to_owned(),
         };
         deps.receipts
-            .write_admitted(&stop_key)
+            .seed_admitted_for_test(&stop_key)
             .expect("admit stop receipt");
         deps.receipts
-            .write_settled(
+            .seed_settled_for_test(
                 &stop_key,
                 GuardedReceiptSettlement::StopDeleted {
                     storage_ref: "vol-1".to_owned(),
@@ -3310,23 +3309,23 @@ mod tests {
         let clock = Arc::new(ManualClock::new(1_000));
         let epoch_cancel = EpochCancelToken::new();
         epoch_cancel.invalidate("simulated epoch fault");
-        let grant = AttemptGrant {
-            key: AttemptKey::new("sbx-1", crate::host_control::AttemptId::for_test(1)),
-            kind: HostObjectKind::Sandbox,
-            op: crate::host_control::AttemptOp::StopObject,
-            spec: valid_sandbox_spec(epoch, inc),
-            budget: crate::exec_ctx::OwnerBudget::new(90_000, None, None),
-            admitted_at: clock.now(),
-            deadline_at: clock.now() + Duration::from_secs(90),
-            ctx: ExecCtx::bind_deadline(
-                crate::host_control::AttemptId::for_test(1),
+        let grant = AttemptGrant::for_unit_test(
+            AttemptKey::new("sbx-1", crate::exec_core::AttemptId::for_test(1)),
+            HostObjectKind::Sandbox,
+            crate::exec_core::AttemptOp::StopObject,
+            valid_sandbox_spec(epoch, inc),
+            crate::exec_core::OwnerBudget::new(90_000, None, None),
+            clock.now(),
+            clock.now() + Duration::from_secs(90),
+            ExecCtx::bind_deadline(
+                crate::exec_core::AttemptId::for_test(1),
                 clock.now() + Duration::from_secs(90),
                 clock.clone() as Arc<dyn Clock>,
-                crate::exec_ctx::AttemptCancelHandle::new(),
+                crate::exec_core::AttemptCancelHandle::new(),
                 epoch_cancel,
             ),
-            sandbox_facts: None,
-        };
+            None,
+        );
         let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
             runtime.spawn(grant, AttemptLoans::default(), move |g, l, h| {
@@ -3336,13 +3335,13 @@ mod tests {
         ));
         let notice = done_rx.recv().await.expect("stop replay exit");
         assert!(matches!(
-            notice.outcome,
+            notice.outcome(),
             ExecutorOutcome::Absent {
                 proof: HostObjectAbsenceProof::ExactStop { .. }
             }
         ));
         assert!(matches!(
-            notice.proof,
+            notice.proof(),
             Some(AttemptProof::PhysicalAbsence(
                 HostObjectAbsenceProof::ExactStop { .. }
             ))
@@ -3361,23 +3360,23 @@ mod tests {
         spec["createRequestId"] =
             json!("2222222222222222222222222222222222222222222222222222222222222222");
         let clock = Arc::new(ManualClock::new(1_000));
-        let grant = AttemptGrant {
-            key: AttemptKey::new("sbx-bad", crate::host_control::AttemptId::for_test(1)),
-            kind: HostObjectKind::Sandbox,
-            op: crate::host_control::AttemptOp::StartObject,
+        let grant = AttemptGrant::for_unit_test(
+            AttemptKey::new("sbx-bad", crate::exec_core::AttemptId::for_test(1)),
+            HostObjectKind::Sandbox,
+            crate::exec_core::AttemptOp::StartObject,
             spec,
-            budget: crate::exec_ctx::OwnerBudget::new(90_000, None, None),
-            admitted_at: clock.now(),
-            deadline_at: clock.now() + Duration::from_secs(90),
-            ctx: ExecCtx::bind_deadline(
-                crate::host_control::AttemptId::for_test(1),
+            crate::exec_core::OwnerBudget::new(90_000, None, None),
+            clock.now(),
+            clock.now() + Duration::from_secs(90),
+            ExecCtx::bind_deadline(
+                crate::exec_core::AttemptId::for_test(1),
                 clock.now() + Duration::from_secs(90),
                 clock.clone() as Arc<dyn Clock>,
-                crate::exec_ctx::AttemptCancelHandle::new(),
+                crate::exec_core::AttemptCancelHandle::new(),
                 EpochCancelToken::new(),
             ),
-            sandbox_facts: None,
-        };
+            None,
+        );
         let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
             runtime.spawn(grant, AttemptLoans::default(), move |g, l, h| {
@@ -3387,7 +3386,7 @@ mod tests {
         ));
         let notice = done_rx.recv().await.expect("invalid spec exit");
         assert!(matches!(
-            notice.outcome,
+            notice.outcome(),
             ExecutorOutcome::Failed {
                 residue: FailureResidue::None,
                 ..

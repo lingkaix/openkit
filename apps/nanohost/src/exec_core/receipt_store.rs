@@ -2453,7 +2453,7 @@ mod tests {
     #[test]
     fn receipt_bytes_match_core_and_reject_non_safe_numbers() {
         let vectors: Value =
-            serde_json::from_str(include_str!("receipt-json-vectors.json")).unwrap();
+            serde_json::from_str(include_str!("../receipt-json-vectors.json")).unwrap();
         for vector in vectors.as_array().unwrap() {
             let mut bytes = String::new();
             canonical_json(&vector["value"], &mut bytes).unwrap();
@@ -3037,7 +3037,7 @@ mod tests {
     #[test]
     fn shared_receipt_store_exposes_identity_readiness_and_unmaterialized_create_checks() {
         let fixture = Fixture::new();
-        let store = SharedReceiptStore::new(fixture.open(EPOCH_1).unwrap());
+        let store = SharedReceiptStore::try_new(fixture.open(EPOCH_1).unwrap()).expect("open shared store");
         assert_eq!(store.instance_id().unwrap().len(), 64);
         store.check_identity().unwrap();
         store.record_readiness(2).unwrap();
@@ -3051,13 +3051,13 @@ mod tests {
             storage_ref: "vol-9".to_owned(),
             attachment_generation: 1,
         };
-        assert_eq!(
-            store.write_admitted(&key).unwrap(),
-            GuardedReceiptAdmission::First
-        );
+        assert!(matches!(
+            store.seed_admitted_for_test(&key).unwrap(),
+            GuardedReceiptAdmission::First(_)
+        ));
         assert_eq!(store.lookup_receipt(&req_id).0, "admitted");
         store
-            .write_settled(
+            .seed_settled_for_test(
                 &key,
                 GuardedReceiptSettlement::CreatePreDispatchFailed {
                     storage_evidence: StorageEvidence::NotTouched,

@@ -4704,7 +4704,7 @@ mod tests {
     impl SandboxTransferClient for FakeCollectSandboxClient {
         fn prove_sandbox<'a>(
             &'a self,
-            facts: &'a crate::host_control::SandboxFacts,
+            facts: &'a crate::exec_core::SandboxFacts,
             _ctx: &'a ExecCtx,
         ) -> Pin<
             Box<
@@ -4739,7 +4739,7 @@ mod tests {
             _sandbox: &'a crate::file_transfer::ProvedSandbox,
             _prior: &'a [crate::openshell_provider_delivery::StaticProviderBinding],
             _binding: &'a crate::openshell_provider_delivery::StaticProviderBinding,
-            _material: &'a crate::staging::RevocableView,
+            _material: &'a crate::exec_core::RevocableView,
         ) -> Pin<
             Box<
                 dyn Future<
@@ -4775,7 +4775,7 @@ mod tests {
             _ctx: &'a ExecCtx,
             _sandbox_name: &'a str,
             _command: &'a [String],
-            _sealed: crate::staging::SealedSecret,
+            _sealed: crate::exec_core::SealedSecret,
             _expected_len: usize,
         ) -> Pin<
             Box<
@@ -4825,8 +4825,8 @@ mod tests {
 
     #[tokio::test]
     async fn l4b_transfer_collect_worker_handles_pre_cancel_and_storage_tuple_mismatch() {
-        use crate::attempt_runtime::{AttemptRuntime, LaneConfig, SpawnOutcome};
-        use crate::host_control::{
+        use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
+        use crate::exec_core::{
             AttemptId, AttemptKey, AttemptOp, SandboxFacts, SandboxStorageTuple,
         };
         use crate::object_contract::HostObjectKind;
@@ -4888,25 +4888,25 @@ mod tests {
                 })
             }
         }
-        let clock: Arc<dyn crate::exec_ctx::Clock> = Arc::new(SystemClock::new());
+        let clock: Arc<dyn crate::exec_core::Clock> = Arc::new(SystemClock::new());
         let epoch = EpochCancelToken::new();
         let now = clock.now();
         let budget = OwnerBudget::new(5_000, None, None);
         let deadline_at = budget.deadline_from(now);
-        let cancel = crate::exec_ctx::AttemptCancelHandle::new();
+        let cancel = crate::exec_core::AttemptCancelHandle::new();
         let attempt_id = AttemptId::for_test(1);
         let ctx = ExecCtx::bind(attempt_id, budget, now, clock, cancel, epoch);
-        let grant = AttemptGrant {
-            key: AttemptKey::new(req_id_1, attempt_id),
-            kind: HostObjectKind::Transfer,
-            op: AttemptOp::StartObject,
-            spec: spec.clone(),
+        let grant = AttemptGrant::for_unit_test(
+            AttemptKey::new(req_id_1, attempt_id),
+            HostObjectKind::Transfer,
+            AttemptOp::StartObject,
+            spec.clone(),
             budget,
-            admitted_at: now,
+            now,
             deadline_at,
             ctx,
-            sandbox_facts: Some(facts.clone()),
-        };
+            Some(facts.clone()),
+        );
         let root = std::env::temp_dir().join(format!(
             "openkit-l4b-collect-test-{}",
             std::process::id()
@@ -4918,7 +4918,6 @@ mod tests {
                 root.join("docker.sock"),
             ),
             collection_scan_root: root.join("scan"),
-            native_provider_views: Vec::new(),
             checks_fetcher: Some(Arc::new(FakeChecksFetcher)),
             candidate_uploader: None,
         };
@@ -4931,32 +4930,32 @@ mod tests {
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
         assert!(matches!(
-            notice.outcome,
-            ExecutorOutcome::Succeeded { ref result } if result["outcome"] == "effect_failed"
+            notice.outcome(),
+            ExecutorOutcome::Succeeded { result } if result["outcome"] == "effect_failed"
         ));
-        assert_eq!(notice.residue, AttemptResidue::None);
+        assert_eq!(notice.residue(), AttemptResidue::None);
 
         // Pre-cancelled collect fails immediately with FailureResidue::None.
-        let clock2: Arc<dyn crate::exec_ctx::Clock> = Arc::new(SystemClock::new());
+        let clock2: Arc<dyn crate::exec_core::Clock> = Arc::new(SystemClock::new());
         let epoch2 = EpochCancelToken::new();
         let now2 = clock2.now();
         let budget2 = OwnerBudget::new(5_000, None, None);
         let deadline2 = budget2.deadline_from(now2);
-        let cancel2 = crate::exec_ctx::AttemptCancelHandle::new();
+        let cancel2 = crate::exec_core::AttemptCancelHandle::new();
         let attempt_id2 = AttemptId::for_test(2);
         let ctx2 = ExecCtx::bind(attempt_id2, budget2, now2, clock2, cancel2.clone(), epoch2);
         cancel2.cancel();
-        let grant2 = AttemptGrant {
-            key: AttemptKey::new(req_id_2, attempt_id2),
-            kind: HostObjectKind::Transfer,
-            op: AttemptOp::StartObject,
+        let grant2 = AttemptGrant::for_unit_test(
+            AttemptKey::new(req_id_2, attempt_id2),
+            HostObjectKind::Transfer,
+            AttemptOp::StartObject,
             spec,
-            budget: budget2,
-            admitted_at: now2,
-            deadline_at: deadline2,
-            ctx: ctx2,
-            sandbox_facts: Some(facts),
-        };
+            budget2,
+            now2,
+            deadline2,
+            ctx2,
+            Some(facts),
+        );
         let deps2 = TransferCollectWorkerDeps {
             sandbox_client: Arc::new(FakeCollectSandboxClient(true)),
             persistent_volumes: PersistentVolumeStore::open_for_test(
@@ -4964,7 +4963,6 @@ mod tests {
                 root.join("docker.sock"),
             ),
             collection_scan_root: root.join("scan"),
-            native_provider_views: Vec::new(),
             checks_fetcher: Some(Arc::new(FakeChecksFetcher)),
             candidate_uploader: None,
         };
@@ -4976,9 +4974,9 @@ mod tests {
         ));
         let notice2 = exit_rx.recv().await.expect("exit notice");
         assert!(matches!(
-            notice2.outcome,
+            notice2.outcome(),
             ExecutorOutcome::Failed {
-                ref cause,
+                cause,
                 residue: FailureResidue::None,
                 ..
             } if cause == "cancelled"
@@ -4987,19 +4985,19 @@ mod tests {
 
     #[test]
     fn l4b_execute_collect_direct_fails_closed_when_provider_secret_view_revoked() {
-        let clock: Arc<dyn crate::exec_ctx::Clock> = Arc::new(SystemClock::new());
+        let clock: Arc<dyn crate::exec_core::Clock> = Arc::new(SystemClock::new());
         let epoch = EpochCancelToken::new();
         let now = clock.now();
-        let cancel = crate::exec_ctx::AttemptCancelHandle::new();
+        let cancel = crate::exec_core::AttemptCancelHandle::new();
         let ctx = ExecCtx::bind(
-            crate::host_control::AttemptId::for_test(3),
+            crate::exec_core::AttemptId::for_test(3),
             OwnerBudget::new(5_000, None, None),
             now,
             clock,
             cancel,
             epoch,
         );
-        let secret = crate::staging::SecretBuf::from_string("provider-token".to_string());
+        let secret = crate::exec_core::SecretBuf::from_string("provider-token".to_string());
         let view = secret.revocable_view();
         secret.zero_now();
         let root = std::env::temp_dir().join(format!(
@@ -5042,8 +5040,8 @@ mod tests {
 
     #[test]
     fn l2_capture_with_exec_ctx_kills_process_group_and_streams_stdin_without_spawn() {
-        use crate::exec_ctx::{AttemptCancelHandle, Clock, ManualClock};
-        use crate::host_control::AttemptId;
+        use crate::exec_core::{AttemptCancelHandle, Clock, ManualClock};
+        use crate::exec_core::AttemptId;
 
         // Case 1: Large stdin (> 64 KiB pipe buffer) streams cleanly via multiplexed poll.
         let clock = Arc::new(SystemClock::new());

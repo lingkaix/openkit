@@ -3225,9 +3225,9 @@ pub(crate) mod tests {
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::attempt_runtime::{AttemptRuntime, LaneConfig, SpawnOutcome};
-    use crate::exec_ctx::{EpochCancelToken, OwnerBudget, SystemClock};
-    use crate::host_control::{AttemptId, AttemptKey, AttemptOp};
+    use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
+    use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
+    use crate::exec_core::{AttemptId, AttemptKey, AttemptOp};
     use crate::object_contract::HostObjectKind;
 
     /// Waits for both copy participants before classifying their observed outcomes.
@@ -5040,11 +5040,11 @@ pub(crate) mod tests {
         let file = vol.join("data.txt");
         fs::write(&file, b"kept").unwrap();
         let result = store.purge_with_permit("storage-keep", 1, || {
-            Err(crate::exec_ctx::ExecAbortReason::Cancelled)
+            Err(crate::exec_core::ExecAbortReason::Cancelled)
         });
         assert_eq!(
             result,
-            Err((crate::exec_ctx::ExecAbortReason::Cancelled, false))
+            Err((crate::exec_core::ExecAbortReason::Cancelled, false))
         );
         assert_eq!(fs::read(&file).unwrap(), b"kept");
         assert_eq!(store.inspect("storage-keep", 1)["state"], "available");
@@ -5056,26 +5056,26 @@ pub(crate) mod tests {
         attempt: u64,
         spec: Value,
         budget_ms: u64,
-    ) -> (AttemptGrant, crate::exec_ctx::AttemptCancelHandle) {
-        let clock: Arc<dyn crate::exec_ctx::Clock> = Arc::new(SystemClock::new());
+    ) -> (AttemptGrant, crate::exec_core::AttemptCancelHandle) {
+        let clock: Arc<dyn crate::exec_core::Clock> = Arc::new(SystemClock::new());
         let epoch = EpochCancelToken::new();
         let now = clock.now();
         let budget = OwnerBudget::new(budget_ms, None, None);
         let deadline_at = budget.deadline_from(now);
-        let cancel = crate::exec_ctx::AttemptCancelHandle::new();
+        let cancel = crate::exec_core::AttemptCancelHandle::new();
         let attempt_id = AttemptId::for_test(attempt);
         let ctx = ExecCtx::bind(attempt_id, budget, now, clock, cancel.clone(), epoch);
-        let grant = AttemptGrant {
-            key: AttemptKey::new(object_id, attempt_id),
-            kind: HostObjectKind::Storage,
-            op: AttemptOp::StartObject,
+        let grant = AttemptGrant::for_unit_test(
+            AttemptKey::new(object_id, attempt_id),
+            HostObjectKind::Storage,
+            AttemptOp::StartObject,
             spec,
             budget,
-            admitted_at: now,
+            now,
             deadline_at,
             ctx,
-            sandbox_facts: None,
-        };
+            None,
+        );
         (grant, cancel)
     }
 
@@ -5109,14 +5109,14 @@ pub(crate) mod tests {
             SpawnOutcome::Registered { .. }
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
-        match notice.outcome {
+        match notice.outcome() {
             ExecutorOutcome::Succeeded { result } => {
                 assert_eq!(result["state"], "attached");
                 assert_eq!(result["attachment"]["sandboxId"], "inc-abc-123");
             }
             other => panic!("expected Succeeded, got {other:?}"),
         }
-        assert_eq!(notice.residue, AttemptResidue::None);
+        assert_eq!(notice.residue(), AttemptResidue::None);
 
         // Missing incarnation mapping fails closed with FailureResidue::None.
         let deps_missing = StorageWorkerDeps {
@@ -5141,9 +5141,9 @@ pub(crate) mod tests {
         ));
         let notice_missing = exit_rx.recv().await.expect("exit notice");
         assert!(matches!(
-            notice_missing.outcome,
+            notice_missing.outcome(),
             ExecutorOutcome::Failed {
-                ref cause,
+                cause,
                 residue: FailureResidue::None,
                 ..
             } if cause == "storage attachment identity unproved"
@@ -5190,14 +5190,14 @@ pub(crate) mod tests {
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
         assert!(matches!(
-            notice.outcome,
+            notice.outcome(),
             ExecutorOutcome::Failed {
-                ref cause,
+                cause,
                 residue: FailureResidue::None,
                 ..
             } if cause == "cancelled"
         ));
-        assert_eq!(notice.residue, AttemptResidue::None);
+        assert_eq!(notice.residue(), AttemptResidue::None);
         assert_eq!(fs::read(&file).unwrap(), b"hello");
 
         // Uncancelled purge removes the detached association cleanly.
@@ -5223,8 +5223,8 @@ pub(crate) mod tests {
         ));
         let notice_ok = exit_rx.recv().await.expect("exit notice");
         assert!(matches!(
-            notice_ok.outcome,
-            ExecutorOutcome::Succeeded { ref result } if result["state"] == "purged"
+            notice_ok.outcome(),
+            ExecutorOutcome::Succeeded { result } if result["state"] == "purged"
         ));
         assert_eq!(store.inspect("storage-purge-worker", 1)["state"], "missing");
         let _ = fs::remove_dir_all(&root);

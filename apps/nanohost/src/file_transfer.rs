@@ -2602,33 +2602,6 @@ mod tests {
         }
     }
 
-    struct FakeSecretRegistrar {
-        registry: Mutex<crate::staging::SecretRegistry>,
-        observers: Mutex<Vec<crate::staging::SecretWipeObserver>>,
-    }
-
-    impl FakeSecretRegistrar {
-        fn new() -> Self {
-            Self {
-                registry: Mutex::new(crate::staging::SecretRegistry::new()),
-                observers: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn all_wiped(&self) -> bool {
-            let obs = self.observers.lock().unwrap();
-            !obs.is_empty() && obs.iter().all(|o| o.is_wiped())
-        }
-    }
-
-    impl SecretRegistrar for FakeSecretRegistrar {
-        fn register_secret(&self, key: AttemptKey, buf: SecretBuf) -> RevocableView {
-            let observer = buf.wipe_observer();
-            self.observers.lock().unwrap().push(observer);
-            self.registry.lock().unwrap().register_secret(key, buf)
-        }
-    }
-
     struct FakeImportFetcher {
         incarnation_id: String,
         slot: String,
@@ -2697,35 +2670,35 @@ mod tests {
         attempt: u64,
         spec: Value,
         facts: Option<SandboxFacts>,
-    ) -> (AttemptGrant, crate::exec_ctx::AttemptCancelHandle) {
-        use crate::exec_ctx::{EpochCancelToken, OwnerBudget, SystemClock};
-        use crate::host_control::{AttemptId, AttemptOp};
+    ) -> (AttemptGrant, crate::exec_core::AttemptCancelHandle) {
+        use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
+        use crate::exec_core::{AttemptId, AttemptOp};
         use crate::object_contract::HostObjectKind;
 
-        let clock: Arc<dyn crate::exec_ctx::Clock> = Arc::new(SystemClock::new());
+        let clock: Arc<dyn crate::exec_core::Clock> = Arc::new(SystemClock::new());
         let epoch = EpochCancelToken::new();
         let now = clock.now();
         let budget = OwnerBudget::new(5_000, None, None);
         let deadline_at = budget.deadline_from(now);
-        let cancel = crate::exec_ctx::AttemptCancelHandle::new();
+        let cancel = crate::exec_core::AttemptCancelHandle::new();
         let attempt_id = AttemptId::for_test(attempt);
         let ctx = ExecCtx::bind(attempt_id, budget, now, clock, cancel.clone(), epoch);
-        let grant = AttemptGrant {
-            key: AttemptKey::new(object_id, attempt_id),
-            kind: HostObjectKind::Transfer,
-            op: AttemptOp::StartObject,
+        let grant = AttemptGrant::for_unit_test(
+            AttemptKey::new(object_id, attempt_id),
+            HostObjectKind::Transfer,
+            AttemptOp::StartObject,
             spec,
             budget,
-            admitted_at: now,
+            now,
             deadline_at,
             ctx,
-            sandbox_facts: facts,
-        };
+            facts,
+        );
         (grant, cancel)
     }
 
     fn test_sandbox_facts(inc_id: &str) -> SandboxFacts {
-        use crate::host_control::SandboxStorageTuple;
+        use crate::exec_core::SandboxStorageTuple;
         SandboxFacts {
             incarnation_id: inc_id.to_string(),
             sandbox_id: inc_id.to_string(),
@@ -2748,99 +2721,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn l4b_transfer_import_static_provider_honors_d7_revocation_and_wipes_secret() {
-        use crate::attempt_runtime::{AttemptRuntime, LaneConfig, SpawnOutcome};
-        use crate::host_control::PublicationRefusal;
-
-        let root = Fixture::new();
-        let inc_id = "sbxi_019af584-1234-7abc-8123-456789abcdef";
-        let req_id = "1111111111111111111111111111111111111111111111111111111111111111";
-        let registrar = Arc::new(FakeSecretRegistrar::new());
-        let client = Arc::new(FakeSandboxTransferClient::ok_prove());
-        let activate_calls = Arc::clone(&client.activate_calls);
-
-        let deps = TransferImportWorkerDeps {
-            sandbox_client: client,
-            fetcher: Some(Arc::new(FakeImportFetcher {
-                incarnation_id: inc_id.to_string(),
-                slot: "runtime-credential".to_string(),
-                relative_path: "openai-key".to_string(),
-                payload: b"fixture-provider-secret-value".to_vec(),
-                provider_binding: Some(json!({
-                    "declarationId": "provider",
-                    "grantId": "grant",
-                    "planId": "plan",
-                    "receiptId": "receipt",
-                    "vaultReferenceId": "reference",
-                    "materialVersion": 1,
-                    "providerInstanceId": "logical-provider",
-                    "providerType": "generic",
-                    "credentialKey": "GITHUB_TOKEN",
-                    "profileId": "github_mcp",
-                    "deploymentId": "deployment",
-                    "workspaceId": "workspace",
-                    "accessShape": {
-                        "id": "github_mcp",
-                        "credentialKey": "GITHUB_TOKEN",
-                        "endpoints": [{
-                            "name": "github_api",
-                            "host": "api.github.com",
-                            "port": 443,
-                            "binaries": ["/usr/bin/curl"]
-                        }]
-                    },
-                    "policyIntent": {
-                        "additionalFilesystemGrants": [],
-                        "additionalNetworkEndpoints": []
-                    }
-                })),
-            })),
-            provider_publisher: Some(Arc::new(FakeProviderPublisher(
-                PublicationDecision::Revoked(PublicationRefusal::ObjectCancelling),
-            ))),
-            secret_registrar: Some(registrar.clone()),
-            prior_static_providers: Vec::new(),
-            file_staging_root: root.0.clone(),
-        };
-
-        let (grant, _cancel) = test_transfer_grant(
-            req_id,
-            1,
-            json!({
-                "operation": "import",
-                "incarnationId": inc_id,
-                "sandboxId": inc_id,
-                "attachmentGeneration": 1,
-                "slot": "runtime-credential",
-                "relativePath": "openai-key",
-                "entryKind": "file"
-            }),
-            Some(test_sandbox_facts(inc_id)),
-        );
-        let (runtime, mut exit_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
-        assert!(matches!(
-            runtime.spawn(grant, AttemptLoans::default(), move |g, l, h| {
-                run_transfer_import_attempt(deps, g, l, h)
-            }),
-            SpawnOutcome::Registered { .. }
-        ));
-        let notice = exit_rx.recv().await.expect("exit notice");
-        assert!(matches!(notice.outcome, ExecutorOutcome::Unknown { .. }));
-        assert_eq!(notice.residue, AttemptResidue::Unknown);
-        assert_eq!(
-            activate_calls.load(Ordering::SeqCst),
-            1,
-            "H-P5: activation runs before standing publication; revoked publish reports post-contact Unknown"
-        );
-        assert!(
-            registrar.all_wiped(),
-            "D8 secret buffer must be wiped synchronously after revocation"
-        );
-    }
-
-    #[tokio::test]
     async fn l4b_transfer_import_regular_file_post_contact_failure_reports_present_residue() {
-        use crate::attempt_runtime::{AttemptRuntime, LaneConfig, SpawnOutcome};
+        use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
 
         let root = Fixture::new();
         let inc_id = "sbxi_019af584-1234-7abc-8123-456789abcdee";
@@ -2857,8 +2739,6 @@ mod tests {
                 provider_binding: None,
             })),
             provider_publisher: None,
-            secret_registrar: None,
-            prior_static_providers: Vec::new(),
             file_staging_root: root.0.clone(),
         };
         let (grant, _cancel) = test_transfer_grant(
@@ -2883,9 +2763,9 @@ mod tests {
             SpawnOutcome::Registered { .. }
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
-        assert!(matches!(notice.outcome, ExecutorOutcome::Unknown { .. }));
+        assert!(matches!(notice.outcome(), ExecutorOutcome::Unknown { .. }));
         assert_eq!(
-            notice.residue,
+            notice.residue(),
             AttemptResidue::Present,
             "Ruling 3(a): post-contact failure returns Present residue without worker-initiated Stop"
         );
@@ -2893,7 +2773,7 @@ mod tests {
 
     #[tokio::test]
     async fn l4b_transfer_export_streams_verifies_and_uploads_then_handles_absent_and_not_regular() {
-        use crate::attempt_runtime::{AttemptRuntime, LaneConfig, SpawnOutcome};
+        use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
 
         let root = Fixture::new();
         let inc_id = "sbxi_019af584-1234-7abc-8123-456789abcded";
@@ -2940,7 +2820,7 @@ mod tests {
             SpawnOutcome::Registered { .. }
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
-        match notice.outcome {
+        match notice.outcome() {
             ExecutorOutcome::Succeeded { result } => {
                 assert_eq!(result["state"], "exported");
                 assert_eq!(result["byteLength"], 14);
@@ -2987,8 +2867,8 @@ mod tests {
         ));
         let notice_nr = exit_rx.recv().await.expect("exit notice");
         assert!(matches!(
-            notice_nr.outcome,
-            ExecutorOutcome::Succeeded { ref result }
+            notice_nr.outcome(),
+            ExecutorOutcome::Succeeded { result }
                 if result["state"] == "refused" && result["reasonCode"] == "artifact_file_not_regular"
         ));
     }

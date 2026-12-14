@@ -7503,10 +7503,10 @@ mod tests {
     #[tokio::test]
     async fn l2_registry_acquire_with_ctx_honors_cancel_epoch_and_manual_deadline() {
         use std::sync::Arc;
-        use crate::exec_ctx::{
+        use crate::exec_core::{
             AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
         };
-        use crate::host_control::AttemptId;
+        use crate::exec_core::AttemptId;
 
         let _guard = REGISTRY_TEST_LOCK.lock().await;
         let _clear = clear_fixture_on_drop();
@@ -7603,10 +7603,10 @@ mod tests {
     #[test]
     fn l2_bounded_command_output_with_ctx_kills_and_reaps_process_group() {
         use std::sync::Arc;
-        use crate::exec_ctx::{
+        use crate::exec_core::{
             AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget, SystemClock,
         };
-        use crate::host_control::AttemptId;
+        use crate::exec_core::AttemptId;
 
         let root = test_root("l2-build-pgid");
         let _cleanup = remove_test_root(root.clone());
@@ -7667,10 +7667,10 @@ mod tests {
     #[test]
     fn l2_build_plan_execute_with_ctx_honors_caller_deadline_not_definition_time_limit() {
         use std::sync::Arc;
-        use crate::exec_ctx::{
+        use crate::exec_core::{
             AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
         };
-        use crate::host_control::AttemptId;
+        use crate::exec_core::AttemptId;
 
         let root = test_root("l2-build-deadline");
         let _cleanup = remove_test_root(root.clone());
@@ -7790,33 +7790,33 @@ mod tests {
         attempt: u64,
         spec: serde_json::Value,
     ) -> (
-        crate::host_control::AttemptGrant,
-        crate::exec_ctx::AttemptCancelHandle,
+        crate::exec_core::AttemptGrant,
+        crate::exec_core::AttemptCancelHandle,
     ) {
         use std::sync::Arc;
-        use crate::exec_ctx::{EpochCancelToken, ExecCtx, OwnerBudget, SystemClock};
-        use crate::host_control::{AttemptGrant, AttemptId, AttemptKey, AttemptOp};
+        use crate::exec_core::{EpochCancelToken, ExecCtx, OwnerBudget, SystemClock};
+        use crate::exec_core::{AttemptGrant, AttemptId, AttemptKey, AttemptOp};
         use crate::object_contract::HostObjectKind;
 
-        let clock: Arc<dyn crate::exec_ctx::Clock> = Arc::new(SystemClock::new());
+        let clock: Arc<dyn crate::exec_core::Clock> = Arc::new(SystemClock::new());
         let epoch = EpochCancelToken::new();
         let now = clock.now();
         let budget = OwnerBudget::new(5_000, None, None);
         let deadline_at = budget.deadline_from(now);
-        let cancel = crate::exec_ctx::AttemptCancelHandle::new();
+        let cancel = crate::exec_core::AttemptCancelHandle::new();
         let attempt_id = AttemptId::for_test(attempt);
         let ctx = ExecCtx::bind(attempt_id, budget, now, clock, cancel.clone(), epoch);
-        let grant = AttemptGrant {
-            key: AttemptKey::new(object_id, attempt_id),
-            kind: HostObjectKind::Image,
-            op: AttemptOp::StartObject,
+        let grant = AttemptGrant::for_unit_test(
+            AttemptKey::new(object_id, attempt_id),
+            HostObjectKind::Image,
+            AttemptOp::StartObject,
             spec,
             budget,
-            admitted_at: now,
+            now,
             deadline_at,
             ctx,
-            sandbox_facts: None,
-        };
+            None,
+        );
         (grant, cancel)
     }
 
@@ -7824,9 +7824,9 @@ mod tests {
     async fn l4b_image_acquire_worker_local_hit_and_post_contact_unknown() {
         use std::sync::Arc;
         use std::sync::atomic::Ordering;
-        use crate::attempt_runtime::{AttemptRuntime, LaneConfig, SpawnOutcome};
-        use crate::host_control::{AttemptLoans, AttemptResidue};
-        use crate::host_kernel::ExecutorOutcome;
+        use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
+        use crate::exec_core::{AttemptLoans, AttemptResidue};
+        use crate::exec_core::ExecutorOutcome;
         use crate::persistent_volume::PersistentVolumeStore;
 
         let root = test_root("l4b-image-acquire-worker");
@@ -7869,10 +7869,10 @@ mod tests {
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
         assert!(matches!(
-            notice.outcome,
-            ExecutorOutcome::Succeeded { ref result } if result["digest"] == local_digest
+            notice.outcome(),
+            ExecutorOutcome::Succeeded { result } if result["digest"] == local_digest
         ));
-        assert_eq!(notice.residue, AttemptResidue::None);
+        assert_eq!(notice.residue(), AttemptResidue::None);
 
         // 2. Failure after backend contact reports Unknown with AttemptResidue::Unknown.
         let deps_unknown = super::ImageWorkerDeps {
@@ -7908,18 +7908,18 @@ mod tests {
         ));
         let notice_unk = exit_rx.recv().await.expect("exit notice");
         assert!(matches!(
-            notice_unk.outcome,
-            ExecutorOutcome::Unknown { ref inspection, .. } if inspection == "inspect_local_image_store"
+            notice_unk.outcome(),
+            ExecutorOutcome::Unknown { inspection, .. } if inspection == "inspect_local_image_store"
         ));
-        assert_eq!(notice_unk.residue, AttemptResidue::Unknown);
+        assert_eq!(notice_unk.residue(), AttemptResidue::Unknown);
     }
 
     #[tokio::test]
     async fn l4b_image_build_and_inspect_workers_refuse_pre_contact_without_residue() {
         use std::sync::Arc;
-        use crate::attempt_runtime::{AttemptRuntime, LaneConfig, SpawnOutcome};
-        use crate::host_control::{AttemptLoans, AttemptResidue};
-        use crate::host_kernel::ExecutorOutcome;
+        use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
+        use crate::exec_core::{AttemptLoans, AttemptResidue};
+        use crate::exec_core::ExecutorOutcome;
         use crate::object_contract::FailureResidue;
         use crate::persistent_volume::PersistentVolumeStore;
 
@@ -7969,14 +7969,14 @@ mod tests {
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
         assert!(matches!(
-            notice.outcome,
+            notice.outcome(),
             ExecutorOutcome::Failed {
-                ref cause,
+                cause,
                 residue: FailureResidue::None,
                 ..
             } if cause == "image.build lineage rejected"
         ));
-        assert_eq!(notice.residue, AttemptResidue::None);
+        assert_eq!(notice.residue(), AttemptResidue::None);
 
         // Pre-cancelled image.inspect returns Failed(None) immediately.
         let deps_inspect = super::ImageWorkerDeps {
@@ -8010,13 +8010,13 @@ mod tests {
         ));
         let notice_inspect = exit_rx.recv().await.expect("exit notice");
         assert!(matches!(
-            notice_inspect.outcome,
+            notice_inspect.outcome(),
             ExecutorOutcome::Failed {
-                ref cause,
+                cause,
                 residue: FailureResidue::None,
                 ..
             } if cause == "cancelled"
         ));
-        assert_eq!(notice_inspect.residue, AttemptResidue::None);
+        assert_eq!(notice_inspect.residue(), AttemptResidue::None);
     }
 }

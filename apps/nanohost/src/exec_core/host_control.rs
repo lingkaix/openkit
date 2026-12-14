@@ -782,7 +782,7 @@ mod target_table {
                 return;
             };
             #[cfg(test)]
-            super::test_points::hit_standing_monitor_custody_blocking();
+            super::super::test_points::hit_standing_monitor_custody_blocking();
             if let Some(owned) = self.sandbox_state.remove(&sandbox_key)
                 && let Some(monitor) = owned.bootstrap
             {
@@ -807,7 +807,7 @@ mod target_table {
                 return;
             };
             #[cfg(test)]
-            super::test_points::hit_standing_monitor_custody_blocking();
+            super::super::test_points::hit_standing_monitor_custody_blocking();
             if let Some(owned) = self.sandbox_state.get_mut(&sandbox_key) {
                 if let Some(monitor) = owned.bootstrap.take() {
                     monitor.discard_after_sandbox_deletion();
@@ -1045,6 +1045,37 @@ pub(crate) struct AttemptGrant {
     pub sandbox_facts: Option<SandboxFacts>,
     pub material_scope: MaterialRevocationScope,
     _sealed: (),
+}
+
+#[cfg(test)]
+impl AttemptGrant {
+    /// Unit-test fixture constructor for isolated worker tests (SUP-HOST-CFGTEST-BOUNDARY-1214).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_unit_test(
+        key: AttemptKey,
+        kind: HostObjectKind,
+        op: AttemptOp,
+        spec: Value,
+        budget: OwnerBudget,
+        admitted_at: Instant,
+        deadline_at: Instant,
+        ctx: ExecCtx,
+        sandbox_facts: Option<SandboxFacts>,
+    ) -> Self {
+        Self {
+            key,
+            kind,
+            op,
+            spec,
+            budget,
+            admitted_at,
+            deadline_at,
+            ctx,
+            sandbox_facts,
+            material_scope: MaterialRevocationScope::detached(),
+            _sealed: (),
+        }
+    }
 }
 
 /// Complete set of admission-bound loans matched once at T04 against full identity (U4).
@@ -2611,12 +2642,7 @@ mod tests {
         ));
 
         // 7. Epoch invalidated -> EpochInvalidated takes precedence over everything.
-        ctrl.step(
-            ControlEvent::InvalidateEpoch {
-                reason: "fault".to_owned(),
-            },
-            clock.now(),
-        );
+        let _ = ctrl.close_epoch("fault");
         assert_eq!(
             ctrl.check_publication_gate(&good_key, clock.now()),
             Err(PublicationRefusal::EpochInvalidated)
@@ -2666,14 +2692,16 @@ mod tests {
         // Advance past obj-b's 1s deadline while obj-a still holds exec:image.
         clock.advance_ms(1_500);
         // Finish obj-a; Delta 1 D12 checks expiry on every scheduling pass so obj-b MUST NOT spawn!
-        let exit_actions = ctrl.exited(
-            spawned_a.key,
-            ExecutorOutcome::Succeeded {
-                result: json!({ "digest": "sha256:aaaa" }),
-            },
-            AttemptReturns::default(),
-            AttemptResidue::None,
-            None,
+        let exit_actions = ctrl.step(
+            ControlEvent::AttemptExited(super::super::attempt_runtime::AttemptExitNotice::for_unit_test(
+                spawned_a.key,
+                ExecutorOutcome::Succeeded {
+                    result: json!({ "digest": "sha256:aaaa" }),
+                },
+                AttemptReturns::default(),
+                AttemptResidue::None,
+                None,
+            )),
             clock.now(),
         );
         let spawned_b = exit_actions.iter().any(|a| {
@@ -2860,12 +2888,14 @@ mod tests {
             clock.now(),
         );
         // Simulate the Create attempt worker exiting cleanly after transitioning Sandbox to Running.
-        ctrl.exited(
-            key.clone(),
-            ExecutorOutcome::Succeeded { result: json!({}) },
-            AttemptReturns::default(),
-            AttemptResidue::None,
-            None,
+        let _ = ctrl.step(
+            ControlEvent::AttemptExited(super::super::attempt_runtime::AttemptExitNotice::for_unit_test(
+                key.clone(),
+                ExecutorOutcome::Succeeded { result: json!({}) },
+                AttemptReturns::default(),
+                AttemptResidue::None,
+                None,
+            )),
             clock.now(),
         );
         // Now StandingHealthLost with the exact Running attempt key MUST transition Running -> Unknown (T16)!
@@ -2955,14 +2985,16 @@ mod tests {
             },
             clock.now(),
         );
-        ctrl.exited(
-            create_key,
-            ExecutorOutcome::Succeeded {
-                result: json!({ "sandboxId": "sbx-o3" }),
-            },
-            AttemptReturns::default(),
-            AttemptResidue::None,
-            None,
+        let _ = ctrl.step(
+            ControlEvent::AttemptExited(super::super::attempt_runtime::AttemptExitNotice::for_unit_test(
+                create_key,
+                ExecutorOutcome::Succeeded {
+                    result: json!({ "sandboxId": "sbx-o3" }),
+                },
+                AttemptReturns::default(),
+                AttemptResidue::None,
+                None,
+            )),
             clock.now(),
         );
         // Withdraw -> Stop spawns.
@@ -2999,22 +3031,19 @@ mod tests {
             })
             .expect("stop spawned");
         // Invalidate Epoch (O3 / F129): unproved Unknown Stop result must be suppressed (phase stays Releasing).
-        ctrl.step(
-            ControlEvent::InvalidateEpoch {
-                reason: "member_failed".to_owned(),
-            },
-            clock.now(),
-        );
-        let suppressed_actions = ctrl.exited(
-            stop_key,
-            ExecutorOutcome::Unknown {
-                what: "stop_uncertain".to_owned(),
-                inspection: "required".to_owned(),
-                detail: None,
-            },
-            AttemptReturns::default(),
-            AttemptResidue::Unknown,
-            None,
+        let _ = ctrl.close_epoch("member_failed");
+        let suppressed_actions = ctrl.step(
+            ControlEvent::AttemptExited(super::super::attempt_runtime::AttemptExitNotice::for_unit_test(
+                stop_key,
+                ExecutorOutcome::Unknown {
+                    what: "stop_uncertain".to_owned(),
+                    inspection: "required".to_owned(),
+                    detail: None,
+                },
+                AttemptReturns::default(),
+                AttemptResidue::Unknown,
+                None,
+            )),
             clock.now(),
         );
         assert!(suppressed_actions.is_empty());

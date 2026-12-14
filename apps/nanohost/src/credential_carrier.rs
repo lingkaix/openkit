@@ -933,7 +933,7 @@ pub(crate) fn remove_fenced_epoch_carriers(run_root: &Path) -> std::io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::staging::StagedTempDir;
+    use crate::exec_core::StagedTempDir;
 
     impl CredentialCarrier {
         fn for_unit_test(

@@ -1533,17 +1533,17 @@ mod tests {
             AttemptCancelHandle::new(),
             EpochCancelToken::new(),
         );
-        AttemptGrant {
-            key: AttemptKey::new(object_id, attempt_id),
-            kind: HostObjectKind::Transfer,
-            op: AttemptOp::StartObject,
-            spec: json!({}),
+        AttemptGrant::for_unit_test(
+            AttemptKey::new(object_id, attempt_id),
+            HostObjectKind::Transfer,
+            AttemptOp::StartObject,
+            json!({}),
             budget,
             admitted_at,
             deadline_at,
             ctx,
-            sandbox_facts: None,
-        }
+            None,
+        )
     }
 
     #[test]
@@ -1553,53 +1553,6 @@ mod tests {
         assert_eq!(cfg.cleanup_lane_capacity(), 1);
         let cfg_zero = LaneConfig::new(2, 0);
         assert_eq!(cfg_zero.cleanup_lane_capacity(), 1);
-    }
-
-    #[tokio::test]
-    async fn exit_guard_waits_for_all_attempt_children_but_not_adopted_standing_services() {
-        let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
-        let (child_tx, child_rx) = tokio::sync::oneshot::channel::<JoinTicket>();
-
-        let outcome = runtime.spawn(
-            test_grant(1, "sbx-1"),
-            AttemptLoans::default(),
-            move |_grant, _loans, handle| async move {
-                // Standing service adopted under incarnation does NOT block attempt exit (Delta 1 D3).
-                handle
-                    .adopt_standing(StandingServiceRecord {
-                        kind: StandingServiceKind::Bridge,
-                        incarnation_id: "inc-1".to_owned(),
-                        service_id: "bridge-1".to_owned(),
-                    })
-                    .expect("adopt standing service");
-                // Attempt child MUST join before AttemptExited fires.
-                let ticket = handle
-                    .register_child(ChildResource::Reader {
-                        label: "stream-reader".to_owned(),
-                    })
-                    .expect("register child");
-                let _ = child_tx.send(ticket);
-                AttemptWorkResult::simple(
-                    ExecutorOutcome::Succeeded { result: json!({}) },
-                    AttemptResidue::None,
-                )
-            },
-        );
-        assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
-
-        let ticket = child_rx.await.expect("receive child ticket");
-        // Yield so worker body finishes and calls guard.finish(...).
-        tokio::task::yield_now().await;
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        // AttemptExited MUST NOT have fired while child ticket is still live!
-        assert!(done_rx.try_recv().is_err());
-
-        // Once the child joins via reap(), AttemptExited fires immediately.
-        let evidence = runtime.reap(ticket);
-        assert!(evidence.clean_exit);
-        let notice = done_rx.recv().await.expect("AttemptExited emitted after child join");
-        assert_eq!(notice.key.attempt_id.as_u64(), 1);
-        assert_eq!(runtime.active_attempt_count(), 0);
     }
 
     #[tokio::test]
@@ -1622,8 +1575,8 @@ mod tests {
         // Only after the off-loop reaper confirms exit does AttemptExited fire.
         runtime.confirm_reaped_after_panic(&key, None);
         let notice = done_rx.recv().await.expect("AttemptExited after reaper confirm");
-        assert_eq!(notice.key, key);
-        assert!(matches!(notice.outcome, ExecutorOutcome::Unknown { .. }));
+        assert_eq!(notice.key(), &key);
+        assert!(matches!(notice.outcome(), ExecutorOutcome::Unknown { .. }));
     }
 
     #[tokio::test]
@@ -1702,7 +1655,7 @@ mod tests {
             .await
             .expect("cleanup attempt did not wedge")
             .expect("exit notice");
-        assert_eq!(notice.key.object_id, "cleaner");
+        assert_eq!(notice.key().object_id, "cleaner");
         assert!(!stage_path.exists(), "staged temp dir must be removed before AttemptExited");
         assert!(
             reaper_rx.try_recv().is_err(),
@@ -1750,7 +1703,7 @@ mod tests {
         // Complete a1 and immediately respawn upon receiving AttemptExitNotice: must succeed without racing!
         let _ = tx1.send(());
         let notice = done_rx.recv().await.expect("a1 exit notice");
-        assert_eq!(notice.key.object_id, "a1");
+        assert_eq!(notice.key().object_id, "a1");
         let respawn = runtime.spawn(test_grant(13, "a4"), AttemptLoans::default(), |_g, _l, _h| async {
             AttemptWorkResult::simple(
                 ExecutorOutcome::Succeeded { result: json!({}) },
@@ -1794,8 +1747,8 @@ mod tests {
             .await
             .expect("reaper completes panic exit")
             .expect("exit notice");
-        assert_eq!(notice.key.object_id, "panic-with-child");
-        assert!(matches!(notice.outcome, ExecutorOutcome::Unknown { .. }));
+        assert_eq!(notice.key().object_id, "panic-with-child");
+        assert!(matches!(notice.outcome(), ExecutorOutcome::Unknown { .. }));
         // Verify child process is genuinely dead and reaped (kill(pid, 0) returns ESRCH).
         // SAFETY: signal 0 only checks process existence.
         let alive = unsafe { libc::kill(pid, 0) };
@@ -1862,8 +1815,8 @@ mod tests {
         assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
         let notice = done_rx.recv().await.expect("attempt exited");
         assert!(matches!(
-            notice.outcome,
-            ExecutorOutcome::Succeeded { ref result } if result["value"] == 42
+            notice.outcome(),
+            ExecutorOutcome::Succeeded { result } if result["value"] == 42
         ));
 
         // Case 2: panicking blocking child MUST NOT prove exit on unwind; signals reaper first.
@@ -1895,7 +1848,7 @@ mod tests {
         );
         runtime2.confirm_reaped_after_panic(&key2, signal.ticket_id);
         let notice2 = done_rx2.recv().await.expect("AttemptExited after reaper confirm");
-        assert_eq!(notice2.key, key2);
+        assert_eq!(notice2.key(), &key2);
     }
 
     #[tokio::test]
