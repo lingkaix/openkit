@@ -8,7 +8,12 @@ import { allocateEntityId } from '@openkit/protocol';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
-import { isControlWorkerReply, isControlWorkerRequest } from './control-store-worker-protocol.js';
+import {
+  isControlWorkerReply,
+  isControlWorkerRequest,
+  isCoreWriteWireReplyEnvelope,
+} from './control-store-worker-protocol.js';
+import { isCoreWriteWireCommandEnvelope } from './core-write-ports.js';
 import { openCoreDb, openSupportedScopeReadOnlySqlite, openUserDb } from './db.js';
 import { coreDbPath, ensureWorkspaceLayout, userDbPath, workspaceDbPath } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
@@ -23,6 +28,8 @@ const probe = vi.hoisted(() => ({
   drains: 0,
   writes: 0,
   cold: [] as string[],
+  coldId: -1,
+  coldAcks: [] as string[],
 }));
 
 // Keep real SQLite handles and the shipped Worker. Inject the writer fault only
@@ -66,15 +73,31 @@ vi.mock('node:worker_threads', async (load) => {
         });
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const request: unknown = args[0];
+        const frame: unknown = args[0];
+        const request = isCoreWriteWireCommandEnvelope(frame)
+          ? { ...frame.command, version: frame.protocolVersion, id: frame.id }
+          : frame;
         if (isControlWorkerRequest(request) && request.operation === 'shutdown') {
           probe.writes++;
+          if (request.coldUsers?.length) probe.coldId = request.id;
           for (const [, path] of request.coldUsers ?? []) probe.cold.push(path);
         }
         super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const reply = args[0];
+        const frame: unknown = args[0];
+        const envelope = isCoreWriteWireReplyEnvelope(frame) ? frame : undefined;
+        const reply = envelope?.reply ?? frame;
+        if (
+          event === 'message' &&
+          envelope?.operation === 'shutdown' &&
+          envelope.id === probe.coldId &&
+          envelope.ack.commandId === probe.coldId &&
+          envelope.ack.operation === 'shutdown' &&
+          isControlWorkerReply(reply)
+        ) {
+          probe.coldAcks.push(reply.status);
+        }
         if (
           event === 'message' &&
           probe.failDrains &&
@@ -83,13 +106,14 @@ vi.mock('node:worker_threads', async (load) => {
           reply.operation === 'shutdown-readers'
         ) {
           probe.drains++;
-          args[0] = {
+          const failure = {
             version: reply.version,
             id: reply.id,
             status: 'error',
             code: probe.drains === 1 ? 'busy' : 'unavailable',
             commit: 'unknown',
           };
+          args[0] = envelope ? { ...envelope, reply: failure } : failure;
         }
         return super.emit(event, ...args);
       }
@@ -125,6 +149,8 @@ async function fixture() {
   probe.drains = 0;
   probe.writes = 0;
   probe.cold = [];
+  probe.coldId = -1;
+  probe.coldAcks = [];
   await writer.open({
     database: `core:${probe.core}`,
     path: probe.core,
@@ -145,6 +171,18 @@ it('gives a cold Vault User its writable last close after a Core writer close er
   expect(probe.cold).toEqual([path]);
   expect(Atomics.load(probe.trace, 1)).toBe(1);
   expect(Atomics.load(probe.trace, 2)).toBe(2);
+  expect(existsSync(`${path}-wal`)).toBe(false);
+  expect(existsSync(`${path}-shm`)).toBe(false);
+  expect(probe.coldAcks).toEqual(['error']);
+});
+
+it('acknowledges the exact shutdown that closes a cold Vault User', async () => {
+  const { writer, path } = await fixture();
+  expect(vaultHomeReader(path, 'user', openSupportedScopeReadOnlySqlite)?.open).toBe(true);
+  expect(existsSync(`${path}-wal`)).toBe(true);
+  await writer.shutdown();
+  expect(probe.cold).toEqual([path]);
+  expect(probe.coldAcks).toEqual(['ok']);
   expect(existsSync(`${path}-wal`)).toBe(false);
   expect(existsSync(`${path}-shm`)).toBe(false);
 });
