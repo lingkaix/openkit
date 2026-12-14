@@ -427,6 +427,7 @@ it('A14 a no-change Sync retains the worker no-write disposition', async () => {
       commandId,
       owner,
       ...options,
+      originalKey: { ...options.originalKey, key: `sync-${commandId}` },
       payload,
     });
   expect((await client.submitWrite(make(81))).ok).toBe(true);

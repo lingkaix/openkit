@@ -14,7 +14,8 @@ import { bindingOrigin, bindSource } from './lib/source-bindings.mjs';
 import { scanMainSyncApis } from './validate-main-sync-apis.mjs';
 
 const root = fileURLToPath(new URL('../apps/nanocore/src/', import.meta.url));
-const entry = 'storage/control-store-worker-client.ts';
+const client = 'storage/control-store-worker-client.ts';
+const entry = 'storage/core-write-entry.ts';
 const worker = 'storage/control-store-worker.ts';
 const reader = 'storage/core-write-c2a-read-worker.ts';
 const receipt = 'storage/core-write-receipts.ts';
@@ -32,7 +33,29 @@ const rules = {
 
 // Fixed independently of the exports found during the scan.
 const ownerExports = new Map([
-  [entry, ['getControlStoreWorkerClient', 'shutdownControlStoreWorkerClient']],
+  [
+    client,
+    [
+      'getControlStoreWorkerClient',
+      'shutdownControlStoreWorkerClient',
+      'CommunicationOwnerBinding',
+      'ControlRecoveryNativeBinding',
+      'ControlRecoveryNativeCall',
+      'ControlStorePublicationGuard',
+      'ControlStoreWorkerError',
+      'ControlStoreWorkerShutdownError',
+      'CoreWriteCallOptions',
+      'DatabasePort',
+      'NanoHostOwnerBinding',
+      'WORKSPACE_MUTATION_LATE_PUBLISHERS',
+      'WorkspaceFreezeAdmission',
+      'WorkspaceFrozenAdmission',
+      'WorkspaceRecoveryFreezeOrigin',
+      'assertExistingAppReadReady',
+      'nativeUserDatabasePath',
+      'readWorkspaceLifecycleAtRoot',
+    ],
+  ],
   [receipt, ['lookupDecidingReceiptInTx']],
   [desired, ['applyNanoHostDesiredObjectsMutation']],
   [decide, ['decideDesiredObjectTransition']],
@@ -388,14 +411,20 @@ function check(input, mainModules = []) {
 // All fixtures run through the production scanner. Each mutation must fail
 // precisely its own rule. The controls contain real module and call edges.
 function examples() {
+  const stub = (path) =>
+    ownerExports
+      .get(path)
+      .map((name) => `export const ${name} = 1;`)
+      .join('\n');
   const green = new Map([
+    [client, stub(client)],
     [
       main,
       "import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';",
     ],
     [
       entry,
-      "import type { Command } from './control-store-worker-protocol.js'; export function getControlStoreWorkerClient() { worker.postMessage({}); } export function shutdownControlStoreWorkerClient() {}",
+      "import type { Command } from './control-store-worker-protocol.js'; function send() { worker.postMessage({}); }",
     ],
     [
       worker,
@@ -413,15 +442,15 @@ function examples() {
     ['runtime/misc.test.ts', "import Database from 'better-sqlite3';"],
   ]);
   const samples = [
-    ['a', entry, 'export { request as leak };', 'const local = 1;'],
+    ['a', client, 'export { request as leak };', 'const local = 1;'],
     [
       'a',
-      entry,
+      client,
       'export function getControlStoreWorkerClient() {}',
-      '// Both entry exports present',
+      '// All client exports present',
       true,
     ],
-    ['a', entry, 'export * from "./raw.js";', 'function post() {}'],
+    ['a', client, 'export * from "./raw.js";', 'function post() {}'],
     [
       'b',
       main,
@@ -459,6 +488,7 @@ function examples() {
       'import { post as p } from "./storage/core-write-post.js";',
       'import { read } from "./model.js";',
     ],
+    ['c', client, 'worker.postMessage(message);', 'const send = (input) => op(input);'],
     ['c', main, 'worker["postMessage"](message);', 'worker.on("message", f);'],
     [
       'd',
