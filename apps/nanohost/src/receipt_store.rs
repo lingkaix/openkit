@@ -1510,6 +1510,7 @@ pub(crate) struct LiveCreateCandidate {
     pub(crate) storage: crate::persistent_volume::StorageAttachmentRequest,
 }
 
+#[allow(dead_code)]
 enum ReceiptCommand {
     LookupReceipt {
         key: String,
@@ -1754,6 +1755,7 @@ fn handle_receipt_command(store: &mut ReceiptStore, command: ReceiptCommand) {
 #[derive(Clone)]
 enum ReceiptBackend {
     Actor(std::sync::mpsc::Sender<ReceiptCommand>),
+    Shared(SharedReceiptStore),
     #[cfg(test)]
     TestPool(std::sync::Arc<tokio::sync::Mutex<ReceiptStore>>),
 }
@@ -1762,6 +1764,15 @@ impl ReceiptBackend {
     fn dispatch(&self, command: ReceiptCommand) -> Result<(), ()> {
         match self {
             Self::Actor(tx) => tx.send(command).map_err(|_| ()),
+            Self::Shared(shared) => {
+                let inner = Arc::clone(&shared.inner);
+                let _ = crate::attempt_runtime::spawn_epoch_blocking("legacy-receipt-cmd", move || {
+                    if let Ok(mut guard) = inner.lock() {
+                        handle_receipt_command(&mut guard, command);
+                    }
+                });
+                Ok(())
+            }
             #[cfg(test)]
             Self::TestPool(store) => {
                 // Queue directly onto Tokio's blocking pool without locking `store` first, so
@@ -1936,8 +1947,17 @@ pub(crate) struct ReceiptWriterHandle {
     backend: ReceiptBackend,
 }
 
+#[allow(dead_code)]
 impl ReceiptWriterHandle {
+    /// Shares an existing `SharedReceiptStore` during the L4a/L4b transition window.
+    pub(crate) fn from_shared(shared: SharedReceiptStore) -> Self {
+        Self {
+            backend: ReceiptBackend::Shared(shared),
+        }
+    }
+
     /// Spawns the sole production receipt-writer thread owning `ReceiptStore` with zero mutexes.
+    #[allow(dead_code)]
     pub(crate) fn spawn(mut store: ReceiptStore) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<ReceiptCommand>();
         let _ = std::thread::Builder::new()

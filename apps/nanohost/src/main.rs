@@ -552,7 +552,12 @@ async fn submit_stop_before_fault(
     tokio::select! {
         biased;
         fault = epoch_fault => {
-            match tokio::time::timeout(STOP_RESULT_DRAIN_LIMIT, submit).await {
+            match exec_ctx::ExecDeadline::from_std_deadline(
+                std::time::Instant::now() + STOP_RESULT_DRAIN_LIMIT,
+            )
+            .run_cancellable(submit)
+            .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(failure)) => eprintln!("nanohost Stop result before Epoch fault: {failure}"),
                 Err(_) => eprintln!("nanohost Stop result not acknowledged before Epoch fault"),
@@ -679,9 +684,11 @@ struct SessionControlLoop {
     control: HostControl,
     attempt_runtime: AttemptRuntime,
     attempt_done_rx: mpsc::UnboundedReceiver<AttemptExitNotice>,
-    // L4-DELETE: legacy executor runtime until L4 ports object_executors.rs onto ExecCtx/GuardedMutation.
+    owner_rx: mpsc::UnboundedReceiver<sandbox_worker::OwnerControlMsg>,
+    sandbox_deps: sandbox_worker::SandboxWorkerDeps,
+    shared_receipts: receipt_store::SharedReceiptStore,
+    // L4-DELETE: legacy executor runtime until L4b merges and object_executors.rs is deleted.
     object_runtime: ObjectExecutorRuntime,
-    receipt_writer: ReceiptWriterHandle,
     // L4-DELETE: maps (object_id, kernel_exec_id) to the spawned AttemptRuntime bridge worker.
     legacy_relays: BTreeMap<(String, u64), mpsc::UnboundedSender<LegacyRelayMsg>>,
     // L4-DELETE: distinguishes Sandbox Running completions from generic AttemptExited completions.
@@ -693,10 +700,13 @@ struct SessionControlLoop {
 }
 
 impl SessionControlLoop {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         configured_slots: usize,
         object_runtime: ObjectExecutorRuntime,
-        receipt_writer: ReceiptWriterHandle,
+        owner_rx: mpsc::UnboundedReceiver<sandbox_worker::OwnerControlMsg>,
+        sandbox_deps: sandbox_worker::SandboxWorkerDeps,
+        shared_receipts: receipt_store::SharedReceiptStore,
         clock: Arc<SystemClock>,
         clock_origin: std::time::Instant,
     ) -> Self {
@@ -718,8 +728,10 @@ impl SessionControlLoop {
             control,
             attempt_runtime,
             attempt_done_rx,
+            owner_rx,
+            sandbox_deps,
+            shared_receipts,
             object_runtime,
-            receipt_writer,
             legacy_relays: BTreeMap::new(),
             pending_legacy_running: BTreeMap::new(),
             legacy_cancel_tx,
@@ -740,6 +752,39 @@ impl SessionControlLoop {
             match action {
                 ControlAction::SendExchange => should_exchange = true,
                 ControlAction::SpawnAttempt { grant, loans } => {
+                    if grant.kind == HostObjectKind::Sandbox {
+                        let deps = self.sandbox_deps.clone();
+                        let spawn_key = grant.key.clone();
+                        let op = grant.op;
+                        let outcome = self.attempt_runtime.spawn(
+                            grant,
+                            loans,
+                            move |g, l, h| async move {
+                                match op {
+                                    AttemptOp::StartObject => {
+                                        sandbox_worker::run_sandbox_start_attempt(deps, g, l, h)
+                                            .await
+                                    }
+                                    AttemptOp::StopObject => {
+                                        sandbox_worker::run_sandbox_stop_attempt(deps, g, l, h)
+                                            .await
+                                    }
+                                }
+                            },
+                        );
+                        if let SpawnOutcome::Failed { loans, reason } = outcome {
+                            let failed_actions = self.control.step(
+                                ControlEvent::SpawnFailed {
+                                    key: spawn_key,
+                                    loans,
+                                    cause: reason,
+                                },
+                                self.clock.now(),
+                            );
+                            queue.extend(failed_actions);
+                        }
+                        continue;
+                    }
                     let Some(kernel_exec_id) = self.control.kernel_exec_id_for(&grant.key) else {
                         continue;
                     };
@@ -850,7 +895,14 @@ impl SessionControlLoop {
                     create_request_id,
                     delete_request_id,
                 } => {
-                    self.receipt_writer.ack(create_request_id, delete_request_id);
+                    let receipts = self.shared_receipts.clone();
+                    let _ = attempt_runtime::spawn_epoch_blocking(
+                        "retire-sandbox-receipts",
+                        move || {
+                            let _ = receipts.ack(&create_request_id);
+                            let _ = receipts.ack(&delete_request_id);
+                        },
+                    );
                 }
                 ControlAction::EpochInvalidated { reason: _ } => {
                     return Err(OuterSessionFailure::terminal(
@@ -863,6 +915,17 @@ impl SessionControlLoop {
             }
         }
         Ok(should_exchange)
+    }
+
+    fn handle_owner_msg(
+        &mut self,
+        msg: sandbox_worker::OwnerControlMsg,
+        authority: Option<&str>,
+        sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
+    ) -> Result<bool, OuterSessionFailure> {
+        let actions =
+            sandbox_worker::handle_owner_control_msg(&mut self.control, msg, self.clock.now());
+        self.apply_control_actions(actions, authority, sender)
     }
 
     fn handle_legacy_event(
@@ -968,11 +1031,12 @@ impl SessionControlLoop {
 
     fn handle_tick(
         &mut self,
-        standing_losses: Vec<(String, String)>,
+        mut standing_losses: Vec<(String, String)>,
         authority: Option<&str>,
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
     ) -> Result<bool, OuterSessionFailure> {
         let mut should_exchange = false;
+        standing_losses.extend(self.control.poll_standing_health_losses());
         for (object_id, incarnation_id) in standing_losses {
             if let Some(key) = self.control.running_attempt_key(&object_id) {
                 let actions = self.control.step(
@@ -1004,6 +1068,11 @@ fn drain_object_events(
     sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
 ) -> Result<bool, OuterSessionFailure> {
     let mut should_exchange = false;
+    while let Ok(msg) = session_loop.owner_rx.try_recv() {
+        if session_loop.handle_owner_msg(msg, authority, sender)? {
+            should_exchange = true;
+        }
+    }
     while let Ok((id, kind)) = session_loop.legacy_cancel_rx.try_recv() {
         session_loop
             .object_runtime
@@ -1045,6 +1114,13 @@ async fn run_object_exchange(
         loop {
             tokio::select! {
                 biased;
+                Some(msg) = session_loop.owner_rx.recv() => {
+                    let _ = session_loop.handle_owner_msg(
+                        msg,
+                        Some(authority),
+                        Some(&worker_sender),
+                    );
+                }
                 Some(req) = state_rx.recv() => {
                     coordinator
                         .lock()
@@ -1160,14 +1236,20 @@ async fn run_sessions(
     let (state_handle, mut state_rx) = HostStateHandle::channel();
     #[cfg(test)]
     let reconnect_gate = receipt_store.reconnect_gate.clone();
-    // Dedicated single-writer receipt actor thread off the control loop (zero `Mutex<ReceiptStore>`, C7).
-    let receipt_writer = ReceiptWriterHandle::spawn(receipt_store);
+    // Worker-thread guarded receipt store shared by Sandbox workers, readiness, and ACK (D6).
+    let shared_receipts = receipt_store::SharedReceiptStore::new(receipt_store);
+    let receipt_writer = ReceiptWriterHandle::from_shared(shared_receipts.clone());
+    let (owner_bridge, owner_rx) = sandbox_worker::OwnerControlBridge::channel();
+    let sandbox_deps = coordinator
+        .lock()
+        .await
+        .sandbox_worker_deps(shared_receipts.clone(), owner_bridge);
     let clock = Arc::new(SystemClock::new());
     let clock_origin = clock.now();
     let object_runtime = ObjectExecutorRuntime::with_handles(
         image_handle,
         state_handle,
-        receipt_writer.clone(),
+        receipt_writer,
         member_failure.clone(),
         startup_context,
         physical_epoch.clone(),
@@ -1177,7 +1259,9 @@ async fn run_sessions(
     let mut session_loop = SessionControlLoop::new(
         2,
         object_runtime,
-        receipt_writer.clone(),
+        owner_rx,
+        sandbox_deps,
+        shared_receipts.clone(),
         Arc::clone(&clock),
         clock_origin,
     );
@@ -1229,6 +1313,9 @@ async fn run_sessions(
                             fault,
                         )
                         .into());
+                    }
+                    Some(msg) = session_loop.owner_rx.recv() => {
+                        let _ = session_loop.handle_owner_msg(msg, None, None);
                     }
                     Some(req) = state_rx.recv() => {
                         coordinator.lock().await.handle_state_request_with_control(
@@ -1285,7 +1372,9 @@ async fn run_sessions(
                     } else {
                         retry_deadline
                     };
-                    let retry_sleep = tokio::time::sleep_until(retry_deadline);
+                    let retry_bound =
+                        exec_ctx::ExecDeadline::from_std_deadline(retry_deadline.into_std());
+                    let retry_sleep = retry_bound.wait_until_aborted();
                     tokio::pin!(retry_sleep);
                     loop {
                         tokio::select! {
@@ -1303,6 +1392,9 @@ async fn run_sessions(
                                     fault,
                                 )
                                 .into());
+                            }
+                            Some(msg) = session_loop.owner_rx.recv() => {
+                                let _ = session_loop.handle_owner_msg(msg, None, None);
                             }
                             Some(req) = state_rx.recv() => {
                                 coordinator.lock().await.handle_state_request_with_control(
@@ -1328,7 +1420,7 @@ async fn run_sessions(
                                 let losses = coordinator.lock().await.poll_standing_health_losses();
                                 let _ = session_loop.handle_tick(losses, None, None);
                             }
-                            () = &mut retry_sleep => break,
+                            _ = &mut retry_sleep => break,
                         }
                     }
                 }
@@ -1346,20 +1438,26 @@ async fn run_sessions(
             if reconnect_after.is_some() && let Some(gate) = &reconnect_gate {
                 gate.successor();
             }
-            // O1: run readiness census off-loop while continuing to serve ticks, exits, and state_rx.
-            let readiness_input = coordinator.lock().await.prepare_readiness_check();
+            // O1: run readiness census off-loop while continuing to serve ticks, exits, and owner messages.
+            let readiness_input = coordinator
+                .lock()
+                .await
+                .prepare_readiness_check_with_control(&session_loop.control);
             let readiness_result: Result<(), &'static str> = match readiness_input {
                 Err(reason) => Err(reason),
                 Ok(None) => Ok(()),
                 Ok(Some(input)) => {
-                    let readiness_fut = EpochCoordinator::execute_readiness_check_off_loop(
+                    let readiness_fut = EpochCoordinator::execute_readiness_check_shared(
                         input,
-                        receipt_writer.clone(),
+                        shared_receipts.clone(),
                     );
                     tokio::pin!(readiness_fut);
                     let checked = loop {
                         tokio::select! {
                             biased;
+                            Some(msg) = session_loop.owner_rx.recv() => {
+                                let _ = session_loop.handle_owner_msg(msg, None, None);
+                            }
                             Some(req) = state_rx.recv() => {
                                 coordinator.lock().await.handle_state_request_with_control(
                                     req,
@@ -1469,7 +1567,7 @@ async fn run_sessions(
             ),
             |generation, mut sender| {
                 let coordinator = Arc::clone(&coordinator);
-                let receipt_writer = receipt_writer.clone();
+                let shared_receipts = shared_receipts.clone();
                 let state_rx = &mut state_rx;
                 let member_failure = member_failure.clone();
                 let session_loop = &mut session_loop;
@@ -1481,17 +1579,27 @@ async fn run_sessions(
                 let connected_physical_epoch = physical_epoch.clone();
                 let connected_store_id = receipt_store_id.clone();
                 async move {
-                    receipt_writer
-                        .record_readiness(generation)
-                        .await
-                        .map_err(|_| {
-                            OuterSessionFailure::terminal(
-                                OuterSessionStage::Readiness,
-                                OuterSessionOperation::CreateSandbox,
-                                None,
-                                "receipt readiness commit unavailable",
-                            )
-                        })?;
+                    let receipts_ready = shared_receipts.clone();
+                    attempt_runtime::spawn_epoch_blocking("record-readiness", move || {
+                        receipts_ready.record_readiness(generation)
+                    })
+                    .await
+                    .map_err(|_| {
+                        OuterSessionFailure::terminal(
+                            OuterSessionStage::Readiness,
+                            OuterSessionOperation::CreateSandbox,
+                            None,
+                            "receipt readiness commit unavailable",
+                        )
+                    })?
+                    .map_err(|_| {
+                        OuterSessionFailure::terminal(
+                            OuterSessionStage::Readiness,
+                            OuterSessionOperation::CreateSandbox,
+                            None,
+                            "receipt readiness commit unavailable",
+                        )
+                    })?;
                     {
                         let mut coord_guard = coordinator.lock().await;
                         commit_acknowledged_readiness(
@@ -1591,6 +1699,16 @@ async fn run_sessions(
                                     ),
                                     fault,
                                 ));
+                            }
+                            Some(msg) = session_loop.owner_rx.recv() => {
+                                if session_loop
+                                    .handle_owner_msg(msg, Some(authority), Some(&sender))
+                                    .map_err(|failure| {
+                                        failure.with_reconnect_after(Some(generation))
+                                    })?
+                                {
+                                    exchange_due = true;
+                                }
                             }
                             Some(req) = state_rx.recv() => {
                                 coordinator.lock().await.handle_state_request_with_control(
