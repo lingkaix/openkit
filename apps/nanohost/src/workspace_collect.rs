@@ -23,6 +23,8 @@ use sha2::{Digest, Sha256};
 
 use crate::attempt_runtime::{AttemptHandle, AttemptWorkResult};
 use crate::exec_ctx::{ExecAbortReason, ExecCtx, ExecDeadline, RegisteredChild};
+#[cfg(test)]
+use crate::exec_ctx::{EpochCancelToken, OwnerBudget, SystemClock};
 use crate::file_transfer::SandboxTransferClient;
 use crate::host_control::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
 use crate::host_kernel::ExecutorOutcome;

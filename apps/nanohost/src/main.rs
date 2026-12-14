@@ -734,19 +734,7 @@ impl SessionControlLoop {
             sandbox_id: spec.sandbox_id.clone(),
             incarnation_id: spec.incarnation_id.clone(),
         };
-        match guarded_mutation::GuardedMutation::readback(&self.shared_receipts, &stop_key) {
-            Ok(guarded_mutation::ReadbackEvidence::Settled(
-                guarded_mutation::SettledReceiptEvidence::StopDeleted {
-                    storage_ref,
-                    scope_digest,
-                    attachment_generation,
-                    outcome_digest,
-                },
-            )) if !outcome_digest.is_empty() => {
-                Some((storage_ref, scope_digest, attachment_generation))
-            }
-            _ => None,
-        }
+        self.shared_receipts.settled_stop_evidence(&stop_key)
     }
 
     /// Completes an already-settled Stop replay synchronously from the in-memory index without

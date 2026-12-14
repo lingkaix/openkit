@@ -3663,6 +3663,7 @@ mod tests {
                         writer_observation: serde_json::json!({
                             "state": "detached",
                             "storageRef": "wst_1",
+                            "scopeDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                             "attachmentGeneration": 1,
                         }),
                         resource_summary: None,
@@ -3840,6 +3841,7 @@ mod tests {
                         writer_observation: serde_json::json!({
                             "state": "detached",
                             "storageRef": "wst_shared",
+                            "scopeDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                             "attachmentGeneration": 1,
                         }),
                         resource_summary: None,

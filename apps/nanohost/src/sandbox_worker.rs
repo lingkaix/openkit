@@ -545,7 +545,7 @@ pub(crate) struct SandboxWorkerDeps {
     /// an Epoch-fencing worker fault writes `fence-started` and reaps Epoch members before exit.
     pub epoch_fence: Option<(
         std::sync::mpsc::SyncSender<Option<crate::epoch_coordinator::EpochFault>>,
-        crate::epoch_coordinator::MemberFailureSignal,
+        crate::epoch_coordinator::FenceCompletionLatch,
     )>,
     pub startup_context: SpanContext,
     #[cfg(test)]
@@ -565,7 +565,7 @@ impl SandboxWorkerDeps {
         if let Some((fence_tx, fence_done)) = &self.epoch_fence {
             match fence_tx.try_send(Some(fault)) {
                 Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                    fence_done.cancelled().await;
+                    fence_done.wait().await;
                 }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
             }

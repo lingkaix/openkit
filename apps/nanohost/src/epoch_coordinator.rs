@@ -2003,6 +2003,42 @@ impl MemberFailureSignal {
     }
 }
 
+/// Completion latch resolved strictly AFTER `fence_initiated` has written `fence-started`
+/// and started member teardown (separate from the single `EpochCancelToken` permit, R7).
+#[derive(Clone, Default)]
+pub(crate) struct FenceCompletionLatch {
+    inner: Arc<FenceCompletionInner>,
+}
+
+#[derive(Default)]
+struct FenceCompletionInner {
+    done: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl FenceCompletionLatch {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn mark_done(&self) {
+        self.inner.done.store(true, Ordering::SeqCst);
+        self.inner.notify.notify_waiters();
+    }
+
+    pub(crate) async fn wait(&self) {
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inner.done.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Secret-bearing string scrubbed in-place on drop (C7, A7).
 struct EpochMemberMonitor {
     mount_namespace: Option<Arc<OwnedFd>>,
@@ -2012,7 +2048,7 @@ struct EpochMemberMonitor {
     harness_tasks: Arc<Mutex<Option<HarnessTaskHandles>>>,
     inspection: Option<Arc<crate::live_inspection::InspectionState>>,
     member_failure_signal: MemberFailureSignal,
-    fence_completed_signal: MemberFailureSignal,
+    fence_completed_signal: FenceCompletionLatch,
 }
 
 /// Child-handle aggregate whose normal drop always kills and reaps the group.
@@ -2103,8 +2139,7 @@ impl EpochMemberMonitor {
         let watched_tasks = Arc::clone(&harness_tasks);
         let observed_inspection = inspection.clone();
         let worker_signal = member_failure_signal.clone();
-        let fence_completed_signal =
-            MemberFailureSignal::with_cancel_token(member_failure_signal.epoch_cancel_token());
+        let fence_completed_signal = FenceCompletionLatch::new();
         let worker_fence_completed = fence_completed_signal.clone();
         let worker = crate::attempt_runtime::spawn_epoch_thread("epoch-supervisor", move || {
             let mut children = OwnedEpochChildren {
@@ -2119,7 +2154,7 @@ impl EpochMemberMonitor {
                 }
                 worker_signal.fail();
                 fence_initiated(&mut children.children, &fault, &fence_started_path);
-                worker_fence_completed.fail();
+                worker_fence_completed.mark_done();
                 let _ = failure_tx.send(fault);
             }
         })
@@ -2750,6 +2785,19 @@ pub(crate) struct WorkerEnv {
 }
 
 impl EpochCoordinator {
+    #[cfg(test)]
+    fn test_observe_ctx(&self, budget: Duration) -> crate::exec_ctx::ExecCtx {
+        let clock: Arc<dyn crate::exec_ctx::Clock> = Arc::new(crate::exec_ctx::SystemClock::new());
+        let deadline_at = clock.now() + budget;
+        crate::exec_ctx::ExecCtx::bind_deadline(
+            crate::host_control::AttemptId::for_test(0),
+            deadline_at,
+            clock,
+            crate::exec_ctx::AttemptCancelHandle::new(),
+            self.member_failure_signal().epoch_cancel_token(),
+        )
+    }
+
     /// Captures immutable per-Epoch worker handles for Image, Storage, and Transfer workers (D2).
     pub(crate) fn worker_env(&self) -> WorkerEnv {
         #[cfg(test)]
@@ -3450,9 +3498,11 @@ impl EpochCoordinator {
             .native_id = Some(sandbox.id.clone());
         let credential_mismatch = self.live_sandboxes.get(&id)
             .and_then(|row| row.credentials.as_ref()).is_some_and(|carrier| {
+            let obs_ctx = self.test_observe_ctx(std::time::Duration::from_secs(10));
             tokio::task::block_in_place(|| {
                 self.runtime
                     .block_on(crate::resource_summary::observe_credential_mounts(
+                        &obs_ctx,
                         self.image_backend.docker_socket(),
                         &sandbox.id,
                         &sandbox.name,
@@ -3782,11 +3832,13 @@ impl EpochCoordinator {
             if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) {
                 return None;
             }
+            let obs_ctx = self.test_observe_ctx(deadline.saturating_duration_since(Instant::now()));
             tokio::task::block_in_place(|| {
                 self.runtime.block_on(async {
                     race_cancel_deadline(
                         observe_sandbox_before_stop(
                             crate::resource_summary::observe_before_delete(
+                                &obs_ctx,
                                 self.image_backend.docker_socket(),
                                 native,
                                 name,
@@ -3991,7 +4043,7 @@ impl EpochCoordinator {
                     harness_tasks: Arc::new(Mutex::new(None)),
                     inspection: None,
                     member_failure_signal: MemberFailureSignal::new(),
-                    fence_completed_signal: MemberFailureSignal::new(),
+                    fence_completed_signal: FenceCompletionLatch::new(),
                 },
                 inspection_server: None,
                 runtime: Handle::current(),
@@ -4669,6 +4721,10 @@ impl EpochCoordinator {
                         .ok_or(EpochFault::IdentityMismatch);
                     match sandbox {
                         Ok(sandbox) => {
+                            let obs_ctx = self.test_observe_ctx(
+                                operation_deadline
+                                    .saturating_duration_since(tokio::time::Instant::now()),
+                            );
                             sandbox_delete_with_observation(
                                 async {
                                     let remaining = operation_deadline
@@ -4676,6 +4732,7 @@ impl EpochCoordinator {
                                     dispatch(Some((sandbox.id.as_str(), remaining))).await
                                 },
                                 crate::resource_summary::observe_before_delete(
+                                    &obs_ctx,
                                     self.image_backend.docker_socket(),
                                     &sandbox.id,
                                     &sandbox.name,
@@ -4707,8 +4764,10 @@ impl EpochCoordinator {
                 }
                 if let Some(carrier) = &self.credential_carrier
                     && tokio::task::block_in_place(|| {
+                        let obs_ctx = self.test_observe_ctx(std::time::Duration::from_secs(10));
                         self.runtime
                             .block_on(crate::resource_summary::observe_credential_mounts(
+                                &obs_ctx,
                                 self.image_backend.docker_socket(),
                                 &sandbox.id,
                                 &sandbox.name,
@@ -5020,8 +5079,10 @@ impl EpochCoordinator {
             mount
         };
         let rows = tokio::task::block_in_place(|| {
+            let obs_ctx = self.test_observe_ctx(std::time::Duration::from_secs(10));
             self.runtime
                 .block_on(crate::resource_summary::observe_credential_mounts(
+                    &obs_ctx,
                     self.image_backend.docker_socket(),
                     &sandbox.id,
                     &sandbox.name,
@@ -6320,7 +6381,7 @@ mod tests {
             harness_tasks,
             inspection: None,
             member_failure_signal: super::MemberFailureSignal::new(),
-            fence_completed_signal: super::MemberFailureSignal::new(),
+            fence_completed_signal: super::FenceCompletionLatch::new(),
         }
     }
 
@@ -8956,7 +9017,8 @@ mod tests {
         assert!(contains_source.contains("ImageImportError::Probe"));
         assert!(import_source.contains(r#".args(["image", "load"])"#));
         assert!(import_source.contains(".stdin(Stdio::from(content))"));
-        assert!(import_source.contains("wait_for_child_success(&mut child, deadline)"));
+        assert!(import_source.contains("spawn_pgid_notifying(&mut cmd, backend_contacted)"));
+        assert!(import_source.contains(".wait_blocking()"));
         assert!(import_source.contains(".stderr(Stdio::inherit())"));
         for forbidden in [
             "--input",

@@ -1419,6 +1419,54 @@ impl ReceiptStoreAccess for Mutex<ReceiptStore> {
         store.guarded_write_admitted(key).map(Ok)
     }
 
+    fn write_admitted_async<'a>(
+        &'a self,
+        ctx: &'a crate::exec_ctx::ExecCtx,
+        key: &'a ReceiptKey,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Result<GuardedReceiptAdmission, crate::exec_ctx::ExecAbortReason>,
+                        String,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            loop {
+                let attempt = match self.try_lock() {
+                    Ok(mut store) => {
+                        if let Err(reason) = ctx.check() {
+                            Some(Ok(Err(reason)))
+                        } else {
+                            Some(store.guarded_write_admitted(key).map(Ok))
+                        }
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        Some(Err("receipt store mutex poisoned".to_owned()))
+                    }
+                };
+                if let Some(done) = attempt {
+                    return done;
+                }
+                if let Err(reason) = ctx.check() {
+                    return Ok(Err(reason));
+                }
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    if let Err(reason) = ctx.sleep_bounded(std::time::Duration::from_millis(1)).await
+                    {
+                        return Ok(Err(reason));
+                    }
+                } else {
+                    ctx.sleep_blocking_bounded(std::time::Duration::from_millis(1));
+                }
+            }
+        })
+    }
+
     fn write_settled(
         &self,
         key: &ReceiptKey,
@@ -1428,6 +1476,36 @@ impl ReceiptStoreAccess for Mutex<ReceiptStore> {
             .lock()
             .map_err(|_| "receipt store mutex poisoned".to_owned())?;
         store.guarded_write_settled(key, settlement)
+    }
+
+    fn write_settled_async<'a>(
+        &'a self,
+        key: &'a ReceiptKey,
+        settlement: GuardedReceiptSettlement,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut pending = Some(settlement);
+            loop {
+                let attempt = match self.try_lock() {
+                    Ok(store) => Some(store.guarded_write_settled(
+                        key,
+                        pending.take().expect("settlement present"),
+                    )),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        Some(Err("receipt store mutex poisoned".to_owned()))
+                    }
+                };
+                if let Some(done) = attempt {
+                    return done;
+                }
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    tokio::task::yield_now().await;
+                } else {
+                    crate::exec_ctx::sleep_blocking_step(std::time::Duration::from_millis(1));
+                }
+            }
+        })
     }
 
     fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
@@ -1472,6 +1550,14 @@ impl ReceiptMemoryIndex {
     }
 
     fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
+        self.readback_inner(key, true)
+    }
+
+    fn readback_inner(
+        &self,
+        key: &ReceiptKey,
+        #[allow(unused_variables)] notify_missing_stop_gate: bool,
+    ) -> Result<ReadbackEvidence, String> {
         let request_id = match key {
             ReceiptKey::Create { request_id, .. } => request_id.as_str(),
             ReceiptKey::Stop {
@@ -1492,7 +1578,8 @@ impl ReceiptMemoryIndex {
         }
         let Some(record) = self.records.get(request_id) else {
             #[cfg(test)]
-            if matches!(key, ReceiptKey::Stop { .. })
+            if notify_missing_stop_gate
+                && matches!(key, ReceiptKey::Stop { .. })
                 && let Some(gate) = &self.reconnect_gate
             {
                 gate.missing_stop_receipt();
@@ -1892,6 +1979,29 @@ impl SharedReceiptStore {
             key,
             reply: WriterReply::Async(tx),
         });
+    }
+
+    /// Non-blocking owner-thread lookup for an already-settled durable `StopDeleted` receipt
+    /// in the in-memory index (R10 / B10). Returns `None` on absent/pending/error without
+    /// blocking the owner driver.
+    pub(crate) fn settled_stop_evidence(&self, key: &ReceiptKey) -> Option<(String, String, u64)> {
+        let Ok(guard) = self.index.read() else {
+            return None;
+        };
+        let Ok(idx) = guard.as_ref() else {
+            return None;
+        };
+        match idx.readback_inner(key, false) {
+            Ok(ReadbackEvidence::Settled(SettledReceiptEvidence::StopDeleted {
+                storage_ref,
+                scope_digest,
+                attachment_generation,
+                outcome_digest,
+            })) if !outcome_digest.is_empty() => {
+                Some((storage_ref, scope_digest, attachment_generation))
+            }
+            _ => None,
+        }
     }
 
     /// Returns the closed receipt status and optional retained record from memory (zero I/O).
