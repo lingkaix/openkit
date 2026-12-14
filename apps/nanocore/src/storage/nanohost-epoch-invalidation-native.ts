@@ -788,8 +788,45 @@ export const HOST_TENURE_PREDICATE_REGISTRY: HostTenurePredicateRegistry =
       evaluateOriginalRecordHostTenure(expected, current),
     'core-journal.image-abandon': ({ expected, current }) =>
       evaluateOriginalRecordHostTenure(expected, current),
-    'core-journal.idle-intent': ({ expected, current }) =>
-      evaluateCurrentReadyHostTenure(expected, current),
+    'core-journal.idle-intent': ({ expected, current }) => {
+      // 02:12Z SUP-ANSWER INT1 (2): idle-intent is a server-side cleanup write with no Host-session
+      // connection binding; enforce exact Ready + predecessorFenced + physicalEpoch without weakening.
+      if (!current) {
+        return {
+          ok: false,
+          code: 'target_not_ready',
+          reason: 'Core idle-intent requires a Ready RuntimeTarget in the fresh Native snapshot.',
+        };
+      }
+      if (!current.ready || !current.predecessorFenced || current.physicalEpoch === null) {
+        return {
+          ok: false,
+          code: 'target_not_ready',
+          reason: `RuntimeTarget ${current.targetId} is not ready or predecessor is not fenced for idle-intent.`,
+        };
+      }
+      if (expected) {
+        if (
+          current.deploymentId !== expected.deploymentId ||
+          current.identityId !== expected.identityId ||
+          current.targetId !== expected.targetId
+        ) {
+          return {
+            ok: false,
+            code: 'tenure_mismatch',
+            reason: `RuntimeTarget identity (${current.targetId}) conflicts with idle-intent target (${expected.targetId}).`,
+          };
+        }
+        if (current.physicalEpoch !== expected.physicalEpoch) {
+          return {
+            ok: false,
+            code: 'epoch_fenced',
+            reason: `RuntimeTarget physicalEpoch (${current.physicalEpoch}) conflicts with idle-intent Epoch (${expected.physicalEpoch}).`,
+          };
+        }
+      }
+      return { ok: true };
+    },
     'core-journal.idle-delete-scope': ({ expected, current }) =>
       evaluateOriginalRecordHostTenure(expected, current),
     'core-journal.idle-delete-result': ({ expected, current }) =>

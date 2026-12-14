@@ -476,6 +476,22 @@ class ControlStore implements CoreWriteControlStoreDecisionPort {
 
       input.onCutpoint?.('after-deciding-before-commit');
 
+      // D1-W4 final clock check right before COMMIT (also covers deadline expiry while paused at after-deciding-before-commit).
+      if (!hasRemainingTime(deadline)) {
+        this.sqlite.exec('ROLLBACK');
+        const rolledBack = !this.sqlite.inTransaction;
+        sealDecisionFinal(cell, 'DECIDING', rolledBack ? 'NOT_COMMITTED' : 'UNKNOWN');
+        return {
+          stageOutcome: {
+            stage,
+            disposition: rolledBack ? 'proved-not-committed' : 'unknown',
+            originalKey,
+          },
+          reason: 'expired',
+          provedNotStarted: false,
+        };
+      }
+
       // COMMIT can apply even when acknowledgement fails; retain conservative age first.
       this.uncheckpointedSince ??= performance.now();
       committing = true;

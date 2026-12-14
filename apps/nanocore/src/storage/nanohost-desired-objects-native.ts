@@ -1420,12 +1420,18 @@ export function applyNanoHostDesiredObjectsMutation(
       : null;
 
     if (status.phase === 'absent') {
-      // S5: exact_stop proof is strictly bound to kind === 'sandbox'.
+      // S5 + S7: exact_stop proof is strictly bound to kind === 'sandbox'; a well-formed exact_stop
+      // for another object/kind is a per-object non-proof (never discharges; never fails the exchange).
       if (status.proof.kind === 'exact_stop' && row.kind !== 'sandbox') {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          `Exact stop proof cannot discharge a ${row.kind} desired object (${row.objectId}).`
-        );
+        const reason = `Exact stop proof cannot discharge a ${row.kind} desired object (${row.objectId}).`;
+        refusedNonProofs.set(row.objectId, { recordStatus: true, reason });
+        perObjectRefusals.push({
+          objectId: row.objectId,
+          seq: inventory.seq,
+          disposition: 'non-proof',
+          reason,
+        });
+        continue;
       }
       if (row.want === 'run') {
         throw new NanoHostDesiredObjectsRefusal(
@@ -2126,7 +2132,7 @@ export function validateHostObjectStatusForObject(
   if (status.phase === 'absent') {
     if (status.proof.kind === 'exact_stop' && record.kind !== 'sandbox') {
       return {
-        disposition: 'protocol-fault',
+        disposition: 'non-proof',
         reason: `Exact stop proof cannot discharge a ${record.kind} desired object (${record.objectId}).`,
       };
     }

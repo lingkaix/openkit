@@ -8,12 +8,13 @@ import { Worker } from 'node:worker_threads';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { controlStoreFor } from './control-store.js';
 import {
   CONTROL_WORKER_VERSION,
   type CoreWriteWireBarrierMessage,
   type CoreWriteWireBarrierReplyMessage,
 } from './control-store-worker-protocol.js';
-import { createCommandDecisionCell } from './core-write-decision-word.js';
+import { createCommandDecisionCell, readDecisionWord } from './core-write-decision-word.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import type {
@@ -152,7 +153,47 @@ describe('Lane C2b — W5 / A11 / D1-W11-5 exhaustive 39-op HOST_TENURE_PREDICAT
       expect(Object.hasOwn(HOST_TENURE_PREDICATE_REGISTRY, family)).toBe(true);
       const discipline = HOST_AUTHORITY_OPERATION_DISCIPLINE[family];
       const predicate = HOST_TENURE_PREDICATE_REGISTRY[family];
-      if (discipline === 'current-ready-and-connection') {
+      if (family === 'core-journal.idle-intent') {
+        // 02:12Z SUP-ANSWER INT1 (2): server-side cleanup write (no connection binding required),
+        // enforces exact Ready + predecessorFenced + physicalEpoch.
+        expect(
+          predicate({ family, discipline, expected: null, current: readyGen1 } as never)
+        ).toEqual({
+          ok: true,
+        });
+        expect(
+          predicate({ family, discipline, expected: null, current: readyGen2 } as never)
+        ).toEqual({
+          ok: true,
+        });
+        expect(
+          predicate({
+            family,
+            discipline,
+            expected: null,
+            current: { ...readyGen1, ready: false },
+          } as never)
+        ).toMatchObject({ ok: false, code: 'target_not_ready' });
+        expect(
+          predicate({
+            family,
+            discipline,
+            expected: null,
+            current: { ...readyGen1, predecessorFenced: false },
+          } as never)
+        ).toMatchObject({ ok: false, code: 'target_not_ready' });
+        expect(
+          predicate({
+            family,
+            discipline,
+            expected: null,
+            current: { ...readyGen1, physicalEpoch: null },
+          } as never)
+        ).toMatchObject({ ok: false, code: 'target_not_ready' });
+        expect(
+          predicate({ family, discipline, expected: null, current: null } as never)
+        ).toMatchObject({ ok: false, code: 'target_not_ready' });
+      } else if (discipline === 'current-ready-and-connection') {
         expect(predicate({ family, discipline, expected, current: readyGen1 } as never)).toEqual({
           ok: true,
         });
@@ -433,7 +474,7 @@ describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, a
       },
       { physicalEpoch: TEST_EPOCH, appliedRevision: 1 }
     );
-    expect(res.disposition).toBe('protocol-fault');
+    expect(res.disposition).toBe('non-proof');
   });
 
   it('evaluates S6 retained exact_stop evidence for late sandbox.delete without Host contact', () => {
@@ -874,5 +915,38 @@ describe('Lane C2b — S10 Native allocation resume & W8/X6 unified product read
     });
     expect(absent).toMatchObject({ kind: 'proved-not-committed', historyComplete: true });
     coreDb.sqlite.close();
+  });
+
+  it('rolls back and seals DECIDING -> NOT_COMMITTED when deadline expires at after-deciding-before-commit (D1-W4 Witness #25)', () => {
+    const dir = makeTempDir('c2b-w25-clock-');
+    const sqlite = new Database(join(dir, 'work.sqlite'));
+    sqlite.pragma('journal_mode = WAL');
+    sqlite.exec('CREATE TABLE items (id TEXT PRIMARY KEY)');
+    const store = controlStoreFor(sqlite);
+    const cell = createCommandDecisionCell();
+    const key: CoreWriteOriginalKey = { kind: 'business-key', scope: 'work', key: 'w25' };
+    const outcome = store.commitWithDecisionWord({
+      cell,
+      deadline: deadlineFromTimeoutMs(25),
+      stage: 'outer-core-sql',
+      originalKey: key,
+      onCutpoint: (cutpoint) => {
+        if (cutpoint === 'after-deciding-before-commit') {
+          // Wait past the 25 ms monotonic deadline while paused between DECIDING and COMMIT.
+          const until = process.hrtime.bigint() + 40_000_000n;
+          while (process.hrtime.bigint() < until) {
+            // busy-wait 40 ms inside synchronous cutpoint
+          }
+        }
+      },
+      apply: (db) => {
+        db.prepare('INSERT INTO items VALUES (?)').run('must-not-commit');
+      },
+    });
+    expect(outcome.reason).toBe('expired');
+    expect(outcome.stageOutcome.disposition).toBe('proved-not-committed');
+    expect(readDecisionWord(cell).state).toBe('NOT_COMMITTED');
+    expect(sqlite.prepare('SELECT COUNT(*) AS n FROM items').get()).toEqual({ n: 0 });
+    sqlite.close();
   });
 });
