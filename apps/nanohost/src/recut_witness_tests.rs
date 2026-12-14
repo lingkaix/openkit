@@ -291,7 +291,7 @@ impl Driver {
         timeout(WATCHDOG, self.h.done_rx_mut().recv()).await.expect("attempt never joined").unwrap()
     }
 
-    fn running(&mut self, key: AttemptKey) {
+    fn attach_running_facts(&mut self, key: &AttemptKey) {
         let id = key.object_id.clone();
         let facts = SandboxFacts {
             incarnation_id: id.clone(), sandbox_id: id.clone(),
@@ -310,20 +310,27 @@ impl Driver {
                 service_id: format!("bridge-{id}"),
             }],
         };
+        let before = self.status(&id);
+        assert!(matches!(before, Some(Status::Attempting { .. })));
+        let exec = self.h.control_mut().kernel_exec_id_for(key).unwrap();
         self.step(ControlEvent::AttemptRunning {
-            key,
+            key: key.clone(),
             facts: json!({"bridgeOpen": true}),
             sandbox_facts: Some(facts),
             carrier: None,
         });
-        assert!(matches!(self.status(&id), Some(Status::Running { .. })));
+        assert_eq!(self.status(&id), before, "facts alone triggered T08");
+        assert_eq!(self.h.control_mut().kernel_exec_id_for(key), Some(exec));
+        assert_eq!(self.h.control_mut().running_attempt_key(&id), None);
+        assert!(self.h.control_mut().sandbox_facts(&id).unwrap().bridge_open);
     }
 
     fn resident(&mut self, id: &str) {
         self.add(sandbox(id));
         let (create, _) = self.take(id);
-        self.running(create.key.clone());
+        self.attach_running_facts(&create.key);
         self.succeed(create.key);
+        assert!(matches!(self.status(id), Some(Status::Running { .. })));
     }
 }
 
@@ -393,18 +400,27 @@ async fn syncs(d: &mut Driver, count: usize) {
 async fn sibling_lifecycle(d: &mut Driver) {
     d.add(sandbox("b"));
     let (create, loans) = d.take("b");
-    registered(d.h.runtime().spawn(create, loans, |_, _, handle| async move {
+    let key = create.key.clone();
+    let (attached, ready) = tokio::sync::oneshot::channel();
+    let (finish, wait) = tokio::sync::oneshot::channel();
+    registered(d.h.runtime().spawn(create, loans, move |_, _, handle| async move {
         handle.adopt_standing(StandingServiceRecord {
             kind: StandingServiceKind::Bridge,
             incarnation_id: "b".into(),
             service_id: "bridge-b".into(),
         }).unwrap();
+        attached.send(()).unwrap();
+        wait.await.unwrap();
         AttemptWorkResult::simple(success(), AttemptResidue::None)
     }));
+    timeout(WATCHDOG, ready).await.unwrap().unwrap();
+    d.attach_running_facts(&key);
+    assert!(d.h.done_rx_mut().try_recv().is_err());
+    finish.send(()).unwrap();
     let joined = d.exit().await;
-    assert_eq!(joined.key.object_id, "b");
-    d.running(joined.key.clone());
+    assert_eq!(joined.key, key);
     d.apply(joined);
+    assert!(matches!(d.status("b"), Some(Status::Running { .. })));
     d.want("b", HostObjectWant::Absent);
     let (stop, loans) = d.take("b");
     assert_eq!(stop.op, AttemptOp::StopObject);
@@ -444,8 +460,9 @@ async fn w1_owner_service_during_receipt_sync_and_wedged_create() {
     let joined = d.exit().await;
     assert_eq!(joined.key, a);
     assert!(matches!(joined.outcome, ExecutorOutcome::Succeeded { .. }));
-    d.running(a);
+    d.attach_running_facts(&a);
     d.apply(joined);
+    assert!(matches!(d.status("a"), Some(Status::Running { .. })));
     check_latency(&d);
 }
 
@@ -597,8 +614,15 @@ async fn w2_panic_is_not_exit_and_cannot_lose_sandbox_custody() {
 #[tokio::test]
 async fn w3_serial_transfers_ignore_stale_attempt_evidence() {
     let mut d = Driver::new(1);
-    d.resident("s");
+    d.add(sandbox("s"));
+    let (create, _) = d.take("s");
     d.add(collect("a", "s"));
+    d.waiting("a", "sandbox-io:s");
+    d.attach_running_facts(&create.key);
+    d.send();
+    d.waiting("a", "sandbox-io:s");
+    d.succeed(create.key);
+    assert!(matches!(d.status("s"), Some(Status::Running { .. })));
     let (first, loans) = d.take("a");
     let a = first.key.clone();
     let barriers = d.h.barriers();
@@ -985,3 +1009,6 @@ fn w8_epoch_failure_suppresses_unproved_stop_but_preserves_prior_proof() {
         assert!(d.work.is_empty());
     }
 }
+
+#[path = "host_fix_witness_tests.rs"]
+mod host_fix_witness_tests;

@@ -132,9 +132,9 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
             },
         }, session.clock.now());
         session.control.attach_standing_bootstrap(&create.key, ORIGINAL, bootstrap, session.clock.now());
-        session.control.step(ControlEvent::AttemptRunning {
-            key: create.key, facts: json!({"bridgeOpen":true}), sandbox_facts: None, carrier: None,
-        }, session.clock.now());
+        crate::create_receipt_witness_tests::join_fixture_create(
+            &mut session, create.key, json!({"bridgeOpen":true}), None,
+        );
         assert!(session.control.sandbox_facts(ORIGINAL).unwrap().bridge_open);
         assert!(session.control.poll_standing_health_losses().is_empty());
 
