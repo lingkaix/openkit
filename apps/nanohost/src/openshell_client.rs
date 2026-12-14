@@ -3712,7 +3712,7 @@ pub(crate) mod tests {
             .find("filter(|port| *port == 17670)")
             .expect("exact Gateway connector port");
         let dedicated_thread = connector
-            .find("let worker = crate::attempt_runtime::spawn_epoch_thread")
+            .find("let worker = crate::exec_core::spawn_epoch_thread")
             .expect("dedicated connector thread");
         let namespace_entry = connector
             .find("if unsafe { setns(namespace_descriptor.as_raw_fd(), CLONE_NEWNET) } != 0")
@@ -4611,8 +4611,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn l2_openshell_client_exec_ctx_honors_cancel_epoch_and_manual_deadline() {
         use std::sync::Arc;
-        use crate::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget};
-        use crate::host_control::AttemptId;
+        use crate::exec_core::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget};
+        use crate::exec_core::AttemptId;
 
         // Verify connect() no longer installs client-local 10s/120s timeouts on the channel.
         let connect_src = include_str!("openshell_client.rs")

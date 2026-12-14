@@ -9769,18 +9769,18 @@ mod tests {
 
     #[test]
     fn c6_cas_commits_refuse_mismatched_exec_id_generation_or_native_id() {
-        use crate::exec_ctx::{Clock, EpochCancelToken, ManualClock};
-        use crate::host_control::{
+        use crate::exec_core::{Clock, EpochCancelToken, ManualClock};
+        use crate::exec_core::{
             AttemptId, AttemptKey, AttemptResidue, AttemptReturns, ControlAction, ControlEvent,
             HostControl, PublicationDecision, PublicationProposal, SandboxFacts,
             SandboxStorageTuple,
         };
-        use crate::host_kernel::ExecutorOutcome;
+        use crate::exec_core::ExecutorOutcome;
         use crate::object_contract::{
             HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
             canonical_json_string,
         };
-        use crate::staging::SecretBuf;
+        use crate::exec_core::SecretBuf;
 
         let epoch = "hepoch_019af584-0000-7abc-8123-456789abcdef";
         let id = super::EpochCoordinator::COLLECTION_FIXTURE_ID;
@@ -9945,22 +9945,24 @@ mod tests {
         assert_eq!(control.provider_material_count(id), 0);
 
         // 3. Stale AttemptExited with mismatched AttemptId is ignored without clobbering live facts.
-        let stale_actions = control.exited(
-            wrong_attempt,
-            ExecutorOutcome::Unknown {
-                what: "stale".to_owned(),
-                inspection: "none".to_owned(),
-                detail: None,
-            },
-            AttemptReturns {
-                sandbox_id: Some(id.to_owned()),
-                carrier: None,
-                bridge: None,
-                late_native_id: Some("native-stale".to_owned()),
-                cleanup_facts: None,
-            },
-            AttemptResidue::Unknown,
-            None,
+        let stale_actions = control.step(
+            ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(
+                wrong_attempt,
+                ExecutorOutcome::Unknown {
+                    what: "stale".to_owned(),
+                    inspection: "none".to_owned(),
+                    detail: None,
+                },
+                AttemptReturns {
+                    sandbox_id: Some(id.to_owned()),
+                    carrier: None,
+                    bridge: None,
+                    late_native_id: Some("native-stale".to_owned()),
+                    cleanup_facts: None,
+                },
+                AttemptResidue::Unknown,
+                None,
+            )),
             clock.now(),
         );
         assert!(stale_actions.is_empty());

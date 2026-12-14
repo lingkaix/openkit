@@ -394,7 +394,7 @@ fn kernel_metadata(path: &std::path::Path, deadline: tokio::time::Instant) -> Op
 
 #[cfg(test)]
 pub(crate) mod collector_tests {
-    use super::observe_from_sources;
+    use super::observe_from_sources_with_ctx;
     use serde_json::json;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -446,26 +446,23 @@ pub(crate) mod collector_tests {
 
         /// Runs the actual bounded collector against this fixture's sources.
         pub(crate) async fn observe(&self) -> Option<serde_json::Value> {
-            let ctx = crate::exec_ctx::ExecCtx::bind_deadline(
-                crate::host_control::AttemptId::for_test(1),
+            let ctx = crate::exec_core::ExecCtx::bind_deadline(
+                crate::exec_core::AttemptId::for_test(1),
                 std::time::Instant::now() + Duration::from_secs(5),
-                std::sync::Arc::new(crate::exec_ctx::SystemClock::new()),
-                crate::exec_ctx::AttemptCancelHandle::new(),
-                crate::exec_ctx::EpochCancelToken::new(),
+                std::sync::Arc::new(crate::exec_core::SystemClock::new()),
+                crate::exec_core::AttemptCancelHandle::new(),
+                crate::exec_core::EpochCancelToken::new(),
             );
-            crate::exec_ctx::CURRENT_ATTEMPT_CTX
-                .scope(
-                    ctx,
-                    observe_from_sources(
-                        &self.socket,
-                        "sandbox-id",
-                        "sandbox-name",
-                        &self.binary,
-                        &self.proc_root,
-                        &self.cgroup_root,
-                    ),
-                )
-                .await
+            observe_from_sources_with_ctx(
+                &ctx,
+                &self.socket,
+                "sandbox-id",
+                "sandbox-name",
+                &self.binary,
+                &self.proc_root,
+                &self.cgroup_root,
+            )
+            .await
         }
 
         /// Waits for proof that the fake private command actually started.

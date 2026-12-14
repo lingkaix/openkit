@@ -1164,8 +1164,8 @@ mod tests {
 
     #[tokio::test]
     async fn l2_docker_ingress_exec_ctx_aborts_on_deadline_and_epoch_invalidation() {
-        use crate::exec_ctx::{AttemptCancelHandle, ManualClock};
-        use crate::host_control::AttemptId;
+        use crate::exec_core::{AttemptCancelHandle, ManualClock};
+        use crate::exec_core::AttemptId;
 
         let suffix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

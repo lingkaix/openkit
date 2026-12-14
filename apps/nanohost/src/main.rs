@@ -2346,7 +2346,7 @@ mod tests {
     /// Recreates the first-party request id after replacing fixture storage facts.
     fn stamp_fixture_create(command: &mut serde_json::Value) -> String {
         command.as_object_mut().unwrap().remove("requestId");
-        let request_id = crate::receipt_store::create_request_id(command).unwrap();
+        let request_id = crate::exec_core::create_request_id(command).unwrap();
         command["requestId"] = serde_json::json!(request_id);
         request_id
     }
@@ -2864,7 +2864,7 @@ mod tests {
                         let receipt_store = body["receiptStoreId"].as_str().unwrap();
                         let physical_epoch = body["physicalEpoch"].as_str().unwrap();
                         let host_sequence = body["hostSequence"].as_u64().unwrap();
-                        assert!(crate::receipt_store::hex_id(receipt_store));
+                        assert!(crate::exec_core::hex_id(receipt_store));
                         assert!(host_sequence > 0);
                         assert_eq!(
                             body,
