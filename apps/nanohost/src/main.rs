@@ -1025,7 +1025,7 @@ impl SessionControlLoop {
                         OuterSessionStage::Execute,
                         OuterSessionOperation::None,
                         None,
-                        "nanohost epoch invalidated",
+                        "nanohost epoch member failed",
                     ));
                 }
             }
@@ -1135,24 +1135,30 @@ async fn run_object_exchange(
             tokio::select! {
                 biased;
                 Some(msg) = session_loop.owner_rx.recv() => {
-                    let _ = session_loop.handle_owner_msg(
+                    if let Err(failure) = session_loop.handle_owner_msg(
                         msg,
                         Some(authority),
                         Some(&worker_sender),
-                    );
+                    ) {
+                        return failure;
+                    }
                 }
                 Some(notice) = session_loop.attempt_done_rx.recv() => {
-                    let _ = session_loop.handle_attempt_exit(
+                    if let Err(failure) = session_loop.handle_attempt_exit(
                         notice,
                         Some(authority),
                         Some(&worker_sender),
-                    );
+                    ) {
+                        return failure;
+                    }
                 }
                 _ = session_loop.review_tick.tick() => {
-                    let _ = session_loop.handle_tick(
+                    if let Err(failure) = session_loop.handle_tick(
                         Some(authority),
                         Some(&worker_sender),
-                    );
+                    ) {
+                        return failure;
+                    }
                 }
             }
         }
@@ -1177,7 +1183,7 @@ async fn run_object_exchange(
                 fault,
             ));
         }
-        () = serve_control => unreachable!(),
+        failure = serve_control => return Err(failure.with_reconnect_after(Some(generation))),
         res = nanocore_session::exchange_objects(authority, sender, &inventory) => res,
     };
     match exchanged {
@@ -1291,13 +1297,34 @@ async fn run_sessions(
                         .into());
                     }
                     Some(msg) = session_loop.owner_rx.recv() => {
-                        let _ = session_loop.handle_owner_msg(msg, None, None);
+                        if let Err(failure) = session_loop.handle_owner_msg(msg, None, None) {
+                            if initial_startup_deadline.is_some() {
+                                coordinator.lock().await.invalidate_startup();
+                            } else {
+                                coordinator.lock().await.invalidate_terminal_session();
+                            }
+                            return Err(failure.with_reconnect_after(reconnect_after).into());
+                        }
                     }
                     Some(notice) = session_loop.attempt_done_rx.recv() => {
-                        let _ = session_loop.handle_attempt_exit(notice, None, None);
+                        if let Err(failure) = session_loop.handle_attempt_exit(notice, None, None) {
+                            if initial_startup_deadline.is_some() {
+                                coordinator.lock().await.invalidate_startup();
+                            } else {
+                                coordinator.lock().await.invalidate_terminal_session();
+                            }
+                            return Err(failure.with_reconnect_after(reconnect_after).into());
+                        }
                     }
                     _ = session_loop.review_tick.tick() => {
-                        let _ = session_loop.handle_tick(None, None);
+                        if let Err(failure) = session_loop.handle_tick(None, None) {
+                            if initial_startup_deadline.is_some() {
+                                coordinator.lock().await.invalidate_startup();
+                            } else {
+                                coordinator.lock().await.invalidate_terminal_session();
+                            }
+                            return Err(failure.with_reconnect_after(reconnect_after).into());
+                        }
                     }
                     connected = &mut connect_fut => break connected,
                 }
@@ -1352,13 +1379,34 @@ async fn run_sessions(
                                 .into());
                             }
                             Some(msg) = session_loop.owner_rx.recv() => {
-                                let _ = session_loop.handle_owner_msg(msg, None, None);
+                                if let Err(failure) = session_loop.handle_owner_msg(msg, None, None) {
+                                    if initial_startup_deadline.is_some() {
+                                        coordinator.lock().await.invalidate_startup();
+                                    } else {
+                                        coordinator.lock().await.invalidate_terminal_session();
+                                    }
+                                    return Err(failure.with_reconnect_after(reconnect_after).into());
+                                }
                             }
                             Some(notice) = session_loop.attempt_done_rx.recv() => {
-                                let _ = session_loop.handle_attempt_exit(notice, None, None);
+                                if let Err(failure) = session_loop.handle_attempt_exit(notice, None, None) {
+                                    if initial_startup_deadline.is_some() {
+                                        coordinator.lock().await.invalidate_startup();
+                                    } else {
+                                        coordinator.lock().await.invalidate_terminal_session();
+                                    }
+                                    return Err(failure.with_reconnect_after(reconnect_after).into());
+                                }
                             }
                             _ = session_loop.review_tick.tick() => {
-                                let _ = session_loop.handle_tick(None, None);
+                                if let Err(failure) = session_loop.handle_tick(None, None) {
+                                    if initial_startup_deadline.is_some() {
+                                        coordinator.lock().await.invalidate_startup();
+                                    } else {
+                                        coordinator.lock().await.invalidate_terminal_session();
+                                    }
+                                    return Err(failure.with_reconnect_after(reconnect_after).into());
+                                }
                             }
                             _ = &mut retry_sleep => break,
                         }
@@ -1396,13 +1444,13 @@ async fn run_sessions(
                         tokio::select! {
                             biased;
                             Some(msg) = session_loop.owner_rx.recv() => {
-                                let _ = session_loop.handle_owner_msg(msg, None, None);
+                                session_loop.handle_owner_msg(msg, None, None)?;
                             }
                             Some(notice) = session_loop.attempt_done_rx.recv() => {
-                                let _ = session_loop.handle_attempt_exit(notice, None, None);
+                                session_loop.handle_attempt_exit(notice, None, None)?;
                             }
                             _ = session_loop.review_tick.tick() => {
-                                let _ = session_loop.handle_tick(None, None);
+                                session_loop.handle_tick(None, None)?;
                             }
                             res = &mut readiness_fut => break res,
                         }
@@ -1689,13 +1737,34 @@ async fn run_sessions(
                                 .into());
                             }
                             Some(msg) = session_loop.owner_rx.recv() => {
-                                let _ = session_loop.handle_owner_msg(msg, None, None);
+                                if let Err(failure) = session_loop.handle_owner_msg(msg, None, None) {
+                                    if initial_startup_deadline.is_some() {
+                                        coordinator.lock().await.invalidate_startup();
+                                    } else {
+                                        coordinator.lock().await.invalidate_terminal_session();
+                                    }
+                                    return Err(failure.with_reconnect_after(reconnect_after).into());
+                                }
                             }
                             Some(notice) = session_loop.attempt_done_rx.recv() => {
-                                let _ = session_loop.handle_attempt_exit(notice, None, None);
+                                if let Err(failure) = session_loop.handle_attempt_exit(notice, None, None) {
+                                    if initial_startup_deadline.is_some() {
+                                        coordinator.lock().await.invalidate_startup();
+                                    } else {
+                                        coordinator.lock().await.invalidate_terminal_session();
+                                    }
+                                    return Err(failure.with_reconnect_after(reconnect_after).into());
+                                }
                             }
                             _ = session_loop.review_tick.tick() => {
-                                let _ = session_loop.handle_tick(None, None);
+                                if let Err(failure) = session_loop.handle_tick(None, None) {
+                                    if initial_startup_deadline.is_some() {
+                                        coordinator.lock().await.invalidate_startup();
+                                    } else {
+                                        coordinator.lock().await.invalidate_terminal_session();
+                                    }
+                                    return Err(failure.with_reconnect_after(reconnect_after).into());
+                                }
                             }
                             () = &mut reconnect_sleep => break,
                         }

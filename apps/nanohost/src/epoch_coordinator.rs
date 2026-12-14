@@ -2816,6 +2816,7 @@ struct EpochMemberMonitor {
     harness_tasks: Arc<Mutex<Option<HarnessTaskHandles>>>,
     inspection: Option<Arc<crate::live_inspection::InspectionState>>,
     member_failure_signal: MemberFailureSignal,
+    fence_completed_signal: MemberFailureSignal,
 }
 
 /// Child-handle aggregate whose normal drop always kills and reaps the group.
@@ -2891,6 +2892,8 @@ impl EpochMemberMonitor {
         let observed_inspection = inspection.clone();
         let member_failure_signal = MemberFailureSignal::new();
         let worker_signal = member_failure_signal.clone();
+        let fence_completed_signal = MemberFailureSignal::new();
+        let worker_fence_completed = fence_completed_signal.clone();
         let worker = crate::attempt_runtime::spawn_epoch_thread("epoch-supervisor", move || {
             let mut children = OwnedEpochChildren {
                 children,
@@ -2904,6 +2907,7 @@ impl EpochMemberMonitor {
                 }
                 worker_signal.fail();
                 fence_initiated(&mut children.children, &fault, &fence_started_path);
+                worker_fence_completed.fail();
                 let _ = failure_tx.send(fault);
             }
         })
@@ -2916,6 +2920,7 @@ impl EpochMemberMonitor {
             harness_tasks,
             inspection,
             member_failure_signal,
+            fence_completed_signal,
         }
     }
 
@@ -3626,6 +3631,10 @@ impl EpochCoordinator {
             route_projection: self.route_projection.clone(),
             receipts,
             owner,
+            epoch_fence: Some((
+                self.monitor.fence.clone(),
+                self.monitor.fence_completed_signal.clone(),
+            )),
             startup_context: self.startup_context.clone(),
             #[cfg(test)]
             fixture_stop_cgroup_root: self.fixture_stop_cgroup_root.clone(),
@@ -3724,6 +3733,11 @@ impl EpochCoordinator {
         input: ReadinessCheckInput,
         receipts: crate::receipt_store::SharedReceiptStore,
     ) -> Result<ReadinessCheckOutput, (&'static str, Vec<(String, String)>)> {
+        // Run async Docker census before blocking-pool checks so reconnect census never waits
+        // behind a saturated blocking worker queued on receipt I/O (R5).
+        let containers = crate::sandbox_stop::observe_readiness_containers(&input.docker_socket)
+            .await
+            .map_err(|reason| (reason, Vec::new()))?;
         let receipts_id = receipts.clone();
         crate::attempt_runtime::spawn_epoch_blocking("readiness-receipt-identity", move || {
             receipts_id.check_identity()
@@ -3731,9 +3745,6 @@ impl EpochCoordinator {
         .await
         .map_err(|_| ("Sandbox readiness receipt store unavailable", Vec::new()))?
         .map_err(|_| ("Sandbox readiness receipt store unavailable", Vec::new()))?;
-        let containers = crate::sandbox_stop::observe_readiness_containers(&input.docker_socket)
-            .await
-            .map_err(|reason| (reason, Vec::new()))?;
         let slot_count = input.slot_count;
         let known = input.known;
         let projection = input.projection;
@@ -5057,6 +5068,7 @@ impl EpochCoordinator {
                     harness_tasks: Arc::new(Mutex::new(None)),
                     inspection: None,
                     member_failure_signal: MemberFailureSignal::new(),
+                    fence_completed_signal: MemberFailureSignal::new(),
                 },
                 inspection_server: None,
                 runtime: Handle::current(),
@@ -10444,6 +10456,7 @@ mod tests {
             harness_tasks,
             inspection: None,
             member_failure_signal: super::MemberFailureSignal::new(),
+            fence_completed_signal: super::MemberFailureSignal::new(),
         }
     }
 

@@ -618,11 +618,23 @@ impl HostControl {
                 if meta.active_attempt != Some(key.attempt_id) {
                     return PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch);
                 }
+                let active_op = meta.active_op;
                 if let Some(owned) = self.sandbox_state.get_mut(&sandbox_id) {
                     if let Some(id) = native_id {
+                        let native_matches = owned.object_id == key.object_id
+                            && active_op == Some(AttemptOp::StartObject)
+                            && (owned.facts.native_id.is_none()
+                                || owned.facts.native_id.as_deref() == Some(id.as_str()));
+                        if !native_matches {
+                            return PublicationDecision::Revoked(
+                                PublicationRefusal::AttemptMismatch,
+                            );
+                        }
                         owned.facts.native_id = Some(id);
                     }
-                    if let Some(facts) = cleanup_facts {
+                    if let Some(facts) = cleanup_facts
+                        && owned.object_id == key.object_id
+                    {
                         owned.facts.cleanup_facts = Some(facts);
                     }
                 }
@@ -854,16 +866,15 @@ impl HostControl {
                 let Some(exec_id) = self.matching_kernel_exec_id(&key) else {
                     return actions;
                 };
-                self.reclaim_returns(&key, returns);
-                if let Some(handle) = self.active_cancels.remove(&key.attempt_id) {
-                    handle.close();
-                }
-                self.attempt_to_object.remove(&key.attempt_id);
-
                 let active_op = self
                     .objects
                     .get(&key.object_id)
                     .and_then(|meta| meta.active_op);
+                self.reclaim_returns(&key, active_op, returns);
+                if let Some(handle) = self.active_cancels.remove(&key.attempt_id) {
+                    handle.close();
+                }
+                self.attempt_to_object.remove(&key.attempt_id);
                 // O3 / F129 / W8: once Epoch is invalidated, suppress ALL unproved Stop results
                 // (Unknown, Failed, etc.); only an established PhysicalAbsence proof may report.
                 let has_established_absence =
@@ -1364,7 +1375,12 @@ impl HostControl {
         }
     }
 
-    fn reclaim_returns(&mut self, _key: &AttemptKey, returns: AttemptReturns) {
+    fn reclaim_returns(
+        &mut self,
+        key: &AttemptKey,
+        active_op: Option<AttemptOp>,
+        returns: AttemptReturns,
+    ) {
         if let Some(sbx_id) = returns.sandbox_id
             && let Some(owned) = self.sandbox_state.get_mut(&sbx_id)
         {
@@ -1374,10 +1390,17 @@ impl HostControl {
             if let Some(bridge) = returns.bridge {
                 owned.bridge = Some(bridge);
             }
-            if let Some(native_id) = returns.late_native_id {
+            if let Some(native_id) = returns.late_native_id
+                && active_op == Some(AttemptOp::StartObject)
+                && owned.object_id == key.object_id
+                && (owned.facts.native_id.is_none()
+                    || owned.facts.native_id.as_deref() == Some(native_id.as_str()))
+            {
                 owned.facts.native_id = Some(native_id);
             }
-            if let Some(facts) = returns.cleanup_facts {
+            if let Some(facts) = returns.cleanup_facts
+                && owned.object_id == key.object_id
+            {
                 owned.facts.cleanup_facts = Some(facts);
             }
         }

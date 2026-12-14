@@ -353,10 +353,11 @@ impl OwnerControlBridge {
         }
     }
 
-    /// Takes any standing `WorkerBootstrapMonitor` for `sandbox_id` during Stop.
+    /// Takes any standing `WorkerBootstrapMonitor` for `sandbox_id` during Stop, bounded by `ctx`.
     pub(crate) async fn take_standing_bootstrap(
         &self,
         sandbox_id: String,
+        ctx: &ExecCtx,
     ) -> Option<WorkerBootstrapMonitor> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
@@ -365,14 +366,17 @@ impl OwnerControlBridge {
                 reply: reply_tx,
             })
             .ok()?;
-        reply_rx.await.ok().flatten()
+        ctx.run_cancellable(reply_rx).await.ok()?.ok().flatten()
     }
 
-    /// Snapshots active static provider bindings for `sandbox_id` during Stop cleanup.
+    /// Snapshots active static provider bindings for `sandbox_id` during Stop cleanup,
+    /// observing cancellation/deadline on `ctx` (D3 / Class D).
     pub(crate) async fn static_provider_bindings(
         &self,
         sandbox_id: String,
-    ) -> Vec<StaticProviderBinding> {
+        ctx: &ExecCtx,
+    ) -> Result<Vec<StaticProviderBinding>, ExecAbortReason> {
+        ctx.check()?;
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .tx
@@ -382,13 +386,17 @@ impl OwnerControlBridge {
             })
             .is_err()
         {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        reply_rx.await.unwrap_or_default()
+        match ctx.run_cancellable(reply_rx).await {
+            Ok(Ok(bindings)) => Ok(bindings),
+            Ok(Err(_)) => Ok(Vec::new()),
+            Err(abort) => Err(abort),
+        }
     }
 
-    /// Clears static provider bindings in `HostControl` after proved Stop removal.
-    pub(crate) async fn clear_static_providers(&self, sandbox_id: String) {
+    /// Clears static provider bindings in `HostControl` after proved Stop removal, bounded by `ctx`.
+    pub(crate) async fn clear_static_providers(&self, sandbox_id: String, ctx: &ExecCtx) {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .tx
@@ -398,7 +406,7 @@ impl OwnerControlBridge {
             })
             .is_ok()
         {
-            let _ = reply_rx.await;
+            let _ = ctx.run_cancellable(reply_rx).await;
         }
     }
 
@@ -407,6 +415,7 @@ impl OwnerControlBridge {
         &self,
         sandbox_id: String,
         create_request_id: String,
+        ctx: &ExecCtx,
     ) {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
@@ -418,12 +427,18 @@ impl OwnerControlBridge {
             })
             .is_ok()
         {
-            let _ = reply_rx.await;
+            let _ = ctx.run_cancellable(reply_rx).await;
         }
     }
 
     /// Checks whether `HostControl` currently owns a live Sandbox with `sandbox_name`.
-    pub(crate) async fn has_live_sandbox_named(&self, sandbox_name: String) -> bool {
+    /// When `ctx` is live, observes cancellation on `ctx`; during post-cancel unwind
+    /// classification, still awaits the owner reply so proved storage evidence is not lost.
+    pub(crate) async fn has_live_sandbox_named(
+        &self,
+        sandbox_name: String,
+        ctx: &ExecCtx,
+    ) -> Result<bool, ExecAbortReason> {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .tx
@@ -433,9 +448,17 @@ impl OwnerControlBridge {
             })
             .is_err()
         {
-            return true;
+            return Ok(true);
         }
-        reply_rx.await.unwrap_or(true)
+        if ctx.check().is_ok() {
+            match ctx.run_cancellable(reply_rx).await {
+                Ok(Ok(live)) => Ok(live),
+                Ok(Err(_)) => Ok(true),
+                Err(abort) => Err(abort),
+            }
+        } else {
+            Ok(reply_rx.await.unwrap_or(true))
+        }
     }
 
     /// Reports non-terminal progress facts for an active attempt to `HostControl`.
@@ -551,6 +574,12 @@ pub(crate) struct SandboxWorkerDeps {
     pub route_projection: OuterRouteProjection,
     pub receipts: SharedReceiptStore,
     pub owner: OwnerControlBridge,
+    /// Optional handle to the real `EpochMemberMonitor` fence channel + completion signal so
+    /// an Epoch-fencing worker fault writes `fence-started` and reaps Epoch members before exit.
+    pub epoch_fence: Option<(
+        std::sync::mpsc::SyncSender<Option<crate::epoch_coordinator::EpochFault>>,
+        crate::epoch_coordinator::MemberFailureSignal,
+    )>,
     pub startup_context: SpanContext,
     #[cfg(test)]
     pub fixture_stop_cgroup_root: Option<PathBuf>,
@@ -560,6 +589,21 @@ pub(crate) struct SandboxWorkerDeps {
     pub fixture_storage_failure: Option<&'static str>,
     #[cfg(test)]
     pub has_s0_docker: bool,
+}
+
+impl SandboxWorkerDeps {
+    /// Triggers the real `EpochMemberMonitor` fence (export-before-fence + member reap) and
+    /// waits until `fence-started` has been written before returning from an Epoch-fencing worker.
+    async fn trigger_epoch_fence(&self, fault: crate::epoch_coordinator::EpochFault) {
+        if let Some((fence_tx, fence_done)) = &self.epoch_fence {
+            match fence_tx.try_send(Some(fault)) {
+                Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    fence_done.cancelled().await;
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
 }
 
 /// Starts one content-free local execution span linked to the Epoch's startup span (TRACE-R7).
@@ -985,7 +1029,7 @@ async fn run_sandbox_start_inner(
     let disposition = GuardedMutation::guarded_async(
         &grant.ctx,
         Some(&deps.receipts),
-        Some(receipt_key),
+        Some(receipt_key.clone()),
         |ctx| {
             let ctx = ctx.clone();
             let spec_ref = &spec;
@@ -1091,6 +1135,48 @@ async fn run_sandbox_start_inner(
                     AttemptResidue::None,
                 );
             }
+            // Only read back settled `EffectFailed` when admission succeeded (a pre-admission
+            // refusal such as retired Q or invalid spec stays `Failed` + `not_touched`, D6/B10).
+            if !cause.starts_with("receipt admission failed before dispatch:") {
+                let receipts_for_read = deps.receipts.clone();
+                let key_for_read = receipt_key.clone();
+                if let Ok(Ok(ReadbackEvidence::Settled(SettledReceiptEvidence::Create(
+                    CreateOutcome::EffectFailed {
+                        storage_evidence,
+                        outcome_digest,
+                    },
+                )))) = handle
+                    .run_blocking("sandbox-create-readback-failure", move || {
+                        GuardedMutation::readback(&receipts_for_read, &key_for_read)
+                    })
+                    .await
+                {
+                    let settled_residue = match storage_evidence {
+                        StorageEvidence::Unusable => FailureResidue::Unknown,
+                        StorageEvidence::NotTouched
+                        | StorageEvidence::PriorAvailable
+                        | StorageEvidence::DetachedAvailable => FailureResidue::None,
+                    };
+                    return AttemptWorkResult {
+                        outcome: ExecutorOutcome::Failed {
+                            cause: "effect_failed".to_owned(),
+                            residue: settled_residue,
+                            detail: Some(json!({
+                                "failureCode": "effect_failed",
+                                "storageEvidence": storage_evidence,
+                                "outcomeDigest": outcome_digest,
+                                "receiptPhysicalEpoch": deps.physical_epoch,
+                                "createRequestId": spec.create_request_id,
+                                "incarnationId": spec.incarnation_id,
+                                "sandboxId": spec.sandbox_id,
+                            })),
+                        },
+                        returns: AttemptReturns::default(),
+                        residue: attempt_residue_from_failure(settled_residue),
+                        proof: Some(AttemptProof::StorageEvidence(storage_evidence)),
+                    };
+                }
+            }
             let detail = json!({
                 "failureCode": "effect_failed",
                 "storageEvidence": StorageEvidence::NotTouched,
@@ -1165,6 +1251,8 @@ async fn run_sandbox_start_inner(
             );
         }
         DispositionKind::EpochFault { reason } => {
+            deps.trigger_epoch_fence(crate::epoch_coordinator::EpochFault::TerminalSession)
+                .await;
             deps.owner.invalidate_epoch(reason.clone());
             return AttemptWorkResult::simple(
                 ExecutorOutcome::Unknown {
@@ -1301,7 +1389,11 @@ async fn run_sandbox_start_inner(
             };
         }
         deps.owner
-            .set_sandbox_create_request(spec.sandbox_id.clone(), spec.create_request_id.clone())
+            .set_sandbox_create_request(
+                spec.sandbox_id.clone(),
+                spec.create_request_id.clone(),
+                &grant.ctx,
+            )
             .await;
         (Some(native_id), sandbox_name)
     } else {
@@ -1753,7 +1845,7 @@ async fn issue_sandbox_create(
         | Ok(LocalPrepResult::CredsFailed {
             unsubmitted_release_failed: false,
         }) => {
-            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage).await;
+            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx).await;
         }
         Ok(LocalPrepResult::CredsFailed {
             unsubmitted_release_failed: true,
@@ -1771,7 +1863,7 @@ async fn issue_sandbox_create(
             };
         }
         Ok(LocalPrepResult::AbortedAfterAttach { unwind_ok: true }) => {
-            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage).await;
+            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx).await;
         }
         Ok(LocalPrepResult::AbortedAfterAttach { unwind_ok: false }) => {
             cleanup_facts.storage_attached = true;
@@ -1815,7 +1907,7 @@ async fn issue_sandbox_create(
                 )
                 .await;
                 if unwound {
-                    return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage)
+                    return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx)
                         .await;
                 }
                 return IssueResult::PartialWork {
@@ -1848,7 +1940,7 @@ async fn issue_sandbox_create(
         )
         .await;
         if unwound {
-            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage).await;
+            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx).await;
         }
         return IssueResult::PartialWork {
             cause: "sandbox_create_aborted_before_gateway".to_owned(),
@@ -1881,7 +1973,7 @@ async fn issue_sandbox_create(
                 )
                 .await;
                 if unwound {
-                    return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage)
+                    return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx)
                         .await;
                 }
                 return IssueResult::PartialWork {
@@ -1906,7 +1998,7 @@ async fn issue_sandbox_create(
         )
         .await;
         if unwound {
-            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage).await;
+            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx).await;
         }
         return IssueResult::PartialWork {
             cause: "sandbox_create_aborted_before_gateway".to_owned(),
@@ -1942,7 +2034,7 @@ async fn issue_sandbox_create(
         )
         .await;
         if unwound {
-            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage).await;
+            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx).await;
         }
         return IssueResult::PartialWork {
             cause: "sandbox Create original address conflicts".to_owned(),
@@ -2049,7 +2141,7 @@ async fn issue_sandbox_create(
             .await;
             match stopped {
                 PhysicalStopStep::Deleted { .. } => {
-                    classify_pre_dispatch_storage_failure(deps, handle, &name, &storage).await
+                    classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx).await
                 }
                 PhysicalStopStep::Pending {
                     shared_host_dead: true,
@@ -2083,11 +2175,21 @@ async fn classify_pre_dispatch_storage_failure<T>(
     handle: &AttemptHandle,
     sandbox_name: &str,
     storage: &StorageAttachmentRequest,
+    ctx: &ExecCtx,
 ) -> IssueResult<T> {
-    let has_no_live = !deps
+    let has_no_live = match deps
         .owner
-        .has_live_sandbox_named(sandbox_name.to_owned())
-        .await;
+        .has_live_sandbox_named(sandbox_name.to_owned(), ctx)
+        .await
+    {
+        Ok(live) => !live,
+        Err(_) => {
+            return IssueResult::Uncertain {
+                what: "sandbox create failure classification aborted".to_owned(),
+                inspection: "required".to_owned(),
+            };
+        }
+    };
     let volumes = deps.persistent_volumes.clone();
     let storage_clone = storage.clone();
     match handle
@@ -2523,15 +2625,38 @@ async fn run_sandbox_stop_inner(
         incarnation_id: spec.incarnation_id.clone(),
     };
 
-    // AS-13 / O3 / W8: Check settled Stop receipt replay FIRST — even if Epoch is invalidated,
-    // an already-established durable ExactStop proof must still report Absent.
+    // AS-13 / O3 / W8 / T22: Check settled Stop receipt replay FIRST — even if Epoch is
+    // invalidated (`abort_on_epoch = false`), an already-established durable ExactStop proof
+    // must still report Absent. If the readback job is queued behind a saturated blocking pool
+    // and T22 cancels before it starts, `run_blocking_cancellable` aborts immediately (Class E).
     let receipts_for_read = deps.receipts.clone();
     let stop_key_for_read = stop_key.clone();
-    let initial_readback = handle
-        .run_blocking("sandbox-stop-readback", move || {
-            GuardedMutation::readback(&receipts_for_read, &stop_key_for_read)
-        })
-        .await;
+    let initial_readback = match handle
+        .run_blocking_cancellable(
+            &grant.ctx,
+            "sandbox-stop-readback",
+            false,
+            move || GuardedMutation::readback(&receipts_for_read, &stop_key_for_read),
+        )
+        .await
+    {
+        Ok(res) => Ok(res),
+        Err(crate::attempt_runtime::BlockingError::Aborted(abort)) => {
+            return AttemptWorkResult {
+                outcome: abort_outcome(false, true, abort, true),
+                returns: AttemptReturns {
+                    sandbox_id: loans.sandbox_id.take(),
+                    carrier: loans.carrier.take(),
+                    bridge: loans.bridge.take(),
+                    late_native_id: None,
+                    cleanup_facts: None,
+                },
+                residue: AttemptResidue::Unknown,
+                proof: None,
+            };
+        }
+        Err(crate::attempt_runtime::BlockingError::Failed(err)) => Err(err),
+    };
     let initial_state = match initial_readback {
         Ok(Ok(ReadbackEvidence::Settled(SettledReceiptEvidence::StopDeleted {
             storage_ref,
@@ -2780,6 +2905,8 @@ async fn run_sandbox_stop_inner(
             }
         }
         DispositionKind::EpochFault { reason } => {
+            deps.trigger_epoch_fence(crate::epoch_coordinator::EpochFault::DeleteOutcomeUncertain)
+                .await;
             deps.owner.invalidate_epoch(reason.clone());
             AttemptWorkResult {
                 outcome: ExecutorOutcome::Unknown {
@@ -2851,30 +2978,174 @@ async fn issue_sandbox_stop(
         let sbx_id = spec.sandbox_id.clone();
         let sref = spec.storage.storage_ref.clone();
         let sgen = spec.storage.attachment_generation;
-        let unmaterialized = handle
+        let settled_evidence = handle
             .run_blocking("sandbox-stop-check-unmaterialized", move || {
-                receipts_c.is_settled_unmaterialized_create(
+                receipts_c.settled_unmaterialized_create_evidence(
                     &create_id, &epoch, &lease_id, &sbx_id, &sref, sgen,
                 )
             })
             .await
-            .unwrap_or(false);
-        if unmaterialized {
-            return build_exact_stop_issue_result(
-                deps,
-                spec,
-                &spec.storage.storage_ref,
-                &spec.storage.scope_digest,
-                spec.storage.attachment_generation,
-                None,
-            );
+            .ok()
+            .flatten();
+        match settled_evidence {
+            Some(StorageEvidence::NotTouched | StorageEvidence::PriorAvailable) => {
+                return build_exact_stop_issue_result(
+                    deps,
+                    spec,
+                    &spec.storage.storage_ref,
+                    &spec.storage.scope_digest,
+                    spec.storage.attachment_generation,
+                    None,
+                );
+            }
+            Some(StorageEvidence::DetachedAvailable) => {
+                // R6: a rejected Create that touched storage/Gateway requires historical re-proof
+                // (Docker ingress closed, Gateway absence scope, Docker census, detached writer).
+                // Conflicting or unavailable re-proof fences the Epoch rather than proving absence.
+                let reprove: Result<(), &'static str> = async {
+                    ctx.check()
+                        .map_err(|_| "original Sandbox stop re-proof allowance ended")?;
+                    let ingress = deps
+                        .docker_ingress
+                        .as_ref()
+                        .ok_or("Docker admission unavailable")?
+                        .clone();
+                    let name_c = locator.to_owned();
+                    let admitted = handle
+                        .run_blocking("sandbox-stop-reprove-ingress", move || {
+                            ingress.closed_mutations(&name_c)
+                        })
+                        .await
+                        .map_err(|_| "sandbox stop re-proof ingress panicked")??
+                        .ok_or("original Docker mutations remain unproved")?;
+                    if !admitted.is_empty() {
+                        return Err("rejected Create has retained Docker mutations");
+                    }
+                    #[cfg(not(test))]
+                    if deps.source_projection.is_none() {
+                        return Err("Sandbox source projections unavailable");
+                    }
+                    #[cfg(test)]
+                    if deps.source_projection.is_none() && deps.fixture_stop_cgroup_root.is_none() {
+                        return Err("Sandbox source projections unavailable");
+                    }
+                    if let Some(sources) = deps.source_projection.clone() {
+                        let name_c = locator.to_owned();
+                        let run_root = deps.run_root.clone();
+                        handle
+                            .run_blocking("sandbox-stop-reprove-sources", move || {
+                                sources.require_absent(&name_c)?;
+                                sources.require_carrier_absent(&run_root, &name_c)
+                            })
+                            .await
+                            .map_err(|_| "sandbox stop re-proof source check panicked")??;
+                    }
+                    ctx.check()
+                        .map_err(|_| "original Sandbox stop re-proof allowance ended")?;
+                    let scope = ProviderScope {
+                        gateway: deps.client.endpoint(),
+                        workspace: openshell_address::GATEWAY_WORKSPACE,
+                        host_epoch: &deps.physical_epoch,
+                    };
+                    let mut rows = [IncarnationRow {
+                        scope,
+                        incarnation: &spec.incarnation_id,
+                        mapping_version: 1,
+                        create_intent: &spec.create_request_id,
+                        native_id: None,
+                        attachment_generation: spec.storage.attachment_generation,
+                        stopped: true,
+                    }];
+                    let address = BoundAddress::from_rows(scope, &mut rows, &spec.incarnation_id)
+                        .map_err(|_| "rejected Create stop address conflicts")?;
+                    let observed = ctx
+                        .run_cancellable(deps.client.observe_create_rejection_scope(&address))
+                        .await
+                        .map_err(|_| "original Sandbox stop re-proof allowance ended")??;
+                    if observed.is_some() {
+                        return Err("rejected Create is present in Gateway inventory");
+                    }
+                    ctx.run_cancellable(async {
+                        StopContainers::observe(
+                            &deps.docker_socket,
+                            locator,
+                            None,
+                            admitted,
+                            #[cfg(test)]
+                            deps.fixture_stop_cgroup_root.as_deref(),
+                        )
+                        .await?
+                        .prove_absent()
+                        .await
+                    })
+                    .await
+                    .map_err(|_| "original Sandbox stop re-proof allowance ended")??;
+                    ctx.check()
+                        .map_err(|_| "original Sandbox stop re-proof allowance ended")?;
+                    let volumes = deps.persistent_volumes.clone();
+                    let name_c = locator.to_owned();
+                    let storage_c = storage_req.clone();
+                    handle
+                        .run_blocking("sandbox-stop-reprove-writer", move || {
+                            volumes.require_stopped_writer_detached(&name_c, &storage_c)
+                        })
+                        .await
+                        .map_err(|_| "sandbox stop re-proof volume check panicked")??;
+                    Ok(())
+                }
+                .await;
+                return match reprove {
+                    Ok(()) => build_exact_stop_issue_result(
+                        deps,
+                        spec,
+                        &spec.storage.storage_ref,
+                        &spec.storage.scope_digest,
+                        spec.storage.attachment_generation,
+                        None,
+                    ),
+                    Err(reason) => {
+                        if let Err(abort) = ctx.check() {
+                            return IssueResult::Uncertain {
+                                what: match abort {
+                                    ExecAbortReason::Cancelled => "sandbox_stop_cancelled",
+                                    ExecAbortReason::DeadlineExceeded => {
+                                        "sandbox_stop_pending_deadline"
+                                    }
+                                    ExecAbortReason::EpochFailed => "sandbox_stop_epoch_fault",
+                                }
+                                .to_owned(),
+                                inspection: "epoch_replacement_required".to_owned(),
+                            };
+                        }
+                        eprintln!("nanohost rejected Create stop re-proof fenced: {reason}");
+                        IssueResult::EpochFault {
+                            reason: "sandbox_stop_epoch_fault".to_owned(),
+                        }
+                    }
+                };
+            }
+            _ => {}
         }
     }
 
-    let providers = deps
+    let providers = match deps
         .owner
-        .static_provider_bindings(spec.sandbox_id.clone())
-        .await;
+        .static_provider_bindings(spec.sandbox_id.clone(), ctx)
+        .await
+    {
+        Ok(providers) => providers,
+        Err(abort) => {
+            return IssueResult::Uncertain {
+                what: match abort {
+                    ExecAbortReason::Cancelled => "sandbox_stop_cancelled",
+                    ExecAbortReason::DeadlineExceeded => "sandbox_stop_pending_deadline",
+                    ExecAbortReason::EpochFailed => "sandbox_stop_epoch_fault",
+                }
+                .to_owned(),
+                inspection: "epoch_replacement_required".to_owned(),
+            };
+        }
+    };
 
     loop {
         if let Err(abort) = ctx.check() {
@@ -2904,14 +3175,14 @@ async fn issue_sandbox_stop(
             PhysicalStopStep::Deleted { resource_summary } => {
                 if let Some(monitor) = deps
                     .owner
-                    .take_standing_bootstrap(spec.sandbox_id.clone())
+                    .take_standing_bootstrap(spec.sandbox_id.clone(), ctx)
                     .await
                 {
                     monitor.discard_after_sandbox_deletion();
                 }
                 if !providers.is_empty() {
                     deps.owner
-                        .clear_static_providers(spec.sandbox_id.clone())
+                        .clear_static_providers(spec.sandbox_id.clone(), ctx)
                         .await;
                 }
                 return build_exact_stop_issue_result(
@@ -3046,6 +3317,7 @@ mod tests {
             route_projection: OuterRouteProjection::new(),
             receipts: SharedReceiptStore::new(store),
             owner,
+            epoch_fence: None,
             startup_context: SpanContext::empty_context(),
             fixture_stop_cgroup_root: None,
             fixture_storage_layout: None,

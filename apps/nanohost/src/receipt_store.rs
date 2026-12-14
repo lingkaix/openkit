@@ -1025,6 +1025,43 @@ impl ReceiptStore {
         self.lookup(key)
     }
 
+    /// Returns the settled `StorageEvidence` when the exact original Create request durably
+    /// settled as a definite pre-materialization failure (`NotTouched`, `PriorAvailable`, or
+    /// `DetachedAvailable`) in this physical Epoch.
+    pub(crate) fn settled_unmaterialized_create_evidence(
+        &self,
+        request_id: &str,
+        origin_physical_epoch: &str,
+        lease_id: &str,
+        sandbox_id: &str,
+        storage_ref: &str,
+        attachment_generation: u64,
+    ) -> Option<StorageEvidence> {
+        match self.lookup_receipt(request_id) {
+            ("settled", Some(record))
+                if record.operation == "sandbox.create"
+                    && record.origin_physical_epoch == origin_physical_epoch
+                    && record.origin_physical_epoch == self.identity.current_physical_epoch
+                    && record.attempt_id == lease_id
+                    && record.sandbox_id == sandbox_id
+                    && record.storage_ref == storage_ref
+                    && record.attachment_generation == attachment_generation =>
+            {
+                match record.outcome {
+                    Some(CreateOutcome::EffectFailed {
+                        storage_evidence:
+                            ev @ (StorageEvidence::NotTouched
+                            | StorageEvidence::PriorAvailable
+                            | StorageEvidence::DetachedAvailable),
+                        ..
+                    }) => Some(ev),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Returns true when the exact original Create request durably settled as a definite
     /// pre-materialization failure (`NotTouched`, `PriorAvailable`, or `DetachedAvailable`)
     /// in this physical Epoch, so `sandbox.release` can prove absence without an admitted slot.
@@ -1037,27 +1074,15 @@ impl ReceiptStore {
         storage_ref: &str,
         attachment_generation: u64,
     ) -> bool {
-        match self.lookup_receipt(request_id) {
-            ("settled", Some(record)) => {
-                record.operation == "sandbox.create"
-                    && record.origin_physical_epoch == origin_physical_epoch
-                    && record.origin_physical_epoch == self.identity.current_physical_epoch
-                    && record.attempt_id == lease_id
-                    && record.sandbox_id == sandbox_id
-                    && record.storage_ref == storage_ref
-                    && record.attachment_generation == attachment_generation
-                    && matches!(
-                        record.outcome,
-                        Some(CreateOutcome::EffectFailed {
-                            storage_evidence: StorageEvidence::NotTouched
-                                | StorageEvidence::PriorAvailable
-                                | StorageEvidence::DetachedAvailable,
-                            ..
-                        })
-                    )
-            }
-            _ => false,
-        }
+        self.settled_unmaterialized_create_evidence(
+            request_id,
+            origin_physical_epoch,
+            lease_id,
+            sandbox_id,
+            storage_ref,
+            attachment_generation,
+        )
+        .is_some()
     }
 
     fn lookup(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
@@ -1896,6 +1921,30 @@ impl SharedReceiptStore {
             })
             .map(|candidate| candidate.id.clone())
             .collect())
+    }
+
+    /// Returns the settled `StorageEvidence` when a Create request settled as an unmaterialized
+    /// pre-dispatch failure in this Epoch (`NotTouched`, `PriorAvailable`, or `DetachedAvailable`).
+    pub(crate) fn settled_unmaterialized_create_evidence(
+        &self,
+        request_id: &str,
+        origin_physical_epoch: &str,
+        lease_id: &str,
+        sandbox_id: &str,
+        storage_ref: &str,
+        attachment_generation: u64,
+    ) -> Option<StorageEvidence> {
+        let Ok(store) = self.inner.lock() else {
+            return None;
+        };
+        store.settled_unmaterialized_create_evidence(
+            request_id,
+            origin_physical_epoch,
+            lease_id,
+            sandbox_id,
+            storage_ref,
+            attachment_generation,
+        )
     }
 
     /// Checks whether a Create request settled as an unmaterialized pre-dispatch failure.

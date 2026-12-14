@@ -15,8 +15,8 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::{Semaphore, mpsc};
 
@@ -379,6 +379,15 @@ pub(crate) struct AttemptHandle {
     runtime: AttemptRuntime,
 }
 
+/// Outcome error from `AttemptHandle::run_blocking_cancellable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BlockingError {
+    /// Context aborted before the queued blocking job started (not a started child; D3).
+    Aborted(crate::exec_ctx::ExecAbortReason),
+    /// Blocking child failed to register, panicked, or dropped without result.
+    Failed(String),
+}
+
 impl AttemptHandle {
     /// Returns the exact attempt key for this worker.
     pub(crate) fn key(&self) -> &AttemptKey {
@@ -442,6 +451,137 @@ impl AttemptHandle {
         }
     }
 
+    /// Runs blocking work on Tokio's blocking pool with pre-start cancellation awareness (D3 / Class E).
+    ///
+    /// A job that is queued behind a saturated blocking pool and has not yet started is not a
+    /// started child: if `ctx` cancels before execution begins, the job is atomically marked
+    /// cancelled, its ticket is released, and `Err(BlockingError::Aborted)` returns immediately.
+    /// Once execution begins, the child MUST finish and join before `AttemptExited` fires (D3).
+    pub(crate) async fn run_blocking_cancellable<T, F>(
+        &self,
+        ctx: &crate::exec_ctx::ExecCtx,
+        label: impl Into<String>,
+        abort_on_epoch: bool,
+        f: F,
+    ) -> Result<T, BlockingError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        const QUEUED: u8 = 0;
+        const STARTED: u8 = 1;
+        const CANCELLED: u8 = 2;
+
+        if let Err(abort) = ctx.check()
+            && (abort_on_epoch
+                || !matches!(abort, crate::exec_ctx::ExecAbortReason::EpochFailed))
+        {
+            return Err(BlockingError::Aborted(abort));
+        }
+
+        let label = label.into();
+        let ticket = self
+            .register_child(ChildResource::Thread {
+                label: label.clone(),
+            })
+            .ok_or_else(|| {
+                BlockingError::Failed(format!("attempt {:?} is not active", self.key.attempt_id))
+            })?;
+        let ticket_slot = Arc::new(Mutex::new(Some(ticket)));
+        let ticket_slot_worker = Arc::clone(&ticket_slot);
+        let state = Arc::new(AtomicU8::new(QUEUED));
+        let state_worker = Arc::clone(&state);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<T, ()>>();
+
+        let _ = tokio::task::spawn_blocking(move || {
+            if state_worker
+                .compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let ticket = ticket_slot_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            match outcome {
+                Ok(value) => {
+                    if let Some(ticket) = ticket {
+                        let _ = ticket.mark_joined(true, None);
+                    }
+                    let _ = done_tx.send(Ok(value));
+                }
+                Err(_panic) => {
+                    // Drop ticket without `mark_joined`: signals off-loop reaper (D3).
+                    drop(ticket);
+                    let _ = done_tx.send(Err(()));
+                }
+            }
+        });
+
+        let wait_started = |rx: tokio::sync::oneshot::Receiver<Result<T, ()>>,
+                            label: String| async move {
+            match rx.await {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(())) => Err(BlockingError::Failed(format!(
+                    "attempt blocking child '{label}' panicked"
+                ))),
+                Err(_) => Err(BlockingError::Failed(format!(
+                    "attempt blocking child '{label}' channel dropped"
+                ))),
+            }
+        };
+
+        if !abort_on_epoch
+            && matches!(ctx.check(), Err(crate::exec_ctx::ExecAbortReason::EpochFailed))
+        {
+            return wait_started(done_rx, label).await;
+        }
+
+        let mut done_rx = done_rx;
+        let aborted = tokio::select! {
+            biased;
+            res = &mut done_rx => {
+                return match res {
+                    Ok(Ok(value)) => Ok(value),
+                    Ok(Err(())) => Err(BlockingError::Failed(format!(
+                        "attempt blocking child '{label}' panicked"
+                    ))),
+                    Err(_) => Err(BlockingError::Failed(format!(
+                        "attempt blocking child '{label}' channel dropped"
+                    ))),
+                };
+            }
+            reason = ctx.wait_until_aborted() => reason,
+        };
+
+        if !abort_on_epoch
+            && matches!(aborted, crate::exec_ctx::ExecAbortReason::EpochFailed)
+        {
+            return wait_started(done_rx, label).await;
+        }
+
+        if state
+            .compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            // Proved never started: release ticket immediately so AttemptExited does not wait
+            // behind a saturated blocking pool (Class E / D3).
+            if let Some(ticket) = ticket_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                let _ = ticket.mark_joined(true, None);
+            }
+            return Err(BlockingError::Aborted(aborted));
+        }
+
+        // Already started on a blocking thread: D3 requires waiting for the child to join.
+        wait_started(done_rx, label).await
+    }
+
     /// Adopts a standing service under this incarnation and spawns its long-lived async task
     /// inside `attempt_runtime` so it survives `AttemptExited` and keeps `SC2 == 0` (Delta 1 D3).
     pub(crate) fn spawn_standing_service<F>(
@@ -472,14 +612,47 @@ where
     tokio::spawn(fut)
 }
 
-/// Spawns an Epoch-level off-loop blocking job outside an attempt (for example readiness census
-/// mount observation or Epoch teardown) from the single `attempt_runtime` spawner boundary (`SC2 == 0`).
-pub(crate) fn spawn_epoch_blocking<T, F>(_label: &'static str, f: F) -> tokio::task::JoinHandle<T>
+/// Spawns an Epoch-level off-loop blocking job outside an attempt (for example readiness
+/// receipt identity, readiness mount observation, live inspection, or receipt retirement)
+/// on a dedicated Epoch blocking lane isolated from Tokio's attempt blocking pool (`SC2 == 0`,
+/// Class E / D3).
+pub(crate) fn spawn_epoch_blocking<T, F>(
+    _label: &'static str,
+    f: F,
+) -> tokio::sync::oneshot::Receiver<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
+    static EPOCH_BLOCKING_TX: OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>> =
+        OnceLock::new();
+    let tx = EPOCH_BLOCKING_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let rx = Arc::new(Mutex::new(rx));
+        for idx in 0..2 {
+            let rx_worker = Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("nanohost-epoch-blocking-{idx}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = rx_worker
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.recv()
+                    };
+                    let Ok(job) = job else {
+                        break;
+                    };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                });
+        }
+        tx
+    });
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let _ = tx.send(Box::new(move || {
+        let _ = done_tx.send(f());
+    }));
+    done_rx
 }
 
 /// Spawns a named OS thread for Epoch member supervision or detached fence teardown from the
@@ -501,10 +674,39 @@ struct AttemptRuntimeInner {
     reaper_tx: mpsc::UnboundedSender<ReapSignal>,
     exec_lanes: Arc<Semaphore>,
     cleanup_lanes: Arc<Semaphore>,
+    /// Dedicated OS worker channel for isolated cleanup and child reaping, independent of
+    /// Tokio's blocking pool so saturated blocking workers never delay cleanup/join (D3/W7).
+    cleanup_worker: OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
     closed: AtomicBool,
     active: Mutex<BTreeMap<AttemptKey, Arc<SharedAttemptEntry>>>,
     /// Standing services adopted under an incarnation (survive `AttemptExited`, Delta 1 D3).
     standing_services: Mutex<BTreeMap<String, Vec<StandingServiceRecord>>>,
+}
+
+fn dispatch_isolated_cleanup<T, F>(
+    worker: &OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+    f: F,
+) -> tokio::sync::oneshot::Receiver<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let tx = worker.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let _ = std::thread::Builder::new()
+            .name("nanohost-cleanup".to_owned())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            });
+        tx
+    });
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let _ = tx.send(Box::new(move || {
+        let _ = done_tx.send(f());
+    }));
+    done_rx
 }
 
 /// Single production spawner owning execution lanes, isolated cleanup lane, and exit guards (D3 / EP2).
@@ -528,6 +730,7 @@ impl AttemptRuntime {
             inner: Arc::new(AttemptRuntimeInner {
                 exec_lanes: Arc::new(Semaphore::new(config.exec_aggregate_lanes())),
                 cleanup_lanes: Arc::new(Semaphore::new(config.cleanup_lane_capacity())),
+                cleanup_worker: OnceLock::new(),
                 config,
                 done_tx,
                 reaper_tx,
@@ -546,7 +749,10 @@ impl AttemptRuntime {
         tokio::spawn(async move {
             while let Some(signal) = reaper_rx.recv().await {
                 if let Some(ChildResource::Process { pid, pgid }) = signal.child {
-                    let _ = tokio::task::spawn_blocking(move || kill_and_wait_pid(pid, pgid)).await;
+                    let _ = dispatch_isolated_cleanup(&runtime.inner.cleanup_worker, move || {
+                        kill_and_wait_pid(pid, pgid)
+                    })
+                    .await;
                 }
                 runtime.confirm_reaped_after_panic(&signal.key, signal.ticket_id);
             }
@@ -804,9 +1010,11 @@ impl AttemptRuntime {
                 let _ = runtime.reap(task_ticket);
                 return;
             };
-            let removed = tokio::task::spawn_blocking(move || stage.remove_now().is_ok())
-                .await
-                .unwrap_or(false);
+            let removed = dispatch_isolated_cleanup(&runtime.inner.cleanup_worker, move || {
+                stage.remove_now().is_ok()
+            })
+            .await
+            .unwrap_or(false);
             let _ = task_ticket.mark_joined(removed, None);
             runtime.prune_if_emitted(&key_clone);
         });
