@@ -27,6 +27,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import { readCoreImageAcquisitionRef } from '../storage/core-journal-native.js';
 import {
   type CoreWriteEntryObservation,
   observeCoreWriteEntry,
@@ -83,6 +84,7 @@ import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   encodeExecutionJournalValue,
   executionJournalProcessWitness,
+  readExecutionJournalInvocation,
   writeExecutionJournalIntent,
 } from './execution-journal.js';
 import type { ExecutionJournalIntent } from './execution-step-journal.js';
@@ -110,6 +112,7 @@ function observeEntries() {
 }
 
 import {
+  acquire,
   build,
   identity,
   imageDigest,
@@ -1142,3 +1145,230 @@ it('RB20 WB3 a missing Sync option cannot erase the Native handoff for an admitt
   expect(f.receipt()).toBeNull();
   expect(f.object(objectId)?.want).not.toBe('forget');
 });
+
+it('RB02 WB1 storage withdrawal at mark zero cancels just like image withdrawal', async () => {
+  const f = await host();
+  await f.exchange.admitStorageObject(inspection);
+  expect(f.object(objectId)).toMatchObject({ want: 'run', contactLevel: 0 });
+  await f.exchange.withdrawStorageObject(objectId, targetId);
+  expect(f.object(objectId)).toMatchObject({ want: 'forget', settledAt: expect.any(String) });
+});
+
+it('RB03 WB2 a mark-zero sibling cannot cancel an exposed Sandbox idle-delete step', async () => {
+  const f = await open();
+  const deleteRequestId = 'a'.repeat(64);
+  const attemptId = 'attempt_01950000-0000-7000-8000-000000000301';
+  const spec = { ...makeSandboxSpec(sandbox, deleteRequestId), attemptId, leaseId: attemptId };
+  await openReceiverIdleDelete(f.core, targetId, spec);
+  await f.exchange.upsertDesiredObject(targetId, {
+    kind: 'sandbox',
+    id: sandbox,
+    want: 'absent',
+    spec,
+  });
+  await f.sync(1, 0);
+  expect(f.object(sandbox)?.contactLevel).toBe(1);
+  const original = () =>
+    readExecutionJournalInvocation(f.core, {
+      execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${deleteRequestId}` },
+      stepId: `effect:${deleteRequestId}`,
+    }).state;
+  expect(original()).toBe('intent');
+  const sibling = allocateEntityId('sbxi');
+  const claimed = await observe(
+    f.exchange.admitSandboxObject({
+      spec: { ...makeSandboxSpec(sibling, deleteRequestId), createRequestId: '3'.repeat(64) },
+    })
+  );
+  if (claimed.ok) {
+    expect(f.object(sibling)?.contactLevel).toBe(0);
+    await observe(f.exchange.advanceDesiredWant(targetId, sibling, 'absent'));
+  }
+  expect(original()).toBe('intent');
+});
+
+it('RB06 WB4 caller metadata cannot exempt a real Turn allocation from journal duty', async () => {
+  const { f, spec, sandboxId, step } = await allocationRequest();
+  const result = await observe(
+    f.exchange.upsertDesiredObject(
+      targetId,
+      { id: sandboxId, kind: 'sandbox', want: 'run', spec },
+      { originalExecutionRef: { executionId: 'other', stepId: 'unrelated' } }
+    )
+  );
+  if (!result.ok) {
+    expect(f.object(sandboxId)).toBeNull();
+    return;
+  }
+  expect(f.object(sandboxId)?.want).toBe('run');
+  expect(step()).toEqual({ phase: 'open', state: 'intent' });
+});
+
+it('RB14 WB1 WB6 exact stop after a locked creation failure still satisfies a late Delete', async () => {
+  const f = await open();
+  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  const { revision } = await f.exchange.admitSandboxObject({ spec });
+  const first = await f.sync(1, revision, {
+    id: sandbox,
+    kind: 'sandbox',
+    phase: 'failed',
+    cause: 'create_failed',
+    residue: 'present',
+    attempt: 1,
+  });
+  expect(f.object(sandbox)?.lastStatus?.phase).toBe('failed');
+  await f.sync(2, first.revision, {
+    id: sandbox,
+    kind: 'sandbox',
+    phase: 'absent',
+    proof: {
+      kind: 'exact_stop',
+      incarnationId: sandbox,
+      sandboxId: sandbox,
+      originPhysicalEpoch: physicalEpoch,
+      observingPhysicalEpoch: physicalEpoch,
+      writerObservation: {},
+    },
+  });
+  expect(f.object(sandbox)?.want).toBe('forget');
+  const late = await observe(
+    f.exchange.stopSandboxObject({
+      incarnationId: sandbox,
+      sandboxId: sandbox,
+      deleteRequestId: spec.deleteRequestId,
+      originPhysicalEpoch: physicalEpoch,
+    })
+  );
+  expect(late).toMatchObject({ ok: true, value: { state: 'deleted', proofKind: 'exact' } });
+});
+
+it('RB15 WB4 mismatched Sandbox delete occurrence may not withdraw a live Sandbox', async () => {
+  const f = await open();
+  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  await f.exchange.admitSandboxObject({ spec });
+  await f.sync(1, 0);
+  const before = f.object(sandbox);
+  expect(before).toMatchObject({ want: 'run', contactLevel: 1 });
+  const wrongSpec = { ...spec, deleteRequestId: '9'.repeat(64) };
+  await observe(
+    f.exchange.withdrawSandboxObject({
+      incarnationId: sandbox,
+      spec: wrongSpec,
+      sandboxId: sandbox,
+      deleteRequestId: wrongSpec.deleteRequestId,
+      originPhysicalEpoch: physicalEpoch,
+    })
+  );
+  expect.soft(f.object(sandbox)?.want).toBe('run');
+  expect(f.object(sandbox)).toEqual(before);
+});
+
+it('RB31 WB1 image-abandon cannot settle an exposed acquisition on local withdrawal alone', async () => {
+  const f = await open();
+  const a = await acquire(f);
+  await a.send();
+  await f.sync(1, 0);
+  expect(f.object(objectId)?.contactLevel).toBe(1);
+  expect(a.steps()).toMatchObject([{ state: 'intent' }]);
+  const ref = readCoreImageAcquisitionRef(f.core, objectId)!;
+  await observe(
+    publishCoreJournal(
+      f.core,
+      { kind: 'image-abandon', ref, accepted: false },
+      {
+        originalKey: {
+          kind: 'execution-step',
+          scope: ref.execution.executionId,
+          key: `${ref.execution.executionId}:${ref.stepId}:abandon`,
+        },
+      }
+    )
+  );
+  expect(f.object(objectId)?.settledAt).toBeNull();
+  expect(a.steps()).toMatchObject([{ state: 'intent' }]);
+});
+
+it.each(['early', 'same-time', 'fresh'] as const)(
+  'a key-only pump completes exactly once and only with matching Native evidence (%s)',
+  async (mode) => {
+    const f = await open();
+    await pending(f);
+    const client = getControlStoreWorkerClient();
+    const databaseKey = journal(f).database;
+    const trigger = (handoffKind: 'image-prepared' | 'sandbox-runtime', second: number) =>
+      client.reconciler.pumpNativeHandoffOutbox({
+        databaseKey,
+        targetId,
+        objectId,
+        handoffKind,
+        observedAt: new Date(Date.UTC(2026, 11, 14, 17, 0, second)).toISOString(),
+      });
+    const snapshot = () => ({
+      record: f.object(objectId),
+      row: f.core.sqlite
+        .prepare(
+          "SELECT * FROM host_native_handoff_outbox WHERE target_id=? AND object_id=? AND handoff_kind='image-prepared'"
+        )
+        .get(targetId, objectId),
+    });
+    const counters = growthCounters(f);
+    const initial = counters();
+    const before = snapshot();
+    expect(before.row).toMatchObject({ state: 'pending', completed_at: null });
+    if (mode !== 'fresh') {
+      await expect(
+        trigger('image-prepared', mode === 'same-time' ? 3 : 1),
+        'trigger 1'
+      ).resolves.toBeNull();
+    }
+    expect
+      .soft(counters())
+      .toMatchObject({ coreWrites: initial.coreWrites, receiptInserts: initial.receiptInserts });
+    expect(snapshot()).toEqual(before);
+    expect(f.receipt()).toBeNull();
+
+    await settlePreparedNanoHostImage(
+      f.core,
+      { state: 'ready', value: f.storage },
+      {
+        target: target(f),
+        settlement: {
+          ...identity,
+          operation: 'image.build',
+          requestId: objectId,
+          outcome: { kind: 'success', imageDigest },
+        },
+      }
+    );
+    const native = f.receipt();
+    expect(native).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+    expect(snapshot()).toEqual(before);
+    const written = counters();
+    await expect(trigger('sandbox-runtime', 2), 'trigger 2').resolves.toBeNull();
+    expect(snapshot()).toEqual(before);
+    expect
+      .soft(counters())
+      .toMatchObject({ coreWrites: written.coreWrites, receiptInserts: written.receiptInserts });
+    await trigger('image-prepared', 3);
+    const first = snapshot();
+    expect(first.row).toMatchObject({ state: 'completed', completed_at: expect.any(String) });
+    expect(first.record).toMatchObject({
+      want: 'forget',
+      settlementMeta: {
+        completedNativeHandoff: { handoffKind: 'image-prepared', originalKey: objectId },
+      },
+    });
+    expect(first.record?.settlementMeta?.pendingNativeHandoff).toBeUndefined();
+    const completedCounts = counters();
+    expect.soft(completedCounts.coreWrites).toBeGreaterThan(written.coreWrites);
+    expect.soft(completedCounts.receiptInserts).toBe(written.receiptInserts);
+    await trigger('image-prepared', 4);
+    expect(counters()).toMatchObject({
+      coreWrites: completedCounts.coreWrites,
+      receiptInserts: completedCounts.receiptInserts,
+    });
+    expect(snapshot()).toEqual(first);
+    expect(f.receipt()).toEqual(native);
+  },
+  15000
+);

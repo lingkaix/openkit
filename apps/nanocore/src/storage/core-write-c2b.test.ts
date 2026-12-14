@@ -138,9 +138,57 @@ const OTHER_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000088';
 const TEST_STORE = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
 const TEST_DIGEST = `sha256:${'a'.repeat(64)}`;
 
-describe('Lane C2b — W5 / A11 / D1-W11-5 exhaustive 39-op HOST_TENURE_PREDICATE_REGISTRY', () => {
+describe('Lane C2b — W5 / A11 / D1-W11-5 exhaustive 44-op HOST_TENURE_PREDICATE_REGISTRY', () => {
   it('registers every HostAuthorityWriteFamily explicitly and enforces current-ready vs original-record disciplines', () => {
-    expect(HOST_AUTHORITY_WRITE_FAMILIES.length).toBe(39);
+    // SUP-W1-FAMILIES-1214: 39 families at a6bb5c530 plus the five approved write paths.
+    const approved = [
+      'core-journal.containment-intent',
+      'core-journal.containment-stop-outcome',
+      'core-journal.host-desired-objects.admit-sandbox-allocation',
+      'core-journal.host-desired-objects.advance-want',
+      'core-journal.host-desired-objects.apply-sync',
+      'core-journal.host-desired-objects.upsert',
+      'core-journal.host-desired-objects.withdraw-core-sandbox-allocation',
+      'core-journal.idle-delete-result',
+      'core-journal.idle-delete-scope',
+      'core-journal.idle-intent',
+      'core-journal.idle-settle',
+      'core-journal.image-abandon',
+      'core-journal.image-intent',
+      'core-journal.image-result',
+      'core-journal.retirement-inspection-intent',
+      'core-journal.retirement-inspection-result',
+      'core-journal.retirement-inspection-scope',
+      'core-journal.sandbox-release-refusal',
+      'core-journal.sandbox-release-refusal-handoff',
+      'nanohost-epoch-kernel.transition',
+      'nanohost-owner.backend-session',
+      'nanohost-owner.backend-session-materialize',
+      'nanohost-owner.begin-retirement',
+      'nanohost-owner.cleanup-only-classification',
+      'nanohost-owner.harness-idle-sandbox',
+      'nanohost-owner.harness-lifecycle',
+      'nanohost-owner.harness-turn-lifecycle',
+      'nanohost-owner.prepared-image-result',
+      'nanohost-owner.recovery-classification',
+      'nanohost-owner.runtime-target',
+      'nanohost-owner.runtime-target.close',
+      'nanohost-owner.sandbox-release-refusal-detach',
+      'nanohost-owner.sandbox-release-refusal-drain',
+      'nanohost-owner.settle-invalidation',
+      'nanohost-owner.stage-invalidation',
+      'nanohost-owner.task-ingress-close',
+      'nanohost-owner.transport',
+      'nanohost-owner.undelivered-refusal-successor',
+      'nanohost-owner.worker-image',
+      'nanohost-owner.worker-storage-binding',
+      'nanohost-owner.worker-storage-purge',
+      'worker-control-final-status',
+      'worker-control-heartbeat',
+      'worker-control-record',
+    ];
+    expect([...HOST_AUTHORITY_WRITE_FAMILIES].sort()).toEqual(approved);
+    expect(Object.keys(HOST_TENURE_PREDICATE_REGISTRY).sort()).toEqual(approved);
     const expected: HostTenureBinding = {
       deploymentId: 'dep-1',
       identityId: 'host-1',
@@ -209,6 +257,30 @@ describe('Lane C2b — W5 / A11 / D1-W11-5 exhaustive 39-op HOST_TENURE_PREDICAT
         expect(
           predicate({ family, discipline, expected: null, current: null } as never)
         ).toMatchObject({ ok: false, code: 'target_not_ready' });
+      } else if (family === 'nanohost-owner.runtime-target.close') {
+        expect(discipline).toBe('original-connection-close');
+        const close = HOST_TENURE_PREDICATE_REGISTRY[family];
+        expect(
+          close({
+            family,
+            discipline: HOST_AUTHORITY_OPERATION_DISCIPLINE[family],
+            expected,
+            current: readyGen1,
+          })
+        ).toEqual({
+          ok: true,
+        });
+        expect(
+          close({
+            family,
+            discipline: HOST_AUTHORITY_OPERATION_DISCIPLINE[family],
+            expected,
+            current: readyGen2,
+          })
+        ).toMatchObject({
+          ok: false,
+          code: 'tenure_mismatch',
+        });
       } else if (discipline === 'current-ready-and-connection') {
         expect(predicate({ family, discipline, expected, current: readyGen1 } as never)).toEqual({
           ok: true,

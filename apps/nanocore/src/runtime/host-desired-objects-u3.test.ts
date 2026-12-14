@@ -2041,8 +2041,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       // S2: a mark-0 withdrawal in its own transaction goes straight to forget.
       expect(desiredAfter.objects.find((entry) => entry.id === requestId)?.want).toBe('forget');
 
-      // A4 second cut: once the Host has observed/contacted a published Run, `image-abandon(accepted:false)`
-      // must NEVER mark the step `cancelled` (definitely unsent) — it records `unknown` and still withdraws.
+      // RB31: withdrawal alone cannot settle an acquisition seen by the Host.
       const requestId2 = 'a5'.repeat(32);
       const executionId2 = 'exec-u3-a4-2';
       const stepId2 = 'step-u3-a4-2';
@@ -2132,8 +2131,10 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         execution: { owner: { kind: 'server' }, executionId: executionId2 },
         stepId: stepId2,
       });
-      expect(stepAfterObserved.state).toBe('unknown');
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, requestId2)?.want).toBe('absent');
+      expect(stepAfterObserved.state).toBe('intent');
+      const exposed = readNanoHostDesiredObject(coreDb.sqlite, targetId, requestId2);
+      expect(exposed?.contactLevel).toBeGreaterThanOrEqual(1);
+      expect(exposed).toMatchObject({ want: 'absent', settledAt: null });
 
       // A3: image-intent without imageReference is refused as a whole (0 intent, 0 desired row),
       // and admitImageObject never performs a second repair upsert when desiredCommitted is true.
