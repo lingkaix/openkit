@@ -1,10 +1,12 @@
 /**
- * JOIN R2: ENG-HOST-OFF-LOOP-1212. Follow the stock Native peer and image-switch
+ * JOIN R3: SUP-JOIN-R3-1213 and ENG-HOST-OFF-LOOP-1212. Follow the stock Native peer and image-switch
  * path from join-session-plan.test.ts. No simulated scheduler, writer or decision.
  * Pass-through seams: queueNanoHostHarnessOperation (publish entry),
  * acceptNanoHostHarnessCommand (actual resume), ControlStoreWorkerClient.journal
  * (AEP dispatch to Promise return), and public node:fs exports in the admission
  * isolate. Include ESM bindings via syncBuiltinESMExports. Never patch a Worker.
+ * Case 3 uses the live client's get/setFileStorageAdmission and the real
+ * aep-snapshot-record journal result plus the canonical file on disk.
  */
 import fs, { mkdtempSync, rmSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -31,13 +33,16 @@ import {
 } from '../test-support/native-task-admission.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { FileAdmissionError, FileStorageAdmission } from './artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import { openCoreDb } from './db.js';
-import baseline from './join-r2-main-sync-baseline.json' with { type: 'json' };
+import { workspaceDbPath } from './fs-layout.js';
+import baseline from './join-r3-main-sync-baseline.json' with { type: 'json' };
 import { applyMigrations } from './migrate.js';
+import { launchesRootAtDatabasePath } from './workspace-file-records.js';
 
 const workspaceId = DEMO_WORKSPACE_ID;
 const threadId = DEMO_THREAD_ID;
@@ -285,7 +290,8 @@ function productStack(trace: Error) {
 }
 
 // A decrease at one site cannot pay for an increase elsewhere. The baseline
-// comes from af061dca2. Line shifts and downstream call paths are diagnostic only.
+// comes from af061dca2 except for the two pinned file-admission.ts limits
+// measured on 204eb889d. Line shifts and downstream frames are diagnostic only.
 it('R2 class guard: no new or increased synchronous fs API and NanoCore caller file pairs during resumed JOIN', async () => {
   const observations: Observation[] = [];
   await resumedJoin(() => observeSyncFs(observations));
@@ -319,4 +325,103 @@ it('R2 class guard: no new or increased synchronous fs API and NanoCore caller f
       console.error(`${count} x ${key}\n${stack}`);
   }
   expect(increases, 'No new or increased Main sync API + first product file counts').toEqual([]);
+}, 60000);
+
+// Use the existing capacity source seam (database-owner-capacity.test.ts).
+// A separate injected device pool keeps the refusal local to this fixture.
+// Both arms have 64 MiB free; only the ordinary reserve changes.
+async function snapshotPublication(refusing: boolean) {
+  let observed: { policyRefused: boolean; confirmed: boolean; file: boolean } | undefined;
+  let joined = false;
+  let attempts = 0;
+  let rejection: unknown;
+  try {
+    await resumedJoin(() => {
+      const client = getControlStoreWorkerClient();
+      const journal = client.journal.bind(client);
+      const tap = vi.spyOn(client, 'journal').mockImplementation(async (...args) => {
+        const [database, input] = args;
+        if (input.kind !== 'aep-snapshot-record') return journal(...args);
+        attempts++;
+        if (typeof database === 'string') throw new Error('Missing snapshot Data Root.');
+        const root = database.dataRoot;
+        const dbPath = workspaceDbPath(root, input.workspaceId);
+        const previous = client.getFileStorageAdmission(root);
+        if (!previous) throw new Error('Missing initial Data Root file policy.');
+        const { scope, snapshotId } = input.environmentPackage;
+        const path = join(
+          launchesRootAtDatabasePath(dbPath),
+          scope.launchId,
+          'aep-snapshots',
+          `${snapshotId}.json`
+        );
+        const exists = () => fs.lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+        if (exists()) throw new Error('An existing file cannot prove new snapshot publication.');
+        const mib = 1024n * 1024n;
+        const policy = new FileStorageAdmission(
+          root,
+          () => (refusing ? 128n * mib : 0n),
+          () => 64n * mib
+        );
+        client.setFileStorageAdmission(root, policy);
+        try {
+          // Establish that the configured owner permits or refuses one ordinary
+          // staging byte before asking the real writer to publish this package.
+          let policyRefused = false;
+          try {
+            policy
+              .forPath(dbPath)
+              .reserve(
+                {
+                  stagingBytes: 1n,
+                  extractionBytes: 0n,
+                  derivativeBytes: 0n,
+                  publicationBytes: 0n,
+                },
+                'ordinary'
+              )
+              .release();
+          } catch (error) {
+            if (
+              !(error instanceof FileAdmissionError) ||
+              error.code !== 'storage_capacity_unavailable'
+            )
+              throw error;
+            policyRefused = true;
+          }
+          let confirmed = false;
+          try {
+            const reply = await journal(...args);
+            confirmed = true;
+            expect(JSON.parse(reply).snapshotId).toBe(snapshotId);
+            return reply;
+          } catch (error) {
+            rejection = error;
+            throw error;
+          } finally {
+            observed = { policyRefused, confirmed, file: exists() };
+          }
+        } finally {
+          client.setFileStorageAdmission(root, previous);
+        }
+      });
+      return () => tap.mockRestore();
+    });
+    joined = true;
+  } catch (error) {
+    // Only a rejected publication in the refusal arm is an expected failure.
+    if (!refusing || !observed) throw error;
+  }
+  expect(attempts).toBe(1);
+  if (refusing && !observed?.confirmed)
+    expect(rejection).toMatchObject({ code: 'no-space', commit: 'not-committed' });
+  return { joined, ...observed };
+}
+
+it('R3 capacity: a refused second AEP publication leaves no confirmation and no new file', async () => {
+  const normal = await snapshotPublication(false);
+  expect(normal).toEqual({ policyRefused: false, confirmed: true, file: true, joined: true });
+  const refused = await snapshotPublication(true);
+  console.info('R3 capacity', JSON.stringify({ normal, refused }));
+  expect(refused).toEqual({ policyRefused: true, confirmed: false, file: false, joined: false });
 }, 60000);

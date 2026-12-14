@@ -191,7 +191,7 @@
         "apps/nanocore/src/storage/task-terminal-wake.ts",
         "apps/nanocore/src/storage/turn-launch-records.ts",
         "apps/nanocore/src/storage/workspace-agent-bootstrap-codec.ts",
-        "apps/nanocore/src/storage/join-r2-main-sync-baseline.json"
+        "apps/nanocore/src/storage/join-r3-main-sync-baseline.json"
       ],
       "ports": [
         {
