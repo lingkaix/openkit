@@ -155,7 +155,7 @@ fn original() -> ReceiptKey {
     }
 }
 
-async fn prior_failure(tag: &str) -> Value {
+fn prior_receipt(tag: &str) -> FixtureRoot {
     let dir = root(tag);
     {
         let store = SharedReceiptStore::try_new(open(&dir.0, PRIOR)).unwrap();
@@ -170,6 +170,11 @@ async fn prior_failure(tag: &str) -> Value {
             )
             .unwrap();
     }
+    dir
+}
+
+async fn prior_failure(tag: &str) -> Value {
+    let dir = prior_receipt(tag);
     let (_host, mut s) = session(&dir.0);
     assert_eq!(
         s.shared_receipts.lookup_receipt(&"ab".repeat(32)).0,
@@ -461,4 +466,49 @@ async fn r1_h01_create_ack_keeps_other_incarnation_stop() {
         path.exists(),
         "a Create ACK retired another incarnation's Stop"
     );
+}
+
+#[tokio::test]
+async fn r1_h02_queued_prior_withdrawal_preserves_receipt() {
+    prior_withdrawal(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn r1_h02_expired_prior_withdrawal_preserves_receipt() {
+    prior_withdrawal(true).await;
+}
+
+async fn prior_withdrawal(expire: bool) {
+    let dir = prior_receipt("prior-queued");
+    let (_host, mut s) = session(&dir.0);
+    let mut old = sandbox(ID, Run);
+    old.spec["originPhysicalEpoch"] = json!(PRIOR);
+    let mut ahead = sandbox(OTHER, Run);
+    ahead.spec["originPhysicalEpoch"] = json!(PRIOR);
+    ahead.spec["storage"] = old.spec["storage"].clone();
+    send(&mut s, 1, vec![ahead.clone(), old.clone()]).await;
+    join(&mut s).await;
+    assert_eq!(status(&mut s, ID)["phase"], "queued");
+    let req = "ab".repeat(32);
+    assert_eq!(s.shared_receipts.lookup_receipt(&req).0, "settled");
+    if expire {
+        tokio::time::advance(Duration::from_secs(301)).await;
+        s.handle_tick(None, None).unwrap();
+        let failed = status(&mut s, ID);
+        assert_eq!(failed["phase"], "failed");
+        assert_eq!(failed["cause"], "deadline_exceeded_before_start");
+    }
+    old.want = Forget;
+    send(&mut s, 2, vec![ahead.clone(), old]).await;
+    s.shared_receipts.check_identity().unwrap();
+    let path = dir.0.join("receipts").join(format!("{req}.json"));
+    assert!(path.exists(), "prior receipt retired");
+    assert_eq!(status(&mut s, ID)["phase"], "unknown");
+    // T26 removes the object only on reconciled omission and keeps its receipt.
+    send(&mut s, 3, vec![ahead]).await;
+    let inventory = json!(s.control.snapshot_inventory(s.clock.now_ms()).unwrap());
+    assert!(inventory["objects"].as_array().unwrap().iter().all(|o| o["id"] != ID));
+    s.shared_receipts.check_identity().unwrap();
+    assert!(path.is_file());
+    assert_eq!(s.shared_receipts.lookup_receipt(&req).0, "settled");
 }
