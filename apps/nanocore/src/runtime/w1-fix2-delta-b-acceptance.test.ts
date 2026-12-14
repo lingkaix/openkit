@@ -361,46 +361,27 @@ it('DB07 B-P5 S8 a pending Core build is insufficient proof of Native completion
   );
   try {
     await expect(f.sync(1, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
+    expect(f.object(objectId)).toMatchObject({
+      want: 'run',
+      settlementMeta: {
+        pendingNativeHandoff: {
+          originalKey: objectId,
+          resultDigest: imageDigest,
+          handoffKind: 'image-prepared',
+        },
+      },
+    });
+    expect(f.receipt()).toBeNull();
+    const result = await observe(f.sync(2, admitted.revision, success({ digest: imageDigest })));
+    expect(f.receipt()).toBeNull();
+    expect.soft(result.ok).toBe(false);
+    expect(f.object(objectId)?.want).toBe('run');
   } finally {
     mutateAdmittedTestNanoHost(f.core, (db) => db.exec('DROP TRIGGER stop_image'));
   }
-  expect(f.object(objectId)).toMatchObject({
-    want: 'run',
-    settlementMeta: {
-      pendingNativeHandoff: {
-        originalKey: objectId,
-        resultDigest: imageDigest,
-        handoffKind: 'image-prepared',
-      },
-    },
-  });
-  expect(f.receipt()).toBeNull();
-  const result = await observe(
-    publishCoreJournal(
-      f.core,
-      {
-        kind: 'complete-native-handoff-outbox',
-        outbox: {
-          targetId,
-          objectId,
-          handoffKind: 'image-prepared',
-          originalKey: objectId,
-          resultDigest: imageDigest,
-          observedAt: new Date().toISOString(),
-        },
-      },
-      {
-        originalKey: {
-          kind: 'host-desired-object',
-          scope: targetId,
-          key: `complete-handoff:${objectId}:image-prepared`,
-        },
-      }
-    )
-  );
-  expect(f.receipt()).toBeNull();
-  expect.soft(result.ok).toBe(false);
-  expect(f.object(objectId)?.want).toBe('run');
+  await f.sync(3, admitted.revision, success({ digest: imageDigest }));
+  expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  expect(f.object(objectId)?.want).toBe('forget');
 });
 
 it('DB08 B-P5 a durable waiter receives the committed mark-zero cancellation without a Host report', async () => {
