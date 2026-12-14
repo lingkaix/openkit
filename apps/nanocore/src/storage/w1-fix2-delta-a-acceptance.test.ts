@@ -660,6 +660,14 @@ it('DA20 the receipt owner prunes acknowledged SQL writes after the replay windo
     WHERE command_name='core-write.receipt' AND request_id='expired-sql'`)
       .pluck()
       .get();
+  // The first subsequent owner transaction carries the pending ACK.
+  expect(
+    (
+      await client.write(f.database, [
+        { mode: 'run', sql: 'INSERT INTO prune_probe VALUES (1)', parameters: [] },
+      ])
+    ).disposition
+  ).toBe('committed');
   expect(typeof read()).toBe('string');
   // Simulate the end of the replay window before the regular receipt maintenance command.
   h.core.sqlite

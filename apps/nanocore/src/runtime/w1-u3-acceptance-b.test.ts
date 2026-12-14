@@ -792,3 +792,19 @@ it('RB30 WB5 loss of a committed withdrawal receipt does not prove non-commit', 
     await pending;
   }
 }, 20000);
+
+it('RB23 WB5 an existing Run under a different admission digest cannot prove a Turn allocation', async () => {
+  const { f, spec, sandboxId, step } = await allocationRequest();
+  const wire = journal(f).observePosts();
+  await f.exchange.upsertDesiredObject(
+    targetId,
+    { kind: 'sandbox', id: sandboxId, want: 'run', spec },
+    { stopMode: 'idle' }
+  );
+  expect(wire.posted(sandboxId)).toHaveLength(1);
+  const [original] = wire.posted(sandboxId);
+  expect(original!.command).toMatchObject({ input: { mutation: { kind: 'upsert' } } });
+  expect(step()).toMatchObject({ state: 'intent' });
+  const result = await observe(f.dispatch.admitSandboxAllocation!({ spec }));
+  expect(result.ok).toBe(false);
+});
