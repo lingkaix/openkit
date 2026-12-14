@@ -163,15 +163,6 @@ function moduleFiles(sources, units) {
         if (groupOf(file) !== 'root' && m[3] !== 'test_points') units.set(target, file);
       } else edges.push(target);
     }
-    // A literal include inherits the reachability of the file that contains it.
-    // A second edge from live code still makes the included file production code.
-    for (const m of masked.matchAll(/\binclude\s*!\s*\(/g)) {
-      const end = closing(masked, m.index + m[0].length - 1);
-      const path = source.slice(m.index, end).match(/"([^"]+\.rs)"/)?.[1];
-      if (!path) continue;
-      const target = posix.join(posix.dirname(file), path);
-      if (sources.has(target)) edges.push(target);
-    }
     children.set(file, edges);
   }
   for (const file of ['main.rs', 'lib.rs']) if (sources.has(file)) live.add(file);
@@ -658,95 +649,163 @@ for (const [rule, file, bad, good] of samples) {
 }
 for (const rule of ['MG1', 'MG2', 'MG3', 'MG4', 'SC3', 'SC4', 'SC6'])
   if (!rules.has(rule)) throw new Error(`no samples for ${rule}`);
-const graph = new Map(groups.map((g) => [g, new Set()]));
-const sources = new Map();
-walk(srcDir, sources);
-const units = new Map();
-const fixtures = moduleFiles(sources, units);
-const findings = [];
-for (const [file, source] of sources) {
-  if (!fixtures.has(file)) findings.push(...check(file, source, graph));
-}
-const fixtureInventory = {};
-for (const [file, owner] of units) {
-  if (!fixtures.has(file)) continue;
-  const code = mask(sources.get(file));
-  function issue(rule, i, message) {
-    findings.push({
-      rule,
-      file: `apps/nanohost/src/${file}`,
-      line: code.slice(0, i).split('\n').length,
-      scope: 'legacy-module',
-      message,
-    });
-  }
-  unitImports(owner, code, (i, msg) => issue('MG1', i, msg));
-  const fixture = file.endsWith('/fixtures.rs');
-  const methods = [];
-  for (const m of code.matchAll(/\bpub\s*\(\s*crate\s*\)\s*(?:async\s+)?(?:fn\s+(\w+))?/g)) {
-    if (!fixture || !m[1]) issue('MG2', m.index, 'test export outside a fixture function');
-    else methods.push(m[1]);
-  }
-  if (fixture) fixtureInventory[file] = methods.sort();
-}
-const fixtureCount = Object.values(fixtureInventory).flat().length;
-// Limit the initial migration to the public test functions present before S5.
-// Lower this ceiling when fixture functions leave the inventory.
-const fixtureLimit = 147;
-if (fixtureCount > fixtureLimit)
-  findings.push({
-    rule: 'MG2',
-    file: 'apps/nanohost/src',
-    line: 1,
-    scope: 'legacy-module',
-    message: `fixture inventory grew beyond ${fixtureLimit}`,
-  });
-
-// Count re-exported names and callable methods on re-exported types once.
-const facade = new Set(),
-  methods = new Set(),
-  coreEntries = new Set();
-for (const group of groups) {
-  const files =
-    group === 'root'
-      ? [...sources.keys()].filter((file) => groupOf(file) === 'root' && !fixtures.has(file))
-      : [`${group}/mod.rs`];
-  const mod = files.map((file) => production(sources.get(file) ?? '')).join('\n');
-  const types = new Set();
-  for (const statement of mod.matchAll(/\bpub\s*\(\s*crate\s*\)\s*use\s+[^;]+;/g)) {
-    for (const [name, path] of imports(statement[0])) {
-      const item = path.split('::').at(-1);
-      types.add(item);
-      facade.add(`${group}::${name}`);
+function inspectTree(sources) {
+  const graph = new Map(groups.map((g) => [g, new Set()]));
+  const units = new Map();
+  const fixtures = moduleFiles(sources, units);
+  const findings = [];
+  for (const [file, source] of sources) {
+    if (!fixtures.has(file)) {
+      findings.push(...check(file, source, graph));
+      continue;
+    }
+    for (const m of mask(source).matchAll(/\binclude\s*!\s*\(/g)) {
+      findings.push({
+        rule: 'MG1',
+        file: `apps/nanohost/src/${file}`,
+        line: source.slice(0, m.index).split('\n').length,
+        scope: 'legacy-module',
+        message: 'register test sources with mod instead of include!',
+      });
     }
   }
-  for (const [file, source] of sources) {
-    if (groupOf(file) !== group || fixtures.has(file)) continue;
-    const body = production(source);
-    if (group === 'exec_core')
-      for (const m of body.matchAll(/\bpub\s+(?:async\s+)?fn\s+(\w+)/g))
-        if (types.has(m[1])) coreEntries.add(`${group}::${m[1]}`);
-    for (const m of body.matchAll(/\bimpl(?:\s*<[^{};]*?>)?\s+(\w+)\b([^{};]*)\{/g)) {
-      if (!types.has(m[1]) || /\bfor\b/.test(m[2])) continue;
-      const start = m.index + m[0].length;
-      const implBody = body.slice(start, closing(body, start - 1));
-      for (const fn of implBody.matchAll(/\bpub\s+(?:(?:async|unsafe|const)\s+)*fn\s+(\w+)/g)) {
-        const entry = [group, m[1], fn[1]].join('::');
-        methods.add(entry);
-        if (group === 'exec_core') coreEntries.add(entry);
+  const fixtureInventory = {};
+  for (const [file, owner] of units) {
+    if (!fixtures.has(file)) continue;
+    const code = mask(sources.get(file));
+    function issue(rule, i, message) {
+      findings.push({
+        rule,
+        file: `apps/nanohost/src/${file}`,
+        line: code.slice(0, i).split('\n').length,
+        scope: 'legacy-module',
+        message,
+      });
+    }
+    unitImports(owner, code, (i, msg) => issue('MG1', i, msg));
+    const fixture = file.endsWith('/fixtures.rs');
+    const methods = [];
+    for (const m of code.matchAll(/\bpub\s*\(\s*crate\s*\)\s*(?:async\s+)?(?:fn\s+(\w+))?/g)) {
+      if (!fixture || !m[1]) issue('MG2', m.index, 'test export outside a fixture function');
+      else methods.push(m[1]);
+    }
+    if (fixture) fixtureInventory[file] = methods.sort();
+  }
+  const fixtureCount = Object.values(fixtureInventory).flat().length;
+  // Limit the initial migration to the public test functions present before S5.
+  // Lower this ceiling when fixture functions leave the inventory.
+  const fixtureLimit = 147;
+  if (fixtureCount > fixtureLimit)
+    findings.push({
+      rule: 'MG2',
+      file: 'apps/nanohost/src',
+      line: 1,
+      scope: 'legacy-module',
+      message: `fixture inventory grew beyond ${fixtureLimit}`,
+    });
+
+  // Count re-exported names and callable methods on re-exported types once.
+  const facade = new Set(),
+    methods = new Set(),
+    coreEntries = new Set();
+  for (const group of groups) {
+    const files =
+      group === 'root'
+        ? [...sources.keys()].filter((file) => groupOf(file) === 'root' && !fixtures.has(file))
+        : [`${group}/mod.rs`];
+    const mod = files.map((file) => production(sources.get(file) ?? '')).join('\n');
+    const types = new Set();
+    for (const statement of mod.matchAll(/\bpub\s*\(\s*crate\s*\)\s*use\s+[^;]+;/g)) {
+      for (const [name, path] of imports(statement[0])) {
+        const item = path.split('::').at(-1);
+        types.add(item);
+        facade.add(`${group}::${name}`);
+      }
+    }
+    for (const [file, source] of sources) {
+      if (groupOf(file) !== group || fixtures.has(file)) continue;
+      const body = production(source);
+      if (group === 'exec_core')
+        for (const m of body.matchAll(/\bpub\s+(?:async\s+)?fn\s+(\w+)/g))
+          if (types.has(m[1])) coreEntries.add(`${group}::${m[1]}`);
+      for (const m of body.matchAll(/\bimpl(?:\s*<[^{};]*?>)?\s+(\w+)\b([^{};]*)\{/g)) {
+        if (!types.has(m[1]) || /\bfor\b/.test(m[2])) continue;
+        const start = m.index + m[0].length;
+        const implBody = body.slice(start, closing(body, start - 1));
+        for (const fn of implBody.matchAll(/\bpub\s+(?:(?:async|unsafe|const)\s+)*fn\s+(\w+)/g)) {
+          const entry = [group, m[1], fn[1]].join('::');
+          methods.add(entry);
+          if (group === 'exec_core') coreEntries.add(entry);
+        }
       }
     }
   }
+  const facadeLimit = 160;
+  if (facade.size > facadeLimit)
+    findings.push({
+      rule: 'MG2',
+      file: 'apps/nanohost/src',
+      line: 1,
+      scope: 'legacy-module',
+      message: `facade-pub-crate ${facade.size} exceeds ${facadeLimit}`,
+    });
+  return { graph, fixtureInventory, fixtureCount, facade, methods, coreEntries, findings };
 }
-const facadeLimit = 160;
-if (facade.size > facadeLimit)
-  findings.push({
-    rule: 'MG2',
-    file: 'apps/nanohost/src',
-    line: 1,
-    scope: 'legacy-module',
-    message: `facade-pub-crate ${facade.size} exceeds ${facadeLimit}`,
-  });
+
+// These rules depend on the module graph, so single-file examples cannot cover them.
+function checkTreePair(rule, bad, good, verify) {
+  const wrong = inspectTree(new Map(Object.entries(bad)));
+  const right = inspectTree(new Map(Object.entries(good)));
+  if (!wrong.findings.some((f) => f.rule === rule) || right.findings.length || !verify(right))
+    throw new Error(`module tree sample failed for ${rule}`);
+  red++;
+  green++;
+}
+const registered = { 'main.rs': '#[cfg(test)] mod boundary_tests;' };
+checkTreePair(
+  'MG1',
+  {
+    ...registered,
+    'boundary_tests/mod.rs': 'include!("case_tests.rs");',
+    'boundary_tests/case_tests.rs': 'fn f() {}',
+  },
+  {
+    ...registered,
+    'boundary_tests/mod.rs': '#[path="case_tests.rs"] mod case_tests;',
+    'boundary_tests/case_tests.rs': 'fn f(){crate::boundary_tests::help();}',
+  },
+  () => true
+);
+const owner = { 'main.rs': 'mod workers;', 'workers/mod.rs': 'mod owner;' };
+checkTreePair(
+  'MG2',
+  { ...owner, 'workers/owner.rs': '#[cfg(test)] pub(crate) fn example() {}' },
+  {
+    ...owner,
+    'workers/owner.rs': '#[cfg(test)] mod fixtures;',
+    'workers/owner/fixtures.rs': 'impl super::Owner { pub(crate) fn example() {} }',
+  },
+  (r) => r.fixtureCount === 1 && r.fixtureInventory['workers/owner/fixtures.rs'][0] === 'example'
+);
+function facadeExample(count) {
+  const names = Array.from({ length: count }, (_, i) => `Item${i}`);
+  return {
+    'main.rs': 'mod workers;',
+    'workers/mod.rs': `mod owner; pub(crate) use owner::{${names.join(',')}};`,
+    'workers/owner.rs': `${names.map((name) => `pub struct ${name};`).join('\n')} impl Item0 { pub fn observe(&self) {} }`,
+  };
+}
+checkTreePair(
+  'MG2',
+  facadeExample(161),
+  facadeExample(160),
+  (r) => r.facade.size === 160 && r.methods.size === 1
+);
+const sampleTotal = red;
+const sources = new Map();
+walk(srcDir, sources);
+const { graph, fixtureInventory, fixtureCount, facade, methods, coreEntries, findings } =
+  inspectTree(sources);
 const edges = Object.fromEntries([...graph].map(([g, targets]) => [g, [...targets].sort()]));
 const byRule = {};
 const byScope = { 'l0-module': 0, 'legacy-module': 0 };
@@ -762,7 +821,7 @@ const report = {
   facadeCount: facade.size,
   facadeMethods: methods.size,
   execCoreEntries: coreEntries.size,
-  samples: { rules: rules.size, total: samples.length, red, green },
+  samples: { rules: rules.size, total: sampleTotal, red, green },
   mode: strict ? 'strict' : 'warn-only',
   ok: strict ? findings.length === 0 : true,
   totalFindings: findings.length,
@@ -777,7 +836,7 @@ if (jsonOutput) {
 } else {
   const status = report.mode === 'strict' ? (findings.length > 0 ? 'FAIL' : 'PASS') : 'WARN';
   console.log(
-    `[check-host-exec:${status}] mode=${report.mode} rules=${rules.size} red=${red}/${samples.length} green=${green}/${samples.length} total=${report.totalFindings} l0-module=${byScope['l0-module']} legacy-module=${byScope['legacy-module']} byRule=${JSON.stringify(byRule)}`
+    `[check-host-exec:${status}] mode=${report.mode} rules=${rules.size} red=${red}/${sampleTotal} green=${green}/${sampleTotal} total=${report.totalFindings} l0-module=${byScope['l0-module']} legacy-module=${byScope['legacy-module']} byRule=${JSON.stringify(byRule)}`
   );
   for (const [group, deps] of Object.entries(edges))
     console.log(`  ${group} -> ${deps.join(', ') || '-'}`);

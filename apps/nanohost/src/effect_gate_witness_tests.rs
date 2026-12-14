@@ -652,8 +652,10 @@ sys.exit(1)
 }
 
 #[cfg(target_os = "linux")]
+#[path = "."]
 mod transfer_gate {
-    include!("r5_transfer_tests.rs");
+    #[path = "r5_transfer_tests.rs"]
+    mod r5_transfer_tests;
 
     use super::*;
     use bytes::Bytes;
@@ -1077,8 +1079,10 @@ mod transfer_gate {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "."]
 mod sibling_progress {
-    include!("r5_create_tests.rs");
+    #[path = "r5_create_tests.rs"]
+    mod r5_create_tests;
 
     use super::*;
     use crate::durable_store::tests::{stored_association, stored_layout, test_store};

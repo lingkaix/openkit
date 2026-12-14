@@ -1,3 +1,5 @@
+use super::*;
+
 // The material unit must be scrubbed and all worker references released by join.
 #[test]
 fn r5_withdraw_scrubs_before_proof_worker_is_available() {
