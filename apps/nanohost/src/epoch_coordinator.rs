@@ -1911,28 +1911,22 @@ pub(crate) enum ReservedCreate {
     Rejected,
 }
 
-/// Wakes the outer session when the member monitor has decided to fence.
+/// Wakes the outer session when the member monitor or control owner closes the Epoch (R7 / B3).
 ///
-/// `commit_gate` orders fence publication, readiness consumption and unproved
-/// Stop submission admission. Filesystem and network I/O stay outside the gate.
-/// A readiness consumption that loses to a fence restores the marker.
+/// Reads ONLY the single shared `EpochCancelToken` permit object across notification, admission,
+/// and readiness consumption — zero separate `failed` or `epoch` flags.
+/// `commit_gate` serializes failure publication with readiness consumption commit brackets.
 #[derive(Clone)]
 pub(crate) struct MemberFailureSignal {
-    failed: Arc<AtomicBool>,
-    epoch: Arc<AtomicU64>,
-    notify: Arc<tokio::sync::Notify>,
     commit_gate: Arc<Mutex<()>>,
-    /// H-P4: single shared Epoch permit closed atomically by whoever observes failure first
-    /// (monitor thread or HostControl).
+    /// R7 / H-P4: THE ONE Epoch permit object closed atomically by whoever observes failure first
+    /// (monitor thread, worker fault, or HostControl).
     epoch_cancel: crate::exec_ctx::EpochCancelToken,
 }
 
 impl MemberFailureSignal {
     pub(crate) fn with_cancel_token(epoch_cancel: crate::exec_ctx::EpochCancelToken) -> Self {
         Self {
-            failed: Arc::new(AtomicBool::new(false)),
-            epoch: Arc::new(AtomicU64::new(0)),
-            notify: Arc::new(tokio::sync::Notify::new()),
             commit_gate: Arc::new(Mutex::new(())),
             epoch_cancel,
         }
@@ -1948,24 +1942,19 @@ impl MemberFailureSignal {
     }
 
     fn fail(&self) {
-        {
-            let _gate = self
-                .commit_gate
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            self.epoch.fetch_add(1, Ordering::Release);
-            self.failed.store(true, Ordering::Release);
-            // Close the shared Epoch permit BEFORE notifying waiters or fencing members.
-            self.epoch_cancel.invalidate("nanohost epoch member failed");
-        }
-        self.notify.notify_waiters();
+        let _gate = self
+            .commit_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // Close the single shared Epoch permit BEFORE notifying waiters or fencing members.
+        self.epoch_cancel.invalidate("nanohost epoch member failed");
     }
 
     pub(crate) fn is_failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        self.epoch_cancel.is_invalidated()
     }
 
-    /// Reads the failure flag in the same order as a readiness consumption permit.
+    /// Reads the single Epoch permit in the same order as a readiness consumption permit.
     ///
     /// The gate is released before the caller performs network I/O.
     pub(crate) fn observed_failed(&self) -> bool {
@@ -1973,54 +1962,44 @@ impl MemberFailureSignal {
             .commit_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        self.is_failed()
+        self.epoch_cancel.is_invalidated()
     }
 
-    /// Permits marker removal only while the monitor has not published failure.
-    ///
-    /// The returned epoch is the value [`Self::finish_consumption`] must still
-    /// observe. The gate is not held after this returns.
+    /// Permits marker removal only while the single shared Epoch permit is still open (R7).
     pub(crate) fn begin_consumption(&self) -> Result<u64, ()> {
         let _gate = self
             .commit_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if self.is_failed() {
+        if self.epoch_cancel.is_invalidated() {
             return Err(());
         }
-        Ok(self.epoch.load(Ordering::Acquire))
+        Ok(0)
     }
 
-    /// Applies `commit` only when `epoch` is still the current healthy epoch.
+    /// Applies `commit` only while the single shared Epoch permit is still open (R7).
     ///
     /// `commit` must not perform filesystem or network I/O. `Err(())` means the
-    /// monitor published failure after the permit and `commit` did not run.
+    /// Epoch permit was invalidated after `begin_consumption` and `commit` did not run.
     pub(crate) fn finish_consumption<T>(
         &self,
-        epoch: u64,
+        _epoch: u64,
         commit: impl FnOnce() -> T,
     ) -> Result<T, ()> {
         let _gate = self
             .commit_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if self.is_failed() || self.epoch.load(Ordering::Acquire) != epoch {
+        if self.epoch_cancel.is_invalidated() {
             return Err(());
         }
         Ok(commit())
     }
 
-    /// Resolves when [`Self::fail`] has run, including a failure that won the race
-    /// before this wait subscribed.
+    /// Resolves when the single shared Epoch permit is invalidated, including an invalidation
+    /// that won the race before this wait subscribed.
     pub(crate) async fn cancelled(&self) {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            if self.is_failed() {
-                return;
-            }
-            notified.await;
-        }
+        self.epoch_cancel.wait_invalidated().await;
     }
 }
 

@@ -189,7 +189,7 @@ function check(file, source) {
       /\b(?:Zeroizing\w*|RegisterSecret)\b/g,
       'material must be registered synchronously in staging'
     );
-    for (const m of text.matchAll(/\bwith_unsealed_bytes\s*\(/g)) {
+    for (const m of text.matchAll(/\bwith_unsealed_(?:bytes|utf8)\s*\(/g)) {
       const args = text.slice(m.index, closing(text, m.index + m[0].length - 1));
       if (/\b(?:to_vec|to_owned|to_string|clone|SecretBuf)\b/.test(args))
         flag('SC6', m.index, 'copy of revocable material');
@@ -323,7 +323,7 @@ function check(file, source) {
     if (
       !receipt &&
       call &&
-      (/^(?:write_admitted|write_settled|guarded_write_\w+|admit|settle|admit_create|admit_stop|settle_create|settle_stop|admit_if_permitted)$/.test(
+      (/^(?:write_admitted|write_admitted_async|write_admitted_if_permitted|write_settled|write_settled_async|guarded_write_\w+|admit|settle|admit_create|admit_stop|settle_create|settle_stop|admit_if_permitted)$/.test(
         name
       ) ||
         /(?:^|::)MutationDisposition::/.test(path))
@@ -467,6 +467,20 @@ const samples = [
     'fn commit() { store.guarded_write_settled(item); }',
   ],
   [
+    'SC4',
+    'worker.rs',
+    'async fn work() { store.write_admitted_async(ctx, key).await; }',
+    'guarded_mutation.rs',
+    'async fn issue() { store.write_admitted_async(ctx, key).await; }',
+  ],
+  [
+    'SC4',
+    'worker.rs',
+    'async fn work() { store.write_settled_async(key, payload).await; }',
+    'guarded_mutation.rs',
+    'async fn settle() { store.write_settled_async(key, payload).await; }',
+  ],
+  [
     'SC5',
     'host_control.rs',
     'struct HostControl { pub(crate)\nsecret_registry: Registry }',
@@ -500,6 +514,13 @@ const samples = [
     'fn work() { SecretBuf::new(view.with_unsealed_bytes(|b| b.to_vec())); }',
     'worker.rs',
     'fn work() { view.zero_now(); }',
+  ],
+  [
+    'SC6',
+    'worker.rs',
+    'fn work() { view.with_unsealed_utf8(|s| s.to_owned()); }',
+    'worker.rs',
+    'fn work() { view.with_unsealed_utf8(|s| s.len()); }',
   ],
   [
     'SC7',

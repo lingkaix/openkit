@@ -32,11 +32,22 @@ const RESPONSE_BOUND: usize = 16 * 1024 * 1024;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, BoxError>;
 
+/// Per-name reservation state owned by individual request tokens (R8 / B4).
+/// A pre-forward refusal removes ONLY its own token and never erases a committed or
+/// sibling-pending reservation.
+#[derive(Default)]
+struct NameReservation {
+    owner: String,
+    committed: bool,
+    pending: BTreeSet<u64>,
+}
+
 struct State {
+    next_token: u64,
     active: BTreeSet<String>,
     entries: BTreeMap<String, Incarnation>,
-    owners: BTreeMap<String, String>,
-    volume_owners: BTreeMap<String, String>,
+    owners: BTreeMap<String, NameReservation>,
+    volume_owners: BTreeMap<String, NameReservation>,
     clock: Arc<dyn Clock>,
     epoch: EpochCancelToken,
     startup_ctx: Option<ExecCtx>,
@@ -45,6 +56,7 @@ struct State {
 impl State {
     fn new(clock: Arc<dyn Clock>, epoch: EpochCancelToken, startup_ctx: Option<ExecCtx>) -> Self {
         Self {
+            next_token: 1,
             active: BTreeSet::from([STARTUP_OWNER.to_owned()]),
             entries: BTreeMap::from([(
                 STARTUP_OWNER.to_owned(),
@@ -88,6 +100,8 @@ struct Incarnation {
     in_flight: usize,
     uncertain: bool,
     native: Option<String>,
+    native_committed: bool,
+    native_pending: BTreeSet<u64>,
     containers: BTreeSet<String>,
     exec_ctx: Option<ExecCtx>,
 }
@@ -419,9 +433,10 @@ pub(crate) fn container_id(value: &str) -> bool {
 struct Mutation {
     state: Arc<Mutex<State>>,
     owner: String,
-    inserted_owner_name: Option<String>,
-    inserted_native: bool,
-    inserted_volume_name: Option<String>,
+    token: u64,
+    reserved_owner_name: Option<String>,
+    reserved_native: bool,
+    reserved_volume_name: Option<String>,
     dispatched: bool,
     joined: bool,
 }
@@ -429,22 +444,58 @@ struct Mutation {
 impl Drop for Mutation {
     fn drop(&mut self) {
         if let Ok(mut state) = self.state.lock() {
+            let committed = self.dispatched && self.joined;
             if !self.dispatched && !self.joined {
-                if let Some(name) = self.inserted_owner_name.take() {
-                    state.owners.remove(&name);
+                // R8 / B4: pre-forward refusal removes ONLY this request's token.
+                if let Some(name) = self.reserved_owner_name.take()
+                    && let Some(res) = state.owners.get_mut(&name)
+                {
+                    res.pending.remove(&self.token);
+                    if !res.committed && res.pending.is_empty() {
+                        state.owners.remove(&name);
+                    }
                 }
-                if let Some(name) = self.inserted_volume_name.take() {
-                    state.volume_owners.remove(&name);
+                if let Some(name) = self.reserved_volume_name.take()
+                    && let Some(res) = state.volume_owners.get_mut(&name)
+                {
+                    res.pending.remove(&self.token);
+                    if !res.committed && res.pending.is_empty() {
+                        state.volume_owners.remove(&name);
+                    }
                 }
                 if let Some(entry) = state.entries.get_mut(&self.owner) {
                     entry.in_flight = entry.in_flight.saturating_sub(1);
-                    if self.inserted_native && entry.in_flight == 0 && entry.containers.is_empty() {
-                        entry.native = None;
+                    if self.reserved_native {
+                        entry.native_pending.remove(&self.token);
+                        if !entry.native_committed
+                            && entry.native_pending.is_empty()
+                            && entry.containers.is_empty()
+                        {
+                            entry.native = None;
+                        }
                     }
                 }
-            } else if let Some(entry) = state.entries.get_mut(&self.owner) {
-                entry.in_flight = entry.in_flight.saturating_sub(1);
-                entry.uncertain |= !self.joined;
+            } else {
+                if let Some(name) = self.reserved_owner_name.take()
+                    && let Some(res) = state.owners.get_mut(&name)
+                {
+                    res.pending.remove(&self.token);
+                    res.committed |= committed;
+                }
+                if let Some(name) = self.reserved_volume_name.take()
+                    && let Some(res) = state.volume_owners.get_mut(&name)
+                {
+                    res.pending.remove(&self.token);
+                    res.committed |= committed;
+                }
+                if let Some(entry) = state.entries.get_mut(&self.owner) {
+                    entry.in_flight = entry.in_flight.saturating_sub(1);
+                    if self.reserved_native {
+                        entry.native_pending.remove(&self.token);
+                        entry.native_committed |= committed;
+                    }
+                    entry.uncertain |= !self.joined;
+                }
             }
         }
     }
@@ -473,11 +524,13 @@ enum MutationTarget<'a> {
 
 impl Mutation {
     fn begin(state: Arc<Mutex<State>>, target: MutationTarget<'_>) -> Option<Self> {
-        let (owner, inserted_owner_name, inserted_native, inserted_volume_name) = {
+        let (owner, token, reserved_owner_name, reserved_native, reserved_volume_name) = {
             let mut shared = state.lock().ok()?;
-            let mut inserted_owner_name = None;
-            let mut inserted_native = false;
-            let mut inserted_volume_name = None;
+            let token = shared.next_token;
+            shared.next_token = shared.next_token.checked_add(1)?;
+            let mut reserved_owner_name = None;
+            let mut reserved_native = false;
+            let mut reserved_volume_name = None;
             let owner = match target {
                 MutationTarget::ImagePull { pinned } => {
                     // The Docker pull request carries no Sandbox identity.
@@ -494,20 +547,25 @@ impl Mutation {
                     if shared.observation_deadline(Some(STARTUP_OWNER)).check().is_err() {
                         return None;
                     }
-                    shared
-                        .owners
-                        .insert(name.to_owned(), STARTUP_OWNER.to_owned());
-                    inserted_owner_name = Some(name.to_owned());
+                    shared.owners.insert(
+                        name.to_owned(),
+                        NameReservation {
+                            owner: STARTUP_OWNER.to_owned(),
+                            committed: false,
+                            pending: BTreeSet::from([token]),
+                        },
+                    );
+                    reserved_owner_name = Some(name.to_owned());
                     STARTUP_OWNER.to_owned()
                 }
                 MutationTarget::Container { name, removal } => {
-                    let owner = shared.owners.get(name)?;
+                    let owner = &shared.owners.get(name)?.owner;
                     if owner == STARTUP_OWNER && !removal {
                         return None;
                     }
                     owner.clone()
                 }
-                MutationTarget::Volume(name) => shared.volume_owners.get(name)?.clone(),
+                MutationTarget::Volume(name) => shared.volume_owners.get(name)?.owner.clone(),
                 MutationTarget::ContainerCreate {
                     scope,
                     native,
@@ -515,7 +573,10 @@ impl Mutation {
                 } => {
                     if !shared.active.contains(scope)
                         || scope == STARTUP_OWNER
-                        || shared.owners.get(name).is_some_and(|owner| owner != scope)
+                        || shared
+                            .owners
+                            .get(name)
+                            .is_some_and(|res| res.owner != scope)
                         || shared.entries.iter().any(|(owner, entry)| {
                             owner != scope && entry.native.as_deref() == Some(native)
                         })
@@ -535,12 +596,20 @@ impl Mutation {
                     }
                     if entry.native.is_none() {
                         entry.native = Some(native.to_owned());
-                        inserted_native = true;
                     }
-                    if !shared.owners.contains_key(name) {
-                        shared.owners.insert(name.to_owned(), scope.to_owned());
-                        inserted_owner_name = Some(name.to_owned());
-                    }
+                    entry.native_pending.insert(token);
+                    reserved_native = true;
+                    shared
+                        .owners
+                        .entry(name.to_owned())
+                        .or_insert_with(|| NameReservation {
+                            owner: scope.to_owned(),
+                            committed: false,
+                            pending: BTreeSet::new(),
+                        })
+                        .pending
+                        .insert(token);
+                    reserved_owner_name = Some(name.to_owned());
                     scope.to_owned()
                 }
                 MutationTarget::VolumeCreate { native, name } => {
@@ -555,49 +624,72 @@ impl Mutation {
                     if shared
                         .volume_owners
                         .get(name)
-                        .is_some_and(|prior| prior != &owner)
+                        .is_some_and(|prior| prior.owner != owner)
                     {
                         return None;
                     }
-                    if !shared.volume_owners.contains_key(name) {
-                        shared.volume_owners.insert(name.to_owned(), owner.clone());
-                        inserted_volume_name = Some(name.to_owned());
-                    }
+                    shared
+                        .volume_owners
+                        .entry(name.to_owned())
+                        .or_insert_with(|| NameReservation {
+                            owner: owner.clone(),
+                            committed: false,
+                            pending: BTreeSet::new(),
+                        })
+                        .pending
+                        .insert(token);
+                    reserved_volume_name = Some(name.to_owned());
                     owner
                 }
             };
             if !shared.active.contains(&owner)
                 || shared.observation_deadline(Some(&owner)).check().is_err()
             {
-                if let Some(name) = inserted_owner_name {
-                    shared.owners.remove(&name);
-                }
-                if let Some(name) = inserted_volume_name {
-                    shared.volume_owners.remove(&name);
-                }
-                if inserted_native
-                    && let Some(entry) = shared.entries.get_mut(&owner)
-                    && entry.in_flight == 0
-                    && entry.containers.is_empty()
+                if let Some(name) = reserved_owner_name
+                    && let Some(res) = shared.owners.get_mut(&name)
                 {
-                    entry.native = None;
+                    res.pending.remove(&token);
+                    if !res.committed && res.pending.is_empty() {
+                        shared.owners.remove(&name);
+                    }
+                }
+                if let Some(name) = reserved_volume_name
+                    && let Some(res) = shared.volume_owners.get_mut(&name)
+                {
+                    res.pending.remove(&token);
+                    if !res.committed && res.pending.is_empty() {
+                        shared.volume_owners.remove(&name);
+                    }
+                }
+                if reserved_native
+                    && let Some(entry) = shared.entries.get_mut(&owner)
+                {
+                    entry.native_pending.remove(&token);
+                    if !entry.native_committed
+                        && entry.native_pending.is_empty()
+                        && entry.containers.is_empty()
+                    {
+                        entry.native = None;
+                    }
                 }
                 return None;
             }
             shared.entries.get_mut(&owner)?.in_flight += 1;
             (
                 owner,
-                inserted_owner_name,
-                inserted_native,
-                inserted_volume_name,
+                token,
+                reserved_owner_name,
+                reserved_native,
+                reserved_volume_name,
             )
         };
         Some(Self {
             state,
             owner,
-            inserted_owner_name,
-            inserted_native,
-            inserted_volume_name,
+            token,
+            reserved_owner_name,
+            reserved_native,
+            reserved_volume_name,
             dispatched: false,
             joined: false,
         })
@@ -611,16 +703,24 @@ impl Mutation {
         if state
             .owners
             .get(id)
-            .is_some_and(|owner| owner != &self.owner)
+            .is_some_and(|res| res.owner != self.owner)
         {
             return None;
         }
-        state.owners.insert(id.to_owned(), self.owner.clone());
-        state
-            .entries
-            .get_mut(&self.owner)?
-            .containers
-            .insert(id.to_owned());
+        let res = state
+            .owners
+            .entry(id.to_owned())
+            .or_insert_with(|| NameReservation {
+                owner: self.owner.clone(),
+                committed: true,
+                pending: BTreeSet::new(),
+            });
+        res.committed = true;
+        let entry = state.entries.get_mut(&self.owner)?;
+        entry.containers.insert(id.to_owned());
+        if entry.native.is_some() {
+            entry.native_committed = true;
+        }
         Some(())
     }
 }

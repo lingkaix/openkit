@@ -1277,6 +1277,8 @@ async fn run_sandbox_start_inner(
             );
         }
         DispositionKind::EpochFault { reason } => {
+            // R7 / B3: close the single shared Epoch permit FIRST, then trigger fence & notify owner.
+            grant.ctx.invalidate_epoch(reason.clone());
             deps.trigger_epoch_fence(crate::epoch_coordinator::EpochFault::TerminalSession)
                 .await;
             deps.owner.invalidate_epoch(reason.clone());
@@ -2953,6 +2955,8 @@ async fn run_sandbox_stop_inner(
             }
         }
         DispositionKind::EpochFault { reason } => {
+            // R7 / B3: close the single shared Epoch permit FIRST, then trigger fence & notify owner.
+            grant.ctx.invalidate_epoch(reason.clone());
             deps.trigger_epoch_fence(crate::epoch_coordinator::EpochFault::DeleteOutcomeUncertain)
                 .await;
             deps.owner.invalidate_epoch(reason.clone());

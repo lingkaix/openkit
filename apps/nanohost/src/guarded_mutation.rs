@@ -89,13 +89,14 @@ pub(crate) enum GuardedReceiptSettlement {
 }
 
 /// Short-lock worker-thread interface to the Host receipt store (never called on `HostControl`,
-/// never held across backend I/O; L3 binds `ReceiptStore` here, witnesses plug `ReceiptIo`).
+/// never held across backend I/O; L3 binds `SharedReceiptStore` here, witnesses plug `ReceiptIo`).
 pub(crate) trait ReceiptStoreAccess: Send + Sync {
-    /// Atomically checks for replay or records a new `Admitted` receipt and fsyncs it.
+    /// Test-only permitless admission for frozen test doubles and fixture seeding (09:56Z SUP-ANSWER).
+    #[cfg(test)]
     fn write_admitted(&self, key: &ReceiptKey) -> Result<GuardedReceiptAdmission, String>;
 
-    /// H-P4: acquires the store write position, checks `ctx.check()` INSIDE the critical section
-    /// before the first write, and admits only if still permitted. Cancel first = zero writes.
+    /// Test-only synchronous permitted admission for blocking witness doubles (R6).
+    #[cfg(test)]
     fn write_admitted_if_permitted(
         &self,
         ctx: &ExecCtx,
@@ -107,8 +108,23 @@ pub(crate) trait ReceiptStoreAccess: Send + Sync {
         self.write_admitted(key).map(Ok)
     }
 
-    /// Async counterpart of `write_admitted_if_permitted` that never blocks a Tokio worker thread
-    /// while waiting for store exclusion or disk sync (H-P4 / H-P6).
+    /// Acquires the store write position, checks `ctx.check()` INSIDE the critical section
+    /// before the first write, and admits only if still permitted without blocking Tokio workers (R6 / H-P4).
+    #[cfg(not(test))]
+    fn write_admitted_async<'a>(
+        &'a self,
+        ctx: &'a ExecCtx,
+        key: &'a ReceiptKey,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Result<GuardedReceiptAdmission, ExecAbortReason>, String>>
+                + Send
+                + 'a,
+        >,
+    >;
+
+    /// Async counterpart of `write_admitted_if_permitted` (default delegates in unit tests).
+    #[cfg(test)]
     fn write_admitted_async<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -123,14 +139,24 @@ pub(crate) trait ReceiptStoreAccess: Send + Sync {
         Box::pin(async move { self.write_admitted_if_permitted(ctx, key) })
     }
 
-    /// Atomically records and fsyncs a settled decision for an already-admitted receipt.
+    /// Test-only synchronous settlement for frozen test doubles and fixture seeding (09:56Z SUP-ANSWER).
+    #[cfg(test)]
     fn write_settled(
         &self,
         key: &ReceiptKey,
         settlement: GuardedReceiptSettlement,
     ) -> Result<(), String>;
 
-    /// Async counterpart of `write_settled` that never blocks a Tokio worker thread (H-P4 / H-P6).
+    /// Atomically records and fsyncs a settled decision without blocking Tokio workers (R6 / H-P4).
+    #[cfg(not(test))]
+    fn write_settled_async<'a>(
+        &'a self,
+        key: &'a ReceiptKey,
+        settlement: GuardedReceiptSettlement,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    /// Async counterpart of `write_settled` (default delegates in unit tests).
+    #[cfg(test)]
     fn write_settled_async<'a>(
         &'a self,
         key: &'a ReceiptKey,
@@ -311,8 +337,9 @@ impl GuardedMutation {
         receipts.readback(key)
     }
 
-    /// Runs a synchronous guarded mutation on the attempt worker thread in strict order:
-    /// store/key pair check -> `validate` -> write-position-gated `Admitted` -> gate recheck -> `issue` -> `Settled`.
+    /// Test-only synchronous adapter driving the ONE `guarded_async` delivery engine for
+    /// frozen synchronous unit/witness tests (R6: zero duplicate sync admit/settle logic).
+    #[cfg(test)]
     pub(crate) fn guarded<R, P, T, V, I>(
         ctx: &ExecCtx,
         receipts: Option<&R>,
@@ -325,67 +352,36 @@ impl GuardedMutation {
         V: FnOnce(&ExecCtx) -> ValidateDecision<P>,
         I: FnOnce(&ExecCtx, P) -> IssueResult<T>,
     {
-        // Ruling (C): Some/Some = receipted mutation, None/None = unreceipted mutation, mixed = refused.
-        if receipts.is_some() != receipt_key.is_some() {
-            return MutationDisposition::no_issue(
-                "guarded mutation requires matching store and receipt key".to_owned(),
-                None,
-            );
-        }
-
-        // 1. Pre-commit validation (zero receipt write, never PendingRecovery).
-        let prepared = match validate(ctx) {
-            ValidateDecision::Proceed(p) => p,
-            ValidateDecision::Refused { cause } => return MutationDisposition::no_issue(cause, None),
-            ValidateDecision::PartialWork {
-                cause,
-                cleanup_facts,
-                storage_evidence,
-            } => {
-                return MutationDisposition::partial_work(cause, cleanup_facts, storage_evidence);
-            }
-        };
-
-        // 2. Acquire store write position and check permission INSIDE it before any write (H-P4).
-        if let (Some(store), Some(key)) = (receipts, receipt_key.as_ref()) {
-            match store.write_admitted_if_permitted(ctx, key) {
-                Ok(Err(reason)) => {
-                    return MutationDisposition::no_issue(reason.to_string(), Some(reason));
-                }
-                Ok(Ok(GuardedReceiptAdmission::First)) => {}
-                Ok(Ok(GuardedReceiptAdmission::PendingInFlight)) => {
-                    return MutationDisposition::pending_recovery(
-                        Some(key.clone()),
-                        "receipt_already_pending".to_owned(),
-                        "original_key_recovery_required".to_owned(),
-                        ctx.check().err(),
-                    );
-                }
-                Ok(Ok(GuardedReceiptAdmission::Replay(evidence))) => {
-                    return Self::map_replay(evidence);
-                }
-                Err(err) => {
-                    return Self::handle_admit_error(store, key, err, ctx.check().err());
-                }
-            }
-
-            // 3. Gate recheck immediately before actual issue after admission fsync/wait (Delta 1 D6).
-            if let Err(reason) = ctx.check() {
-                return Self::handle_post_admit_pre_issue_abort(store, key, reason);
-            }
-        } else if let Err(reason) = ctx.check() {
-            return MutationDisposition::no_issue(reason.to_string(), Some(reason));
-        }
-
-        // 4. Execute the backend effect bounded by `&ExecCtx` and settle sequentially.
-        let result = issue(ctx, prepared);
-        Self::finish_after_issue(ctx, receipts, receipt_key.as_ref(), result)
+        Self::poll_ready_sync(Self::guarded_async(
+            ctx,
+            receipts,
+            receipt_key,
+            move |c| {
+                let d = validate(c);
+                async move { d }
+            },
+            move |c, p| {
+                let r = issue(c, p);
+                async move { r }
+            },
+        ))
     }
 
-    /// Single async delivery entry (Ruling (C), H-P4): `Some/Some` = Create/Stop receipt,
-    /// `None/None` = mutation without receipt, mixed = refused at entry. Checks permission
-    /// after the store write position is held and before the first write, without blocking
-    /// the Tokio worker thread.
+    #[cfg(test)]
+    fn poll_ready_sync<F: Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = std::pin::pin!(fut);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("synchronous test double unexpectedly yielded Pending"),
+        }
+    }
+
+    /// Single delivery entry for ALL production workers (R6 / Ruling (C) / H-P4):
+    /// `Some/Some` = Create/Stop receipt, `None/None` = mutation without receipt, mixed = refused.
+    /// Checks permission after the store write position is held and before the first write.
     pub(crate) async fn guarded_async<R, P, T, V, VFut, I, IFut>(
         ctx: &ExecCtx,
         receipts: Option<&R>,
@@ -452,9 +448,8 @@ impl GuardedMutation {
         Self::finish_after_issue_async(ctx, receipts, receipt_key.as_ref(), result).await
     }
 
-    /// Recovers a previously admitted `PendingAdmitted` receipt (such as an expired Stop
-    /// before delete) by its original `ReceiptKey`, rechecking the execution gate immediately
-    /// before issuing recovery and settling on proof (Delta 1 D6).
+    /// Test-only synchronous adapter driving `recover_pending_async` (R6).
+    #[cfg(test)]
     pub(crate) fn recover_pending<R, T, I>(
         ctx: &ExecCtx,
         receipts: &R,
@@ -465,37 +460,15 @@ impl GuardedMutation {
         R: ReceiptStoreAccess,
         I: FnOnce(&ExecCtx) -> IssueResult<T>,
     {
-        if let Err(reason) = ctx.check() {
-            return MutationDisposition::no_issue(reason.to_string(), Some(reason));
-        }
-        match receipts.readback(&key) {
-            Ok(ReadbackEvidence::Settled(evidence)) => return Self::map_replay(evidence),
-            Ok(ReadbackEvidence::Absent) => {
-                return MutationDisposition::no_issue(
-                    "no pending receipt to recover".to_owned(),
-                    None,
-                );
-            }
-            Ok(ReadbackEvidence::PendingAdmitted) => {}
-            Err(err) => {
-                return MutationDisposition::pending_recovery(
-                    Some(key),
-                    format!("receipt_readback_failed: {err}"),
-                    "original_key_recovery_required".to_owned(),
-                    ctx.check().err(),
-                );
-            }
-        }
-        if let Err(reason) = ctx.check() {
-            return MutationDisposition::pending_recovery(
-                Some(key),
-                "pending_receipt_recovery_aborted_before_issue".to_owned(),
-                "original_key_recovery_required".to_owned(),
-                Some(reason),
-            );
-        }
-        let result = recover_issue(ctx);
-        Self::finish_after_issue(ctx, Some(receipts), Some(&key), result)
+        Self::poll_ready_sync(Self::recover_pending_async(
+            ctx,
+            receipts,
+            key,
+            move |c| {
+                let r = recover_issue(c);
+                async move { r }
+            },
+        ))
     }
 
     /// Async counterpart of `GuardedMutation::recover_pending` preserving the exact gate and
@@ -594,60 +567,6 @@ impl GuardedMutation {
                         abort,
                     )
                 }
-            }
-        }
-    }
-
-    fn handle_post_admit_pre_issue_abort<R: ReceiptStoreAccess, T>(
-        store: &R,
-        key: &ReceiptKey,
-        reason: ExecAbortReason,
-    ) -> MutationDisposition<T> {
-        match key {
-            ReceiptKey::Create { request_id, .. } => {
-                // Create aborted after admission and before any backend contact:
-                // settle synchronously with actual `StorageEvidence::NotTouched` on this worker thread.
-                let digest = match crate::receipt_store::outcome_digest(&serde_json::json!({
-                    "kind": "aborted_before_dispatch",
-                    "reason": reason.to_string(),
-                    "requestId": request_id,
-                    "storageEvidence": "not_touched",
-                })) {
-                    Ok(digest) => digest,
-                    Err(err) => {
-                        return MutationDisposition::pending_recovery(
-                            Some(key.clone()),
-                            format!("aborted_before_dispatch_digest_failed: {err}"),
-                            "original_key_recovery_required".to_owned(),
-                            Some(reason),
-                        );
-                    }
-                };
-                match store.write_settled(
-                    key,
-                    GuardedReceiptSettlement::CreatePreDispatchFailed {
-                        storage_evidence: StorageEvidence::NotTouched,
-                        outcome_digest: digest,
-                    },
-                ) {
-                    Ok(()) => MutationDisposition::no_issue(reason.to_string(), Some(reason)),
-                    Err(err) => MutationDisposition::pending_recovery(
-                        Some(key.clone()),
-                        format!("aborted_before_dispatch_settle_failed: {err}"),
-                        "original_key_recovery_required".to_owned(),
-                        Some(reason),
-                    ),
-                }
-            }
-            ReceiptKey::Stop { .. } => {
-                // Delta 1 D6: Stop admitted but expired/cancelled before delete is issued
-                // STAYS PENDING (never Settled), recoverable by original key.
-                MutationDisposition::pending_recovery(
-                    Some(key.clone()),
-                    "stop_admitted_before_issue_aborted".to_owned(),
-                    "original_key_recovery_required".to_owned(),
-                    Some(reason),
-                )
             }
         }
     }
@@ -790,109 +709,6 @@ impl GuardedMutation {
                             },
                         )
                         .await
-                {
-                    return MutationDisposition::pending_recovery(
-                        Some(key.clone()),
-                        format!("partial_work_settle_failed: {err}"),
-                        "original_key_recovery_required".to_owned(),
-                        ctx.check().err(),
-                    );
-                }
-                MutationDisposition::partial_work(cause, cleanup_facts, storage_evidence)
-            }
-            IssueResult::Uncertain { what, inspection } => MutationDisposition::pending_recovery(
-                receipt_key.cloned(),
-                what,
-                inspection,
-                ctx.check().err(),
-            ),
-            IssueResult::EpochFault { reason } => MutationDisposition::epoch_fault(reason),
-        }
-    }
-
-    fn finish_after_issue<R: ReceiptStoreAccess, T>(
-        ctx: &ExecCtx,
-        receipts: Option<&R>,
-        receipt_key: Option<&ReceiptKey>,
-        result: IssueResult<T>,
-    ) -> MutationDisposition<T> {
-        match result {
-            IssueResult::Proved { value, settlement } => {
-                if let (Some(store), Some(key)) = (receipts, receipt_key) {
-                    let Some(payload) = settlement else {
-                        return MutationDisposition::pending_recovery(
-                            Some(key.clone()),
-                            "post_issue_missing_receipt_settlement".to_owned(),
-                            "original_key_recovery_required".to_owned(),
-                            ctx.check().err(),
-                        );
-                    };
-                    if let Err(err) = store.write_settled(key, payload) {
-                        return MutationDisposition::pending_recovery(
-                            Some(key.clone()),
-                            format!("post_issue_settle_failed: {err}"),
-                            "original_key_recovery_required".to_owned(),
-                            ctx.check().err(),
-                        );
-                    }
-                }
-                MutationDisposition::proved_live(value)
-            }
-            IssueResult::ProvedPreDispatchFailure {
-                cause,
-                storage_evidence,
-                outcome_digest,
-            } => {
-                if let (Some(store), Some(key)) = (receipts, receipt_key) {
-                    match key {
-                        ReceiptKey::Create { .. } => {
-                            if let Err(err) = store.write_settled(
-                                key,
-                                GuardedReceiptSettlement::CreatePreDispatchFailed {
-                                    storage_evidence,
-                                    outcome_digest,
-                                },
-                            ) {
-                                return MutationDisposition::pending_recovery(
-                                    Some(key.clone()),
-                                    format!("pre_dispatch_failure_settle_failed: {err}"),
-                                    "original_key_recovery_required".to_owned(),
-                                    ctx.check().err(),
-                                );
-                            }
-                        }
-                        ReceiptKey::Stop { .. } => {
-                            // Delta 1 D6: an admitted Stop that did not issue delete stays pending.
-                            return MutationDisposition::pending_recovery(
-                                Some(key.clone()),
-                                cause,
-                                "original_key_recovery_required".to_owned(),
-                                ctx.check().err(),
-                            );
-                        }
-                    }
-                }
-                MutationDisposition::no_issue(cause, None)
-            }
-            IssueResult::PartialWork {
-                cause,
-                cleanup_facts,
-                storage_evidence,
-                outcome_digest,
-            } => {
-                if let (
-                    Some(store),
-                    Some(key @ ReceiptKey::Create { .. }),
-                    Some(ev),
-                    Some(digest),
-                ) = (receipts, receipt_key, storage_evidence, outcome_digest)
-                    && let Err(err) = store.write_settled(
-                        key,
-                        GuardedReceiptSettlement::CreatePreDispatchFailed {
-                            storage_evidence: ev,
-                            outcome_digest: digest,
-                        },
-                    )
                 {
                     return MutationDisposition::pending_recovery(
                         Some(key.clone()),

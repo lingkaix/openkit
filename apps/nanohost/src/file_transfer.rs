@@ -438,6 +438,8 @@ pub(crate) async fn prove_sandbox_with_ctx(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransferExecError {
     Aborted(ExecAbortReason),
+    /// R6 / B2: local pre-send validation/staging refusal proved before any helper RPC was sent.
+    LocalPreSendRefusal,
     BackendFailed,
 }
 
@@ -734,7 +736,7 @@ impl SandboxTransferClient for OpenShellTransferClient {
             let mut source_file = match entry {
                 ImportEntry::File { file, .. } => match read_import_staging(file, request) {
                     Ok(source) => Some(source),
-                    Err(_) => return Err(TransferExecError::BackendFailed),
+                    Err(_) => return Err(TransferExecError::LocalPreSendRefusal),
                 },
                 ImportEntry::Directory => None,
             };
@@ -1371,6 +1373,8 @@ pub(crate) async fn run_transfer_import_attempt(
                             ImportWorkOutcome::PreContactFailed("reference.import Provider refused")
                         }
                         DispositionKind::EpochFault { reason } => {
+                            // R7 / B3: close the single shared Epoch permit FIRST, then notify owner.
+                            grant.ctx.invalidate_epoch(reason.clone());
                             publisher_for_fault.invalidate_epoch(reason.clone());
                             ImportWorkOutcome::EpochFault(reason)
                         }
@@ -1621,6 +1625,11 @@ pub(crate) async fn run_transfer_import_attempt(
                                                                     ),
                                                                 }
                                                             }
+                                                            Err(TransferExecError::LocalPreSendRefusal) => {
+                                                                ImportWorkOutcome::PreContactFailed(
+                                                                    "reference.import local staging refused",
+                                                                )
+                                                            }
                                                             Ok(_) | Err(TransferExecError::BackendFailed) => {
                                                                 ImportWorkOutcome::PostContactPresentResidue(
                                                                     "reference.import failed or unknown",
@@ -1715,7 +1724,6 @@ pub(crate) async fn run_transfer_import_attempt(
                 move |ctx, ()| {
                     let ctx = ctx.clone();
                     async move {
-                        started_flag.store(true, Ordering::SeqCst);
                         let res = sandbox_client
                             .exec_import_entry(
                                 &ctx,
@@ -1727,7 +1735,16 @@ pub(crate) async fn run_transfer_import_attempt(
                             )
                             .await;
                         match res {
+                            Err(TransferExecError::LocalPreSendRefusal) => {
+                                // R6 / B2: proved local refusal before any helper RPC left the Host.
+                                IssueResult::ProvedPreDispatchFailure {
+                                    cause: "local_import_staging_refused".to_owned(),
+                                    storage_evidence: crate::receipt_store::StorageEvidence::NotTouched,
+                                    outcome_digest: String::new(),
+                                }
+                            }
                             Ok((0, ack)) if ack == expected.as_bytes() => {
+                                started_flag.store(true, Ordering::SeqCst);
                                 let carriage = EffectCarriage::reference(
                                     &request.request_id,
                                     &format!(
@@ -1757,18 +1774,24 @@ pub(crate) async fn run_transfer_import_attempt(
                                     },
                                 }
                             }
-                            Ok(_) | Err(TransferExecError::BackendFailed) => IssueResult::Proved {
-                                value: ImportWorkOutcome::PostContactPresentResidue(
-                                    "reference.import failed or unknown",
-                                ),
-                                settlement: None,
-                            },
-                            Err(TransferExecError::Aborted(_)) => IssueResult::Proved {
-                                value: ImportWorkOutcome::PostContactUnproved(
-                                    "reference.import failed or unknown",
-                                ),
-                                settlement: None,
-                            },
+                            Ok(_) | Err(TransferExecError::BackendFailed) => {
+                                started_flag.store(true, Ordering::SeqCst);
+                                IssueResult::Proved {
+                                    value: ImportWorkOutcome::PostContactPresentResidue(
+                                        "reference.import failed or unknown",
+                                    ),
+                                    settlement: None,
+                                }
+                            }
+                            Err(TransferExecError::Aborted(_)) => {
+                                started_flag.store(true, Ordering::SeqCst);
+                                IssueResult::Proved {
+                                    value: ImportWorkOutcome::PostContactUnproved(
+                                        "reference.import failed or unknown",
+                                    ),
+                                    settlement: None,
+                                }
+                            }
                         }
                     }
                 },
@@ -2255,6 +2278,19 @@ pub(crate) async fn run_transfer_export_attempt(
                         "state": "refused",
                         "reasonCode": "artifact_file_not_regular"
                     }),
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            }
+        }
+        Err(TransferExecError::LocalPreSendRefusal) => {
+            drop(stage);
+            AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "file.export local staging refused".to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(json!({ "failureCode": "effect_failed" })),
                 },
                 returns,
                 residue: AttemptResidue::None,

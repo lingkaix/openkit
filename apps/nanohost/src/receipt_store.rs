@@ -1391,6 +1391,7 @@ pub(crate) struct LiveCreateCandidate {
     pub(crate) storage: crate::persistent_volume::StorageAttachmentRequest,
 }
 
+#[cfg(test)]
 impl ReceiptStoreAccess for Mutex<ReceiptStore> {
     fn write_admitted(&self, key: &ReceiptKey) -> Result<GuardedReceiptAdmission, String> {
         let mut store = self
@@ -1413,49 +1414,6 @@ impl ReceiptStoreAccess for Mutex<ReceiptStore> {
         store.guarded_write_admitted(key).map(Ok)
     }
 
-    fn write_admitted_async<'a>(
-        &'a self,
-        ctx: &'a crate::exec_ctx::ExecCtx,
-        key: &'a ReceiptKey,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<
-                        Result<GuardedReceiptAdmission, crate::exec_ctx::ExecAbortReason>,
-                        String,
-                    >,
-                > + Send
-                + 'a,
-        >,
-    > {
-        Box::pin(async move {
-            loop {
-                let attempt = match self.try_lock() {
-                    Ok(mut store) => {
-                        if let Err(reason) = ctx.check() {
-                            Some(Ok(Err(reason)))
-                        } else {
-                            Some(store.guarded_write_admitted(key).map(Ok))
-                        }
-                    }
-                    Err(std::sync::TryLockError::WouldBlock) => None,
-                    Err(std::sync::TryLockError::Poisoned(_)) => {
-                        Some(Err("receipt store mutex poisoned".to_owned()))
-                    }
-                };
-                if let Some(done) = attempt {
-                    return done;
-                }
-                if let Err(reason) = ctx.check() {
-                    return Ok(Err(reason));
-                }
-                if let Err(reason) = ctx.sleep_bounded(std::time::Duration::from_millis(1)).await {
-                    return Ok(Err(reason));
-                }
-            }
-        })
-    }
-
     fn write_settled(
         &self,
         key: &ReceiptKey,
@@ -1465,32 +1423,6 @@ impl ReceiptStoreAccess for Mutex<ReceiptStore> {
             .lock()
             .map_err(|_| "receipt store mutex poisoned".to_owned())?;
         store.guarded_write_settled(key, settlement)
-    }
-
-    fn write_settled_async<'a>(
-        &'a self,
-        key: &'a ReceiptKey,
-        settlement: GuardedReceiptSettlement,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async move {
-            let mut pending = Some(settlement);
-            loop {
-                let attempt = match self.try_lock() {
-                    Ok(store) => Some(store.guarded_write_settled(
-                        key,
-                        pending.take().expect("settlement present"),
-                    )),
-                    Err(std::sync::TryLockError::WouldBlock) => None,
-                    Err(std::sync::TryLockError::Poisoned(_)) => {
-                        Some(Err("receipt store mutex poisoned".to_owned()))
-                    }
-                };
-                if let Some(done) = attempt {
-                    return done;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
     }
 
     fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
@@ -1702,13 +1634,20 @@ const WRITER_CMD_STARTED: u8 = 1;
 const WRITER_CMD_CANCELLED: u8 = 2;
 
 enum ReceiptWriterCmd {
+    /// R6: every production admission command requires an `ExecCtx` permit (no `ctx: None` path).
     WriteAdmitted {
-        ctx: Option<crate::exec_ctx::ExecCtx>,
+        ctx: crate::exec_ctx::ExecCtx,
         key: ReceiptKey,
         state: Option<Arc<AtomicU8>>,
         reply: WriterReply<
             Result<Result<GuardedReceiptAdmission, crate::exec_ctx::ExecAbortReason>, String>,
         >,
+    },
+    /// Test-only seeding admission for frozen acceptance fixtures (09:56Z SUP-ANSWER).
+    #[cfg(test)]
+    SeedAdmittedForTest {
+        key: ReceiptKey,
+        reply: WriterReply<Result<GuardedReceiptAdmission, String>>,
     },
     WriteSettled {
         key: ReceiptKey,
@@ -1778,9 +1717,7 @@ impl SharedReceiptStore {
                         {
                             continue;
                         }
-                        if let Some(ctx) = ctx
-                            && let Err(reason) = ctx.check()
-                        {
+                        if let Err(reason) = ctx.check() {
                             reply.send(Ok(Err(reason)));
                             continue;
                         }
@@ -1796,6 +1733,21 @@ impl SharedReceiptStore {
                             }
                         }
                         reply.send(res.map(Ok));
+                    }
+                    #[cfg(test)]
+                    ReceiptWriterCmd::SeedAdmittedForTest { key, reply } => {
+                        let res = store.guarded_write_admitted(&key);
+                        if matches!(res, Ok(GuardedReceiptAdmission::First)) {
+                            let req_id = receipt_key_request_id(&key);
+                            if let Ok(record) = store.read_record(req_id)
+                                && let Ok(mut idx) = index_writer.write()
+                            {
+                                idx.records.insert(req_id.to_owned(), record);
+                                idx.staged_keys.remove(req_id);
+                                idx.corrupted_keys.remove(req_id);
+                            }
+                        }
+                        reply.send(res);
                     }
                     ReceiptWriterCmd::WriteSettled {
                         key,
@@ -1992,25 +1944,20 @@ impl SharedReceiptStore {
 }
 
 impl ReceiptStoreAccess for SharedReceiptStore {
+    #[cfg(test)]
     fn write_admitted(&self, key: &ReceiptKey) -> Result<GuardedReceiptAdmission, String> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.writer_tx
-            .send(ReceiptWriterCmd::WriteAdmitted {
-                ctx: None,
+            .send(ReceiptWriterCmd::SeedAdmittedForTest {
                 key: key.clone(),
-                state: None,
                 reply: WriterReply::Sync(tx),
             })
             .map_err(|_| "receipt writer thread unavailable".to_owned())?;
-        match rx
-            .recv()
-            .map_err(|_| "receipt writer thread unavailable".to_owned())??
-        {
-            Ok(admission) => Ok(admission),
-            Err(reason) => Err(format!("receipt admission aborted: {reason}")),
-        }
+        rx.recv()
+            .map_err(|_| "receipt writer thread unavailable".to_owned())?
     }
 
+    #[cfg(test)]
     fn write_admitted_if_permitted(
         &self,
         ctx: &crate::exec_ctx::ExecCtx,
@@ -2019,7 +1966,7 @@ impl ReceiptStoreAccess for SharedReceiptStore {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.writer_tx
             .send(ReceiptWriterCmd::WriteAdmitted {
-                ctx: Some(ctx.clone()),
+                ctx: ctx.clone(),
                 key: key.clone(),
                 state: None,
                 reply: WriterReply::Sync(tx),
@@ -2055,7 +2002,7 @@ impl ReceiptStoreAccess for SharedReceiptStore {
             let (tx, mut rx) = tokio::sync::oneshot::channel();
             writer_tx
                 .send(ReceiptWriterCmd::WriteAdmitted {
-                    ctx: Some(ctx_owned),
+                    ctx: ctx_owned,
                     key: key_owned,
                     state: Some(Arc::clone(&state)),
                     reply: WriterReply::Async(tx),
@@ -2084,6 +2031,7 @@ impl ReceiptStoreAccess for SharedReceiptStore {
         })
     }
 
+    #[cfg(test)]
     fn write_settled(
         &self,
         key: &ReceiptKey,

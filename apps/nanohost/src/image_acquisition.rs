@@ -3353,81 +3353,87 @@ pub(crate) async fn run_image_acquire_attempt(
     let store = deps.image_store.clone();
     let backend = Arc::clone(&deps.image_backend);
     let digest_for_import = digest.clone();
-    let ctx_for_import = grant.ctx.clone();
-    let disposition = match handle
-        .run_blocking("image.acquire.import", move || {
-            GuardedMutation::guarded::<std::sync::Mutex<crate::receipt_store::ReceiptStore>, _, _, _, _>(
-                &ctx_for_import,
-                None,
-                None,
-                |_ctx| ValidateDecision::Proceed(()),
-                move |ctx, ()| {
-                    match backend.import_attempt_image_with_ctx(
-                        &store,
-                        &digest_for_import,
-                        ctx,
-                        &contacted_for_issue,
-                    ) {
-                        Ok(_) => IssueResult::Proved {
-                            value: Ok(()),
-                            settlement: None,
-                        },
-                        Err(ImageBackendImportError::CancelledBeforeContact) => {
-                            IssueResult::Proved {
-                                value: Err(Err(ExecAbortReason::Cancelled)),
+    let handle_for_import = handle.clone();
+    let disposition = GuardedMutation::guarded_async::<
+        crate::receipt_store::SharedReceiptStore,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    >(
+        &grant.ctx,
+        None,
+        None,
+        |_ctx| async { ValidateDecision::Proceed(()) },
+        move |ctx, ()| {
+            let ctx = ctx.clone();
+            async move {
+                match handle_for_import
+                    .run_blocking("image.acquire.import", move || {
+                        match backend.import_attempt_image_with_ctx(
+                            &store,
+                            &digest_for_import,
+                            &ctx,
+                            &contacted_for_issue,
+                        ) {
+                            Ok(_) => IssueResult::Proved {
+                                value: Ok(()),
                                 settlement: None,
-                            }
-                        }
-                        Err(ImageBackendImportError::DeadlineBeforeContact) => {
-                            IssueResult::Proved {
-                                value: Err(Err(ExecAbortReason::DeadlineExceeded)),
-                                settlement: None,
-                            }
-                        }
-                        Err(ImageBackendImportError::EpochFailedBeforeContact) => {
-                            IssueResult::Proved {
-                                value: Err(Err(ExecAbortReason::EpochFailed)),
-                                settlement: None,
-                            }
-                        }
-                        Err(ImageBackendImportError::FailedBeforeContact) => IssueResult::Proved {
-                            value: Err(Ok("image.acquire import failed")),
-                            settlement: None,
-                        },
-                        Err(ImageBackendImportError::ImportAfterContact) => {
-                            if contacted_for_issue.load(Ordering::SeqCst) {
-                                IssueResult::Uncertain {
-                                    what: "image.acquire import failed after backend contact"
-                                        .to_string(),
-                                    inspection: "inspect_local_image_store".to_string(),
+                            },
+                            Err(ImageBackendImportError::CancelledBeforeContact) => {
+                                IssueResult::Proved {
+                                    value: Err(Err(ExecAbortReason::Cancelled)),
+                                    settlement: None,
                                 }
-                            } else {
+                            }
+                            Err(ImageBackendImportError::DeadlineBeforeContact) => {
+                                IssueResult::Proved {
+                                    value: Err(Err(ExecAbortReason::DeadlineExceeded)),
+                                    settlement: None,
+                                }
+                            }
+                            Err(ImageBackendImportError::EpochFailedBeforeContact) => {
+                                IssueResult::Proved {
+                                    value: Err(Err(ExecAbortReason::EpochFailed)),
+                                    settlement: None,
+                                }
+                            }
+                            Err(ImageBackendImportError::FailedBeforeContact) => {
                                 IssueResult::Proved {
                                     value: Err(Ok("image.acquire import failed")),
                                     settlement: None,
                                 }
                             }
+                            Err(ImageBackendImportError::ImportAfterContact) => {
+                                if contacted_for_issue.load(Ordering::SeqCst) {
+                                    IssueResult::Uncertain {
+                                        what: "image.acquire import failed after backend contact"
+                                            .to_string(),
+                                        inspection: "inspect_local_image_store".to_string(),
+                                    }
+                                } else {
+                                    IssueResult::Proved {
+                                        value: Err(Ok("image.acquire import failed")),
+                                        settlement: None,
+                                    }
+                                }
+                            }
                         }
-                    }
-                },
-            )
-        })
-        .await
-    {
-        Ok(disposition) => disposition,
-        Err(_) => {
-            return AttemptWorkResult {
-                outcome: ExecutorOutcome::Unknown {
-                    what: "image.acquire import task panicked".to_string(),
-                    inspection: "inspect_local_image_store".to_string(),
-                    detail: None,
-                },
-                returns,
-                residue: AttemptResidue::Unknown,
-                proof: None,
-            };
-        }
-    };
+                    })
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(_) => IssueResult::Uncertain {
+                        what: "image.acquire import task panicked".to_string(),
+                        inspection: "inspect_local_image_store".to_string(),
+                    },
+                }
+            }
+        },
+    )
+    .await;
     let contacted = backend_contacted.load(Ordering::SeqCst);
     if let Err(reason) = grant.ctx.check() {
         return image_abort_result("image.acquire", contacted, reason, returns);
@@ -3792,99 +3798,118 @@ pub(crate) async fn run_image_build_attempt(
     let store = deps.image_store.clone();
     let backend = Arc::clone(&deps.image_backend);
     let request_id_for_evidence = request_id.clone();
-    let ctx_for_build = grant.ctx.clone();
-    let disposition_res = handle
-        .run_blocking("image.build.execute", move || {
-            GuardedMutation::guarded::<std::sync::Mutex<crate::receipt_store::ReceiptStore>, _, _, _, _>(
-                &ctx_for_build,
-                None,
-                None,
-                |_ctx| ValidateDecision::Proceed(()),
-                move |ctx, ()| {
-                    let built = plan.execute_and_admit_with_ctx(
-                        ctx,
-                        &store,
-                        acquired_at,
-                        &mutated_for_issue,
-                        |digest, alias, content, cb_ctx, cb_mutated| {
-                            backend.bind_retained_parent_with_ctx(
-                                digest, alias, content, cb_ctx, cb_mutated,
-                            )
-                        },
-                    );
-                    let digest = match built {
-                        Ok(digest) => digest,
-                        Err(_) => {
-                            let did_mutate = mutated_for_issue.load(Ordering::SeqCst);
-                            if let Err(abort) = ctx.check() {
+    let handle_for_build = handle.clone();
+    let disposition_res: Result<_, ()> = Ok(GuardedMutation::guarded_async::<
+        crate::receipt_store::SharedReceiptStore,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    >(
+        &grant.ctx,
+        None,
+        None,
+        |_ctx| async { ValidateDecision::Proceed(()) },
+        move |ctx, ()| {
+            let ctx = ctx.clone();
+            async move {
+                match handle_for_build
+                    .run_blocking("image.build.execute", move || {
+                        let built = plan.execute_and_admit_with_ctx(
+                            &ctx,
+                            &store,
+                            acquired_at,
+                            &mutated_for_issue,
+                            |digest, alias, content, cb_ctx, cb_mutated| {
+                                backend.bind_retained_parent_with_ctx(
+                                    digest, alias, content, cb_ctx, cb_mutated,
+                                )
+                            },
+                        );
+                        let digest = match built {
+                            Ok(digest) => digest,
+                            Err(_) => {
+                                let did_mutate = mutated_for_issue.load(Ordering::SeqCst);
+                                if let Err(abort) = ctx.check() {
+                                    if did_mutate {
+                                        return IssueResult::Uncertain {
+                                            what: match abort {
+                                                ExecAbortReason::Cancelled => {
+                                                    "image.build cancelled during execution"
+                                                }
+                                                ExecAbortReason::DeadlineExceeded => {
+                                                    "image.build deadline exceeded during execution"
+                                                }
+                                                ExecAbortReason::EpochFailed => {
+                                                    "image.build epoch failed during execution"
+                                                }
+                                            }
+                                            .to_string(),
+                                            inspection: "inspect_local_image_store".to_string(),
+                                        };
+                                    }
+                                    return IssueResult::Proved {
+                                        value: Err(Err(abort)),
+                                        settlement: None,
+                                    };
+                                }
                                 if did_mutate {
                                     return IssueResult::Uncertain {
-                                        what: match abort {
-                                            ExecAbortReason::Cancelled => {
-                                                "image.build cancelled during execution"
-                                            }
-                                            ExecAbortReason::DeadlineExceeded => {
-                                                "image.build deadline exceeded during execution"
-                                            }
-                                            ExecAbortReason::EpochFailed => {
-                                                "image.build epoch failed during execution"
-                                            }
-                                        }
-                                        .to_string(),
+                                        what: "image.build failed".to_string(),
                                         inspection: "inspect_local_image_store".to_string(),
                                     };
                                 }
                                 return IssueResult::Proved {
-                                    value: Err(Err(abort)),
+                                    value: Err(Ok("image.build failed")),
                                     settlement: None,
                                 };
                             }
+                        };
+                        if backend
+                            .import_attempt_image_with_ctx(&store, &digest, &ctx, &mutated_for_issue)
+                            .is_err()
+                        {
+                            let did_mutate = mutated_for_issue.load(Ordering::SeqCst);
                             if did_mutate {
                                 return IssueResult::Uncertain {
-                                    what: "image.build failed".to_string(),
+                                    what: "image.build import failed".to_string(),
                                     inspection: "inspect_local_image_store".to_string(),
                                 };
                             }
                             return IssueResult::Proved {
-                                value: Err(Ok("image.build failed")),
+                                value: Err(Ok("image.build import failed")),
                                 settlement: None,
                             };
                         }
-                    };
-                    if backend
-                        .import_attempt_image_with_ctx(&store, &digest, ctx, &mutated_for_issue)
-                        .is_err()
-                    {
-                        let did_mutate = mutated_for_issue.load(Ordering::SeqCst);
-                        if did_mutate {
-                            return IssueResult::Uncertain {
-                                what: "image.build import failed".to_string(),
-                                inspection: "inspect_local_image_store".to_string(),
+                        let evidence = ImageEffectEvidence::new(&request_id_for_evidence, &digest);
+                        if evidence
+                            .validate_result_identity(&request_id_for_evidence)
+                            .is_err()
+                        {
+                            return IssueResult::Proved {
+                                value: Err(Ok("image.build result rejected")),
+                                settlement: None,
                             };
                         }
-                        return IssueResult::Proved {
-                            value: Err(Ok("image.build import failed")),
+                        IssueResult::Proved {
+                            value: Ok(evidence.resulting_digest().to_string()),
                             settlement: None,
-                        };
-                    }
-                    let evidence = ImageEffectEvidence::new(&request_id_for_evidence, &digest);
-                    if evidence
-                        .validate_result_identity(&request_id_for_evidence)
-                        .is_err()
-                    {
-                        return IssueResult::Proved {
-                            value: Err(Ok("image.build result rejected")),
-                            settlement: None,
-                        };
-                    }
-                    IssueResult::Proved {
-                        value: Ok(evidence.resulting_digest().to_string()),
-                        settlement: None,
-                    }
-                },
-            )
-        })
-        .await;
+                        }
+                    })
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(_) => IssueResult::Uncertain {
+                        what: "image build worker task panicked".to_string(),
+                        inspection: "inspect_local_image_store".to_string(),
+                    },
+                }
+            }
+        },
+    )
+    .await);
     let _ = handle.cleanup(staged_parent);
     let disposition = match disposition_res {
         Ok(disposition) => disposition,

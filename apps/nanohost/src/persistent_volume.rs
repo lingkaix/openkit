@@ -1898,53 +1898,61 @@ pub(crate) async fn run_storage_purge_attempt(
     let mut store = deps.store;
     let storage_ref = spec.storage_ref;
     let attachment_generation = spec.attachment_generation;
-    let ctx_for_purge = grant.ctx.clone();
-    let disposition = match handle
-        .run_blocking("storage.purge", move || {
-            GuardedMutation::guarded::<std::sync::Mutex<crate::receipt_store::ReceiptStore>, _, _, _, _>(
-                &ctx_for_purge,
-                None,
-                None,
-                |_ctx| ValidateDecision::Proceed(()),
-                move |ctx, ()| match store.purge_with_ctx(&storage_ref, attachment_generation, ctx) {
-                    Ok(result) => IssueResult::Proved {
-                        value: Ok(result),
-                        settlement: None,
-                    },
-                    Err((abort, false)) => IssueResult::Proved {
-                        value: Err(abort),
-                        settlement: None,
-                    },
-                    Err((abort, true)) => {
-                        let what = match abort {
-                            ExecAbortReason::Cancelled => "cancelled_after_contact",
-                            ExecAbortReason::DeadlineExceeded => "deadline_exceeded_after_contact",
-                            ExecAbortReason::EpochFailed => "epoch_failed_after_contact",
-                        };
-                        IssueResult::Uncertain {
-                            what: what.to_string(),
-                            inspection: "inspect_host_state".to_string(),
+    let handle_for_purge = handle.clone();
+    let disposition = GuardedMutation::guarded_async::<
+        crate::receipt_store::SharedReceiptStore,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    >(
+        &grant.ctx,
+        None,
+        None,
+        |_ctx| async { ValidateDecision::Proceed(()) },
+        move |ctx, ()| {
+            let ctx = ctx.clone();
+            async move {
+                match handle_for_purge
+                    .run_blocking("storage.purge", move || {
+                        match store.purge_with_ctx(&storage_ref, attachment_generation, &ctx) {
+                            Ok(result) => IssueResult::Proved {
+                                value: Ok(result),
+                                settlement: None,
+                            },
+                            Err((abort, false)) => IssueResult::Proved {
+                                value: Err(abort),
+                                settlement: None,
+                            },
+                            Err((abort, true)) => {
+                                let what = match abort {
+                                    ExecAbortReason::Cancelled => "cancelled_after_contact",
+                                    ExecAbortReason::DeadlineExceeded => {
+                                        "deadline_exceeded_after_contact"
+                                    }
+                                    ExecAbortReason::EpochFailed => "epoch_failed_after_contact",
+                                };
+                                IssueResult::Uncertain {
+                                    what: what.to_string(),
+                                    inspection: "inspect_host_state".to_string(),
+                                }
+                            }
                         }
-                    }
-                },
-            )
-        })
-        .await
-    {
-        Ok(disposition) => disposition,
-        Err(_) => {
-            return AttemptWorkResult {
-                outcome: ExecutorOutcome::Unknown {
-                    what: "storage worker task panicked".to_string(),
-                    inspection: "inspect_host_state".to_string(),
-                    detail: None,
-                },
-                returns,
-                residue: AttemptResidue::Unknown,
-                proof: None,
-            };
-        }
-    };
+                    })
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(_) => IssueResult::Uncertain {
+                        what: "storage worker task panicked".to_string(),
+                        inspection: "inspect_host_state".to_string(),
+                    },
+                }
+            }
+        },
+    )
+    .await;
     match disposition.into_kind() {
         DispositionKind::ProvedOutcome {
             value: Some(Ok(result)),
