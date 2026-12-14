@@ -653,21 +653,21 @@ impl AttemptHandle {
             .cleanup_for_entry(&self.key, Arc::clone(&self.entry), stage)
     }
 
-    /// Runs blocking work on Tokio's blocking pool (or dedicated release pool for Stop) as a
-    /// registered `ChildResource::Thread` child of this attempt (U5 / H7).
+    /// Single blocking handover gate unifying `run_blocking` and `run_metadata_blocking` (U5 / H7 / R2-3).
     ///
-    /// Queue claim and revoke race atomically over the same `JoinTicket`:
-    /// - if the attempt context aborts while the job is still unclaimed (`QUEUED`), the ticket is
-    ///   released immediately, `f` never runs, and `Err(...)` returns without waiting behind a
-    ///   saturated blocking pool;
-    /// - once a worker thread claims the job (`STARTED`), the join barrier holds until `f` ends.
+    /// Ordering rule: a job whose STARTED claim precedes the cancel latch keeps its join barrier;
+    /// any other job never calls `f`. Withdrawal always waits on the join ticket, which the gate
+    /// releases on every exit path.
     // Owner of attempt runtime task/blocking/cleanup spawning.
     #[allow(clippy::disallowed_methods)]
-    pub async fn run_blocking<T, F>(
+    async fn run_blocking_cancellable<T, F>(
         &self,
-        label: impl Into<String>,
+        ctx: &super::exec_ctx::ExecCtx,
+        label: String,
+        abort_on_epoch: bool,
+        #[cfg_attr(not(test), allow(unused_variables))] is_metadata: bool,
         f: F,
-    ) -> Result<T, String>
+    ) -> Result<T, BlockingError>
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
@@ -676,33 +676,105 @@ impl AttemptHandle {
         const STARTED: u8 = 1;
         const REVOKED: u8 = 2;
 
-        let ctx = &self.entry.ctx;
-        let abort_on_epoch = !self.is_release;
-        if let Err(abort) = ctx.check()
-            && (abort_on_epoch
-                || !matches!(abort, super::exec_ctx::ExecAbortReason::EpochFailed))
-        {
-            return Err(format!("attempt blocking child aborted before queue: {abort}"));
+        fn permitted(
+            ctx: &super::exec_ctx::ExecCtx,
+            abort_on_epoch: bool,
+        ) -> Result<(), super::exec_ctx::ExecAbortReason> {
+            match ctx.check() {
+                Ok(()) => Ok(()),
+                Err(super::exec_ctx::ExecAbortReason::EpochFailed) if !abort_on_epoch => Ok(()),
+                Err(abort) => Err(abort),
+            }
         }
 
-        let label = label.into();
+        if let Err(abort) = permitted(ctx, abort_on_epoch) {
+            return Err(BlockingError::Aborted(abort));
+        }
+
         let ticket = self
             .register_child(ChildResource::Thread {
                 label: label.clone(),
             })
-            .ok_or_else(|| format!("attempt {:?} is not active", self.key.attempt_id))?;
+            .ok_or_else(|| {
+                BlockingError::Failed(format!("attempt {:?} is not active", self.key.attempt_id))
+            })?;
         let ticket_slot = Arc::new(Mutex::new(Some(ticket)));
         let ticket_slot_worker = Arc::clone(&ticket_slot);
         let state = Arc::new(AtomicU8::new(QUEUED));
         let state_worker = Arc::clone(&state);
-        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<Result<T, ()>>();
+        let (done_tx, mut done_rx) =
+            tokio::sync::oneshot::channel::<Result<T, BlockingError>>();
 
+        // RAII drop guard revokes the queued slot if caller drops the future before claim (U5 / D12).
+        struct PreEnqueueRevokeGuard {
+            state: Arc<AtomicU8>,
+            ticket_slot: Arc<Mutex<Option<JoinTicket>>>,
+        }
+        impl Drop for PreEnqueueRevokeGuard {
+            fn drop(&mut self) {
+                if self
+                    .state
+                    .compare_exchange(QUEUED, REVOKED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                    && let Some(ticket) = self
+                        .ticket_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                {
+                    let _ = ticket.mark_joined(true, None);
+                }
+            }
+        }
+        let _drop_guard = PreEnqueueRevokeGuard {
+            state: Arc::clone(&state),
+            ticket_slot: Arc::clone(&ticket_slot),
+        };
+
+        let ctx_worker = ctx.clone();
+        let label_worker = label.clone();
         let job = move || {
+            #[cfg(test)]
+            if is_metadata {
+                super::test_points::hit_worker_metadata_dispatch_blocking();
+            }
+            // Observe the latched withdrawal before claiming STARTED so a withdrawn queued job
+            // releases its join ticket and never enters `f`.
+            if let Err(abort) = permitted(&ctx_worker, abort_on_epoch) {
+                if state_worker
+                    .compare_exchange(QUEUED, REVOKED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                    && let Some(ticket) = ticket_slot_worker
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                {
+                    let _ = ticket.mark_joined(true, None);
+                }
+                let _ = done_tx.send(Err(BlockingError::Aborted(abort)));
+                return;
+            }
             if state_worker
                 .compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
                 return;
+            }
+            // Re-check immediately after winning STARTED to close the CAS race window.
+            if let Err(abort) = permitted(&ctx_worker, abort_on_epoch) {
+                if let Some(ticket) = ticket_slot_worker
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                {
+                    let _ = ticket.mark_joined(true, None);
+                }
+                let _ = done_tx.send(Err(BlockingError::Aborted(abort)));
+                return;
+            }
+            #[cfg(test)]
+            if is_metadata {
+                super::test_points::record_worker_metadata_started();
             }
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
             let ticket = ticket_slot_worker
@@ -720,7 +792,9 @@ impl AttemptHandle {
                     // Drop ticket without `mark_joined`: transfers child to unreaped bucket and
                     // signals the off-loop reaper (never proves exit on panic).
                     drop(ticket);
-                    let _ = done_tx.send(Err(()));
+                    let _ = done_tx.send(Err(BlockingError::Failed(format!(
+                        "attempt blocking child '{label_worker}' panicked"
+                    ))));
                 }
             }
         };
@@ -732,17 +806,18 @@ impl AttemptHandle {
         } else {
             drop(tokio::task::spawn_blocking(job));
             #[cfg(test)]
-            super::test_points::record_blocking_job_queued();
+            if !is_metadata {
+                super::test_points::record_blocking_job_queued();
+            }
         }
 
-        let wait_started = |rx: tokio::sync::oneshot::Receiver<Result<T, ()>>,
+        let wait_started = |rx: tokio::sync::oneshot::Receiver<Result<T, BlockingError>>,
                             label: String| async move {
             match rx.await {
-                Ok(Ok(value)) => Ok(value),
-                Ok(Err(())) => Err(format!("attempt blocking child '{label}' panicked")),
-                Err(_) => Err(format!(
+                Ok(result) => result,
+                Err(_) => Err(BlockingError::Failed(format!(
                     "attempt blocking child '{label}' channel dropped"
-                )),
+                ))),
             }
         };
 
@@ -756,9 +831,10 @@ impl AttemptHandle {
             biased;
             res = &mut done_rx => {
                 return match res {
-                    Ok(Ok(value)) => Ok(value),
-                    Ok(Err(())) => Err(format!("attempt blocking child '{label}' panicked")),
-                    Err(_) => Err(format!("attempt blocking child '{label}' channel dropped")),
+                    Ok(result) => result,
+                    Err(_) => Err(BlockingError::Failed(format!(
+                        "attempt blocking child '{label}' channel dropped"
+                    ))),
                 };
             }
             reason = ctx.wait_until_aborted() => reason,
@@ -774,8 +850,6 @@ impl AttemptHandle {
             .compare_exchange(QUEUED, REVOKED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            // U5 / H7: proved never started; release ticket immediately so AttemptExited does not
-            // wait behind a saturated blocking pool.
             if let Some(ticket) = ticket_slot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -783,13 +857,33 @@ impl AttemptHandle {
             {
                 let _ = ticket.mark_joined(true, None);
             }
-            return Err(format!(
-                "attempt blocking child '{label}' revoked before start: {aborted}"
-            ));
+            return Err(BlockingError::Aborted(aborted));
         }
 
-        // Already claimed by a blocking worker thread: U5/D3 keeps the join barrier until done.
+        // STARTED claim preceded cancel latch: keep join barrier until job releases its ticket.
         wait_started(done_rx, label).await
+    }
+
+    /// Runs blocking work on Tokio's blocking pool (or dedicated release pool for Stop) as a
+    /// registered `ChildResource::Thread` child of this attempt via the single handover gate (U5 / H7 / R2-3).
+    pub async fn run_blocking<T, F>(
+        &self,
+        label: impl Into<String>,
+        f: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let label = label.into();
+        self.run_blocking_cancellable(&self.entry.ctx, label.clone(), !self.is_release, false, f)
+            .await
+            .map_err(|err| match err {
+                BlockingError::Aborted(abort) => {
+                    format!("attempt blocking child '{label}' aborted: {abort}")
+                }
+                BlockingError::Failed(msg) => msg,
+            })
     }
 
     /// Runs post-cancel cleanup or pre-dispatch failure-inspection blocking work as a registered
@@ -841,15 +935,7 @@ impl AttemptHandle {
         self.is_release
     }
 
-    /// Runs a metadata probe blocking job registered in this attempt slot BEFORE enqueue (U5).
-    ///
-    /// Races revoke vs claim atomically before starting the OS command:
-    /// - revoke first => queued item is void and never starts;
-    /// - claim first => child holds responsibility until process group is empty (`ESRCH`) and joined.
-    ///
-    /// Release attempts (`Stop`) execute on the dedicated release worker pool.
-    // Owner of attempt runtime task/blocking/cleanup spawning.
-    #[allow(clippy::disallowed_methods)]
+    /// Runs a metadata probe blocking job via the single handover gate (U5 / H7 / R2-3).
     pub async fn run_metadata_blocking<T, F>(
         &self,
         ctx: &super::exec_ctx::ExecCtx,
@@ -860,143 +946,8 @@ impl AttemptHandle {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        const QUEUED: u8 = 0;
-        const CLAIMED: u8 = 1;
-        const REVOKED: u8 = 2;
-
-        if let Err(abort) = ctx.check() {
-            return Err(BlockingError::Aborted(abort));
-        }
-        let label = label.into();
-        let ticket = self
-            .register_child(ChildResource::Thread {
-                label: label.clone(),
-            })
-            .ok_or_else(|| {
-                BlockingError::Failed(format!("attempt {:?} is not active", self.key.attempt_id))
-            })?;
-        let ticket_slot = Arc::new(Mutex::new(Some(ticket)));
-        let ticket_slot_worker = Arc::clone(&ticket_slot);
-        let state = Arc::new(AtomicU8::new(QUEUED));
-        let state_worker = Arc::clone(&state);
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<T, ()>>();
-
-        // RAII drop guard revokes the queued slot if caller drops the future before claim (U5 / D12).
-        struct PreEnqueueRevokeGuard {
-            state: Arc<AtomicU8>,
-            ticket_slot: Arc<Mutex<Option<JoinTicket>>>,
-        }
-        impl Drop for PreEnqueueRevokeGuard {
-            fn drop(&mut self) {
-                if self
-                    .state
-                    .compare_exchange(QUEUED, REVOKED, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                    && let Some(ticket) = self
-                        .ticket_slot
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .take()
-                {
-                    let _ = ticket.mark_joined(true, None);
-                }
-            }
-        }
-        let _drop_guard = PreEnqueueRevokeGuard {
-            state: Arc::clone(&state),
-            ticket_slot: Arc::clone(&ticket_slot),
-        };
-
-        let ctx_worker = ctx.clone();
-        let job = move || {
-            #[cfg(test)]
-            super::test_points::hit_worker_metadata_dispatch_blocking();
-            if ctx_worker.check().is_err() {
-                if state_worker
-                    .compare_exchange(QUEUED, REVOKED, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                    && let Some(ticket) = ticket_slot_worker
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .take()
-                {
-                    let _ = ticket.mark_joined(true, None);
-                }
-                return;
-            }
-            if state_worker
-                .compare_exchange(QUEUED, CLAIMED, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return;
-            }
-            #[cfg(test)]
-            super::test_points::record_worker_metadata_started();
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-            let ticket = ticket_slot_worker
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            match outcome {
-                Ok(value) => {
-                    if let Some(ticket) = ticket {
-                        let _ = ticket.mark_joined(true, None);
-                    }
-                    let _ = done_tx.send(Ok(value));
-                }
-                Err(_panic) => {
-                    drop(ticket);
-                    let _ = done_tx.send(Err(()));
-                }
-            }
-        };
-        if self.is_release {
-            drop(self.runtime.dispatch_release_blocking(job));
-        } else {
-            drop(tokio::task::spawn_blocking(job));
-        }
-
-        let mut done_rx = done_rx;
-        let aborted = tokio::select! {
-            biased;
-            res = &mut done_rx => {
-                return match res {
-                    Ok(Ok(value)) => Ok(value),
-                    Ok(Err(())) => Err(BlockingError::Failed(format!(
-                        "attempt metadata child '{label}' panicked"
-                    ))),
-                    Err(_) => Err(BlockingError::Failed(format!(
-                        "attempt metadata child '{label}' channel dropped"
-                    ))),
-                };
-            }
-            reason = ctx.wait_until_aborted() => reason,
-        };
-
-        if state
-            .compare_exchange(QUEUED, REVOKED, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            if let Some(ticket) = ticket_slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-            {
-                let _ = ticket.mark_joined(true, None);
-            }
-            return Err(BlockingError::Aborted(aborted));
-        }
-
-        // Claimed first: wait until the child completes and joins its process group.
-        match done_rx.await {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(())) => Err(BlockingError::Failed(format!(
-                "attempt metadata child '{label}' panicked"
-            ))),
-            Err(_) => Err(BlockingError::Failed(format!(
-                "attempt metadata child '{label}' channel dropped"
-            ))),
-        }
+        self.run_blocking_cancellable(ctx, label.into(), true, true, f)
+            .await
     }
 
     /// Adopts a standing service under this incarnation and spawns its long-lived async task
