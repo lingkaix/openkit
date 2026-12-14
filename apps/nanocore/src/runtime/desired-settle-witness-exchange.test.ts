@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -116,6 +117,7 @@ async function openExchange(label: string, settleSandboxStopReceipt?: () => Prom
     identityId: runtimeTarget.identityId,
     deploymentId: runtimeTarget.deploymentId,
     connectionGeneration: runtimeTarget.connectionGeneration,
+    connectionId: randomUUID(),
     physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
     receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
     nativeStorage,

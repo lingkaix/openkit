@@ -348,7 +348,13 @@ async function resultPort() {
   const peer = await owner.connectPeer();
   expect(await peer.admit()).toMatchObject({ ok: true, connectionGeneration: 1 });
   await peer.ready(1);
-  const f = await idleResident(owner);
+  const connectionId = owner.authority.connectionId?.(peer.physical);
+  if (!connectionId) throw new Error('The admitted peer has no connection ID.');
+  const f = await idleResident({
+    ...owner,
+    exchange: owner.exchangeFor(peer.physical, { ...owner.readiness, connectionId }),
+    connection: peer.physical,
+  });
   const receipt = {
     observer: {
       targetId,

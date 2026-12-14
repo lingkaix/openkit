@@ -1,10 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HostObjectInventorySchema } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { expect, onTestFinished, vi } from 'vitest';
-import { createNanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
+import {
+  createNanoHostObjectExchange,
+  type NanoHostExchangeReadiness,
+} from '../runtime/nanohost-object-exchange.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -81,21 +85,23 @@ export async function host(start: 'ready' | 'unallocated' = 'ready') {
   const connection = {};
   const renew = vi.fn<() => void>();
   // Keep the already authenticated first connection's tuple, even after Native advances.
-  const readiness = { ...scope, ...session, nativeStorage: storage };
-  const exchange = createNanoHostObjectExchange({
-    requireExchangeReadiness: (current) => {
-      expect(current).toBe(connection);
-      return readiness;
-    },
-    readCurrentReadiness: () => readiness,
-    readFallbackTargetId: () => targetId,
-    readNativeStorage: () => storage,
-    readCoreDb: () => core,
-    onHealthySync: renew,
-    readSettledPreparedImage: async () => null,
-    settlePreparedImage: async () => {},
-    createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
-  });
+  const readiness = { ...scope, ...session, connectionId: randomUUID(), nativeStorage: storage };
+  function exchangeFor(connection: object, readiness: NanoHostExchangeReadiness) {
+    return createNanoHostObjectExchange({
+      requireExchangeReadiness: (current) => {
+        expect(current).toBe(connection);
+        return readiness;
+      },
+      readCurrentReadiness: () => readiness,
+      readFallbackTargetId: () => targetId,
+      readNativeStorage: () => storage,
+      readCoreDb: () => core,
+      onHealthySync: renew,
+      readSettledPreparedImage: async () => null,
+      settlePreparedImage: async () => {},
+      createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+    });
+  }
   const object = (id: string) => readNanoHostDesiredObject(core.sqlite, targetId, id);
   return {
     core,
@@ -104,7 +110,9 @@ export async function host(start: 'ready' | 'unallocated' = 'ready') {
     target,
     allocate,
     ready,
-    exchange,
+    exchange: exchangeFor(connection, readiness),
+    exchangeFor,
+    readiness,
     connection,
     renew,
     object,

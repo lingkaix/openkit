@@ -536,7 +536,7 @@ async function allocationData(core: Fx['core']) {
 }
 async function allocation() {
   const { f, spec, sandboxId, step } = await allocationRequest();
-  await f.exchange.admitSandboxObject({ spec, commitAllocationDecision: true });
+  await f.exchange.admitSandboxObject({ spec });
   expect(step()).toEqual({ phase: 'open', state: 'intent' });
   expect(f.object(sandboxId)).toMatchObject({ want: 'run', contactLevel: 0 });
   return { f, spec, sandboxId, step };
@@ -658,11 +658,9 @@ it('DB15 B-P2 a terminal Sandbox failure cannot turn into Running while residue 
   });
 });
 
-it('DB16 B-P3 D05 a caller flag cannot omit the journal obligation of an actual Turn allocation', async () => {
+it('DB16 B-P3 D05 an admitted Turn allocation always has a journal obligation', async () => {
   const { f, spec, sandboxId, step } = await allocationRequest();
-  const result = await observe(
-    f.exchange.admitSandboxObject({ spec, commitAllocationDecision: false })
-  );
+  const result = await observe(f.exchange.admitSandboxObject({ spec }));
   if (!result.ok) {
     expect(f.object(sandboxId)).toBeNull();
     return;
@@ -776,8 +774,18 @@ it('DB20 B-P1 B-P5 S1 a Run added during Native handoff may not be emitted at co
 
 it('DB21 B-P3 a missing original connection cannot become a synthetic live Run binding', async () => {
   const f = await host();
+  const readiness = {
+    targetId,
+    identityId: targetId,
+    deploymentId: f.deploymentId,
+    physicalEpoch,
+    receiptStoreId,
+    connectionGeneration: 1,
+    nativeStorage: f.storage,
+  };
+  const exchange = f.exchangeFor(f.connection, readiness);
   const wire = journal(f).observePosts();
-  await observe(f.exchange.upsertDesiredObject(targetId, simpleImage()));
+  await observe(exchange.upsertDesiredObject(targetId, simpleImage()));
   const [post] = wire.posted(objectId);
   expect.soft(post?.expectedTenure?.connectionId).not.toBe([targetId, physicalEpoch, 1].join(':'));
   expect(f.object(objectId)).toBeNull();

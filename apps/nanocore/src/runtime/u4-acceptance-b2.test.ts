@@ -268,7 +268,7 @@ async function allocationRequest() {
 }
 async function allocation() {
   const { f, spec, sandboxId, step } = await allocationRequest();
-  await f.exchange.admitSandboxObject({ spec, commitAllocationDecision: true });
+  await f.exchange.admitSandboxObject({ spec });
   expect(step()).toEqual({ phase: 'open', state: 'intent' });
   expect(f.object(sandboxId)).toMatchObject({ want: 'run', contactLevel: 0 });
   return { f, spec, sandboxId, step };
@@ -359,18 +359,15 @@ it('D04 B20 S2 an upsert withdrawal must settle an unexposed allocation like adv
   expect(step()).toEqual({ phase: 'closed', state: 'cancelled' });
 });
 
-it('D05 B04 W1 a mutable allocation flag cannot remove a Turn journal obligation during authorization', async () => {
+it('D05 B04 W1 Turn allocation retains its journal obligation across authorization', async () => {
   const { f, spec, sandboxId, step } = await allocationRequest();
   const request = {
     spec,
-    commitAllocationDecision: true,
     authorize: async () => {
       await Promise.resolve();
     },
   };
-  const posted = f.exchange.admitSandboxObject(request);
-  request.commitAllocationDecision = false;
-  await posted;
+  await f.exchange.admitSandboxObject(request);
   expect(f.object(sandboxId)).toMatchObject({ want: 'run', contactLevel: 0 });
   expect(step()).toEqual({ phase: 'open', state: 'intent' });
 });

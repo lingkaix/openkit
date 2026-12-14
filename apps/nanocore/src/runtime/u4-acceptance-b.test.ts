@@ -746,7 +746,7 @@ it('B20 S3 S10 a Core-only Sandbox withdrawal cannot leave its bound allocation 
     sandboxBindingRef,
     packageSnapshotId,
   };
-  await f.exchange.admitSandboxObject({ spec, commitAllocationDecision: true });
+  await f.exchange.admitSandboxObject({ spec });
   const step = () =>
     core.sqlite
       .prepare(

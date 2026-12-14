@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -267,6 +268,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         identityId: runtimeTarget.identityId,
         deploymentId: runtimeTarget.deploymentId,
         connectionGeneration: runtimeTarget.connectionGeneration,
+        connectionId: randomUUID(),
         physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
@@ -411,6 +413,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         identityId: runtimeTarget.identityId,
         deploymentId: runtimeTarget.deploymentId,
         connectionGeneration: runtimeTarget.connectionGeneration,
+        connectionId: randomUUID(),
         physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
@@ -556,6 +559,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         identityId: runtimeTarget.identityId,
         deploymentId: runtimeTarget.deploymentId,
         connectionGeneration: runtimeTarget.connectionGeneration,
+        connectionId: randomUUID(),
         physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
@@ -698,6 +702,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         identityId: runtimeTarget.identityId,
         deploymentId: runtimeTarget.deploymentId,
         connectionGeneration: runtimeTarget.connectionGeneration,
+        connectionId: randomUUID(),
         physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
@@ -891,6 +896,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         identityId: runtimeTarget.identityId,
         deploymentId: runtimeTarget.deploymentId,
         connectionGeneration: runtimeTarget.connectionGeneration,
+        connectionId: randomUUID(),
         physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
@@ -1048,6 +1054,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         identityId: runtimeTarget.identityId,
         deploymentId: runtimeTarget.deploymentId,
         connectionGeneration: runtimeTarget.connectionGeneration,
+        connectionId: randomUUID(),
         physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
@@ -1202,6 +1209,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         identityId: runtimeTarget.identityId,
         deploymentId: runtimeTarget.deploymentId,
         connectionGeneration: runtimeTarget.connectionGeneration,
+        connectionId: randomUUID(),
         physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
@@ -1313,6 +1321,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         identityId: runtimeTarget.identityId,
         deploymentId: runtimeTarget.deploymentId,
         connectionGeneration: runtimeTarget.connectionGeneration,
+        connectionId: randomUUID(),
         physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
@@ -1412,6 +1421,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         identityId: runtimeTarget.identityId,
         deploymentId: runtimeTarget.deploymentId,
         connectionGeneration: runtimeTarget.connectionGeneration,
+        connectionId: randomUUID(),
         physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
@@ -1515,6 +1525,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         identityId: runtimeTarget.identityId,
         deploymentId: runtimeTarget.deploymentId,
         connectionGeneration: runtimeTarget.connectionGeneration,
+        connectionId: randomUUID(),
         physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
@@ -1799,6 +1810,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         identityId: runtimeTarget.identityId,
         deploymentId: runtimeTarget.deploymentId,
         connectionGeneration: runtimeTarget.connectionGeneration,
+        connectionId: randomUUID(),
         physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
@@ -1822,9 +1834,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           SELECT RAISE(ABORT, 'injected_a1_desired_failure');
         END;
       `);
-      await expect(
-        exchange.admitSandboxObject({ spec, commitAllocationDecision: true })
-      ).rejects.toThrow();
+      await expect(exchange.admitSandboxObject({ spec })).rejects.toThrow();
       expect(
         coreDb.sqlite.prepare('SELECT 1 FROM control_executions WHERE id = ?').get(executionId)
       ).toBeUndefined();
@@ -1834,7 +1844,6 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       coreDb.sqlite.exec('DROP TRIGGER u3_fail_a1_desired;');
       const admittedResult = await exchange.admitSandboxObject({
         spec,
-        commitAllocationDecision: true,
       });
       expect(admittedResult.revision).toBe(1);
       const allocRoot = readExecutionJournalRoot(coreDb, {
@@ -1869,7 +1878,6 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
             backendSessionId: incarnation2,
             createRequestId: createRequest2,
           },
-          commitAllocationDecision: true,
         })
       ).rejects.toThrow(/NOT_ENQUEUED/);
       expect(
@@ -1923,7 +1931,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         physicalEpoch: TEST_EPOCH,
         connectionGeneration: 1,
         receiptStoreId: TEST_STORE,
-        connectionId: `${targetId}:${TEST_EPOCH}:1`,
+        connectionId: randomUUID(),
       };
 
       const requestId = 'a4'.repeat(32);
@@ -2190,6 +2198,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         identityId: runtimeTarget.identityId,
         deploymentId: runtimeTarget.deploymentId,
         connectionGeneration: runtimeTarget.connectionGeneration,
+        connectionId: expectedTenure.connectionId,
         physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
