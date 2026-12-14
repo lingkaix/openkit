@@ -2,8 +2,11 @@ import type { Database } from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { OperationError } from '../operation-error.js';
-import { readWorkspaceLifecycleAtRoot } from '../storage/control-store-worker-client.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
+import {
+  type CoreDb,
+  openAdmittedWorkspaceReadDb,
+  readWorkspaceLifecycleAtRoot,
+} from '../storage/db.js';
 import { readActiveParticipantLaunchesWithJoinCommit } from '../storage/lifecycle-commit-p03.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import {

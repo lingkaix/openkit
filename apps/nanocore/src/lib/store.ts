@@ -302,7 +302,6 @@ import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
   nativeUserDatabasePath,
-  readWorkspaceLifecycleAtRoot,
 } from '../storage/control-store-worker-client.js';
 import {
   bindWorkspaceSqlite,
@@ -310,6 +309,7 @@ import {
   openCoreReadDb,
   openWorkspaceDbAtRoot,
   openWorkspaceReadDb,
+  readWorkspaceLifecycleAtRoot,
   type UserDb,
   type WorkspaceDb,
 } from '../storage/db.js';

@@ -4,22 +4,10 @@ import type Database from 'better-sqlite3';
 import { type SQL, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import {
-  readDecidingReceiptAsEvidence,
-  readDecidingReceiptRow,
-  readReceiptPruneHorizon,
-} from './core-write-receipts.js';
 import type { WorkspaceDb } from './db.js';
 import { serverStoragePath } from './fs-layout.js';
 
-export {
-  ControlStoreWorkerError,
-  readDecidingReceiptAsEvidence,
-  readDecidingReceiptRow,
-  readReceiptPruneHorizon,
-  serverStoragePath,
-  type WorkspaceDb,
-};
+export { ControlStoreWorkerError, serverStoragePath, type WorkspaceDb };
 
 /** Durable original-key commit record written atomically inside the deciding P03 transaction (S-1). */
 export interface DurableOriginalCommitInput {

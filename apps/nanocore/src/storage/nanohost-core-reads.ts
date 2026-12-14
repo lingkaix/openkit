@@ -30,8 +30,6 @@ import {
 import { controlStoreDriverFailure } from './control-store-config.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import type {
-  CoreWriteOriginalKey,
-  CoreWriteReadbackEvidence,
   CurrentHostReadyFacts,
   NanoHostCaptureGateInput,
   OpeningGeneration,
@@ -48,11 +46,7 @@ import type {
 } from './core-write-reads.js';
 import { bindWorkspaceSqlite } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
-import {
-  readDecidingReceiptAsEvidence,
-  readDurableOriginalCommitByRequestId,
-  readReceiptPruneHorizon,
-} from './lifecycle-commit-p03.js';
+import { readDurableOriginalCommitByRequestId } from './lifecycle-commit-p03.js';
 import {
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
@@ -909,133 +903,6 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
       }
     }
   );
-}
-
-/**
- * Product original-key readback executor (W8, D1-W8, X6, `01:15Z SUP-ANSWER`).
- * Never uses test-only readback; compares original durable key + digest against complete durable history.
- * For `host-desired-object` / `execution-step`, C2b owns the product digest recomputation; if a C2b delegate
- * is provided, it runs inside this verified snapshot.
- */
-export function executeProductReadback(
-  opening: VerifiedReadOpening,
-  input: {
-    readonly originalKey: CoreWriteOriginalKey;
-    readonly inputDigest: string;
-    readonly frozenCommand?: unknown;
-    readonly expectedProductDigest?: string | undefined;
-    readonly writerRealEndObserved?: boolean | undefined;
-    readonly attemptStartedAtMs?: number | undefined;
-    readonly c2bDelegate?: (
-      sqlite: Database.Database,
-      originalKey: CoreWriteOriginalKey,
-      inputDigest: string
-    ) => CoreWriteReadbackEvidence;
-  }
-): CoreWriteReadbackEvidence {
-  const { originalKey, inputDigest } = input;
-  const writerRealEndObserved = input.writerRealEndObserved ?? false;
-  const attemptStartedAtMs = input.attemptStartedAtMs;
-  if (typeof inputDigest !== 'string' || inputDigest.trim().length === 0) {
-    return {
-      kind: 'still-unknown',
-      originalKey,
-      reason: 'incomplete-history',
-    };
-  }
-  if (!verifyPhysicalFileIdentity(opening.path, opening.identity)) {
-    return {
-      kind: 'still-unknown',
-      originalKey,
-      reason: 'reattach-failed',
-    };
-  }
-  let sqlite: Database.Database;
-  try {
-    sqlite = new Database(opening.path, { readonly: true, fileMustExist: true, timeout: 1_000 });
-  } catch {
-    return {
-      kind: 'still-unknown',
-      originalKey,
-      reason: 'reattach-failed',
-    };
-  }
-  try {
-    sqlite.pragma('query_only = ON');
-    sqlite.exec('BEGIN DEFERRED');
-    try {
-      if (input.c2bDelegate) {
-        return input.c2bDelegate(sqlite, originalKey, inputDigest);
-      }
-      const orm = drizzle(sqlite);
-      const hasTable = (table: string): boolean =>
-        orm.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ${table}`) !==
-        undefined;
-
-      // Ruling 4a (SUP-W1-READBACK-1214) Step 1: exact deciding receipt is final evidence
-      // (same digest = committed; different digest = input-conflict), never second-guessed from domain tables.
-      const hasIdempotencyRequests = hasTable('idempotency_requests');
-      const hasNativeOriginalCommits = hasTable('lifecycle_original_commits');
-      if (hasIdempotencyRequests) {
-        const receiptEvidence = readDecidingReceiptAsEvidence(
-          sqlite,
-          'core-idempotency-requests',
-          originalKey,
-          inputDigest
-        );
-        if (receiptEvidence !== null) {
-          return receiptEvidence;
-        }
-      }
-      if (hasNativeOriginalCommits) {
-        const nativeEvidence = readDecidingReceiptAsEvidence(
-          sqlite,
-          'nanohost-native-original-owner',
-          originalKey,
-          inputDigest
-        );
-        if (nativeEvidence !== null) {
-          return nativeEvidence;
-        }
-      }
-
-      // Ruling 4a Step 2: no receipt exists; consult receipt_prune_horizon BEFORE writer/attempt liveness.
-      const pruneHorizon = readReceiptPruneHorizon(sqlite);
-      if (
-        pruneHorizon !== null &&
-        pruneHorizon.pruneGeneration > 0 &&
-        (attemptStartedAtMs === undefined || attemptStartedAtMs <= pruneHorizon.prunedThroughMs)
-      ) {
-        return { kind: 'still-unknown', originalKey, reason: 'pruned-history' };
-      }
-
-      if (!hasIdempotencyRequests && !hasNativeOriginalCommits) {
-        return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-      }
-
-      if (!writerRealEndObserved) {
-        return { kind: 'still-unknown', originalKey, reason: 'attempt-running' };
-      }
-
-      return { kind: 'proved-not-committed', originalKey, inputDigest, historyComplete: true };
-    } finally {
-      if (sqlite.inTransaction) {
-        try {
-          sqlite.exec('ROLLBACK');
-        } catch {
-          // Best-effort read rollback.
-        }
-      }
-    }
-  } catch {
-    return {
-      kind: 'still-unknown',
-      originalKey,
-      reason: 'incomplete-history',
-    };
-  } finally {
-    sqlite.close();
-  }
 }
 
 /** Verifies that Native's committed worker-image settlement matches Core's handoff receipt (WB3 / DB07). */

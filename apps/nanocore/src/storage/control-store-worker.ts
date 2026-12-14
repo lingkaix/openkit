@@ -419,6 +419,7 @@ import {
   DEFAULT_CORE_WRITE_RECEIPT_RETENTION_MS,
   extractReplayReplyFromReceipt,
   lookupDecidingReceiptInTx,
+  pruneSettledDecidingReceiptsInTx,
   recordDecidingReceiptInTx,
 } from './core-write-receipts.js';
 import {
@@ -4035,6 +4036,16 @@ const transactionHandlers: {
       const db = 'userId' in scope ? nativeUserDb(owner, scope.userId) : owner.scopeDb;
       if (!db) throw new ControlProductPreconditionError();
       result = applyControlAdmission(db, input);
+      pruneSettledDecidingReceiptsInTx(db.sqlite, {
+        ownerKind:
+          'userId' in scope
+            ? 'user-idempotency-requests'
+            : 'coreId' in scope
+              ? 'core-idempotency-requests'
+              : 'workspace-idempotency-requests',
+        nowIso: input.stage === 'record' ? input.receipt.createdAt : input.referenceTime,
+        maxDeleteRows: 10_000,
+      });
     } else if ('kind' in request.transition && request.transition.kind === 'scheduler-work') {
       if (owner.scopeDb?.scope !== 'core' || !request.preparedSchedulerAdmission)
         throw new ControlProductPreconditionError();

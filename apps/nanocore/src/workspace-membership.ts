@@ -1,14 +1,12 @@
 import { fetchWorkerWorkspaceMembershipSnapshots } from './auth/workspace-membership-worker-read.js';
 import { isScopeAdmitted } from './bootstrap/readiness.js';
 import type { FsStore } from './lib/store.js';
-import {
-  getControlStoreWorkerClient,
-  readWorkspaceLifecycleAtRoot,
-} from './storage/control-store-worker-client.js';
+import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import {
   type CoreDb,
   enterWorkspaceLifecycleTransition,
   readWorkspaceLifecycle,
+  readWorkspaceLifecycleAtRoot,
 } from './storage/db.js';
 import type { ControlPrivateWorkspaceInput } from './storage/private-workspace-codecs.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';

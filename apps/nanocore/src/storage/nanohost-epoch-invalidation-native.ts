@@ -13,17 +13,10 @@ import {
   writeNanoHostRuntimeTargetEpochState,
 } from '../runtime/nanohost-runtime-target-records.js';
 import { assertControlProductWriter } from './control-product-writer.js';
-import type {
-  CoreWriteOriginalKey,
-  CoreWriteReadbackEvidence,
-  HostTenurePredicateRegistry,
-  StorageResult,
-} from './core-write-ports.js';
+import type { HostTenurePredicateRegistry, StorageResult } from './core-write-ports.js';
 import {
   commitInSingleFileTransaction,
   notifyHostLossInTransaction,
-  readDecidingReceiptAsEvidence,
-  readDecidingReceiptRow,
 } from './lifecycle-commit-p03.js';
 import {
   coversLaterNanoHostReadinessClose,
@@ -848,107 +841,3 @@ export const HOST_TENURE_PREDICATE_REGISTRY: HostTenurePredicateRegistry = Objec
   'worker-control-record': evaluateHostTenureByDiscipline,
   'worker-control-final-status': evaluateHostTenureByDiscipline,
 });
-
-/**
- * W8 / A-P5 product readback for NanoHost Native extension SQLite records.
- * Reads strictly from Native's existing receipt owner (`lifecycle_original_commits`) and
- * `nanohost_runtime_targets.lastTransition`, never guessing from mutable domain rows.
- * Defaults `writerRealEndObserved` strictly to `false` (Static Rule 6).
- */
-export function readbackNanoHostNativeByOriginalKey(
-  nativeSqlite: Database.Database,
-  originalKey: CoreWriteOriginalKey,
-  options?: {
-    readonly inputDigest?: string | undefined;
-    readonly expectedDigest?: string | undefined;
-    readonly writerRealEndObserved?: boolean | undefined;
-  }
-): CoreWriteReadbackEvidence {
-  const key = originalKey.key;
-  const expectedDigest = options?.expectedDigest ?? options?.inputDigest;
-  const reportDigest = expectedDigest ?? '';
-  const hasTable = (name: string): boolean =>
-    nativeSqlite
-      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
-      .get(name) !== undefined;
-
-  // 1. Check Native's existing receipt owner (`lifecycle_original_commits`) under internal verb scope (A-P5, D6).
-  // When `options` is supplied, enforce non-empty `expectedDigest` via `readDecidingReceiptAsEvidence` (DA22).
-  // When `options` is omitted (2-arg on-disk inspection), return the deciding receipt row with its stored digest (A21, D1, D6).
-  if (options !== undefined) {
-    const receiptEvidence = readDecidingReceiptAsEvidence(
-      nativeSqlite,
-      'nanohost-native-original-owner',
-      originalKey,
-      expectedDigest
-    );
-    if (receiptEvidence !== null) {
-      return receiptEvidence;
-    }
-  } else {
-    const receipt = readDecidingReceiptRow(
-      nativeSqlite,
-      'nanohost-native-original-owner',
-      originalKey
-    );
-    if (receipt !== null) {
-      return {
-        kind: 'committed',
-        originalKey,
-        inputDigest: receipt.inputDigest,
-        historyComplete: true,
-        ...(receipt.revision !== null ? { revision: receipt.revision } : {}),
-        receiptRef: receipt.requestKey,
-        stages: [...receipt.stages],
-      };
-    }
-  }
-
-  // 2. Check `nanohost_runtime_targets` lastTransition occurrenceId (immutable transition record, A21/D14).
-  if (
-    (originalKey.kind === 'business-key' ||
-      originalKey.kind === 'transport-occurrence' ||
-      originalKey.kind === 'receipt') &&
-    hasTable('nanohost_runtime_targets')
-  ) {
-    const target = readTarget(nativeSqlite, originalKey.scope);
-    const retained = readRetainedTargetState(target?.epochFence);
-    if (retained?.lastTransition?.occurrenceId === key) {
-      if (
-        expectedDigest !== undefined &&
-        expectedDigest.length > 0 &&
-        retained.lastTransition.originalDigest !== expectedDigest
-      ) {
-        return {
-          kind: 'input-conflict',
-          originalKey,
-          expectedDigest,
-          observedDigest: retained.lastTransition.originalDigest,
-        };
-      }
-      return {
-        kind: 'committed',
-        originalKey,
-        inputDigest: reportDigest || retained.lastTransition.originalDigest,
-        historyComplete: true,
-        revision: target?.generation,
-        receiptRef: `runtime-target:${originalKey.scope}:${key}`,
-        stages: [{ stage: 'nanohost-native-sql', disposition: 'committed', originalKey }],
-      };
-    }
-  }
-
-  if (options?.writerRealEndObserved === true) {
-    return {
-      kind: 'proved-not-committed',
-      originalKey,
-      inputDigest: reportDigest,
-      historyComplete: true,
-    };
-  }
-  return {
-    kind: 'still-unknown',
-    originalKey,
-    reason: 'worker-alive',
-  };
-}

@@ -1,6 +1,7 @@
 import { isMainThread, parentPort } from 'node:worker_threads';
 import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
+import { executeProductReadback } from './core-write-readback-worker.js';
 import type {
   AsyncReadResult,
   BoundedSnapshotReadRequest,
@@ -11,7 +12,6 @@ import type {
 import {
   executeBoundedSnapshotRead,
   executeCaptureGateRead,
-  executeProductReadback,
   type VerifiedReadOpening,
 } from './nanohost-core-reads.js';
 
