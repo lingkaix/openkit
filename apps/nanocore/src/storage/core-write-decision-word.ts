@@ -1,5 +1,6 @@
 import { addAbortListener } from 'node:events';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
+import { emitCoreWriteDecisionTransition } from './core-write-test-seams.js';
 import type { MonotonicMs } from './core-write-time.js';
 
 /**
@@ -26,6 +27,107 @@ const GENERATION_SHIFT = 4n;
 export const MAX_DECISION_GENERATION = (1n << 60n) - 1n;
 
 let nextDedicatedGeneration = 1n;
+
+interface DecisionCellObserverState {
+  readonly attemptId: number;
+  readonly operation: string;
+  readonly databaseKey: string;
+  readonly originalKey: CoreWriteOriginalKey;
+  revokedEmitted: boolean;
+  decidingEmitted: boolean;
+  finalEmitted: boolean;
+}
+
+const cellObserverMetadata = new WeakMap<
+  SharedArrayBuffer,
+  Map<number, DecisionCellObserverState>
+>();
+
+function readCellObserverState(cell: DecisionCellRef): DecisionCellObserverState | undefined {
+  return cellObserverMetadata.get(cell.buffer)?.get(cell.index);
+}
+
+function emitObservedTransition(
+  state: DecisionCellObserverState | undefined,
+  nextState: 'OPEN' | 'DECIDING' | 'REVOKED' | 'COMMITTED' | 'NOT_COMMITTED',
+  reason?: string
+): void {
+  if (!state) return;
+  if (nextState === 'REVOKED') {
+    if (state.revokedEmitted) return;
+    state.revokedEmitted = true;
+  } else if (nextState === 'DECIDING') {
+    if (state.decidingEmitted) return;
+    state.decidingEmitted = true;
+  } else if (nextState === 'COMMITTED' || nextState === 'NOT_COMMITTED') {
+    if (state.finalEmitted) return;
+    state.finalEmitted = true;
+  }
+  emitCoreWriteDecisionTransition({
+    attemptId: state.attemptId,
+    operation: state.operation,
+    databaseKey: state.databaseKey,
+    originalKey: state.originalKey,
+    state: nextState,
+    ...(reason !== undefined ? { reason } : {}),
+  });
+}
+
+/**
+ * Binds read-only attempt metadata to an owner-created decision cell or multi-stage plan and emits the initial `OPEN`
+ * transition from the decision-cell owner (`core-write-decision-word.ts`).
+ */
+export function attachDecisionCellObserverMetadata(
+  target: DecisionCellRef | MultiStageDecisionPlan,
+  meta: {
+    readonly attemptId: number;
+    readonly operation: string;
+    readonly databaseKey: string;
+    readonly originalKey: CoreWriteOriginalKey;
+  }
+): void {
+  const state: DecisionCellObserverState = {
+    attemptId: meta.attemptId,
+    operation: meta.operation,
+    databaseKey: meta.databaseKey,
+    originalKey: meta.originalKey,
+    revokedEmitted: false,
+    decidingEmitted: false,
+    finalEmitted: false,
+  };
+  const cells = 'stages' in target ? target.stages.map((entry) => entry.cell) : [target];
+  for (const cell of cells) {
+    let byIndex = cellObserverMetadata.get(cell.buffer);
+    if (!byIndex) {
+      byIndex = new Map();
+      cellObserverMetadata.set(cell.buffer, byIndex);
+    }
+    byIndex.set(cell.index, state);
+  }
+  emitObservedTransition(state, 'OPEN');
+}
+
+/**
+ * Records worker-thread settlement (`DECIDING` when crossed, then `COMMITTED | NOT_COMMITTED`) on Main from the
+ * correlated `CommandFinalAck`, emitted by the decision-cell owner without double-firing.
+ */
+export function observeDecisionCellWorkerSettlement(
+  target: DecisionCellRef | MultiStageDecisionPlan,
+  ack: CommandFinalAck
+): void {
+  const primaryCell = 'stages' in target ? target.stages[0]?.cell : target;
+  if (!primaryCell) return;
+  const state = readCellObserverState(primaryCell);
+  if (!state) return;
+  const enteredDeciding =
+    ack.decisionState === 'COMMITTED' ||
+    ack.stages.some((stage) => stage.disposition === 'committed');
+  if (enteredDeciding) {
+    emitObservedTransition(state, 'DECIDING');
+  }
+  emitObservedTransition(state, ack.decisionState === 'COMMITTED' ? 'COMMITTED' : 'NOT_COMMITTED');
+  cellObserverMetadata.delete(primaryCell.buffer);
+}
 
 /** Byte size of one unsigned 64-bit atomic command decision cell. */
 export const DECISION_CELL_BYTES = BigUint64Array.BYTES_PER_ELEMENT;
@@ -202,7 +304,10 @@ export function readDecisionWord(cell: DecisionCellRef): DecodedDecisionWord {
  * Main-thread revoke transition (`OPEN -> REVOKED`) matching both generation and state in one unsigned 64-bit CAS (W4, A7).
  * Returning `true` proves this stage has not crossed its irrevocable point.
  */
-export function tryMainRevoke(cell: DecisionCellRef): {
+export function tryMainRevoke(
+  cell: DecisionCellRef,
+  reason?: string
+): {
   readonly revoked: boolean;
   readonly observed: DecodedDecisionWord;
 } {
@@ -211,6 +316,7 @@ export function tryMainRevoke(cell: DecisionCellRef): {
   const desired = packDecisionWord(cell.generation, DECISION_WORD_STATE.REVOKED);
   const previous = Atomics.compareExchange(view, cell.index, expected, desired);
   if (previous === expected) {
+    emitObservedTransition(readCellObserverState(cell), 'REVOKED', reason);
     return { revoked: true, observed: unpackDecisionWord(desired) };
   }
   return { revoked: false, observed: unpackDecisionWord(previous) };
@@ -221,7 +327,10 @@ export function tryMainRevoke(cell: DecisionCellRef): {
  * Earlier stages already in `DECIDING` / `COMMITTED` / `UNKNOWN` are preserved intact; later still-OPEN stages
  * close immediately so they cannot cross their irrevocable points after Main revokes.
  */
-export function tryMainRevokeStagePlan(plan: MultiStageDecisionPlan): MultiStageRevokeResult {
+export function tryMainRevokeStagePlan(
+  plan: MultiStageDecisionPlan,
+  reason?: string
+): MultiStageRevokeResult {
   const revokedStages: CoreWriteCommitStageKind[] = [];
   const alreadyPastOpenStages: {
     readonly stage: CoreWriteCommitStageKind;
@@ -232,7 +341,7 @@ export function tryMainRevokeStagePlan(plan: MultiStageDecisionPlan): MultiStage
     readonly observed: DecodedDecisionWord;
   }[] = [];
   for (const entry of plan.stages) {
-    const result = tryMainRevoke(entry.cell);
+    const result = tryMainRevoke(entry.cell, reason);
     stageStates.push({ stage: entry.stage, observed: result.observed });
     if (result.revoked) {
       revokedStages.push(entry.stage);
@@ -260,6 +369,7 @@ export function tryWorkerDecide(cell: DecisionCellRef): {
   const desired = packDecisionWord(cell.generation, DECISION_WORD_STATE.DECIDING);
   const previous = Atomics.compareExchange(view, cell.index, expected, desired);
   if (previous === expected) {
+    emitObservedTransition(readCellObserverState(cell), 'DECIDING');
     return { won: true, observed: unpackDecisionWord(desired) };
   }
   return { won: false, observed: unpackDecisionWord(previous) };
@@ -276,7 +386,8 @@ export function tryWorkerDecide(cell: DecisionCellRef): {
 export function sealDecisionFinal(
   cell: DecisionCellRef,
   fromState: 'OPEN' | 'REVOKED' | 'DECIDING',
-  finalState: DecisionWordFinalStateName
+  finalState: DecisionWordFinalStateName,
+  reason?: string
 ): boolean {
   if ((fromState === 'OPEN' || fromState === 'REVOKED') && finalState !== 'NOT_COMMITTED') {
     throw new Error(`A ${fromState} decision cell can only finalize to NOT_COMMITTED.`);
@@ -284,7 +395,11 @@ export function sealDecisionFinal(
   const view = new BigUint64Array(cell.buffer);
   const expected = packDecisionWord(cell.generation, DECISION_WORD_STATE[fromState]);
   const desired = packDecisionWord(cell.generation, DECISION_WORD_STATE[finalState]);
-  return Atomics.compareExchange(view, cell.index, expected, desired) === expected;
+  const won = Atomics.compareExchange(view, cell.index, expected, desired) === expected;
+  if (won && (finalState === 'COMMITTED' || finalState === 'NOT_COMMITTED')) {
+    emitObservedTransition(readCellObserverState(cell), finalState, reason);
+  }
+  return won;
 }
 
 /**
@@ -299,13 +414,13 @@ export function attachNonSuppressibleAbortRevoke(
   if (!signal) return () => {};
   const trigger = () => {
     if ('stages' in target) {
-      const result = tryMainRevokeStagePlan(target);
+      const result = tryMainRevokeStagePlan(target, 'aborted');
       if (result.revokedStages.length > 0) {
         onRevoked?.(result);
       }
       return;
     }
-    const result = tryMainRevoke(target);
+    const result = tryMainRevoke(target, 'aborted');
     if (result.revoked) {
       onRevoked?.(result.observed);
     }

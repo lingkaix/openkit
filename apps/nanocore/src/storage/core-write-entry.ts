@@ -75,13 +75,16 @@ import {
   freezePlainEntryValue,
 } from './core-write-command.js';
 import {
+  attachDecisionCellObserverMetadata,
   attachNonSuppressibleAbortRevoke,
   type CommandFinalAck,
   createCommandDecisionCell,
   createMultiStageDecisionPlan,
   type DecisionCellRef,
   type MultiStageDecisionPlan,
+  observeDecisionCellWorkerSettlement,
   readDecisionWord,
+  sealDecisionFinal,
   tryMainRevoke,
   tryMainRevokeStagePlan,
 } from './core-write-decision-word.js';
@@ -115,11 +118,7 @@ import {
   requiresCurrentReadyTenure,
   resolveHostAuthorityWriteFamily,
 } from './core-write-tenure.js';
-import {
-  bindCoreWriteTestSeams,
-  emitCoreWriteDecisionTransition,
-  emitCoreWriteEntryObservation,
-} from './core-write-test-seams.js';
+import { bindCoreWriteTestSeams, emitCoreWriteEntryObservation } from './core-write-test-seams.js';
 import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
@@ -446,6 +445,9 @@ export interface CoreWriteEntry<
   readonly hostPlacement: CoreHostPlacementRule;
   readonly reconciler: CoreWriteC1Reconciler;
   readonly reader: BoundedSnapshotReader;
+  assertAdmitted(options?: CoreWriteCallOptions): void;
+  isAdmitted(options?: CoreWriteCallOptions): boolean;
+  awaitSupervised<T>(work: Promise<T>, options?: CoreWriteCallOptions): Promise<T>;
   execute(
     command: ControlWorkerCommand,
     args?: CoreWriteEntryExecuteArgs<TRecovery>
@@ -1174,6 +1176,72 @@ export function createCoreWriteEntry<
 
   registerDefaultRevokeConnectionCommands((connectionId) => revokeConnectionCommands(connectionId));
 
+  /** Sole Main admission check for Core write operations (signal + monotonic deadline). */
+  const assertAdmitted = (options?: CoreWriteCallOptions): void => {
+    if (options?.signal?.aborted) {
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    }
+    if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs())) {
+      throw new ControlStoreWorkerError('busy', 'not-committed');
+    }
+  };
+
+  /** Non-throwing admission predicate for optional Main pre-commit guards (e.g., tryPause). */
+  const isAdmitted = (options?: CoreWriteCallOptions): boolean => {
+    if (options?.signal?.aborted) return false;
+    if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs())) return false;
+    return true;
+  };
+
+  /** Sole Main supervised pre-commit wait racing any Main-side drain against caller signal + deadline. */
+  const awaitSupervised = async <T>(
+    work: Promise<T>,
+    options?: CoreWriteCallOptions
+  ): Promise<T> => {
+    assertAdmitted(options);
+    if (!options?.signal && !options?.deadline) return work;
+    return await new Promise<T>((resolvePromise, rejectPromise) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (onAbort && options?.signal) {
+          options.signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
+      };
+      const finishResolve = (value: T) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolvePromise(value);
+      };
+      const finishReject = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(error);
+      };
+      if (options?.signal) {
+        onAbort = () => finishReject(new ControlStoreWorkerError('precondition', 'not-committed'));
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+      if (options?.deadline) {
+        const waitMs = Math.max(0, Math.ceil(remainingTimeMs(options.deadline, nowMonotonicMs())));
+        timer = setTimeout(
+          () => finishReject(new ControlStoreWorkerError('busy', 'not-committed')),
+          waitMs
+        );
+        timer.unref?.();
+      }
+      work.then(finishResolve, finishReject);
+    });
+  };
+
   const complete = (
     id: number,
     reply?: SuccessReply,
@@ -1534,26 +1602,7 @@ export function createCoreWriteEntry<
     }
     const ack: CommandFinalAck = wireAck;
     const emitAckTransitions = () => {
-      const dbKey = 'database' in entry.command ? entry.command.database : 'control-store';
-      const enteredDeciding =
-        ack.decisionState === 'COMMITTED' ||
-        ack.stages.some((stage) => stage.disposition === 'committed');
-      if (enteredDeciding) {
-        emitCoreWriteDecisionTransition({
-          attemptId: entry.request.id,
-          operation: entry.request.operation,
-          databaseKey: dbKey,
-          originalKey: entry.originalKey,
-          state: 'DECIDING',
-        });
-      }
-      emitCoreWriteDecisionTransition({
-        attemptId: entry.request.id,
-        operation: entry.request.operation,
-        databaseKey: dbKey,
-        originalKey: entry.originalKey,
-        state: ack.decisionState === 'COMMITTED' ? 'COMMITTED' : 'NOT_COMMITTED',
-      });
+      observeDecisionCellWorkerSettlement(entry.stagePlan ?? entry.decisionCell, ack);
     };
     if (entry.callerSettledEarly) {
       if (reconciler.settleLateAckOnce(ack, entry.decisionCell)) {
@@ -2631,27 +2680,19 @@ export function createCoreWriteEntry<
         const settleCallerOnRevokeOrExpiry = (reason: 'aborted' | 'expired') => {
           if (pending.get(id) !== entry || entry.callerSettledEarly) return;
           if (!entry.posted) {
-            const revokedNow = entry.stagePlan
-              ? tryMainRevokeStagePlan(entry.stagePlan).revokedStages.length > 0
-              : tryMainRevoke(entry.decisionCell).revoked;
-            if (revokedNow) {
-              emitCoreWriteDecisionTransition({
-                attemptId: id,
-                operation: entry.request.operation,
-                databaseKey: database ?? 'control-store',
-                originalKey: entry.originalKey,
-                state: 'REVOKED',
-                reason,
-              });
+            if (entry.stagePlan) {
+              tryMainRevokeStagePlan(entry.stagePlan, reason);
+              for (const stage of entry.stagePlan.stages) {
+                if (!sealDecisionFinal(stage.cell, 'REVOKED', 'NOT_COMMITTED', reason)) {
+                  sealDecisionFinal(stage.cell, 'OPEN', 'NOT_COMMITTED', reason);
+                }
+              }
+            } else {
+              tryMainRevoke(entry.decisionCell, reason);
+              if (!sealDecisionFinal(entry.decisionCell, 'REVOKED', 'NOT_COMMITTED', reason)) {
+                sealDecisionFinal(entry.decisionCell, 'OPEN', 'NOT_COMMITTED', reason);
+              }
             }
-            emitCoreWriteDecisionTransition({
-              attemptId: id,
-              operation: entry.request.operation,
-              databaseKey: database ?? 'control-store',
-              originalKey: entry.originalKey,
-              state: 'NOT_COMMITTED',
-              reason,
-            });
             complete(
               id,
               undefined,
@@ -2663,27 +2704,16 @@ export function createCoreWriteEntry<
             return;
           }
           let provedNotCommitted = false;
-          let revokedNow = false;
           if (entry.stagePlan) {
-            revokedNow = tryMainRevokeStagePlan(entry.stagePlan).revokedStages.length > 0;
+            tryMainRevokeStagePlan(entry.stagePlan, reason);
             provedNotCommitted = entry.stagePlan.stages.every((stage) => {
               const state = readDecisionWord(stage.cell).state;
               return state === 'REVOKED' || state === 'NOT_COMMITTED';
             });
           } else {
-            revokedNow = tryMainRevoke(entry.decisionCell).revoked;
+            tryMainRevoke(entry.decisionCell, reason);
             const state = readDecisionWord(entry.decisionCell).state;
             provedNotCommitted = state === 'REVOKED' || state === 'NOT_COMMITTED';
-          }
-          if (revokedNow) {
-            emitCoreWriteDecisionTransition({
-              attemptId: id,
-              operation: entry.request.operation,
-              databaseKey: database ?? 'control-store',
-              originalKey: entry.originalKey,
-              state: 'REVOKED',
-              reason,
-            });
           }
           entry.callerSettledEarly = true;
           if (reason === 'expired') {
@@ -2716,12 +2746,11 @@ export function createCoreWriteEntry<
           attachClassifiedWriteInputDigest(unknownErr, entry.inputDigest);
           entry.reject(unknownErr);
         };
-        emitCoreWriteDecisionTransition({
+        attachDecisionCellObserverMetadata(stagePlan ?? decisionCell, {
           attemptId: id,
           operation: entry.request.operation,
           databaseKey: database ?? 'control-store',
           originalKey: entry.originalKey,
-          state: 'OPEN',
         });
         if (callOptions?.signal) {
           entry.detachAbort = attachNonSuppressibleAbortRevoke(
@@ -2737,18 +2766,25 @@ export function createCoreWriteEntry<
         ) {
           entry.detachConnection = connectionRegistry.register(
             expectedTenure.connectionId,
-            stagePlan ?? decisionCell,
-            () => {
-              emitCoreWriteDecisionTransition({
-                attemptId: id,
-                operation: entry.request.operation,
-                databaseKey: database ?? 'control-store',
-                originalKey: entry.originalKey,
-                state: 'REVOKED',
-                reason: 'connection-revoked',
-              });
-            }
+            stagePlan ?? decisionCell
           );
+        }
+        if (command.operation === 'close' && database !== undefined) {
+          // R5 / A4: Entering database close revokes all undecided pending writes on that database.
+          for (const other of pending.values()) {
+            if (
+              other === entry ||
+              !('database' in other.command) ||
+              other.command.database !== database ||
+              other.command.operation === 'close'
+            )
+              continue;
+            if (other.stagePlan) {
+              tryMainRevokeStagePlan(other.stagePlan, 'database-close');
+            } else {
+              tryMainRevoke(other.decisionCell, 'database-close');
+            }
+          }
         }
         if (command.operation !== 'shutdown' && command.operation !== 'shutdown-readers') {
           const waitMs = Math.max(0, Math.ceil(remainingTimeMs(deadline, nowMonotonicMs())));
@@ -3383,12 +3419,7 @@ export function createCoreWriteEntry<
       }
       throw error;
     }
-    if (options?.signal?.aborted) {
-      throw new ControlStoreWorkerError('precondition', 'not-committed');
-    }
-    if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs())) {
-      throw new ControlStoreWorkerError('busy', 'not-committed');
-    }
+    assertAdmitted(options);
     deps.assertAccepting();
     const failed = () => {
       if (database === undefined) return hosts.some((host) => host.failed);
@@ -3400,59 +3431,7 @@ export function createCoreWriteEntry<
       throw new ControlStoreWorkerError('busy', 'not-committed');
     }
     let resumeCommunication: (() => void) | null = null;
-    const awaitWithinBudget = async <T>(work: Promise<T>): Promise<T> => {
-      if (options?.signal?.aborted) {
-        throw new ControlStoreWorkerError('precondition', 'not-committed');
-      }
-      if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs())) {
-        throw new ControlStoreWorkerError('busy', 'not-committed');
-      }
-      if (!options?.signal && !options?.deadline) return work;
-      return await new Promise<T>((resolvePromise, rejectPromise) => {
-        let settled = false;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        let onAbort: (() => void) | undefined;
-        const cleanup = () => {
-          if (timer !== undefined) {
-            clearTimeout(timer);
-            timer = undefined;
-          }
-          if (onAbort && options?.signal) {
-            options.signal.removeEventListener('abort', onAbort);
-            onAbort = undefined;
-          }
-        };
-        const finishResolve = (value: T) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          resolvePromise(value);
-        };
-        const finishReject = (error: unknown) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          rejectPromise(error);
-        };
-        if (options?.signal) {
-          onAbort = () =>
-            finishReject(new ControlStoreWorkerError('precondition', 'not-committed'));
-          options.signal.addEventListener('abort', onAbort, { once: true });
-        }
-        if (options?.deadline) {
-          const waitMs = Math.max(
-            0,
-            Math.ceil(remainingTimeMs(options.deadline, nowMonotonicMs()))
-          );
-          timer = setTimeout(
-            () => finishReject(new ControlStoreWorkerError('busy', 'not-committed')),
-            waitMs
-          );
-          timer.unref?.();
-        }
-        work.then(finishResolve, finishReject);
-      });
-    };
+    const awaitWithinBudget = <T>(work: Promise<T>): Promise<T> => awaitSupervised(work, options);
     const dependencies: Promise<void>[] = [];
     for (const existing of backupTickets.values()) {
       if (existing.state === 'released' || existing.state === 'cancelled') continue;
@@ -3498,12 +3477,7 @@ export function createCoreWriteEntry<
       if (dependencies.length > 0) {
         await awaitWithinBudget(Promise.all(dependencies));
       }
-      if (options?.signal?.aborted) {
-        throw new ControlStoreWorkerError('precondition', 'not-committed');
-      }
-      if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs())) {
-        throw new ControlStoreWorkerError('busy', 'not-committed');
-      }
+      assertAdmitted(options);
       deps.assertAccepting();
       if (failed()) throw new ControlStoreWorkerError('unavailable', 'not-committed');
       if (database === undefined && hasRootBackupHold()) {
@@ -3543,12 +3517,7 @@ export function createCoreWriteEntry<
           completeBackupDrain();
         })
       );
-      if (options?.signal?.aborted) {
-        throw new ControlStoreWorkerError('precondition', 'not-committed');
-      }
-      if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs())) {
-        throw new ControlStoreWorkerError('busy', 'not-committed');
-      }
+      assertAdmitted(options);
       deps.assertAccepting();
       if (failed()) throw new ControlStoreWorkerError('unavailable', 'not-committed');
       ticket.state = 'held';
@@ -3696,6 +3665,9 @@ export function createCoreWriteEntry<
     hostPlacement: CORE_HOST_PLACEMENT_RULE,
     reconciler,
     reader,
+    assertAdmitted,
+    isAdmitted,
+    awaitSupervised,
     execute: (command, args) => executeInternal(command, args),
     executeSqlWrite,
     executeClassified,

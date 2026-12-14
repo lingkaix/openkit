@@ -343,9 +343,10 @@ export class CoreWriteC1ConnectionRegistry {
   ): () => void {
     if (this.revokedConnections.has(connectionId)) {
       if ('stages' in cell) {
-        if (tryMainRevokeStagePlan(cell).revokedStages.length > 0) onRevoked?.();
+        if (tryMainRevokeStagePlan(cell, 'connection-revoked').revokedStages.length > 0)
+          onRevoked?.();
       } else {
-        if (tryMainRevoke(cell).revoked) onRevoked?.();
+        if (tryMainRevoke(cell, 'connection-revoked').revoked) onRevoked?.();
       }
       return () => {};
     }
@@ -374,13 +375,13 @@ export class CoreWriteC1ConnectionRegistry {
     let revokedCount = 0;
     for (const record of set) {
       if ('stages' in record.target) {
-        const res = tryMainRevokeStagePlan(record.target);
+        const res = tryMainRevokeStagePlan(record.target, 'connection-revoked');
         if (res.revokedStages.length > 0) {
           revokedCount += 1;
           record.onRevoked?.();
         }
       } else {
-        const res = tryMainRevoke(record.target);
+        const res = tryMainRevoke(record.target, 'connection-revoked');
         if (res.revoked) {
           revokedCount += 1;
           record.onRevoked?.();

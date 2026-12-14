@@ -16,12 +16,7 @@ import {
   requiresCurrentReadyTenure,
   resolveHostAuthorityWriteFamily,
 } from './core-write-tenure.js';
-import {
-  type AbsoluteMonotonicDeadline,
-  hasRemainingTime,
-  narrowDeadline,
-  nowMonotonicMs,
-} from './core-write-time.js';
+import { type AbsoluteMonotonicDeadline, narrowDeadline } from './core-write-time.js';
 import type { ControlPhysicalForecastFiles, CoreWriteOperationName } from './core-write-types.js';
 
 // Built-in unforgeable intrinsic prototype getters captured once at module load (A8, A18).
@@ -731,14 +726,7 @@ export function freezeCoreWriteCommand<
 
   const rawLiveControl = readOwnDataField(outer, 'liveControl');
   if (rawLiveControl !== undefined) {
-    const liveObj = assertPlainOuterObject(rawLiveControl, 'liveControl');
-    const signal = readOwnDataField(liveObj, 'signal') as AbortSignal | undefined;
-    if (signal?.aborted) {
-      throw new CoreWriteEntryError(
-        'aborted_before_entry',
-        'Command signal was already aborted at entry.'
-      );
-    }
+    assertPlainOuterObject(rawLiveControl, 'liveControl');
   }
 
   const rawFamily = readOwnDataField(outer, 'family');
@@ -798,13 +786,11 @@ export function freezeCoreWriteCommand<
       : (cloneAndFreezePlainValue(rawContinuation, 0, caps, counters, new Set())
           .privateValue as OriginalSlotContinuation);
 
-  // A3: narrow effective deadline against parentDeadline BEFORE checking expiry so a follow-up can never reset its budget.
+  // A3: narrow effective deadline against parentDeadline so a follow-up can never reset its budget.
+  // Live deadline and abort admission checks live solely in `core-write-entry.ts`.
   const effectiveDeadline = continuation
     ? narrowDeadline(continuation.parentDeadline, deadlineObj)
     : deadlineObj;
-  if (!hasRemainingTime(effectiveDeadline, nowMonotonicMs())) {
-    throw new CoreWriteEntryError('expired_before_entry', 'Command deadline expired before entry.');
-  }
 
   const owner = cloneAndFreezePlainValue(rawOwner, 0, caps, counters, new Set())
     .privateValue as CoreWriteOwnerRef;
