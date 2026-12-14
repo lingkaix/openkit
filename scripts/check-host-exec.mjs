@@ -320,10 +320,13 @@ function check(file, source) {
       )
         flag('SC4', i, 'direct receipt file write');
     }
+    // Synchronous receipt writes are fixture setup only, even in the two receipt modules.
+    if (/^(?:write_admitted|write_settled)$/.test(name) && (call || /\bfn\s*$/.test(before)))
+      flag('SC4', i, 'test-only receipt write in production');
     if (
       !receipt &&
       call &&
-      (/^(?:write_admitted|write_admitted_async|write_admitted_if_permitted|write_settled|write_settled_async|guarded_write_\w+|admit|settle|admit_create|admit_stop|settle_create|settle_stop|admit_if_permitted)$/.test(
+      (/^(?:write_admitted_async|write_admitted_if_permitted|write_settled_async|guarded_write_\w+|admit|settle|admit_create|admit_stop|settle_create|settle_stop|admit_if_permitted)$/.test(
         name
       ) ||
         /(?:^|::)MutationDisposition::/.test(path))
@@ -457,7 +460,22 @@ const samples = [
     'worker.rs',
     'fn work() { store.\nwrite_admitted\n(key); }',
     'guarded_mutation.rs',
-    'fn issue() { store.write_admitted(key); }',
+    'async fn issue() { store.\nwrite_admitted_async\n(ctx, key).await; }',
+  ],
+  // generic_admit_cannot_write_without_a_permit
+  [
+    'SC4',
+    'guarded_mutation.rs',
+    'fn issue() { s.shared_receipts.write_admitted(&key); }',
+    'guarded_mutation.rs',
+    '#[cfg(test)] fn seed() { s.shared_receipts.write_admitted(&key); }',
+  ],
+  [
+    'SC4',
+    'receipt_store.rs',
+    'fn write_settled(&self, key: &ReceiptKey, value: Settlement) {}',
+    'receipt_store.rs',
+    '#[cfg(test)] fn write_settled(&self, key: &ReceiptKey, value: Settlement) {}',
   ],
   [
     'SC4',
