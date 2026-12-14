@@ -1117,3 +1117,20 @@ async fn r2_05_settled_stop_waits_for_provider_cleanup() {
     .await
     .expect("settled Stop did not release after cleanup");
 }
+
+#[tokio::test]
+async fn r2_07_settled_stop_uses_keyed_verification() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("stop-key");
+    let (_host, mut s) = session(&dir.0);
+    seed_stop(&s.shared_receipts, ID);
+    fixture::resident(&mut s, "native-id".into());
+    points::reset_exact_stop_proof_counts();
+    send(&mut s, 2, vec![sandbox(ID, Absent)]).await;
+    assert_eq!(status(&mut s, ID)["phase"], "absent");
+    let (constructed, keyed_verified) = points::exact_stop_proof_counts();
+    assert_eq!(constructed, 1);
+    assert_eq!(keyed_verified, constructed, "settled Stop skipped verification");
+}

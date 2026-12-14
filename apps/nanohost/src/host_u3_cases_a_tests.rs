@@ -797,3 +797,82 @@ fn r2_03_withdrawal_precedes_queued_image_claim() {
         assert_eq!(status(&mut s, &obj.id)["phase"], "absent");
     });
 }
+
+#[tokio::test]
+async fn r2_07_stop_result_must_match_the_admitted_layout() {
+    check_stop_layout(true).await;
+}
+
+#[tokio::test]
+async fn r2_07_omitted_writer_layout_does_not_match_a_different_target() {
+    check_stop_layout(false).await;
+}
+
+async fn check_stop_layout(include_layout: bool) {
+    use crate::epoch_runtime::StopContainers;
+    use crate::exec_core::{
+        AttemptOp, AttemptResidue, AttemptWorkResult, ControlAction, ExecutorOutcome, SpawnOutcome,
+    };
+
+    for matching in [true, false] {
+        let dir = root("stop-layout");
+        let (_host, mut s) = session(&dir.0);
+        fixture::resident(&mut s, "native-a".into());
+        let desired = sandbox(ID, Absent);
+        let mut source = desired.spec.clone();
+        if !matching {
+            source["storage"]["layoutDigest"] = json!(format!("sha256:{}", "d".repeat(64)));
+        }
+        let source = crate::contract::parse_sandbox_spec(&source).unwrap();
+        let event = frame(&mut s, 2, vec![desired]).await;
+        let (grant, loans) = s
+            .control
+            .step(event, s.clock.now())
+            .into_iter()
+            .find_map(|action| match action {
+                ControlAction::SpawnAttempt { grant, loans } => Some((grant, loans)),
+                _ => None,
+            })
+            .expect("Stop grant");
+        assert_eq!(grant.op, AttemptOp::StopObject);
+        assert_eq!(
+            matching,
+            grant.spec["storage"]["layoutDigest"] == source.storage.layout_digest
+        );
+        let epoch = s.worker_env.physical_epoch.clone();
+        let mut observation = json!({
+            "state": "detached",
+            "storageRef": source.storage.storage_ref,
+            "scopeDigest": source.storage.scope_digest,
+            "attachmentGeneration": source.storage.attachment_generation,
+        });
+        if include_layout {
+            observation["layoutDigest"] = json!(source.storage.layout_digest);
+        }
+        // Submit a genuine proof for its source layout through the normal
+        // attempt result port. The recipient must check the admitted target.
+        let result = s
+            .attempt_runtime
+            .spawn(grant, loans, move |grant, _, _| async move {
+                if !matching && include_layout {
+                    let target = crate::contract::parse_sandbox_spec(&grant.spec).unwrap();
+                    assert_eq!(
+                        StopContainers::mint_exact_stop_proof(&target, &epoch, observation.clone(), None)
+                            .unwrap_err(),
+                        "exact_stop_layout_digest_mismatch"
+                    );
+                }
+                let proof = StopContainers::mint_exact_stop_proof(&source, &epoch, observation, None)
+                    .expect("valid source observation");
+                AttemptWorkResult::simple(ExecutorOutcome::Absent { proof }, AttemptResidue::None)
+            });
+        assert!(matches!(result, SpawnOutcome::Registered { .. }));
+        join(&mut s).await;
+        let report = status(&mut s, ID);
+        assert_eq!(
+            report["phase"] == "absent",
+            matching,
+            "Stop result released a different layout"
+        );
+    }
+}
