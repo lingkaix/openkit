@@ -7,7 +7,6 @@
 mod attempt_runtime;
 mod capabilities;
 mod credential_slots;
-mod driver;
 mod exec_ctx;
 mod guarded_mutation;
 mod host_control;

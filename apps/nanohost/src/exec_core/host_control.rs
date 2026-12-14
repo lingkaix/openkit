@@ -960,6 +960,7 @@ pub struct HostControl {
     active_cancels: BTreeMap<AttemptId, AttemptCancelHandle>,
     object_revoked: BTreeMap<String, Arc<AtomicBool>>,
     driver_index: Arc<ReceiptIndexSnapshot>,
+    active_generation: Option<u64>,
     objects: BTreeMap<String, ObjectControlMeta>,
     attempt_to_object: BTreeMap<AttemptId, String>,
     untracked_census: BTreeMap<String, HostObjectStatus>,
@@ -1005,6 +1006,7 @@ impl HostControl {
             active_cancels: BTreeMap::new(),
             object_revoked: BTreeMap::new(),
             driver_index,
+            active_generation: None,
             objects: BTreeMap::new(),
             attempt_to_object: BTreeMap::new(),
             untracked_census: BTreeMap::new(),
@@ -1019,6 +1021,20 @@ impl HostControl {
         if snapshot.version() >= self.driver_index.version() {
             self.driver_index = snapshot;
         }
+    }
+
+    /// Applies one off-loop exchange completion tagged with its `connection_generation` (U8).
+    /// Stale completions from prior connection generations are dropped without mutating state.
+    pub fn complete_exchange(
+        &mut self,
+        generation: u64,
+        event: ControlEvent,
+        now: Instant,
+    ) -> Vec<ControlAction> {
+        if self.active_generation != Some(generation) {
+            return Vec::new();
+        }
+        self.step(event, now)
     }
 
     /// Closes the single Epoch owner atomically (U6): closes permits, revokes all Epoch material,
@@ -1270,6 +1286,7 @@ impl HostControl {
                 connection_generation,
                 receipt_store_id,
             } => {
+                self.active_generation = Some(connection_generation);
                 let kernel_actions = self.kernel.decide_with_index(
                     KernelEvent::SessionConnected {
                         physical_epoch,
@@ -1282,6 +1299,7 @@ impl HostControl {
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }
             ControlEvent::SessionDisconnected => {
+                self.active_generation = None;
                 self.readiness_ready = false;
                 let kernel_actions = self.kernel.decide_with_index(
                     KernelEvent::SessionDisconnected,

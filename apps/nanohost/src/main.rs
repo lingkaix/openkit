@@ -1243,12 +1243,10 @@ async fn run_object_exchange(
             return Err(failure.with_reconnect_after(Some(generation)));
         }
     };
-    if result_gen != generation {
-        return Ok(should_exchange);
-    }
     match exchanged {
         Ok((desired, canonical_bytes)) => {
-            let actions = session_loop.control.step(
+            let actions = session_loop.control.complete_exchange(
+                result_gen,
                 ControlEvent::DesiredReceived {
                     desired,
                     canonical_bytes,
@@ -1262,9 +1260,11 @@ async fn run_object_exchange(
             Ok(should_exchange)
         }
         Err(failure) => {
-            let _ = session_loop
-                .control
-                .step(ControlEvent::ExchangeFailed, session_loop.clock.now());
+            let _ = session_loop.control.complete_exchange(
+                result_gen,
+                ControlEvent::ExchangeFailed,
+                session_loop.clock.now(),
+            );
             Err(failure.with_reconnect_after(Some(generation)))
         }
     }
