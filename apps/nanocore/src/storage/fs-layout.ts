@@ -7,6 +7,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -32,6 +33,11 @@ import { assertScopeAdmitted, isScopeAdmitted, refuseScope } from '../bootstrap/
 import { BootConfigError } from '../config/mode.js';
 import { ensureEncryptedFileVaultStoreDirectory } from '../vault/vault-store-directory.js';
 import { writeFileAtomic } from './canonical-write-capacity.js';
+import {
+  ServerOwnerAdmissionError,
+  SPLIT_STORAGE_JOURNALS,
+  type SplitStorageOwner,
+} from './migrate.js';
 
 /** A supported foreign record owner violates the shared boundary, not only local record semantics. */
 export class WorkOwnershipViolationError extends Error {
@@ -1037,4 +1043,60 @@ function findConfigTemplateFile(fileName: string): string | null {
   ];
 
   return candidates.find((path) => existsSync(path)) ?? null;
+}
+
+/** Resolves an installed Server owner to its canonical SQLite path. */
+export function serverStoragePath(
+  dataRoot: string,
+  owner: 'control-kernel' | SplitStorageOwner
+): string {
+  return owner === 'control-kernel'
+    ? coreDbPath(dataRoot)
+    : resolveDataRootPath(dataRoot, 'server', SPLIT_STORAGE_JOURNALS[owner], 'state.sqlite');
+}
+
+/** Returns absent only for a missing filesystem entry. */
+async function serverOwnerMetadata(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return undefined;
+  }
+}
+
+/** Inspects a Server owner path without creating it or following owner-directory/file aliases. */
+export async function inspectServerOwnerFile(
+  dataRoot: string,
+  owner: 'control-kernel' | SplitStorageOwner
+) {
+  const path = serverStoragePath(dataRoot, owner);
+  let directory = dataRoot;
+  for (const part of relative(dataRoot, dirname(path)).split(sep)) {
+    directory = join(directory, part);
+    const metadata = await serverOwnerMetadata(directory);
+    if (!metadata) return undefined;
+    if (!metadata.isDirectory()) throw new ServerOwnerAdmissionError('unsupported');
+  }
+  const file = await serverOwnerMetadata(path);
+  if (file && (!file.isFile() || file.nlink !== 1))
+    throw new ServerOwnerAdmissionError('unsupported');
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    const sidecar = await serverOwnerMetadata(`${path}${suffix}`);
+    if (sidecar && (!sidecar.isFile() || sidecar.nlink !== 1))
+      throw new ServerOwnerAdmissionError('unsupported');
+    if (sidecar && !file) throw new ServerOwnerAdmissionError('recovery-required');
+  }
+  if (file?.size === 0) throw new ServerOwnerAdmissionError('corrupt');
+  return file;
+}
+
+/** Resolves one Light App directory. */
+export function lightAppRoot(dataRoot: string, workspaceId: string, appId: string): string {
+  return resolveDataRootPath(dataRoot, 'workspaces', workspaceId, 'light-apps', appId);
+}
+
+/** Resolves one Light App SQLite path. */
+export function lightAppDbPath(dataRoot: string, workspaceId: string, appId: string): string {
+  return join(lightAppRoot(dataRoot, workspaceId, appId), 'data.sqlite');
 }

@@ -41,12 +41,12 @@ import {
   KernelInputStepSchema,
   SelectedKernelInputSchema,
 } from '../storage/control-kernel-proof-codecs.js';
+import { assertControlProductWriter } from '../storage/control-product-writer.js';
 import {
   commandInputHash,
   type WorkerCollectionOperation,
   workerCollectionLossKind,
 } from '../storage/control-store-input.js';
-import { assertControlProductWriter } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { SandboxTurnAdmissionSchema } from '../storage/sandbox-turn-admission-codecs.js';

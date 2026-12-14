@@ -5,19 +5,19 @@ import { type SQL, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
-  openWorkspaceGenerationSqliteForWorker,
-  readWorkspaceLifecycle,
-  serverStoragePath,
-  tryBorrowWorkspaceGenerationSqliteOnMain,
-  type WorkspaceDb,
-} from './db.js';
+  readDecidingReceiptAsEvidence,
+  readDecidingReceiptRow,
+  readReceiptPruneHorizon,
+} from './core-write-receipts.js';
+import type { WorkspaceDb } from './db.js';
+import { serverStoragePath } from './fs-layout.js';
 
 export {
   ControlStoreWorkerError,
-  openWorkspaceGenerationSqliteForWorker,
-  readWorkspaceLifecycle,
+  readDecidingReceiptAsEvidence,
+  readDecidingReceiptRow,
+  readReceiptPruneHorizon,
   serverStoragePath,
-  tryBorrowWorkspaceGenerationSqliteOnMain,
   type WorkspaceDb,
 };
 

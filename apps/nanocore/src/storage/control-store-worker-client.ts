@@ -174,7 +174,6 @@ import type {
   ControlAccessTokenVerificationResult,
 } from './access-token-verification-codecs.js';
 import { AdminRecoveryError, type ControlAdminRecoveryInput } from './admin-recovery-codecs.js';
-import { lightAppDbPath } from './app-db.js';
 import {
   FileAdmissionError,
   FileStorageAdmission,
@@ -388,13 +387,11 @@ import type {
 } from './core-journal-native.js';
 import {
   type CoreDb,
-  inspectServerOwnerFile,
   openCoreReadDb,
   openServerOwnerReadConnection,
   openUserReadDb,
   readWorkspaceLifecycle,
   readWorkspaceLifecycleAtRoot,
-  serverStoragePath,
   type UserDb,
   type WorkspaceDb,
 } from './db.js';
@@ -408,8 +405,11 @@ import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
 import {
   coreDbPath,
   ensureUserLayout,
+  inspectServerOwnerFile,
+  lightAppDbPath,
   readDataRootLayoutMarker,
   resolveDataRootPath,
+  serverStoragePath,
   userDbPath,
   workspaceDbPath,
 } from './fs-layout.js';
@@ -418,7 +418,7 @@ import type {
   ControlHarnessLifecycleResult,
 } from './harness-lifecycle-codecs.js';
 import { hasPendingUserMigrations, ServerOwnerAdmissionError } from './migrate.js';
-import { NanoHostDesiredObjectsRefusal } from './nanohost-desired-objects-native.js';
+import { NanoHostDesiredObjectsRefusal } from './nanohost-desired-objects-codecs.js';
 import {
   type NanoHostEpochPlacement,
   type NanoHostRuntimeTargetEpochKernel,

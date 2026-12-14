@@ -15,8 +15,11 @@ import {
   resolveWorkspaceMembershipSnapshot,
   type WorkspaceMembershipReceiptInput,
 } from './auth/identity-port.js';
-import { type CoreDb, invalidateWorkspaceLifecycleProjection } from './storage/db.js';
-import { readWorkspaceLifecycle } from './storage/lifecycle-commit-p03.js';
+import {
+  type CoreDb,
+  invalidateWorkspaceLifecycleProjection,
+  readWorkspaceLifecycle,
+} from './storage/db.js';
 
 /** Core-only Workspace registry facts that do not expose Workspace content. */
 export interface WorkspaceRegistryFact {

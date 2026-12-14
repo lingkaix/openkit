@@ -3,6 +3,8 @@ import type Database from 'better-sqlite3';
 import { FsStore } from '../lib/store.js';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import { readProduct } from '../storage/control-store-product-records.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { deadlineFromTimeoutMs, type OpeningGeneration } from '../storage/core-write-ports.js';
 import {
   borrowAdmittedWorkspaceReadDb,
   type CoreDb,
@@ -14,7 +16,6 @@ import {
   readDurableOriginalCommitByKey,
   readDurableOriginalCommitByRequestId,
 } from '../storage/lifecycle-commit-p03.js';
-import { readNanoHostDesiredObject } from '../storage/nanohost-desired-objects-native.js';
 import { isSandboxReadyByBinding } from '../storage/sandbox-allocation-read.js';
 import {
   findNamedAgentEnvironmentPackageSnapshot,
@@ -622,12 +623,38 @@ export async function retirePreGrantCreate(
   }
   if (!binding || binding.attachmentGeneration < create.generation) {
     // S10 / R1: A Core-only allocation decision with no Native storage reservation may retire once
-    // its Core desired object is proved absent or withdrawn.
-    const desired = readNanoHostDesiredObject(
-      coreDb.sqlite,
-      anchor.runtimeTargetId,
-      anchor.backendSessionId
-    );
+    // its Core desired object is proved absent or withdrawn (read off-Main via bounded reader).
+    const client = getControlStoreWorkerClient();
+    const coreKey = `core:${coreDb.sqlite.name}`;
+    let opening = client.getOpeningRef(coreKey);
+    if (!opening) {
+      await client.open({
+        database: coreKey,
+        path: coreDb.sqlite.name,
+        create: false,
+        dataRoot: coreDb.dataRoot,
+        productOwner: { kind: 'server' },
+      });
+      opening = client.getOpeningRef(coreKey);
+    }
+    if (!opening) {
+      throw new Error('NanoHost Create pre-grant release is unproved.');
+    }
+    const observedDesired = await client.reader.readSnapshot({
+      commandClass: 'read',
+      databaseKey: coreKey,
+      expectedOpeningGeneration: opening.openingGeneration as OpeningGeneration,
+      queryName: 'nanohost.desired-object',
+      params: { targetId: anchor.runtimeTargetId, objectKey: anchor.backendSessionId },
+      deadline: deadlineFromTimeoutMs(5_000),
+    });
+    if (
+      observedDesired.state === 'unavailable' ||
+      observedDesired.state === 'failed-verification'
+    ) {
+      throw new Error('NanoHost Create pre-grant release is unproved.');
+    }
+    const desired = observedDesired.state === 'value' ? observedDesired.value : null;
     if (!desired || desired.want !== 'run') return;
     throw new Error('NanoHost Create pre-grant release is unproved.');
   }

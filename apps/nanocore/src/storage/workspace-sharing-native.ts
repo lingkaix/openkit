@@ -48,10 +48,7 @@ import { commandInputHash, presentControlFacts } from './control-store-input.js'
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import type { CoreDb } from './db.js';
-import {
-  openWorkspaceGenerationSqliteForWorker,
-  readWorkspaceLifecycle,
-} from './lifecycle-commit-p03.js';
+import { openWorkspaceGenerationSqliteForWorker, readWorkspaceLifecycle } from './db.js';
 import {
   type ControlCoreSharing,
   type ControlCoreSharingResult,

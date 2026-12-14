@@ -42,29 +42,9 @@ export interface AppDb {
   appId: string;
 }
 
-/**
- * Resolves one Light App SQLite path.
- *
- * @param dataRoot Data root.
- * @param workspaceId Workspace id.
- * @param appId App UUID.
- * @returns Absolute database path.
- */
-export function lightAppDbPath(dataRoot: string, workspaceId: string, appId: string): string {
-  return join(lightAppRoot(dataRoot, workspaceId, appId), 'data.sqlite');
-}
+export { lightAppDbPath, lightAppRoot } from './fs-layout.js';
 
-/**
- * Resolves one Light App directory.
- *
- * @param dataRoot Data root.
- * @param workspaceId Workspace id.
- * @param appId App UUID.
- * @returns Absolute app directory.
- */
-export function lightAppRoot(dataRoot: string, workspaceId: string, appId: string): string {
-  return resolveDataRootPath(dataRoot, 'workspaces', workspaceId, 'light-apps', appId);
-}
+import { lightAppDbPath, lightAppRoot } from './fs-layout.js';
 
 /**
  * Resolves the Workspace Light App inventory directory.

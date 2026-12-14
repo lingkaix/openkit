@@ -37,12 +37,7 @@ import type {
   OpeningGeneration,
   ReaderGeneration,
 } from './core-write-ports.js';
-import {
-  clampRemainingMs,
-  hasRemainingTime,
-  readDecidingReceiptAsEvidence,
-  readReceiptPruneHorizon,
-} from './core-write-ports.js';
+import { clampRemainingMs, hasRemainingTime } from './core-write-ports.js';
 import type {
   AsyncReadResult,
   BoundedSnapshotReadRequest,
@@ -54,8 +49,9 @@ import type {
 import { bindWorkspaceSqlite } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import {
-  readDurableOriginalCommitByKey,
+  readDecidingReceiptAsEvidence,
   readDurableOriginalCommitByRequestId,
+  readReceiptPruneHorizon,
 } from './lifecycle-commit-p03.js';
 import {
   readNanoHostDesiredObject,

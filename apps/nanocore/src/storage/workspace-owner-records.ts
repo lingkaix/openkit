@@ -3,8 +3,8 @@ import { deriveEntityId, WorkspaceIdSchema } from '@openkit/protocol';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import type { WorkspaceMembershipSnapshot } from '../auth/identity-port.js';
 import { insertInitialWorkspaceRegistry } from '../workspace-sharing.js';
-import type { CoreDb } from './db.js';
-import { commitInSingleFileTransaction, readWorkspaceLifecycle } from './lifecycle-commit-p03.js';
+import { type CoreDb, readWorkspaceLifecycle } from './db.js';
+import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
 
 const workspaceInitializations = new WeakMap<object, Map<string, number>>();
 

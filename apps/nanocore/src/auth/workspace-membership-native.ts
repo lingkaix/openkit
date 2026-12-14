@@ -15,10 +15,10 @@ import {
   readRawIdempotencyReceiptRow,
 } from '../storage/command-request-records.js';
 import {
-  commitInSingleFileTransaction,
   openWorkspaceGenerationSqliteForWorker,
   tryBorrowWorkspaceGenerationSqliteOnMain,
-} from '../storage/lifecycle-commit-p03.js';
+} from '../storage/db.js';
+import { commitInSingleFileTransaction } from '../storage/lifecycle-commit-p03.js';
 import {
   workspaceInvitations,
   workspaceMembers,

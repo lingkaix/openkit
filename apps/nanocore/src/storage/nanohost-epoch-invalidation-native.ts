@@ -12,17 +12,18 @@ import {
   retireNanoHostRuntimeTargetEpoch,
   writeNanoHostRuntimeTargetEpochState,
 } from '../runtime/nanohost-runtime-target-records.js';
-import { assertControlProductWriter } from './control-store-product-records.js';
+import { assertControlProductWriter } from './control-product-writer.js';
 import type {
   CoreWriteOriginalKey,
   CoreWriteReadbackEvidence,
   HostTenurePredicateRegistry,
   StorageResult,
 } from './core-write-ports.js';
-import { readDecidingReceiptAsEvidence, readDecidingReceiptRow } from './core-write-ports.js';
 import {
   commitInSingleFileTransaction,
   notifyHostLossInTransaction,
+  readDecidingReceiptAsEvidence,
+  readDecidingReceiptRow,
 } from './lifecycle-commit-p03.js';
 import {
   coversLaterNanoHostReadinessClose,
