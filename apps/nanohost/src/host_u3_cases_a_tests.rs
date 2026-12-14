@@ -740,3 +740,60 @@ async fn r1_h12_rejected_publication_cleans_up_off_loop() {
         "cleanup inside the control handler with no worker poll"
     );
 }
+
+#[test]
+fn r2_03_withdrawal_precedes_queued_image_claim() {
+    if run_in_child() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = root("withdraw-claim");
+        let (_host, mut s) = session(&dir.0);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let holder = tokio::task::spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(30));
+        });
+        timeout(LIMIT, wait).await.unwrap().unwrap();
+        let mut obj = HostDesiredObject {
+            id: "inspect-review".into(),
+            kind: crate::contract::HostObjectKind::Image,
+            want: Run,
+            spec: json!({"operation":"inspect","imageDigest":format!("sha256:{}", "a".repeat(64))}),
+        };
+        points::reset_image_inspect_callback_entered_count();
+        let queued = points::blocking_jobs_queued();
+        send(&mut s, 1, vec![obj.clone()]).await;
+        timeout(LIMIT, async {
+            while points::blocking_jobs_queued() == queued {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("ordinary job was never queued");
+        assert_eq!(status(&mut s, &obj.id)["phase"], "attempting");
+        obj.want = Absent;
+        send(&mut s, 2, vec![obj.clone()]).await;
+        assert_eq!(status(&mut s, &obj.id)["phase"], "releasing");
+
+        // Free the only blocking thread and let it pass the queued job
+        // before the current-thread runtime can poll the waiter again.
+        let (done, passed) = std::sync::mpsc::channel();
+        let after = tokio::task::spawn_blocking(move || done.send(()).unwrap());
+        tx.send(()).unwrap();
+        passed.recv_timeout(LIMIT).expect("blocking queue stalled");
+        let entered = points::image_inspect_callback_entered_count();
+        holder.await.unwrap();
+        after.await.unwrap();
+        join(&mut s).await;
+        assert_eq!(entered, 0, "withdrawn job entered the image callback");
+        assert_eq!(points::image_inspect_callback_entered_count(), 0);
+        assert_eq!(status(&mut s, &obj.id)["phase"], "absent");
+    });
+}
