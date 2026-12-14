@@ -272,7 +272,7 @@ async function openLifecycleCore(coreDb: CoreDb) {
 
 async function listPublishedWorkspacePredecessors(coreDb: CoreDb) {
   const { client, database } = await openLifecycleCore(coreDb);
-  const [result] = await client.write(database, [
+  const outcome = await client.write(database, [
     {
       mode: 'get',
       sql: `SELECT json_group_array(workspace_id) AS ids FROM workspace_registry
@@ -281,6 +281,7 @@ async function listPublishedWorkspacePredecessors(coreDb: CoreDb) {
       parameters: [restoreInventoryCommand],
     },
   ]);
+  const result = outcome.results?.[0];
   if (result?.mode !== 'get' || typeof result.row?.ids !== 'string')
     throw workspaceLifecycleConflict('Workspace restore retirement list is unavailable.');
   return WorkspaceIdSchema.array().parse(JSON.parse(result.row.ids));
