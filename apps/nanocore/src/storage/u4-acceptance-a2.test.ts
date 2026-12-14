@@ -556,7 +556,8 @@ it('D15 a stored run is not evidence for an undecided advance to absent', async 
   const { client, f, owner, command } = await setup();
   const id = 'advance';
   expect((await client.submitWrite(command(id))).ok).toBe(true);
-  const { options } = f.admission(id, undefined, 12000);
+  const advanceRequestId = `advance-want:${id}`;
+  const { options } = f.admission(advanceRequestId, undefined, 12000);
   const change = freezeCoreWriteCommand({
     family: 'host-desired-objects',
     operation: 'core-journal',
@@ -572,13 +573,14 @@ it('D15 a stored run is not evidence for an undecided advance to absent', async 
           kind: 'advance-want' as const,
           targetId,
           objectId: id,
+          advanceRequestId,
           want: 'absent' as const,
           observedAt: new Date().toISOString(),
         },
       },
     },
   });
-  const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(id)));
+  const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(advanceRequestId)));
   const controller = new AbortController();
   const pending = client.submitWrite(change, { signal: controller.signal });
   try {

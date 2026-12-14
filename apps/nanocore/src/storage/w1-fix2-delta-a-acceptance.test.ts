@@ -26,6 +26,7 @@ import type {
   OpeningGeneration,
   ReaderGeneration,
 } from './core-write-lifecycle.js';
+import { observeCoreWriteEntry } from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, targetId } from './core-write-witness-host.fixture.js';
 import { arm, journal, observe, within } from './core-write-witness-journal.fixture.js';
@@ -221,6 +222,15 @@ it('DA07 losing just the final ACK cannot turn Audit-only into a product write',
   const cmd = auditCommand(owner);
   const emit = Worker.prototype.emit;
   let removed = 0;
+  let attemptId: number | undefined;
+  const stop = observeCoreWriteEntry((event) => {
+    if (
+      event.kind === 'post' &&
+      event.operation === 'boot-audit' &&
+      event.originalKey.key === cmd.originalKey.key
+    )
+      attemptId = event.attemptId;
+  });
   const fault = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (
     this: Worker,
     event,
@@ -234,7 +244,8 @@ it('DA07 losing just the final ACK cannot turn Audit-only into a product write',
     if (
       event === 'message' &&
       message?.kind === 'core-write-reply' &&
-      message.reply?.id === cmd.commandId &&
+      attemptId !== undefined &&
+      message.reply?.id === attemptId &&
       message.ack?.productWritten === false &&
       message.ack.auditWritten === true
     ) {
@@ -245,12 +256,14 @@ it('DA07 losing just the final ACK cannot turn Audit-only into a product write',
   });
   try {
     const result = await client.submitWrite(cmd);
+    expect(attemptId).toBeDefined();
     expect(removed).toBe(1);
     expect({ ok: result.ok, product: result.ack?.productWritten }).not.toEqual({
       ok: true,
       product: true,
     });
   } finally {
+    stop();
     fault.mockRestore();
   }
 });
