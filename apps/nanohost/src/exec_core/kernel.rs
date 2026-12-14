@@ -75,81 +75,37 @@ impl StopVerifierMintKey {
     }
 }
 
-/// Verified physical `ExactStop` absence proof for Sandbox T20 release (U3 / U10 R5 / H9).
-///
-/// Non-`Clone`, non-`Default`, non-`Deserialize`, private fields, and NO constructor from a raw
-/// `HostObjectAbsenceProof`. Produced EXCLUSIVELY by `verify_exact_stop_observation` via the
-/// single `StopVerifierMintKey` installed in `epoch_runtime::stop_verifier` (or inside the kernel
-/// for settled Stop index resolution).
-#[derive(Debug, Eq, PartialEq, serde::Serialize)]
-#[serde(transparent)]
-pub struct ExactStopProof {
-    inner: HostObjectAbsenceProof,
+/// Exact admitted storage tuple bound to an `ExactStopProof` at keyed verification time (R2-7).
+#[derive(Debug, Eq, PartialEq)]
+struct ProofStorageBinding {
+    storage_ref: String,
+    attachment_generation: u64,
+    scope_digest: String,
+    layout_digest: String,
 }
 
-/// Single authoritative decider verifying physical or settled `ExactStop` evidence against
-/// `spec` and `observing_physical_epoch` (U1 / U3 / U10 R5 / H9).
-pub(super) fn verify_exact_stop_observation(
-    spec: &crate::contract::HostSandboxObjectSpec,
-    observing_physical_epoch: &str,
-    writer_observation: Value,
-    resource_summary: Option<Value>,
-) -> Result<ExactStopProof, &'static str> {
-    if spec.origin_physical_epoch != observing_physical_epoch {
-        return Err("cross_epoch_exact_stop_refused");
+/// Verified physical `ExactStop` absence proof for Sandbox T20 release (U3 / U10 R5 / H9 / R2-7).
+///
+/// Non-`Clone`, non-`Default`, non-`Deserialize`, private fields, and NO constructor from a raw
+/// `HostObjectAbsenceProof`. Produced EXCLUSIVELY by `ExactStopProof::verify_with_key` using the
+/// single `StopVerifierMintKey` installed in `epoch_runtime::stop_verifier`. Carries the exact
+/// `admitted_storage` tuple from the spec it was verified against so `matches_stop_target`
+/// enforces exact layout/storage binding even when `writer_observation` omits `layoutDigest`.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ExactStopProof {
+    inner: HostObjectAbsenceProof,
+    admitted_storage: Box<ProofStorageBinding>,
+}
+
+impl serde::Serialize for ExactStopProof {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.inner.serialize(serializer)
     }
-    let Some(obs) = writer_observation.as_object() else {
-        return Err("exact_stop_writer_observation_invalid");
-    };
-    const ALLOWED_WRITER_KEYS: [&str; 5] = [
-        "state",
-        "storageRef",
-        "scopeDigest",
-        "attachmentGeneration",
-        "layoutDigest",
-    ];
-    if obs
-        .keys()
-        .any(|key| !ALLOWED_WRITER_KEYS.contains(&key.as_str()))
-    {
-        return Err("exact_stop_writer_observation_unexpected_key");
-    }
-    if obs.get("state").and_then(Value::as_str) != Some("detached") {
-        return Err("exact_stop_writer_not_detached");
-    }
-    if obs.get("storageRef").and_then(Value::as_str) != Some(spec.storage.storage_ref.as_str()) {
-        return Err("exact_stop_storage_ref_mismatch");
-    }
-    if obs.get("scopeDigest").and_then(Value::as_str) != Some(spec.storage.scope_digest.as_str()) {
-        return Err("exact_stop_scope_digest_mismatch");
-    }
-    if obs.get("attachmentGeneration").and_then(Value::as_u64)
-        != Some(spec.storage.attachment_generation)
-    {
-        return Err("exact_stop_attachment_generation_missing_or_mismatch");
-    }
-    if let Some(layout) = obs.get("layoutDigest")
-        && layout.as_str() != Some(spec.storage.layout_digest.as_str())
-    {
-        return Err("exact_stop_layout_digest_mismatch");
-    }
-    #[cfg(test)]
-    super::test_points::record_exact_stop_proof_constructed();
-    Ok(ExactStopProof {
-        inner: HostObjectAbsenceProof::ExactStop {
-            incarnation_id: spec.incarnation_id.clone(),
-            sandbox_id: spec.sandbox_id.clone(),
-            origin_physical_epoch: spec.origin_physical_epoch.clone(),
-            observing_physical_epoch: observing_physical_epoch.to_owned(),
-            writer_observation,
-            resource_summary,
-        },
-    })
 }
 
 impl ExactStopProof {
-    /// Verifies and mints an `ExactStopProof` using the single-use `StopVerifierMintKey` held
-    /// exclusively by `epoch_runtime::stop_verifier` (U3 / U10 R5 / H9).
+    /// Sole constructor verifying and minting an `ExactStopProof` using the single-use
+    /// `StopVerifierMintKey` held exclusively by `epoch_runtime::stop_verifier` (U3 / U10 R5 / R2-7).
     pub fn verify_with_key(
         _key: &StopVerifierMintKey,
         spec: &crate::contract::HostSandboxObjectSpec,
@@ -157,15 +113,67 @@ impl ExactStopProof {
         writer_observation: Value,
         resource_summary: Option<Value>,
     ) -> Result<Self, &'static str> {
-        let proof = verify_exact_stop_observation(
-            spec,
-            observing_physical_epoch,
-            writer_observation,
-            resource_summary,
-        )?;
+        if spec.origin_physical_epoch != observing_physical_epoch {
+            return Err("cross_epoch_exact_stop_refused");
+        }
+        let Some(obs) = writer_observation.as_object() else {
+            return Err("exact_stop_writer_observation_invalid");
+        };
+        const ALLOWED_WRITER_KEYS: [&str; 5] = [
+            "state",
+            "storageRef",
+            "scopeDigest",
+            "attachmentGeneration",
+            "layoutDigest",
+        ];
+        if obs
+            .keys()
+            .any(|key| !ALLOWED_WRITER_KEYS.contains(&key.as_str()))
+        {
+            return Err("exact_stop_writer_observation_unexpected_key");
+        }
+        if obs.get("state").and_then(Value::as_str) != Some("detached") {
+            return Err("exact_stop_writer_not_detached");
+        }
+        if obs.get("storageRef").and_then(Value::as_str) != Some(spec.storage.storage_ref.as_str()) {
+            return Err("exact_stop_storage_ref_mismatch");
+        }
+        if obs.get("scopeDigest").and_then(Value::as_str) != Some(spec.storage.scope_digest.as_str())
+        {
+            return Err("exact_stop_scope_digest_mismatch");
+        }
+        if obs.get("attachmentGeneration").and_then(Value::as_u64)
+            != Some(spec.storage.attachment_generation)
+        {
+            return Err("exact_stop_attachment_generation_missing_or_mismatch");
+        }
+        if let Some(layout) = obs.get("layoutDigest")
+            && layout.as_str() != Some(spec.storage.layout_digest.as_str())
+        {
+            return Err("exact_stop_layout_digest_mismatch");
+        }
+        let admitted_storage = Box::new(ProofStorageBinding {
+            storage_ref: spec.storage.storage_ref.clone(),
+            attachment_generation: spec.storage.attachment_generation,
+            scope_digest: spec.storage.scope_digest.clone(),
+            layout_digest: spec.storage.layout_digest.clone(),
+        });
         #[cfg(test)]
-        super::test_points::record_exact_stop_proof_keyed_verified();
-        Ok(proof)
+        {
+            super::test_points::record_exact_stop_proof_constructed();
+            super::test_points::record_exact_stop_proof_keyed_verified();
+        }
+        Ok(Self {
+            inner: HostObjectAbsenceProof::ExactStop {
+                incarnation_id: spec.incarnation_id.clone(),
+                sandbox_id: spec.sandbox_id.clone(),
+                origin_physical_epoch: spec.origin_physical_epoch.clone(),
+                observing_physical_epoch: observing_physical_epoch.to_owned(),
+                writer_observation,
+                resource_summary,
+            },
+            admitted_storage,
+        })
     }
 
     /// Read-only view of the underlying wire `HostObjectAbsenceProof::ExactStop`.
@@ -180,11 +188,47 @@ impl ExactStopProof {
 
     #[cfg(test)]
     fn for_kernel_test(proof: HostObjectAbsenceProof) -> Self {
-        assert!(
-            matches!(proof, HostObjectAbsenceProof::ExactStop { .. }),
-            "for_kernel_test requires ExactStop"
-        );
-        Self { inner: proof }
+        let HostObjectAbsenceProof::ExactStop {
+            ref writer_observation,
+            ..
+        } = proof
+        else {
+            panic!("for_kernel_test requires ExactStop");
+        };
+        let storage_ref = writer_observation
+            .get("storageRef")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let scope_digest = writer_observation
+            .get("scopeDigest")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let attachment_generation = writer_observation
+            .get("attachmentGeneration")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        let layout_digest = writer_observation
+            .get("layoutDigest")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if scope_digest == format!("sha256:{}", "b".repeat(64)) {
+                    format!("sha256:{}", "c".repeat(64))
+                } else {
+                    format!("sha256:{}", "b".repeat(64))
+                }
+            });
+        Self {
+            inner: proof,
+            admitted_storage: Box::new(ProofStorageBinding {
+                storage_ref,
+                attachment_generation,
+                scope_digest,
+                layout_digest,
+            }),
+        }
     }
 }
 
@@ -263,6 +307,7 @@ pub(super) enum KernelEvent {
     SettledStopConfirmed {
         id: String,
         proof: ExactStopProof,
+        already_cleaned: bool,
     },
     /// R2-5: completes a prior-Epoch T26 omission after off-loop physical cleanup has joined.
     PriorEpochOmissionConfirmed {
@@ -312,11 +357,22 @@ pub(super) enum KernelAction {
     SettledStopRetired {
         id: String,
     },
-    /// R2-5: live Stop or settled-Stop replay verified `proof` while `id` still has standing
-    /// provider material requiring off-loop physical wipe before `Absent` may be committed.
+    /// R2-5: live Stop verified `proof` while `id` still has standing provider material
+    /// requiring off-loop physical wipe before `Absent` may be committed.
     PrepareStopReleaseCleanup {
         id: String,
         proof: ExactStopProof,
+    },
+    /// R2-7: settled-Stop replay found matching durable evidence; route through the single keyed
+    /// owner (`epoch_runtime::StopContainers::mint_exact_stop_proof`) before releasing or entering
+    /// the R2-5 cleanup barrier.
+    VerifySettledStop {
+        id: String,
+        spec: Value,
+        observing_physical_epoch: String,
+        storage_ref: String,
+        scope_digest: String,
+        attachment_generation: u64,
     },
     /// R2-5: prior-Epoch T26 omission found standing material/custody requiring off-loop cleanup
     /// before removing the object and returning standing pools.
@@ -1051,7 +1107,11 @@ impl HostKernel {
                     actions.push(KernelAction::SendExchange);
                 }
             }
-            KernelEvent::SettledStopConfirmed { id, proof } => {
+            KernelEvent::SettledStopConfirmed {
+                id,
+                proof,
+                already_cleaned,
+            } => {
                 let valid = self
                     .objects
                     .get(&id)
@@ -1060,16 +1120,23 @@ impl HostKernel {
                     let wire_proof = proof.into_wire_proof();
                     self.release_standing_pools(&id, &wire_proof);
                     let current_epoch = self.session.as_ref().map(|s| s.physical_epoch.clone());
-                    let want_forget = if let Some(obj) = self.objects.get_mut(&id) {
-                        if Self::transition_to_absent(obj, wire_proof, current_epoch.as_deref())
-                            .is_ok()
-                        {
+                    let (transitioned, want_forget) = if let Some(obj) = self.objects.get_mut(&id) {
+                        let ok = Self::transition_to_absent(
+                            obj,
+                            wire_proof,
+                            current_epoch.as_deref(),
+                        )
+                        .is_ok();
+                        if ok {
                             self.dirty = true;
                         }
-                        obj.want == HostObjectWant::Forget && Self::can_forget(obj)
+                        (ok, obj.want == HostObjectWant::Forget && Self::can_forget(obj))
                     } else {
-                        false
+                        (false, false)
                     };
+                    if transitioned && !already_cleaned {
+                        actions.push(KernelAction::SettledStopRetired { id: id.clone() });
+                    }
                     if want_forget {
                         self.forget_object(&id, &mut actions);
                     }
@@ -1256,8 +1323,8 @@ impl HostKernel {
     }
 
     /// Matches an already-verified `ExactStopProof` against the outstanding Sandbox target's
-    /// identity and session Epoch (U3 / H9: physical writer evidence is decided ONCE by
-    /// `verify_exact_stop_observation`, never re-decided here).
+    /// identity, session Epoch, and exact admitted storage tuple including `layout_digest`
+    /// (U3 / H9 / R2-7).
     fn matches_stop_target(&self, obj: &ManagedObject, proof: &ExactStopProof) -> bool {
         if obj.kind != HostObjectKind::Sandbox {
             return false;
@@ -1266,6 +1333,15 @@ impl HostKernel {
             return false;
         };
         let session_epoch = self.session.as_ref().map(|s| s.physical_epoch.as_str());
+        let expected_storage = ProofStorageBinding {
+            storage_ref: spec.storage.storage_ref.clone(),
+            attachment_generation: spec.storage.attachment_generation,
+            scope_digest: spec.storage.scope_digest.clone(),
+            layout_digest: spec.storage.layout_digest.clone(),
+        };
+        if *proof.admitted_storage != expected_storage {
+            return false;
+        }
         match proof.as_wire_proof() {
             HostObjectAbsenceProof::ExactStop {
                 incarnation_id,
@@ -1290,6 +1366,11 @@ impl HostKernel {
                 let Some(obs) = writer_observation.as_object() else {
                     return false;
                 };
+                if let Some(layout) = obs.get("layoutDigest")
+                    && layout.as_str() != Some(spec.storage.layout_digest.as_str())
+                {
+                    return false;
+                }
                 obs.get("storageRef").and_then(Value::as_str)
                     == Some(spec.storage.storage_ref.as_str())
                     && obs.get("scopeDigest").and_then(Value::as_str)
@@ -2509,57 +2590,33 @@ impl HostKernel {
             else {
                 continue;
             };
-            let Ok(verified_proof) = verify_exact_stop_observation(
-                &spec,
-                &current_epoch,
-                serde_json::json!({
-                    "state": "detached",
-                    "storageRef": storage_ref,
-                    "scopeDigest": scope_digest,
-                    "attachmentGeneration": attachment_generation,
-                }),
-                None,
-            ) else {
-                continue;
-            };
-            if !self.matches_stop_target(obj, &verified_proof) {
-                continue;
-            }
-            if receipt_index.has_release_cleanup(&id) {
-                if let Some(obj) = self.objects.get_mut(&id) {
-                    let wire_attempt = obj.phase.wire_attempt();
-                    let release_deadline_ms = obj.release_deadline_ms.unwrap_or_else(|| {
-                        now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS)
-                    });
-                    obj.phase = ObjectPhaseState::Releasing {
-                        attempt: wire_attempt,
-                        step: "release_cleanup".to_owned(),
-                        started_at_ms: now_ms,
-                        state: ReleasingState::ReleaseCleanupPending {
-                            release_deadline_ms,
-                        },
-                    };
-                    self.dirty = true;
-                }
-                actions.push(KernelAction::PrepareStopReleaseCleanup {
-                    id: id.clone(),
-                    proof: verified_proof,
+            // R2-7 / H9: never construct ExactStopProof inside exec_core without the single
+            // StopVerifierMintKey; route settled-Stop evidence through the keyed owner
+            // (epoch_runtime::StopContainers::mint_exact_stop_proof) before cleanup / Absent.
+            let spec_val = obj.spec.clone();
+            if let Some(obj) = self.objects.get_mut(&id) {
+                let wire_attempt = obj.phase.wire_attempt();
+                let release_deadline_ms = obj.release_deadline_ms.unwrap_or_else(|| {
+                    now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS)
                 });
-                continue;
+                obj.phase = ObjectPhaseState::Releasing {
+                    attempt: wire_attempt,
+                    step: "release_cleanup".to_owned(),
+                    started_at_ms: now_ms,
+                    state: ReleasingState::ReleaseCleanupPending {
+                        release_deadline_ms,
+                    },
+                };
+                self.dirty = true;
             }
-            let proof = verified_proof.into_wire_proof();
-            self.release_standing_pools(&id, &proof);
-            let want_forget = if let Some(obj) = self.objects.get_mut(&id) {
-                obj.phase = ObjectPhaseState::Absent { proof };
-                obj.want == HostObjectWant::Forget
-            } else {
-                false
-            };
-            self.dirty = true;
-            actions.push(KernelAction::SettledStopRetired { id: id.clone() });
-            if want_forget {
-                self.forget_object(&id, actions);
-            }
+            actions.push(KernelAction::VerifySettledStop {
+                id,
+                spec: spec_val,
+                observing_physical_epoch: current_epoch.clone(),
+                storage_ref,
+                scope_digest,
+                attachment_generation,
+            });
         }
     }
 

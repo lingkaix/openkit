@@ -1041,6 +1041,35 @@ impl SessionControlLoop {
                         },
                     ));
                 }
+                ControlAction::VerifySettledStop {
+                    object_id,
+                    spec,
+                    observing_physical_epoch,
+                    storage_ref,
+                    scope_digest,
+                    attachment_generation,
+                } => {
+                    let proof = match contract::Contract::parse_sandbox_spec(&spec) {
+                        Ok(parsed) => epoch_runtime::StopContainers::mint_exact_stop_proof(
+                            &parsed,
+                            &observing_physical_epoch,
+                            serde_json::json!({
+                                "state": "detached",
+                                "storageRef": storage_ref,
+                                "scopeDigest": scope_digest,
+                                "attachmentGeneration": attachment_generation,
+                            }),
+                            None,
+                        )
+                        .map_err(str::to_owned),
+                        Err(err) => Err(err.to_owned()),
+                    };
+                    let follow_up = self.control.step(
+                        ControlEvent::SettledStopVerified { object_id, proof },
+                        self.clock.now(),
+                    );
+                    queue.extend(follow_up);
+                }
                 ControlAction::EpochInvalidated { reason: _ } => {
                     self.dispatch_cleanup_actions(queue.into_iter().collect());
                     return Err(OuterSessionFailure::terminal(
@@ -1128,6 +1157,7 @@ impl SessionControlLoop {
                 ControlAction::SendExchange
                 | ControlAction::SpawnAttempt { .. }
                 | ControlAction::EscalateExpiredQueuedStop { .. }
+                | ControlAction::VerifySettledStop { .. }
                 | ControlAction::EpochInvalidated { .. } => {}
             }
         }

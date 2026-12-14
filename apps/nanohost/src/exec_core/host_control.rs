@@ -1082,6 +1082,12 @@ pub enum ControlEvent {
         token: u64,
         outcome: Result<(), String>,
     },
+    /// R2-7: synchronous result of keyed settled-Stop proof minting from
+    /// `epoch_runtime::StopContainers::mint_exact_stop_proof`.
+    SettledStopVerified {
+        object_id: String,
+        proof: Result<ExactStopProof, String>,
+    },
 }
 
 /// Pure commands returned by `HostControl::step(event, now)` for the imperative shell (D1, O3).
@@ -1123,6 +1129,17 @@ pub enum ControlAction {
         token: u64,
         custody_ids: Vec<StandingCustodyId>,
         buffers: Vec<DeferredSecret>,
+    },
+    /// R2-7: route settled-Stop replay evidence through the sole keyed owner
+    /// (`epoch_runtime::StopContainers::mint_exact_stop_proof`) and feed
+    /// `ControlEvent::SettledStopVerified` back in the same action pass.
+    VerifySettledStop {
+        object_id: String,
+        spec: Value,
+        observing_physical_epoch: String,
+        storage_ref: String,
+        scope_digest: String,
+        attachment_generation: u64,
     },
 }
 
@@ -1782,6 +1799,7 @@ impl HostControl {
                             KernelEvent::SettledStopConfirmed {
                                 id: object_id,
                                 proof,
+                                already_cleaned: true,
                             }
                         }
                         (PendingReleaseCleanupKind::PriorEpochOmission, Ok(())) => {
@@ -1800,6 +1818,79 @@ impl HostControl {
                     self.translate_kernel_actions(kernel_actions, now, &mut actions);
                 }
             }
+            ControlEvent::SettledStopVerified { object_id, proof } => match proof {
+                Ok(proof) => {
+                    if self.targets.has_standing_provider_material(&object_id) {
+                        if self
+                            .kernel
+                            .verify_stop_absence_proof_for_id(&object_id, &proof)
+                        {
+                            let (custody_ids, buffers) = self
+                                .targets
+                                .drain_release_cleanup_for_object(&object_id, false);
+                            let token = self.next_cleanup_token;
+                            self.next_cleanup_token = self.next_cleanup_token.saturating_add(1);
+                            self.pending_release_cleanups.insert(
+                                object_id.clone(),
+                                PendingReleaseCleanup {
+                                    token,
+                                    kind: PendingReleaseCleanupKind::StopProof(proof),
+                                },
+                            );
+                            actions.push(ControlAction::CompleteReleaseCleanup {
+                                object_id,
+                                token,
+                                custody_ids,
+                                buffers,
+                            });
+                        } else {
+                            let lookup = ControlKernelLookup {
+                                index: &self.driver_index,
+                                targets: &self.targets,
+                            };
+                            let kernel_actions = self.kernel.decide_with_index(
+                                KernelEvent::ReleaseCleanupFailed {
+                                    id: object_id,
+                                    what: "sandbox_release_target_mismatch".to_owned(),
+                                },
+                                now_ms,
+                                &lookup,
+                            );
+                            self.translate_kernel_actions(kernel_actions, now, &mut actions);
+                        }
+                    } else {
+                        let lookup = ControlKernelLookup {
+                            index: &self.driver_index,
+                            targets: &self.targets,
+                        };
+                        let kernel_actions = self.kernel.decide_with_index(
+                            KernelEvent::SettledStopConfirmed {
+                                id: object_id,
+                                proof,
+                                already_cleaned: false,
+                            },
+                            now_ms,
+                            &lookup,
+                        );
+                        self.translate_kernel_actions(kernel_actions, now, &mut actions);
+                    }
+                }
+                Err(what) => {
+                    let lookup = ControlKernelLookup {
+                        index: &self.driver_index,
+                        targets: &self.targets,
+                    };
+                    let kernel_actions = self.kernel.decide_with_index(
+                        KernelEvent::ReleaseCleanupFailed {
+                            id: object_id,
+                            what,
+                        },
+                        now_ms,
+                        &lookup,
+                    );
+                    self.translate_kernel_actions(kernel_actions, now, &mut actions);
+                }
+            },
             ControlEvent::CensusUntracked {
                 object_id,
                 kind,
@@ -1875,6 +1966,23 @@ impl HostControl {
                         token,
                         custody_ids,
                         buffers,
+                    });
+                }
+                KernelAction::VerifySettledStop {
+                    id,
+                    spec,
+                    observing_physical_epoch,
+                    storage_ref,
+                    scope_digest,
+                    attachment_generation,
+                } => {
+                    out.push(ControlAction::VerifySettledStop {
+                        object_id: id,
+                        spec,
+                        observing_physical_epoch,
+                        storage_ref,
+                        scope_digest,
+                        attachment_generation,
                     });
                 }
                 KernelAction::PreparePriorEpochOmissionCleanup { id } => {
