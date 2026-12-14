@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { recordDurableOriginalCommitInTransaction } from '../storage/receipt-table-writes.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import { seedReceipt } from '../test-support/receipt-setup.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import * as attempts from './execution-attempts.js';
 import { bindCreateReceiptRecovery } from './nanohost-create-settlement.js';
@@ -22,8 +22,9 @@ it('rr-s1-commit-path h: acknowledges an all-settled Create page without reading
     rmSync(root, { recursive: true, force: true });
   });
   const requestId = digestHex;
-  native.setup((sqlite) => {
-    recordDurableOriginalCommitInTransaction(sqlite, {
+  await seedReceipt(native.sqlite.name, {
+    kind: 'original',
+    input: {
       originalKey: `create-settle:${requestId}`,
       ownerModule: 'Execution',
       objectName: 'Sandbox',
@@ -31,7 +32,7 @@ it('rr-s1-commit-path h: acknowledges an all-settled Create page without reading
       committedState: 'Ready',
       intent: { requestId },
       committedAt: '2026-11-21T00:00:00.000Z',
-    });
+    },
   });
   let nativeReads = 0;
   const decision = await bindCreateReceiptRecovery(() => undefined)({
