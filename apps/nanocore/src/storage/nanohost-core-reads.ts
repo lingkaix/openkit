@@ -795,6 +795,7 @@ export function executeProductReadback(
     readonly frozenCommand?: unknown;
     readonly expectedProductDigest?: string | undefined;
     readonly writerRealEndObserved?: boolean | undefined;
+    readonly attemptStartedAtMs?: number | undefined;
     readonly c2bDelegate?: (
       sqlite: Database.Database,
       originalKey: CoreWriteOriginalKey,
@@ -804,6 +805,7 @@ export function executeProductReadback(
 ): CoreWriteReadbackEvidence {
   const { originalKey, inputDigest } = input;
   const writerRealEndObserved = input.writerRealEndObserved ?? false;
+  const attemptStartedAtMs = input.attemptStartedAtMs;
   if (typeof inputDigest !== 'string' || inputDigest.trim().length === 0) {
     return {
       kind: 'still-unknown',
@@ -840,7 +842,8 @@ export function executeProductReadback(
         orm.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ${table}`) !==
         undefined;
 
-      // A-P5 / B-P4 / WA4 / WB5: Read back deciding receipts strictly from the database's existing receipt owner.
+      // Ruling 4a (SUP-W1-READBACK-1214) Step 1: exact deciding receipt is final evidence
+      // (same digest = committed; different digest = input-conflict), never second-guessed from domain tables.
       const hasIdempotencyRequests = hasTable('idempotency_requests');
       const hasNativeOriginalCommits = hasTable('lifecycle_original_commits');
       if (hasIdempotencyRequests) {
@@ -851,39 +854,6 @@ export function executeProductReadback(
           inputDigest
         );
         if (receiptEvidence !== null) {
-          // Preserve D23: if a sync:* revision row's retained `last_sync_digest` was cleared, history is incomplete.
-          if (
-            receiptEvidence.kind === 'committed' &&
-            originalKey.kind === 'revision' &&
-            originalKey.key.startsWith('sync:') &&
-            hasTable('host_desired_revisions')
-          ) {
-            const revRow = orm.get<{ readonly lastSyncDigest: string | null }>(
-              sql`SELECT last_sync_digest AS lastSyncDigest FROM host_desired_revisions WHERE target_id = ${originalKey.scope}`
-            );
-            if (!revRow || revRow.lastSyncDigest === null) {
-              return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-            }
-          }
-          // Preserve X6 incomplete-history witness: if an admitted host-desired-object row was deleted out from under its receipt, history is incomplete.
-          if (
-            receiptEvidence.kind === 'committed' &&
-            originalKey.kind === 'host-desired-object' &&
-            !originalKey.key.startsWith('advance-want:') &&
-            !originalKey.key.startsWith('withdraw:') &&
-            !originalKey.key.startsWith('complete-handoff:') &&
-            !originalKey.key.startsWith('withdraw-allocation:') &&
-            hasTable('host_desired_objects')
-          ) {
-            const desiredRow = readNanoHostDesiredObject(
-              sqlite,
-              originalKey.scope,
-              originalKey.key
-            );
-            if (!desiredRow) {
-              return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-            }
-          }
           return receiptEvidence;
         }
       }
@@ -899,19 +869,22 @@ export function executeProductReadback(
         }
       }
 
-      // No deciding receipt exists. Never infer `committed` or `input-conflict` from non-receipt domain tables (DA13, DB06, DB22).
-      if (!writerRealEndObserved) {
-        return { kind: 'still-unknown', originalKey, reason: 'worker-alive' };
+      // Ruling 4a Step 2: no receipt exists; consult receipt_prune_horizon BEFORE writer/attempt liveness.
+      const pruneHorizon = readReceiptPruneHorizon(sqlite);
+      if (
+        pruneHorizon !== null &&
+        pruneHorizon.pruneGeneration > 0 &&
+        (attemptStartedAtMs === undefined || attemptStartedAtMs <= pruneHorizon.prunedThroughMs)
+      ) {
+        return { kind: 'still-unknown', originalKey, reason: 'pruned-history' };
       }
+
       if (!hasIdempotencyRequests && !hasNativeOriginalCommits) {
         return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
       }
 
-      // 16:24Z + 16:25Z SUP-ANSWER: Completeness is a fact read from ONE place: `receipt_prune_horizon`.
-      // Never guess from key prefixes, unrelated target revisions, or object presence.
-      const pruneHorizon = readReceiptPruneHorizon(sqlite);
-      if (pruneHorizon !== null && pruneHorizon.pruneGeneration > 0) {
-        return { kind: 'still-unknown', originalKey, reason: 'pruned-history' };
+      if (!writerRealEndObserved) {
+        return { kind: 'still-unknown', originalKey, reason: 'attempt-running' };
       }
 
       return { kind: 'proved-not-committed', originalKey, inputDigest, historyComplete: true };
@@ -946,13 +919,50 @@ export function matchesNativeImageSettlementReceipt(
 ): boolean {
   const row = readWorkerImageSettlement({ sqlite: nativeSqlite }, input.originalKey);
   if (!row) return false;
-  if (typeof input.meta.operation === 'string' && row.operation !== input.meta.operation) {
+  // RB18 / R8: Verify FULL prepared-image identity (operation, artifact identity, inputDigest)
+  // as well as output digest so a mismatched Native build cannot complete a pending handoff.
+  if (
+    typeof input.meta.operation !== 'string' ||
+    row.operation !== input.meta.operation ||
+    typeof input.meta.authoredArtifactId !== 'string' ||
+    row.authoredArtifactId !== input.meta.authoredArtifactId ||
+    typeof input.meta.authoredArtifactVersion !== 'number' ||
+    row.authoredArtifactVersion !== input.meta.authoredArtifactVersion ||
+    typeof input.meta.authoredContentDigest !== 'string' ||
+    row.authoredContentDigest !== input.meta.authoredContentDigest ||
+    typeof input.meta.inputDigest !== 'string' ||
+    row.inputDigest !== input.meta.inputDigest
+  ) {
     return false;
   }
   if (input.resultDigest === 'failure:effect_failed') {
     return row.outcome.kind === 'failure';
   }
   return row.outcome.kind === 'success' && row.outcome.imageDigest === input.resultDigest;
+}
+
+/** Verifies Native SQLite holds committed stop evidence for a `sandbox-runtime` handoff (RB19 / R8). */
+export function matchesNativeSandboxStopReceipt(
+  nativeSqlite: Database.Database,
+  input: {
+    readonly objectId: string;
+    readonly originalKey: string;
+    readonly meta: Record<string, unknown>;
+  }
+): boolean {
+  const orm = drizzle(nativeSqlite);
+  const hasSandboxTable =
+    orm.get(
+      sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sandbox_runtime_records'`
+    ) !== undefined;
+  if (!hasSandboxTable) return false;
+  const row = orm.get<{ readonly lifecycleState: string }>(sql`
+    SELECT lifecycle_state AS lifecycleState
+    FROM sandbox_runtime_records
+    WHERE sandbox_runtime_id = ${input.objectId}
+    LIMIT 1
+  `);
+  return row?.lifecycleState === 'stopped';
 }
 
 export { createNanoHostCoreReads } from './nanohost-core-reads-factory.js';

@@ -769,7 +769,7 @@ export const HOST_TENURE_PREDICATE_REGISTRY: HostTenurePredicateRegistry = Objec
   'core-journal.host-desired-objects.admit-sandbox-allocation': evaluateHostTenureByDiscipline,
   'core-journal.host-desired-objects.withdraw-core-sandbox-allocation':
     evaluateHostTenureByDiscipline,
-  'core-journal.host-desired-objects.complete-handoff': evaluateHostTenureByDiscipline,
+  'core-journal.complete-native-handoff-outbox': evaluateHostTenureByDiscipline,
   'core-journal.image-intent': evaluateHostTenureByDiscipline,
   'core-journal.image-result': evaluateHostTenureByDiscipline,
   'core-journal.image-abandon': evaluateHostTenureByDiscipline,

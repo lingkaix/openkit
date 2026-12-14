@@ -786,13 +786,6 @@ export function createNanoHostObjectExchange(
           committedRevisionByTarget.set(result.record.targetId, result.revision);
         }
         break;
-      case 'complete-handoff':
-        notifyWaiters(result.record.targetId, result.record);
-        committedRevisionByTarget.set(result.record.targetId, result.revision);
-        if (result.objects) {
-          committedObjectsByTarget.set(result.record.targetId, result.objects);
-        }
-        break;
       case 'apply-sync':
         if (result.records.length > 0) {
           cacheCommittedSet(
@@ -891,12 +884,6 @@ export function createNanoHostObjectExchange(
             `advance-want:${mutation.objectId}:${mutation.want}:${sha256Hex(
               canonicalJsonText(mutation.settlementMetaPatch ?? null)
             ).slice(0, 16)}`,
-        };
-      case 'complete-handoff':
-        return {
-          kind: 'host-desired-object',
-          scope: mutation.targetId,
-          key: `complete-handoff:${mutation.objectId}:${mutation.handoffKind}`,
         };
       case 'withdraw-core-sandbox-allocation':
         return {
@@ -1802,8 +1789,6 @@ export function createNanoHostObjectExchange(
             deploymentId: readiness.deploymentId,
             receiptStoreId: readiness.receiptStoreId,
           },
-          hasPreparedImageHandoff: Boolean(deps.settlePreparedImage),
-          ...(deps.settleSandboxStopReceipt ? { hasExternalStopReceiptHandoff: true } : {}),
           observedAt,
         },
         { readiness, readinessFrozen: true, deadline: exchangeDeadline }
@@ -1839,12 +1824,98 @@ export function createNanoHostObjectExchange(
       notifiedRecordsById.set(update.record.objectId, update.record);
     }
 
-    // B-P5: Execute ALL committed pendingNativeHandoffs (both initial and replayed after failure).
+    const completeOutboxHandoff = async (handoffInput: {
+      readonly targetId: string;
+      readonly objectId: string;
+      readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
+      readonly originalKey: string;
+      readonly resultDigest: string;
+      readonly observedAt: string;
+      readonly settleCoreIdleDelete?: boolean | undefined;
+    }) => {
+      const storage = readiness.nativeStorage ?? deps.readNativeStorage();
+      const v2 = storage?.v2;
+      const tenure = buildHostTenureBinding(readiness);
+      const originalKey: CoreWriteOriginalKey = {
+        kind: 'host-desired-object',
+        scope: handoffInput.targetId,
+        key: `complete-handoff:${handoffInput.objectId}:${handoffInput.handoffKind}`,
+      };
+      const rawValue = v2
+        ? await (async () => {
+            const { result: submitted, inputDigest } = await v2.client.coreJournalClassified(
+              v2.coreOpening.databaseKey,
+              { kind: 'complete-native-handoff-outbox', outbox: handoffInput },
+              {
+                originalKey,
+                expectedTenure: tenure,
+                deadline: exchangeDeadline,
+              }
+            );
+            if (!submitted.ok) {
+              const classified = new NanoHostClassifiedWriteError(submitted.outcome);
+              attachClassifiedWriteInputDigest(classified, inputDigest);
+              throw classified;
+            }
+            return submitted.value.result;
+          })()
+        : await (async () => {
+            const serverRoot = join(coreDb.dataRoot, 'server');
+            const path = join(serverRoot, 'db', 'core.sqlite');
+            const database = `core:${path}`;
+            const client = getControlStoreWorkerClient();
+            const outcome = await client.runOperation(async () => {
+              await client.open({
+                database,
+                path,
+                create: false,
+                dataRoot: coreDb.dataRoot,
+                productOwner: { kind: 'server' },
+              });
+              return client.coreJournal(
+                database,
+                { kind: 'complete-native-handoff-outbox', outbox: handoffInput },
+                {
+                  originalKey,
+                  expectedTenure: tenure,
+                  deadline: exchangeDeadline,
+                }
+              );
+            });
+            return outcome.result;
+          })();
+      if (rawValue === null) {
+        throw new NanoHostObjectExchangeError(
+          500,
+          'nanohost_object_protocol_fault',
+          'Native handoff outbox completion returned no result.'
+        );
+      }
+      const completed = JSON.parse(rawValue) as {
+        readonly revision: number;
+        readonly record: StoredNanoHostDesiredObject;
+        readonly objects?: readonly HostDesiredObject[];
+      };
+      notifyWaiters(completed.record.targetId, completed.record);
+      committedRevisionByTarget.set(completed.record.targetId, completed.revision);
+      if (completed.objects) {
+        committedObjectsByTarget.set(completed.record.targetId, completed.objects);
+      }
+      finalRevision = completed.revision;
+      if (completed.objects) {
+        finalObjects = [...completed.objects];
+      }
+      recordById.set(completed.record.objectId, completed.record);
+      notifiedRecordsById.set(completed.record.objectId, completed.record);
+    };
+
+    // B-P5 / R8: Drain ALL committed `host_native_handoff_outbox` entries through internal outbox completion.
     for (const handoff of syncResult.pendingNativeHandoffs ?? []) {
       const record =
         recordById.get(handoff.objectId) ?? readDesiredObject(readiness.targetId, handoff.objectId);
       if (!record) continue;
       if (handoff.handoffKind === 'image-prepared' && record.kind === 'image') {
+        if (!deps.settlePreparedImage) continue;
         const meta = parseImageSettlementMeta(record.settlementMeta);
         if (!meta) continue;
         const outcome =
@@ -1868,41 +1939,15 @@ export function createNanoHostObjectExchange(
             ? { acquisitionDecisionDigest: handoff.acquisitionDecisionDigest }
             : {}),
         });
-        const completed = await mutateHostDesiredObjects(
-          coreDb,
-          {
-            kind: 'complete-handoff',
-            targetId: readiness.targetId,
-            objectId: handoff.objectId,
-            handoffKind: 'image-prepared',
-            originalKey: handoff.originalKey,
-            resultDigest: handoff.resultDigest,
-            observedAt,
-          },
-          {
-            readiness,
-            readinessFrozen: true,
-            deadline: exchangeDeadline,
-            originalKey: {
-              kind: 'host-desired-object',
-              scope: readiness.targetId,
-              key: `complete-handoff:${handoff.objectId}:image-prepared`,
-            },
-          }
-        ).catch((error) => translateRefusal(error));
-        if (completed.kind === 'complete-handoff') {
-          finalRevision = completed.revision;
-          if (completed.objects) {
-            finalObjects = completed.objects;
-          }
-          recordById.set(completed.record.objectId, completed.record);
-          notifiedRecordsById.set(completed.record.objectId, completed.record);
-        }
-      } else if (
-        handoff.handoffKind === 'sandbox-runtime' &&
-        record.kind === 'sandbox' &&
-        deps.settleSandboxStopReceipt
-      ) {
+        await completeOutboxHandoff({
+          targetId: readiness.targetId,
+          objectId: handoff.objectId,
+          handoffKind: 'image-prepared',
+          originalKey: handoff.originalKey,
+          resultDigest: handoff.resultDigest,
+          observedAt,
+        }).catch((error) => translateRefusal(error));
+      } else if (handoff.handoffKind === 'sandbox-runtime' && record.kind === 'sandbox') {
         const parsedSpec = HostSandboxObjectSpecSchema.safeParse(record.spec);
         const status = committedStatusOf(record);
         if (
@@ -1911,60 +1956,50 @@ export function createNanoHostObjectExchange(
           status.phase === 'absent' &&
           status.proof.kind === 'exact_stop'
         ) {
-          const idleDeleteReceiptRequired =
-            record.settlementMeta?.idleDeleteReceiptRequired === true ? true : undefined;
-          const hasWriterObservation =
-            status.proof.writerObservation &&
-            Object.keys(status.proof.writerObservation).length > 0;
-          const accepted = await deps.settleSandboxStopReceipt({
-            physicalConnection,
-            readiness,
-            resultOnly: false,
-            idleDeleteReceiptRequired,
-            result: {
-              requestId: parsedSpec.data.deleteRequestId,
-              state: 'deleted',
-              proofKind: 'exact',
-              sandboxId: status.proof.sandboxId,
-              incarnationId: status.proof.incarnationId,
-              originPhysicalEpoch: status.proof.originPhysicalEpoch,
-              observingPhysicalEpoch: status.proof.observingPhysicalEpoch,
-              ...(hasWriterObservation
-                ? { writerObservation: status.proof.writerObservation }
-                : {}),
-            },
-          });
-          if (accepted) {
-            const completed = await mutateHostDesiredObjects(
-              coreDb,
-              {
-                kind: 'complete-handoff',
+          if (deps.settleSandboxStopReceipt) {
+            const idleDeleteReceiptRequired =
+              record.settlementMeta?.idleDeleteReceiptRequired === true ? true : undefined;
+            const hasWriterObservation =
+              status.proof.writerObservation &&
+              Object.keys(status.proof.writerObservation).length > 0;
+            const accepted = await deps.settleSandboxStopReceipt({
+              physicalConnection,
+              readiness,
+              resultOnly: false,
+              idleDeleteReceiptRequired,
+              result: {
+                requestId: parsedSpec.data.deleteRequestId,
+                state: 'deleted',
+                proofKind: 'exact',
+                sandboxId: status.proof.sandboxId,
+                incarnationId: status.proof.incarnationId,
+                originPhysicalEpoch: status.proof.originPhysicalEpoch,
+                observingPhysicalEpoch: status.proof.observingPhysicalEpoch,
+                ...(hasWriterObservation
+                  ? { writerObservation: status.proof.writerObservation }
+                  : {}),
+              },
+            });
+            if (accepted) {
+              await completeOutboxHandoff({
                 targetId: readiness.targetId,
                 objectId: handoff.objectId,
                 handoffKind: 'sandbox-runtime',
                 originalKey: handoff.originalKey,
                 resultDigest: handoff.resultDigest,
                 observedAt,
-              },
-              {
-                readiness,
-                readinessFrozen: true,
-                deadline: exchangeDeadline,
-                originalKey: {
-                  kind: 'host-desired-object',
-                  scope: readiness.targetId,
-                  key: `complete-handoff:${handoff.objectId}:sandbox-runtime`,
-                },
-              }
-            ).catch((error) => translateRefusal(error));
-            if (completed.kind === 'complete-handoff') {
-              finalRevision = completed.revision;
-              if (completed.objects) {
-                finalObjects = completed.objects;
-              }
-              recordById.set(completed.record.objectId, completed.record);
-              notifiedRecordsById.set(completed.record.objectId, completed.record);
+              }).catch((error) => translateRefusal(error));
             }
+          } else {
+            await completeOutboxHandoff({
+              targetId: readiness.targetId,
+              objectId: handoff.objectId,
+              handoffKind: 'sandbox-runtime',
+              originalKey: handoff.originalKey,
+              resultDigest: handoff.resultDigest,
+              observedAt,
+              settleCoreIdleDelete: true,
+            }).catch((error) => translateRefusal(error));
           }
         }
       }

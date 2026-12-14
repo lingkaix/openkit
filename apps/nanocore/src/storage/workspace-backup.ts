@@ -1028,11 +1028,15 @@ function database(path: string): Database.Database {
 }
 
 /** Verifies that a portable database carries the single exact v0.2.0 journal row. */
-function assertPortableLedger(db: Database.Database, scope: 'workspace' | 'app'): void {
+function assertPortableLedger(
+  db: Database.Database,
+  scope: 'workspace' | 'app'
+): readonly string[] {
   try {
     assertSupportedNativeLedger(db, scope);
-    assertNativeBaseline(db, scope);
-    if (db.prepare('SELECT count(*) FROM __drizzle_migrations').pluck().get() === 1) return;
+    const baselineTables = assertNativeBaseline(db, scope);
+    if (db.prepare('SELECT count(*) FROM __drizzle_migrations').pluck().get() === 1)
+      return baselineTables;
   } catch {
     refuse('unsupported-format');
   }
@@ -1050,7 +1054,7 @@ function databaseFormats(dataRoot: string, workspaceId: string, root: string) {
     if (path !== 'db/workspace.sqlite' && !app) refuse('unsupported-format');
     const db = database(physical);
     try {
-      assertPortableLedger(db, app ? 'app' : 'workspace');
+      const baselineTables = assertPortableLedger(db, app ? 'app' : 'workspace');
       if (!app) {
         formats.push({ path, markers: { 'drizzle.workspace': 1 } });
       } else {
@@ -1068,12 +1072,9 @@ function databaseFormats(dataRoot: string, workspaceId: string, root: string) {
           digest(String(row.schema_json)) !== row.schema_digest
         )
           refuse('invalid-database');
-        // The native owner supplies names and types; no DDL, migration or replacement database runs.
+        // The shipped baseline journal is the single table owner list; no DDL, migration or replacement database runs.
         const tables = new Set([
-          '__drizzle_migrations',
-          'app_metadata',
-          'idempotency_requests',
-          'audit_events',
+          ...baselineTables,
           ...schema.collections.map((c) => collectionTableName(c.id)),
         ]);
         const actual = db

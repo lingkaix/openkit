@@ -50,6 +50,7 @@ export type CoreWriteReadWorkerRequest =
       readonly frozenCommand?: unknown;
       readonly expectedProductDigest?: string | undefined;
       readonly writerRealEndObserved?: boolean | undefined;
+      readonly attemptStartedAtMs?: number | undefined;
     }
   | {
       readonly kind: 'read-drain';
@@ -234,6 +235,9 @@ export function createCoreWriteReadWorkerState(
             ? { expectedProductDigest: message.expectedProductDigest }
             : {}),
           writerRealEndObserved: message.writerRealEndObserved ?? false,
+          ...(message.attemptStartedAtMs !== undefined
+            ? { attemptStartedAtMs: message.attemptStartedAtMs }
+            : {}),
         });
         return {
           kind: 'read-product-readback-reply',

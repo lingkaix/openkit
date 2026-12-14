@@ -3304,6 +3304,8 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
         lanes.add(request.input.ref.execution.executionId);
       } else if (request.input.kind === 'host-desired-objects') {
         lanes.add(`host-desired:${request.input.mutation.targetId}`);
+      } else if (request.input.kind === 'complete-native-handoff-outbox') {
+        lanes.add(`host-desired:${request.input.outbox.targetId}`);
       } else lanes.add(decodeExecutionJournalIntent(request.input.intentJson).execution.workId);
       break;
     case 'server-work-owner': {

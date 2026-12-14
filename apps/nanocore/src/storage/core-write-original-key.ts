@@ -19,6 +19,7 @@ export interface CoreWriteOriginalKey {
 /** Reasons why W8 readback cannot yet establish committed or proved-not-committed (F200-F204, D1-W8). */
 export type ReadbackUnknownReason =
   | 'worker-alive'
+  | 'attempt-running'
   | 'incomplete-history'
   | 'pruned-history'
   | 'decided-without-receipt'

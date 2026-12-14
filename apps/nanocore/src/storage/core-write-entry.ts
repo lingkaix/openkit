@@ -827,6 +827,7 @@ export function createCoreWriteEntry<
           readonly frozenCommand?: unknown;
           readonly expectedProductDigest?: string | undefined;
           readonly writerRealEndObserved: boolean;
+          readonly attemptStartedAtMs?: number | undefined;
           readonly deadline: AbsoluteMonotonicDeadline;
         },
     signal?: AbortSignal
@@ -845,6 +846,7 @@ export function createCoreWriteEntry<
       frozenCommand: input.frozenCommand,
       expectedProductDigest: input.expectedProductDigest,
       writerRealEndObserved: input.writerRealEndObserved,
+      attemptStartedAtMs: input.attemptStartedAtMs,
       deadline: input.deadline,
     });
   }) as {
@@ -893,6 +895,7 @@ export function createCoreWriteEntry<
       readonly frozenCommand?: unknown;
       readonly expectedProductDigest?: string | undefined;
       readonly writerRealEndObserved: boolean;
+      readonly attemptStartedAtMs?: number | undefined;
       readonly deadline: AbsoluteMonotonicDeadline;
     }): ReturnType<CoreWriteC1ReadWorkerClient['readProductReadback']>;
   };
@@ -943,6 +946,7 @@ export function createCoreWriteEntry<
       inputDigest,
       expectedProductDigest,
       workerRealExitObserved,
+      attemptStartedAtMs,
     }) => {
       const opening = deps.openings.get(databaseKey);
       const verifiedOpening =
@@ -964,6 +968,7 @@ export function createCoreWriteEntry<
         frozenCommand: undefined,
         expectedProductDigest,
         writerRealEndObserved: workerRealExitObserved,
+        attemptStartedAtMs,
         deadline: deadlineFromTimeoutMs(5_000),
       });
     },

@@ -56,8 +56,22 @@ const shippedLedgerCache = new Map<
     readonly baselineWhen: number | undefined;
     readonly baselineTag: string | undefined;
     readonly baselineHash: string | undefined;
+    readonly baselineTables: readonly string[];
   }
 >();
+
+function parseBaselineTableNames(statements: readonly string[] | undefined): readonly string[] {
+  const names = new Set<string>([NATIVE_LEDGER_TABLE]);
+  for (const statement of statements ?? []) {
+    const match =
+      /^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`([^`]+)`|"([^"]+)"|([A-Za-z0-9_]+))/i.exec(
+        statement
+      );
+    const name = match?.[1] ?? match?.[2] ?? match?.[3];
+    if (name) names.add(name);
+  }
+  return Object.freeze([...names]);
+}
 
 function readShippedNativeLedgerMetadata(scope: NativeMigrationScope) {
   const key = `${scope}\0${process.cwd()}`;
@@ -66,13 +80,17 @@ function readShippedNativeLedgerMetadata(scope: NativeMigrationScope) {
   const folder = findMigrationsFolder(scope);
   const journal = readJournal(folder);
   const baseline = journal.entries[0];
+  const baselineMigration = baseline
+    ? readMigrationFiles({ migrationsFolder: folder })[0]
+    : undefined;
   const entry = {
     folder,
     journal,
     supported: new Set(journal.entries.map((item) => item.when)),
     baselineWhen: baseline?.when,
     baselineTag: baseline?.tag,
-    baselineHash: baseline ? readMigrationFiles({ migrationsFolder: folder })[0]?.hash : undefined,
+    baselineHash: baselineMigration?.hash,
+    baselineTables: parseBaselineTableNames(baselineMigration?.sql),
   };
   shippedLedgerCache.set(key, entry);
   return entry;
@@ -174,7 +192,7 @@ export function assertNativeBaseline(
   sqlite: Database.Database,
   scope: NativeMigrationScope,
   migrationsFolder?: string
-): void {
+): readonly string[] {
   const shipped = migrationsFolder === undefined ? readShippedNativeLedgerMetadata(scope) : null;
   const baselineWhen = shipped
     ? shipped.baselineWhen
@@ -190,9 +208,10 @@ export function assertNativeBaseline(
       'migration_failed',
       `Missing frozen ${scope} baseline at index zero.`
     );
-  const hash = shipped
-    ? shipped.baselineHash
-    : readMigrationFiles({ migrationsFolder: migrationsFolder! })[0]?.hash;
+  const baselineMigration = shipped
+    ? null
+    : readMigrationFiles({ migrationsFolder: migrationsFolder! })[0];
+  const hash = shipped ? shipped.baselineHash : baselineMigration?.hash;
   const rows = hasSqliteTable(sqlite, NATIVE_LEDGER_TABLE)
     ? (sqlite
         .prepare(`SELECT hash FROM ${NATIVE_LEDGER_TABLE} WHERE created_at = ?`)
@@ -203,6 +222,7 @@ export function assertNativeBaseline(
       `migration_unsupported_${scope}`,
       `Unsupported ${scope} baseline. A fresh v0.2.0 installation is required.`
     );
+  return shipped ? shipped.baselineTables : parseBaselineTableNames(baselineMigration?.sql);
 }
 
 /** Requires the shipped Core baseline and its required schema before boot or restore can admit it. */

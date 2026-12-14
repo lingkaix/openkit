@@ -32,6 +32,7 @@ import type {
 import {
   hostDesiredObjects,
   hostDesiredRevisions,
+  hostNativeHandoffOutbox,
   hostObjectBlobs,
 } from './nanohost-desired-objects-schema.js';
 
@@ -290,19 +291,6 @@ export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('ki
       targetId: z.string().min(1),
       inventory: HostObjectInventorySchema,
       observer: ControlHostSyncObserverSchema.optional(),
-      hasPreparedImageHandoff: z.boolean().optional(),
-      hasExternalStopReceiptHandoff: z.boolean().optional(),
-      observedAt: z.string().min(1),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('complete-handoff'),
-      targetId: z.string().min(1),
-      objectId: z.string().min(1),
-      handoffKind: z.enum(['image-prepared', 'sandbox-runtime', 'storage-binding']),
-      originalKey: z.string().min(1),
-      resultDigest: z.string().min(1),
       observedAt: z.string().min(1),
     })
     .strict(),
@@ -386,14 +374,6 @@ export const ControlNanoHostDesiredObjectsResultSchema = z.discriminatedUnion('k
             .strict()
         )
         .optional(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('complete-handoff'),
-      revision: z.number().int().nonnegative(),
-      record: StoredNanoHostDesiredObjectSchema,
-      objects: z.array(HostDesiredObjectSchema).optional(),
     })
     .strict(),
   z
@@ -777,6 +757,110 @@ export function readNanoHostObjectBlob(
     );
   }
   return { digest: row.digest, byteLength: row.byteLength, body };
+}
+
+/** Stored outbox row projected for fail-closed Native receiver verification and internal pump completion (R8, S4). */
+export interface StoredHostNativeHandoffOutboxRow {
+  readonly handoffId: string;
+  readonly targetId: string;
+  readonly objectId: string;
+  readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
+  readonly originalKey: string;
+  readonly resultDigest: string;
+  readonly projection: Record<string, unknown>;
+  readonly state: 'pending' | 'completed';
+  readonly createdAt: string;
+  readonly completedAt: string | null;
+}
+
+function makeNativeHandoffId(
+  targetId: string,
+  objectId: string,
+  handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding'
+): string {
+  return `${targetId}:${objectId}:${handoffKind}`;
+}
+
+/** Reads one committed `host_native_handoff_outbox` row by `(targetId, objectId, handoffKind)` (Rule d owner). */
+export function readHostNativeHandoffOutboxRow(
+  sqlite: Database.Database,
+  targetId: string,
+  objectId: string,
+  handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding'
+): StoredHostNativeHandoffOutboxRow | null {
+  const orm = drizzle(sqlite);
+  const exists = orm.get(
+    sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_native_handoff_outbox'`
+  );
+  if (exists === undefined) return null;
+  const row = orm
+    .select()
+    .from(hostNativeHandoffOutbox)
+    .where(
+      eq(hostNativeHandoffOutbox.handoffId, makeNativeHandoffId(targetId, objectId, handoffKind))
+    )
+    .get();
+  if (!row) return null;
+  let projection: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(row.projectionJson) as unknown;
+    if (!isPlainRecord(parsed)) return null;
+    projection = parsed;
+  } catch {
+    return null;
+  }
+  return {
+    handoffId: row.handoffId,
+    targetId: row.targetId,
+    objectId: row.objectId,
+    handoffKind: row.handoffKind,
+    originalKey: row.originalKey,
+    resultDigest: row.resultDigest,
+    projection,
+    state: row.state,
+    createdAt: row.createdAt,
+    completedAt: row.completedAt ?? null,
+  };
+}
+
+function upsertNativeHandoffOutboxInTx(
+  orm: ReturnType<typeof drizzle>,
+  input: {
+    readonly targetId: string;
+    readonly objectId: string;
+    readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
+    readonly originalKey: string;
+    readonly resultDigest: string;
+    readonly projection: Record<string, unknown>;
+    readonly observedAt: string;
+  }
+): void {
+  const exists = orm.get(
+    sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_native_handoff_outbox'`
+  );
+  if (exists === undefined) return;
+  const handoffId = makeNativeHandoffId(input.targetId, input.objectId, input.handoffKind);
+  const existing = orm
+    .select()
+    .from(hostNativeHandoffOutbox)
+    .where(eq(hostNativeHandoffOutbox.handoffId, handoffId))
+    .get();
+  if (existing) return;
+  orm
+    .insert(hostNativeHandoffOutbox)
+    .values({
+      handoffId,
+      targetId: input.targetId,
+      objectId: input.objectId,
+      handoffKind: input.handoffKind,
+      originalKey: input.originalKey,
+      resultDigest: input.resultDigest,
+      projectionJson: canonicalJsonText(input.projection),
+      state: 'pending',
+      createdAt: input.observedAt,
+      completedAt: null,
+    })
+    .run();
 }
 
 const IMMUTABLE_SETTLEMENT_META_KEYS = [
@@ -1470,13 +1554,12 @@ interface PendingNativeHandoffDescriptor {
   readonly originalKey: string;
   readonly resultDigest: string;
   readonly acquisitionDecisionDigest?: string | undefined;
+  readonly projection?: Record<string, unknown> | undefined;
 }
 
 interface DesiredObjectTransitionContext {
   readonly inventory: z.output<typeof HostObjectInventorySchema>;
   readonly observer: HostDesiredSyncObserver | null;
-  readonly hasPreparedImageHandoff: boolean;
-  readonly hasExternalStopReceiptHandoff: boolean;
   readonly observedAt: string;
   readonly obligationHooks?: HostDesiredSyncObligationHooks | undefined;
 }
@@ -1640,25 +1723,6 @@ function transitionSandboxDesiredObject(
         ...(hasWriterObservation ? { writerObservation: status.proof.writerObservation } : {}),
       };
       const settlements: Array<() => boolean> = [];
-      if (ctx.hasExternalStopReceiptHandoff && idleDeleteRequired) {
-        // Witness/receiver handoff mode: Core validates the exact_stop proof first without settling
-        // the open idle-delete step, handing off to the post-commit stop-receipt receiver.
-        const parsedReceipt = IdleDeleteExactStopResultSchema.safeParse(receiptResult);
-        if (!parsedReceipt.success) {
-          return {
-            action: 'non-proof',
-            reason: `Host Sandbox ${row.objectId} stop proof failed receipt schema validation.`,
-          };
-        }
-        return {
-          action: 'pending-handoff',
-          handoff: {
-            handoffKind: 'sandbox-runtime',
-            originalKey: deleteRequestId ?? row.objectId,
-            resultDigest: sha256CanonicalJson(receiptResult),
-          },
-        };
-      }
       if (idleDeleteRequired) {
         const parsedReceipt = IdleDeleteExactStopResultSchema.safeParse(receiptResult);
         if (!parsedReceipt.success) {
@@ -1667,19 +1731,22 @@ function transitionSandboxDesiredObject(
             reason: `Host Sandbox ${row.objectId} stop proof failed receipt schema validation.`,
           };
         }
-        if (hasOpenIdleDelete && deleteRequestId && obligationHooks) {
-          const prepared = obligationHooks.prepareIdleDeleteSettlement({
-            deleteRequestId,
-            receiptResult: parsedReceipt.data,
-            observer,
-          });
-          if (prepared && typeof prepared === 'object' && 'refused' in prepared) {
-            return {
-              action: 'non-proof',
-              reason: prepared.reason,
-            };
-          }
-          if (prepared) settlements.push(prepared);
+        // R8 / RB19 / RB20: Always emit durable `host_native_handoff_outbox` for idle-delete exact stops
+        // regardless of Sync options so the internal outbox pump delivers to Native / settles Core idle-delete.
+        if (hasOpenIdleDelete) {
+          return {
+            action: 'pending-handoff',
+            handoff: {
+              handoffKind: 'sandbox-runtime',
+              originalKey: deleteRequestId ?? row.objectId,
+              resultDigest: sha256CanonicalJson(receiptResult),
+              projection: {
+                deleteRequestId,
+                receiptResult: parsedReceipt.data,
+                observer,
+              },
+            },
+          };
         }
       }
       const awaitsAttachedStorageDelete =
@@ -1736,10 +1803,11 @@ function transitionImageDesiredObject(
   status: HostObjectStatus,
   ctx: DesiredObjectTransitionContext
 ): DesiredObjectStatusTransition {
-  const { observer, hasPreparedImageHandoff, obligationHooks } = ctx;
+  const { observer, obligationHooks } = ctx;
+  // R8 / RB20: Prepared image handoff is determined strictly by the committed object's settlement metadata,
+  // NEVER by caller-supplied Sync options.
   const requiresNativeHandoff =
-    meta?.requiresNativeImageHandoff === true ||
-    (hasPreparedImageHandoff && hasPreparedImageSettlementMeta(meta));
+    meta?.requiresNativeImageHandoff === true || hasPreparedImageSettlementMeta(meta);
 
   if (status.phase === 'succeeded') {
     if (typeof status.result.digest !== 'string' || !SHA256_DIGEST_RE.test(status.result.digest)) {
@@ -2574,192 +2642,6 @@ export function applyNanoHostDesiredObjectsMutation(
     };
   }
 
-  if (input.kind === 'complete-handoff') {
-    const existing = orm
-      .select()
-      .from(hostDesiredObjects)
-      .where(
-        and(
-          eq(hostDesiredObjects.targetId, input.targetId),
-          eq(hostDesiredObjects.objectId, input.objectId)
-        )
-      )
-      .get();
-    if (!existing) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Desired object ${input.objectId} does not exist for Native handoff completion.`
-      );
-    }
-    const baseMeta = existing.settlementMetaJson
-      ? (JSON.parse(existing.settlementMetaJson) as Record<string, unknown>)
-      : {};
-    const pending = isPlainRecord(baseMeta.pendingNativeHandoff)
-      ? baseMeta.pendingNativeHandoff
-      : null;
-    const completed = isPlainRecord(baseMeta.completedNativeHandoff)
-      ? baseMeta.completedNativeHandoff
-      : null;
-    if (!pending) {
-      if (
-        completed &&
-        completed.handoffKind === input.handoffKind &&
-        completed.originalKey === input.originalKey &&
-        completed.resultDigest === input.resultDigest
-      ) {
-        const activeForReplay = orm
-          .select()
-          .from(hostDesiredObjects)
-          .where(
-            and(
-              eq(hostDesiredObjects.targetId, input.targetId),
-              isNull(hostDesiredObjects.forgottenAt)
-            )
-          )
-          .all();
-        const currentRev =
-          orm
-            .select({ revision: hostDesiredRevisions.revision })
-            .from(hostDesiredRevisions)
-            .where(eq(hostDesiredRevisions.targetId, input.targetId))
-            .get()?.revision ?? 0;
-        for (const row of activeForReplay) {
-          if (normalizeContactLevel(row.everContacted) === 0) {
-            persistDesiredObjectRowUpdate(
-              orm,
-              buildRowPersistenceDecision('mutated', currentRev),
-              input.targetId,
-              row.objectId,
-              { everContacted: 1, updatedAt: input.observedAt }
-            );
-          }
-        }
-        const projected = readNanoHostDesiredSet(sqlite, input.targetId);
-        return {
-          kind: 'complete-handoff',
-          revision: projected.revision,
-          record: decodeStoredRow(existing),
-          objects: [...projected.objects],
-        };
-      }
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_spec_conflict',
-        `Desired object ${input.objectId} has no matching pending Native handoff.`
-      );
-    }
-    if (
-      pending.handoffKind !== input.handoffKind ||
-      pending.originalKey !== input.originalKey ||
-      pending.resultDigest !== input.resultDigest
-    ) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_spec_conflict',
-        `Desired object ${input.objectId} pending Native handoff conflicts with completion input.`
-      );
-    }
-    if (input.handoffKind === 'image-prepared') {
-      const nativeVerified = obligationHooks?.verifyNativeHandoffReceipt?.({
-        targetId: input.targetId,
-        objectId: input.objectId,
-        handoffKind: input.handoffKind,
-        originalKey: input.originalKey,
-        resultDigest: input.resultDigest,
-        meta: baseMeta,
-      });
-      if (nativeVerified !== true) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          `Desired object ${input.objectId} cannot complete image-prepared handoff without a matching committed Native receipt.`
-        );
-      }
-    }
-    const nextMeta: Record<string, unknown> = { ...baseMeta };
-    delete nextMeta.pendingNativeHandoff;
-    nextMeta.completedNativeHandoff = {
-      handoffKind: input.handoffKind,
-      originalKey: input.originalKey,
-      resultDigest: input.resultDigest,
-      completedAt: input.observedAt,
-    };
-    const revRow = ensureRevisionRow(orm, input.targetId, input.observedAt);
-    // B-P1: Re-verify no open Core obligations remain before advancing want -> 'forget'.
-    let hasOpenObligation = false;
-    if (existing.kind === 'image') {
-      hasOpenObligation =
-        obligationHooks?.hasOpenImageAcquireObligation?.(nextMeta, existing.objectId) === true;
-    } else if (existing.kind === 'sandbox') {
-      const spec = JSON.parse(existing.specJson) as {
-        readonly deleteRequestId?: unknown;
-        readonly createRequestId?: unknown;
-      };
-      const deleteRequestId =
-        typeof spec.deleteRequestId === 'string' ? spec.deleteRequestId : null;
-      const createRequestId =
-        typeof spec.createRequestId === 'string' ? spec.createRequestId : null;
-      hasOpenObligation =
-        (deleteRequestId !== null &&
-          obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId) === true) ||
-        (createRequestId !== null &&
-          obligationHooks?.hasOpenCoreSandboxAllocation?.(createRequestId, {
-            targetId: existing.targetId,
-            incarnationId: existing.objectId,
-          }) === true);
-    } else if (existing.kind === 'storage') {
-      hasOpenObligation =
-        obligationHooks?.hasOpenRetirementInspectionObligation(existing.objectId) === true;
-    }
-    const shouldForget = existing.want !== 'forget' && !hasOpenObligation;
-    const nextRevision = shouldForget ? revRow.revision + 1 : revRow.revision;
-    if (shouldForget) {
-      orm
-        .update(hostDesiredRevisions)
-        .set({ revision: nextRevision, updatedAt: input.observedAt })
-        .where(eq(hostDesiredRevisions.targetId, input.targetId))
-        .run();
-    }
-    persistDesiredObjectRowUpdate(
-      orm,
-      buildRowPersistenceDecision('mutated', nextRevision),
-      input.targetId,
-      input.objectId,
-      {
-        want: shouldForget ? 'forget' : existing.want,
-        desiredRevision: shouldForget ? nextRevision : existing.desiredRevision,
-        settlementMetaJson: canonicalJsonText(nextMeta),
-        settledAt: existing.settledAt ?? input.observedAt,
-        updatedAt: input.observedAt,
-      }
-    );
-    // S1 / DB20: Every active object returned in the post-handoff Sync snapshot must record
-    // emission exposure (`everContacted = 1`) before committing so no Run is emitted at mark 0.
-    const activeAfterHandoff = orm
-      .select()
-      .from(hostDesiredObjects)
-      .where(
-        and(eq(hostDesiredObjects.targetId, input.targetId), isNull(hostDesiredObjects.forgottenAt))
-      )
-      .all();
-    for (const row of activeAfterHandoff) {
-      if (normalizeContactLevel(row.everContacted) === 0) {
-        persistDesiredObjectRowUpdate(
-          orm,
-          buildRowPersistenceDecision('mutated', nextRevision),
-          input.targetId,
-          row.objectId,
-          { everContacted: 1, updatedAt: input.observedAt }
-        );
-      }
-    }
-    const updated = readNanoHostDesiredObject(sqlite, input.targetId, input.objectId)!;
-    const projected = readNanoHostDesiredSet(sqlite, input.targetId);
-    return {
-      kind: 'complete-handoff',
-      revision: projected.revision,
-      record: updated,
-      objects: [...projected.objects],
-    };
-  }
-
   // apply-sync: validate session, monotonic seq + canonical digest, appliedRevision, and completeness
   // BEFORE creating or updating any row (S9 / X4 zero-write on rejected stale first Sync).
   const existingRevRow = orm
@@ -2831,8 +2713,6 @@ export function applyNanoHostDesiredObjectsMutation(
   const transitionCtx: DesiredObjectTransitionContext = {
     inventory,
     observer,
-    hasPreparedImageHandoff: input.hasPreparedImageHandoff === true,
-    hasExternalStopReceiptHandoff: input.hasExternalStopReceiptHandoff === true,
     observedAt: input.observedAt,
     obligationHooks,
   };
@@ -3053,9 +2933,47 @@ export function applyNanoHostDesiredObjectsMutation(
       const baseMeta = row.settlementMetaJson
         ? (JSON.parse(row.settlementMetaJson) as Record<string, unknown>)
         : {};
+      const storedPending = {
+        handoffKind: pendingHandoff.handoffKind,
+        originalKey: pendingHandoff.originalKey,
+        resultDigest: pendingHandoff.resultDigest,
+        ...(pendingHandoff.acquisitionDecisionDigest !== undefined
+          ? { acquisitionDecisionDigest: pendingHandoff.acquisitionDecisionDigest }
+          : {}),
+      };
       nextMetaJson = canonicalJsonText({
         ...baseMeta,
-        pendingNativeHandoff: pendingHandoff,
+        pendingNativeHandoff: storedPending,
+      });
+      // R8 / RB04 / RB05 / RB20: Write full committed projection into `host_native_handoff_outbox`
+      // in the SAME Core SQLite transaction regardless of Sync options.
+      const projection: Record<string, unknown> =
+        pendingHandoff.projection ??
+        (pendingHandoff.handoffKind === 'image-prepared'
+          ? {
+              operation: baseMeta.operation ?? null,
+              authoredArtifactId: baseMeta.authoredArtifactId ?? null,
+              authoredArtifactVersion: baseMeta.authoredArtifactVersion ?? null,
+              authoredContentDigest: baseMeta.authoredContentDigest ?? null,
+              inputDigest: baseMeta.inputDigest ?? null,
+              requestId: pendingHandoff.originalKey,
+              resultDigest: pendingHandoff.resultDigest,
+              ...(pendingHandoff.acquisitionDecisionDigest !== undefined
+                ? { acquisitionDecisionDigest: pendingHandoff.acquisitionDecisionDigest }
+                : {}),
+            }
+          : {
+              originalKey: pendingHandoff.originalKey,
+              resultDigest: pendingHandoff.resultDigest,
+            });
+      upsertNativeHandoffOutboxInTx(orm, {
+        targetId: input.targetId,
+        objectId: status.id,
+        handoffKind: pendingHandoff.handoffKind,
+        originalKey: pendingHandoff.originalKey,
+        resultDigest: pendingHandoff.resultDigest,
+        projection,
+        observedAt: input.observedAt,
       });
       pendingNativeHandoffs.push({
         objectId: status.id,
@@ -3403,12 +3321,10 @@ export function readbackHostDesiredObjectByOriginalKey(
   const isSubsequentMutationKey =
     key.startsWith('advance-want:') ||
     key.startsWith('withdraw:') ||
-    key.startsWith('complete-handoff:') ||
     key.startsWith('withdraw-allocation:');
   if (
     isSubsequentMutationKey ||
     frozenMutation?.kind === 'advance-want' ||
-    frozenMutation?.kind === 'complete-handoff' ||
     frozenMutation?.kind === 'withdraw-core-sandbox-allocation'
   ) {
     if (options?.writerRealEndObserved !== true) {
@@ -3597,4 +3513,276 @@ export function readbackHostDesiredSyncByOriginalKey(
     inputDigest: expectedSyncDigest ?? options?.inputDigest ?? '',
     historyComplete: true,
   };
+}
+
+/** Internal outbox-pump completion input (never exposed on public `ControlNanoHostDesiredObjectsInput`). */
+export interface CompleteNativeHandoffOutboxInput {
+  readonly targetId: string;
+  readonly objectId: string;
+  readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
+  readonly originalKey: string;
+  readonly resultDigest: string;
+  readonly observedAt: string;
+  readonly settleCoreIdleDelete?: boolean | undefined;
+}
+
+/** Internal outbox-pump completion result returned to the exchange pump. */
+export interface CompleteNativeHandoffOutboxResult {
+  readonly revision: number;
+  readonly record: StoredNanoHostDesiredObject;
+  readonly objects: readonly HostDesiredObject[];
+}
+
+/**
+ * Completes a pending `host_native_handoff_outbox` row strictly after verifying matching committed
+ * Native evidence (RB18, RB19) or settling the outbox's Core idle-delete projection inside the same tx (R8, S4).
+ */
+export function completeNativeHandoffOutboxInTx(
+  sqlite: Database.Database,
+  input: CompleteNativeHandoffOutboxInput,
+  obligationHooks?: HostDesiredSyncObligationHooks
+): CompleteNativeHandoffOutboxResult {
+  assertControlProductWriter(sqlite);
+  return sqlite
+    .transaction(() => {
+      const orm = drizzle(sqlite);
+      const existing = orm
+        .select()
+        .from(hostDesiredObjects)
+        .where(
+          and(
+            eq(hostDesiredObjects.targetId, input.targetId),
+            eq(hostDesiredObjects.objectId, input.objectId)
+          )
+        )
+        .get();
+      if (!existing) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Desired object ${input.objectId} does not exist for Native handoff completion.`
+        );
+      }
+      const baseMeta = existing.settlementMetaJson
+        ? (JSON.parse(existing.settlementMetaJson) as Record<string, unknown>)
+        : {};
+      const pending = isPlainRecord(baseMeta.pendingNativeHandoff)
+        ? baseMeta.pendingNativeHandoff
+        : null;
+      const completed = isPlainRecord(baseMeta.completedNativeHandoff)
+        ? baseMeta.completedNativeHandoff
+        : null;
+      const outboxRow = readHostNativeHandoffOutboxRow(
+        sqlite,
+        input.targetId,
+        input.objectId,
+        input.handoffKind
+      );
+      if (!pending) {
+        if (
+          completed &&
+          completed.handoffKind === input.handoffKind &&
+          completed.originalKey === input.originalKey &&
+          completed.resultDigest === input.resultDigest
+        ) {
+          const activeForReplay = orm
+            .select()
+            .from(hostDesiredObjects)
+            .where(
+              and(
+                eq(hostDesiredObjects.targetId, input.targetId),
+                isNull(hostDesiredObjects.forgottenAt)
+              )
+            )
+            .all();
+          const currentRev =
+            orm
+              .select({ revision: hostDesiredRevisions.revision })
+              .from(hostDesiredRevisions)
+              .where(eq(hostDesiredRevisions.targetId, input.targetId))
+              .get()?.revision ?? 0;
+          for (const row of activeForReplay) {
+            if (normalizeContactLevel(row.everContacted) === 0) {
+              persistDesiredObjectRowUpdate(
+                orm,
+                buildRowPersistenceDecision('mutated', currentRev),
+                input.targetId,
+                row.objectId,
+                { everContacted: 1, updatedAt: input.observedAt }
+              );
+            }
+          }
+          const projected = readNanoHostDesiredSet(sqlite, input.targetId);
+          return {
+            revision: projected.revision,
+            record: decodeStoredRow(existing),
+            objects: [...projected.objects],
+          };
+        }
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_spec_conflict',
+          `Desired object ${input.objectId} has no matching pending Native handoff.`
+        );
+      }
+      if (
+        pending.handoffKind !== input.handoffKind ||
+        pending.originalKey !== input.originalKey ||
+        pending.resultDigest !== input.resultDigest ||
+        (outboxRow !== null &&
+          (outboxRow.originalKey !== input.originalKey ||
+            outboxRow.resultDigest !== input.resultDigest))
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_spec_conflict',
+          `Desired object ${input.objectId} pending Native handoff conflicts with completion input.`
+        );
+      }
+      if (input.handoffKind === 'image-prepared') {
+        const nativeVerified = obligationHooks?.verifyNativeHandoffReceipt?.({
+          targetId: input.targetId,
+          objectId: input.objectId,
+          handoffKind: input.handoffKind,
+          originalKey: input.originalKey,
+          resultDigest: input.resultDigest,
+          meta: baseMeta,
+        });
+        if (nativeVerified !== true) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            `Desired object ${input.objectId} cannot complete image-prepared handoff without a matching committed Native receipt.`
+          );
+        }
+      } else if (input.handoffKind === 'sandbox-runtime') {
+        if (input.settleCoreIdleDelete === true && outboxRow && obligationHooks) {
+          const proj = outboxRow.projection;
+          const deleteRequestId =
+            typeof proj.deleteRequestId === 'string' ? proj.deleteRequestId : input.originalKey;
+          const receiptResult = isPlainRecord(proj.receiptResult) ? proj.receiptResult : null;
+          const observer = isPlainRecord(proj.observer)
+            ? (proj.observer as unknown as HostDesiredSyncObserver)
+            : null;
+          if (receiptResult && obligationHooks.hasOpenIdleDeleteObligation(deleteRequestId)) {
+            const prepared = obligationHooks.prepareIdleDeleteSettlement({
+              deleteRequestId,
+              receiptResult,
+              observer,
+            });
+            if (prepared && typeof prepared === 'object' && 'refused' in prepared) {
+              throw new NanoHostDesiredObjectsRefusal(
+                'nanohost_object_protocol_fault',
+                prepared.reason
+              );
+            }
+            prepared?.();
+          }
+        } else {
+          // RB19 / R8: External sandbox-runtime handoff MUST prove a matching committed Native stop receipt.
+          const nativeVerified = obligationHooks?.verifyNativeHandoffReceipt?.({
+            targetId: input.targetId,
+            objectId: input.objectId,
+            handoffKind: input.handoffKind,
+            originalKey: input.originalKey,
+            resultDigest: input.resultDigest,
+            meta: baseMeta,
+          });
+          if (nativeVerified !== true) {
+            throw new NanoHostDesiredObjectsRefusal(
+              'nanohost_object_protocol_fault',
+              `Desired object ${input.objectId} cannot complete sandbox-runtime handoff without a matching committed Native stop receipt.`
+            );
+          }
+        }
+      }
+      if (outboxRow !== null) {
+        orm
+          .update(hostNativeHandoffOutbox)
+          .set({ state: 'completed', completedAt: input.observedAt })
+          .where(eq(hostNativeHandoffOutbox.handoffId, outboxRow.handoffId))
+          .run();
+      }
+      const nextMeta: Record<string, unknown> = { ...baseMeta };
+      delete nextMeta.pendingNativeHandoff;
+      nextMeta.completedNativeHandoff = {
+        handoffKind: input.handoffKind,
+        originalKey: input.originalKey,
+        resultDigest: input.resultDigest,
+        completedAt: input.observedAt,
+      };
+      const revRow = ensureRevisionRow(orm, input.targetId, input.observedAt);
+      let hasOpenObligation = false;
+      if (existing.kind === 'image') {
+        hasOpenObligation =
+          obligationHooks?.hasOpenImageAcquireObligation?.(nextMeta, existing.objectId) === true;
+      } else if (existing.kind === 'sandbox') {
+        const spec = JSON.parse(existing.specJson) as {
+          readonly deleteRequestId?: unknown;
+          readonly createRequestId?: unknown;
+        };
+        const deleteRequestId =
+          typeof spec.deleteRequestId === 'string' ? spec.deleteRequestId : null;
+        const createRequestId =
+          typeof spec.createRequestId === 'string' ? spec.createRequestId : null;
+        hasOpenObligation =
+          (deleteRequestId !== null &&
+            obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId) === true) ||
+          (createRequestId !== null &&
+            obligationHooks?.hasOpenCoreSandboxAllocation?.(createRequestId, {
+              targetId: existing.targetId,
+              incarnationId: existing.objectId,
+            }) === true);
+      } else if (existing.kind === 'storage') {
+        hasOpenObligation =
+          obligationHooks?.hasOpenRetirementInspectionObligation(existing.objectId) === true;
+      }
+      const shouldForget = existing.want !== 'forget' && !hasOpenObligation;
+      const nextRevision = shouldForget ? revRow.revision + 1 : revRow.revision;
+      if (shouldForget) {
+        orm
+          .update(hostDesiredRevisions)
+          .set({ revision: nextRevision, updatedAt: input.observedAt })
+          .where(eq(hostDesiredRevisions.targetId, input.targetId))
+          .run();
+      }
+      persistDesiredObjectRowUpdate(
+        orm,
+        buildRowPersistenceDecision('mutated', nextRevision),
+        input.targetId,
+        input.objectId,
+        {
+          want: shouldForget ? 'forget' : existing.want,
+          desiredRevision: shouldForget ? nextRevision : existing.desiredRevision,
+          settlementMetaJson: canonicalJsonText(nextMeta),
+          settledAt: existing.settledAt ?? input.observedAt,
+          updatedAt: input.observedAt,
+        }
+      );
+      const activeAfterHandoff = orm
+        .select()
+        .from(hostDesiredObjects)
+        .where(
+          and(
+            eq(hostDesiredObjects.targetId, input.targetId),
+            isNull(hostDesiredObjects.forgottenAt)
+          )
+        )
+        .all();
+      for (const row of activeAfterHandoff) {
+        if (normalizeContactLevel(row.everContacted) === 0) {
+          persistDesiredObjectRowUpdate(
+            orm,
+            buildRowPersistenceDecision('mutated', nextRevision),
+            input.targetId,
+            row.objectId,
+            { everContacted: 1, updatedAt: input.observedAt }
+          );
+        }
+      }
+      const updated = readNanoHostDesiredObject(sqlite, input.targetId, input.objectId)!;
+      const projected = readNanoHostDesiredSet(sqlite, input.targetId);
+      return {
+        revision: projected.revision,
+        record: updated,
+        objects: [...projected.objects],
+      };
+    })
+    .immediate();
 }
