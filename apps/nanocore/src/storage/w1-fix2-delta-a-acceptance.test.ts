@@ -66,14 +66,15 @@ async function setup() {
 it('DA01 a journal body cannot commit under another frozen payload digest', async () => {
   const { f, client, command } = await setup();
   const wire = f.observePosts();
-  const frozenCommand = command('mixed');
+  const { input, options } = f.admission('mixed');
+  const originalDigest = command('mixed').inputDigest;
   const second = f.admission('mixed', undefined, 5000, 'b');
-  const outcome = await observe(client.coreJournal(f.database, second.input, { frozenCommand }));
-  if (!outcome.ok) {
-    expect(f.object('mixed')).toBeNull();
-    return;
-  }
-  const evidence = await wire.readback('mixed', frozenCommand.inputDigest);
+  const resume = await f.pause();
+  const pending = client.coreJournal(f.database, input, options);
+  input.mutation.object.spec = second.input.mutation.object.spec;
+  resume();
+  await pending;
+  const evidence = await wire.readback('mixed', originalDigest);
   expect({ stored: f.object('mixed')?.spec, certified: evidence.kind }).toEqual({
     stored: f.admission('mixed').input.mutation.object.spec,
     certified: 'committed',
@@ -724,23 +725,24 @@ it('DA20 the receipt owner prunes acknowledged SQL writes after the replay windo
   expect(read()).toBeUndefined();
 });
 
-it('DA21 Vault storage admission cannot call a caller-supplied beforeSubmit callback', async () => {
+it('DA21 Vault admission cannot invoke caller code after entry', async () => {
   const { client, h } = await setup();
-  const callback = vi.fn();
-  await observe(
-    client.vault(
-      h.core,
-      'reference-create',
-      {
-        ownerScope: 'server',
-        referenceId: allocateEntityId('vault'),
-        displayName: 'Admission',
-        secretKind: 'repository-token',
-        backendKind: 'encrypted-file',
-      },
-      { beforeSubmit: callback, deadline: deadlineFromTimeoutMs(5000) }
-    )
+  const callback = vi.fn(() => deadlineFromTimeoutMs(5000));
+  const options = { deadline: deadlineFromTimeoutMs(5000) };
+  const pending = client.vault(
+    h.core,
+    'reference-create',
+    {
+      ownerScope: 'server',
+      referenceId: allocateEntityId('vault'),
+      displayName: 'Admission',
+      secretKind: 'repository-token',
+      backendKind: 'encrypted-file',
+    },
+    options
   );
+  Object.defineProperty(options, 'deadline', { get: callback });
+  await pending;
   expect(callback).not.toHaveBeenCalled();
 });
 
