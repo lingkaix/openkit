@@ -1,31 +1,32 @@
-// G1/G7: the body is complete. Only the proof job is waiting. Keep a
-// duplicate file description to distinguish cleanup from just closing ours.
+// The material unit must be scrubbed and all worker references released by join.
 #[test]
 fn r5_withdraw_scrubs_before_proof_worker_is_available() {
+    if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() { return; }
     r5::single_worker(async {
         let root = root("r5-proof");
         let (mut host, _) = EpochCoordinator::admitted_collection_fixture(&root.0).await;
         let (calls, _writes) = gateway(&mut host, false).await;
         let pause = r5::Pause::held().await;
         let data = b"r5-synthetic-private-stage-awaiting-proof-worker";
-        assert!(stage(data.len()).is_none());
+        points::clear_material_unit_observations();
+        assert!(complete_unit(data.len()).is_none());
         let mut f = Import::start(runtime(&root, &host), data, true).await;
-        let file = timeout(Duration::from_secs(3), async {
+        let unit_id = timeout(Duration::from_secs(3), async {
             loop {
-                if let Some(file) = stage(data.len()) {
-                    break file;
+                if let Some(id) = complete_unit(data.len()) {
+                    break id;
                 }
                 assert!(f.runtime.attempt_done_rx.try_recv().is_err());
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("complete private stage");
+        .expect("complete material unit observation");
         tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         f.withdraw();
         let result = timeout(Duration::from_millis(500), completion(&mut f.runtime)).await;
-        let before = (result.is_ok(), released(&file));
+        let before = (result.is_ok(), released(unit_id));
         pause.resume().await;
         let event = match result {
             Ok(e) => e,
