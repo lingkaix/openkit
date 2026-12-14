@@ -1,18 +1,18 @@
 // The legal pass removes only lines tagged with an expected diagnostic.
 // These are sibling callers with exactly the same inputs in both builds.
-use crate::attempt_runtime::{AttemptRuntime, JoinTicket};
-use crate::exec_ctx::ExecCtx;
-use crate::host_control::{AttemptKey, ControlEvent, SandboxFacts};
-use crate::host_kernel::ExecutorOutcome;
+use crate::exec_core::{AttemptRuntime, JoinTicket};
+use crate::exec_core::ExecCtx;
+use crate::exec_core::{AttemptKey, ControlEvent, SandboxFacts};
+use crate::exec_core::ExecutorOutcome;
 use crate::object_contract::{HostDesiredObject, HostObjectAbsenceProof};
-use crate::receipt_store::SharedReceiptStore;
+use crate::exec_core::SharedReceiptStore;
 use crate::sandbox_worker::OwnerControlBridge;
-use crate::staging::RevocableView;
+use crate::exec_core::RevocableView;
 
 fn replay(runtime: &AttemptRuntime, key: AttemptKey, result: ExecutorOutcome) {
     let _active = runtime.active_attempt_count();
     let _ = (&key, &result);
-    runtime.emit_completed_replay_notice(key, result, Default::default(), crate::host_control::AttemptResidue::None, None); //~ A03 E0599 emit_completed_replay_notice
+    runtime.emit_completed_replay_notice(key, result, Default::default(), crate::exec_core::AttemptResidue::None, None); //~ A03 E0599 emit_completed_replay_notice
 }
 
 async fn late_facts(owner: &OwnerControlBridge, key: AttemptKey, facts: SandboxFacts, ctx: &ExecCtx) {
@@ -40,7 +40,7 @@ fn process(runtime: &AttemptRuntime, ticket: JoinTicket) {
 
 fn joined(ticket: JoinTicket) {
     let _key = ticket.key();
-    let _ = ticket.mark_joined(true, Some(0)); //~ A09-join E0599 mark_joined
+    let _ = ticket.mark_joined(true, Some(0)); //~ A09-join E0624 mark_joined
 }
 
 fn spawn_failure(key: AttemptKey) {
@@ -51,7 +51,7 @@ fn spawn_failure(key: AttemptKey) {
 
 fn settlement(store: &SharedReceiptStore, request: &str) {
     let _status = store.lookup_receipt(request);
-    let _finish = <SharedReceiptStore as crate::guarded_mutation::ReceiptStoreAccess>::write_settled_async; //~ B08 E0576 write_settled_async
+    let _finish = SharedReceiptStore::write_settled_async; //~ B08 E0599 write_settled_async
 }
 
 fn copy(view: &RevocableView) {

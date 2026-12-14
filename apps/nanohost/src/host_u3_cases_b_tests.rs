@@ -2,15 +2,15 @@
 //! Docker HTTP ingress. The daemon is a local Unix socket under the fixture.
 use crate::create_receipt_witness_tests as fixture;
 use crate::docker_ingress::DockerIngress;
-use crate::exec_ctx::Clock;
-use crate::guarded_mutation::{GuardedReceiptSettlement, ReceiptKey, ReceiptStoreAccess};
-use crate::host_control::ControlAction;
+use crate::exec_core::Clock;
+use crate::exec_core::{GuardedReceiptSettlement, ReceiptKey};
+use crate::exec_core::ControlAction;
 use crate::host_u3_cases_a_tests::{ID, LIMIT, OTHER, frame, open, root, session, status};
 use crate::object_contract::{
     HostDesiredObject, HostObjectKind,
     HostObjectWant::{Absent, Run},
 };
-use crate::receipt_store::SharedReceiptStore;
+use crate::exec_core::SharedReceiptStore;
 use crate::release_recut_tests::sandbox;
 use serde_json::json;
 use std::fs;
@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::timeout;
 
-fn seed_stop(store: &SharedReceiptStore, id: &str) -> String {
+pub(super) fn seed_stop(store: &SharedReceiptStore, id: &str) -> String {
     let object = sandbox(id, Absent);
     let request = object.spec["deleteRequestId"].as_str().unwrap().to_owned();
     let key = ReceiptKey::Stop {
@@ -27,9 +27,9 @@ fn seed_stop(store: &SharedReceiptStore, id: &str) -> String {
         sandbox_id: id.into(),
         incarnation_id: id.into(),
     };
-    store.write_admitted(&key).unwrap();
+    store.seed_admitted_for_test(&key).unwrap();
     store
-        .write_settled(
+        .seed_settled_for_test(
             &key,
             GuardedReceiptSettlement::StopDeleted {
                 storage_ref: object.spec["storage"]["storageRef"]
@@ -62,6 +62,7 @@ async fn stop_and_four_inspections_in_same_snapshot() {
         });
     }
     let event = frame(&mut s, 2, objects).await;
+    s.drain_receipt_index_updates();
     let actions = s.control.step(event, s.clock.now());
     let first = actions
         .iter()
@@ -104,7 +105,7 @@ async fn unreadable_record_is_quarantined_until_reverified() {
     assert_eq!(reopened.lookup_receipt(&other).0, "settled");
 }
 
-async fn create(socket: &Path, scope: &str, name: &str, native: &str) -> u16 {
+pub(super) async fn create(socket: &Path, scope: &str, name: &str, native: &str) -> u16 {
     timeout(LIMIT, async {
         let mut client = UnixStream::connect(socket).await.unwrap();
         let body = json!({"Labels":{
@@ -248,7 +249,22 @@ fn config_response() -> Bytes {
 
 // A real gRPC connection. Keep GetSandbox pending for the timing check,
 // otherwise end the last call without confirming the provider change.
-async fn gateway(host: &mut EpochCoordinator, hold: bool) -> UnboundedReceiver<String> {
+pub(super) async fn gateway(host: &mut EpochCoordinator, hold: bool) -> UnboundedReceiver<String> {
+    gateway_mode(host, hold, false).await
+}
+
+// The fixture sends a single embedded message as field one in each of these RPCs.
+fn first_field(bytes: &[u8]) -> &[u8] {
+    assert_eq!(bytes[0], 10);
+    let mut len = 0;
+    for (n, b) in bytes[1..].iter().take(5).enumerate() {
+        len |= usize::from(b & 127) << (7*n);
+        if b & 128 == 0 {return &bytes[n+2..][..len];}
+    }
+    panic!("invalid fixture length")
+}
+
+async fn gateway_mode(host: &mut EpochCoordinator, hold: bool, confirm: bool) -> UnboundedReceiver<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (tx, rx) = unbounded_channel();
@@ -256,7 +272,8 @@ async fn gateway(host: &mut EpochCoordinator, hold: bool) -> UnboundedReceiver<S
         let (socket, _) = listener.accept().await.unwrap();
         let mut conn = h2::server::handshake(socket).await.unwrap();
         while let Some(Ok((request, mut reply))) = conn.accept().await {
-            let method = request.uri().path().rsplit('/').next().unwrap();
+            let uri = request.uri().clone();
+            let method = uri.path().rsplit('/').next().unwrap();
             if tx.send(method.to_owned()).is_err() {
                 break;
             }
@@ -266,6 +283,25 @@ async fn gateway(host: &mut EpochCoordinator, hold: bool) -> UnboundedReceiver<S
             }
             let headers = http::Response::builder().header("content-type", "application/grpc");
             let bytes = match method {
+                "ImportProviderProfiles" | "CreateProvider" if confirm => {
+                    let mut body = request.into_body();
+                    let mut data = Vec::new();
+                    loop {
+                        tokio::select! {
+                            part = body.data() => match part {
+                                Some(bytes) => data.extend(bytes.unwrap()),
+                                None => break,
+                            },
+                            _ = conn.accept() => panic!("overlapping Gateway requests"),
+                        }
+                    }
+                    let item = first_field(&data[5..]);
+                    if method == "ImportProviderProfiles" {
+                        grpc_frame([field(0x12, first_field(item)), vec![0x18, 1]].concat())
+                    } else {
+                        grpc_frame(field(0x0a, item))
+                    }
+                }
                 "GetSandbox" => ready_response(),
                 "Health" => {
                     let version = crate::openshell_release::version().unwrap();
@@ -303,7 +339,7 @@ async fn gateway(host: &mut EpochCoordinator, hold: bool) -> UnboundedReceiver<S
 
 const DATA: &[u8] = b"test";
 
-fn import(want: crate::object_contract::HostObjectWant, provider: bool) -> HostDesiredObject {
+pub(super) fn import(want: crate::object_contract::HostObjectWant, provider: bool) -> HostDesiredObject {
     let mut spec = json!({
         "operation":"import","incarnationId":ID,"sandboxId":ID,
         "attachmentGeneration":1,"slot":"runtime-credential","relativePath":"private/input",
@@ -321,7 +357,7 @@ fn import(want: crate::object_contract::HostObjectWant, provider: bool) -> HostD
     }
 }
 
-async fn start_import(s: &mut SessionControlLoop, provider: bool, partial: bool) {
+pub(super) async fn start_import(s: &mut SessionControlLoop, provider: bool, partial: bool) {
     let object = import(Run, provider);
     let (client, server) = tokio::io::duplex(8192);
     let (sender, connection) = h2::client::handshake(client).await.unwrap();
@@ -381,7 +417,7 @@ async fn start_import(s: &mut SessionControlLoop, provider: bool, partial: bool)
     }
 }
 
-async fn with_gateway(
+pub(super) async fn with_gateway(
     dir: &Path,
     hold: bool,
 ) -> (
@@ -389,9 +425,13 @@ async fn with_gateway(
     SessionControlLoop,
     UnboundedReceiver<String>,
 ) {
+    gateway_session(dir, hold, false).await
+}
+
+pub(super) async fn gateway_session(dir: &Path, hold: bool, confirm: bool) -> (EpochCoordinator, SessionControlLoop, UnboundedReceiver<String>) {
     let (mut host, _) = EpochCoordinator::collection_fixture(dir);
     host.fixture_invalidation_reports(dir);
-    let calls = gateway(&mut host, hold).await;
+    let calls = gateway_mode(&mut host, hold, confirm).await;
     let receipts = SharedReceiptStore::try_new(open(dir, host.physical_epoch())).unwrap();
     let mut s = fixture::session_with_store(&host, receipts);
     fixture::resident(&mut s, "native-id".into());
@@ -449,45 +489,272 @@ async fn withdrawal_does_no_file_writes_on_driver() {
     assert_eq!(delta, 0, "driver wrote staged bytes while stopping import");
 }
 
+use crate::exec_core::test_points as points;
+use crate::host_u3_cases_a_tests::{join, run_in_child, send};
+
 #[tokio::test]
-async fn withdrawal_during_body() {
-    if crate::host_u3_cases_a_tests::run_in_child() {
+async fn driver_never_polls_session_io() {
+    if run_in_child() {
         return;
     }
-    let dir = root("partial");
-    let (_host, mut s) = session(&dir.0);
-    fixture::resident(&mut s, "native-id".into());
-    // Count staged bytes without opening a material unit.
-    let staged = || {
-        fs::read_dir("/proc/self/fd")
-            .unwrap()
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                let name = fs::read_link(&path).ok()?;
-                if !name
-                    .to_string_lossy()
-                    .contains("memfd:openkit-private-import")
-                {
-                    return None;
-                }
-                Some(fs::metadata(path).ok()?.len())
-            })
-            .sum::<u64>()
-    };
-    assert_eq!(staged(), 0);
-    start_import(&mut s, false, true).await;
-    timeout(LIMIT, async {
-        while staged() != 2 {
-            tokio::task::yield_now().await;
+    let dir = root("driver");
+    let receipts = dir.0.join("receipts");
+    let (host, _gateway, _) = fixture::reconnect_fixture(&receipts, &dir.0).await;
+    let mut peer = fixture::CorePeer::start(|seen, _| fixture::exchange(seen, 1, &[])).await;
+    let inputs = crate::tests::loopback_session_inputs(&dir.0, &peer.url);
+    let store = crate::exec_core::ReceiptStore::open(
+        &receipts, &dir.0.join("unused-volumes"),
+        &inputs.rebuild_marker, &inputs.selection_context, host.physical_epoch(),
+    ).unwrap();
+    points::clear_driver_task_ids();
+    let local = tokio::task::LocalSet::new();
+    let ids = local.run_until(async {
+    let driver = tokio::task::spawn_local(crate::run_sessions(
+        inputs, host, store, None,
+        tokio::time::Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
+    ));
+    let observed = timeout(LIMIT, async {
+        while !peer.seen().iter().any(|e| e.path.ends_with("/objects/exchange")) {
+            peer.version.changed().await.unwrap();
         }
-    })
-    .await
-    .expect("two staged bytes");
-    crate::host_u3_cases_a_tests::send(&mut s, 3, vec![sandbox(ID, Run), import(Absent, false)])
-        .await;
-    let remaining = staged();
-    crate::host_u3_cases_a_tests::join(&mut s).await;
-    assert_eq!(staged(), 0);
-    assert_eq!(remaining, 0, "staged bytes remained available until join");
+        points::observe_driver_and_io_task_ids()
+    }).await;
+    driver.abort();
+    let _ = driver.await;
+    observed.expect("Core exchange")
+    }).await;
+    let driver = ids.driver_task_id.expect("driver task");
+    for (operation, task) in [
+        ("connect", ids.connect_task_id),
+        ("handshake", ids.handshake_task_id),
+        ("exchange", ids.exchange_task_id),
+    ] {
+        assert_ne!(task.expect(operation), driver, "driver polled {operation}");
+    }
+}
+
+pub(super) async fn check_material_stop(partial: bool) {
+    let dir = root("stop-unit");
+    let (_host, mut s, _calls) = with_gateway(&dir.0, false).await;
+    points::clear_material_unit_observations();
+    let (_guard, pause) = if partial {
+        points::arm_material_first_chunk()
+    } else {
+        points::arm_material_conversion_output()
+    };
+    start_import(&mut s, false, partial).await;
+    timeout(LIMIT, pause.wait_arrived()).await.expect("staged bytes");
+    assert!(pause.arrived_count() > 0);
+    let kind = if partial { points::MaterialUnitKind::ReceivedChunk } else { points::MaterialUnitKind::ConversionOutput };
+    let live: Vec<_> = points::observe_material_units().into_iter()
+        .filter(|unit| unit.kind == kind && !unit.revoked && !unit.scrubbed).collect();
+    assert!(!live.is_empty(), "missing live material unit");
+    send(&mut s, 3, vec![sandbox(ID, Run), import(Absent, false)]).await;
+    let stopped = points::observe_material_units();
+    pause.release();
+    join(&mut s).await;
+    let ended = points::observe_material_units();
+    for unit in live {
+        let at_stop = stopped.iter().rev().find(|u| u.id == unit.id).unwrap();
+        let at_end = ended.iter().rev().find(|u| u.id == unit.id).unwrap();
+        assert!(at_stop.revoked, "material unit still available at stop");
+        assert!(at_end.scrubbed, "cleanup incomplete at join");
+    }
+}
+
+#[tokio::test]
+async fn withdrawal_during_conversion() {
+    if !run_in_child() {
+        check_material_stop(false).await;
+    }
+}
+
+#[tokio::test]
+async fn withdrawal_during_body() {
+    if !run_in_child() {
+        check_material_stop(true).await;
+    }
+}
+
+pub(super) fn seed_resident(
+    s: &mut SessionControlLoop,
+    monitor: Option<crate::openshell_client::WorkerBootstrapMonitor>,
+    binding: bool, carrier: Option<&Path>,
+) {
+    fixture::resident(s, "native-id".into());
+    let binding = binding.then(|| (
+        crate::openshell_provider_delivery::StaticProviderBinding {
+            metadata: json!({}), profile: Default::default(), provider_name: "fixture".into(),
+            deployment: "d".into(), workspace: "w".into(), grant: "g".into(),
+            base_policy: Default::default(), expires_at_ms: None, comparison_values: vec![],
+        },
+        crate::exec_core::SecretBuf::new(Vec::new()),
+    ));
+    points::seed_standing_resident_for_test(&mut s.control, ID, ID, ID, EPOCH,
+        fixture::collection_facts("native-id".into()).storage, monitor, binding, carrier);
+}
+
+#[tokio::test]
+async fn empty_carrier_refusal_leaves_no_residue() {
+    if run_in_child() { return; }
+    let dir = root("empty-carrier");
+    let (mut host, _) = EpochCoordinator::collection_fixture(&dir.0);
+    let mut calls = gateway(&mut host, false).await;
+    let receipts = SharedReceiptStore::try_new(open(&dir.0, host.physical_epoch())).unwrap();
+    let mut s = fixture::session_with_store(&host, receipts);
+    seed_resident(&mut s, None, false, Some(&dir.0));
+    start_import(&mut s, false, false).await;
+    let exit = timeout(LIMIT, fixture::next_exit(&mut s)).await.unwrap();
+    assert_eq!(exit.key().object_id, import(Run, false).id);
+    assert_eq!(calls.try_recv().unwrap(), "GetSandbox");
+    assert!(matches!(exit.outcome(), crate::exec_core::ExecutorOutcome::Failed {
+        residue: crate::object_contract::FailureResidue::None, ..
+    }), "{:?}", exit.outcome());
+    assert_eq!(exit.residue(), crate::exec_core::AttemptResidue::None);
+    s.handle_attempt_exit(exit, None, None).unwrap();
+}
+
+#[tokio::test]
+async fn queued_stop_closes_epoch_before_notification() {
+    if run_in_child() { return; }
+    let dir = root("close-order");
+    let (_host, mut s, _calls) = with_gateway(&dir.0, false).await;
+    points::clear_epoch_close_observations();
+    let (_guard, pause) = points::arm_material_conversion_output();
+    start_import(&mut s, false, false).await;
+    timeout(LIMIT, pause.wait_arrived()).await.expect("conversion");
+    send(&mut s, 3, vec![sandbox(ID, Absent), import(Run, false)]).await;
+    assert_eq!(status(&mut s, ID)["phase"], "releasing");
+    let due = s.clock.now() + Duration::from_millis(crate::object_contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
+    let actions = s.control.step(crate::exec_core::ControlEvent::Tick, due);
+    assert!(actions.iter().any(|a|matches!(a,ControlAction::EscalateExpiredQueuedStop{..})));
+    let _ = s.apply_control_actions(actions, None, None);
+    let events = points::observe_epoch_close_events();
+    pause.release();
+    assert!(!events.is_empty(), "missing Epoch close");
+    assert!(events[0].permit_closed_before_notify && events[0].material_revoked_before_notify,
+        "{events:?}");
+    assert!(!s.control.is_epoch_healthy());
+}
+
+#[tokio::test]
+async fn settled_stop_does_not_wait_for_writer_publication() {
+    if run_in_child() { return; }
+    let dir = root("writer-copy");
+    let (_host, mut s) = session(&dir.0);
+    seed_stop(&s.shared_receipts, ID);
+    fixture::resident(&mut s, "native-id".into());
+    s.drain_receipt_index_updates();
+    let version = points::observe_driver_index_version(&s.control);
+    assert!(version > 0);
+    let event = frame(&mut s, 2, vec![sandbox(ID, Absent)]).await;
+    let (_guard, pause) = points::arm_writer_index_before_driver_copy();
+    let store = s.shared_receipts.clone();
+    let writer = std::thread::spawn(move || seed_stop(&store, OTHER));
+    timeout(LIMIT, pause.wait_arrived()).await.expect("writer publication");
+    assert!(points::observe_writer_commit_version(&s.shared_receipts) > version);
+    let start = std::time::Instant::now();
+    s.drain_receipt_index_updates();
+    let actions = s.control.step(event, s.clock.now());
+    s.apply_control_actions(actions, None, None).unwrap();
+    let elapsed = start.elapsed();
+    let phase = status(&mut s, ID)["phase"].clone();
+    pause.release();
+    writer.join().unwrap();
+    assert_eq!(phase,"absent");
+    assert!(elapsed < Duration::from_millis(200), "writer delayed Stop by {elapsed:?}");
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=3)]
+async fn withdrawal_does_not_wait_for_registration() {
+    if run_in_child() { return; }
+    let dir = root("registration");
+    let (_host, mut s, _calls) = with_gateway(&dir.0, false).await;
+    points::clear_material_unit_observations();
+    let (_guard, pause) = points::arm_material_registration();
+    start_import(&mut s, false, false).await;
+    timeout(LIMIT, pause.wait_arrived()).await.expect("registration");
+    let event = frame(&mut s, 3, vec![sandbox(ID, Run), import(Absent, false)]).await;
+    let start = std::time::Instant::now();
+    let actions = s.control.step(event, s.clock.now());
+    s.apply_control_actions(actions, None, None).unwrap();
+    let elapsed = start.elapsed();
+    pause.release();
+    join(&mut s).await;
+    assert!(elapsed < Duration::from_millis(200), "registration delayed stop by {elapsed:?}");
+    let units = points::observe_material_units();
+    assert!(!units.is_empty());
+    assert!(units.iter().all(|unit| unit.revoked && unit.scrubbed), "{units:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn stop_metadata_has_release_capacity() {
+    if run_in_child() { return; }
+    let dir = root("metadata-capacity");
+    let (_host, mut s, _peer, _gate) = crate::host_u3_cases_a_tests::metadata_session(&dir.0).await;
+    let mut holders = Vec::new();
+    for _ in 0..6 {
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let job = crate::exec_core::spawn_epoch_blocking("fixture", move || {
+            started.send(()).unwrap();
+            let _ = held.recv_timeout(LIMIT);
+        });
+        timeout(LIMIT,wait).await.unwrap().unwrap();
+        holders.push((release, job));
+    }
+    let (_guard,pause) = points::arm_worker_metadata_dispatch();
+    send(&mut s, 2, vec![sandbox(ID, Absent)]).await;
+    let progress = timeout(Duration::from_millis(900), pause.wait_arrived()).await;
+    pause.release();
+    for (release, job) in holders {
+        drop(release);
+        let _ = job.await;
+    }
+    assert!(progress.is_ok() && pause.arrived_count() > 0, "Stop waited for ordinary capacity");
+    let exit = timeout(LIMIT, fixture::next_exit(&mut s)).await.expect("Stop joined");
+    assert_eq!(exit.key().object_id, ID);
+}
+
+pub(super) async fn queued_publication(end_epoch: bool) {
+    let dir = root("publication");
+    let (_host, mut s, mut calls) = gateway_session(&dir.0, false, true).await;
+    points::clear_material_unit_observations();
+    let (_guard, pause) = points::arm_material_queued_publication();
+    start_import(&mut s, true, false).await;
+    timeout(LIMIT,pause.wait_arrived()).await.expect("queued publication");
+    assert!(pause.arrived_count() > 0);
+    let units = points::observe_material_units();
+    let live = units.iter().find(|u| u.kind == points::MaterialUnitKind::QueuedPublication && !u.revoked && !u.scrubbed).expect("publication unit");
+    if end_epoch {
+        send(&mut s,3,vec![sandbox(ID,Absent),import(Run,true)]).await;
+        let due = s.clock.now() + Duration::from_millis(crate::object_contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
+        let actions = s.control.step(crate::exec_core::ControlEvent::Tick, due);
+        assert!(actions.iter().any(|a|matches!(a,ControlAction::EscalateExpiredQueuedStop{..})));
+        let _ = s.apply_control_actions(actions,None,None);
+        assert!(!s.control.is_epoch_healthy());
+    } else {
+        send(&mut s,3,vec![sandbox(ID,Run),import(Absent,true)]).await;
+    }
+    let revoked = points::observe_material_units().iter().any(|u| u.id==live.id && u.revoked);
+    pause.release();
+    let exit = timeout(LIMIT,fixture::next_exit(&mut s)).await.expect("publication joined");
+    let mut activations = 0;
+    while let Ok(method) = calls.try_recv() {
+        if method == "CreateProvider" { activations += 1; }
+    }
+    assert_eq!(activations, 1);
+    if !end_epoch {
+        assert!(matches!(exit.outcome(),crate::exec_core::ExecutorOutcome::Unknown { .. }));
+        assert_eq!(exit.residue(),crate::exec_core::AttemptResidue::Unknown);
+    }
+    assert!(revoked);
+    assert!(points::observe_material_units().iter().any(|u| u.id==live.id && u.scrubbed));
+    let _ = s.handle_attempt_exit(exit,None,None);
+    assert_eq!(s.control.provider_material_count(ID),0);
+}
+
+#[tokio::test]
+async fn epoch_end_revokes_queued_publication() {
+    if !run_in_child() {queued_publication(true).await;}
 }

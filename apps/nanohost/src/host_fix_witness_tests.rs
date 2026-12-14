@@ -5,7 +5,7 @@
 use super::*;
 use crate::create_receipt_witness_tests as fixtures;
 use crate::epoch_coordinator::EpochCoordinator;
-use crate::receipt_store::ReceiptStore;
+use crate::exec_core::ReceiptStore;
 use crate::release_recut_tests as release;
 use crate::session_test_peer::FixtureRoot;
 use std::fs;
@@ -21,13 +21,13 @@ fn root(label: &str) -> FixtureRoot {
     FixtureRoot(dir)
 }
 
-fn store(root: &FixtureRoot) -> Mutex<ReceiptStore> {
-    Mutex::new(ReceiptStore::open(
+fn store(root: &FixtureRoot) -> SharedReceiptStore {
+    SharedReceiptStore::try_new(ReceiptStore::open(
         &root.0.join("records"), &root.0.join("unused"), &root.0.join("marker"),
         &crate::credential_slots::CredentialSelectionContext {
             identity_id: "identity".into(), deployment_id: "deployment".into(),
         }, PHYSICAL,
-    ).unwrap())
+    ).unwrap()).unwrap()
 }
 
 fn create_key() -> ReceiptKey {
@@ -37,105 +37,69 @@ fn create_key() -> ReceiptKey {
     }
 }
 
-// H-P4. Both guarded entry points must make the same admission decision.
-// Hold the real write position, then withdraw while the synchronous caller waits.
+// H-P4. The writer pauses either before permit validation or after commit.
 #[tokio::test]
 async fn withdrawal_before_store_position_leaves_no_record_after_reopen() {
+    if run_in_child() { return; }
     let dir = root("position");
-    let records = Arc::new(store(&dir));
+    let records = store(&dir);
     let (host, _) = EpochCoordinator::collection_fixture(&dir.0);
     let mut session = fixtures::open_session(&dir.0, &dir.0.join("session"), &host);
     let (grant, _) = fixtures::admit(&mut session, release::sandbox(ID, HostObjectWant::Run));
-    let held = records.lock().unwrap();
-    let queued = records.clone();
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let worker = std::thread::spawn(move || {
-        GuardedMutation::guarded(&grant.ctx, Some(queued.as_ref()), Some(create_key()),
-            |_| {
-                let tid = fs::read_link("/proc/thread-self").unwrap();
-                tx.send(std::path::Path::new("/proc").join(tid).join("status")).unwrap();
-                ValidateDecision::Proceed(())
-            },
-            |_, ()| -> IssueResult<()> { panic!("withdrawn Create was forwarded") })
+    let (_guard,pause) = points::arm_writer_before_admission();
+    let worker = tokio::spawn(async move {
+        GuardedMutation::guarded_with_receipt::<(), (), _, _, _, _>(&grant.ctx, &records, create_key(),
+            |_| async { ValidateDecision::Proceed(()) },
+            |_, _| async { panic!("withdrawn request reached backend") }).await
     });
-    // The synchronous worker has no other wait after it reports validation.
-    // Observe the wait itself instead of sleeping for a guessed scheduling delay.
-    let status = rx.recv_timeout(WATCHDOG).unwrap();
-    let start = Instant::now();
-    while !fs::read_to_string(&status).unwrap().lines().any(|l| l.starts_with("State:\tS")) {
-        assert!(start.elapsed() < WATCHDOG, "worker never waited for the writer");
-        std::thread::yield_now();
-    }
+    timeout(WATCHDOG, pause.wait_arrived()).await.unwrap();
     let now = session.clock.now();
     let _ = fixtures::desired(&mut session, release::sandbox(ID, HostObjectWant::Absent), now);
-    drop(held);
-    let result = worker.join().unwrap();
+    pause.release();
+    let result = worker.await.unwrap();
     assert!(matches!(result.kind(), DispositionKind::NoIssue { .. }));
-    drop(records);
-    assert_eq!(store(&dir).readback(&create_key()).unwrap(), ReadbackEvidence::Absent,
+    assert_eq!(GuardedMutation::readback(&store(&dir),&create_key()).unwrap(), ReadbackEvidence::Absent,
         "withdrawal won before the first write, but the original key exists on disk");
 }
 
-// Pause the synchronous admission port with the writer already held. Delegate
-// every read, durable write and replay decision to ReceiptStore.
-struct AdmissionCut {
-    records: Mutex<ReceiptStore>,
-    sync: Stall,
-    lose_ack: bool,
-}
-
-impl ReceiptStoreAccess for AdmissionCut {
-    fn write_admitted(&self, key: &ReceiptKey) -> Result<GuardedReceiptAdmission, String> {
-        let mut writer = self.records.lock().unwrap();
-        self.sync.enter();
-        let result = writer.guarded_write_admitted(key)?;
-        if self.lose_ack && matches!(result, GuardedReceiptAdmission::First) {
-            return Err("admission reply lost after durable write".into());
-        }
-        Ok(result)
-    }
-
-    fn write_settled(&self, key: &ReceiptKey, result: GuardedReceiptSettlement) -> Result<(), String> {
-        self.records.write_settled(key, result)
-    }
-
-    fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
-        self.records.readback(key)
-    }
-}
-
 async fn create_at_cut(lose_ack: bool) {
-    let dir = root(if lose_ack { "lost" } else { "sync" });
-    let cut = Arc::new(AdmissionCut { records: store(&dir), sync: Stall::default(), lose_ack });
-    cut.sync.pause();
+    if run_in_child() { return; }
+    let dir = root("writer-commit");
     let (host, _) = EpochCoordinator::collection_fixture(&dir.0);
     let mut session = fixtures::open_session(&dir.0, &dir.0.join("session"), &host);
     let (grant, _) = fixtures::admit(&mut session, release::sandbox(ID, HostObjectWant::Run));
+    let writer = store(&dir);
     let ctx = grant.ctx.clone();
-    let writer = cut.clone();
-    let call = tokio::task::spawn_blocking(move || {
-        GuardedMutation::guarded(&ctx, Some(writer.as_ref()), Some(create_key()),
-            |_| ValidateDecision::Proceed(()),
-            |_, ()| -> IssueResult<()> { panic!("no backend delivery authorized") })
+    let (_guard, pause) = points::arm_writer_before_index_publish();
+    let call = tokio::spawn(async move {
+        GuardedMutation::guarded_with_receipt::<(), (), _, _, _, _>(&ctx, &writer, create_key(),
+            |_| async { ValidateDecision::Proceed(()) },
+            |_, _| async { panic!("no backend delivery authorized") }).await
     });
-    cut.sync.reached(1).await;
-    if !lose_ack {
+    timeout(WATCHDOG,pause.wait_arrived()).await.unwrap();
+    if lose_ack {
+        call.abort();
+    } else {
         let now = session.clock.now();
         let _ = fixtures::desired(&mut session, release::sandbox(ID, HostObjectWant::Absent), now);
         assert!(grant.ctx.check().is_err());
     }
-    cut.sync.resume();
-    let outcome = timeout(WATCHDOG, call).await.unwrap().unwrap().into_kind();
-    drop(cut);
-    let reopened = store(&dir);
-    let evidence = reopened.readback(&create_key()).unwrap();
+    pause.release();
+    let outcome = timeout(WATCHDOG,call).await.unwrap();
     if lose_ack {
-        let replay = GuardedMutation::guarded(&grant.ctx, Some(&reopened), Some(create_key()),
-            |_| ValidateDecision::Proceed(()),
-            |_, ()| -> IssueResult<()> { panic!("lost reply caused duplicate delivery") });
+        assert!(outcome.is_err_and(|e| e.is_cancelled()));
+    } else {
+        let _ = outcome.unwrap();
+    }
+    let reopened = store(&dir);
+    let evidence = GuardedMutation::readback(&reopened,&create_key()).unwrap();
+    if lose_ack {
+        let replay = GuardedMutation::guarded_with_receipt::<(), (), _, _, _, _>(&grant.ctx, &reopened, create_key(),
+            |_| async { ValidateDecision::Proceed(()) },
+            |_, ()| async { panic!("lost reply caused duplicate delivery") }).await;
         assert!(matches!(replay.kind(), DispositionKind::PendingRecovery { .. }
             | DispositionKind::ProvedOutcome { replayed: Some(_), .. }));
-        assert!(matches!((&evidence, outcome),
+        assert!(matches!((&evidence, replay.kind()),
             (ReadbackEvidence::PendingAdmitted, DispositionKind::PendingRecovery { .. })
             | (ReadbackEvidence::Settled(SettledReceiptEvidence::Create(
                 CreateOutcome::EffectFailed { storage_evidence: StorageEvidence::NotTouched, .. })), _)),
@@ -193,7 +157,7 @@ async fn exit_alone_hands_off_native_id_and_original_stop_deadline() {
     assert!(gate.is_err());
     d.h.backend().resume();
     let joined = d.exit().await;
-    assert_eq!(joined.key, key);
+    assert_eq!(joined.key(), &key);
     d.apply(joined);
     let (stop, loans) = d.take("a");
     assert_eq!(stop.op, AttemptOp::StopObject);
@@ -264,7 +228,7 @@ with socket.socket(socket.AF_UNIX) as channel:
     let group = timeout(WATCHDOG, child.read_i32()).await.unwrap().unwrap();
     assert!(group > 1);
     let joined = d.exit().await;
-    assert_eq!(joined.key.object_id, "probe");
+    assert_eq!(joined.key().object_id, "probe");
     // SAFETY: signal 0 only queries existence of the group named by the fixture.
     let result = unsafe { libc::kill(-group, 0) };
     let errno = std::io::Error::last_os_error().raw_os_error();
@@ -311,7 +275,7 @@ async fn cleanup_result_is_part_of_joined_outcome() {
         let result = d.exit().await;
         let retained = fs::read_dir(if blocked { moved } else { staging }).unwrap().next().is_some();
         assert_eq!((retained, observer.is_cleaned()), (blocked, !blocked));
-        assert_eq!(matches!(result.outcome, ExecutorOutcome::Succeeded { .. }), !blocked,
+        assert_eq!(matches!(result.outcome(), ExecutorOutcome::Succeeded { .. }), !blocked,
             "a finished cleanup ticket alone cannot prove removal");
     }
 }
@@ -329,8 +293,8 @@ fn settled_stop_is_read_before_aggregate_scheduling() {
         let key = ReceiptKey::Stop {
             delete_request_id: "12".repeat(32), sandbox_id: ID.into(), incarnation_id: ID.into(),
         };
-        assert_eq!(s.shared_receipts.write_admitted(&key).unwrap(), GuardedReceiptAdmission::First);
-        s.shared_receipts.write_settled(&key, GuardedReceiptSettlement::StopDeleted {
+        assert!(matches!(s.shared_receipts.seed_admitted_for_test(&key).unwrap(), GuardedReceiptAdmission::First(_)));
+        s.shared_receipts.seed_settled_for_test(&key, GuardedReceiptSettlement::StopDeleted {
             storage_ref: "storage-one".into(), scope_digest: format!("sha256:{}", "b".repeat(64)),
             attachment_generation: 1, outcome_digest: format!("sha256:{}", "c".repeat(64)),
         }).unwrap();
@@ -357,7 +321,7 @@ fn settled_stop_is_read_before_aggregate_scheduling() {
                     id, proof: HostObjectAbsenceProof::ExactStop { .. }, ..
                 } if id == ID)) { break; }
                 let notice = fixtures::next_exit(&mut s).await;
-                assert_eq!(notice.key.object_id, ID);
+                assert_eq!(notice.key().object_id, ID);
                 assert!(s.handle_attempt_exit(notice, None, None).is_ok());
             }
         }).await;
@@ -365,7 +329,7 @@ fn settled_stop_is_read_before_aggregate_scheduling() {
         busy.resume();
         for _ in 0..4 {
             let notice = timeout(WATCHDOG, fixtures::next_exit(&mut s)).await.unwrap();
-            assert_ne!(notice.key.object_id, ID);
+            assert_ne!(notice.key().object_id, ID);
         }
         assert_eq!(occupied, 4);
         proof.expect("settled Stop waited for ordinary capacity");
@@ -401,7 +365,7 @@ async fn wedged_create_keeps_exclusion_while_sibling_completes_after_grace() {
     d.waiting("i3", "exec:aggregate");
     d.h.backend().resume();
     let joined = d.exit().await;
-    assert_eq!(joined.key, key);
+    assert_eq!(joined.key(), &key);
     d.apply(joined);
     let (stop, _) = d.take("a");
     assert_eq!(stop.op, AttemptOp::StopObject);
@@ -572,7 +536,7 @@ fn successor_readiness_commit_services_exit_and_clock() {
 // response after receipt of the body must survive a later local refusal.
 #[tokio::test]
 async fn docker_first_forward_distinguishes_connection_failure_from_lost_result() {
-    use crate::exec_ctx::{AttemptCancelHandle, EpochCancelToken, OwnerBudget, SystemClock};
+    use crate::exec_core::{AttemptCancelHandle, EpochCancelToken, OwnerBudget, SystemClock};
     let dir = root("forward");
     let upstream = dir.0.join("daemon");
     let path = dir.0.join("ingress");
@@ -587,7 +551,7 @@ async fn docker_first_forward_distinguishes_connection_failure_from_lost_result(
     let mut results = Vec::new();
     for (id, name) in [(11, "nh-before"), (12, "nh-after")] {
         let cancel = AttemptCancelHandle::new();
-        let ctx = ExecCtx::bind(crate::host_control::AttemptId::for_test(id),
+        let ctx = ExecCtx::bind(crate::exec_core::AttemptId::for_test(id),
             OwnerBudget::new(30_000, None, None), clock.now(), clock.clone(), cancel.clone(), epoch.clone());
         handle.admit_with_ctx(name, &ctx).unwrap();
         let body = json!({
@@ -635,9 +599,9 @@ async fn docker_first_forward_distinguishes_connection_failure_from_lost_result(
 // knows only the read responses needed to reach the first write.
 mod provider {
     use super::*;
-    use crate::file_transfer::{self, FileStage, SecretRegistrar, TransferImportFetcher};
+    use crate::file_transfer::{self, FileStage, TransferImportFetcher};
     use crate::nanocore_session::RawImportEntry;
-    use crate::staging::{RevocableView, SecretWipeObserver};
+
     use std::io::Write;
     use std::path::Path;
     use std::pin::Pin;
@@ -715,18 +679,9 @@ mod provider {
         }
     }
 
-    struct Observe {
-        owner: crate::sandbox_worker::OwnerControlBridge,
-        wipes: Mutex<Vec<SecretWipeObserver>>,
-    }
-    impl SecretRegistrar for Observe {
-        fn register_secret(&self, key: AttemptKey, buf: SecretBuf) -> RevocableView {
-            self.wipes.lock().unwrap().push(buf.wipe_observer());
-            SecretRegistrar::register_secret(&self.owner, key, buf)
-        }
-    }
-
     async fn probe(cut: Cut) {
+        if run_in_child() { return; }
+        points::clear_material_unit_observations();
         let dir = root(match cut {
             Cut::Refused => "policy", Cut::ReadLost => "read", Cut::WriteLost => "write",
         });
@@ -769,7 +724,7 @@ mod provider {
         ));
         let mut s = fixtures::open_session(&dir.0, &dir.0.join("receipts"), &host);
         fixtures::resident(&mut s, "native-id".into());
-        let observer = Arc::new(Observe { owner: s.owner_bridge.clone(), wipes: Mutex::default() });
+
         let deps = file_transfer::TransferImportWorkerDeps {
             sandbox_client: Arc::new(file_transfer::OpenShellTransferClient {
                 client: s.worker_env.client.clone(), physical_epoch: host.physical_epoch().into(),
@@ -777,8 +732,8 @@ mod provider {
             }),
             fetcher: Some(Arc::new(Input)),
             provider_publisher: Some(Arc::new(s.owner_bridge.clone())),
-            secret_registrar: Some(observer.clone()),
-            prior_static_providers: vec![],
+
+
             file_staging_root: s.worker_env.file_staging_root.clone(),
         };
         let request = object(&"8".repeat(64), HostObjectKind::Transfer, json!({
@@ -803,7 +758,7 @@ mod provider {
                 }
             }
         }).await.expect("provider never exited");
-        let success = matches!(exit.outcome, ExecutorOutcome::Succeeded { .. });
+        let success = matches!(exit.outcome(), ExecutorOutcome::Succeeded { .. });
         let _ = s.handle_attempt_exit(exit, None, None);
         let mut observed = Vec::new();
         while let Ok(call) = calls.try_recv() { observed.push(call); }
@@ -813,8 +768,8 @@ mod provider {
         assert_eq!(observed.last().map(String::as_str), Some(last), "wrong fault cut: {observed:?}");
         assert_eq!(observed.iter().filter(|m| m.as_str() == "ImportProviderProfiles").count(),
             usize::from(write));
-        let wipes = observer.wipes.lock().unwrap();
-        assert!(!wipes.is_empty() && wipes.iter().all(|o| o.is_wiped()));
+        let units = points::observe_material_units();
+        assert!(!units.is_empty() && units.iter().all(|u| u.scrubbed), "{units:?}");
         assert_eq!((success, peak_material, s.control.provider_material_count(ID), s.control.is_epoch_healthy()),
             (false, 0, 0, !write), "only an unproved write invalidates the Epoch; no failed delivery may publish");
     }
@@ -827,4 +782,129 @@ mod provider {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unproved_write_wipes_and_closes_epoch() { probe(Cut::WriteLost).await; }
+}
+
+#[path = "host_writer_port_tests.rs"]
+mod writer_ports;
+
+#[tokio::test]
+async fn staged_temp_dir_cleaned_off_loop_via_attempt_runtime_before_attempt_exited() {
+    use crate::exec_core::{AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome};
+    use crate::exec_core::{
+        AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
+    };
+    use crate::exec_core::{AttemptGrant, AttemptOp, AttemptResidue};
+    use crate::exec_core::ExecutorOutcome;
+    use crate::object_contract::HostObjectKind;
+    use crate::exec_core::{AttemptId,AttemptKey};
+
+    let root = std::env::temp_dir().join(format!(
+        "nanohost-staging-offloop-{}",
+        std::process::id()
+    ));
+    let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
+    let clock = Arc::new(ManualClock::new(0));
+    let budget = OwnerBudget::new(5_000, None, None);
+    let admitted_at = clock.now();
+    let deadline_at = budget.deadline_from(admitted_at);
+    let attempt_id = AttemptId::for_test(41);
+    let grant = AttemptGrant::for_unit_test(
+        AttemptKey::new("stage-cleanup-obj", attempt_id),
+        HostObjectKind::Transfer,
+        AttemptOp::StartObject,
+        serde_json::json!({}),
+        budget,
+        admitted_at,
+        deadline_at,
+        ExecCtx::bind_deadline(
+            attempt_id,
+            deadline_at,
+            clock,
+            AttemptCancelHandle::new(),
+            EpochCancelToken::new(),
+        ),
+        None,
+    );
+
+    let root_clone = root.clone();
+    let (obs_tx, obs_rx) = tokio::sync::oneshot::channel();
+    let outcome = runtime.spawn(grant, Default::default(), move |_grant, _loans, handle| async move {
+        let stage = StagedTempDir::create(&root_clone, "offloop").expect("create staged dir");
+        let stage_path = stage.path().to_path_buf();
+        stage
+            .stage_file("artifact.bin", b"non-secret-data")
+            .expect("stage file");
+        let observer = stage.cleanup_observer();
+        let ticket = handle.cleanup(stage).expect("schedule off-loop cleanup");
+        let _ = obs_tx.send((observer, stage_path));
+        drop(ticket);
+        AttemptWorkResult::simple(
+            ExecutorOutcome::Succeeded {
+                result: serde_json::json!({}),
+            },
+            AttemptResidue::None,
+        )
+    });
+    assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
+
+    let (observer, stage_path) = obs_rx.await.expect("receive stage observer");
+    let notice = done_rx.recv().await.expect("AttemptExited emitted after cleanup");
+    assert_eq!(notice.key().attempt_id.as_u64(), 41);
+    assert!(
+        observer.is_cleaned(),
+        "off-loop StagedTempDir cleanup must finish before AttemptExited"
+    );
+    assert!(
+        !stage_path.exists(),
+        "staged temp dir must be removed before AttemptExited"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+
+#[tokio::test]
+async fn exit_guard_waits_for_all_attempt_children_but_not_adopted_standing_services() {
+    let dir = root("reader-join");
+    let (host, _) = EpochCoordinator::collection_fixture(&dir.0);
+    let mut session = fixtures::open_session(&dir.0, &dir.0.join("receipts"), &host);
+    let (grant, loans) = fixtures::admit(&mut session, release::sandbox(ID, HostObjectWant::Run));
+    let key = grant.key.clone();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (leaving, left) = tokio::sync::oneshot::channel();
+    let result = session.attempt_runtime.spawn(grant, loans, move |_,_,handle| async move {
+        handle.adopt_standing(StandingServiceRecord {
+            kind: StandingServiceKind::Bridge,
+            incarnation_id: ID.to_owned(),
+            service_id: "bridge-1".to_owned(),
+        }).unwrap();
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let reader = tokio::spawn(async move {
+            handle.run_blocking("stream-reader", move || {
+                ready.send(()).unwrap();
+                held.recv_timeout(WATCHDOG).unwrap();
+            }).await
+        });
+        wait.await.unwrap();
+        entered.send(reader).unwrap();
+        leaving.send(()).unwrap();
+        AttemptWorkResult::simple(success(),AttemptResidue::None)
+    });
+    assert!(matches!(result, SpawnOutcome::Registered { .. }));
+    let reader = timeout(WATCHDOG,started).await.unwrap().unwrap();
+    left.await.unwrap();
+    tokio::task::yield_now().await;
+    assert!(session.attempt_done_rx.try_recv().is_err());
+    release.send(()).unwrap();
+    reader.await.unwrap().unwrap();
+    let notice = timeout(WATCHDOG, fixtures::next_exit(&mut session)).await.unwrap();
+    assert_eq!(notice.key(), &key);
+    assert_eq!(session.attempt_runtime.active_attempt_count(), 0);
+}
+
+#[tokio::test]
+async fn l4b_transfer_import_static_provider_honors_d7_revocation_and_wipes_secret() {
+    if !run_in_child() {
+        crate::host_u3_cases_b_tests::queued_publication(false).await;
+    }
 }

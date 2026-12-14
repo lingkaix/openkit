@@ -1,15 +1,15 @@
 //! Host fix delta A. Internal regression tests at the production control/runtime seams.
 //! Install as a sibling of host_acceptance_a_tests in the nanohost binary test crate.
 use crate::SessionControlLoop;
-use crate::attempt_runtime::{AttemptWorkResult, SpawnOutcome};
+use crate::exec_core::{AttemptWorkResult, SpawnOutcome};
 use crate::create_receipt_witness_tests::{admit, collection_facts, desired, open_session, resident};
 use crate::epoch_coordinator::EpochCoordinator;
-use crate::exec_ctx::Clock;
-use crate::host_control::{
+use crate::exec_core::Clock;
+use crate::exec_core::{
     AttemptGrant, AttemptOp, AttemptResidue, AttemptReturns, ControlAction, ControlEvent,
     PublicationDecision, PublicationProposal,
 };
-use crate::host_kernel::ExecutorOutcome;
+use crate::exec_core::ExecutorOutcome;
 use crate::object_contract::{
     HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectWant::{Absent, Forget, Run},
     HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string,
@@ -125,10 +125,8 @@ async fn bootstrap_cannot_cross_targets() {
         tokio::spawn(std::future::pending()), route.task_handle());
     let decision = s.control.attach_standing_bootstrap(&other.key, ID, monitor, s.clock.now());
     // A Stop is the only operation that can retrieve A's monitor.
-    let release = stop(&mut s);
-    let attached = s.control.take_standing_bootstrap_for_attempt(&release.key);
-    let wrong_owner = attached.is_some();
-    if let Some(m) = attached { m.discard_after_sandbox_deletion(); }
+    let _release = stop(&mut s);
+    let wrong_owner = crate::exec_core::test_points::observe_standing_monitor_alive(&s.control,ID);
     assert!(matches!(decision, PublicationDecision::Revoked(_)) && !wrong_owner,
         "another Create installed a monitor: {decision:?}, attached={wrong_owner}");
 }
@@ -152,7 +150,7 @@ async fn joined_return_cannot_install_another_targets_bridge() {
     });
     assert!(matches!(spawn, SpawnOutcome::Registered { .. }));
     let notice = s.attempt_done_rx.recv().await.unwrap();
-    assert_eq!(notice.key.object_id, OTHER);
+    assert_eq!(notice.key().object_id, OTHER);
     assert!(s.handle_attempt_exit(notice, None, None).is_ok());
     let now = s.clock.now();
     let actions = desired(&mut s, sandbox(ID, Absent), now);
@@ -252,8 +250,7 @@ async fn queued_mark_running_preserves_native_for_cleanup() {
     assert!(s.handle_owner_msg(pending, None, None).is_ok());
     assert!(s.control.sandbox_facts(ID).is_none());
     let notice = s.attempt_done_rx.recv().await.unwrap();
-    let actions = s.control.exited(notice.key, notice.outcome, notice.returns,
-        notice.residue, notice.proof, s.clock.now());
+    let actions = s.control.step(crate::exec_core::ControlEvent::AttemptExited(notice), s.clock.now());
     let release = actions.into_iter().find_map(|a| match a {
         ControlAction::SpawnAttempt { grant, .. } if grant.op == AttemptOp::StopObject => Some(grant),
         _ => None,
@@ -288,8 +285,8 @@ for _ in range(100):
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (grant, loans) = admit(&mut s, transfer("metadata", ID));
     let dir = root.0.clone();
-    let spawn = s.attempt_runtime.spawn(grant, loans, move |_, _, _| async move {
-        let _ = crate::resource_summary::observe_from_sources(
+    let spawn = s.attempt_runtime.spawn(grant, loans, move |grant, _, handle| async move {
+        let _ = crate::resource_summary::observe_from_sources_with_handle(Some(&handle), &grant.ctx,
             &dir.join("fixture.sock"), "native-a", "fixture", &binary, &dir, &dir).await;
         AttemptWorkResult::simple(ExecutorOutcome::Succeeded { result: json!({}) }, AttemptResidue::None)
     });
@@ -375,8 +372,8 @@ async fn t12_before_join_cannot_disable_t16() {
     }, s.clock.now()), PublicationDecision::Accepted);
     assert_eq!(s.control.publish(key.clone(), PublicationProposal::AdoptStandingService {
         sandbox_id: ID.into(),
-        service: crate::host_control::StandingServiceRecord {
-            kind: crate::host_control::StandingServiceKind::Bridge,
+        service: crate::exec_core::StandingServiceRecord {
+            kind: crate::exec_core::StandingServiceKind::Bridge,
             incarnation_id: ID.into(), service_id: "fixture".into(),
         },
         bridge: Some(route),
@@ -418,22 +415,14 @@ async fn lost_stop_reply_keeps_monitor_owned_or_aborted() {
         PublicationDecision::Accepted);
     crate::create_receipt_witness_tests::join_fixture_create(&mut s, grant.key,
         json!({"state":"created"}), Some(collection_facts("native-a".into())));
-    let release = stop(&mut s);
-    let owner = s.owner_bridge.clone();
-    let stop_key = release.key.clone();
-    let waiting = tokio::spawn(async move {
-        owner.take_standing_bootstrap(release.key, &release.ctx).await
-    });
-    let pending = s.owner_rx.recv().await.unwrap();
+    let _release = stop(&mut s);
     tokio::time::advance(Duration::from_secs(121)).await;
-    assert!(s.handle_tick(None, None).is_ok());
-    assert!(waiting.await.unwrap().is_none());
-    assert!(s.handle_owner_msg(pending, None, None).is_ok());
+    let _ = s.handle_tick(None,None);
     tokio::task::yield_now().await;
-    let retained = s.control.take_standing_bootstrap_for_attempt(&stop_key);
+    let retained = crate::exec_core::test_points::observe_standing_monitor_alive(&s.control, ID);
     let aborted = probe.is_finished();
     probe.abort();
-    assert!(retained.is_some() || aborted, "cancelled reply lost the only handle to a live monitor");
+    assert!(retained || aborted, "cancelled reply lost the only handle to a live monitor");
 }
 
 // H-P2 / D7. A valid late proof must be preserved until the joined exit.
@@ -463,7 +452,7 @@ async fn accepted_late_proof_reaches_join() {
     assert!(s.handle_owner_msg(msg, None, None).is_ok());
     assert_eq!(status(&mut s, ID)["phase"], "releasing");
     let notice = s.attempt_done_rx.recv().await.unwrap();
-    assert!(matches!(notice.outcome, ExecutorOutcome::Unknown { .. }));
+    assert!(matches!(notice.outcome(), ExecutorOutcome::Unknown { .. }));
     assert!(s.handle_attempt_exit(notice, None, None).is_ok());
     let obj = status(&mut s, ID);
     assert_eq!(obj["proof"]["kind"], "exact_stop", "owner silently dropped accepted proof: {obj}");

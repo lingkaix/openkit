@@ -2,16 +2,16 @@
 use super::super::EpochCoordinator;
 use crate::SessionControlLoop;
 use crate::create_receipt_witness_tests::{admit, collection_facts, desired, open_session};
-use crate::exec_ctx::Clock;
-use crate::host_control::{
+use crate::exec_core::Clock;
+use crate::exec_core::{
     AttemptGrant, AttemptKey, AttemptResidue, AttemptReturns, ControlAction,
     PublicationProposal, StandingServiceKind, StandingServiceRecord,
 };
-use crate::host_kernel::ExecutorOutcome;
+use crate::exec_core::ExecutorOutcome;
 use crate::object_contract::HostObjectWant::{Absent, Run};
 use crate::release_recut_tests::{sandbox, transfer};
 use crate::session_test_peer::FixtureRoot;
-use crate::staging::SecretBuf;
+use crate::exec_core::SecretBuf;
 use serde_json::json;
 
 const ID: &str = EpochCoordinator::COLLECTION_FIXTURE_ID;
@@ -87,15 +87,13 @@ async fn r5_wrong_native_pending_cannot_republish_sandbox_or_release_stop() {
     let (stop, loans) = admit(&mut owner, sandbox(ID, Absent));
     assert_eq!(stop.sandbox_facts.unwrap().native_id.as_deref(), Some("native-id"));
     assert!(!owner.control.has_live_sandbox_named(NAME));
-    let actions = owner.control.exited(
-        stop.key,
+    let actions = owner.control.step(crate::exec_core::ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(stop.key,
         ExecutorOutcome::Unknown { what: "pending".into(), inspection: "required".into(), detail: None },
         AttemptReturns {
             sandbox_id: loans.sandbox_id, carrier: loans.carrier, bridge: loans.bridge,
             late_native_id: Some("other-native".into()), cleanup_facts: None,
         },
-        AttemptResidue::Unknown, None, owner.clock.now(),
-    );
+        AttemptResidue::Unknown, None)), owner.clock.now());
     let now = owner.clock.now();
     let retry = desired(&mut owner, sandbox(ID, Absent), now);
     assert!(!actions.iter().chain(&retry).any(|a| matches!(a, ControlAction::SpawnAttempt { .. })));

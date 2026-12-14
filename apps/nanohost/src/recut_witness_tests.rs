@@ -1,30 +1,30 @@
 //! Host execution re-cut D10, including Delta 1. Exercise the owner, runtime, and mutation seams together.
 //! Manual time controls execution deadlines. Wall time bounds the driver and measures owner service and wipe latency.
 
-use crate::attempt_runtime::{
+use crate::exec_core::{
     AttemptExitNotice, AttemptWorkResult, ChildResource, LaneConfig, SpawnOutcome,
 };
-use crate::exec_ctx::{Clock, ExecAbortReason, ExecCtx, ManualClock};
-use crate::guarded_mutation::{
+use crate::exec_core::{Clock, ExecAbortReason, ExecCtx, ManualClock};
+use crate::exec_core::{
     DispositionKind, GuardedMutation, GuardedReceiptAdmission, GuardedReceiptSettlement, IssueResult,
-    ReadbackEvidence, ReceiptKey, ReceiptStoreAccess, SettledReceiptEvidence, ValidateDecision,
+    ReadbackEvidence, ReceiptKey, SettledReceiptEvidence, ValidateDecision,
 };
-use crate::host_control::{
+use crate::exec_core::{
     AttemptGrant, AttemptKey, AttemptLoans, AttemptOp, AttemptProof, AttemptResidue, AttemptReturns,
     ControlAction, ControlEvent, EpochHealth, PublicationDecision, PublicationProposal, SandboxFacts,
     SandboxStorageTuple, StandingServiceKind, StandingServiceRecord,
 };
-use crate::host_kernel::ExecutorOutcome;
+use crate::exec_core::ExecutorOutcome;
 use crate::object_contract::{
     FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectKind,
     HostObjectStatus as Status, HostObjectWant, HostSessionRef, canonical_json_string,
     parse_sandbox_spec, parse_transfer_spec,
 };
 use crate::openshell_provider_delivery::StaticProviderBinding;
-use crate::receipt_store::{CreateOutcome, StorageEvidence};
-use crate::staging::{SecretBuf, StagedTempDir};
+use crate::exec_core::{CreateOutcome, StorageEvidence};
+use crate::exec_core::{SecretBuf, StagedTempDir};
 use crate::witness_harness::{
-    BarrierPoint, Harness, InMemoryWitnessReceiptIo, ReceiptTraceEntry, WitnessBackend,
+    BarrierPoint, Harness, ReceiptTraceEntry, WitnessBackend,
     WitnessReceiptIo,
 };
 use serde_json::{Value, json};
@@ -148,32 +148,29 @@ impl WitnessBackend for Stall {
     }
 }
 
-// Model a sync that can commit after cancellation, and a committed admission whose acknowledgement is delayed.
-#[derive(Default)]
+use crate::exec_core::{SharedReceiptStore, test_points as points};
+use crate::host_u3_cases_a_tests::run_in_child;
+
 struct Receipts {
-    store: InMemoryWitnessReceiptIo,
-    sync: Stall,
-    committed: Stall,
+    store: SharedReceiptStore,
+    _dir: crate::session_test_peer::FixtureRoot,
 }
 
-impl ReceiptStoreAccess for Receipts {
-    fn write_admitted(&self, key: &ReceiptKey) -> Result<GuardedReceiptAdmission, String> {
-        self.sync.enter();
-        let admission = self.store.write_admitted(key)?;
-        if matches!(admission, GuardedReceiptAdmission::First) { self.committed.enter(); }
-        Ok(admission)
-    }
-    fn write_settled(&self, key: &ReceiptKey, settlement: GuardedReceiptSettlement) -> Result<(), String> {
-        self.store.write_settled(key, settlement)
-    }
-    fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
-        self.store.readback(key)
+impl Default for Receipts {
+    fn default() -> Self {
+        let dir = crate::host_u3_cases_a_tests::root("owner-receipts");
+        let disk = crate::host_u3_cases_a_tests::open(&dir.0, "hepoch_019af584-0000-7abc-8123-456789abcdef");
+        Self { store: SharedReceiptStore::try_new(disk).unwrap(), _dir: dir }
     }
 }
 
 impl WitnessReceiptIo for Receipts {
     fn snapshot_receipts(&self) -> Vec<ReceiptTraceEntry> {
-        self.store.snapshot_receipts()
+        ["a", "seed"].into_iter().filter_map(|id| {
+            let key = receipt_key(id);
+            let state = GuardedMutation::readback(&self.store, &key).unwrap();
+            (state != ReadbackEvidence::Absent).then_some(ReceiptTraceEntry { key, state })
+        }).collect()
     }
 }
 
@@ -270,13 +267,7 @@ impl Driver {
     }
 
     fn apply(&mut self, exit: AttemptExitNotice) {
-        self.step(ControlEvent::AttemptExited {
-            key: exit.key,
-            outcome: exit.outcome,
-            returns: exit.returns,
-            residue: exit.residue,
-            proof: exit.proof,
-        });
+        self.step(ControlEvent::AttemptExited(exit));
     }
 
     fn finish(&mut self, key: AttemptKey, result: AttemptWorkResult) {
@@ -346,7 +337,7 @@ fn registered(spawn: SpawnOutcome) {
 
 fn receipt_key(id: &str) -> ReceiptKey {
     ReceiptKey::Create {
-        request_id: format!("create-{id}"),
+        request_id: format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(id.as_bytes())),
         attempt_id: format!("attempt-{id}"),
         sandbox_id: id.into(),
         storage_ref: format!("storage-{id}"),
@@ -362,13 +353,13 @@ fn start_create(d: &mut Driver, validation: Arc<Stall>) -> AttemptKey {
     let store = d.h.receipt_io().clone();
     let backend = d.h.backend().clone();
     registered(d.h.runtime().spawn(grant, loans, move |g, _, _| async move {
-        let result = GuardedMutation::guarded(&g.ctx, Some(store.as_ref()), Some(receipt_key("a")),
-            |_| { validation.enter(); ValidateDecision::Proceed(()) },
-            |ctx, ()| match backend.execute_attempt(&g, ctx) {
+        let result = GuardedMutation::guarded_with_receipt(&g.ctx, &store.store, receipt_key("a"),
+            |_| async { validation.enter(); ValidateDecision::Proceed(()) },
+            |_, ()| async { match backend.execute_attempt(&g, &g.ctx) {
                 Ok(value) => IssueResult::Proved { value,
                     settlement: Some(GuardedReceiptSettlement::CreateCreated { outcome_digest: DIGEST.into() }) },
                 Err(what) => IssueResult::Uncertain { what, inspection: "inspect".into() },
-            });
+            }}).await;
         match result.into_kind() {
             DispositionKind::NoIssue { cause, residue, .. } => failed(cause, residue),
             DispositionKind::PendingRecovery { key, what, inspection, .. } => {
@@ -424,7 +415,7 @@ async fn sibling_lifecycle(d: &mut Driver) {
     assert!(d.h.done_rx_mut().try_recv().is_err());
     finish.send(()).unwrap();
     let joined = d.exit().await;
-    assert_eq!(joined.key, key);
+    assert_eq!(joined.key(), &key);
     d.apply(joined);
     assert!(matches!(d.status("b"), Some(Status::Running { .. })));
     d.want("b", HostObjectWant::Absent);
@@ -449,13 +440,14 @@ fn check_latency(d: &Driver) {
 // L1: W1, D1/O1 — neither receipt sync nor a blocked syscall owns the control loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn w1_owner_service_during_receipt_sync_and_wedged_create() {
+    if run_in_child() { return; }
     let mut d = Driver::new(2);
-    d.h.receipt_io().sync.pause();
+    let (_guard, sync) = points::arm_writer_before_index_publish();
     d.h.backend().pause();
     let a = start_create(&mut d, Arc::default());
-    d.h.receipt_io().sync.reached(1).await;
+    timeout(WATCHDOG, sync.wait_arrived()).await.unwrap();
     syncs(&mut d, 10).await;
-    d.h.receipt_io().sync.resume();
+    sync.release();
     d.h.backend().reached(1).await;
     d.advance(30_000);
     syncs(&mut d, 20).await;
@@ -464,8 +456,8 @@ async fn w1_owner_service_during_receipt_sync_and_wedged_create() {
     assert_eq!(d.h.observe().active_attempts, 1);
     d.h.backend().resume();
     let joined = d.exit().await;
-    assert_eq!(joined.key, a);
-    assert!(matches!(joined.outcome, ExecutorOutcome::Succeeded { .. }));
+    assert_eq!(joined.key(), &a);
+    assert!(matches!(joined.outcome(), ExecutorOutcome::Succeeded { .. }));
     d.attach_running_facts(&a);
     d.apply(joined);
     assert!(matches!(d.status("a"), Some(Status::Running { .. })));
@@ -502,8 +494,8 @@ async fn two_sandbox_wedge_keeps_claims_through_grace_and_releases_once() {
     d.waiting("read3", "exec:aggregate");
     d.h.backend().resume();
     let exit = d.exit().await;
-    assert_eq!(exit.key, a);
-    assert!(matches!(exit.outcome, ExecutorOutcome::Unknown { .. }));
+    assert_eq!(exit.key(), &a);
+    assert!(matches!(exit.outcome(), ExecutorOutcome::Unknown { .. }));
     d.apply(exit);
     let (io, _) = d.take("io");
     d.waiting("read3", "exec:aggregate");
@@ -597,10 +589,14 @@ async fn w2_panic_is_not_exit_and_cannot_lose_sandbox_custody() {
             assert!(d.h.done_rx_mut().try_recv().is_err(), "reader still owns a claim");
             reader.resume();
             timeout(WATCHDOG, task).await.unwrap().unwrap();
-            d.h.runtime().reap(ticket);
+            let child_id = ticket.ticket_id();
+            drop(ticket);
+            let child_signal = timeout(WATCHDOG,d.h.reaper_rx_mut().recv()).await.unwrap().unwrap();
+            assert_eq!(child_signal.ticket_id, Some(child_id));
+            d.h.runtime().confirm_reaped_after_panic(&key, Some(child_id));
         }
         let exit = d.exit().await;
-        assert_eq!(exit.key, key);
+        assert_eq!(exit.key(), &key);
         d.waiting("new", "sandbox-io:s");
         d.apply(exit);
         intact(&d);
@@ -642,7 +638,7 @@ async fn w3_serial_transfers_ignore_stale_attempt_evidence() {
     d.waiting("b", "sandbox-io:s");
     d.h.resume(BarrierPoint::Exit);
     let exit = d.exit().await;
-    assert_eq!(exit.key, a);
+    assert_eq!(exit.key(), &a);
     d.apply(exit);
     let (second, _) = d.take("b");
     assert!(a.attempt_id.as_u64() < second.key.attempt_id.as_u64());
@@ -810,8 +806,8 @@ async fn w5_collect_stream_uses_only_the_remaining_owner_budget() {
 }
 
 // L3: W6, D6/T17b — a refused transfer has no effect, no receipt, and no uncertain residue.
-#[test]
-fn w6_invalid_intent_and_empty_material_reach_absent() {
+#[tokio::test]
+async fn w6_invalid_intent_and_empty_material_reach_absent() {
     for id in ["invalid", "empty"] {
         let mut d = Driver::new(1);
         d.resident("s");
@@ -822,13 +818,13 @@ fn w6_invalid_intent_and_empty_material_reach_absent() {
             intent["attachmentGeneration"] = json!(0);
             SecretBuf::new(vec![1, 2, 3, 4])
         } else { SecretBuf::new(vec![]) };
-        let result = GuardedMutation::guarded::<Receipts, _, (), _, _>(&grant.ctx, None, None,
-            |_| match parse_transfer_spec(&intent) {
+        let result = GuardedMutation::guarded_without_receipt::<_, (), _, _, _, _>(&grant.ctx,
+            |_| async { match parse_transfer_spec(&intent) {
                 Err(cause) => ValidateDecision::Refused { cause: cause.into() },
                 Ok(_) if material.is_empty() => ValidateDecision::Refused { cause: "empty material".into() },
                 Ok(parsed) => ValidateDecision::Proceed(parsed),
-            },
-            |_, _| panic!("issued a refused transfer"));
+            }},
+            |_, _| async { panic!("issued a refused transfer") }).await;
         let DispositionKind::NoIssue { cause, residue, .. } = result.into_kind()
             else { panic!("refusal was not a no-issue failure") };
         d.finish(grant.key, failed(cause, residue));
@@ -843,25 +839,26 @@ fn w6_invalid_intent_and_empty_material_reach_absent() {
 // L3: W6, Delta 1 D6/D10 — cancellation before admission, inside the first sync, and after issue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn w6_admission_boundary_and_dispatch_uncertainty_use_the_original_key() {
+    if run_in_child() { return; }
     for point in ["before", "sync", "admitted", "issued"] {
         let mut d = Driver::new(1);
         let validation = Arc::new(Stall::default());
-        let paused = match point {
-            "before" => validation.as_ref(),
-            "sync" => &d.h.receipt_io().sync,
-            "admitted" => &d.h.receipt_io().committed,
-            _ => d.h.backend().as_ref(),
+        let writer = match point {
+            "before" => { validation.pause(); None }
+            "sync" => Some(points::arm_writer_before_index_publish()),
+            "admitted" => Some(points::arm_writer_index_before_driver_copy()),
+            _ => { d.h.backend().pause(); None }
         };
-        paused.pause();
         let key = start_create(&mut d, validation.clone());
-        match point {
-            "before" => validation.reached(1).await,
-            "sync" => d.h.receipt_io().sync.reached(1).await,
-            "admitted" => d.h.receipt_io().committed.reached(1).await,
-            _ => d.h.backend().reached(1).await,
+        if let Some((_,pause)) = &writer {
+            timeout(WATCHDOG, pause.wait_arrived()).await.unwrap();
+        } else if point == "before" {
+            validation.reached(1).await;
+        } else {
+            d.h.backend().reached(1).await;
         }
         let original = receipt_key("a");
-        let at_cancel = GuardedMutation::readback(d.h.receipt_io().as_ref(), &original).unwrap();
+        let at_cancel = GuardedMutation::readback(&d.h.receipt_io().store, &original).unwrap();
         if matches!(point, "before" | "sync") { assert_eq!(at_cancel, ReadbackEvidence::Absent); }
         else { assert_eq!(at_cancel, ReadbackEvidence::PendingAdmitted); }
         // T12 cancellation; hold the post-dispatch syscall past grace so the owner must publish Unknown.
@@ -871,14 +868,13 @@ async fn w6_admission_boundary_and_dispatch_uncertainty_use_the_original_key() {
             assert!(matches!(d.status("a"), Some(Status::Unknown { .. })));
         }
         validation.resume();
-        d.h.receipt_io().sync.resume();
-        d.h.receipt_io().committed.resume();
+        if let Some((_,pause)) = &writer { pause.release(); }
         d.h.backend().resume();
         let exit = d.exit().await;
-        assert_eq!(key, exit.key);
+        assert_eq!(&key, exit.key());
         d.apply(exit);
         let trace = d.h.observe();
-        let evidence = GuardedMutation::readback(d.h.receipt_io().as_ref(), &original).unwrap();
+        let evidence = GuardedMutation::readback(&d.h.receipt_io().store, &original).unwrap();
         assert_eq!(d.h.backend().state.lock().unwrap().1, usize::from(point == "issued"));
         if point == "issued" {
             assert_eq!(evidence, ReadbackEvidence::PendingAdmitted);
@@ -929,9 +925,9 @@ async fn w7_saturated_execution_cannot_delay_wipe_or_publish_absence_before_clea
     d.add(import("withdraw", "s"));
     let (grant, loans) = d.take("withdraw");
     let key = grant.key.clone();
-    let secret = SecretBuf::new(vec![1, 2, 3, 4]);
+    let secret = SecretBuf::new_scoped(vec![1, 2, 3, 4], grant.material_scope.clone());
     d.h.track_secret_wipe(key.clone(), secret.wipe_observer());
-    let view = d.h.control_mut().register_secret(key.clone(), secret);
+    let view = secret.revocable_view();
     let stage = StagedTempDir::create(&std::env::temp_dir(), "recut-w7").unwrap();
     let path = stage.path().to_owned();
     stage.stage_file("payload", b"non-secret").unwrap();
@@ -940,8 +936,9 @@ async fn w7_saturated_execution_cannot_delay_wipe_or_publish_absence_before_clea
     registered(d.h.runtime().spawn(grant, loans, move |g, _, handle| async move {
         g.ctx.wait_until_aborted().await;
         barriers.checkpoint(BarrierPoint::Exit).await;
+        drop(secret);
         let watcher = handle.cleanup(stage).expect("cleanup was refused");
-        watcher.mark_joined(true, None);
+        drop(watcher);
         failed("withdrawn".into(), FailureResidue::None)
     }));
     let before = d.h.observe();
@@ -951,7 +948,7 @@ async fn w7_saturated_execution_cannot_delay_wipe_or_publish_absence_before_clea
     let event = d.exchange(BTreeMap::new());
     let start = Instant::now();
     d.step(event);
-    let wiped = view.is_zeroed() && view.wipe_observer().is_wiped();
+    let revoked = view.is_revoked() && view.with_unsealed_bytes(|_| ()).is_err();
     let wipe_time = start.elapsed();
     timeout(WATCHDOG, d.h.barriers().wait_reached(BarrierPoint::Exit, 1)).await.unwrap();
     assert!(path.join("payload").is_file());
@@ -959,21 +956,21 @@ async fn w7_saturated_execution_cannot_delay_wipe_or_publish_absence_before_clea
     assert!(d.h.done_rx_mut().try_recv().is_err());
     d.h.resume(BarrierPoint::Exit);
     let exit = d.exit().await;
-    assert_eq!(exit.key, key);
+    assert_eq!(exit.key(), &key);
     assert!(!path.try_exists().unwrap(), "AttemptExited preceded staging removal");
     d.apply(exit);
     assert!(matches!(d.status("withdraw"), Some(Status::Absent { .. })));
     let cleanup_time = start.elapsed();
     d.h.backend().resume();
     for _ in 0..3 { d.exit().await; }
-    assert!(wiped && d.h.observe().secret_wipes[0].1);
-    assert!(wipe_time < Duration::from_millis(1), "withdrawal to wipe: {wipe_time:?}");
+    assert!(revoked && view.is_scrubbed() && d.h.observe().secret_wipes[0].1);
+    assert!(wipe_time < Duration::from_millis(1), "withdrawal to revoke: {wipe_time:?}");
     assert!(cleanup_time < WATCHDOG, "cleanup took {cleanup_time:?}");
 }
 
 // L1: W8, O2/F129 — invalidate on uncertain seed cleanup; only an already proved Stop can report.
-#[test]
-fn w8_epoch_failure_suppresses_unproved_stop_but_preserves_prior_proof() {
+#[tokio::test]
+async fn w8_epoch_failure_suppresses_unproved_stop_but_preserves_prior_proof() {
     for outcome in [
         ExecutorOutcome::Unknown { what: "unproved".into(), inspection: "required".into(), detail: None },
         ExecutorOutcome::Failed { cause: "unproved".into(), residue: FailureResidue::Unknown, detail: None },
@@ -991,14 +988,14 @@ fn w8_epoch_failure_suppresses_unproved_stop_but_preserves_prior_proof() {
         assert!(matches!(d.status("one"), Some(Status::Releasing { .. })));
         d.add(sandbox("seed"));
         let (seed, _) = d.take("seed");
-        let fault = GuardedMutation::guarded::<Receipts, (), (), _, _>(
-            &seed.ctx, Some(d.h.receipt_io().as_ref()), Some(receipt_key("seed")),
-            |_| ValidateDecision::Proceed(()),
-            |_, _| IssueResult::EpochFault { reason: "unproved volume seed helper cleanup".into() },
-        );
+        let fault = GuardedMutation::guarded_with_receipt::<(), (), _, _, _, _>(
+            &seed.ctx, &d.h.receipt_io().store, receipt_key("seed"),
+            |_| async { ValidateDecision::Proceed(()) },
+            |_, _| async { IssueResult::EpochFault { reason: "unproved volume seed helper cleanup".into() }},
+        ).await;
         let DispositionKind::EpochFault { reason } = fault.into_kind()
             else { panic!("uncertain cleanup did not fence the Epoch") };
-        d.step(ControlEvent::InvalidateEpoch { reason });
+        let _ = d.h.control_mut().close_epoch(reason);
         assert!(matches!(d.h.control().epoch_health(), EpochHealth::Invalidated { .. }));
         for ctx in [&one.ctx, &two.ctx, &seed.ctx] { assert_eq!(ctx.check(), Err(ExecAbortReason::EpochFailed)); }
         d.add(sandbox("new"));

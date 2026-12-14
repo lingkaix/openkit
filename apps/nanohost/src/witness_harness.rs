@@ -7,18 +7,17 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tokio::sync::{Notify, mpsc};
 
-use crate::attempt_runtime::{AttemptExitNotice, AttemptRuntime, LaneConfig, ReapSignal};
-use crate::exec_ctx::{EpochCancelToken, ExecCtx, ManualClock};
-use crate::guarded_mutation::{
-    GuardedReceiptAdmission, GuardedReceiptSettlement, ReadbackEvidence, ReceiptKey,
-    ReceiptStoreAccess,
+use crate::exec_core::{AttemptExitNotice, AttemptRuntime, LaneConfig, ReapSignal};
+use crate::exec_core::{EpochCancelToken, ExecCtx, ManualClock};
+use crate::exec_core::{
+    ReadbackEvidence, ReceiptKey,
 };
-use crate::host_control::{AttemptGrant, AttemptKey, HostControl};
-use crate::staging::SecretWipeObserver;
+use crate::exec_core::{AttemptGrant, AttemptKey, HostControl};
+use crate::exec_core::SecretWipeObserver;
 
 /// Synchronized witness pause/resume points mandated by Delta 1.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -135,8 +134,8 @@ pub(crate) trait WitnessBackend: Send + Sync {
     fn execute_attempt(&self, grant: &AttemptGrant, ctx: &ExecCtx) -> Result<serde_json::Value, String>;
 }
 
-/// Pluggable receipt I/O seam for witnesses (extends `ReceiptStoreAccess` with observation).
-pub(crate) trait WitnessReceiptIo: ReceiptStoreAccess {
+/// Read-only observation of records from the production writer.
+pub(crate) trait WitnessReceiptIo {
     /// Returns a snapshot of all recorded durable receipt states for independent `observe()`.
     fn snapshot_receipts(&self) -> Vec<ReceiptTraceEntry>;
 }
@@ -176,151 +175,6 @@ impl TraceObservation {
         let idx = (((sorted.len() as f64) * 0.99).ceil() as usize).saturating_sub(1);
         let clamped = idx.min(sorted.len() - 1);
         (sorted[clamped] as f64) / 1_000.0
-    }
-}
-
-/// Default in-memory `WitnessReceiptIo` with optional `FirstReceiptSync` pause barrier support.
-#[derive(Default)]
-pub(crate) struct InMemoryWitnessReceiptIo {
-    entries: Mutex<Vec<(ReceiptKey, ReadbackEvidence)>>,
-}
-
-impl InMemoryWitnessReceiptIo {
-    /// Creates an empty in-memory witness receipt store.
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    fn write_admitted_inner(&self, key: &ReceiptKey) -> Result<GuardedReceiptAdmission, String> {
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((_, existing)) = guard.iter().find(|(k, _)| k == key) {
-            return Ok(match existing {
-                ReadbackEvidence::PendingAdmitted => GuardedReceiptAdmission::PendingInFlight,
-                ReadbackEvidence::Settled(ev) => GuardedReceiptAdmission::Replay(ev.clone()),
-                ReadbackEvidence::Absent => GuardedReceiptAdmission::First,
-            });
-        }
-        guard.push((key.clone(), ReadbackEvidence::PendingAdmitted));
-        Ok(GuardedReceiptAdmission::First)
-    }
-
-    fn write_settled_inner(
-        &self,
-        key: &ReceiptKey,
-        settlement: GuardedReceiptSettlement,
-    ) -> Result<(), String> {
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let ev = match settlement {
-            GuardedReceiptSettlement::CreateCreated { outcome_digest } => {
-                crate::guarded_mutation::SettledReceiptEvidence::Create(
-                    crate::receipt_store::CreateOutcome::Created { outcome_digest },
-                )
-            }
-            GuardedReceiptSettlement::CreatePreDispatchFailed {
-                storage_evidence,
-                outcome_digest,
-            } => crate::guarded_mutation::SettledReceiptEvidence::Create(
-                crate::receipt_store::CreateOutcome::EffectFailed {
-                    storage_evidence,
-                    outcome_digest,
-                },
-            ),
-            GuardedReceiptSettlement::StopDeleted {
-                storage_ref,
-                scope_digest,
-                attachment_generation,
-                outcome_digest,
-            } => crate::guarded_mutation::SettledReceiptEvidence::StopDeleted {
-                storage_ref,
-                scope_digest,
-                attachment_generation,
-                outcome_digest,
-            },
-        };
-        if let Some((_, slot)) = guard.iter_mut().find(|(k, _)| k == key) {
-            *slot = ReadbackEvidence::Settled(ev);
-        } else {
-            guard.push((key.clone(), ReadbackEvidence::Settled(ev)));
-        }
-        Ok(())
-    }
-}
-
-impl ReceiptStoreAccess for InMemoryWitnessReceiptIo {
-    #[cfg(test)]
-    fn write_admitted(&self, key: &ReceiptKey) -> Result<GuardedReceiptAdmission, String> {
-        self.write_admitted_inner(key)
-    }
-
-    #[cfg(test)]
-    fn write_settled(
-        &self,
-        key: &ReceiptKey,
-        settlement: GuardedReceiptSettlement,
-    ) -> Result<(), String> {
-        self.write_settled_inner(key, settlement)
-    }
-
-    fn write_admitted_async<'a>(
-        &'a self,
-        ctx: &'a crate::exec_ctx::ExecCtx,
-        key: &'a ReceiptKey,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<
-                        Result<GuardedReceiptAdmission, crate::exec_ctx::ExecAbortReason>,
-                        String,
-                    >,
-                > + Send
-                + 'a,
-        >,
-    > {
-        Box::pin(async move {
-            if let Err(reason) = ctx.check() {
-                return Ok(Err(reason));
-            }
-            self.write_admitted_inner(key).map(Ok)
-        })
-    }
-
-    fn write_settled_async<'a>(
-        &'a self,
-        key: &'a ReceiptKey,
-        settlement: GuardedReceiptSettlement,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async move { self.write_settled_inner(key, settlement) })
-    }
-
-    fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
-        let guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(guard
-            .iter()
-            .find(|(k, _)| k == key)
-            .map_or(ReadbackEvidence::Absent, |(_, v)| v.clone()))
-    }
-}
-
-impl WitnessReceiptIo for InMemoryWitnessReceiptIo {
-    fn snapshot_receipts(&self) -> Vec<ReceiptTraceEntry> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .map(|(key, state)| ReceiptTraceEntry {
-                key: key.clone(),
-                state: state.clone(),
-            })
-            .collect()
     }
 }
 
@@ -476,13 +330,18 @@ mod tests {
         }
     }
 
+    struct EmptyRecords;
+    impl WitnessReceiptIo for EmptyRecords {
+        fn snapshot_receipts(&self) -> Vec<ReceiptTraceEntry> {Vec::new()}
+    }
+
     #[tokio::test]
     async fn harness_pause_resume_barriers_and_independent_observations_work() {
         let clock = Arc::new(ManualClock::new(0));
         let mut harness = Harness::new(
             clock,
             NoopBackend,
-            InMemoryWitnessReceiptIo::new(),
+            EmptyRecords,
             LaneConfig::new(2, 1),
         );
         harness.pause(BarrierPoint::FirstReceiptSync);

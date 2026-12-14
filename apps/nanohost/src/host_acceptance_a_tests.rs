@@ -1,28 +1,27 @@
 //! Host re-cut, half A. Exercise the production owner, runtime, and receipt store.
 use crate::SessionControlLoop;
-use crate::attempt_runtime::{AttemptWorkResult, SpawnOutcome};
+use crate::exec_core::{AttemptWorkResult, SpawnOutcome};
 use crate::create_receipt_witness_tests::{admit, collection_facts, desired, open_session, resident};
 use crate::epoch_coordinator::EpochCoordinator;
-use crate::exec_ctx::Clock;
-use crate::guarded_mutation::{
+use crate::exec_core::Clock;
+use crate::exec_core::{
     GuardedMutation, GuardedReceiptSettlement, IssueResult, ReadbackEvidence, ReceiptKey,
-    ReceiptStoreAccess, ValidateDecision,
+    ValidateDecision,
 };
-use crate::host_control::{
+use crate::exec_core::{
     AttemptGrant, AttemptOp, AttemptResidue, AttemptReturns, ControlAction, ControlEvent,
     PublicationDecision, PublicationProposal,
 };
-use crate::host_kernel::ExecutorOutcome;
+use crate::exec_core::ExecutorOutcome;
 use crate::object_contract::{
     FailureResidue, HostDesiredSet, HostObjectWant::{Absent, Run}, HostSessionRef,
     DEADLINE_SANDBOX_RELEASE_MS, OBJECT_SCHEMA_VERSION, canonical_json_string,
 };
-use crate::receipt_store::ReceiptStore;
+use crate::exec_core::ReceiptStore;
 use crate::release_recut_tests::{sandbox, transfer};
 use crate::session_test_peer::FixtureRoot;
-use crate::staging::{SecretBuf, StagedTempDir};
+use crate::exec_core::{SecretBuf, StagedTempDir};
 use serde_json::json;
-use std::sync::Mutex;
 use std::time::Duration;
 
 const ID: &str = EpochCoordinator::COLLECTION_FIXTURE_ID;
@@ -46,15 +45,13 @@ fn withdraw(session: &mut SessionControlLoop) -> Vec<ControlAction> {
 fn failed_create(session: &mut SessionControlLoop, grant: AttemptGrant, returns: AttemptReturns)
     -> Vec<ControlAction>
 {
-    session.control.exited(
-        grant.key,
+    session.control.step(crate::exec_core::ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(grant.key,
         ExecutorOutcome::Failed {
             cause: "cancelled_after_create".into(),
             residue: FailureResidue::Present,
             detail: None,
         },
-        returns, AttemptResidue::Present, None, session.clock.now(),
-    )
+        returns, AttemptResidue::Present, None)), session.clock.now())
 }
 
 fn stop(actions: Vec<ControlAction>) -> Option<AttemptGrant> {
@@ -87,13 +84,13 @@ async fn stale_connection_cannot_withdraw_current_attempt() {
         ControlAction::SpawnAttempt { grant, .. } => Some(grant),
         _ => None,
     }).unwrap();
-    let buf = SecretBuf::new(vec![1]);
+    let buf = SecretBuf::new_scoped(vec![1], grant.material_scope.clone());
     let observer = buf.wipe_observer();
-    let _view = s.control.register_secret(grant.key.clone(), buf);
+    let view = buf.revocable_view();
     send(&mut s, 1, 2, Absent);
     assert_eq!(s.control.snapshot_inventory(s.clock.now_ms()).unwrap().applied_revision, 1);
     let gate = s.control.check_publication_gate(&grant.key, s.clock.now());
-    assert!(gate.is_ok() && !observer.is_wiped(),
+    assert!(gate.is_ok() && !view.is_revoked() && !observer.is_wiped(),
         "stale withdrawal changed the current attempt: gate={gate:?}, wiped={}", observer.is_wiped());
 }
 
@@ -188,42 +185,41 @@ async fn running_does_not_release_claims_before_attempt_exit() {
     let early = actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. }));
     release.send(()).unwrap();
     let exit = s.attempt_done_rx.recv().await.unwrap();
-    let after = s.control.exited(exit.key, exit.outcome, exit.returns, exit.residue, exit.proof, s.clock.now());
+    let after = s.control.step(crate::exec_core::ControlEvent::AttemptExited(exit), s.clock.now());
     assert!(!early, "sandbox-io was reassigned while Create was still registered");
     assert!(after.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { grant, .. }
         if grant.key.object_id == "after-running")), "join must release the waiting transfer");
 }
 
-// D6. Hold the real receipt mutex until after withdrawal, before the first write.
+// D6. Pause the real writer until after withdrawal, before the first write.
 #[tokio::test]
 async fn cancellation_waiting_for_store_writes_no_create_receipt() {
     let (root, _host, mut s) = setup("admission");
     let (grant, _) = admit(&mut s, sandbox(ID, Run));
-    let store = Mutex::new(ReceiptStore::open(&root.0.join("admission"),
+    let store = crate::exec_core::SharedReceiptStore::try_new(ReceiptStore::open(&root.0.join("admission"),
         &root.0.join("unused"), &root.0.join("marker"),
         &crate::credential_slots::CredentialSelectionContext {
             identity_id: "identity".into(), deployment_id: "deployment".into(),
-        }, EPOCH).unwrap());
+        }, EPOCH).unwrap()).unwrap();
     let key = ReceiptKey::Create {
         request_id: "ab".repeat(32), attempt_id: "collection-fixture".into(),
         sandbox_id: ID.into(), storage_ref: "storage-one".into(), attachment_generation: 1,
     };
-    let held = store.lock().unwrap();
-    let (validated, ready) = std::sync::mpsc::sync_channel(1);
-    let rt = tokio::runtime::Handle::current();
-    std::thread::scope(|scope| {
-        let worker = scope.spawn(|| {
-            rt.block_on(GuardedMutation::guarded_async(&grant.ctx, Some(&store), Some(key.clone()),
-                |_| async { validated.send(()).unwrap(); ValidateDecision::Proceed(()) },
-                |_, _| async { panic!("cancelled Create reached dispatch") }))
-        });
-        ready.recv_timeout(Duration::from_secs(2)).unwrap();
-        std::thread::sleep(Duration::from_millis(80));
-        withdraw(&mut s);
-        assert!(grant.ctx.check().is_err());
-        drop(held);
-        let _: crate::guarded_mutation::MutationDisposition<()> = worker.join().unwrap();
+    if crate::host_u3_cases_a_tests::run_in_child() { return; }
+    let (_guard, pause) = crate::exec_core::test_points::arm_writer_before_admission();
+    let writer = store.clone();
+    let request = key.clone();
+    let ctx = grant.ctx.clone();
+    let worker = tokio::spawn(async move {
+        GuardedMutation::guarded_with_receipt::<(), (), _, _, _, _>(
+            &ctx, &writer, request, |_| async { ValidateDecision::Proceed(()) },
+            |_, _| async { panic!("cancelled Create reached dispatch") }).await
     });
+    tokio::time::timeout(Duration::from_secs(3), pause.wait_arrived()).await.unwrap();
+    withdraw(&mut s);
+    assert!(grant.ctx.check().is_err());
+    pause.release();
+    let _ = worker.await.unwrap();
     assert_eq!(GuardedMutation::readback(&store, &key).unwrap(), ReadbackEvidence::Absent,
         "cancellation preceded store admission, yet the store recorded Create");
 }
@@ -251,7 +247,7 @@ async fn cleanup_error_cannot_report_clean_success() {
     std::fs::rename(&moved, &parent).unwrap();
     if let Ok(Some(exit)) = result {
         assert!(!still_present || observer.is_cleaned()
-                || !matches!(exit.outcome, ExecutorOutcome::Succeeded { .. }),
+                || !matches!(exit.outcome(), ExecutorOutcome::Succeeded { .. }),
             "AttemptExited reported success with staging still present and cleanup unproved");
     }
 }
@@ -261,8 +257,8 @@ fn settled_stop(s: &mut SessionControlLoop, generation: u64) -> Vec<ControlActio
     let key = ReceiptKey::Stop {
         delete_request_id: "12".repeat(32), sandbox_id: ID.into(), incarnation_id: ID.into(),
     };
-    s.shared_receipts.write_admitted(&key).unwrap();
-    s.shared_receipts.write_settled(&key, GuardedReceiptSettlement::StopDeleted {
+    s.shared_receipts.seed_admitted_for_test(&key).unwrap();
+    s.shared_receipts.seed_settled_for_test(&key, GuardedReceiptSettlement::StopDeleted {
         storage_ref: "storage-one".into(), scope_digest: format!("sha256:{}", "b".repeat(64)),
         attachment_generation: generation, outcome_digest: format!("sha256:{}", "c".repeat(64)),
     }).unwrap();
@@ -312,7 +308,7 @@ fn stop_replay_progresses_while_attempt_pool_is_busy() {
             _ => tokio::time::timeout(Duration::from_secs(3), s.attempt_done_rx.recv())
                 .await.expect("Stop after pool release").unwrap(),
         };
-        assert!(matches!(notice.outcome, ExecutorOutcome::Absent { .. }), "expected settled Stop");
+        assert!(matches!(notice.outcome(), ExecutorOutcome::Absent { .. }), "expected settled Stop");
         assert!(early, "durable Stop proof was only read after the attempt pool was released");
     });
 }
@@ -329,7 +325,7 @@ async fn stale_epoch_cannot_admit_after_monitor_fence() {
     };
     host.invalidate_terminal_session();
     assert!(host.member_failure_signal().is_failed());
-    let _ = GuardedMutation::guarded_async(&grant.ctx, Some(&s.shared_receipts), Some(key.clone()),
+    let _ = GuardedMutation::guarded_with_receipt(&grant.ctx, &s.shared_receipts, key.clone(),
         |_| async { ValidateDecision::Proceed(()) },
         |_, _| async { IssueResult::<()>::Uncertain {
             what: "issue reached".into(), inspection: "required".into(),
@@ -344,27 +340,20 @@ async fn stale_epoch_cannot_admit_after_monitor_fence() {
 async fn receipt_wait_does_not_stall_owner_timing() {
     let (root, _host, mut s) = setup("timing");
     let (grant, loans) = admit(&mut s, sandbox(ID, Run));
-    let store = std::sync::Arc::new(Mutex::new(ReceiptStore::open(
+    let store = std::sync::Arc::new(crate::exec_core::SharedReceiptStore::try_new(ReceiptStore::open(
         &root.0.join("delayed"), &root.0.join("unused"), &root.0.join("marker"),
         &crate::credential_slots::CredentialSelectionContext {
             identity_id: "identity".into(), deployment_id: "deployment".into(),
-        }, EPOCH).unwrap()));
+        }, EPOCH).unwrap()).unwrap());
     let key = ReceiptKey::Create {
         request_id: "ab".repeat(32), attempt_id: "collection-fixture".into(),
         sandbox_id: ID.into(), storage_ref: "storage-one".into(), attachment_generation: 1,
     };
-    let (locked, ready) = tokio::sync::oneshot::channel();
-    let (release, hold) = std::sync::mpsc::channel();
-    let other = store.clone();
-    let holder = std::thread::spawn(move || {
-        let _lock = other.lock().unwrap();
-        locked.send(()).unwrap();
-        let _ = hold.recv_timeout(Duration::from_millis(400));
-    });
-    ready.await.unwrap();
+    if crate::host_u3_cases_a_tests::run_in_child() { return; }
+    let (_guard, pause) = crate::exec_core::test_points::arm_writer_before_admission();
     let (request, pending) = tokio::sync::oneshot::channel();
     let spawn = s.attempt_runtime.spawn(grant, loans, move |g, _, _| async move {
-        let _ = GuardedMutation::guarded_async(&g.ctx, Some(store.as_ref()), Some(key),
+        let _ = GuardedMutation::guarded_with_receipt(&g.ctx, store.as_ref(), key,
             |_| async move {
                 request.send(std::time::Instant::now()).unwrap();
                 ValidateDecision::Proceed(())
@@ -378,10 +367,10 @@ async fn receipt_wait_does_not_stall_owner_timing() {
     });
     assert!(matches!(spawn, SpawnOutcome::Registered { .. }));
     let sent = pending.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), pause.wait_arrived()).await.unwrap();
     assert!(s.handle_tick(None, None).is_ok());
     let elapsed = sent.elapsed();
-    let _ = release.send(());
-    holder.join().unwrap();
+    pause.release();
     s.attempt_done_rx.recv().await.unwrap();
     assert!(elapsed <= Duration::from_millis(20), "store wait blocked the owner for {elapsed:?}");
 }
@@ -447,8 +436,8 @@ async fn reconnect_reports_the_live_writer_and_mount() {
         request_id: "ab".repeat(32), attempt_id: "collection-fixture".into(),
         sandbox_id: ID.into(), storage_ref: "storage-one".into(), attachment_generation: 1,
     };
-    s.shared_receipts.write_admitted(&key).unwrap();
-    s.shared_receipts.write_settled(&key, GuardedReceiptSettlement::CreateCreated {
+    s.shared_receipts.seed_admitted_for_test(&key).unwrap();
+    s.shared_receipts.seed_settled_for_test(&key, GuardedReceiptSettlement::CreateCreated {
         outcome_digest: format!("sha256:{}", "c".repeat(64)),
     }).unwrap();
     resident(&mut s, "native-a".into());

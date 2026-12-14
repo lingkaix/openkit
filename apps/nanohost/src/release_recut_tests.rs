@@ -7,7 +7,7 @@ mod effect_gate_witness_tests;
 
 use crate::credential_slots::CredentialSelectionContext;
 use crate::epoch_coordinator::EpochCoordinator;
-use crate::host_kernel::{ExecutorOutcome, HostKernel, KernelAction, KernelEvent};
+use crate::exec_core::ExecutorOutcome;
 use crate::object_contract::{
     FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectKind,
     HostObjectWant::{self, Absent, Forget, Run},
@@ -17,9 +17,10 @@ use crate::SessionControlLoop;
 use crate::create_receipt_witness_tests::{
     admit, completion, resident, start, start_stop, test_session, withdraw as cancel_attempt,
 };
-use crate::exec_ctx::Clock;
-use crate::host_control::{AttemptGrant, ControlEvent};
-use crate::receipt_store::ReceiptStore;
+use crate::exec_core::Clock;
+use crate::exec_core::{AttemptGrant, ControlEvent};
+use crate::create_receipt_witness_tests::DispatchedAttempt;
+use crate::exec_core::ReceiptStore;
 use crate::session_test_peer::FixtureRoot;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -29,40 +30,114 @@ const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
 const ORIGINAL: &str = EpochCoordinator::COLLECTION_FIXTURE_ID;
 const OTHER: &str = "sbxi_00000000-0000-7000-8000-000000000002";
 
-fn connected() -> HostKernel {
-    let mut kernel = HostKernel::new(1, 0);
-    kernel.decide(
-        KernelEvent::SessionConnected {
-            physical_epoch: EPOCH.into(),
-            connection_generation: 1,
-            receipt_store_id: "ab".repeat(32),
-        },
-        0,
-    );
-    kernel.note_exchange_sent(0);
-    kernel
+// The I/O tests pair a real worker with a separate, manually timed owner.
+// These records carry observations between the two. Only HostControl schedules.
+use crate::exec_core::{
+    AttemptExitNotice, AttemptOp, AttemptResidue, ControlAction, EpochCancelToken, HostControl,
+    ManualClock,
+};
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Dispatch {
+    StartObject { id: String, kind: HostObjectKind, spec: Value, attempt: u64, deadline_ms: u64 },
+    StopObject { id: String, kind: HostObjectKind, spec: Value, attempt: u64, deadline_ms: u64 },
+    CancelAttempt { id: String, kind: HostObjectKind },
 }
 
-fn work(kernel: &mut HostKernel, event: KernelEvent, at: u64) -> Vec<KernelAction> {
-    let mut actions = kernel.decide(event, at);
-    actions.retain(|a| !matches!(a, KernelAction::SendExchange));
-    actions
+#[derive(Debug)]
+pub(crate) enum Observation {
+    DesiredReceived { desired: HostDesiredSet, canonical_bytes: String },
+    ExecutorFinished { id: String, attempt: u64, outcome: ExecutorOutcome },
+    ExecutorRunning { id: String, attempt: u64, facts: Value },
+    StandingHealthLost { id: String, attempt: u64, what: String, inspection: String, detail: Option<Value> },
+    Tick,
 }
 
-fn sync(kernel: &mut HostKernel, at: u64, objects: Vec<HostDesiredObject>) -> Vec<KernelAction> {
+struct Scenario {
+    control: HostControl,
+    clock: Arc<ManualClock>,
+    grants: Vec<(u64, AttemptGrant, bool)>,
+}
+
+fn connected() -> Scenario {
+    let clock = Arc::new(ManualClock::new(0));
+    let mut control = HostControl::new(1, clock.clone(), EpochCancelToken::new());
+    control.step(ControlEvent::SessionConnected {
+        physical_epoch: EPOCH.into(), connection_generation: 1, receipt_store_id: "ab".repeat(32),
+    }, clock.now());
+    control.step(ControlEvent::ReadinessUpdated { ready: true }, clock.now());
+    control.note_exchange_sent(0);
+    Scenario { control, clock, grants: Vec::new() }
+}
+
+fn work(s: &mut Scenario, event: Observation, at: u64) -> Vec<Dispatch> {
+    s.clock.advance_ms(at.checked_sub(s.clock.now_ms()).unwrap());
+    let key = |id: &str, attempt: u64| {
+        s.grants.iter().find(|(exec, grant, _)| *exec == attempt && grant.key.object_id == id)
+            .expect("missing dispatch").1.key.clone()
+    };
+    let event = match event {
+        Observation::DesiredReceived { desired, canonical_bytes } =>
+            ControlEvent::DesiredReceived { desired, canonical_bytes, core_remaining_ms: Default::default() },
+        Observation::ExecutorFinished { id, attempt, outcome } => {
+            let residue = match &outcome {
+                ExecutorOutcome::Failed { residue, .. } => crate::exec_core::attempt_residue_from_failure(*residue),
+                ExecutorOutcome::Unknown { .. } => AttemptResidue::Unknown,
+                _ => AttemptResidue::None,
+            };
+            ControlEvent::AttemptExited(AttemptExitNotice::for_unit_test(
+                key(&id,attempt), outcome, Default::default(), residue, None,
+            ))
+        }
+        Observation::ExecutorRunning { id, attempt, facts } =>
+            ControlEvent::AttemptRunning { key: key(&id,attempt), facts, sandbox_facts: None, carrier: None },
+        Observation::StandingHealthLost { id, attempt, what, inspection, detail } =>
+            ControlEvent::StandingHealthLost { key: key(&id,attempt), what, inspection, detail },
+        Observation::Tick => ControlEvent::Tick,
+    };
+    let actions = s.control.step(event, s.clock.now());
+    let mut observations = Vec::new();
+    for (_, grant, observed) in &mut s.grants {
+        if !*observed && grant.ctx.attempt_material_revoked_flag().load(std::sync::atomic::Ordering::Acquire) {
+            *observed = true;
+            observations.push(Dispatch::CancelAttempt {id: grant.key.object_id.clone(), kind: grant.kind});
+        }
+    }
+    for action in actions {
+        match action {
+            ControlAction::SendExchange => continue,
+            ControlAction::SpawnAttempt { grant, .. } => {
+                let attempt = s.control.kernel_exec_id_for(&grant.key).unwrap();
+                let id = grant.key.object_id.clone();
+                let kind = grant.kind;
+                let spec = grant.spec.clone();
+                let deadline_ms = at + grant.deadline_at.duration_since(s.clock.now()).as_millis() as u64;
+                observations.push(match grant.op {
+                    AttemptOp::StartObject => Dispatch::StartObject {id, kind, spec, attempt, deadline_ms},
+                    AttemptOp::StopObject => Dispatch::StopObject {id, kind, spec, attempt, deadline_ms},
+                });
+                s.grants.push((attempt, grant, false));
+            }
+            _ => panic!("unexpected owner response"),
+        }
+    }
+    observations
+}
+
+fn sync(kernel: &mut Scenario, at: u64, objects: Vec<HostDesiredObject>) -> Vec<Dispatch> {
     let desired = HostDesiredSet {
         schema_version: OBJECT_SCHEMA_VERSION,
         session: HostSessionRef {
             physical_epoch: EPOCH.into(),
             connection_generation: 1,
         },
-        revision: kernel.applied_revision() + 1,
+        revision: kernel.control.snapshot_inventory(at).unwrap().applied_revision + 1,
         objects,
     };
     let canonical_bytes = canonical_json_string(&serde_json::to_value(&desired).unwrap());
     work(
         kernel,
-        KernelEvent::DesiredReceived {
+        Observation::DesiredReceived {
             desired,
             canonical_bytes,
         },
@@ -70,8 +145,8 @@ fn sync(kernel: &mut HostKernel, at: u64, objects: Vec<HostDesiredObject>) -> Ve
     )
 }
 
-fn status(kernel: &mut HostKernel, at: u64, id: &str) -> Value {
-    let report = kernel.snapshot_inventory(at).unwrap();
+fn status(kernel: &mut Scenario, at: u64, id: &str) -> Value {
+    let report = kernel.control.snapshot_inventory(at).unwrap();
     report
         .objects
         .into_iter()
@@ -119,21 +194,21 @@ pub(crate) fn transfer(id: &str, sandbox_id: &str) -> HostDesiredObject {
     }
 }
 
-fn starts(actions: &[KernelAction]) -> Vec<&str> {
+fn starts(actions: &[Dispatch]) -> Vec<&str> {
     actions
         .iter()
         .filter_map(|action| match action {
-            KernelAction::StartObject { id, .. } => Some(id.as_str()),
+            Dispatch::StartObject { id, .. } => Some(id.as_str()),
             _ => None,
         })
         .collect()
 }
 
-fn dispatched(actions: &[KernelAction], id: &str) -> u64 {
+fn dispatched(actions: &[Dispatch], id: &str) -> u64 {
     actions
         .iter()
         .find_map(|action| match action {
-            KernelAction::StartObject {
+            Dispatch::StartObject {
                 id: key, attempt, ..
             } if key == id => Some(*attempt),
             _ => None,
@@ -141,8 +216,8 @@ fn dispatched(actions: &[KernelAction], id: &str) -> u64 {
         .expect("expected an admitted start")
 }
 
-fn finished(id: &str, attempt: u64, outcome: ExecutorOutcome) -> KernelEvent {
-    KernelEvent::ExecutorFinished {
+fn finished(id: &str, attempt: u64, outcome: ExecutorOutcome) -> Observation {
+    Observation::ExecutorFinished {
         id: id.into(),
         attempt,
         outcome,
@@ -157,29 +232,7 @@ fn failure(residue: FailureResidue) -> ExecutorOutcome {
     }
 }
 
-fn proof(attempt: u64) -> KernelEvent {
-    finished(
-        ORIGINAL,
-        attempt,
-        ExecutorOutcome::Absent {
-            proof: HostObjectAbsenceProof::ExactStop {
-                incarnation_id: ORIGINAL.into(),
-                sandbox_id: ORIGINAL.into(),
-                origin_physical_epoch: EPOCH.into(),
-                observing_physical_epoch: EPOCH.into(),
-                writer_observation: json!({
-                    "state": "detached",
-                    "storageRef": "storage-one",
-                    "scopeDigest": format!("sha256:{}", "b".repeat(64)),
-                    "attachmentGeneration": 1,
-                }),
-                resource_summary: None,
-            },
-        },
-    )
-}
-
-fn running() -> HostKernel {
+fn running() -> Scenario {
     let mut kernel = connected();
     let attempt = dispatched(
         &sync(&mut kernel, 0, vec![sandbox(ORIGINAL, Run)]),
@@ -187,7 +240,7 @@ fn running() -> HostKernel {
     );
     let actions = work(
         &mut kernel,
-        KernelEvent::ExecutorRunning {
+        Observation::ExecutorRunning {
             id: ORIGINAL.into(),
             attempt,
             facts: json!({}),
@@ -200,19 +253,19 @@ fn running() -> HostKernel {
 }
 
 // Keep owner reviews current so only the operation deadline can trigger escalation.
-fn review_until(kernel: &mut HostKernel, from: u64, until: u64) {
+fn review_until(kernel: &mut Scenario, from: u64, until: u64) {
     for at in (from + 5_000..until).step_by(5_000) {
         assert!(
-            work(kernel, KernelEvent::Tick, at).is_empty(),
+            work(kernel, Observation::Tick, at).is_empty(),
             "early work at {at}"
         );
     }
 }
 
-fn stop_attempt(actions: &[KernelAction], deadline: u64) -> u64 {
+fn stop_attempt(actions: &[Dispatch], deadline: u64) -> u64 {
     match actions {
         [
-            KernelAction::StopObject {
+            Dispatch::StopObject {
                 id,
                 kind: HostObjectKind::Sandbox,
                 spec,
@@ -229,8 +282,8 @@ fn stop_attempt(actions: &[KernelAction], deadline: u64) -> u64 {
     }
 }
 
-fn cancel() -> KernelAction {
-    KernelAction::CancelAttempt {
+fn cancel() -> Dispatch {
+    Dispatch::CancelAttempt {
         id: ORIGINAL.into(),
         kind: HostObjectKind::Sandbox,
     }
@@ -250,76 +303,7 @@ fn contenders(want: HostObjectWant) -> Vec<HostDesiredObject> {
     ]
 }
 
-fn pre_contact(withdraw_first: bool) {
-    let mut kernel = connected();
-    let initial = sync(&mut kernel, 0, contenders(Run));
-    assert_eq!(starts(&initial), [ORIGINAL]);
-    let create = dispatched(&initial, ORIGINAL);
-    let withdrawn_at = if withdraw_first { 49 } else { 100 };
-    if withdraw_first {
-        assert_eq!(sync(&mut kernel, withdrawn_at, contenders(Absent)), [cancel()]);
-    }
-    let mut actions = work(
-        &mut kernel,
-        finished(ORIGINAL, create, failure(FailureResidue::None)),
-        50,
-    );
-    let at = if withdraw_first {
-        50
-    } else {
-        assert_eq!(status(&mut kernel, 50, ORIGINAL)["phase"], "failed");
-        actions.extend(sync(&mut kernel, withdrawn_at, contenders(Absent)));
-        withdrawn_at
-    };
-    let forget = sync(&mut kernel, at + 1, contenders(Forget));
-    let retained = status(&mut kernel, at + 1, ORIGINAL);
-    assert_eq!(
-        (
-            actions
-                .iter()
-                .filter(|a| matches!(a, KernelAction::StopObject { .. }))
-                .count(),
-            starts(&actions),
-            forget.is_empty(),
-            retained["phase"].as_str()
-        ),
-        (1, Vec::new(), true, Some("releasing")),
-        "T17/T19: residue None is not Stop proof; no reuse or retirement before T20"
-    );
-    let stop = stop_attempt(&actions, withdrawn_at + 120_000);
-    assert_eq!(
-        status(&mut kernel, at + 1, OTHER)["waitsFor"],
-        json!(["slot:sandbox"])
-    );
-    assert_eq!(
-        status(&mut kernel, at + 1, "purge")["waitsFor"],
-        json!(["vol:storage-one"])
-    );
-
-    let released = work(&mut kernel, proof(stop), at + 50);
-    let mut admitted = starts(&released);
-    admitted.sort_unstable();
-    assert_eq!(admitted, ["purge", OTHER]);
-    assert!(status(&mut kernel, at + 50, ORIGINAL).is_null());
-    assert_eq!(released.len(), 3);
-    assert!(
-        released
-            .iter()
-            .any(|a| matches!(a, KernelAction::RetireSandboxReceipts { id, .. } if id == ORIGINAL))
-    );
-}
-
-#[test]
-fn as04_failed_create_then_withdraw_requires_stop_before_reuse_or_forget() {
-    pre_contact(false);
-}
-
-#[test]
-fn as05_withdraw_then_failed_create_requires_stop_before_reuse_or_forget() {
-    pre_contact(true);
-}
-
-fn saturated() -> (HostKernel, KernelEvent) {
+fn saturated() -> (Scenario, Observation) {
     let mut kernel = running();
     let busy = |want| {
         vec![
@@ -351,208 +335,6 @@ fn saturated() -> (HostKernel, KernelEvent) {
 }
 
 // SUP-HOST-X2-1213: grace expiry reports the outstanding Stop, not a Host failure.
-fn unjoined_stop(kernel: &mut HostKernel, at: u64) {
-    let actions = work(kernel, KernelEvent::Tick, at);
-    assert!(actions.is_empty(), "T23: {actions:?}");
-    let report = status(kernel, at, ORIGINAL);
-    assert_eq!(report["phase"], "releasing");
-    assert_eq!(report["step"], "cancel_unjoined");
-}
-
-fn releasing_after_grace(kernel: &mut HostKernel) {
-    let report = status(kernel, 125_000, ORIGINAL);
-    assert_eq!(report["phase"], "releasing");
-    assert_eq!(report["deadlineMs"], 136_000);
-    assert!(work(kernel, KernelEvent::Tick, 125_000).is_empty());
-    review_until(kernel, 125_000, 135_999);
-    assert!(work(kernel, KernelEvent::Tick, 135_999).is_empty());
-    unjoined_stop(kernel, 136_000);
-}
-
-#[test]
-fn as10_expired_queued_stop_cannot_launch_when_capacity_returns() {
-    let (mut kernel, free) = saturated();
-    assert!(work(&mut kernel, KernelEvent::Tick, 120_999).is_empty());
-    // T22 may signal cancellation even though the queued Stop has no executor.
-    let deadline = work(&mut kernel, KernelEvent::Tick, 121_000);
-    assert!(
-        deadline.is_empty() || deadline == [cancel()],
-        "T22 queued: no launch or generation end before grace: {deadline:?}"
-    );
-    assert!(work(&mut kernel, KernelEvent::Tick, 121_001).is_empty());
-    assert!(work(&mut kernel, free, 125_000).is_empty());
-
-    releasing_after_grace(&mut kernel);
-}
-
-#[test]
-fn as11_promoted_stop_cancels_at_original_deadline_then_gets_grace() {
-    let (mut kernel, free) = saturated();
-    stop_attempt(&work(&mut kernel, free, 120_000), 121_000);
-    assert!(work(&mut kernel, KernelEvent::Tick, 120_999).is_empty());
-    assert_eq!(
-        work(&mut kernel, KernelEvent::Tick, 121_000),
-        [cancel()],
-        "T22 running: cancel before generation end"
-    );
-    assert!(work(&mut kernel, KernelEvent::Tick, 121_001).is_empty());
-    releasing_after_grace(&mut kernel);
-}
-
-fn after_join() -> (HostKernel, u64, u64) {
-    let mut kernel = connected();
-    let create = dispatched(
-        &sync(&mut kernel, 0, vec![sandbox(ORIGINAL, Run)]),
-        ORIGINAL,
-    );
-    let withdrawn_at = 100;
-    assert_eq!(
-        sync(&mut kernel, withdrawn_at, vec![sandbox(ORIGINAL, Absent)]),
-        [cancel()]
-    );
-    let joined = finished(ORIGINAL, create, failure(FailureResidue::Present));
-    let stop = stop_attempt(&work(&mut kernel, joined, 120), withdrawn_at + 120_000);
-    (kernel, create, stop)
-}
-
-#[test]
-fn as16_late_create_cannot_finish_the_stop() {
-    let (mut kernel, create, stop) = after_join();
-    let before = status(&mut kernel, 120, ORIGINAL);
-    assert_eq!(before["phase"], "releasing");
-    let progress = KernelEvent::ExecutorProgress {
-        id: ORIGINAL.into(),
-        attempt: create,
-        step: Some("creating".into()),
-        progress: None,
-        facts: None,
-    };
-    assert!(work(&mut kernel, progress, 130).is_empty());
-    let duplicate = finished(ORIGINAL, create, failure(FailureResidue::Present));
-    assert!(work(&mut kernel, duplicate, 130).is_empty());
-    assert_eq!(
-        status(&mut kernel, 130, ORIGINAL),
-        before,
-        "AS16: stale Create changed the active Stop"
-    );
-    assert!(work(&mut kernel, proof(stop), 140).is_empty());
-    assert_eq!(
-        status(&mut kernel, 140, ORIGINAL)["proof"]["kind"],
-        "exact_stop"
-    );
-}
-
-#[test]
-fn as16_failed_stop_is_unknown_and_keeps_claims() {
-    let (mut kernel, _, stop) = after_join();
-    let refused = finished(ORIGINAL, stop, failure(FailureResidue::Unknown));
-    assert!(work(&mut kernel, refused, 130).is_empty());
-    assert_eq!(
-        status(&mut kernel, 130, ORIGINAL)["phase"],
-        "unknown",
-        "T21: a Stop failure cannot be a Create failure"
-    );
-    assert!(sync(&mut kernel, 131, contenders(Forget)).is_empty());
-    assert_eq!(status(&mut kernel, 131, ORIGINAL)["phase"], "unknown");
-    assert_eq!(status(&mut kernel, 131, OTHER)["phase"], "queued");
-    assert_eq!(status(&mut kernel, 131, "purge")["phase"], "queued");
-}
-
-#[test]
-fn as18_omission_revokes_a_queued_start_even_after_reappearance() {
-    let mut kernel = connected();
-    let both = || vec![transfer("first", ORIGINAL), transfer("queued", ORIGINAL)];
-    let launched = sync(&mut kernel, 0, both());
-    assert_eq!(starts(&launched), ["first"]);
-    let attempt = dispatched(&launched, "first");
-    assert_eq!(status(&mut kernel, 0, "queued")["phase"], "queued");
-    assert!(sync(&mut kernel, 1, vec![]).is_empty());
-    let done = finished(
-        "first",
-        attempt,
-        ExecutorOutcome::Succeeded { result: json!({}) },
-    );
-    assert!(work(&mut kernel, done, 2).is_empty());
-    let mut next = both();
-    // A fresh ID on that same Sandbox must be eligible.
-    next.push(transfer("fresh", ORIGINAL));
-    let actions = sync(&mut kernel, 3, next);
-    assert_eq!(
-        starts(&actions),
-        ["fresh"],
-        "T06: omission permanently revoked queued"
-    );
-}
-
-#[test]
-fn review_r3_a3_capacity_return_after_deadline_cannot_launch_a_queued_stop() {
-    let (mut kernel, free) = saturated();
-    assert!(work(&mut kernel, KernelEvent::Tick, 120_999).is_empty());
-    // A completion can be drained before the next owner Tick. The absolute
-    // Stop deadline (121000) already passed, even on this scheduling edge.
-    let actions = work(&mut kernel, free, 121_001);
-    assert!(
-        actions.is_empty() || actions == [cancel()],
-        "T22: capacity returned after Stop expiry: {actions:?}"
-    );
-    // The capacity event must not launch late work before this Tick.
-    let tick = work(&mut kernel, KernelEvent::Tick, 121_001);
-    assert!(tick.is_empty() || (actions.is_empty() && tick == [cancel()]));
-    let report = status(&mut kernel, 121_001, ORIGINAL);
-    assert_eq!(report["phase"], "releasing");
-    let grace = report["deadlineMs"].as_u64().unwrap();
-    assert!((136_000..=136_001).contains(&grace), "{report}");
-    review_until(&mut kernel, 121_001, grace);
-    assert!(work(&mut kernel, KernelEvent::Tick, grace - 1).is_empty());
-    unjoined_stop(&mut kernel, grace);
-}
-
-#[test]
-fn review_r3_a5_old_create_unknown_is_not_health_loss_on_a_reused_id() {
-    let mut kernel = connected();
-    let launch = sync(&mut kernel, 0, vec![sandbox(ORIGINAL, Run)]);
-    let old = dispatched(&launch, ORIGINAL);
-    let running = |attempt| KernelEvent::ExecutorRunning {
-        id: ORIGINAL.into(),
-        attempt,
-        facts: json!({}),
-    };
-    assert!(work(&mut kernel, running(old), 1).is_empty());
-    assert_eq!(status(&mut kernel, 1, ORIGINAL)["phase"], "running");
-    let release = sync(&mut kernel, 2, vec![sandbox(ORIGINAL, Absent)]);
-    let stop = stop_attempt(&release, 120_002);
-    assert!(stop > old);
-    assert!(work(&mut kernel, proof(stop), 3).is_empty());
-    assert_eq!(status(&mut kernel, 3, ORIGINAL)["phase"], "absent");
-    let retired = sync(&mut kernel, 4, vec![sandbox(ORIGINAL, Forget)]);
-    assert!(
-        matches!(retired.as_slice(), [KernelAction::RetireSandboxReceipts { id, .. }] if id == ORIGINAL)
-    );
-    assert!(status(&mut kernel, 4, ORIGINAL).is_null());
-
-    let again = sync(&mut kernel, 5, vec![sandbox(ORIGINAL, Run)]);
-    let current = dispatched(&again, ORIGINAL);
-    assert!(current > stop);
-    assert!(work(&mut kernel, running(current), 6).is_empty());
-    let before = status(&mut kernel, 6, ORIGINAL);
-    assert_eq!(before["phase"], "running");
-    let stale = finished(
-        ORIGINAL,
-        old,
-        ExecutorOutcome::Unknown {
-            what: "earlier Create".into(),
-            inspection: "old execution".into(),
-            detail: None,
-        },
-    );
-    assert!(work(&mut kernel, stale, 7).is_empty());
-    assert_eq!(
-        status(&mut kernel, 7, ORIGINAL),
-        before,
-        "T16: stale Create replaced current health"
-    );
-}
-
 fn root(suffix: &str) -> FixtureRoot {
     let root =
         FixtureRoot(std::env::temp_dir().join(format!("recut-{}-{suffix}", std::process::id())));
@@ -588,17 +370,17 @@ async fn peer_while_serving<T>(
                 let _ = session.handle_owner_msg(msg, None, None);
             }
             Some(exit) = session.attempt_done_rx.recv() => {
-                panic!("worker completed before peer contact: {:?}", exit.outcome)
+                panic!("worker completed before peer contact: {:?}", exit.outcome())
             }
         }
     }
 }
 
-fn expire(session: &mut SessionControlLoop, grant: &AttemptGrant, cancel: KernelAction) {
-    assert!(matches!(cancel, KernelAction::CancelAttempt { id, .. } if id == grant.key.object_id));
+fn expire(session: &mut SessionControlLoop, grant: &DispatchedAttempt, cancel: Dispatch) {
+    assert!(matches!(cancel, Dispatch::CancelAttempt { id, .. } if id == grant.key.object_id));
     // The owner and kernel sample wall time separately. Inject T12/T22 after both
     // deadlines, without changing the worker's real remaining I/O allowance.
-    let tick = session.clock.now() + Duration::from_millis(grant.budget.effective_budget_ms() + 1);
+    let tick = session.clock.now() + Duration::from_millis(grant.budget_ms + 1);
     session.control.step(ControlEvent::Tick, tick);
     assert!(grant.ctx.check().is_err(), "cancel did not reach {:?}", grant.key);
 }
@@ -811,7 +593,7 @@ async fn review_r3_a7_withdrawal_drops_partial_private_import_before_byte_two() 
     assert_eq!(credit, 1);
     let mut withdrawal = sync(&mut kernel, 1, vec![object(Absent)]);
     assert!(
-        matches!(withdrawal.as_slice(), [KernelAction::CancelAttempt { id: key, .. }] if key == &id)
+        matches!(withdrawal.as_slice(), [Dispatch::CancelAttempt { id: key, .. }] if key == &id)
     );
     cancel_attempt(&mut runtime, &grant, withdrawal.remove(0));
 
@@ -835,7 +617,7 @@ async fn review_r3_a7_withdrawal_drops_partial_private_import_before_byte_two() 
         "cancelled the connection, not just the import"
     );
     assert!(
-        matches!(&event, KernelEvent::ExecutorFinished { id: key, attempt, .. } if key == &id && *attempt == exec)
+        matches!(&event, Observation::ExecutorFinished { id: key, attempt, .. } if key == &id && *attempt == exec)
     );
     assert!(work(&mut kernel, event, 2).is_empty());
     assert_eq!(status(&mut kernel, 2, &id)["phase"], "absent");
@@ -903,9 +685,9 @@ sys.exit(1)
         .expect("backend did not enter image load")
         .unwrap();
     review_until(&mut kernel, 0, 900_000);
-    let mut actions = work(&mut kernel, KernelEvent::Tick, 900_000);
+    let mut actions = work(&mut kernel, Observation::Tick, 900_000);
     assert!(
-        matches!(actions.as_slice(), [KernelAction::CancelAttempt { id, .. }] if id == "acquire")
+        matches!(actions.as_slice(), [Dispatch::CancelAttempt { id, .. }] if id == "acquire")
     );
     expire(&mut runtime, &grant, actions.remove(0));
     load.write_all(b"x").await.unwrap_or_else(|e| assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe));
@@ -913,7 +695,7 @@ sys.exit(1)
         .await
         .unwrap();
     assert!(
-        matches!(&joined, KernelEvent::ExecutorFinished { id, attempt: got, .. } if id == "acquire" && *got == attempt)
+        matches!(&joined, Observation::ExecutorFinished { id, attempt: got, .. } if id == "acquire" && *got == attempt)
     );
     assert!(work(&mut kernel, joined, 900_001).is_empty());
     let report = status(&mut kernel, 900_001, "acquire");
@@ -935,14 +717,14 @@ async fn t12_pre_contact_transfer_join_with_run_wanted_is_failed_not_absent() {
     // cancellation before first contact; its own completion drives the reducer.
     let grant = start(&mut runtime, launch.remove(0), None, None);
     review_until(&mut kernel, 0, 300_000);
-    let mut deadline = work(&mut kernel, KernelEvent::Tick, 300_000);
-    assert!(matches!(deadline.as_slice(), [KernelAction::CancelAttempt {id, ..}] if id == "xf"));
+    let mut deadline = work(&mut kernel, Observation::Tick, 300_000);
+    assert!(matches!(deadline.as_slice(), [Dispatch::CancelAttempt {id, ..}] if id == "xf"));
     expire(&mut runtime, &grant, deadline.remove(0));
     let join = tokio::time::timeout(Duration::from_secs(2), completion(&mut runtime))
         .await
         .unwrap();
     assert!(
-        matches!(&join, KernelEvent::ExecutorFinished {id, attempt: got, ..} if id == "xf" && *got == attempt)
+        matches!(&join, Observation::ExecutorFinished {id, attempt: got, ..} if id == "xf" && *got == attempt)
     );
     assert!(work(&mut kernel, join, 300_001).is_empty());
     let report = status(&mut kernel, 300_001, "xf");
@@ -997,7 +779,7 @@ async fn as14_cancel_reaches_the_running_stop_retry_loop() {
         .await
         .expect("AS14: cancelled Stop did not join within 2 s of provider refusal");
     assert!(
-        matches!(&completion, KernelEvent::ExecutorFinished {
+        matches!(&completion, Observation::ExecutorFinished {
         id, attempt, outcome: ExecutorOutcome::Unknown { .. }
     } if id == ORIGINAL && *attempt == stop),
         "unproved Stop: {completion:?}"

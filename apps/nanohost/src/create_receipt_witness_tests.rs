@@ -109,7 +109,7 @@ pub(crate) async fn reconnect_fixture(
 /// reaches Core.
 fn witness_host(receipts: &Path, root: &Path, url: &str, coordinator: EpochCoordinator) -> Host {
     let inputs = crate::tests::loopback_session_inputs(root, url);
-    let store = crate::receipt_store::ReceiptStore::open(
+    let store = crate::exec_core::ReceiptStore::open(
         receipts,
         &root.join("unused-receipt-volume-root"),
         &inputs.rebuild_marker,
@@ -1471,7 +1471,7 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                             );
                             assert_eq!(
                                 result["outcomeDigest"],
-                                crate::receipt_store::outcome_digest(&json!({
+                                crate::exec_core::outcome_digest(&json!({
                                     "failureCode": "effect_failed",
                                     "storageEvidence": {
                                         "kind": "prior_available",
@@ -1805,21 +1805,22 @@ fn assert_epoch_fenced(waited: &Waited, run: &Path) {
 // A residue-free rejection leaves no automatic Stop. For historical re-proof and replay,
 // drive a fresh control owner over the same real receipts, not a fabricated settlement.
 use crate::SessionControlLoop;
-use crate::attempt_runtime::AttemptExitNotice;
-use crate::exec_ctx::{Clock, SystemClock};
-use crate::host_control::{
+use crate::exec_core::AttemptExitNotice;
+use crate::exec_core::{Clock, SystemClock};
+use crate::exec_core::{
     AttemptGrant, AttemptLoans, AttemptOp, AttemptResidue, AttemptReturns, ControlAction,
     ControlEvent, SandboxFacts, SandboxStorageTuple,
 };
-use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
+use crate::exec_core::ExecutorOutcome;
+use crate::release_recut_tests::{Dispatch, Observation};
 use crate::object_contract::{
     FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
 };
-use crate::receipt_store::{ReceiptStore, SharedReceiptStore};
+use crate::exec_core::{ReceiptStore, SharedReceiptStore};
 use crate::sandbox_worker::OwnerControlBridge;
 
 pub(crate) fn test_session(host: &EpochCoordinator, store: ReceiptStore) -> SessionControlLoop {
-    let receipts = SharedReceiptStore::new(store);
+    let receipts = SharedReceiptStore::try_new(store).unwrap();
     session_with_store(host, receipts)
 }
 
@@ -1850,7 +1851,7 @@ pub(crate) fn open_session(
 }
 
 // Use the production scheduler to mint identities. The reducer witnesses also run a
-// separate HostKernel with their own review times; no worker receives a forged key.
+// separate Scenario with their own review times; no worker receives a forged key.
 pub(crate) fn desired(
     session: &mut SessionControlLoop, object: HostDesiredObject, now: std::time::Instant,
 ) -> Vec<ControlAction> {
@@ -1906,7 +1907,7 @@ pub(crate) fn resident(session: &mut SessionControlLoop, native_id: String) {
 
 // These fixtures stand in for the worker. Deliver its facts and joined exit separately.
 pub(crate) fn join_fixture_create(
-    session: &mut SessionControlLoop, key: crate::host_control::AttemptKey,
+    session: &mut SessionControlLoop, key: crate::exec_core::AttemptKey,
     facts: Value, sandbox_facts: Option<SandboxFacts>,
 ) {
     let exec = session.control.kernel_exec_id_for(&key).unwrap();
@@ -1916,43 +1917,58 @@ pub(crate) fn join_fixture_create(
     assert!(attached.is_empty(), "facts must not schedule work");
     assert_eq!(session.control.kernel_exec_id_for(&key), Some(exec));
     assert_eq!(session.control.running_attempt_key(&key.object_id), None);
-    session.control.exited(
-        key.clone(), ExecutorOutcome::Succeeded { result: Value::Null },
-        AttemptReturns::default(), AttemptResidue::None, None, session.clock.now(),
-    );
+    session.control.step(crate::exec_core::ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(key.clone(), ExecutorOutcome::Succeeded { result: Value::Null },
+        AttemptReturns::default(), AttemptResidue::None, None)), session.clock.now());
     assert_eq!(session.control.kernel_exec_id_for(&key), None);
     assert_eq!(session.control.running_attempt_key(&key.object_id).as_ref(), Some(&key));
 }
 
+// Preserve only what the observer needs. The worker receives the one grant.
+pub(crate) struct DispatchedAttempt {
+    pub key: crate::exec_core::AttemptKey,
+    pub kind: HostObjectKind,
+    pub op: AttemptOp,
+    pub spec: Value,
+    pub deadline_at: std::time::Instant,
+    pub ctx: crate::exec_core::ExecCtx,
+    pub budget_ms: u64,
+}
+
+impl From<&AttemptGrant> for DispatchedAttempt {
+    fn from(grant: &AttemptGrant) -> Self {
+        Self {key: grant.key.clone(), kind: grant.kind, op: grant.op, spec: grant.spec.clone(),
+            deadline_at: grant.deadline_at, ctx: grant.ctx.clone(), budget_ms: grant.budget.effective_budget_ms()}
+    }
+}
+
 pub(crate) fn start(
-    session: &mut SessionControlLoop, action: KernelAction, authority: Option<&str>,
+    session: &mut SessionControlLoop, action: Dispatch, authority: Option<&str>,
     sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
-) -> AttemptGrant {
-    let KernelAction::StartObject { id, kind, spec, attempt, .. } = action else {
+) -> DispatchedAttempt {
+    let Dispatch::StartObject { id, kind, spec, attempt, .. } = action else {
         panic!("expected a start");
     };
     let (grant, loans) = admit(session, HostDesiredObject { id, kind, spec, want: HostObjectWant::Run });
     assert_eq!(session.control.kernel_exec_id_for(&grant.key), Some(attempt));
-    let spawn = ControlAction::SpawnAttempt { grant: grant.clone(), loans };
+    let observed = DispatchedAttempt::from(&grant);
+    let spawn = ControlAction::SpawnAttempt { grant, loans };
     assert!(session.apply_control_actions(vec![spawn], authority, sender).is_ok());
-    grant
+    observed
 }
 
 // Standalone Stop witnesses start after an earlier physical Create. Recover through T17,
 // retaining the original release deadline even when the reducer has already spent part of it.
-pub(crate) fn start_stop(session: &mut SessionControlLoop, action: KernelAction) -> AttemptGrant {
-    let KernelAction::StopObject { id, kind, spec, attempt, deadline_ms } = action else {
+pub(crate) fn start_stop(session: &mut SessionControlLoop, action: Dispatch) -> DispatchedAttempt {
+    let Dispatch::StopObject { id, kind, spec, attempt, deadline_ms } = action else {
         panic!("expected a Stop");
     };
     let mut object = HostDesiredObject { id: id.clone(), kind, spec, want: HostObjectWant::Run };
     let status = session.control.snapshot_inventory(session.clock.now_ms()).unwrap();
     if !status.objects.iter().any(|s| json!(s)["id"] == id) {
         let (create, _) = admit(session, object.clone());
-        session.control.exited(
-            create.key,
+        session.control.step(crate::exec_core::ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(create.key,
             ExecutorOutcome::Failed { cause: "prior create".into(), residue: FailureResidue::Present, detail: None },
-            AttemptReturns::default(), AttemptResidue::Present, None, session.clock.now(),
-        );
+            AttemptReturns::default(), AttemptResidue::Present, None)), session.clock.now());
     }
     object.want = HostObjectWant::Absent;
     let spent = Duration::from_millis(120_000u64.saturating_sub(deadline_ms));
@@ -1964,13 +1980,14 @@ pub(crate) fn start_stop(session: &mut SessionControlLoop, action: KernelAction)
     }).unwrap_or_else(|| panic!("no Stop grant for {id}: {:?}", status.objects));
     assert_eq!(grant.op, AttemptOp::StopObject);
     assert_eq!(session.control.kernel_exec_id_for(&grant.key), Some(attempt));
-    let spawn = ControlAction::SpawnAttempt { grant: grant.clone(), loans };
+    let observed = DispatchedAttempt::from(&grant);
+    let spawn = ControlAction::SpawnAttempt { grant, loans };
     assert!(session.apply_control_actions(vec![spawn], None, None).is_ok());
-    grant
+    observed
 }
 
-pub(crate) fn withdraw(session: &mut SessionControlLoop, grant: &AttemptGrant, action: KernelAction) {
-    assert!(matches!(action, KernelAction::CancelAttempt { ref id, kind } if id == &grant.key.object_id && kind == grant.kind));
+pub(crate) fn withdraw(session: &mut SessionControlLoop, grant: &DispatchedAttempt, action: Dispatch) {
+    assert!(matches!(action, Dispatch::CancelAttempt { ref id, kind } if id == &grant.key.object_id && kind == grant.kind));
     if grant.op == AttemptOp::StopObject {
         session.control.step(ControlEvent::Tick, grant.deadline_at);
     } else {
@@ -1997,11 +2014,11 @@ pub(crate) async fn next_exit(session: &mut SessionControlLoop) -> AttemptExitNo
 }
 
 // Feed the independent reducer only a completion that matches a real owner grant.
-pub(crate) async fn completion(session: &mut SessionControlLoop) -> KernelEvent {
+pub(crate) async fn completion(session: &mut SessionControlLoop) -> Observation {
     let exit = next_exit(session).await;
-    let attempt = session.control.kernel_exec_id_for(&exit.key).expect("stale worker exit");
-    let event = KernelEvent::ExecutorFinished {
-        id: exit.key.object_id.clone(), attempt, outcome: exit.outcome.clone(),
+    let attempt = session.control.kernel_exec_id_for(exit.key()).expect("stale worker exit");
+    let event = Observation::ExecutorFinished {
+        id: exit.key().object_id.clone(), attempt, outcome: exit.outcome().clone(),
     };
     let _ = session.handle_attempt_exit(exit, None, None);
     event
@@ -2009,13 +2026,13 @@ pub(crate) async fn completion(session: &mut SessionControlLoop) -> KernelEvent 
 
 pub(crate) async fn historical_stop(session: &mut SessionControlLoop, object: &Value) -> ExecutorOutcome {
     let id = object["id"].as_str().unwrap().to_owned();
-    let grant = start_stop(session, KernelAction::StopObject {
+    let grant = start_stop(session, Dispatch::StopObject {
         id: id.clone(), kind: HostObjectKind::Sandbox, spec: object["spec"].clone(), attempt: 2,
         deadline_ms: 120_000,
     });
     let exit = next_exit(session).await;
-    assert_eq!(exit.key, grant.key);
-    let outcome = exit.outcome.clone();
+    assert_eq!(exit.key(), &grant.key);
+    let outcome = exit.outcome().clone();
     let _ = session.handle_attempt_exit(exit, None, None);
     outcome
 }
@@ -2024,12 +2041,12 @@ async fn execute(session: &mut SessionControlLoop, object: &Value, stop: bool) -
     tokio::time::timeout(Duration::from_secs(20), async {
         if stop { return historical_stop(session, object).await; }
         let id = object["id"].as_str().unwrap().to_owned();
-        let grant = start(session, KernelAction::StartObject {
+        let grant = start(session, Dispatch::StartObject {
             id, kind: HostObjectKind::Sandbox, spec: object["spec"].clone(), attempt: 1, deadline_ms: 300_000,
         }, None, None);
         let exit = next_exit(session).await;
-        assert_eq!(exit.key, grant.key);
-        let outcome = exit.outcome.clone();
+        assert_eq!(exit.key(), &grant.key);
+        let outcome = exit.outcome().clone();
         let _ = session.handle_attempt_exit(exit, None, None);
         outcome
     }).await.expect("worker did not join")
@@ -2084,7 +2101,7 @@ else:
             let id = "b6".repeat(32);
             let kind = HostObjectKind::Image;
             let grant = start(&mut runtime,
-                KernelAction::StartObject {
+                Dispatch::StartObject {
                     id: id.clone(),
                     kind,
                     attempt: 1,
@@ -2106,7 +2123,7 @@ else:
             let grace = Duration::from_millis(crate::object_contract::CANCEL_JOIN_GRACE_MS);
             let deadline = tokio::time::Instant::now() + grace;
             withdraw(&mut runtime, &grant,
-                KernelAction::CancelAttempt {
+                Dispatch::CancelAttempt {
                     id: id.clone(),
                     kind,
                 },
@@ -2129,7 +2146,7 @@ else:
             // Stopping the child does not prove that the backend made no change.
             assert!(matches!(
                 event,
-                KernelEvent::ExecutorFinished {
+                Observation::ExecutorFinished {
                     id: returned,
                     attempt: 1,
                     outcome: ExecutorOutcome::Unknown { .. },

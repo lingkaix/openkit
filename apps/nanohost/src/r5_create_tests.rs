@@ -3,8 +3,8 @@
 struct R5Create {
     runtime: SessionControlLoop,
     object: HostDesiredObject,
-    kernel: HostKernel,
-    grant: Option<AttemptGrant>,
+    kernel: Scenario,
+    grant: Option<DispatchedAttempt>,
     _host: EpochCoordinator,
 }
 
@@ -58,7 +58,7 @@ impl R5Create {
     fn withdraw(&mut self) {
         self.object.want = Absent;
         let mut cancel = sync(&mut self.kernel, 1, vec![self.object.clone()]);
-        assert!(matches!(&cancel[..],[KernelAction::CancelAttempt{id,..}] if id==OTHER));
+        assert!(matches!(&cancel[..],[Dispatch::CancelAttempt{id,..}] if id==OTHER));
         cancel_attempt(&mut self.runtime, self.grant.as_ref().unwrap(), cancel.remove(0));
     }
 
@@ -107,7 +107,7 @@ fn r5_withdraw_after_admission_cannot_advance_attachment() {
         timeout(Duration::from_secs(3), async {
             while f.receipt().await != "admitted" {
                 if let Ok(exit) = f.runtime.attempt_done_rx.try_recv() {
-                    panic!("Create ended before admission: {:?}", exit.outcome);
+                    panic!("Create ended before admission: {:?}", exit.outcome());
                 }
                 tokio::task::yield_now().await;
             }
@@ -145,7 +145,7 @@ fn r5_reconnect_census_does_not_wait_for_queued_receipt_io() {
         // The mountless fixture stops at the first census. Use the same off-loop identity
         // check as execute_readiness_check_shared; an inline check would bypass its queue.
         let mut census = Box::pin(async move {
-            crate::attempt_runtime::spawn_epoch_blocking("readiness-receipt-identity", move || {
+            crate::exec_core::spawn_epoch_blocking("readiness-receipt-identity", move || {
                 store.check_identity()
             })
             .await
