@@ -69,8 +69,6 @@ export interface AdmittedNanoHostAttemptRecovery {
   commit(
     input: NanoHostRecoveryMutation,
     cleanup?: {
-      /** Runs under the existing Core hold before posting the first Native cleanup transition. */
-      readonly authorize: () => boolean;
       /** Joins the first cleanup only after the claim write releases its posting holds. */
       readonly handoff?: (session: WorkerBackendSessionRecord) => Promise<void>;
     }

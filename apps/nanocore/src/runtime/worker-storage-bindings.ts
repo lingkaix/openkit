@@ -44,12 +44,54 @@ type WorkerStorageAttachmentCommand = Extract<
 /** The owner evaluates the local guard just before posting the closed Native CAS command. */
 export type { WorkerStorageInspector } from './worker-environment-runtime-effects.js';
 
+export interface WorkerStorageAttachmentPrecondition {
+  readonly expectedAttemptOperationId?: string | undefined;
+  readonly expectedAttemptBindingRef?: string | undefined;
+  readonly expectedAttemptInputRef?: string | undefined;
+  readonly expectedAttemptLaunchId?: string | undefined;
+  readonly expectedAttemptBackendId?: string | undefined;
+  readonly expectedTarget?:
+    | {
+        readonly targetId: string;
+        readonly connectionGeneration: number;
+        readonly deploymentId: string;
+        readonly identityId: string;
+        readonly physicalEpoch: string | null;
+      }
+    | undefined;
+  readonly expectedPriorRevision?: number | null | undefined;
+  readonly expectedAttachmentGeneration?: number | undefined;
+  readonly expectedSandboxBindingRef?: string | undefined;
+}
+
+export interface WorkerStoragePurgeActor {
+  readonly kind: 'local' | 'session' | 'token';
+  readonly userId: string;
+  readonly adminTokenId?: string | null | undefined;
+  readonly tokenId?: string | undefined;
+  readonly tokenScope?: 'server-admin' | 'workspace' | 'workspace-readonly' | undefined;
+  readonly tokenWorkspaceIds?: readonly string[] | undefined;
+}
+
+export interface WorkerStoragePurgeAuthority {
+  readonly actor: WorkerStoragePurgeActor;
+  readonly workspaceId: string;
+  readonly expectedBinding?: {
+    readonly revision: number;
+    readonly attachmentGeneration: number;
+    readonly runtimeTargetId: string;
+    readonly deploymentId: string;
+    readonly scopeDigest: string;
+    readonly layoutDigest: string;
+  };
+}
+
 export type WriteNanoHostStorageAttachment = (
   command: WorkerStorageAttachmentCommand,
   authority: {
     readonly attemptId: string;
     readonly reservation?: { readonly incarnationId: string; readonly sandboxId: string };
-    readonly verifyBeforePost: (sqlite: Database.Database) => boolean;
+    readonly precondition?: WorkerStorageAttachmentPrecondition | undefined;
   }
 ) => Promise<WorkerStorageBinding>;
 
@@ -155,48 +197,43 @@ async function prepareAttachmentPublisher(
     prior?: WorkerStorageBinding | null,
     contributors: readonly WorkerStorageContributor[] = []
   ) => {
-    let authorityRefused = false;
-    try {
-      return await admitted.write(input, {
-        attemptId,
-        ...(admitted.reservation ? { reservation: admitted.reservation } : {}),
-        verifyBeforePost: (sqlite) =>
-          sqlite
-            .transaction(() => {
-              const owner = { sqlite };
-              const current = getNanoHostRuntimeTarget(owner, target.targetId);
-              if (
-                !current?.ready ||
-                !current.predecessorFenced ||
-                current.connectionGeneration !== target.connectionGeneration ||
-                current.deploymentId !== target.deploymentId ||
-                current.identityId !== target.identityId ||
-                current.physicalEpoch !== target.physicalEpoch ||
-                ('runtimeTargetId' in input && input.runtimeTargetId !== target.targetId) ||
-                ('deploymentId' in input && input.deploymentId !== target.deploymentId) ||
-                (prior &&
-                  (prior.runtimeTargetId !== target.targetId ||
-                    prior.deploymentId !== target.deploymentId)) ||
-                !admitted.isCurrentAttempt() ||
-                !isDeepStrictEqual(getWorkerStorageBinding(owner, input), prior)
-              )
-                return false;
-              authorityRefused =
-                (input.kind !== 'activate' &&
-                  input.authorizedContributorRefs.length !== contributors.length) ||
-                !contributors.every(authorize);
-              return !authorityRefused;
-            })
-            .deferred(),
-      });
-    } catch (error) {
-      if (authorityRefused)
-        throw new WorkerStorageBindingError(
-          'authorization_denied',
-          'Worker storage contributor is not currently authorized.'
-        );
-      throw error;
+    if (
+      (input.kind !== 'activate' &&
+        input.authorizedContributorRefs.length !== contributors.length) ||
+      !contributors.every(authorize)
+    ) {
+      throw new WorkerStorageBindingError(
+        'authorization_denied',
+        'Worker storage contributor is not currently authorized.'
+      );
     }
+    if (
+      ('runtimeTargetId' in input && input.runtimeTargetId !== target.targetId) ||
+      ('deploymentId' in input && input.deploymentId !== target.deploymentId) ||
+      (prior &&
+        (prior.runtimeTargetId !== target.targetId ||
+          prior.deploymentId !== target.deploymentId)) ||
+      !admitted.isCurrentAttempt()
+    ) {
+      throw new WorkerStorageBindingError(
+        'revision_conflict',
+        'Worker storage attachment authority changed.'
+      );
+    }
+    return admitted.write(input, {
+      attemptId,
+      ...(admitted.reservation ? { reservation: admitted.reservation } : {}),
+      precondition: {
+        expectedTarget: {
+          targetId: target.targetId,
+          connectionGeneration: target.connectionGeneration,
+          deploymentId: target.deploymentId,
+          identityId: target.identityId,
+          physicalEpoch: target.physicalEpoch,
+        },
+        expectedPriorRevision: prior ? prior.revision : null,
+      },
+    });
   };
 }
 
@@ -439,19 +476,19 @@ export type WriteNanoHostStorageTransition = (
     Parameters<ReturnType<typeof getControlStoreWorkerClient>['workerStorageBinding']>[1],
     { kind: 'release' | 'mark-unknown' | 'purge-settle' }
   >,
-  verifyBeforePost?: (sqlite: Database.Database) => boolean
+  purgeAuthority?: WorkerStoragePurgeAuthority
 ) => Promise<WorkerStorageBinding>;
 
 /**
- * Existing Native purge reservation. Under the acquired Core hold it rechecks the caller's
- * original authority, and the owner rechecks the Core Scheduler census in its commit.
+ * Existing Native purge reservation. The worker owner rechecks deployment admin, workspace
+ * authority, and Core Scheduler census inside its deciding commit.
  */
 export type WriteNanoHostStoragePurge = (
   input: Extract<
     Parameters<ReturnType<typeof getControlStoreWorkerClient>['workerStorageBinding']>[1],
     { kind: 'purge-pending' }
   >,
-  authorizePurge: () => boolean
+  purgeAuthority?: Pick<WorkerStoragePurgeAuthority, 'actor' | 'workspaceId'>
 ) => Promise<WorkerStorageBinding>;
 
 /** Publishes the existing exact releaseWorkerStorageAttachment transition after its covering FULL acknowledgement. */
@@ -517,6 +554,7 @@ export async function markWorkerStoragePurgePending(
   coreDb: CoreDb,
   input: {
     readonly authorizePurge: () => boolean;
+    readonly purgeAuthority?: Pick<WorkerStoragePurgeAuthority, 'actor' | 'workspaceId'>;
     readonly deleteDeadlineAt?: string;
     readonly deleteRequestId?: string;
     readonly expectedRevision: number;
@@ -526,7 +564,7 @@ export async function markWorkerStoragePurgePending(
   },
   admitted?: WriteNanoHostStoragePurge
 ): Promise<WorkerStorageBinding> {
-  const { authorizePurge, hasSurvivingReferences, ...retained } = input;
+  const { authorizePurge, hasSurvivingReferences, purgeAuthority, ...retained } = input;
   const snapshot = { ...structuredClone(retained), authorizePurge, hasSurvivingReferences };
   const writer = admitted ?? (await bindingWriter(coreDb));
   if (!snapshot.authorizePurge())
@@ -554,7 +592,7 @@ export async function markWorkerStoragePurgePending(
   const { authorizePurge: _authorize, hasSurvivingReferences: _references, ...facts } = snapshot;
   const command = { ...facts, kind: 'purge-pending' as const, schedulerRows };
   return typeof writer === 'function'
-    ? writer(command, snapshot.authorizePurge)
+    ? writer(command, purgeAuthority)
     : writer.client.workerStorageBinding(writer.database, command);
 }
 
@@ -566,15 +604,15 @@ export async function settleWorkerStoragePurge(
     readonly now?: string;
     readonly outcome: 'purged' | 'retained' | 'unknown';
     readonly storageRef: string;
-    /** Rechecks the deciding facts against the admitted Native connection before posting. */
-    readonly verifyBeforePost?: (sqlite: Database.Database) => boolean;
+    /** Worker-decided durable purge authority and expected binding state. */
+    readonly purgeAuthority?: WorkerStoragePurgeAuthority;
   },
   admitted?: WriteNanoHostStorageTransition
 ): Promise<WorkerStorageBinding> {
-  const { verifyBeforePost, ...facts } = input;
+  const { purgeAuthority, ...facts } = input;
   const snapshot = structuredClone(facts);
-  if (admitted) return admitted({ ...snapshot, kind: 'purge-settle' }, verifyBeforePost);
-  if (verifyBeforePost)
+  if (admitted) return admitted({ ...snapshot, kind: 'purge-settle' }, purgeAuthority);
+  if (purgeAuthority)
     throw new WorkerStorageBindingError(
       'authorization_denied',
       'Guarded purge settlement requires the admitted Native writer.'

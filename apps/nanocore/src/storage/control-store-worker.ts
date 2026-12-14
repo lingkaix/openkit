@@ -3084,12 +3084,121 @@ function applyNanoHostOwnerMutation(
       });
     }
     case 'worker-storage-binding': {
-      const { reservation, attachmentAuthority: authority } = mutation;
+      const { reservation, attachmentAuthority: authority, purgeAuthority } = mutation;
       const original = reservation ?? authority;
-      if (original) {
-        return withNanoHostCore(owner, original.coreIdentity, (coreDb) => {
+      if (!original) {
+        if (
+          !(
+            (mutation.input.kind === 'release' && mutation.input.cleanupProved) ||
+            mutation.input.kind === 'mark-unknown' ||
+            mutation.input.kind === 'purge-settle'
+          )
+        ) {
+          throw new ControlProductPreconditionError();
+        }
+        if (
+          mutation.requireSandboxBindingRef &&
+          (mutation.input.kind !== 'release' ||
+            typeof mutation.input.sandboxBindingRef !== 'string')
+        ) {
+          throw new ControlProductPreconditionError();
+        }
+      }
+      const coreIdentity = original?.coreIdentity ?? purgeAuthority?.coreIdentity;
+      if (coreIdentity) {
+        return withNanoHostCore(owner, coreIdentity, (coreDb) => {
+          if (!original) {
+            const actor = purgeAuthority!.actor;
+            const adminTokenId =
+              actor.kind === 'session'
+                ? actor.adminTokenId
+                : actor.kind === 'token' && actor.tokenScope === 'server-admin'
+                  ? actor.tokenId
+                  : undefined;
+            const tokenRecord =
+              actor.kind === 'local'
+                ? null
+                : adminTokenId
+                  ? getOpenKitAccessTokenRecord(coreDb, adminTokenId)
+                  : undefined;
+            const adminAuthorized =
+              isCanonicalUserActive(coreDb, actor.userId) &&
+              (actor.kind === 'local' ||
+                (tokenRecord !== null &&
+                  tokenRecord !== undefined &&
+                  tokenRecord.ownerUserId === actor.userId &&
+                  tokenRecord.scope === 'server-admin' &&
+                  tokenRecord.revokedAt === null &&
+                  (tokenRecord.expiresAt === null ||
+                    Date.parse(tokenRecord.expiresAt) > Date.now())));
+            const workspace = readWorkspaceLifecycle(coreDb.sqlite, purgeAuthority!.workspaceId);
+            if (!adminAuthorized || workspace?.state !== 'active') {
+              throw new WorkerStorageBindingError(
+                'authorization_denied',
+                'Worker storage purge is not authorized.'
+              );
+            }
+            return {
+              kind: mutation.kind,
+              value: applyControlWorkerStorageBinding(
+                { sqlite },
+                mutation.input,
+                {
+                  coreDb,
+                  purgeWorkspaceCheck: {
+                    workspaceId: purgeAuthority!.workspaceId,
+                    requirePurgePending: true,
+                    ...(purgeAuthority!.expectedBinding
+                      ? { expectedBinding: purgeAuthority!.expectedBinding }
+                      : {}),
+                  },
+                },
+                apply
+              ),
+            };
+          }
           const attempt = requireSchedulerExecutionAttempt(coreDb, original.attemptId);
           const workspace = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId);
+          const pre = authority?.precondition;
+          if (pre) {
+            if (
+              (pre.expectedAttemptOperationId !== undefined &&
+                (attempt.phase === 'closed' ||
+                  attempt.operationId !== pre.expectedAttemptOperationId)) ||
+              (pre.expectedAttemptBindingRef !== undefined &&
+                attempt.bindingRef !== pre.expectedAttemptBindingRef) ||
+              (pre.expectedAttemptInputRef !== undefined &&
+                attempt.inputRef !== pre.expectedAttemptInputRef) ||
+              (pre.expectedAttemptLaunchId !== undefined &&
+                attempt.launchId !== pre.expectedAttemptLaunchId) ||
+              (pre.expectedAttemptBackendId !== undefined &&
+                (attempt.phase !== 'open' ||
+                  attempt.deadline !== null ||
+                  attempt.backendId !== pre.expectedAttemptBackendId))
+            ) {
+              throw new ControlProductPreconditionError();
+            }
+            if (pre.expectedTarget) {
+              const currentTarget = getNanoHostRuntimeTarget(
+                { sqlite },
+                pre.expectedTarget.targetId
+              );
+              if (
+                !currentTarget?.ready ||
+                !currentTarget.predecessorFenced ||
+                currentTarget.connectionGeneration !== pre.expectedTarget.connectionGeneration ||
+                currentTarget.deploymentId !== pre.expectedTarget.deploymentId ||
+                currentTarget.identityId !== pre.expectedTarget.identityId ||
+                currentTarget.physicalEpoch !== pre.expectedTarget.physicalEpoch ||
+                ('runtimeTargetId' in mutation.input &&
+                  mutation.input.runtimeTargetId !== pre.expectedTarget.targetId) ||
+                ('deploymentId' in mutation.input &&
+                  mutation.input.deploymentId !== pre.expectedTarget.deploymentId)
+              ) {
+                throw new ControlProductPreconditionError();
+              }
+            }
+          }
           const admitted = {
             coreDb,
             attemptId: attempt.attemptId,
@@ -3099,6 +3208,18 @@ function applyNanoHostOwnerMutation(
               attempt.terminalCause === null &&
               attempt.deadline === null &&
               workspace?.state === 'active',
+            ...(pre &&
+            (pre.expectedPriorRevision !== undefined ||
+              pre.expectedAttachmentGeneration !== undefined ||
+              pre.expectedSandboxBindingRef !== undefined)
+              ? {
+                  storagePrecondition: {
+                    expectedPriorRevision: pre.expectedPriorRevision,
+                    expectedAttachmentGeneration: pre.expectedAttachmentGeneration,
+                    expectedSandboxBindingRef: pre.expectedSandboxBindingRef,
+                  },
+                }
+              : {}),
           };
           if (!reservation) {
             return {
@@ -3141,26 +3262,59 @@ function applyNanoHostOwnerMutation(
           };
         });
       }
-      if (
-        !(
-          (mutation.input.kind === 'release' && mutation.input.cleanupProved) ||
-          mutation.input.kind === 'mark-unknown' ||
-          mutation.input.kind === 'purge-settle'
-        )
-      ) {
-        throw new ControlProductPreconditionError();
-      }
       return {
         kind: mutation.kind,
         value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, undefined, apply),
       };
     }
     case 'worker-storage-purge':
-      // The Scheduler census is rechecked on the pinned Core peer inside this deciding commit.
-      return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => ({
-        kind: mutation.kind,
-        value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, { coreDb }),
-      }));
+      // The Scheduler census and admin/workspace authority are rechecked on the pinned Core peer inside this deciding commit.
+      return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => {
+        if (mutation.purgeAuthority) {
+          const actor = mutation.purgeAuthority.actor;
+          const adminTokenId =
+            actor.kind === 'session'
+              ? actor.adminTokenId
+              : actor.kind === 'token' && actor.tokenScope === 'server-admin'
+                ? actor.tokenId
+                : undefined;
+          const tokenRecord =
+            actor.kind === 'local'
+              ? null
+              : adminTokenId
+                ? getOpenKitAccessTokenRecord(coreDb, adminTokenId)
+                : undefined;
+          const adminAuthorized =
+            isCanonicalUserActive(coreDb, actor.userId) &&
+            (actor.kind === 'local' ||
+              (tokenRecord !== null &&
+                tokenRecord !== undefined &&
+                tokenRecord.ownerUserId === actor.userId &&
+                tokenRecord.scope === 'server-admin' &&
+                tokenRecord.revokedAt === null &&
+                (tokenRecord.expiresAt === null ||
+                  Date.parse(tokenRecord.expiresAt) > Date.now())));
+          const workspace = readWorkspaceLifecycle(
+            coreDb.sqlite,
+            mutation.purgeAuthority.workspaceId
+          );
+          if (!adminAuthorized || workspace?.state !== 'active') {
+            throw new WorkerStorageBindingError(
+              'authorization_denied',
+              'Worker storage purge is not authorized.'
+            );
+          }
+        }
+        return {
+          kind: mutation.kind,
+          value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, {
+            coreDb,
+            ...(mutation.purgeAuthority
+              ? { purgeWorkspaceCheck: { workspaceId: mutation.purgeAuthority.workspaceId } }
+              : {}),
+          }),
+        };
+      });
   }
 }
 

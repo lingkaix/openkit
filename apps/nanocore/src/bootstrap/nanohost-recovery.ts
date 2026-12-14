@@ -71,10 +71,7 @@ export interface BootNanoHostCleanupOwners {
   readonly inspectIdleCleanup: (
     identity: WorkerGovernanceBackendSessionIdentity
   ) => Promise<Exclude<NanoHostClaimedCleanupResult, { kind: 'deleted' }> | null>;
-  readonly commitPhysicalTransition: (
-    input: PhysicalTransition,
-    authorize?: () => boolean
-  ) => Promise<RecoveryWriteResult>;
+  readonly commitPhysicalTransition: (input: PhysicalTransition) => Promise<RecoveryWriteResult>;
 }
 
 /** The original close authority and pre-claim Native observation. */
@@ -92,8 +89,6 @@ export interface BootNanoHostCleanupRequest {
 /** The first command selected by the physical owner before the claim is posted. */
 export interface BootNanoHostFirstCleanup extends BootNanoHostCleanupRequest {
   readonly firstOperation: NanoHostCleanupOccurrence['firstOperation'];
-  /** Runs in the writer's existing posting hold against the original close decision. */
-  readonly authorize: () => boolean;
 }
 
 type BootCleanupResult = StorageResult<
@@ -134,7 +129,6 @@ export async function cleanupNanoHostPreparation(
     identity: WorkerGovernanceBackendSessionIdentity
   ) => NanoHostCleanupOccurrence['firstOperation'],
   dispatch: BootNanoHostCleanupOwners['cleanupClaimedBackendSession'],
-  authorize: () => boolean,
   now: () => string,
   finish = false,
   readyBinding?: true,
@@ -169,20 +163,17 @@ export async function cleanupNanoHostPreparation(
     };
     const before = observeUnused();
     if (before.session.state === 'cleaned') return before.session;
-    const ack = await owner.commitCleanupOnly(
-      {
-        attemptId: attempt.attemptId,
-        observationHash: commandInputHash({
-          attempt,
-          session: before.session,
-          proof: before.proof,
-        }),
-        classification: { kind: 'retire-unused' },
-        target: before.target,
-        observedAt: now(),
-      },
-      authorize
-    );
+    const ack = await owner.commitCleanupOnly({
+      attemptId: attempt.attemptId,
+      observationHash: commandInputHash({
+        attempt,
+        session: before.session,
+        proof: before.proof,
+      }),
+      classification: { kind: 'retire-unused' },
+      target: before.target,
+      observedAt: now(),
+    });
     if (ack.state === 'ready' && ack.value.state === 'cleaned') return ack.value;
     const after = observeUnused();
     if (after.session.state === 'cleaned') return after.session;
@@ -250,22 +241,19 @@ export async function cleanupNanoHostPreparation(
     classification: Parameters<NanoHostOwnerBinding['commitCleanupOnly']>[0]['classification'],
     observedAt = now()
   ) =>
-    owner.commitCleanupOnly(
-      {
-        attemptId: attempt.attemptId,
-        observationHash: commandInputHash({
-          attempt,
-          session: before.session,
-          proof: before.proof,
-        }),
-        target: before.target,
-        ...(readyBinding ? { readyBinding } : {}),
-        ...(unenqueued ? { unenqueued } : {}),
-        observedAt,
-        classification,
-      },
-      authorize
-    );
+    owner.commitCleanupOnly({
+      attemptId: attempt.attemptId,
+      observationHash: commandInputHash({
+        attempt,
+        session: before.session,
+        proof: before.proof,
+      }),
+      target: before.target,
+      ...(readyBinding ? { readyBinding } : {}),
+      ...(unenqueued ? { unenqueued } : {}),
+      observedAt,
+      classification,
+    });
   const initial = observe();
   const readNative = <Value>(read: (sqlite: CoreDb['sqlite']) => Value): Value => {
     const result = owner.read(read);
@@ -423,8 +411,7 @@ export async function cleanupNanoHostPreparation(
     throw new ControlProductPreconditionError();
   }
   const assertCurrent = () => {
-    if (!authorize() || !isDeepStrictEqual(observe(), before))
-      throw new ControlProductPreconditionError();
+    if (!isDeepStrictEqual(observe(), before)) throw new ControlProductPreconditionError();
   };
   let result: NanoHostClaimedCleanupResult;
   try {

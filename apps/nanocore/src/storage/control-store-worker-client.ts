@@ -868,8 +868,7 @@ export interface NanoHostOwnerBinding
     input: Omit<
       Extract<NanoHostOwnerMutation, { kind: 'cleanup-only-classification' }>['input'],
       'dataRoot' | 'coreIdentity' | 'workspaceIdentity'
-    >,
-    authorize?: () => boolean
+    >
   ): ReturnType<AdmittedNanoHostAttemptRecovery['commit']>;
   /** Commits the orphan Audit while its original admitted Native evidence is pinned. */
   classifyRecovery(
@@ -880,7 +879,25 @@ export interface NanoHostOwnerBinding
   /** Applies the Native transition. A guarded purge settlement pins Core through its final post. */
   workerStorageBinding(
     input: NanoHostLocalWorkerStorageInput,
-    verifyBeforePost?: (sqlite: Database.Database) => boolean
+    purgeAuthority?: {
+      readonly actor: {
+        readonly kind: 'local' | 'session' | 'token';
+        readonly userId: string;
+        readonly adminTokenId?: string | null | undefined;
+        readonly tokenId?: string | undefined;
+        readonly tokenScope?: 'server-admin' | 'workspace' | 'workspace-readonly' | undefined;
+        readonly tokenWorkspaceIds?: readonly string[] | undefined;
+      };
+      readonly workspaceId: string;
+      readonly expectedBinding?: {
+        readonly revision: number;
+        readonly attachmentGeneration: number;
+        readonly runtimeTargetId: string;
+        readonly deploymentId: string;
+        readonly scopeDigest: string;
+        readonly layoutDigest: string;
+      };
+    }
   ): Promise<WorkerStorageBinding>;
   /** Reserves one purge after the Core Scheduler census holds in the same Native commit. */
   readonly reserveStoragePurge: WriteNanoHostStoragePurge;
@@ -3453,23 +3470,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       };
       const write = async <Kind extends NanoHostOwnerMutation['kind']>(
         mutation: NanoHostOwnerMutation & { kind: Kind },
-        verifyStorageAttachment?: (sqlite: Database.Database) => boolean,
-        owedClose?: () => boolean,
-        authorizePost?: () => boolean
+        owedClose?: () => boolean
       ): Promise<Extract<NanoHostOwnerMutationResult, { kind: Kind }>> => {
         if (owedClose) {
           readCurrent(() => undefined, false, owedClose);
-        } else {
-          assertCurrent();
-        }
-        if (authorizePost && !authorizePost()) {
-          throw new ControlStoreWorkerError('precondition', 'not-committed');
-        }
-        if (verifyStorageAttachment) {
-          if (!readCurrent(verifyStorageAttachment, true)) {
-            throw new ControlStoreWorkerError('precondition', 'not-committed');
-          }
-        } else if (owedClose) {
           const pendingTransition = readCurrent(
             (handle) => {
               const currentMutation: NanoHostOwnerMutation = mutation;
@@ -3486,6 +3490,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           if (!pendingTransition) {
             throw new ControlStoreWorkerError('precondition', 'not-committed');
           }
+        } else {
+          assertCurrent();
         }
         try {
           const currentOpeningRequestId = opening.openingRequestId ?? openingRequestId;
@@ -4274,7 +4280,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       };
       const writeStorageAttachment: WriteNanoHostStorageAttachment = (input, authority) => {
         const original = structuredClone(input);
-        const { attemptId, verifyBeforePost } = authority;
+        const { attemptId, precondition } = authority;
         return onHost0WithCore((coreIdentity) =>
           withWorkspaceForAttempt(attemptId, async () => {
             try {
@@ -4285,17 +4291,20 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                   ? { ...authority.reservation, attemptId, coreIdentity }
                   : undefined;
               return (
-                await write(
-                  {
-                    kind: 'worker-storage-binding',
-                    input: original,
-                    ...(reservation ? { reservation } : {}),
-                    ...(reserves || original.kind === 'activate'
-                      ? { attachmentAuthority: { attemptId, coreIdentity } }
-                      : {}),
-                  },
-                  verifyBeforePost
-                )
+                await write({
+                  kind: 'worker-storage-binding',
+                  input: original,
+                  ...(reservation ? { reservation } : {}),
+                  ...(reserves || original.kind === 'activate' || precondition
+                    ? {
+                        attachmentAuthority: {
+                          attemptId,
+                          coreIdentity,
+                          ...(precondition ? { precondition } : {}),
+                        },
+                      }
+                    : {}),
+                })
               ).value;
             } finally {
               if (this.entry.isOpeningHostFailed(opening))
@@ -4578,21 +4587,20 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const epochForTransition = (owedClose?: () => boolean): NanoHostRuntimeTargetEpochStore => ({
         beginEpochRetirement: (input) =>
           result(async () => {
-            await write({ kind: 'begin-retirement', input }, undefined, owedClose);
+            await write({ kind: 'begin-retirement', input }, owedClose);
           }),
         stageEpochInvalidation: (input) =>
           result(async () => {
-            await write({ kind: 'stage-invalidation', input }, undefined, owedClose);
+            await write({ kind: 'stage-invalidation', input }, owedClose);
           }),
         settleEpochInvalidation: (input) =>
           result(async () => {
-            await write({ kind: 'settle-invalidation', input }, undefined, owedClose);
+            await write({ kind: 'settle-invalidation', input }, owedClose);
           }),
         settleCoveredRetirement: ({ placement, receipt }) =>
           result(async () => {
             await write(
               { kind: 'settle-invalidation', input: receipt, coveredPlacement: placement },
-              undefined,
               owedClose
             );
           }),
@@ -4630,8 +4638,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         },
         mutateRuntimeTarget: async (original) => {
           try {
-            return (await write({ kind: 'runtime-target', input: original }, undefined, owedClose))
-              .value;
+            return (await write({ kind: 'runtime-target', input: original }, owedClose)).value;
           } catch (error) {
             if (
               owedClose ||
@@ -4866,10 +4873,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           releaseIdleSandboxStorage: async (input) => {
             const original = structuredClone(input);
             return (
-              await write(
-                { kind: 'worker-storage-binding', input: original },
-                () => original.cleanupProved && typeof original.sandboxBindingRef === 'string'
-              )
+              await write({
+                kind: 'worker-storage-binding',
+                input: original,
+                requireSandboxBindingRef: true,
+              })
             ).value;
           },
           releaseTerminalScopes,
@@ -5088,23 +5096,16 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               return serverOwnerUnavailable(nativeHeld ? 'control-kernel' : owner, error);
             }
           },
-          commitCleanupOnly: (input, authorize) => {
+          commitCleanupOnly: (input) => {
             const original = structuredClone(input);
             return result(() =>
               onHost0WithCore((coreIdentity) =>
                 withWorkspaceForAttempt(input.attemptId, async (workspaceIdentity) => {
-                  if (authorize && !authorize())
-                    throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
                   return (
-                    await write(
-                      {
-                        kind: 'cleanup-only-classification',
-                        input: { ...original, dataRoot: root, coreIdentity, workspaceIdentity },
-                      },
-                      undefined,
-                      undefined,
-                      original.classification.kind === 'retire-unused' ? authorize : undefined
-                    )
+                    await write({
+                      kind: 'cleanup-only-classification',
+                      input: { ...original, dataRoot: root, coreIdentity, workspaceIdentity },
+                    })
                   ).value;
                 })
               )
@@ -5129,8 +5130,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             if (!release) return { state: 'unavailable', owner, reason: 'recovery-required' };
             try {
               const commit = async (identity: string, workspaceIdentity?: string) => {
-                if (cleanup && !cleanup.authorize())
-                  throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
                 return result(
                   async () =>
                     (
@@ -5190,39 +5189,33 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               release();
             }
           },
-          workerStorageBinding: (input, verifyBeforePost) => {
-            const authorizePost = verifyBeforePost
-              ? () => {
-                  try {
-                    return readCurrent(verifyBeforePost, true);
-                  } catch (error) {
-                    if (error instanceof ControlStoreWorkerError) throw error;
-                    throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-                  }
-                }
-              : undefined;
-            const commit = async () =>
-              (
-                await write(
-                  { kind: 'worker-storage-binding', input },
-                  undefined,
-                  undefined,
-                  authorizePost
-                )
-              ).value;
-            return authorizePost ? onHost0WithCore(commit) : commit();
+          workerStorageBinding: (input, purgeAuthority) => {
+            if (purgeAuthority) {
+              const authoritySnapshot = structuredClone(purgeAuthority);
+              return onHost0WithCore(async (coreIdentity) => {
+                return (
+                  await write({
+                    kind: 'worker-storage-binding',
+                    input,
+                    purgeAuthority: { ...authoritySnapshot, coreIdentity },
+                  })
+                ).value;
+              });
+            }
+            return write({ kind: 'worker-storage-binding', input }).then((reply) => reply.value);
           },
-          reserveStoragePurge: (input, authorizePurge) => {
+          reserveStoragePurge: (input, purgeAuthority) => {
             const original = structuredClone(input);
+            const authoritySnapshot = purgeAuthority ? structuredClone(purgeAuthority) : undefined;
             return onHost0WithCore(async (coreIdentity) => {
-              // The caller's authority can end before the post. Recheck it before the post.
-              if (!authorizePurge())
-                throw new WorkerStorageBindingError(
-                  'authorization_denied',
-                  'Worker storage purge is not authorized.'
-                );
-              return (await write({ kind: 'worker-storage-purge', input: original, coreIdentity }))
-                .value;
+              return (
+                await write({
+                  kind: 'worker-storage-purge',
+                  input: original,
+                  coreIdentity,
+                  ...(authoritySnapshot ? { purgeAuthority: authoritySnapshot } : {}),
+                })
+              ).value;
             });
           },
           prepareRuntimeTarget: async (input, occurrenceId) => {

@@ -721,12 +721,6 @@ export function createNanoHostSessionDispatch(
       if (signal?.aborted) {
         throw effectTransportError(409, 'NanoHost image admission was cancelled.');
       }
-      if (!imageExecution.authorize()) {
-        throw new Error('Image execution provenance is unavailable.');
-      }
-      if (signal?.aborted) {
-        throw effectTransportError(409, 'NanoHost image admission was cancelled.');
-      }
       if (!readiness.connectionId) {
         throw effectTransportError(409, 'NanoHost effect connection identity is unavailable.');
       }
@@ -840,7 +834,7 @@ export function createNanoHostSessionDispatch(
         await abandonImageExecution(coreDb, admitted.ref, true);
         throw new Error('Image intent already exists; only result reconciliation is permitted.');
       }
-      if (signal?.aborted || !imageExecution.authorize()) {
+      if (signal?.aborted) {
         await abandonImageExecution(coreDb, admitted.ref, false);
         throw new Error('Image execution provenance is unavailable.');
       }

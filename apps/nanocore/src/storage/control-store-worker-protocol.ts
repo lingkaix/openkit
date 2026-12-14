@@ -858,9 +858,49 @@ export type NanoHostOwnerMutation =
   | {
       readonly kind: 'worker-storage-binding';
       readonly input: NanoHostLocalWorkerStorageInput;
+      readonly requireSandboxBindingRef?: true;
       readonly attachmentAuthority?: {
         readonly attemptId: string;
         readonly coreIdentity: string;
+        readonly precondition?: {
+          readonly expectedAttemptOperationId?: string | undefined;
+          readonly expectedAttemptBindingRef?: string | undefined;
+          readonly expectedAttemptInputRef?: string | undefined;
+          readonly expectedAttemptLaunchId?: string | undefined;
+          readonly expectedAttemptBackendId?: string | undefined;
+          readonly expectedTarget?:
+            | {
+                readonly targetId: string;
+                readonly connectionGeneration: number;
+                readonly deploymentId: string;
+                readonly identityId: string;
+                readonly physicalEpoch: string | null;
+              }
+            | undefined;
+          readonly expectedPriorRevision?: number | null | undefined;
+          readonly expectedAttachmentGeneration?: number | undefined;
+          readonly expectedSandboxBindingRef?: string | undefined;
+        };
+      };
+      readonly purgeAuthority?: {
+        readonly coreIdentity: string;
+        readonly actor: {
+          readonly kind: 'local' | 'session' | 'token';
+          readonly userId: string;
+          readonly adminTokenId?: string | null | undefined;
+          readonly tokenId?: string | undefined;
+          readonly tokenScope?: 'server-admin' | 'workspace' | 'workspace-readonly' | undefined;
+          readonly tokenWorkspaceIds?: readonly string[] | undefined;
+        };
+        readonly workspaceId: string;
+        readonly expectedBinding?: {
+          readonly revision: number;
+          readonly attachmentGeneration: number;
+          readonly runtimeTargetId: string;
+          readonly deploymentId: string;
+          readonly scopeDigest: string;
+          readonly layoutDigest: string;
+        };
       };
       readonly reservation?: {
         readonly attemptId: string;
@@ -873,6 +913,17 @@ export type NanoHostOwnerMutation =
       readonly kind: 'worker-storage-purge';
       readonly input: Extract<ControlWorkerStorageInput, { kind: 'purge-pending' }>;
       readonly coreIdentity: string;
+      readonly purgeAuthority?: {
+        readonly actor: {
+          readonly kind: 'local' | 'session' | 'token';
+          readonly userId: string;
+          readonly adminTokenId?: string | null | undefined;
+          readonly tokenId?: string | undefined;
+          readonly tokenScope?: 'server-admin' | 'workspace' | 'workspace-readonly' | undefined;
+          readonly tokenWorkspaceIds?: readonly string[] | undefined;
+        };
+        readonly workspaceId: string;
+      };
     };
 
 const nanoHostTargetResultSchema = z.discriminatedUnion('state', [
