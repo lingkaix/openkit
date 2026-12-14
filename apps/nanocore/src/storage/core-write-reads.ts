@@ -238,6 +238,34 @@ export interface CoreWriteReadQueryMap {
       | { readonly mode: 'containment'; readonly executionId: string; readonly stepId: string };
     readonly result: { readonly workspaceId: string | null };
   };
+  // 13. Off-Main execution step reads (SUP-W1-RULEB-SCOPE-1214 b3)
+  readonly 'core.execution-step-raw': {
+    readonly params: { readonly executionId: string; readonly stepId: string };
+    readonly result: {
+      readonly schemaVersion: number;
+      readonly parentStepId: string | null;
+      readonly controlJson: string;
+      readonly invocationJson: string;
+      readonly spanJson: string;
+    } | null;
+  };
+  readonly 'workspace.worker-turn-collection-steps': {
+    readonly params: { readonly executionId: string };
+    readonly result: readonly { readonly stepId: string }[];
+  };
+  readonly 'workspace.worker-turn-obligation-steps': {
+    readonly params: {
+      readonly executionId: string;
+      readonly kind: 'materialize' | 'terminal-publication' | 'release';
+      readonly operation: string;
+    };
+    readonly result: readonly {
+      readonly step_id: string;
+      readonly span_json: string;
+      readonly control_json: string;
+      readonly invocation_json: string;
+    }[];
+  };
 }
 
 export type CoreWriteReadQueryName = keyof CoreWriteReadQueryMap;
