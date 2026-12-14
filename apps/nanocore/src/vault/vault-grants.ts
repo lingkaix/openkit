@@ -28,6 +28,16 @@ export {
  * @returns Original revoked grant and its active replacement.
  * @throws VaultGrantNarrowingError for inactive authority or widening, empty or unchanged constraints.
  */
+function resolvePlainNow<T extends { readonly now?: (() => string) | string | undefined }>(
+  input: T
+): Omit<T, 'now'> & { readonly now?: string } {
+  const { now, ...rest } = input;
+  return {
+    ...rest,
+    ...(now !== undefined ? { now: typeof now === 'function' ? now() : now } : {}),
+  };
+}
+
 export async function narrowVaultGrant(
   coreDb: CoreDb,
   input: {
@@ -37,7 +47,7 @@ export async function narrowVaultGrant(
     readonly now?: () => string;
   }
 ): Promise<{ revokedGrant: VaultGrantRecord; grant: VaultGrantRecord }> {
-  return getControlStoreWorkerClient().vault(coreDb, 'grant-narrow', input);
+  return getControlStoreWorkerClient().vault(coreDb, 'grant-narrow', resolvePlainNow(input));
 }
 
 /**
@@ -52,7 +62,7 @@ export async function createVaultGrant(
   coreDb: CoreDb,
   input: CreateVaultGrantInput
 ): Promise<VaultGrantRecord> {
-  return getControlStoreWorkerClient().vault(coreDb, 'grant-create', input);
+  return getControlStoreWorkerClient().vault(coreDb, 'grant-create', resolvePlainNow(input));
 }
 
 /**
@@ -67,5 +77,5 @@ export async function revokeVaultGrant(
   coreDb: CoreDb,
   input: RevokeVaultGrantInput
 ): Promise<VaultGrantRecord> {
-  return getControlStoreWorkerClient().vault(coreDb, 'grant-revoke', input);
+  return getControlStoreWorkerClient().vault(coreDb, 'grant-revoke', resolvePlainNow(input));
 }

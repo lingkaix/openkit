@@ -46,11 +46,21 @@ export async function createVaultReference(
  * @returns Insert evidence and the exact stored vault reference record.
  * @throws Error when scope identity fields are inconsistent or the stored row cannot be read.
  */
+function resolvePlainNow<T extends { readonly now?: (() => string) | string | undefined }>(
+  input: T
+): Omit<T, 'now'> & { readonly now?: string } {
+  const { now, ...rest } = input;
+  return {
+    ...rest,
+    ...(now !== undefined ? { now: typeof now === 'function' ? now() : now } : {}),
+  };
+}
+
 export async function createVaultReferenceWithInsertEvidence(
   coreDb: CoreDb,
   input: CreateVaultReferenceInput
 ): Promise<CreateVaultReferenceResult> {
-  return getControlStoreWorkerClient().vault(coreDb, 'reference-create', input);
+  return getControlStoreWorkerClient().vault(coreDb, 'reference-create', resolvePlainNow(input));
 }
 
 /**
@@ -65,7 +75,7 @@ export async function advanceActiveVaultReferenceVersion(
   coreDb: CoreDb,
   input: AdvanceActiveVaultReferenceVersionInput
 ): Promise<VaultReferenceRecord> {
-  return getControlStoreWorkerClient().vault(coreDb, 'reference-advance', input);
+  return getControlStoreWorkerClient().vault(coreDb, 'reference-advance', resolvePlainNow(input));
 }
 
 /**
@@ -80,7 +90,7 @@ export async function revokeVaultReference(
   coreDb: CoreDb,
   input: RevokeVaultReferenceInput
 ): Promise<VaultReferenceRecord> {
-  return getControlStoreWorkerClient().vault(coreDb, 'reference-revoke', input);
+  return getControlStoreWorkerClient().vault(coreDb, 'reference-revoke', resolvePlainNow(input));
 }
 
 /**
@@ -95,5 +105,5 @@ export async function rebindWorkspaceVaultReference(
   coreDb: CoreDb,
   input: RebindWorkspaceVaultReferenceInput
 ): Promise<VaultReferenceRecord> {
-  return getControlStoreWorkerClient().vault(coreDb, 'reference-rebind', input);
+  return getControlStoreWorkerClient().vault(coreDb, 'reference-rebind', resolvePlainNow(input));
 }

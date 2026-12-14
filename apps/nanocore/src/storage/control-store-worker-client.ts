@@ -3253,7 +3253,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<void> {
     options = freezeEntry(options);
     command = freezeEntry(command);
-    recovery = freezeEntry(recovery);
     this.entry.assertAdmitted(options);
     const snapshot = structuredClone(command);
     if (snapshot.migrateServerOwner)
@@ -6716,7 +6715,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     receiptAction?: ControlWriteReceiptAction
   ): Promise<CoreWriteSqlOutcome> {
     statements = freezeEntry(statements);
-    recovery = freezeEntry(recovery);
     callOptions = freezeCallOptions(callOptions);
     receiptAction = freezeEntry(receiptAction);
     // Class 5 / A10: Copy and validate the entire statement array as plain data through the sole entry constructor,
@@ -7222,7 +7220,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       async () => {
         if (!db.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
         this.entry.assertAdmitted(options);
-        const { now, ...facts } = record as typeof record & { readonly now?: () => string };
         // Original public record helpers ignore additional row fields on replay; the private wire stays closed.
         const recordSchema = ControlVaultInputSchema.options.find(
           (option) => option.shape.kind.value === kind
@@ -7237,10 +7234,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           record: (!requiresExactRecord && 'strip' in recordSchema
             ? recordSchema.strip()
             : recordSchema
-          ).parse({
-            ...facts,
-            ...(now === undefined ? {} : { now: now() }),
-          }),
+          ).parse(record),
         });
         const scope = nativeProductScope(
           db.dataRoot,

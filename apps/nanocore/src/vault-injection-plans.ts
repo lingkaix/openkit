@@ -25,5 +25,9 @@ export async function createVaultInjectionPlan(
   coreDb: CoreDb,
   input: CreateVaultInjectionPlanInput
 ): Promise<VaultInjectionPlanRecord> {
-  return getControlStoreWorkerClient().vault(coreDb, 'plan-create', input);
+  const { now, ...rest } = input;
+  return getControlStoreWorkerClient().vault(coreDb, 'plan-create', {
+    ...rest,
+    ...(now !== undefined ? { now: typeof now === 'function' ? now() : now } : {}),
+  });
 }
