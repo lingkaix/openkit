@@ -20,6 +20,7 @@ import {
   readNanoHostCreatorForSession,
 } from '../runtime/worker-backend-session-records.js';
 import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-final-receipt.js';
+import { readWorkerImageSettlement } from '../runtime/worker-image-settlements.js';
 import {
   getWorkerStorageBinding,
   listWorkerStorageBindings,
@@ -48,7 +49,10 @@ import type { CurrentHostReadyFacts } from './core-write-tenure.js';
 import { clampRemainingMs, hasRemainingTime } from './core-write-time.js';
 import { bindWorkspaceSqlite } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
-import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
+import {
+  readDurableOriginalCommitByKey,
+  readDurableOriginalCommitByRequestId,
+} from './lifecycle-commit-p03.js';
 import {
   readbackHostDesiredObjectByOriginalKey,
   readbackHostDesiredSyncByOriginalKey,
@@ -483,6 +487,49 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           const params = request.params as CoreWriteReadQueryMap['nanohost.object-blob']['params'];
           const blob = readNanoHostObjectBlob(sqlite, params.digest);
           return (blob === null ? absent() : valueResult(blob)) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'nanohost.image-settlement': {
+          const params =
+            request.params as CoreWriteReadQueryMap['nanohost.image-settlement']['params'];
+          const settled = readWorkerImageSettlement({ sqlite }, params.requestId);
+          return (settled === null ? absent() : valueResult(settled)) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'nanohost.storage-binding-by-ref': {
+          const params =
+            request.params as CoreWriteReadQueryMap['nanohost.storage-binding-by-ref']['params'];
+          const binding = getWorkerStorageBinding({ sqlite }, { storageRef: params.storageRef });
+          return (binding === null ? absent() : valueResult(binding)) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'nanohost.pending-harness-delivery': {
+          const params =
+            request.params as CoreWriteReadQueryMap['nanohost.pending-harness-delivery']['params'];
+          const row = sqlite
+            .prepare(
+              `SELECT harness_binding_ref AS harnessBindingRef FROM harness_instance_records
+               WHERE harness_instance_id = ? AND operation_id = ? AND operation_state = 'dispatched'`
+            )
+            .get(params.harnessInstanceId, params.operationId) as
+            | { readonly harnessBindingRef: string }
+            | undefined;
+          return (row === undefined ? absent() : valueResult(row)) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'nanohost.durable-original-commit': {
+          const params =
+            request.params as CoreWriteReadQueryMap['nanohost.durable-original-commit']['params'];
+          const commit = readDurableOriginalCommitByRequestId(sqlite, params.requestId);
+          return (commit === null ? absent() : valueResult(commit)) as AsyncReadResult<
             CoreWriteReadQueryMap[QueryName]['result']
           >;
         }

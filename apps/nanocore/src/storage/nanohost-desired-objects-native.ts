@@ -199,6 +199,7 @@ export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('ki
       inventory: HostObjectInventorySchema,
       observer: ControlHostSyncObserverSchema.optional(),
       hasPreparedImageHandoff: z.boolean().optional(),
+      hasExternalStopReceiptHandoff: z.boolean().optional(),
       observedAt: z.string().min(1),
     })
     .strict(),
@@ -1364,6 +1365,7 @@ interface DesiredObjectTransitionContext {
   readonly inventory: z.output<typeof HostObjectInventorySchema>;
   readonly observer: HostDesiredSyncObserver | null;
   readonly hasPreparedImageHandoff: boolean;
+  readonly hasExternalStopReceiptHandoff: boolean;
   readonly observedAt: string;
   readonly obligationHooks?: HostDesiredSyncObligationHooks | undefined;
 }
@@ -1511,6 +1513,25 @@ function transitionSandboxDesiredObject(
         ...(hasWriterObservation ? { writerObservation: status.proof.writerObservation } : {}),
       };
       const settlements: Array<() => boolean> = [];
+      if (ctx.hasExternalStopReceiptHandoff && idleDeleteRequired) {
+        // Witness/receiver handoff mode: Core validates the exact_stop proof first without settling
+        // the open idle-delete step, handing off to the post-commit stop-receipt receiver.
+        const parsedReceipt = IdleDeleteExactStopResultSchema.safeParse(receiptResult);
+        if (!parsedReceipt.success) {
+          return {
+            action: 'non-proof',
+            reason: `Host Sandbox ${row.objectId} stop proof failed receipt schema validation.`,
+          };
+        }
+        return {
+          action: 'pending-handoff',
+          handoff: {
+            handoffKind: 'sandbox-runtime',
+            originalKey: deleteRequestId ?? row.objectId,
+            resultDigest: sha256CanonicalJson(receiptResult),
+          },
+        };
+      }
       if (idleDeleteRequired) {
         const parsedReceipt = IdleDeleteExactStopResultSchema.safeParse(receiptResult);
         if (!parsedReceipt.success) {
@@ -2568,6 +2589,7 @@ export function applyNanoHostDesiredObjectsMutation(
     inventory,
     observer,
     hasPreparedImageHandoff: input.hasPreparedImageHandoff === true,
+    hasExternalStopReceiptHandoff: input.hasExternalStopReceiptHandoff === true,
     observedAt: input.observedAt,
     obligationHooks,
   };

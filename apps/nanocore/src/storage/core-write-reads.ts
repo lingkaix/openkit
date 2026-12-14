@@ -11,12 +11,14 @@ import type {
   WorkerBackendSessionRecord,
 } from '../runtime/worker-backend-session-records.js';
 import type { AcceptedWorkerFinalStatus } from '../runtime/worker-control-final-receipt.js';
+import type { WorkerImageSettlement } from '../runtime/worker-image-settlements.js';
 import type { WorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import type { VerifiedWorkspaceCapture } from '../runtime/workspace-reconciliation-read.js';
 import type { NanoHostCaptureGateInput } from './control-store-worker-protocol.js';
 import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
+import type { readDurableOriginalCommitByRequestId } from './lifecycle-commit-p03.js';
 import type {
   readNanoHostDesiredSet,
   StoredNanoHostDesiredObject,
@@ -107,6 +109,22 @@ export interface CoreWriteReadQueryMap {
       readonly byteLength: number;
       readonly body: Buffer;
     } | null;
+  };
+  readonly 'nanohost.image-settlement': {
+    readonly params: { readonly requestId: string };
+    readonly result: WorkerImageSettlement | null;
+  };
+  readonly 'nanohost.storage-binding-by-ref': {
+    readonly params: { readonly storageRef: string };
+    readonly result: WorkerStorageBinding | null;
+  };
+  readonly 'nanohost.pending-harness-delivery': {
+    readonly params: { readonly harnessInstanceId: string; readonly operationId: string };
+    readonly result: { readonly harnessBindingRef: string } | null;
+  };
+  readonly 'nanohost.durable-original-commit': {
+    readonly params: { readonly requestId: string };
+    readonly result: ReturnType<typeof readDurableOriginalCommitByRequestId>;
   };
   // 4. Capture gate (A4)
   readonly 'nanohost.capture-gate': {

@@ -27,8 +27,6 @@ import {
   HarnessResultEnvelopeReaderSchema,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import { asApiError } from '../api-errors.js';
@@ -47,10 +45,12 @@ import {
   type RouteResponseWritability,
 } from '../storage/core-write-outcomes.js';
 import type { HostTenureBinding } from '../storage/core-write-tenure.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import type { CoreDb } from '../storage/db.js';
-import { readDurableOriginalCommitByRequestId } from '../storage/lifecycle-commit-p03.js';
-import { readNanoHostDesiredObject } from '../storage/nanohost-desired-objects-native.js';
-import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
+import {
+  readNanoHostObservation,
+  readNanoHostObservationAsync,
+} from '../storage/nanohost-observation-reader.js';
 import {
   type AdmittedNanoHostTransportStorage,
   NanoHostAcknowledgementUnavailable,
@@ -110,7 +110,6 @@ import {
   WorkerSandboxPolicyIntentSchema,
 } from './worker-governance-backend.js';
 import {
-  readWorkerImageSettlement,
   type WorkerImageSettlement,
   WorkerImageSettlementConflict,
   WorkerImageSettlementDeferred,
@@ -236,6 +235,8 @@ export type SettleNanoHostPreparedImage = (input: {
   readonly originalExecution?: ExecutionStepRef;
   /** True when Core `image-result` already committed inside `apply-sync` (S3/S8 cross-store handoff only). */
   readonly coreSettled?: boolean | undefined;
+  /** Exact Core acquisition decision digest emitted by committed `apply-sync` handoff (B-P5 / D30). */
+  readonly acquisitionDecisionDigest?: string | undefined;
 }) => Promise<void>;
 
 /** Dependencies for authoritative session dispatch. */
@@ -461,14 +462,25 @@ async function abandonImageExecution(
   accepted: boolean
 ): Promise<void> {
   if (ref.execution.owner.kind !== 'server') throw new Error('Core journal owner conflicts.');
-  await publishCoreJournal(coreDb, {
-    kind: 'image-abandon',
-    ref: {
-      ...ref,
-      execution: { owner: { kind: 'server' }, executionId: ref.execution.executionId },
+  await publishCoreJournal(
+    coreDb,
+    {
+      kind: 'image-abandon',
+      ref: {
+        ...ref,
+        execution: { owner: { kind: 'server' }, executionId: ref.execution.executionId },
+      },
+      accepted,
     },
-    accepted,
-  });
+    {
+      deadline: deadlineFromTimeoutMs(15_000),
+      originalKey: {
+        kind: 'execution-step',
+        scope: ref.execution.executionId,
+        key: `${ref.execution.executionId}:${ref.stepId}:abandon`,
+      },
+    }
+  );
 }
 
 /** Builds bounded private spans; diagnostic ids never become invocation identity or authority. */
@@ -664,14 +676,7 @@ export function createNanoHostSessionDispatch(
       return currentReadiness ? toExchangeReadiness(currentReadiness) : null;
     },
     readFallbackTargetId() {
-      const storage = readNativeStorageForObjects();
-      if (!storage) return null;
-      const row = storage.owner.read((sqlite) =>
-        drizzle(sqlite).get<{ targetId: string }>(
-          sql`SELECT target_id AS targetId FROM nanohost_runtime_targets LIMIT 1`
-        )
-      );
-      return row.state === 'ready' ? (row.value?.targetId ?? null) : null;
+      return currentReadiness?.runtimeTarget.targetId ?? activeLeaseTarget?.targetId ?? null;
     },
     readNativeStorage: readNativeStorageForObjects,
     readCoreDb: () => input.coreDb,
@@ -703,44 +708,28 @@ export function createNanoHostSessionDispatch(
       imageReference,
       imageExecution,
       settlementMeta,
+      signal,
+      deadline,
     }) {
       validateImageSettlementRequestId(objectId);
       const coreDb = input.coreDb;
       if (!coreDb) {
         throw effectTransportError(503, 'NanoHost image deciding storage is unavailable.');
       }
+      if (signal?.aborted) {
+        throw effectTransportError(409, 'NanoHost image admission was cancelled.');
+      }
       if (!imageExecution.authorize()) {
         throw new Error('Image execution provenance is unavailable.');
       }
+      if (signal?.aborted) {
+        throw effectTransportError(409, 'NanoHost image admission was cancelled.');
+      }
+      if (!readiness.connectionId) {
+        throw effectTransportError(409, 'NanoHost effect connection identity is unavailable.');
+      }
       const actor = ActorRefSchema.parse(imageExecution.actor);
       const workId = z.string().min(1).parse(imageExecution.workId);
-      const previous = drizzle(coreDb.sqlite).all<{
-        executionId: string;
-        stepId: string;
-        state: string;
-      }>(
-        sql`SELECT execution_id AS executionId, step_id AS stepId, state FROM control_execution_steps
-          WHERE json_extract(invocation_json, '$.carriage.operation') = 'image.acquire'
-            AND json_extract(invocation_json, '$.carriage.requestId') = ${objectId}
-            AND json_extract(control_json, '$.kind') = 'resolve-setup'`
-      );
-      if (previous.length !== 0) {
-        if (previous.length !== 1) throw new WorkerImageSettlementConflict();
-        const original = previous[0]!;
-        const ref: ExecutionStepRef = {
-          execution: { owner: { kind: 'server' }, executionId: original.executionId },
-          stepId: original.stepId,
-        };
-        if (original.state === 'intent') {
-          return {
-            originalExecutionRef: { executionId: original.executionId, stepId: original.stepId },
-            desiredCommitted: true,
-            abandon: (accepted) => abandonImageExecution(coreDb, ref, accepted),
-          };
-        }
-        await abandonImageExecution(coreDb, ref, true);
-        throw new Error('Image intent already exists; only result reconciliation is permitted.');
-      }
       const executionId = randomUUID();
       const stepId = randomUUID();
       const invocationId = randomUUID();
@@ -825,6 +814,13 @@ export function createNanoHostSessionDispatch(
           settlementMeta: { ...settlementMeta },
         },
         {
+          ...(signal ? { signal } : {}),
+          ...(deadline ? { deadline } : {}),
+          originalKey: {
+            kind: 'host-desired-object',
+            scope: readiness.targetId,
+            key: objectId,
+          },
           expectedTenure: {
             targetId: readiness.targetId,
             identityId: readiness.identityId,
@@ -832,15 +828,17 @@ export function createNanoHostSessionDispatch(
             physicalEpoch: readiness.physicalEpoch,
             connectionGeneration: readiness.connectionGeneration,
             receiptStoreId: readiness.receiptStoreId,
-            connectionId:
-              readiness.connectionId ??
-              `${readiness.targetId}:${readiness.physicalEpoch}:${readiness.connectionGeneration}`,
+            connectionId: readiness.connectionId,
           },
         }
       );
       if (admittedJson === null) throw new Error('Image intent acknowledgement is missing.');
       const admitted = decodeExecutionJournalInvocation(admittedJson);
-      if (!imageExecution.authorize()) {
+      if (admitted.state !== 'intent') {
+        await abandonImageExecution(coreDb, admitted.ref, true);
+        throw new Error('Image intent already exists; only result reconciliation is permitted.');
+      }
+      if (signal?.aborted || !imageExecution.authorize()) {
         await abandonImageExecution(coreDb, admitted.ref, false);
         throw new Error('Image execution provenance is unavailable.');
       }
@@ -856,9 +854,21 @@ export function createNanoHostSessionDispatch(
     async readSettledPreparedImage(requestId, meta) {
       const storage = readNativeStorageForObjects();
       if (!storage) return null;
-      const read = storage.owner.read((sqlite) => readWorkerImageSettlement({ sqlite }, requestId));
-      if (read.state !== 'ready') throw new WorkerImageSettlementDeferred();
-      const known = read.value;
+      const snapshot = storage.v2
+        ? await storage.v2.readNanoHostSnapshot(
+            'nanohost.image-settlement',
+            { requestId },
+            deadlineFromTimeoutMs(10_000)
+          )
+        : input.coreDb
+          ? await readNanoHostObservationAsync(input.coreDb.dataRoot, 'nanohost.image-settlement', {
+              requestId,
+            })
+          : null;
+      if (!snapshot) return null;
+      if (snapshot.state === 'proved-absent') return null;
+      if (snapshot.state !== 'value') throw new WorkerImageSettlementDeferred();
+      const known = snapshot.value;
       if (!known) return null;
       return settledImageResult(known, meta, requestId, meta.operation);
     },
@@ -869,6 +879,7 @@ export function createNanoHostSessionDispatch(
       readiness,
       originalExecutionRef,
       coreSettled,
+      acquisitionDecisionDigest,
     }) {
       validateImageSettlementRequestId(objectId);
       if (!input.coreDb || !input.settlePreparedImage) {
@@ -900,14 +911,21 @@ export function createNanoHostSessionDispatch(
         },
         ...(originalExecution ? { originalExecution } : {}),
         ...(coreSettled !== undefined ? { coreSettled } : {}),
+        ...(acquisitionDecisionDigest !== undefined ? { acquisitionDecisionDigest } : {}),
       });
       const storage = readiness.nativeStorage ?? readNativeStorageForObjects();
       if (!storage) throw new WorkerImageSettlementDeferred();
-      const read = storage.owner.read((sqlite) => readWorkerImageSettlement({ sqlite }, objectId));
-      if (read.state !== 'ready') throw new WorkerImageSettlementDeferred();
-      const retained = read.value;
-      if (!retained) throw new WorkerImageSettlementDeferred();
-      if (JSON.stringify(retained) !== JSON.stringify(settlement)) {
+      const snapshot = storage.v2
+        ? await storage.v2.readNanoHostSnapshot(
+            'nanohost.image-settlement',
+            { requestId: objectId },
+            deadlineFromTimeoutMs(10_000)
+          )
+        : await readNanoHostObservationAsync(input.coreDb.dataRoot, 'nanohost.image-settlement', {
+            requestId: objectId,
+          });
+      if (snapshot.state !== 'value' || !snapshot.value) throw new WorkerImageSettlementDeferred();
+      if (JSON.stringify(snapshot.value) !== JSON.stringify(settlement)) {
         throw new WorkerImageSettlementConflict();
       }
     },
@@ -939,10 +957,25 @@ export function createNanoHostSessionDispatch(
     }) {
       const physicalReadiness = readyPhysicalConnections.get(physicalConnection);
       if (!physicalReadiness || !input.readCreateReceiptRecovery) return;
-      const durableOriginal = readRuntimeTargetOwner(
-        physicalReadiness.runtimeTarget,
-        ({ sqlite }) => readDurableOriginalCommitByRequestId(sqlite, spec.createRequestId)
-      );
+      const storage = physicalReadiness.runtimeTarget.nativeStorage;
+      const durableSnapshot = storage?.v2
+        ? await storage.v2.readNanoHostSnapshot(
+            'nanohost.durable-original-commit',
+            { requestId: spec.createRequestId },
+            deadlineFromTimeoutMs(10_000)
+          )
+        : await readNanoHostObservationAsync(
+            physicalReadiness.runtimeTarget.coreDb.dataRoot,
+            'nanohost.durable-original-commit',
+            { requestId: spec.createRequestId }
+          );
+      if (
+        durableSnapshot.state === 'unavailable' ||
+        durableSnapshot.state === 'failed-verification'
+      ) {
+        throw effectTransportError(503, 'NanoHost RuntimeTarget storage is unavailable.');
+      }
+      const durableOriginal = durableSnapshot.state === 'value' ? durableSnapshot.value : null;
       if (durableOriginal?.originalKey.startsWith('create-settle:')) {
         if (outcome && durableOriginal.receiptDigest !== outcome.outcomeDigest) {
           throw effectTransportError(
@@ -981,7 +1014,7 @@ export function createNanoHostSessionDispatch(
       }
       // S3/S4: Core `idle-delete-result` receipts commit atomically inside `apply-sync` (never post-commit).
     },
-    verifyStorageAdmission({
+    async verifyStorageAdmission({
       readiness,
       operation,
       objectId,
@@ -1029,8 +1062,7 @@ export function createNanoHostSessionDispatch(
           );
         }
         const durableInspection = input.coreDb
-          ? readNanoHostDesiredObject(
-              input.coreDb.sqlite,
+          ? await objectExchange.readDesiredObjectAsync?.(
               physicalReadiness.runtimeTarget.targetId,
               retirementInspection.requestId
             )
@@ -1057,7 +1089,7 @@ export function createNanoHostSessionDispatch(
       }
       const writerHold =
         operation === 'storage.inspect'
-          ? captureWriterHoldSnapshot(physicalReadiness, spec, input.readStorageBinding)
+          ? await captureWriterHoldSnapshot(physicalReadiness, spec, input.readStorageBinding)
           : undefined;
       return { writerHold };
     },
@@ -1415,19 +1447,29 @@ export function createNanoHostSessionDispatch(
   };
 }
 
-/** Captures a pure durable writer-hold snapshot before inspecting storage (R4). */
-function captureWriterHoldSnapshot(
+/** Captures a pure durable writer-hold snapshot off-Main before inspecting storage (R4 / B-P5). */
+async function captureWriterHoldSnapshot(
   readiness: NanoHostPhysicalReadiness,
   command: Readonly<Record<string, unknown>>,
   readStorageBinding: CreateNanoHostSessionDispatchInput['readStorageBinding']
-): DurableStorageWriterHoldSnapshot | undefined {
+): Promise<DurableStorageWriterHoldSnapshot | undefined> {
   const { runtimeTarget, physicalEpoch, connectionGeneration } = readiness;
   const { targetId, deploymentId } = runtimeTarget;
-  const owner = runtimeTarget.nativeStorage?.owner;
+  const storage = runtimeTarget.nativeStorage;
   const { storageRef, attachmentGeneration } = command;
-  if (!owner || !readStorageBinding || typeof storageRef !== 'string') return;
-  const read = owner.read((sqlite) => readStorageBinding({ sqlite }, { storageRef }));
-  const binding = read.state === 'ready' ? read.value : null;
+  if (!storage || !readStorageBinding || typeof storageRef !== 'string') return;
+  const snapshot = storage.v2
+    ? await storage.v2.readNanoHostSnapshot(
+        'nanohost.storage-binding-by-ref',
+        { storageRef },
+        deadlineFromTimeoutMs(10_000)
+      )
+    : await readNanoHostObservationAsync(
+        runtimeTarget.coreDb.dataRoot,
+        'nanohost.storage-binding-by-ref',
+        { storageRef }
+      );
+  const binding = snapshot.state === 'value' ? snapshot.value : null;
   if (
     !binding?.writerHold ||
     !binding.currentSandboxBindingRef ||
@@ -1538,7 +1580,7 @@ function readRuntimeTargetOwner<Value>(
   read: (owner: { readonly sqlite: CoreDb['sqlite'] }) => Value
 ): Value {
   if (!target.nativeStorage) return read(target.coreDb);
-  const result = target.nativeStorage.owner.read((sqlite) => read({ sqlite }));
+  const result = readNanoHostObservation(target.coreDb.dataRoot, (sqlite) => read({ sqlite }));
   if (result.state !== 'ready')
     throw effectTransportError(503, 'NanoHost RuntimeTarget storage is unavailable.');
   return result.value;
@@ -1583,26 +1625,32 @@ export function registerNanoHostSessionSemanticRoutes(
     clearTimeout(delivery.releaseTimer);
     if (delivery.proofTimer) clearTimeout(delivery.proofTimer);
   };
-  /** Reads exact dispatched authority; an accepted result or fenced successor always wins. */
-  const pendingDelivery = async (command: NanoHostHarnessCommand, _signal?: AbortSignal) => {
-    const read = (sqlite: CoreDb['sqlite']) =>
-      sqlite
-        .prepare(
-          `SELECT harness_binding_ref AS harnessBindingRef FROM harness_instance_records
-         WHERE harness_instance_id = ? AND operation_id = ? AND operation_state = 'dispatched'`
-        )
-        .get(command.harnessInstanceId, command.operationId) as
-        | { harnessBindingRef: string }
-        | undefined;
+  /** Reads exact dispatched authority off-Main; an accepted result or fenced successor always wins. */
+  const pendingDelivery = async (command: NanoHostHarnessCommand, signal?: AbortSignal) => {
     if (!input.nativeStorage && !input.coreDb) return undefined;
-    if (!input.nativeStorage && input.coreDb) {
-      const result = readNanoHostObservation(input.coreDb.dataRoot, read);
-      if (result.state === 'ready') return result.value;
-    }
-    if (input.nativeStorage?.state === 'ready') {
-      const storage = input.nativeStorage.value;
-      const result = storage.owner.read(read);
-      if (result.state === 'ready') return result.value;
+    const params = {
+      harnessInstanceId: command.harnessInstanceId,
+      operationId: command.operationId,
+    };
+    const deadline = deadlineFromTimeoutMs(10_000);
+    if (input.nativeStorage?.state === 'ready' && input.nativeStorage.value.v2) {
+      const snapshot = await input.nativeStorage.value.v2.readNanoHostSnapshot(
+        'nanohost.pending-harness-delivery',
+        params,
+        deadline,
+        signal
+      );
+      if (snapshot.state === 'proved-absent') return undefined;
+      if (snapshot.state === 'value') return snapshot.value ?? undefined;
+    } else if (input.coreDb) {
+      const snapshot = await readNanoHostObservationAsync(
+        input.coreDb.dataRoot,
+        'nanohost.pending-harness-delivery',
+        params,
+        { deadline, ...(signal ? { signal } : {}) }
+      );
+      if (snapshot.state === 'proved-absent') return undefined;
+      if (snapshot.state === 'value') return snapshot.value ?? undefined;
     }
     throw effectTransportError(503, 'NanoHost Harness delivery storage is unavailable.');
   };

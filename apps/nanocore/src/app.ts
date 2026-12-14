@@ -210,9 +210,7 @@ import {
   executeCapturedPendingCall,
   prepareCapturedPendingCall,
 } from './runtime/captured-pending-call.js';
-import { publishCoreJournal } from './runtime/core-journal-owner.js';
 import { markSchedulerAttemptForTerminalTurn } from './runtime/execution-attempts.js';
-import { readExecutionJournalInvocation } from './runtime/execution-journal.js';
 import { createGoalCoordinator, type GoalWorkerCandidate } from './runtime/goal-coordinator.js';
 import { advanceGoalForThread } from './runtime/goal-native.js';
 import {
@@ -320,7 +318,6 @@ import {
   inspectCoreNanoHostTerminalRelease,
   nanoHostTerminalReleaseWorkspaceStep,
   readContainmentEvidenceHandoff,
-  readCoreImageAcquisitionRef,
 } from './storage/core-journal-native.js';
 import { deadlineFromTimeoutMs } from './storage/core-write-time.js';
 import {
@@ -344,6 +341,7 @@ import { readNanoHostTerminalPhysicalCleanup } from './storage/nanohost-recovery
 import {
   type AdmittedNanoHostTransportStorage,
   createTargetPublicationBarrier,
+  registerOwnerPublicationBarrier,
   resolveCoreWriteClientPort,
 } from './storage/nanohost-transport-owner.js';
 import {
@@ -962,6 +960,7 @@ export async function prepareNanoHostOwner(
         }
       : {}),
   });
+  registerOwnerPublicationBarrier(owner.value, publicationBarrier);
   let v2: AdmittedNanoHostTransportStorage['v2'];
   if (coreWritePort) {
     const bound = await coreWritePort.bindAdmittedNanoHostOwnerV2({
@@ -989,45 +988,19 @@ export async function prepareNanoHostOwner(
   };
 }
 
-/** Publishes the original image result only after its exact Core acquisition decision (S3/S8). */
+/** Publishes the original image result strictly from the committed Core Sync handoff (B-P5 / B13 / D30). */
 export async function settlePreparedNanoHostImage(
   coreDb: CoreDb | undefined,
   storage: NanoHostAppStorage,
-  { settlement, target, originalExecution, coreSettled }: Parameters<SettleNanoHostPreparedImage>[0]
+  { settlement, target, acquisitionDecisionDigest }: Parameters<SettleNanoHostPreparedImage>[0]
 ): Promise<void> {
   if (!coreDb || storage.state !== 'ready' || storage.value.dataRoot !== resolve(coreDb.dataRoot))
     throw new WorkerImageSettlementDeferred();
   const { owner } = storage.value;
   try {
-    let acquisitionDecisionDigest: string | undefined;
     if (settlement.operation === 'image.acquire') {
-      const ref = originalExecution ?? readCoreImageAcquisitionRef(coreDb, settlement.requestId);
-      if (!ref || ref.execution.owner.kind !== 'server') throw new WorkerImageSettlementDeferred();
-      if (coreSettled) {
-        // S3/S8: Core `image-result` already committed inside `apply-sync`; read its committed decision digest without re-writing Core.
-        const committed = readExecutionJournalInvocation(coreDb, {
-          execution: { owner: { kind: 'server' }, executionId: ref.execution.executionId },
-          stepId: ref.stepId,
-        });
-        if (
-          (committed.state === 'completed' || committed.state === 'failed') &&
-          committed.control.outputRefs[0]
-        ) {
-          acquisitionDecisionDigest = committed.control.outputRefs[0];
-        }
-      }
-      if (!acquisitionDecisionDigest) {
-        const decision = await publishCoreJournal(coreDb, {
-          kind: 'image-result',
-          ref: {
-            execution: { owner: { kind: 'server' }, executionId: ref.execution.executionId },
-            stepId: ref.stepId,
-          },
-          settlement: { ...settlement, operation: 'image.acquire' },
-          target,
-        });
-        if (!decision) throw new WorkerImageSettlementDeferred();
-        acquisitionDecisionDigest = decision;
+      if (typeof acquisitionDecisionDigest !== 'string' || acquisitionDecisionDigest.length === 0) {
+        throw new WorkerImageSettlementDeferred();
       }
     }
     await owner.settlePreparedImage({

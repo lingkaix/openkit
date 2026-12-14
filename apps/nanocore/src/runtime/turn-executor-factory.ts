@@ -2929,10 +2929,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
   private async waitForNanoHostTargetPublication(): Promise<void> {
     const owner = this.nanoHostOwner;
-    const barrier =
-      owner?.state === 'ready' ? resolveTargetPublicationBarrier(owner.value) : undefined;
-    if (owner?.state === 'ready' && barrier?.hasActivePublication()) {
-      await readTurnNanoHostRuntimeTarget(owner.value, undefined, deadlineFromTimeoutMs(10_000));
+    const ownerOrStorage =
+      this.sessionDispatch?.readNativeStorage?.() ??
+      (owner?.state === 'ready' ? owner.value : undefined);
+    const barrier = resolveTargetPublicationBarrier(ownerOrStorage);
+    if (ownerOrStorage && barrier?.hasActivePublication()) {
+      await readTurnNanoHostRuntimeTarget(ownerOrStorage, undefined, deadlineFromTimeoutMs(10_000));
     }
   }
 
@@ -2940,14 +2942,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private async planSessionAsync(
     environmentPackage: AgentEnvironmentPackagePreview
   ): Promise<WorkerGovernanceBackendSessionIdentity> {
+    await this.waitForNanoHostTargetPublication();
     const restored = this.sessions.get(environmentPackage.snapshotId);
     if (restored) return restored.identity;
     const owner = this.nanoHostOwner;
-    const barrier =
-      owner?.state === 'ready' ? resolveTargetPublicationBarrier(owner.value) : undefined;
-    if (owner?.state === 'ready' && barrier?.hasActivePublication()) {
+    const ownerOrStorage =
+      this.sessionDispatch?.readNativeStorage?.() ??
+      (owner?.state === 'ready' ? owner.value : undefined);
+    const barrier = resolveTargetPublicationBarrier(ownerOrStorage);
+    if (ownerOrStorage && barrier?.hasActivePublication()) {
       const target = await readTurnNanoHostRuntimeTarget(
-        owner.value,
+        ownerOrStorage,
         undefined,
         deadlineFromTimeoutMs(10_000)
       );
@@ -4885,6 +4890,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     // A held Worker Control restore can only refuse registration. Report the existing unavailable
     // result here, before any dispatch commit, Workspace intent or Sandbox effect exists to unwind.
     if (this.workerControlGateway?.restoreHeld()) return 'capacity-saturated';
+    // B-P6 / B14 / D14: Wait for any in-flight target publication before inspecting Native state or idle slots.
+    await this.waitForNanoHostTargetPublication();
     const incoming = findSchedulerAdmissionForTurn(this.coreDb, environmentPackage.scope);
     const choice = incoming?.workerStorageChoice;
     const sandboxCompatibilityKey = nanoHostSandboxCompatibilityKey(environmentPackage);
@@ -5220,7 +5227,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     // Compatible live residents share only the authored aggregate capacity. Closing Turns
     // retain their live reservation through output collection and the complete handoff.
-    const eviction = this.inspectIncompatibleIdleSandbox(environmentPackage);
+    const eviction = await this.inspectIncompatibleIdleSandboxAsync(environmentPackage);
     if (eviction === 'capacity-saturated') return 'capacity-saturated';
     for (const binding of eviction?.bindings ?? []) {
       await this.handoffDurableHarnessHandleProof(binding, undefined, eviction!);
@@ -6905,15 +6912,24 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           },
         });
         submittedAllocationSpec = allocationSpec;
-        await publishCoreJournal(this.coreDb, {
-          kind: 'host-desired-objects',
-          mutation: {
-            kind: 'admit-sandbox-allocation',
-            targetId: target.targetId,
-            spec: allocationSpec,
-            observedAt: new Date().toISOString(),
+        const allocationOriginalKey = {
+          kind: 'host-desired-object' as const,
+          scope: target.targetId,
+          key: incarnationId,
+        };
+        await publishCoreJournal(
+          this.coreDb,
+          {
+            kind: 'host-desired-objects',
+            mutation: {
+              kind: 'admit-sandbox-allocation',
+              targetId: target.targetId,
+              spec: allocationSpec,
+              observedAt: new Date().toISOString(),
+            },
           },
-        });
+          { originalKey: allocationOriginalKey }
+        );
         storageBinding = selectedChoice
           ? await reserveWorkerStorageAttachment(
               this.coreDb,
@@ -6962,7 +6978,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               attachment
             );
       } catch (error) {
-        // S10 / R1: Resolve commit state strictly from durable Core authority / W8 original-key readback.
+        // S10 / R1 / B-P3: Resolve commit state strictly via off-Main W8 original-key readback.
         let readbackState: 'committed' | 'proved-not-committed' | 'still-unknown' = 'still-unknown';
         if (submittedAllocationSpec) {
           const coreWritePort = resolveCoreWriteClientPort();
@@ -6984,32 +7000,32 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               readbackState = 'still-unknown';
             }
           }
-          if (readbackState === 'still-unknown' && this.coreDb.sqlite.open) {
-            const durable = readNanoHostDesiredObject(
-              this.coreDb.sqlite,
-              target.targetId,
-              incarnationId
-            );
-            if (durable && durable.kind === 'sandbox') {
-              readbackState = 'committed';
-            } else if (isProvedPreAllocationFailure(error)) {
-              readbackState = 'proved-not-committed';
-            }
+          if (readbackState === 'still-unknown' && isProvedPreAllocationFailure(error)) {
+            readbackState = 'proved-not-committed';
           }
         } else {
           readbackState = 'proved-not-committed';
         }
-        if (readbackState === 'committed') {
-          await publishCoreJournal(this.coreDb, {
-            kind: 'host-desired-objects',
-            mutation: {
-              kind: 'advance-want',
-              targetId: target.targetId,
-              objectId: incarnationId,
-              want: 'absent',
-              observedAt: new Date().toISOString(),
+        if (readbackState === 'committed' && submittedAllocationSpec) {
+          await publishCoreJournal(
+            this.coreDb,
+            {
+              kind: 'host-desired-objects',
+              mutation: {
+                kind: 'withdraw-core-sandbox-allocation',
+                targetId: target.targetId,
+                createRequestId: submittedAllocationSpec.createRequestId,
+                observedAt: new Date().toISOString(),
+              },
             },
-          }).catch(() => undefined);
+            {
+              originalKey: {
+                kind: 'host-desired-object',
+                scope: target.targetId,
+                key: `withdraw-allocation:${submittedAllocationSpec.createRequestId}`,
+              },
+            }
+          ).catch(() => undefined);
         }
         if (readbackState === 'proved-not-committed' || isProvedPreAllocationFailure(error)) {
           this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
@@ -7038,21 +7054,39 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         }
       } catch (error) {
         this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
-        await publishCoreJournal(this.coreDb, {
-          kind: 'host-desired-objects',
-          mutation: {
-            kind: 'advance-want',
-            targetId: target.targetId,
-            objectId: incarnationId,
-            want: 'absent',
-            observedAt: new Date().toISOString(),
-          },
-        }).catch(() => undefined);
+        let cleanupProved = false;
+        try {
+          const withdrawnJson = await publishCoreJournal(
+            this.coreDb,
+            {
+              kind: 'host-desired-objects',
+              mutation: {
+                kind: 'withdraw-core-sandbox-allocation',
+                targetId: target.targetId,
+                createRequestId: submittedAllocationSpec.createRequestId,
+                observedAt: new Date().toISOString(),
+              },
+            },
+            {
+              originalKey: {
+                kind: 'host-desired-object',
+                scope: target.targetId,
+                key: `withdraw-allocation:${submittedAllocationSpec.createRequestId}`,
+              },
+            }
+          );
+          if (withdrawnJson) {
+            const parsed = JSON.parse(withdrawnJson) as { readonly want?: unknown };
+            cleanupProved = parsed.want === 'forget';
+          }
+        } catch {
+          cleanupProved = false;
+        }
         await releaseWorkerStorageAttachment(
           this.coreDb,
           {
             attachmentGeneration: storageBinding.attachmentGeneration,
-            cleanupProved: true,
+            cleanupProved,
             createOriginPhysicalEpoch: originPhysicalEpoch,
             expectedRevision: storageBinding.revision,
             sandboxBindingRef: storageBinding.currentSandboxBindingRef,
@@ -10697,15 +10731,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         // An incarnation owns exactly one attachment generation. Read it from the original
         // resident so late cleanup cannot address a successor through the storage ref.
         carriage = { ...carriage, attachmentGeneration: storage.attachmentGeneration };
-        // S6: Turn cleanup registers both its bridge-close and Delete obligations when cleanup starts.
+        // S6 / B06 / D03 / D27: Turn cleanup registers bridge-close obligation on bridge.close
+        // without prematurely inventing idleDeleteReceiptRequired before sandbox.delete admission.
         if (!workspaceScope && this.sessionDispatch?.objectExchange) {
           const incarnationId = nanoHostIncarnationIdFromBackendSessionId(
             identity.backendSessionId
           );
-          const existing = this.sessionDispatch.objectExchange.readDesiredObject(
-            identity.runtimeTargetId,
-            incarnationId
-          );
+          const existing = this.sessionDispatch.objectExchange.readDesiredObjectAsync
+            ? await this.sessionDispatch.objectExchange.readDesiredObjectAsync(
+                identity.runtimeTargetId,
+                incarnationId
+              )
+            : this.sessionDispatch.objectExchange.readDesiredObject(
+                identity.runtimeTargetId,
+                incarnationId
+              );
           if (existing?.kind === 'sandbox' && existing.want !== 'forget') {
             await this.sessionDispatch.objectExchange.advanceDesiredWant(
               identity.runtimeTargetId,
@@ -10715,7 +10755,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 stopMode: 'idle',
                 bridgeCloseObligationRegistered: true,
                 deleteObligationRegistered: true,
-                idleDeleteReceiptRequired: true,
               }
             );
           }

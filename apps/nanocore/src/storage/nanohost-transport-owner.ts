@@ -17,6 +17,7 @@ import type {
   RetirementInspectionIntent,
   SandboxReleaseRefusalAttachmentSchema,
 } from './core-journal-codecs.js';
+import { freezePlainEntryValue } from './core-write-command.js';
 import type { CoreWriteClassifiedOutcome } from './core-write-outcomes.js';
 import type { AdmittedNanoHostOwnerV2, CoreWriteClientPort } from './core-write-ports.js';
 import type {
@@ -492,9 +493,17 @@ export function resolveCoreWriteClientPort(): CoreWriteClientPort | null {
 const DEFAULT_PUBLICATION_BARRIER_WAIT_MS = 10_000;
 const defaultBarriersByOwner = new WeakMap<object, TargetPublicationBarrierController>();
 
+/** Registers the single shared `TargetPublicationBarrierController` for an admitted owner at creation time (B-P6 / B14 / D14). */
+export function registerOwnerPublicationBarrier(
+  owner: Pick<AdmittedNanoHostTransportStorage['owner'], 'read'>,
+  barrier: TargetPublicationBarrierController
+): void {
+  defaultBarriersByOwner.set(owner, barrier);
+}
+
 /**
  * Resolves the single shared `TargetPublicationBarrierController` for an admitted NanoHost storage
- * or owner object, lazily binding a per-owner controller when constructed outside `app.ts` (W7, X5).
+ * or owner object. Never invents a disconnected fallback barrier for an unwrapped owner object (B-P6 / D14).
  */
 export function resolveTargetPublicationBarrier(
   storageOrOwner:
@@ -520,16 +529,7 @@ export function resolveTargetPublicationBarrier(
     }
     return existing;
   }
-  let existing = defaultBarriersByOwner.get(storageOrOwner);
-  if (!existing) {
-    const port = resolveCoreWriteClientPort();
-    existing = createTargetPublicationBarrier({
-      owner: 'nanohost-transport-owner',
-      ...(port ? { revokeConnectionCommands: (id) => port.revokeConnectionCommands(id) } : {}),
-    });
-    defaultBarriersByOwner.set(storageOrOwner, existing);
-  }
-  return existing;
+  return defaultBarriersByOwner.get(storageOrOwner);
 }
 
 export interface NanoHostReleaseRefusal {
@@ -628,7 +628,7 @@ function publicationStageForTransition(
 /** Captures a distinct authenticated transport occurrence before submitting its original tuple. */
 export async function transitionAdmittedNanoHostRuntimeTarget(
   storage: AdmittedNanoHostTransportStorage,
-  input: ControlRuntimeTargetInput,
+  rawInput: ControlRuntimeTargetInput,
   options?: {
     readonly occurrenceId?: string;
     readonly closeIdentity?: ExactCloseIdentity;
@@ -636,8 +636,16 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
   }
 ): Promise<StorageResult<'nanohost' | 'control-kernel', ControlRuntimeTargetResult>> {
   const { owner, kernel } = storage;
+  // B-P3: Freeze plain transition input and close identity synchronously at entry before any await.
+  const input = freezePlainEntryValue(rawInput);
+  const frozenCloseIdentity =
+    options?.closeIdentity !== undefined ? freezePlainEntryValue(options.closeIdentity) : undefined;
+  const signal = options?.signal;
   const publicationBarrier = resolveTargetPublicationBarrier(storage);
-  const occurrenceId = options?.occurrenceId ?? randomUUID();
+  const occurrenceId =
+    options?.occurrenceId !== undefined
+      ? freezePlainEntryValue(options.occurrenceId)
+      : randomUUID();
   const stage = publicationStageForTransition(input);
   const targetId = 'targetId' in input ? input.targetId : undefined;
   // W7: Wait for any prior in-flight publication on this target before starting a successor transition.
@@ -645,7 +653,7 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
     const waited = await publicationBarrier.awaitPublished(
       targetId,
       deadlineFromTimeoutMs(DEFAULT_PUBLICATION_BARRIER_WAIT_MS),
-      options?.signal
+      signal
     );
     if (waited.state !== 'published') {
       if (input.kind === 'close') throw new ControlStoreWorkerError('unavailable', 'not-committed');
@@ -670,7 +678,7 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
     if (token && publicationBarrier) {
       if (result.state === 'ready') {
         const publishedGeneration =
-          result.value?.connectionGeneration ?? options?.closeIdentity?.closedGeneration ?? 0;
+          result.value?.connectionGeneration ?? frozenCloseIdentity?.closedGeneration ?? 0;
         publicationBarrier.completePublication(token, publishedGeneration);
       } else {
         publicationBarrier.markPublicationLost(token, `transition_unavailable:${result.reason}`);

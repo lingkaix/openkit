@@ -1,5 +1,5 @@
+import { addAbortListener } from 'node:events';
 import { join } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import { canonicalJsonText, isEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
@@ -22,6 +22,7 @@ import {
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
   freezeCoreWriteCommand,
+  freezePlainEntryValue,
   projectFrozenCommandPayloadCopy,
 } from '../storage/core-write-command.js';
 import type { CoreWriteOriginalKey } from '../storage/core-write-original-key.js';
@@ -39,12 +40,8 @@ import {
   doesRetainedExactStopCoverSandboxRequest,
   type HostExternalDesiredWant,
   NanoHostDesiredObjectsRefusal,
-  readNanoHostDesiredObject,
-  readNanoHostDesiredSet,
-  readNanoHostObjectBlob,
   type StoredHostDesiredSyncCoordinates,
   type StoredNanoHostDesiredObject,
-  validateHostObjectSyncEnvelope,
 } from '../storage/nanohost-desired-objects-native.js';
 import {
   type AdmittedNanoHostTransportStorage,
@@ -254,6 +251,7 @@ export interface HostImageAdmitRequest {
   readonly imageExecution?: HostImageExecutionContext | undefined;
   /** Optional live authority recheck before durable object admission. */
   readonly authorize?: (() => void | Promise<void>) | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** Synchronous wait request for an already-admitted image object (never withdraws on wait failure). */
@@ -284,6 +282,7 @@ export interface HostSandboxAdmitRequest {
   /** When true, commits the Core Sandbox allocation decision and desired Run in one core.sqlite transaction. */
   readonly commitAllocationDecision?: boolean | undefined;
   readonly authorize?: (() => void | Promise<void>) | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** Explicit non-blocking withdrawal request (`want = absent`) for a Sandbox incarnation object. */
@@ -300,6 +299,7 @@ export interface HostSandboxWithdrawRequest {
   readonly deleteRequestId?: string | undefined;
   readonly operationLabel?: string | undefined;
   readonly authorize?: (() => void | Promise<void>) | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** Request to start one standing Sandbox incarnation object (admit + await Create). */
@@ -460,6 +460,8 @@ export interface CreateNanoHostObjectExchangeInput {
     readonly imageReference: string;
     readonly imageExecution: HostImageExecutionContext;
     readonly settlementMeta: HostImageSettlementMeta;
+    readonly signal?: AbortSignal | undefined;
+    readonly deadline?: AbsoluteMonotonicDeadline | undefined;
   }) => Promise<{
     readonly originalExecutionRef: DurableExecutionStepRefMeta;
     readonly desiredCommitted?: boolean | undefined;
@@ -470,7 +472,7 @@ export interface CreateNanoHostObjectExchangeInput {
     requestId: string,
     meta: HostImageSettlementMeta
   ) => Promise<{ readonly digest: string } | null>;
-  /** Durably settles a prepared image outcome (Core journal when not already settled in-tx + Native S8 handoff). */
+  /** Durably settles a prepared image outcome (Native S8 handoff strictly after Core commit). */
   readonly settlePreparedImage: (input: {
     readonly objectId: string;
     readonly meta: HostImageSettlementMeta;
@@ -479,8 +481,10 @@ export interface CreateNanoHostObjectExchangeInput {
       | { readonly kind: 'failure'; readonly failureCode: 'effect_failed' };
     readonly readiness: NanoHostExchangeReadiness;
     readonly originalExecutionRef?: DurableExecutionStepRefMeta | undefined;
-    /** True when C2b already committed the Core `image-result` inside `apply-sync` (S3/S8). */
+    /** True when Core `image-result` already committed inside `apply-sync` (S3/S8). */
     readonly coreSettled?: boolean | undefined;
+    /** Exact Core acquisition decision digest emitted by committed `apply-sync` handoff (B-P5 / D30). */
+    readonly acquisitionDecisionDigest?: string | undefined;
   }) => Promise<void>;
   /** Shared S4 validator for prepared image admission (matching `settlePreparedImage` receiver checks). */
   readonly validatePreparedImage?: (
@@ -520,7 +524,9 @@ export interface CreateNanoHostObjectExchangeInput {
     readonly spec: HostStorageObjectSpec;
     readonly retirementInspection?: RetirementInspectionIntent | undefined;
     readonly volumeTarget?: HostStorageVolumeTarget | undefined;
-  }) => { readonly writerHold?: DurableStorageWriterHoldSnapshot | undefined };
+  }) =>
+    | { readonly writerHold?: DurableStorageWriterHoldSnapshot | undefined }
+    | Promise<{ readonly writerHold?: DurableStorageWriterHoldSnapshot | undefined }>;
   /** Durably resolves a captured storage writer hold from durable `settlementMeta.writerHold` (R4). */
   readonly resolveStorageWriterHold?: (input: {
     readonly readiness: NanoHostExchangeReadiness;
@@ -717,8 +723,88 @@ export function createNanoHostObjectExchange(
 ): NanoHostObjectExchange {
   const now = deps.now ?? (() => new Date().toISOString());
   const consumers = new Map<HostDesiredObject['kind'], HostObjectStatusConsumer[]>();
-  /** Notification-only wakeups; never a source of truth (waiters always read SQLite first, R4). */
-  const waiters = new Map<string, Set<() => void>>();
+  /** Committed projection cache updated exclusively from committed worker replies and off-Main reader snapshots (B-P5 / D30). */
+  const committedRecordsByTarget = new Map<string, Map<string, StoredNanoHostDesiredObject>>();
+  const committedRevisionByTarget = new Map<string, number>();
+  const committedObjectsByTarget = new Map<string, readonly HostDesiredObject[]>();
+  /** Waiters receive committed worker records directly with zero Main-thread SQLite reads (B-P5 / D30). */
+  const waiters = new Map<string, Set<(record: StoredNanoHostDesiredObject) => void>>();
+
+  function committedStatusOf(
+    record: StoredNanoHostDesiredObject | null | undefined
+  ): HostObjectStatus | null {
+    return record?.lastStatus ?? null;
+  }
+
+  function cacheCommittedRecord(record: StoredNanoHostDesiredObject): void {
+    let byId = committedRecordsByTarget.get(record.targetId);
+    if (!byId) {
+      byId = new Map();
+      committedRecordsByTarget.set(record.targetId, byId);
+    }
+    byId.set(record.objectId, record);
+    const prevRev = committedRevisionByTarget.get(record.targetId) ?? 0;
+    if (record.desiredRevision > prevRev) {
+      committedRevisionByTarget.set(record.targetId, record.desiredRevision);
+    }
+  }
+
+  function cacheCommittedSet(
+    targetId: string,
+    revision: number,
+    objects: readonly HostDesiredObject[],
+    records: readonly StoredNanoHostDesiredObject[]
+  ): void {
+    let byId = committedRecordsByTarget.get(targetId);
+    if (!byId) {
+      byId = new Map();
+      committedRecordsByTarget.set(targetId, byId);
+    }
+    for (const record of records) {
+      byId.set(record.objectId, record);
+    }
+    committedRevisionByTarget.set(targetId, revision);
+    committedObjectsByTarget.set(targetId, objects);
+  }
+
+  function cacheMutationResult(result: ControlNanoHostDesiredObjectsResult): void {
+    switch (result.kind) {
+      case 'upsert':
+      case 'admit-sandbox-allocation':
+        cacheCommittedRecord(result.record);
+        committedRevisionByTarget.set(result.record.targetId, result.revision);
+        break;
+      case 'advance-want':
+        if (result.record) {
+          cacheCommittedRecord(result.record);
+          committedRevisionByTarget.set(result.record.targetId, result.revision);
+        }
+        break;
+      case 'complete-handoff':
+        cacheCommittedRecord(result.record);
+        committedRevisionByTarget.set(result.record.targetId, result.revision);
+        if (result.objects) {
+          committedObjectsByTarget.set(result.record.targetId, result.objects);
+        }
+        break;
+      case 'apply-sync':
+        if (result.records.length > 0) {
+          cacheCommittedSet(
+            result.records[0]!.targetId,
+            result.revision,
+            result.objects,
+            result.records
+          );
+        }
+        for (const update of result.observedUpdates) {
+          cacheCommittedRecord(update.record);
+          committedRevisionByTarget.set(update.record.targetId, result.revision);
+        }
+        break;
+      case 'withdraw-core-sandbox-allocation':
+        break;
+    }
+  }
   /**
    * Ephemeral live-only byte/secret providers for active `transfer` objects (R6).
    * Secrets (`runtime-credential`, `providerBinding`, `checkValues`) NEVER enter SQLite specs or blobs;
@@ -748,17 +834,14 @@ export function createNanoHostObjectExchange(
   function buildHostTenureBinding(
     readiness: NanoHostExchangeReadiness | null | undefined
   ): HostTenureBinding | null {
-    if (!readiness) return null;
-    const connectionId =
-      readiness.connectionId ??
-      `${readiness.targetId}:${readiness.physicalEpoch}:${readiness.connectionGeneration}`;
+    if (!readiness || !readiness.connectionId) return null;
     return {
       targetId: readiness.targetId,
       deploymentId: readiness.deploymentId,
       identityId: readiness.identityId,
       physicalEpoch: readiness.physicalEpoch,
       connectionGeneration: readiness.connectionGeneration,
-      connectionId,
+      connectionId: readiness.connectionId,
       receiptStoreId: readiness.receiptStoreId,
     };
   }
@@ -811,10 +894,11 @@ export function createNanoHostObjectExchange(
     }
   }
 
-  function wakeWaiters(targetId: string, objectId: string): void {
-    const callbacks = waiters.get(waiterKey(targetId, objectId));
+  function notifyWaiters(targetId: string, record: StoredNanoHostDesiredObject): void {
+    cacheCommittedRecord(record);
+    const callbacks = waiters.get(waiterKey(targetId, record.objectId));
     if (!callbacks) return;
-    for (const wake of [...callbacks]) wake();
+    for (const notify of [...callbacks]) notify(record);
   }
 
   function requireCoreDb(): CoreDb {
@@ -1002,7 +1086,9 @@ export function createNanoHostObjectExchange(
               'Host desired-object mutation returned no result.'
             );
           }
-          return ControlNanoHostDesiredObjectsResultSchema.parse(JSON.parse(rawValue));
+          const parsed = ControlNanoHostDesiredObjectsResultSchema.parse(JSON.parse(rawValue));
+          cacheMutationResult(parsed);
+          return parsed;
         }
         if (submitted.outcome.outcomeClass === 'temporary') {
           lastTemporaryOutcome = submitted.outcome;
@@ -1063,7 +1149,9 @@ export function createNanoHostObjectExchange(
         'Host desired-object mutation returned no result.'
       );
     }
-    return ControlNanoHostDesiredObjectsResultSchema.parse(JSON.parse(raw));
+    const parsed = ControlNanoHostDesiredObjectsResultSchema.parse(JSON.parse(raw));
+    cacheMutationResult(parsed);
+    return parsed;
   }
 
   function translateRefusal(error: unknown): never {
@@ -1088,9 +1176,7 @@ export function createNanoHostObjectExchange(
     targetId: string,
     objectId: string
   ): StoredNanoHostDesiredObject | null {
-    const coreDb = deps.readCoreDb();
-    if (!coreDb) return null;
-    return readNanoHostDesiredObject(coreDb.sqlite, targetId, objectId);
+    return committedRecordsByTarget.get(targetId)?.get(objectId) ?? null;
   }
 
   async function readDesiredObjectAsync(
@@ -1112,7 +1198,10 @@ export function createNanoHostObjectExchange(
         signal
       );
       if (observed.state === 'proved-absent') return null;
-      if (observed.state === 'value') return observed.value;
+      if (observed.state === 'value') {
+        if (observed.value) cacheCommittedRecord(observed.value);
+        return observed.value;
+      }
       throw new NanoHostObjectExchangeError(
         503,
         'nanohost_object_storage_unavailable',
@@ -1122,13 +1211,66 @@ export function createNanoHostObjectExchange(
     return readDesiredObject(targetId, objectId);
   }
 
+  async function readObjectBlobAsync(
+    digest: string,
+    signal?: AbortSignal
+  ): Promise<{
+    readonly digest: string;
+    readonly byteLength: number;
+    readonly body: Buffer;
+  } | null> {
+    const v2 = deps.readNativeStorage()?.v2;
+    if (!v2) {
+      throw new NanoHostObjectExchangeError(
+        503,
+        'nanohost_object_storage_unavailable',
+        'Off-Main Core blob reader is unavailable.'
+      );
+    }
+    const observed = await v2.client.reader.readSnapshot(
+      {
+        commandClass: 'read',
+        databaseKey: v2.coreOpening.databaseKey,
+        expectedOpeningGeneration: v2.coreOpening.openingGeneration as never,
+        queryName: 'nanohost.object-blob',
+        params: { digest },
+        deadline: deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS),
+      },
+      signal
+    );
+    if (observed.state === 'proved-absent') return null;
+    if (observed.state === 'value') return observed.value;
+    throw new NanoHostObjectExchangeError(
+      503,
+      'nanohost_object_storage_unavailable',
+      `Core object-blob snapshot unavailable (${observed.state}).`
+    );
+  }
+
   function readDesiredSet(targetId: string): {
     readonly revision: number;
     readonly objects: readonly HostDesiredObject[];
   } {
-    const coreDb = requireCoreDb();
-    const result = readNanoHostDesiredSet(coreDb.sqlite, targetId);
-    return { revision: result.revision, objects: result.objects };
+    const revision = committedRevisionByTarget.get(targetId) ?? 0;
+    const objects = committedObjectsByTarget.get(targetId);
+    if (objects) {
+      return { revision, objects };
+    }
+    const records = committedRecordsByTarget.get(targetId);
+    if (!records) {
+      return { revision, objects: [] };
+    }
+    const derived: HostDesiredObject[] = [];
+    for (const record of records.values()) {
+      if (record.forgottenAt !== null) continue;
+      derived.push({
+        id: record.objectId,
+        kind: record.kind,
+        want: record.want,
+        spec: record.spec,
+      } as HostDesiredObject);
+    }
+    return { revision, objects: derived };
   }
 
   async function readDesiredSetAsync(
@@ -1157,6 +1299,12 @@ export function createNanoHostObjectExchange(
         return { revision: 0, objects: [], records: [], lastSync: null };
       }
       if (observed.state === 'value') {
+        cacheCommittedSet(
+          targetId,
+          observed.value.revision,
+          observed.value.objects,
+          observed.value.records
+        );
         return {
           revision: observed.value.revision,
           objects: observed.value.objects,
@@ -1170,13 +1318,13 @@ export function createNanoHostObjectExchange(
         `Core desired-set snapshot unavailable (${observed.state}).`
       );
     }
-    const coreDb = requireCoreDb();
-    const result = readNanoHostDesiredSet(coreDb.sqlite, targetId);
+    const cached = readDesiredSet(targetId);
+    const records = [...(committedRecordsByTarget.get(targetId)?.values() ?? [])];
     return {
-      revision: result.revision,
-      objects: result.objects,
-      records: result.records,
-      lastSync: result.lastSync,
+      revision: cached.revision,
+      objects: cached.objects,
+      records,
+      lastSync: null,
     };
   }
 
@@ -1266,38 +1414,9 @@ export function createNanoHostObjectExchange(
       : (writeOptions?.readiness ?? entry?.readiness ?? null);
     let normalizedPatch: Record<string, unknown> | null | undefined = settlementMetaPatch;
     if (settlementMetaPatch && typeof settlementMetaPatch === 'object') {
-      const existing = readDesiredObject(targetId, objectId);
-      const existingMeta = existing?.settlementMeta ?? null;
-      const immutableKeys = [
-        'originalExecutionRef',
-        'operation',
-        'authoredArtifactId',
-        'authoredArtifactVersion',
-        'authoredContentDigest',
-        'inputDigest',
-        'stagedExport',
-        'stagedCollect',
-        'attemptId',
-        'createRequestId',
-        'incarnationId',
-        'deleteRequestId',
-        'sandboxBindingRef',
-      ] as const;
       const cleaned: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(settlementMetaPatch)) {
         if (value === undefined) continue;
-        if (
-          existingMeta &&
-          (immutableKeys as readonly string[]).includes(key) &&
-          existingMeta[key] !== undefined &&
-          !isDeepStrictEqual(existingMeta[key], value)
-        ) {
-          throw new NanoHostObjectExchangeError(
-            409,
-            'nanohost_object_spec_conflict',
-            `Desired object immutable settlement metadata (${key}) cannot be overwritten.`
-          );
-        }
         cleaned[key] = value;
       }
       normalizedPatch = Object.keys(cleaned).length > 0 ? cleaned : undefined;
@@ -1340,9 +1459,10 @@ export function createNanoHostObjectExchange(
     predicate: (status: HostObjectStatus, record: StoredNanoHostDesiredObject) => boolean,
     signal?: AbortSignal
   ): Promise<HostObjectStatus> {
-    const existing = readDesiredObject(targetId, objectId);
-    if (existing?.lastStatus && predicate(existing.lastStatus, existing)) {
-      return existing.lastStatus;
+    const cached = readDesiredObject(targetId, objectId);
+    const cachedStatus = committedStatusOf(cached);
+    if (cached && cachedStatus && predicate(cachedStatus, cached)) {
+      return cachedStatus;
     }
     if (signal?.aborted) {
       throw signal.reason instanceof Error
@@ -1356,16 +1476,21 @@ export function createNanoHostObjectExchange(
         set = new Set();
         waiters.set(key, set);
       }
+      let settled = false;
+      let abortCleanup: Disposable | undefined;
       const cleanup = () => {
-        set?.delete(onWake);
+        if (settled) return;
+        settled = true;
+        set?.delete(onRecord);
         if (set?.size === 0) waiters.delete(key);
-        signal?.removeEventListener('abort', onAbort);
+        abortCleanup?.[Symbol.dispose]();
       };
-      const onWake = () => {
-        const current = readDesiredObject(targetId, objectId);
-        if (current?.lastStatus && predicate(current.lastStatus, current)) {
+      const onRecord = (record: StoredNanoHostDesiredObject) => {
+        if (settled) return;
+        const observed = committedStatusOf(record);
+        if (observed && predicate(observed, record)) {
           cleanup();
-          resolve(current.lastStatus);
+          resolve(observed);
         }
       };
       const onAbort = () => {
@@ -1376,10 +1501,28 @@ export function createNanoHostObjectExchange(
             : new Error('NanoHost object wait aborted.')
         );
       };
-      set.add(onWake);
-      signal?.addEventListener('abort', onAbort, { once: true });
-      // Recheck after registering in case a Sync committed before listener registration.
-      onWake();
+      set.add(onRecord);
+      if (signal) {
+        abortCleanup = addAbortListener(signal, onAbort);
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+      }
+      const recheck = readDesiredObject(targetId, objectId);
+      if (recheck) {
+        onRecord(recheck);
+      } else {
+        // Cold cache miss (e.g. post-restart recovery): load once off-Main without blocking Main SQLite.
+        void readDesiredObjectAsync(targetId, objectId, signal).then(
+          (loaded) => {
+            if (loaded) onRecord(loaded);
+          },
+          () => {
+            // Keep waiting for live Sync commits if off-Main snapshot read is temporarily unavailable.
+          }
+        );
+      }
     });
   }
 
@@ -1394,43 +1537,15 @@ export function createNanoHostObjectExchange(
 
   // Post-commit kind observers for extension-DB side effects and live stream cleanup.
   // Proof validation, Core receipt settlement, and `want -> forget` discharge already committed
-  // atomically inside `apply-sync`.
+  // atomically inside `apply-sync`; all prepared-image handoffs run from `pendingNativeHandoffs`.
   async function runBuiltinStatusObserver(
     record: StoredNanoHostDesiredObject,
     status: HostObjectStatus,
     readiness: NanoHostExchangeReadiness,
     _observedAt: string,
-    connection: object,
-    context: {
-      readonly wasSettled: boolean;
-      readonly coreSettled: boolean;
-      readonly buildPreSettled?: boolean;
-    }
+    connection: object
   ): Promise<void> {
     if (record.kind === 'image') {
-      if (status.phase === 'succeeded' || status.phase === 'failed') {
-        const meta = parseImageSettlementMeta(record.settlementMeta);
-        if (meta && !context.wasSettled && !context.buildPreSettled) {
-          const outcome =
-            status.phase === 'succeeded'
-              ? {
-                  kind: 'success' as const,
-                  imageDigest: requireSha256Field(status.result.digest, 'image digest'),
-                }
-              : { kind: 'failure' as const, failureCode: 'effect_failed' as const };
-          const originalExecutionRef = parseExecutionStepRefMeta(
-            record.settlementMeta?.originalExecutionRef
-          );
-          await deps.settlePreparedImage({
-            objectId: record.objectId,
-            meta,
-            outcome,
-            readiness,
-            ...(originalExecutionRef ? { originalExecutionRef } : {}),
-            coreSettled: context.coreSettled,
-          });
-        }
-      }
       return;
     }
 
@@ -1576,104 +1691,141 @@ export function createNanoHostObjectExchange(
       readiness.nativeStorage?.v2?.publicationBarrier ??
       readiness.nativeStorage?.publicationBarrier;
 
-    // Class 2 + Class 4 (B01, B07, B13, S4/S7/S8):
-    // - Never read Core `host_desired_objects` synchronously on the serving thread (W6/B13).
-    // - When an incoming Sync carries an image terminal report or requires an external stop-receipt
-    //   receiver, load the active set + lastSync coordinates OFF MAIN via the bounded WAL read worker
-    //   and run the exact shared `validateHostObjectSyncEnvelope` check BEFORE any Native `image.build`
-    //   receipt can be published (B01), while keeping `image.build` pre-settled so an aborted Native
-    //   build receipt leaves Core untouched (S8).
-    // - `image.acquire` NEVER settles Native before Core `apply-sync`: Core settles the step and holds
-    //   `pendingNativeHandoff` (want stays non-forget, settledAt null), Native receipt commits next,
-    //   and `complete-handoff` advances want -> forget atomically (B07).
-    const needsPreflight = inventory.objects.some(
-      (status) =>
-        (status.kind === 'image' && (status.phase === 'succeeded' || status.phase === 'failed')) ||
-        (Boolean(deps.settleSandboxStopReceipt) &&
-          status.kind === 'sandbox' &&
-          status.phase === 'absent' &&
-          status.proof.kind === 'exact_stop')
-    );
-    const preflightById = new Map<string, StoredNanoHostDesiredObject>();
-    if (needsPreflight) {
-      if (tenure && barrier && !barrier.isOriginalConnectionCurrent(tenure)) {
-        throw new NanoHostObjectExchangeError(
-          409,
-          'nanohost_object_session_mismatch',
-          'Host connection tenure was revoked before object exchange preflight.'
-        );
-      }
-      const preflightSet = await readDesiredSetAsync(readiness.targetId).catch((error) =>
-        translateRefusal(error)
+    // B-P5 (D01 / B01 / B07 / D02 / D30): Core `apply-sync` ALWAYS commits first with the
+    // unmodified authenticated inventory (zero pre-Sync SQLite reads, zero pre-Sync Native writes,
+    // zero synthetic inventory rewriting). All cross-store handoffs run strictly from committed
+    // `syncResult.pendingNativeHandoffs` (covering initial commits AND replays).
+    if (tenure && barrier && !barrier.isOriginalConnectionCurrent(tenure)) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_session_mismatch',
+        'Host connection tenure was revoked before object exchange.'
       );
-      try {
-        validateHostObjectSyncEnvelope({
-          currentRevision: preflightSet.revision,
-          lastSync: preflightSet.lastSync,
-          activeObjects: preflightSet.records,
-          inventory,
-          observerReceiptStoreId: readiness.receiptStoreId,
-        });
-      } catch (error) {
-        translateRefusal(error);
-      }
-      for (const record of preflightSet.records) {
-        preflightById.set(record.objectId, record);
-      }
     }
 
-    const acceptedInventoryObjects: HostObjectStatus[] = [];
-    const preSettledBuildImageIds = new Set<string>();
-    let inventoryModified = false;
-    for (const status of inventory.objects) {
-      if (status.kind === 'image' && (status.phase === 'succeeded' || status.phase === 'failed')) {
-        const durable = preflightById.get(status.id) ?? null;
-        const meta =
-          durable?.kind === 'image' ? parseImageSettlementMeta(durable.settlementMeta) : null;
-        const hasValidDigest =
-          status.phase !== 'succeeded' ||
-          (typeof status.result.digest === 'string' &&
-            /^sha256:[0-9a-f]{64}$/.test(status.result.digest));
-        if (
-          durable &&
-          meta &&
-          meta.operation === 'image.build' &&
-          durable.settledAt === null &&
-          hasValidDigest
-        ) {
-          const outcome =
-            status.phase === 'succeeded'
-              ? {
-                  kind: 'success' as const,
-                  imageDigest: requireSha256Field(status.result.digest, 'image digest'),
-                }
-              : { kind: 'failure' as const, failureCode: 'effect_failed' as const };
-          const originalExecutionRef = parseExecutionStepRefMeta(
-            durable.settlementMeta?.originalExecutionRef
-          );
-          await deps.settlePreparedImage({
-            objectId: durable.objectId,
-            meta,
-            outcome,
-            readiness,
-            ...(originalExecutionRef ? { originalExecutionRef } : {}),
-            coreSettled: false,
-          });
-          preSettledBuildImageIds.add(durable.objectId);
-        }
+    const syncResult = await (async () => {
+      const reply = await mutateHostDesiredObjects(
+        coreDb,
+        {
+          kind: 'apply-sync',
+          targetId: readiness.targetId,
+          inventory,
+          observer: {
+            identityId: readiness.identityId,
+            deploymentId: readiness.deploymentId,
+            receiptStoreId: readiness.receiptStoreId,
+          },
+          hasPreparedImageHandoff: Boolean(deps.settlePreparedImage),
+          ...(deps.settleSandboxStopReceipt ? { hasExternalStopReceiptHandoff: true } : {}),
+          observedAt,
+        },
+        { readiness, readinessFrozen: true, deadline: exchangeDeadline }
+      );
+      if (reply.kind !== 'apply-sync') {
+        throw new NanoHostObjectExchangeError(
+          500,
+          'nanohost_object_protocol_fault',
+          'Unexpected desired-object mutation result for apply-sync.'
+        );
       }
-      if (
-        deps.settleSandboxStopReceipt &&
-        status.kind === 'sandbox' &&
-        status.phase === 'absent' &&
-        status.proof.kind === 'exact_stop'
+      return reply;
+    })().catch((error) => translateRefusal(error));
+
+    let finalRevision = syncResult.revision;
+    let finalObjects = syncResult.objects;
+    const recordById = new Map<string, StoredNanoHostDesiredObject>();
+    for (const record of syncResult.records) {
+      recordById.set(record.objectId, record);
+    }
+    for (const update of syncResult.observedUpdates) {
+      recordById.set(update.record.objectId, update.record);
+    }
+    const notifiedRecordsById = new Map<string, StoredNanoHostDesiredObject>();
+    for (const update of syncResult.observedUpdates) {
+      await runBuiltinStatusObserver(
+        update.record,
+        update.status,
+        readiness,
+        observedAt,
+        physicalConnection
+      );
+      notifiedRecordsById.set(update.record.objectId, update.record);
+    }
+
+    // B-P5: Execute ALL committed pendingNativeHandoffs (both initial and replayed after failure).
+    for (const handoff of syncResult.pendingNativeHandoffs ?? []) {
+      const record =
+        recordById.get(handoff.objectId) ?? readDesiredObject(readiness.targetId, handoff.objectId);
+      if (!record) continue;
+      if (handoff.handoffKind === 'image-prepared' && record.kind === 'image') {
+        const meta = parseImageSettlementMeta(record.settlementMeta);
+        if (!meta) continue;
+        const outcome =
+          handoff.resultDigest === 'failure:effect_failed'
+            ? { kind: 'failure' as const, failureCode: 'effect_failed' as const }
+            : {
+                kind: 'success' as const,
+                imageDigest: requireSha256Field(handoff.resultDigest, 'image digest'),
+              };
+        const originalExecutionRef = parseExecutionStepRefMeta(
+          record.settlementMeta?.originalExecutionRef
+        );
+        await deps.settlePreparedImage({
+          objectId: record.objectId,
+          meta,
+          outcome,
+          readiness,
+          ...(originalExecutionRef ? { originalExecutionRef } : {}),
+          coreSettled: true,
+          ...(handoff.acquisitionDecisionDigest !== undefined
+            ? { acquisitionDecisionDigest: handoff.acquisitionDecisionDigest }
+            : {}),
+        });
+        const completed = await mutateHostDesiredObjects(
+          coreDb,
+          {
+            kind: 'complete-handoff',
+            targetId: readiness.targetId,
+            objectId: handoff.objectId,
+            handoffKind: 'image-prepared',
+            originalKey: handoff.originalKey,
+            resultDigest: handoff.resultDigest,
+            observedAt,
+          },
+          {
+            readiness,
+            readinessFrozen: true,
+            deadline: exchangeDeadline,
+            originalKey: {
+              kind: 'host-desired-object',
+              scope: readiness.targetId,
+              key: `complete-handoff:${handoff.objectId}:image-prepared`,
+            },
+          }
+        ).catch((error) => translateRefusal(error));
+        if (completed.kind === 'complete-handoff') {
+          finalRevision = completed.revision;
+          if (completed.objects) {
+            finalObjects = completed.objects;
+          }
+          recordById.set(completed.record.objectId, completed.record);
+          notifiedRecordsById.set(completed.record.objectId, completed.record);
+        }
+      } else if (
+        handoff.handoffKind === 'sandbox-runtime' &&
+        record.kind === 'sandbox' &&
+        deps.settleSandboxStopReceipt
       ) {
-        const durable = preflightById.get(status.id) ?? null;
-        const parsedSpec =
-          durable?.kind === 'sandbox' ? HostSandboxObjectSpecSchema.safeParse(durable.spec) : null;
-        if (durable && parsedSpec?.success) {
+        const parsedSpec = HostSandboxObjectSpecSchema.safeParse(record.spec);
+        const status = committedStatusOf(record);
+        if (
+          parsedSpec.success &&
+          status?.kind === 'sandbox' &&
+          status.phase === 'absent' &&
+          status.proof.kind === 'exact_stop'
+        ) {
           const idleDeleteReceiptRequired =
-            durable.settlementMeta?.idleDeleteReceiptRequired === true ? true : undefined;
+            record.settlementMeta?.idleDeleteReceiptRequired === true ? true : undefined;
           const hasWriterObservation =
             status.proof.writerObservation &&
             Object.keys(status.proof.writerObservation).length > 0;
@@ -1695,101 +1847,47 @@ export function createNanoHostObjectExchange(
                 : {}),
             },
           });
-          if (!accepted) {
-            // S4/S7: Refused receipt leaves obligation open (`want: absent`, never forgets) and does not fail the exchange or block H1 renewal.
-            inventoryModified = true;
-            const nowMs = Date.now();
-            acceptedInventoryObjects.push({
-              id: status.id,
-              kind: 'sandbox',
-              phase: 'releasing',
-              attempt: 1,
-              step: 'receipt_refused',
-              startedAtMs: nowMs,
-              deadlineMs: nowMs + 60_000,
-            });
-            continue;
+          if (accepted) {
+            const completed = await mutateHostDesiredObjects(
+              coreDb,
+              {
+                kind: 'complete-handoff',
+                targetId: readiness.targetId,
+                objectId: handoff.objectId,
+                handoffKind: 'sandbox-runtime',
+                originalKey: handoff.originalKey,
+                resultDigest: handoff.resultDigest,
+                observedAt,
+              },
+              {
+                readiness,
+                readinessFrozen: true,
+                deadline: exchangeDeadline,
+                originalKey: {
+                  kind: 'host-desired-object',
+                  scope: readiness.targetId,
+                  key: `complete-handoff:${handoff.objectId}:sandbox-runtime`,
+                },
+              }
+            ).catch((error) => translateRefusal(error));
+            if (completed.kind === 'complete-handoff') {
+              finalRevision = completed.revision;
+              if (completed.objects) {
+                finalObjects = completed.objects;
+              }
+              recordById.set(completed.record.objectId, completed.record);
+              notifiedRecordsById.set(completed.record.objectId, completed.record);
+            }
           }
         }
       }
-      acceptedInventoryObjects.push(status);
     }
 
-    const effectiveInventory: HostObjectInventory = inventoryModified
-      ? { ...inventory, objects: acceptedInventoryObjects }
-      : inventory;
-
-    const syncResult = await (async () => {
-      const reply = await mutateHostDesiredObjects(
-        coreDb,
-        {
-          kind: 'apply-sync',
-          targetId: readiness.targetId,
-          inventory: effectiveInventory,
-          observer: {
-            identityId: readiness.identityId,
-            deploymentId: readiness.deploymentId,
-            receiptStoreId: readiness.receiptStoreId,
-          },
-          hasPreparedImageHandoff: Boolean(deps.settlePreparedImage),
-          observedAt,
-        },
-        { readiness, readinessFrozen: true, deadline: exchangeDeadline }
-      );
-      if (reply.kind !== 'apply-sync') {
-        throw new NanoHostObjectExchangeError(
-          500,
-          'nanohost_object_protocol_fault',
-          'Unexpected desired-object mutation result for apply-sync.'
-        );
-      }
-      return reply;
-    })().catch((error) => translateRefusal(error));
-
-    let finalRevision = syncResult.revision;
-    let finalObjects = syncResult.objects;
-    const coreSettledIds = new Set(syncResult.coreSettledObjectIds);
-    const pendingHandoffById = new Map(
-      (syncResult.pendingNativeHandoffs ?? []).map((handoff) => [handoff.objectId, handoff])
-    );
     for (const update of syncResult.observedUpdates) {
-      await runBuiltinStatusObserver(
-        update.record,
-        update.status,
-        readiness,
-        observedAt,
-        physicalConnection,
-        {
-          wasSettled: update.wasSettled,
-          coreSettled: coreSettledIds.has(update.record.objectId),
-          buildPreSettled: preSettledBuildImageIds.has(update.record.objectId),
-        }
-      );
-      const pendingImageHandoff = pendingHandoffById.get(update.record.objectId);
-      if (pendingImageHandoff && pendingImageHandoff.handoffKind === 'image-prepared') {
-        const completed = await mutateHostDesiredObjects(
-          coreDb,
-          {
-            kind: 'complete-handoff',
-            targetId: readiness.targetId,
-            objectId: pendingImageHandoff.objectId,
-            handoffKind: 'image-prepared',
-            originalKey: pendingImageHandoff.originalKey,
-            resultDigest: pendingImageHandoff.resultDigest,
-            observedAt,
-          },
-          { readiness, readinessFrozen: true, deadline: exchangeDeadline }
-        ).catch((error) => translateRefusal(error));
-        if (completed.kind === 'complete-handoff') {
-          finalRevision = completed.revision;
-          if (completed.objects) {
-            finalObjects = completed.objects;
-          }
-        }
-      }
-      const kindConsumers = consumers.get(update.record.kind) ?? [];
+      const latestRecord = recordById.get(update.record.objectId) ?? update.record;
+      const kindConsumers = consumers.get(latestRecord.kind) ?? [];
       for (const consumer of kindConsumers) {
-        await consumer(update.record, update.status, readiness, observedAt, physicalConnection);
+        await consumer(latestRecord, update.status, readiness, observedAt, physicalConnection);
       }
     }
 
@@ -1807,8 +1905,8 @@ export function createNanoHostObjectExchange(
       deps.onHealthySync(readiness, observedAt);
     }
 
-    for (const update of syncResult.observedUpdates) {
-      wakeWaiters(readiness.targetId, update.record.objectId);
+    for (const record of notifiedRecordsById.values()) {
+      notifyWaiters(readiness.targetId, record);
     }
 
     // S1: Build desired set strictly from the committed `apply-sync` / `complete-handoff` result.
@@ -1868,7 +1966,7 @@ export function createNanoHostObjectExchange(
         'Build input request requires objectId and dockerfileDigest.'
       );
     }
-    const durable = readDesiredObject(readiness.targetId, objectId);
+    const durable = await readDesiredObjectAsync(readiness.targetId, objectId, request.signal);
     if (
       !durable ||
       durable.kind !== 'image' ||
@@ -1883,8 +1981,7 @@ export function createNanoHostObjectExchange(
         'Build input is unavailable for this image object.'
       );
     }
-    const coreDb = requireCoreDb();
-    const durableBlob = readNanoHostObjectBlob(coreDb.sqlite, dockerfileDigest);
+    const durableBlob = await readObjectBlobAsync(dockerfileDigest, request.signal);
     if (
       !durableBlob ||
       durableBlob.digest !== dockerfileDigest ||
@@ -1954,7 +2051,7 @@ export function createNanoHostObjectExchange(
         'Transfer import bytes request requires a valid objectId.'
       );
     }
-    const durable = readDesiredObject(readiness.targetId, objectId);
+    const durable = await readDesiredObjectAsync(readiness.targetId, objectId, request.signal);
     const parsedSpec =
       durable?.kind === 'transfer' ? HostTransferObjectSpecSchema.safeParse(durable.spec) : null;
     if (
@@ -2025,7 +2122,7 @@ export function createNanoHostObjectExchange(
         'Transfer export upload requires x-openkit-object-id.'
       );
     }
-    const durable = readDesiredObject(readiness.targetId, objectId);
+    const durable = await readDesiredObjectAsync(readiness.targetId, objectId, request.signal);
     const parsedSpec =
       durable?.kind === 'transfer' ? HostTransferObjectSpecSchema.safeParse(durable.spec) : null;
     if (
@@ -2042,21 +2139,34 @@ export function createNanoHostObjectExchange(
       );
     }
     const spec = parsedSpec.data;
+    const exportTenure = buildHostTenureBinding(readiness);
+    const exportBarrier =
+      readiness.nativeStorage?.v2?.publicationBarrier ??
+      readiness.nativeStorage?.publicationBarrier;
     const assertCurrent = () => {
       const current = deps.requireExchangeReadiness(physicalConnection);
-      if (current.physicalEpoch !== readiness.physicalEpoch) {
+      if (
+        current.physicalEpoch !== readiness.physicalEpoch ||
+        current.connectionGeneration !== readiness.connectionGeneration ||
+        (readiness.connectionId !== undefined && current.connectionId !== readiness.connectionId) ||
+        (exportTenure && exportBarrier && !exportBarrier.isOriginalConnectionCurrent(exportTenure))
+      ) {
         throw new NanoHostObjectExchangeError(
           409,
           'nanohost_object_session_mismatch',
-          'Host physical Epoch changed during transfer export upload.'
+          'Host physical Epoch or connection changed during transfer export upload.'
         );
       }
     };
     const staged = await stageExport(spec, objectId, request, assertCurrent);
     assertCurrent();
-    await advanceDesiredWant(readiness.targetId, objectId, 'run', {
-      stagedExport: staged,
-    });
+    await advanceDesiredWant(
+      readiness.targetId,
+      objectId,
+      'run',
+      { stagedExport: staged },
+      { readiness, readinessFrozen: true }
+    );
   }
 
   async function fetchTransferCollectChecks(
@@ -2087,7 +2197,7 @@ export function createNanoHostObjectExchange(
         'Transfer collect checks request requires a valid objectId.'
       );
     }
-    const durable = readDesiredObject(readiness.targetId, objectId);
+    const durable = await readDesiredObjectAsync(readiness.targetId, objectId, request.signal);
     const parsedSpec =
       durable?.kind === 'transfer' ? HostTransferObjectSpecSchema.safeParse(durable.spec) : null;
     if (
@@ -2140,7 +2250,7 @@ export function createNanoHostObjectExchange(
         'Transfer collect candidate upload requires x-openkit-object-id.'
       );
     }
-    const durable = readDesiredObject(readiness.targetId, objectId);
+    const durable = await readDesiredObjectAsync(readiness.targetId, objectId, request.signal);
     const parsedSpec =
       durable?.kind === 'transfer' ? HostTransferObjectSpecSchema.safeParse(durable.spec) : null;
     if (
@@ -2158,21 +2268,36 @@ export function createNanoHostObjectExchange(
       );
     }
     const spec = parsedSpec.data;
+    const collectTenure = buildHostTenureBinding(readiness);
+    const collectBarrier =
+      readiness.nativeStorage?.v2?.publicationBarrier ??
+      readiness.nativeStorage?.publicationBarrier;
     const assertCurrent = () => {
       const current = deps.requireExchangeReadiness(physicalConnection);
-      if (current.physicalEpoch !== readiness.physicalEpoch) {
+      if (
+        current.physicalEpoch !== readiness.physicalEpoch ||
+        current.connectionGeneration !== readiness.connectionGeneration ||
+        (readiness.connectionId !== undefined && current.connectionId !== readiness.connectionId) ||
+        (collectTenure &&
+          collectBarrier &&
+          !collectBarrier.isOriginalConnectionCurrent(collectTenure))
+      ) {
         throw new NanoHostObjectExchangeError(
           409,
           'nanohost_object_session_mismatch',
-          'Host physical Epoch changed during transfer collect candidate upload.'
+          'Host physical Epoch or connection changed during transfer collect candidate upload.'
         );
       }
     };
     const staged = await stageCandidate(spec, objectId, request, assertCurrent);
     assertCurrent();
-    await advanceDesiredWant(readiness.targetId, objectId, 'run', {
-      stagedCollect: staged,
-    });
+    await advanceDesiredWant(
+      readiness.targetId,
+      objectId,
+      'run',
+      { stagedCollect: staged },
+      { readiness, readinessFrozen: true }
+    );
   }
 
   async function admitImageObject(
@@ -2225,9 +2350,10 @@ export function createNanoHostObjectExchange(
         ? Object.freeze({
             actor: owned.imageExecutionIdentity.actor,
             workId: owned.imageExecutionIdentity.workId,
-            authorize: rawRequest.imageExecution.authorize,
+            authorize: rawRequest.imageExecution.authorize.bind(rawRequest.imageExecution),
           })
         : undefined;
+    const signal = rawRequest.signal;
     const request: HostImageAdmitRequest = {
       objectId: owned.objectId,
       ...(owned.targetId !== undefined ? { targetId: owned.targetId } : {}),
@@ -2239,8 +2365,9 @@ export function createNanoHostObjectExchange(
       ...(owned.settlementMeta !== undefined ? { settlementMeta: owned.settlementMeta } : {}),
       ...(frozenExecution !== undefined ? { imageExecution: frozenExecution } : {}),
       ...(rawRequest.authorize !== undefined ? { authorize: rawRequest.authorize } : {}),
+      ...(signal !== undefined ? { signal } : {}),
     };
-    const entry = freezeExchangeEntry({ explicitTargetId: request.targetId });
+    const entry = freezeExchangeEntry({ explicitTargetId: request.targetId, signal });
 
     // S4: Validate before any DB lookup/write so invalid request IDs or settlement metadata are refused at admission.
     validateDesiredObjectAdmission({
@@ -2253,16 +2380,19 @@ export function createNanoHostObjectExchange(
       settlementMeta: request.settlementMeta ? { ...request.settlementMeta } : null,
       validatePreparedImage: deps.validatePreparedImage,
     });
+    assertFrozenEntryActive(entry, request.operation, request.objectId);
     if (request.settlementMeta) {
       const known = await deps.readSettledPreparedImage(request.objectId, request.settlementMeta);
       if (known) {
         const targetId = entry.targetId ?? resolveTargetId(request.targetId) ?? '';
-        const existing = targetId ? readDesiredObject(targetId, request.objectId) : null;
+        const existing = targetId
+          ? await readDesiredObjectAsync(targetId, request.objectId, entry.signal)
+          : null;
         return {
           targetId,
           objectId: request.objectId,
           revision: existing?.desiredRevision ?? 0,
-          status: existing?.lastStatus ?? null,
+          status: committedStatusOf(existing),
           alreadySettled: { digest: known.digest },
         };
       }
@@ -2334,6 +2464,8 @@ export function createNanoHostObjectExchange(
         imageReference: request.spec.imageReference,
         imageExecution: request.imageExecution,
         settlementMeta: request.settlementMeta,
+        signal: entry.signal,
+        deadline: entry.deadline,
       });
     }
     const metaPayload: Record<string, unknown> | null =
@@ -2348,7 +2480,7 @@ export function createNanoHostObjectExchange(
       // `host_desired_objects` atomically in one `core.sqlite` transaction; never perform a
       // second repair upsert if the committed desired row is missing (W1-U2 A3).
       if (journal?.desiredCommitted) {
-        const committed = readDesiredObject(targetId, request.objectId);
+        const committed = await readDesiredObjectAsync(targetId, request.objectId, entry.signal);
         if (!committed) {
           throw new NanoHostObjectExchangeError(
             500,
@@ -2360,7 +2492,7 @@ export function createNanoHostObjectExchange(
           targetId,
           objectId: request.objectId,
           revision: committed.desiredRevision,
-          status: committed.lastStatus ?? null,
+          status: committedStatusOf(committed),
         };
       }
       const revision = await upsertDesiredObject(
@@ -2373,11 +2505,12 @@ export function createNanoHostObjectExchange(
         },
         metaPayload,
         buildBlob,
-        readiness?.physicalEpoch ?? null,
+        undefined,
         {
           readiness: entry.readiness,
           readinessFrozen: true,
           deadline: entry.deadline,
+          signal: entry.signal,
         }
       );
       const record = readDesiredObject(targetId, request.objectId);
@@ -2385,7 +2518,7 @@ export function createNanoHostObjectExchange(
         targetId,
         objectId: request.objectId,
         revision,
-        status: record?.lastStatus ?? null,
+        status: committedStatusOf(record),
       };
     } catch (error) {
       if (error instanceof NanoHostObjectExchangeError && error.status === 503) {
@@ -2432,8 +2565,15 @@ export function createNanoHostObjectExchange(
       targetId,
       request.objectId,
       (observed, record) => {
-        if (observed.phase === 'succeeded' || observed.phase === 'failed') {
-          return request.requireDurableSettlement ? record.settledAt !== null : true;
+        if (observed.phase === 'succeeded') {
+          return request.requireDurableSettlement
+            ? record.settledAt !== null && record.settlementMeta?.pendingNativeHandoff === undefined
+            : true;
+        }
+        if (observed.phase === 'failed') {
+          return request.requireDurableSettlement
+            ? record.settledAt !== null && record.settlementMeta?.pendingNativeHandoff === undefined
+            : true;
         }
         return observed.phase === 'unknown' || observed.phase === 'absent';
       },
@@ -2491,7 +2631,7 @@ export function createNanoHostObjectExchange(
         'NanoHost target is unavailable for image recovery.'
       );
     }
-    const durable = readDesiredObject(targetId, request.objectId);
+    const durable = await readDesiredObjectAsync(targetId, request.objectId, request.signal);
     if (!durable || durable.kind !== 'image') {
       throw new NanoHostObjectExchangeError(
         409,
@@ -2508,11 +2648,21 @@ export function createNanoHostObjectExchange(
   }
 
   async function admitSandboxObject(
-    request: HostSandboxAdmitRequest
+    rawRequest: HostSandboxAdmitRequest
   ): Promise<HostObjectAdmitResult> {
-    const spec = HostSandboxObjectSpecSchema.parse(request.spec);
+    // B-P3 / D05: Freeze spec, targetId, commitAllocationDecision, signal, and readiness synchronously
+    // BEFORE any await or caller callback (`authorize`).
+    const frozenInput = freezePlainEntryValue({
+      spec: rawRequest.spec,
+      ...(rawRequest.targetId !== undefined ? { targetId: rawRequest.targetId } : {}),
+      commitAllocationDecision: Boolean(rawRequest.commitAllocationDecision),
+    });
+    const signal = rawRequest.signal;
+    const authorize = rawRequest.authorize;
+    const spec = HostSandboxObjectSpecSchema.parse(frozenInput.spec);
     deps.validateSandboxSpec?.(spec);
-    const entry = freezeExchangeEntry({ explicitTargetId: request.targetId });
+    const commitAllocationDecision = frozenInput.commitAllocationDecision;
+    const entry = freezeExchangeEntry({ explicitTargetId: frozenInput.targetId, signal });
     const readiness = entry.readiness;
     const targetId = entry.targetId;
     if (!targetId || (readiness && readiness.physicalEpoch !== spec.originPhysicalEpoch)) {
@@ -2523,13 +2673,13 @@ export function createNanoHostObjectExchange(
       );
     }
     assertFrozenEntryActive(entry, 'sandbox.create', spec.createRequestId);
-    if (request.authorize) {
-      await request.authorize();
+    if (authorize) {
+      await authorize();
     }
     assertFrozenEntryActive(entry, 'sandbox.create', spec.createRequestId);
     try {
       let revision: number;
-      if (request.commitAllocationDecision) {
+      if (commitAllocationDecision) {
         const coreDb = requireCoreDb();
         let result: Awaited<ReturnType<typeof mutateHostDesiredObjects>>;
         try {
@@ -2545,6 +2695,7 @@ export function createNanoHostObjectExchange(
               readiness: entry.readiness,
               readinessFrozen: true,
               deadline: entry.deadline,
+              signal: entry.signal,
               originalKey: {
                 kind: 'host-desired-object',
                 scope: targetId,
@@ -2579,6 +2730,7 @@ export function createNanoHostObjectExchange(
             readiness: entry.readiness,
             readinessFrozen: true,
             deadline: entry.deadline,
+            signal: entry.signal,
           }
         );
       }
@@ -2587,12 +2739,12 @@ export function createNanoHostObjectExchange(
         targetId,
         objectId: spec.incarnationId,
         revision,
-        status: record?.lastStatus ?? null,
+        status: committedStatusOf(record),
       };
     } catch (error) {
       if (
         (error instanceof NanoHostObjectExchangeError && error.status === 503) ||
-        (request.commitAllocationDecision &&
+        (commitAllocationDecision &&
           error instanceof NanoHostObjectExchangeError &&
           error.status === 409)
       ) {
@@ -2613,96 +2765,143 @@ export function createNanoHostObjectExchange(
   }
 
   async function withdrawSandboxObject(
-    request: HostSandboxWithdrawRequest
+    rawRequest: HostSandboxWithdrawRequest
   ): Promise<{ readonly targetId: string; readonly objectId: string; readonly revision: number }> {
-    const targetId = resolveTargetId(request.targetId);
-    const opLabel = request.operationLabel ?? 'sandbox.stop';
+    // B-P3 / D06: Synchronously freeze ALL plain withdrawal inputs and original connection tenure
+    // BEFORE `await authorize()` so a delayed withdrawal never adopts a successor Ready connection.
+    const frozen = freezePlainEntryValue({
+      incarnationId: rawRequest.incarnationId,
+      ...(rawRequest.sandboxId !== undefined ? { sandboxId: rawRequest.sandboxId } : {}),
+      ...(rawRequest.originPhysicalEpoch !== undefined
+        ? { originPhysicalEpoch: rawRequest.originPhysicalEpoch }
+        : {}),
+      ...(rawRequest.targetId !== undefined ? { targetId: rawRequest.targetId } : {}),
+      ...(rawRequest.spec !== undefined ? { spec: rawRequest.spec } : {}),
+      ...(rawRequest.stopMode !== undefined ? { stopMode: rawRequest.stopMode } : {}),
+      idleDeleteReceiptRequired: Boolean(rawRequest.idleDeleteReceiptRequired),
+      bridgeCloseObligationRegistered: Boolean(rawRequest.bridgeCloseObligationRegistered),
+      deleteObligationRegistered: Boolean(rawRequest.deleteObligationRegistered),
+      ...(rawRequest.deleteRequestId !== undefined
+        ? { deleteRequestId: rawRequest.deleteRequestId }
+        : {}),
+      operationLabel: rawRequest.operationLabel ?? 'sandbox.stop',
+    });
+    const authorize = rawRequest.authorize;
+    const signal = rawRequest.signal;
+    const entry = freezeExchangeEntry({ explicitTargetId: frozen.targetId, signal });
+    const targetId = entry.targetId;
+    const opLabel = frozen.operationLabel;
+    const opId = frozen.deleteRequestId ?? frozen.incarnationId;
     if (!targetId) {
       throw deps.createNotEnqueuedError(
         opLabel,
-        request.deleteRequestId ?? request.incarnationId,
+        opId,
         'NanoHost is not ready for Sandbox withdrawal.'
       );
     }
-    if (request.authorize) {
-      await request.authorize();
+    assertFrozenEntryActive(entry, opLabel, opId);
+    if (authorize) {
+      await authorize();
     }
-    if (request.spec) {
-      const parsed = HostSandboxObjectSpecSchema.safeParse(request.spec);
+    assertFrozenEntryActive(entry, opLabel, opId);
+    if (frozen.spec) {
+      const parsed = HostSandboxObjectSpecSchema.safeParse(frozen.spec);
       if (
         !parsed.success ||
-        !isEntityId('sbxi', request.incarnationId) ||
-        parsed.data.incarnationId !== request.incarnationId ||
-        parsed.data.sandboxId !== request.incarnationId ||
-        parsed.data.backendSessionId !== request.incarnationId
+        !isEntityId('sbxi', frozen.incarnationId) ||
+        parsed.data.incarnationId !== frozen.incarnationId ||
+        parsed.data.sandboxId !== frozen.incarnationId ||
+        parsed.data.backendSessionId !== frozen.incarnationId
       ) {
         throw new NanoHostObjectExchangeError(
           409,
           'nanohost_object_protocol_fault',
-          `Sandbox withdrawal incarnation ${request.incarnationId} conflicts with the provided Sandbox spec.`
+          `Sandbox withdrawal incarnation ${frozen.incarnationId} conflicts with the provided Sandbox spec.`
         );
       }
     }
     const metaPatch: Record<string, unknown> = {
-      stopMode: request.stopMode ?? 'live',
-      ...(request.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true } : {}),
-      ...(request.bridgeCloseObligationRegistered ? { bridgeCloseObligationRegistered: true } : {}),
-      ...(request.deleteObligationRegistered ? { deleteObligationRegistered: true } : {}),
+      stopMode: frozen.stopMode ?? 'live',
+      ...(frozen.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true } : {}),
+      ...(frozen.bridgeCloseObligationRegistered ? { bridgeCloseObligationRegistered: true } : {}),
+      ...(frozen.deleteObligationRegistered ? { deleteObligationRegistered: true } : {}),
     };
-    const durable = readDesiredObject(targetId, request.incarnationId);
+    const durable = await readDesiredObjectAsync(targetId, frozen.incarnationId, entry.signal);
+    assertFrozenEntryActive(entry, opLabel, opId);
     if (!durable) {
-      if (!request.spec) {
+      if (!frozen.spec) {
         throw deps.createNotEnqueuedError(
           opLabel,
-          request.deleteRequestId ?? request.incarnationId,
-          `NanoHost Sandbox object ${request.incarnationId} is absent from durable desired state.`
+          opId,
+          `NanoHost Sandbox object ${frozen.incarnationId} is absent from durable desired state.`
         );
       }
-      const parsed = HostSandboxObjectSpecSchema.parse(request.spec);
+      const parsed = HostSandboxObjectSpecSchema.parse(frozen.spec);
       const revision = await upsertDesiredObject(
         targetId,
         {
-          id: request.incarnationId,
+          id: frozen.incarnationId,
           kind: 'sandbox',
           want: 'absent',
           spec: parsed,
         },
-        metaPatch
+        metaPatch,
+        undefined,
+        undefined,
+        {
+          readiness: entry.readiness,
+          readinessFrozen: true,
+          deadline: entry.deadline,
+          signal: entry.signal,
+        }
       );
-      return { targetId, objectId: request.incarnationId, revision };
+      return { targetId, objectId: frozen.incarnationId, revision };
     }
     if (durable.kind !== 'sandbox') {
       throw deps.createNotEnqueuedError(
         opLabel,
-        request.deleteRequestId ?? request.incarnationId,
-        `NanoHost object ${request.incarnationId} is not a Sandbox object.`
+        opId,
+        `NanoHost object ${frozen.incarnationId} is not a Sandbox object.`
       );
     }
-    // S6 (B16): Never regress want from `forget` to `absent`. Evaluate retained proof using the ONE
-    // shared coverage predicate (incarnation, sandbox, originPhysicalEpoch, deleteRequestId).
+    // S6 / B16 / D27: Never regress want from `forget` to `absent`. Evaluate retained proof using
+    // the ONE shared coverage predicate, EXCEPT an idle Delete (`idleDeleteReceiptRequired`) cannot
+    // bypass the original Core idle-delete occurrence requirement on an already-forgotten Sandbox.
     if (durable.want === 'forget') {
+      if (frozen.idleDeleteReceiptRequired) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_protocol_fault',
+          `NanoHost Sandbox object ${frozen.incarnationId} is already forgotten and cannot satisfy a late idle-delete without an admitted Core occurrence.`
+        );
+      }
       if (
         doesRetainedExactStopCoverSandboxRequest(durable, {
-          incarnationId: request.incarnationId,
-          sandboxId: request.sandboxId,
-          originPhysicalEpoch: request.originPhysicalEpoch,
-          deleteRequestId: request.deleteRequestId,
+          incarnationId: frozen.incarnationId,
+          sandboxId: frozen.sandboxId,
+          originPhysicalEpoch: frozen.originPhysicalEpoch,
+          deleteRequestId: frozen.deleteRequestId,
         })
       ) {
         return {
           targetId,
-          objectId: request.incarnationId,
+          objectId: frozen.incarnationId,
           revision: durable.desiredRevision,
         };
       }
       throw new NanoHostObjectExchangeError(
         409,
         'recovery_required',
-        `NanoHost Sandbox object ${request.incarnationId} is already forgotten without covering stop proof.`
+        `NanoHost Sandbox object ${frozen.incarnationId} is already forgotten without covering stop proof.`
       );
     }
-    const revision = await advanceDesiredWant(targetId, request.incarnationId, 'absent', metaPatch);
-    return { targetId, objectId: request.incarnationId, revision };
+    const revision = await advanceDesiredWant(targetId, frozen.incarnationId, 'absent', metaPatch, {
+      readiness: entry.readiness,
+      readinessFrozen: true,
+      deadline: entry.deadline,
+      signal: entry.signal,
+    });
+    return { targetId, objectId: frozen.incarnationId, revision };
   }
 
   async function startSandboxObject(
@@ -2808,7 +3007,11 @@ export function createNanoHostObjectExchange(
     if (request.authorize) {
       await request.authorize();
     }
-    const durable = readDesiredObject(readiness.targetId, request.incarnationId);
+    const durable = await readDesiredObjectAsync(
+      readiness.targetId,
+      request.incarnationId,
+      request.signal
+    );
     if (!durable || durable.kind !== 'sandbox') {
       return { accepted: false, integrationReady: false, state: 'binding-conflict' };
     }
@@ -2861,46 +3064,74 @@ export function createNanoHostObjectExchange(
   }
 
   async function stopSandboxObject(
-    request: HostSandboxStopRequest
+    rawRequest: HostSandboxStopRequest
   ): Promise<Record<string, unknown>> {
-    // S6 (B16): Evaluate late Delete against already-retained exact_stop proof using the ONE shared
-    // coverage predicate without Host contact or want regression.
+    const frozen = freezePlainEntryValue({
+      incarnationId: rawRequest.incarnationId,
+      sandboxId: rawRequest.sandboxId,
+      deleteRequestId: rawRequest.deleteRequestId,
+      originPhysicalEpoch: rawRequest.originPhysicalEpoch,
+      ...(rawRequest.operationLabel !== undefined
+        ? { operationLabel: rawRequest.operationLabel }
+        : {}),
+      idleDeleteReceiptRequired: Boolean(rawRequest.idleDeleteReceiptRequired),
+    });
+    const authorize = rawRequest.authorize;
+    const signal = rawRequest.signal;
+    // S6 (B16 / D27): Evaluate late live Delete against already-retained exact_stop proof using
+    // the ONE shared coverage predicate without Host contact or want regression.
+    // An idle Delete (`idleDeleteReceiptRequired === true`) MUST NOT bypass occurrence verification.
     const existingTargetId = resolveTargetId();
-    const existing = existingTargetId
-      ? readDesiredObject(existingTargetId, request.incarnationId)
-      : null;
+    const existing =
+      existingTargetId && !frozen.idleDeleteReceiptRequired
+        ? await readDesiredObjectAsync(existingTargetId, frozen.incarnationId, signal)
+        : null;
+    const existingStatus = committedStatusOf(existing);
     if (
-      existing?.lastStatus &&
+      existing &&
+      existingStatus &&
+      !frozen.idleDeleteReceiptRequired &&
       doesRetainedExactStopCoverSandboxRequest(existing, {
-        incarnationId: request.incarnationId,
-        sandboxId: request.sandboxId,
-        originPhysicalEpoch: request.originPhysicalEpoch,
-        deleteRequestId: request.deleteRequestId,
+        incarnationId: frozen.incarnationId,
+        sandboxId: frozen.sandboxId,
+        originPhysicalEpoch: frozen.originPhysicalEpoch,
+        deleteRequestId: frozen.deleteRequestId,
       })
     ) {
-      if (request.authorize) {
-        await request.authorize();
+      if (authorize) {
+        await authorize();
       }
-      return projectSandboxStopStatus(existing.lastStatus, request.originPhysicalEpoch);
+      return projectSandboxStopStatus(
+        existingStatus,
+        frozen.originPhysicalEpoch,
+        frozen.incarnationId,
+        frozen.sandboxId
+      );
     }
     const withdrawn = await withdrawSandboxObject({
-      incarnationId: request.incarnationId,
-      sandboxId: request.sandboxId,
-      originPhysicalEpoch: request.originPhysicalEpoch,
+      incarnationId: frozen.incarnationId,
+      sandboxId: frozen.sandboxId,
+      originPhysicalEpoch: frozen.originPhysicalEpoch,
       stopMode: 'live',
-      idleDeleteReceiptRequired: request.idleDeleteReceiptRequired,
-      deleteRequestId: request.deleteRequestId,
-      operationLabel: request.operationLabel,
-      authorize: request.authorize,
+      ...(frozen.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true as const } : {}),
+      deleteRequestId: frozen.deleteRequestId,
+      operationLabel: frozen.operationLabel,
+      authorize,
+      signal,
     });
     const status = await waitForObjectStatus(
       withdrawn.targetId,
       withdrawn.objectId,
       (observed) =>
         observed.phase === 'absent' || observed.phase === 'failed' || observed.phase === 'unknown',
-      request.signal
+      signal
     );
-    return projectSandboxStopStatus(status, request.originPhysicalEpoch);
+    return projectSandboxStopStatus(
+      status,
+      frozen.originPhysicalEpoch,
+      frozen.incarnationId,
+      frozen.sandboxId
+    );
   }
 
   async function recoverSandboxObject(
@@ -2914,7 +3145,7 @@ export function createNanoHostObjectExchange(
         'NanoHost target is unavailable for Sandbox cleanup recovery.'
       );
     }
-    const durable = readDesiredObject(targetId, request.incarnationId);
+    const durable = await readDesiredObjectAsync(targetId, request.incarnationId, request.signal);
     if (!durable || durable.kind !== 'sandbox') {
       projectSandboxCleanupRecovery(durable, null, request);
     }
@@ -2930,76 +3161,102 @@ export function createNanoHostObjectExchange(
   }
 
   async function admitStorageObject(
-    request: HostStorageAdmitRequest
+    rawRequest: HostStorageAdmitRequest
   ): Promise<HostObjectAdmitResult> {
-    const readiness = deps.readCurrentReadiness();
-    const targetId = request.targetId ?? readiness?.targetId ?? deps.readFallbackTargetId();
-    if (!targetId || (!readiness && (request.volumeTarget || request.retirementInspection))) {
+    // B-P3 / D09: Synchronously freeze ALL plain inputs, deadline, signal, and readiness at entry
+    // before awaiting `authorize()` and `beforeDelivery()`, rechecking abort after every step.
+    const frozen = freezePlainEntryValue({
+      operation: rawRequest.operation,
+      objectId: rawRequest.objectId,
+      ...(rawRequest.targetId !== undefined ? { targetId: rawRequest.targetId } : {}),
+      spec: rawRequest.spec,
+      ...(rawRequest.retirementInspection !== undefined
+        ? { retirementInspection: rawRequest.retirementInspection }
+        : {}),
+      ...(rawRequest.volumeTarget !== undefined ? { volumeTarget: rawRequest.volumeTarget } : {}),
+      ...(rawRequest.deliveryDeadlineUnixMs !== undefined
+        ? { deliveryDeadlineUnixMs: rawRequest.deliveryDeadlineUnixMs }
+        : {}),
+    });
+    const signal = rawRequest.signal;
+    const authorize = rawRequest.authorize;
+    const beforeDelivery = rawRequest.beforeDelivery;
+    const entry = freezeExchangeEntry({
+      explicitTargetId: frozen.targetId,
+      deliveryDeadlineUnixMs: frozen.deliveryDeadlineUnixMs,
+      signal,
+    });
+    const readiness = entry.readiness;
+    const targetId = entry.targetId;
+    if (!targetId || (!readiness && (frozen.volumeTarget || frozen.retirementInspection))) {
       throw deps.createNotEnqueuedError(
-        request.operation,
-        request.objectId,
+        frozen.operation,
+        frozen.objectId,
         'NanoHost object exchange has no ready physical Epoch.'
       );
     }
-    const spec = HostStorageObjectSpecSchema.parse(request.spec);
-    const expectedOp = request.operation === 'storage.inspect' ? 'inspect' : 'purge';
+    const spec = HostStorageObjectSpecSchema.parse(frozen.spec);
+    const expectedOp = frozen.operation === 'storage.inspect' ? 'inspect' : 'purge';
     if (spec.operation !== expectedOp) {
       throw deps.createNotEnqueuedError(
-        request.operation,
-        request.objectId,
-        `Storage spec operation ${spec.operation} does not match ${request.operation}.`
+        frozen.operation,
+        frozen.objectId,
+        `Storage spec operation ${spec.operation} does not match ${frozen.operation}.`
       );
     }
-    if (
-      request.signal?.aborted ||
-      (request.deliveryDeadlineUnixMs !== undefined && request.deliveryDeadlineUnixMs <= Date.now())
-    ) {
-      throw deps.createNotEnqueuedError(
-        request.operation,
-        request.objectId,
-        'NanoHost storage operation allowance ended before admission.'
-      );
+    assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
+    if (authorize) {
+      await authorize();
     }
-    request.authorize?.();
-    const recheckAfter = request.beforeDelivery?.();
+    assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
+    const recheckAfter = beforeDelivery ? await beforeDelivery() : undefined;
+    assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
     const admission =
       readiness && deps.verifyStorageAdmission
-        ? deps.verifyStorageAdmission({
+        ? await deps.verifyStorageAdmission({
             readiness,
-            operation: request.operation,
-            objectId: request.objectId,
+            operation: frozen.operation,
+            objectId: frozen.objectId,
             spec,
-            retirementInspection: request.retirementInspection,
-            volumeTarget: request.volumeTarget,
+            retirementInspection: frozen.retirementInspection,
+            volumeTarget: frozen.volumeTarget,
           })
         : undefined;
+    assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
     if (typeof recheckAfter === 'function') recheckAfter();
+    assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
 
     const metaPayload: Record<string, unknown> | null =
-      request.retirementInspection || admission?.writerHold
+      frozen.retirementInspection || admission?.writerHold
         ? {
-            ...(request.retirementInspection ? { retirementInspection: true } : {}),
+            ...(frozen.retirementInspection ? { retirementInspection: true } : {}),
             ...(admission?.writerHold ? { writerHold: admission.writerHold } : {}),
           }
         : null;
     const revision = await upsertDesiredObject(
       targetId,
       {
-        id: request.objectId,
+        id: frozen.objectId,
         kind: 'storage',
         want: 'run',
         spec,
       },
       metaPayload,
       undefined,
-      readiness?.physicalEpoch ?? null
+      undefined,
+      {
+        readiness: entry.readiness,
+        readinessFrozen: true,
+        deadline: entry.deadline,
+        signal: entry.signal,
+      }
     );
-    const record = readDesiredObject(targetId, request.objectId);
+    const record = readDesiredObject(targetId, frozen.objectId);
     return {
       targetId,
-      objectId: request.objectId,
+      objectId: frozen.objectId,
       revision,
-      status: record?.lastStatus ?? null,
+      status: committedStatusOf(record),
     };
   }
 
@@ -3097,64 +3354,79 @@ export function createNanoHostObjectExchange(
   }
 
   async function admitTransferObject(
-    request: HostTransferAdmitRequest
+    rawRequest: HostTransferAdmitRequest
   ): Promise<HostObjectAdmitResult> {
-    const entry = freezeExchangeEntry({
-      explicitTargetId: request.targetId,
-      deliveryDeadlineUnixMs: request.deliveryDeadlineUnixMs,
-      signal: request.signal,
+    // B-P3 / D08 / B21 / B22: Synchronously freeze objectId, operation, targetId, spec, deadline,
+    // signal, and connection tenure BEFORE `await authorize()` or `await beforeDelivery()`.
+    const frozen = freezePlainEntryValue({
+      operation: rawRequest.operation,
+      objectId: rawRequest.objectId,
+      ...(rawRequest.targetId !== undefined ? { targetId: rawRequest.targetId } : {}),
+      spec: rawRequest.spec,
+      ...(rawRequest.deliveryDeadlineUnixMs !== undefined
+        ? { deliveryDeadlineUnixMs: rawRequest.deliveryDeadlineUnixMs }
+        : {}),
     });
-    const readiness = entry.readiness;
+    const signal = rawRequest.signal;
+    const authorize = rawRequest.authorize;
+    const beforeDelivery = rawRequest.beforeDelivery;
+    const importPayload = rawRequest.importPayload;
+    const collectChecks = rawRequest.collectChecks;
+    const entry = freezeExchangeEntry({
+      explicitTargetId: frozen.targetId,
+      deliveryDeadlineUnixMs: frozen.deliveryDeadlineUnixMs,
+      signal,
+    });
     const targetId = entry.targetId;
     if (!targetId) {
       throw deps.createNotEnqueuedError(
-        request.operation,
-        request.objectId,
+        frozen.operation,
+        frozen.objectId,
         'NanoHost object exchange has no ready physical Epoch.'
       );
     }
-    const spec = HostTransferObjectSpecSchema.parse(request.spec);
+    const spec = HostTransferObjectSpecSchema.parse(frozen.spec);
     const expectedOp =
-      request.operation === 'reference.import'
+      frozen.operation === 'reference.import'
         ? 'import'
-        : request.operation === 'file.export'
+        : frozen.operation === 'file.export'
           ? 'export'
           : 'collect';
     if (spec.operation !== expectedOp) {
       throw deps.createNotEnqueuedError(
-        request.operation,
-        request.objectId,
-        `Transfer spec operation ${spec.operation} does not match ${request.operation}.`
+        frozen.operation,
+        frozen.objectId,
+        `Transfer spec operation ${spec.operation} does not match ${frozen.operation}.`
       );
     }
-    assertFrozenEntryActive(entry, request.operation, request.objectId);
-    if (request.authorize) await request.authorize();
-    assertFrozenEntryActive(entry, request.operation, request.objectId);
-    if (request.beforeDelivery) {
-      const post = await request.beforeDelivery();
+    assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
+    if (authorize) await authorize();
+    assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
+    if (beforeDelivery) {
+      const post = await beforeDelivery();
       if (typeof post === 'function') post();
     }
-    assertFrozenEntryActive(entry, request.operation, request.objectId);
-    if (request.importPayload || request.collectChecks) {
-      ephemeralTransferStreams.set(request.objectId, {
-        ...(request.importPayload ? { importPayload: request.importPayload } : {}),
-        ...(request.collectChecks ? { collectChecks: request.collectChecks } : {}),
-        ...(request.beforeDelivery ? { beforeDelivery: request.beforeDelivery } : {}),
-        ...(request.signal ? { signal: request.signal } : {}),
+    assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
+    if (importPayload || collectChecks) {
+      ephemeralTransferStreams.set(frozen.objectId, {
+        ...(importPayload ? { importPayload } : {}),
+        ...(collectChecks ? { collectChecks } : {}),
+        ...(beforeDelivery ? { beforeDelivery } : {}),
+        ...(signal ? { signal } : {}),
       });
     }
     try {
       const revision = await upsertDesiredObject(
         targetId,
         {
-          id: request.objectId,
+          id: frozen.objectId,
           kind: 'transfer',
           want: 'run',
           spec,
         },
         null,
         undefined,
-        readiness?.physicalEpoch ?? null,
+        undefined,
         {
           readiness: entry.readiness,
           readinessFrozen: true,
@@ -3162,15 +3434,15 @@ export function createNanoHostObjectExchange(
           signal: entry.signal,
         }
       );
-      const record = readDesiredObject(targetId, request.objectId);
+      const record = readDesiredObject(targetId, frozen.objectId);
       return {
         targetId,
-        objectId: request.objectId,
+        objectId: frozen.objectId,
         revision,
-        status: record?.lastStatus ?? null,
+        status: committedStatusOf(record),
       };
     } catch (error) {
-      releaseEphemeralTransferStream(request.objectId);
+      releaseEphemeralTransferStream(frozen.objectId);
       throw error;
     }
   }
@@ -3195,7 +3467,7 @@ export function createNanoHostObjectExchange(
         'NanoHost target is unavailable for transfer object withdrawal.'
       );
     }
-    const existing = readDesiredObject(resolved, objectId);
+    const existing = await readDesiredObjectAsync(resolved, objectId);
     if (!existing || existing.kind !== 'transfer') {
       throw new NanoHostObjectExchangeError(
         404,
@@ -3363,9 +3635,9 @@ export function createNanoHostObjectExchange(
       nodeId: targetId,
       upsertDesiredObject: (object) => upsertDesiredObject(targetId, object),
       advanceDesiredWant: (objectId, want) => advanceDesiredWant(targetId, objectId, want),
-      readDesiredSet: async () => readDesiredSet(targetId),
+      readDesiredSet: async () => readDesiredSetAsync(targetId),
       readObjectStatus: async (objectId) =>
-        readDesiredObject(targetId, objectId)?.lastStatus ?? null,
+        committedStatusOf(await readDesiredObjectAsync(targetId, objectId)),
       waitForObjectStatus: (objectId, predicate, signal) =>
         waitForObjectStatus(targetId, objectId, (status) => predicate(status), signal),
     };
@@ -3530,18 +3802,28 @@ export function projectSandboxCleanupRecovery(
   }
   return request.operation === 'bridge.close'
     ? { sandboxId: request.sandboxId, state: 'closed' }
-    : projectSandboxStopStatus(status, request.originPhysicalEpoch);
+    : projectSandboxStopStatus(
+        status,
+        request.originPhysicalEpoch,
+        request.incarnationId,
+        request.sandboxId
+      );
 }
 
 function projectSandboxStopStatus(
   status: HostObjectStatus,
-  originPhysicalEpoch: string
+  originPhysicalEpoch: string,
+  expectedIncarnationId?: string,
+  expectedSandboxId?: string
 ): Record<string, unknown> {
   if (status.phase === 'absent') {
     if (
       status.proof.kind === 'exact_stop' &&
       status.proof.originPhysicalEpoch === originPhysicalEpoch &&
-      status.proof.observingPhysicalEpoch === originPhysicalEpoch
+      status.proof.observingPhysicalEpoch === originPhysicalEpoch &&
+      (expectedIncarnationId === undefined ||
+        status.proof.incarnationId === expectedIncarnationId) &&
+      (expectedSandboxId === undefined || status.proof.sandboxId === expectedSandboxId)
     ) {
       const hasWriterObservation =
         status.proof.writerObservation && Object.keys(status.proof.writerObservation).length > 0;
