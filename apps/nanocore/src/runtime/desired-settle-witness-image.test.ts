@@ -15,6 +15,7 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import { openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { readNanoHostDesiredObject } from '../storage/nanohost-desired-objects-native.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -434,8 +435,13 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
       'SELECT want, last_observed_seq, settled_at IS NOT NULL AS settled FROM host_desired_objects'
     )
     .get() as { want: string; last_observed_seq: number | null; settled: number };
-  // S8: the fault must roll the decision back. Measure that before the replay, which is allowed to write.
+  // S8 rolls back a Core fault. A Native fault leaves the committed build pending (B-P5).
   const unchanged = before === desiredTables(f.db.sqlite);
+  const pendingBeforeReplay =
+    mode === 'build'
+      ? readNanoHostDesiredObject(f.db.sqlite, f.target.targetId, objectId)?.settlementMeta
+          ?.pendingNativeHandoff
+      : undefined;
   const stepsBeforeReplay = imageSteps(f.db.sqlite);
   const settledBeforeReplay = readSettlement(f.db, objectId);
   const again = await exchange.exchange(f.physical, wire).catch((error: unknown) => error);
@@ -447,6 +453,7 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
     again,
     row,
     unchanged,
+    pendingBeforeReplay,
     stepsBeforeReplay,
     settledBeforeReplay,
   };
@@ -465,15 +472,36 @@ it('S8 an aborted image outcome write rolls the decision back and the identical 
   expect(imageSteps(f.db.sqlite)).toEqual(['completed']);
 });
 
-it('S8 an aborted image build receipt rolls the decision back and the identical replay completes', async () => {
-  const { f, objectId, first, again, row, unchanged, settledBeforeReplay } =
+it('S8 an aborted Native build receipt leaves Core pending and identical replay settles once', async () => {
+  const { f, objectId, first, again, row, unchanged, pendingBeforeReplay, settledBeforeReplay } =
     await settleImage('build');
   expect(first).toBeInstanceOf(Error);
-  expect(unchanged).toBe(true);
-  expect(row).toMatchObject({ want: 'run', last_observed_seq: null, settled: 0 });
-  expect(settledBeforeReplay).toBeFalsy();
+  expect(unchanged).toBe(false);
+  expect(row).toMatchObject({ want: 'run', last_observed_seq: 1, settled: 1 });
+  const handoff = {
+    handoffKind: 'image-prepared',
+    originalKey: objectId,
+    resultDigest: imageDigest,
+  };
+  expect(pendingBeforeReplay).toMatchObject(handoff);
+  expect(settledBeforeReplay).toBeNull();
+
   expect(again).not.toBeInstanceOf(Error);
-  expect(readSettlement(f.db, objectId)).toBeTruthy();
+  const completed = readNanoHostDesiredObject(f.db.sqlite, f.target.targetId, objectId);
+  expect(completed?.want).toBe('forget');
+  expect(completed?.settlementMeta?.pendingNativeHandoff).toBeUndefined();
+  expect(completed?.settlementMeta?.completedNativeHandoff).toMatchObject(handoff);
+  expect(readSettlement(f.db, objectId)).toMatchObject({
+    operation: 'image.build',
+    outcome: { kind: 'success', imageDigest },
+  });
+  const receipts = inspectNativeImage(f.db, ({ sqlite }) =>
+    sqlite
+      .prepare('SELECT COUNT(*) FROM worker_image_settlements WHERE request_id = ?')
+      .pluck()
+      .get(objectId)
+  );
+  expect(receipts).toBe(1);
 });
 
 it('S3 an ordinary image acquisition settles the receipt and the step', async () => {
