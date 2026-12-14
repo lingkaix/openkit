@@ -396,7 +396,7 @@ fn scrub_json_value(value: &mut Value) {
 }
 
 /// Proves an admitted standing Sandbox incarnation natively async under `ExecCtx` (D2, D5).
-/// Zero `block_in_place` and zero `ProvePlan` / `HostStateHandle`.
+/// All blocking/async work stays on the bounded worker lanes with explicit `ExecCtx` cancellation.
 #[allow(dead_code)]
 pub(crate) async fn prove_sandbox_with_ctx(
     client: &NanoHostOpenShellClient,

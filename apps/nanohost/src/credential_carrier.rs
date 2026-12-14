@@ -434,8 +434,8 @@ impl CredentialCarrier {
         Ok(mount)
     }
 
-    // L4-DELETE: superseded by `import_secret` taking `&RevocableView` / `SecretBuf`
-    /// Imports once into the admitted mounted inode after full private verification.
+    /// Test-only helper importing directly from a `VerifiedFile`.
+    #[cfg(test)]
     pub fn import(
         &mut self,
         sandbox_id: &str,
@@ -458,8 +458,8 @@ impl CredentialCarrier {
         self.write_binding(sandbox_id, relative, source, true)
     }
 
-    // L4-DELETE: superseded by `replace_secret` taking `&RevocableView` / `SecretBuf`
-    /// The existing carrier owns the current receipt generation; compare it before changing bytes.
+    /// Test-only helper replacing directly from a `VerifiedFile`.
+    #[cfg(test)]
     pub fn replace(
         &mut self,
         sandbox_id: &str,
@@ -492,6 +492,7 @@ impl CredentialCarrier {
         Ok(mount)
     }
 
+    #[cfg(test)]
     fn write_binding(
         &mut self,
         sandbox_id: &str,

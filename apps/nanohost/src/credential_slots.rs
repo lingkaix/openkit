@@ -153,23 +153,9 @@ pub(crate) fn select_usable_credential_secret(
     select_from_usable_slots(slot_a, slot_b)
 }
 
-// L4-DELETE: superseded by `select_usable_credential_secret` returning `SecretBuf`
-/// Reads both declared slots and returns only the usable higher-generation
-/// credential for the configured identity and deployment.
-///
-/// Selection rules (accepted owner):
-/// - Read only the two declared slot paths; search nowhere else.
-/// - A slot is usable only when its secret and companion are regular non-link
-///   files owned by the effective service user with mode exactly `0600`,
-///   companion metadata parses, identity/deployment match context, and
-///   the secret is raw `okt_` material.
-/// - Missing, malformed, wrong-identity, wrong-deployment, or
-///   generation-ambiguous companion metadata is treated as empty for that slot.
-/// - Generation comes only from companion metadata, never mtime, filename, or
-///   content length.
-/// - When two usable slots share the same generation, the result is `Empty`.
-/// - This function does not fall back to the other slot after a later
-///   authentication rejection; callers present at most the selected material.
+/// Test-only helper returning selected credential text. Production callers use
+/// `select_usable_credential_secret` (`SecretBuf`).
+#[cfg(test)]
 pub fn select_usable_credential(
     paths: &SlotPairPaths,
     context: &CredentialSelectionContext,
@@ -542,17 +528,8 @@ fn cleanup_stage_dirs(
     tickets
 }
 
-// L4-DELETE: superseded by `write_credential_slot_secret` taking `SlotSecretWriteMaterial` (`SecretBuf`)
-/// Writes raw secret and companion metadata into one declared slot at mode `0600`.
-///
-/// This is the execution-host same-owner delivery surface that matches
-/// `select_usable_credential` readability rules. Callers that cannot prove the
-/// write MUST leave the Token unusable.
-///
-/// # Errors
-///
-/// Returns [`SlotWriteError`] when the secret is not `okt_` material or either
-/// file write / mode set fails.
+/// Test-only helper writing raw secret and companion metadata into one declared slot.
+#[cfg(test)]
 pub fn write_credential_slot(
     paths: &SlotPairPaths,
     slot: CredentialSlot,

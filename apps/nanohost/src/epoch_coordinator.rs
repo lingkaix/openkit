@@ -18,11 +18,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 use openshell_sdk::raw::proto::SandboxPolicy;
+#[cfg(test)]
 use openshell_sdk::{SandboxRef, SandboxSpec};
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::{Context, KeyValue};
-use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 use tokio::time::sleep;
@@ -31,21 +32,22 @@ use crate::environment_provider::EnvironmentProvider;
 #[cfg(test)]
 use crate::environment_provider::LifecycleEffectError;
 use crate::epoch_evidence::{REBUILD_FENCE_STARTED_PATH, record_fence_started_at};
-use crate::image_acquisition::{
-    AcquisitionTrigger, BuildDefinition, BuildPlan, EMPTY_BUILD_CONTEXT_DIGEST,
-    EMPTY_BUILD_CONTEXT_REF, ImageEffectEvidence, ImageEffectRequest, RegistryAcquisition,
-    retained_parent_alias, verify_raw_import_names_before,
-};
+#[cfg(test)]
+use crate::image_acquisition::{ImageEffectEvidence, RegistryAcquisition};
+use crate::image_acquisition::{retained_parent_alias, verify_raw_import_names_before};
 use crate::image_store::{ImageStore, StoreError};
 use crate::nanocore_session::OuterRouteProjection;
 #[cfg(test)]
-use crate::openshell_client::LifecycleEffectKind;
 use crate::openshell_client::{
-    HarnessTaskHandles, IncarnationCreate, IncarnationCreateFailure, LifecycleEffectRequest,
-    LifecycleEffectResult, NanoHostOpenShellClient, WorkerBootstrapMonitor, WorkerBootstrapRequest,
+    IncarnationCreate, IncarnationCreateFailure, LifecycleEffectKind, LifecycleEffectRequest,
+    LifecycleEffectResult, WorkerBootstrapMonitor, WorkerBootstrapRequest,
 };
+use crate::openshell_client::{HarnessTaskHandles, NanoHostOpenShellClient};
 use crate::openshell_release;
-use crate::persistent_volume::{PersistentVolumeStore, StorageAttachmentRequest, StorageMount};
+#[cfg(test)]
+use crate::persistent_volume::StorageMount;
+use crate::persistent_volume::{PersistentVolumeStore, StorageAttachmentRequest};
+#[cfg(test)]
 use crate::sandbox_bridge::{
     EffectCarriage, FileEffectKind, FileEffectPresence, FileEffectRequest, OpenSandboxBridge,
     RetainedExportResult, read_import_staging, stage_export,
@@ -67,6 +69,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STARTUP_READINESS_HARD_LIMIT: Duration = Duration::from_secs(120);
 
 /// Definite import failure after the exact Sandbox and its accepted effects are absent.
+#[cfg(test)]
 pub(crate) const REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE: &str =
     "reference.import failed after proved Sandbox cleanup";
 
@@ -564,6 +567,7 @@ pub struct CreateUncertainty {
 
 impl CreateUncertainty {
     /// Captures only the specification-owned create invalidation fields.
+    #[cfg(test)]
     pub fn new(
         certainty_loss: CreateCertaintyLossPoint,
         sandbox_lineage: &str,
@@ -1041,109 +1045,6 @@ fn run_image_metadata_command_cancellable(
     result
 }
 
-/// Captures one Docker metadata/tag command under the propagated `ExecutionContext`, killing and reaping on abort (C7, A10).
-/// If `mutated` is `Some`, flips it exclusively after `Command::spawn` returns `Ok(child)` (A9).
-fn run_image_command_ctx(
-    mut command: Command,
-    ctx: &ExecutionContext,
-    mutated: Option<&AtomicBool>,
-) -> Result<String, ImageImportError> {
-    if ctx.check_gate().is_err() {
-        return Err(ImageImportError::Inspect);
-    }
-    let (mut stdout, writer) = UnixStream::pair().map_err(|_| ImageImportError::Inspect)?;
-    stdout
-        .set_nonblocking(true)
-        .map_err(|_| ImageImportError::Inspect)?;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(OwnedFd::from(writer)))
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|_| ImageImportError::Inspect)?;
-    if let Some(flag) = mutated {
-        flag.store(true, Ordering::SeqCst);
-    }
-    drop(command);
-    let result = (|| {
-        let mut output = Vec::new();
-        let mut buffer = [0_u8; 1024];
-        let mut eof = false;
-        loop {
-            if ctx.check_gate().is_err() {
-                return Err(ImageImportError::Inspect);
-            }
-            loop {
-                match stdout.read(&mut buffer) {
-                    Ok(0) => {
-                        eof = true;
-                        break;
-                    }
-                    Ok(count) => {
-                        if output.len() + count > 8192 {
-                            return Err(ImageImportError::Inspect);
-                        }
-                        output.extend_from_slice(&buffer[..count]);
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => return Err(ImageImportError::Inspect),
-                }
-            }
-            if ctx.check_gate().is_err() {
-                return Err(ImageImportError::Inspect);
-            }
-            match child.try_wait() {
-                Ok(Some(status)) if !status.success() => return Err(ImageImportError::Inspect),
-                Ok(Some(_)) if eof => {
-                    return String::from_utf8(output).map_err(|_| ImageImportError::Inspect);
-                }
-                Ok(_) => {}
-                Err(_) => return Err(ImageImportError::Inspect),
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-    result
-}
-
-/// Waits for one presence probe bounded by `ExecutionContext`, killing and reaping on cancel/deadline/epoch fault (C7, A10).
-fn run_bounded_probe_ctx(
-    mut command: Command,
-    ctx: &ExecutionContext,
-) -> Result<bool, ImageImportError> {
-    if ctx.check_gate().is_err() {
-        return Err(ImageImportError::Probe);
-    }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|_| ImageImportError::Probe)?;
-    loop {
-        if ctx.check_gate().is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ImageImportError::Probe);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status.success()),
-            Ok(None) => thread::sleep(Duration::from_millis(5)),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ImageImportError::Probe);
-            }
-        }
-    }
-}
-
-/// Waits for one presence probe, keeps its stderr in the service journal, and kills it at the deadline.
 fn run_bounded_probe(command: Command, deadline: Instant) -> Result<bool, ImageImportError> {
     run_bounded_probe_cancellable(command, deadline, None)
 }
@@ -1277,93 +1178,6 @@ impl DockerImageBackend {
         Ok(digest.to_string())
     }
 
-    fn inspect_manifest_ctx(
-        &self,
-        reference: &str,
-        ctx: &ExecutionContext,
-    ) -> Result<String, ImageImportError> {
-        let mut command = self.command();
-        command.args([
-            "image",
-            "inspect",
-            "--format",
-            "{{.Descriptor.digest}}",
-            reference,
-        ]);
-        let output = run_image_command_ctx(command, ctx, None)?;
-        let digest = output.trim();
-        if !is_canonical_local_digest(digest) {
-            return Err(ImageImportError::DigestMismatch);
-        }
-        Ok(digest.to_string())
-    }
-
-    fn retained_alias_digest_ctx(
-        &self,
-        alias: &str,
-        ctx: &ExecutionContext,
-    ) -> Result<Option<String>, ImageImportError> {
-        let filter = format!("reference={alias}");
-        let mut command = self.command();
-        command.args([
-            "image",
-            "ls",
-            "--filter",
-            &filter,
-            "--format",
-            "{{.Repository}}:{{.Tag}}",
-        ]);
-        let output = run_image_command_ctx(command, ctx, None)?;
-        if output.is_empty() {
-            return Ok(None);
-        }
-        if output.trim() != alias {
-            return Err(ImageImportError::Inspect);
-        }
-        self.inspect_manifest_ctx(alias, ctx).map(Some)
-    }
-
-    /// Binds verified retained content under `ExecutionContext`, flipping `mutated` only at the first
-    /// Docker write (`image load` or `image tag` spawn) (C7, A9, A10).
-    fn bind_retained_parent_ctx(
-        &mut self,
-        digest: &str,
-        alias: &str,
-        content: File,
-        ctx: &ExecutionContext,
-        mutated: &AtomicBool,
-    ) -> Result<(), ImageImportError> {
-        if !is_canonical_local_digest(digest)
-            || alias
-                != retained_parent_alias(digest).map_err(|_| ImageImportError::DigestMismatch)?
-        {
-            return Err(ImageImportError::DigestMismatch);
-        }
-        if let Some(actual) = self.retained_alias_digest_ctx(alias, ctx)? {
-            return if actual == digest {
-                Ok(())
-            } else {
-                Err(ImageImportError::DigestMismatch)
-            };
-        }
-        self.import_verified_gated_ctx(content, ctx, Some(mutated))
-            .map_err(|_| ImageImportError::Load)?;
-        if self.inspect_manifest_ctx(digest, ctx)? != digest {
-            return Err(ImageImportError::DigestMismatch);
-        }
-        match self.retained_alias_digest_ctx(alias, ctx)? {
-            Some(actual) if actual == digest => return Ok(()),
-            Some(_) => return Err(ImageImportError::DigestMismatch),
-            None => {}
-        }
-        let mut command = self.command();
-        command.args(["image", "tag", digest, alias]);
-        run_image_command_ctx(command, ctx, Some(mutated))?;
-        if self.retained_alias_digest_ctx(alias, ctx)?.as_deref() != Some(digest) {
-            return Err(ImageImportError::DigestMismatch);
-        }
-        Ok(())
-    }
 }
 
 /// Races one bounded async backend call against both an absolute `deadline` and optional `cancel` (G4, G8).
@@ -1620,7 +1434,16 @@ impl DockerImageBackend {
         }
         self.inspect_manifest_with_ctx(alias, ctx).map(Some)
     }
+}
 
+enum GatedLoadError {
+    CancelledBeforeContact,
+    DeadlineBeforeContact,
+    FailedBeforeContact,
+    FailedAfterContact,
+}
+
+impl DockerImageBackend {
     pub(crate) fn import_verified_gated_with_ctx(
         &self,
         mut content: File,
@@ -1817,110 +1640,6 @@ impl crate::image_acquisition::ImageBackendOps for DockerImageBackend {
     }
 }
 
-struct CancellableReadSeekCtx<'a, R> {
-    inner: &'a mut R,
-    ctx: &'a ExecutionContext,
-}
-
-impl<R: Read> Read for CancellableReadSeekCtx<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.ctx.check_gate().is_err() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "aborted"));
-        }
-        self.inner.read(buf)
-    }
-}
-
-impl<R: Seek> Seek for CancellableReadSeekCtx<'_, R> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        if self.ctx.check_gate().is_err() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "aborted"));
-        }
-        self.inner.seek(pos)
-    }
-}
-
-/// Distinguishes pre-contact load refusals from post-spawn failures (G2, G3, C7).
-enum GatedLoadError {
-    CancelledBeforeContact,
-    DeadlineBeforeContact,
-    EpochFailedBeforeContact,
-    FailedBeforeContact,
-    FailedAfterContact,
-}
-
-impl DockerImageBackend {
-    /// Probes exact image presence under the propagated `ExecutionContext` (C7, A10).
-    fn contains_digest_ctx(
-        &self,
-        digest: &str,
-        ctx: &ExecutionContext,
-    ) -> Result<bool, ImageImportError> {
-        let mut command = self.command();
-        command.args(["image", "inspect", digest]);
-        run_bounded_probe_ctx(command, ctx).map_err(|_| ImageImportError::Probe)
-    }
-
-    /// Re-verifies the installed manifest digest under the propagated `ExecutionContext` (C7, A10).
-    fn inspect_digest_ctx(
-        &self,
-        digest: &str,
-        ctx: &ExecutionContext,
-    ) -> Result<String, ImageImportError> {
-        let actual = self.inspect_manifest_ctx(digest, ctx)?;
-        if actual == digest {
-            Ok(actual)
-        } else {
-            Err(ImageImportError::DigestMismatch)
-        }
-    }
-
-    /// Enforces `ImageLoadGate` under `ExecutionContext` right before `Command::spawn`, flips `backend_contacted`
-    /// exclusively upon `Command::spawn` returning `Ok(child)`, and kills+reaps on cancel/deadline/epoch fault (C7, A3, A10).
-    fn import_verified_gated_ctx(
-        &self,
-        mut content: File,
-        ctx: &ExecutionContext,
-        backend_contacted: Option<&AtomicBool>,
-    ) -> Result<(), GatedLoadError> {
-        let map_abort = |abort: GateAbort| match abort {
-            GateAbort::Cancelled => GatedLoadError::CancelledBeforeContact,
-            GateAbort::DeadlineExceeded => GatedLoadError::DeadlineBeforeContact,
-            GateAbort::EpochFailed => GatedLoadError::EpochFailedBeforeContact,
-        };
-        ctx.check_gate().map_err(map_abort)?;
-        {
-            let mut reader = CancellableReadSeekCtx {
-                inner: &mut content,
-                ctx,
-            };
-            if verify_raw_import_names_before(&mut reader, ctx.deadline_at).is_err() {
-                return Err(match ctx.check_gate() {
-                    Err(abort) => map_abort(abort),
-                    Ok(()) => GatedLoadError::FailedBeforeContact,
-                });
-            }
-        }
-        ctx.check_gate().map_err(map_abort)?;
-        let mut child = self
-            .command()
-            .args(["image", "load"])
-            .stdin(Stdio::from(content))
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|_| GatedLoadError::FailedBeforeContact)?;
-        if let Some(contacted) = backend_contacted {
-            contacted.store(true, Ordering::SeqCst);
-        }
-        if wait_for_child_success_ctx(&mut child, ctx) {
-            Ok(())
-        } else {
-            Err(GatedLoadError::FailedAfterContact)
-        }
-    }
-}
-
 impl DockerImageBackend {
     /// Loads verified content without extending the caller's absolute deadline.
     fn import_verified_before(
@@ -2056,386 +1775,6 @@ pub fn import_attempt_image<B: ImageBackend>(
     Ok(AttemptImportOutcome::Imported)
 }
 
-/// Classifies `image.acquire` errors by whether mutating backend contact (`import_verified`)
-/// was ruled out (pre-contact `Failed`) or may have occurred (post-contact `Unknown`, OQ-4).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ImageAcquireError {
-    Failed(&'static str),
-    Unknown(&'static str),
-}
-
-impl ImageAcquireError {
-    #[cfg(test)]
-    pub(crate) const fn message(self) -> &'static str {
-        match self {
-            Self::Failed(reason) | Self::Unknown(reason) => reason,
-        }
-    }
-}
-
-enum TrackedImportError {
-    CancelledBeforeContact,
-    DeadlineBeforeContact,
-    EpochFailedBeforeContact,
-    FailedBeforeContact,
-    ImportAfterContact,
-}
-
-fn import_attempt_image_tracked_ctx(
-    store: &ImageStore,
-    digest: &str,
-    backend: &DockerImageBackend,
-    ctx: &ExecutionContext,
-    backend_contacted: &AtomicBool,
-) -> Result<AttemptImportOutcome, TrackedImportError> {
-    let map_abort = |abort: GateAbort| match abort {
-        GateAbort::Cancelled => TrackedImportError::CancelledBeforeContact,
-        GateAbort::DeadlineExceeded => TrackedImportError::DeadlineBeforeContact,
-        GateAbort::EpochFailed => TrackedImportError::EpochFailedBeforeContact,
-    };
-    ctx.check_gate().map_err(map_abort)?;
-    let content = store
-        .read_verified(digest)
-        .map_err(|_| TrackedImportError::FailedBeforeContact)?;
-    ctx.check_gate().map_err(map_abort)?;
-    match backend.contains_digest_ctx(digest, ctx) {
-        Ok(true) => {
-            ctx.check_gate().map_err(map_abort)?;
-            if backend
-                .inspect_digest_ctx(digest, ctx)
-                .map_err(|_| match ctx.check_gate() {
-                    Err(abort) => map_abort(abort),
-                    Ok(()) => TrackedImportError::FailedBeforeContact,
-                })?
-                != digest
-            {
-                return Err(TrackedImportError::FailedBeforeContact);
-            }
-            return Ok(AttemptImportOutcome::AlreadyPresent);
-        }
-        Ok(false) => {}
-        Err(_) => {
-            return Err(match ctx.check_gate() {
-                Err(abort) => map_abort(abort),
-                Ok(()) => TrackedImportError::FailedBeforeContact,
-            });
-        }
-    }
-    match backend.import_verified_gated_ctx(content, ctx, Some(backend_contacted)) {
-        Ok(()) => {}
-        Err(GatedLoadError::CancelledBeforeContact) => {
-            return Err(TrackedImportError::CancelledBeforeContact);
-        }
-        Err(GatedLoadError::DeadlineBeforeContact) => {
-            return Err(TrackedImportError::DeadlineBeforeContact);
-        }
-        Err(GatedLoadError::EpochFailedBeforeContact) => {
-            return Err(TrackedImportError::EpochFailedBeforeContact);
-        }
-        Err(GatedLoadError::FailedBeforeContact) => {
-            return Err(TrackedImportError::FailedBeforeContact);
-        }
-        Err(GatedLoadError::FailedAfterContact) => {
-            return Err(TrackedImportError::ImportAfterContact);
-        }
-    }
-    if ctx.check_gate().is_err() {
-        return Err(TrackedImportError::ImportAfterContact);
-    }
-    if backend
-        .inspect_digest_ctx(digest, ctx)
-        .map_err(|_| TrackedImportError::ImportAfterContact)?
-        != digest
-    {
-        return Err(TrackedImportError::ImportAfterContact);
-    }
-    Ok(AttemptImportOutcome::Imported)
-}
-
-/// Cloneable, lock-free handle allowing off-loop object executors to run image acquire/build/inspect
-/// without blocking `EpochCoordinator` or the session owner loop.
-#[derive(Clone)]
-pub(crate) struct ImageExecutorHandle {
-    pub(crate) epoch_root: PathBuf,
-    pub(crate) run_root: PathBuf,
-    pub(crate) image_store: ImageStore,
-    pub(crate) image_backend: DockerImageBackend,
-    pub(crate) persistent_volumes: PersistentVolumeStore,
-    #[cfg(test)]
-    pub(crate) fixture_storage_layout: Option<crate::persistent_volume::ImageStorageLayout>,
-}
-
-impl ImageExecutorHandle {
-    /// Runs `image.acquire` natively async for registry pulls and on `spawn_blocking` for Docker import.
-    #[cfg(test)]
-    pub(crate) async fn acquire_image_async(
-        &self,
-        request_id: &str,
-        reference: &str,
-    ) -> Result<String, &'static str> {
-        let ctx = ExecutionContext {
-            exec_id: 0,
-            deadline_at: Instant::now()
-                + Duration::from_millis(crate::object_contract::DEADLINE_IMAGE_ACQUIRE_MS),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            notify: Arc::new(tokio::sync::Notify::new()),
-            epoch_failed: MemberFailureSignal::new(),
-        };
-        self.acquire_image_cancellable_before(request_id, reference, &ctx)
-            .await
-            .map_err(ImageAcquireError::message)
-    }
-
-    /// Runs `image.acquire` bounded by one `ExecutionContext` with post-validation
-    /// `ImageLoadGate` contact tracking (G2, G3, G4, G8, C7).
-    pub(crate) async fn acquire_image_cancellable_before(
-        &self,
-        request_id: &str,
-        reference: &str,
-        ctx: &ExecutionContext,
-    ) -> Result<String, ImageAcquireError> {
-        let map_pre_abort = |abort: GateAbort| match abort {
-            GateAbort::Cancelled => ImageAcquireError::Failed("image.acquire cancelled"),
-            GateAbort::DeadlineExceeded => {
-                ImageAcquireError::Failed("image.acquire deadline exceeded")
-            }
-            GateAbort::EpochFailed => ImageAcquireError::Failed("image.acquire epoch failed"),
-        };
-        ctx.check_gate().map_err(map_pre_abort)?;
-        let request = ImageEffectRequest::reference(request_id, reference);
-        request
-            .validate()
-            .map_err(|_| ImageAcquireError::Failed("image.acquire rejected"))?;
-        let acquired_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| ImageAcquireError::Failed("image.acquire clock unavailable"))?
-            .as_secs();
-        let digest = if is_canonical_local_digest(reference) {
-            reference.to_string()
-        } else {
-            let registries = BTreeSet::from(["docker.io".to_string(), "ghcr.io".to_string()]);
-            let acquisition = RegistryAcquisition::validate(
-                AcquisitionTrigger::AuthorizedAttempt,
-                reference,
-                &registries,
-            )
-            .map_err(|_| ImageAcquireError::Failed("image.acquire rejected"))?;
-            let staging = self
-                .epoch_root
-                .join("acquisitions")
-                .join(format!("{:x}", Sha256::digest(request_id.as_bytes())));
-            let acquired = match ctx
-                .run_cancellable(acquisition.acquire(&staging, &self.image_store, acquired_at))
-                .await
-            {
-                Ok(res) => res,
-                Err(abort) => {
-                    let cleanup = staging.clone();
-                    let _ = crate::attempt_runtime::spawn_epoch_blocking(
-                        "image-staging-cleanup",
-                        move || fs::remove_dir_all(cleanup),
-                    )
-                    .await;
-                    return Err(map_pre_abort(abort));
-                }
-            };
-            acquired.map_err(|error| {
-                ImageAcquireError::Failed(error.report_effect_failure(&mut io::stderr().lock()))
-            })?
-        };
-        // R7/T12/T22/T23 + G2/G3 + C7: `ImageLoadGate` enforces cancel/deadline/epoch after local
-        // archive verification immediately before `Command::spawn` and joins any spawned load child.
-        let store = self.image_store.clone();
-        let backend = self.image_backend.clone();
-        let digest_for_import = digest.clone();
-        let ctx_for_import = ctx.clone();
-        let backend_contacted = Arc::new(AtomicBool::new(false));
-        let contacted_for_import = Arc::clone(&backend_contacted);
-        let import_result = crate::attempt_runtime::spawn_epoch_blocking(
-            "image-acquire-import",
-            move || {
-                import_attempt_image_tracked_ctx(
-                    &store,
-                    &digest_for_import,
-                    &backend,
-                    &ctx_for_import,
-                    &contacted_for_import,
-                )
-            },
-        )
-        .await;
-        let contacted = backend_contacted.load(Ordering::SeqCst);
-        let import_outcome = match import_result {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                return Err(ImageAcquireError::Unknown(
-                    "image.acquire import task panicked",
-                ));
-            }
-        };
-        if let Err(abort) = ctx.check_gate() {
-            return Err(if contacted {
-                ImageAcquireError::Unknown(match abort {
-                    GateAbort::Cancelled => "image.acquire cancelled after backend contact",
-                    GateAbort::DeadlineExceeded => {
-                        "image.acquire deadline exceeded after backend contact"
-                    }
-                    GateAbort::EpochFailed => "image.acquire epoch failed after backend contact",
-                })
-            } else {
-                map_pre_abort(abort)
-            });
-        }
-        match import_outcome {
-            Ok(_) => {}
-            Err(TrackedImportError::CancelledBeforeContact) => {
-                return Err(ImageAcquireError::Failed("image.acquire cancelled"));
-            }
-            Err(TrackedImportError::DeadlineBeforeContact) => {
-                return Err(ImageAcquireError::Failed("image.acquire deadline exceeded"));
-            }
-            Err(TrackedImportError::EpochFailedBeforeContact) => {
-                return Err(ImageAcquireError::Failed("image.acquire epoch failed"));
-            }
-            Err(TrackedImportError::FailedBeforeContact) => {
-                return Err(ImageAcquireError::Failed("image.acquire import failed"));
-            }
-            Err(TrackedImportError::ImportAfterContact) => {
-                return Err(if contacted {
-                    ImageAcquireError::Unknown("image.acquire import failed after backend contact")
-                } else {
-                    ImageAcquireError::Failed("image.acquire import failed")
-                });
-            }
-        }
-        let evidence = ImageEffectEvidence::new(request.request_id(), &digest);
-        evidence
-            .validate_result_identity(request_id)
-            .map_err(|_| ImageAcquireError::Failed("image.acquire result rejected"))?;
-        Ok(evidence.resulting_digest().to_string())
-    }
-
-    /// Executes `image.build` + Docker import on a blocking worker thread bounded by `ExecutionContext`.
-    /// Flips `mutated` ONLY at the first call that can write (retained-parent Docker load/tag or
-    /// `docker buildx build` spawn), never before local dir creation or read-only probe (C7, A9, A10).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_image_blocking(
-        &self,
-        request_id: &str,
-        dockerfile_digest: &str,
-        arguments_digest: &str,
-        definition: BuildDefinition,
-        ctx: &ExecutionContext,
-        mutated: &AtomicBool,
-    ) -> Result<String, &'static str> {
-        if definition.context_ref != EMPTY_BUILD_CONTEXT_REF
-            || definition.context_digest != EMPTY_BUILD_CONTEXT_DIGEST
-        {
-            return Err("image.build context rejected");
-        }
-        let actual_dockerfile_digest = format!(
-            "sha256:{:x}",
-            Sha256::digest(definition.dockerfile.as_bytes())
-        );
-        let canonical_arguments = definition
-            .arguments
-            .iter()
-            .cloned()
-            .collect::<BTreeMap<_, _>>();
-        let actual_arguments_digest = format!(
-            "sha256:{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&canonical_arguments)
-                    .map_err(|_| "image.build arguments rejected")?
-            )
-        );
-        if dockerfile_digest != actual_dockerfile_digest
-            || arguments_digest != actual_arguments_digest
-        {
-            return Err("image.build lineage rejected");
-        }
-        let request = ImageEffectRequest::build(
-            request_id,
-            &definition.context_digest,
-            dockerfile_digest,
-            arguments_digest,
-        );
-        request.validate().map_err(|_| "image.build rejected")?;
-        let registries = BTreeSet::from(["docker.io".to_string(), "ghcr.io".to_string()]);
-        let build_root = self
-            .run_root
-            .join("acquisitions")
-            .join(format!("{:x}", Sha256::digest(request_id.as_bytes())));
-        let plan = BuildPlan::validate(
-            definition,
-            &registries,
-            self.image_backend.docker_socket(),
-            &build_root,
-        )
-        .map_err(|_| "image.build rejected")?;
-        let acquired_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "image.build clock unavailable")?
-            .as_secs();
-        if let Err(abort) = ctx.check_gate() {
-            return Err(match abort {
-                GateAbort::Cancelled => "image.build cancelled",
-                GateAbort::DeadlineExceeded => "image.build deadline exceeded",
-                GateAbort::EpochFailed => "image.build epoch failed",
-            });
-        }
-        let mut backend = self.image_backend.clone();
-        let digest = plan
-            .execute_and_admit_cancellable(
-                &self.image_store,
-                acquired_at,
-                ctx,
-                mutated,
-                |digest, alias, content, cb_ctx, cb_mutated| {
-                    backend
-                        .bind_retained_parent_ctx(digest, alias, content, cb_ctx, cb_mutated)
-                        .map_err(|_| crate::image_acquisition::AcquisitionError::Backend)
-                },
-            )
-            .map_err(|_| match ctx.check_gate() {
-                Err(GateAbort::Cancelled) => "image.build cancelled",
-                Err(GateAbort::DeadlineExceeded) => "image.build deadline exceeded",
-                Err(GateAbort::EpochFailed) => "image.build epoch failed",
-                Ok(()) => "image.build failed",
-            })?;
-        import_attempt_image_tracked_ctx(&self.image_store, &digest, &backend, ctx, mutated)
-            .map_err(|_| "image.build import failed")?;
-        let evidence = ImageEffectEvidence::new(request_id, &digest);
-        evidence
-            .validate_result_identity(request_id)
-            .map_err(|_| "image.build result rejected")?;
-        Ok(evidence.resulting_digest().to_string())
-    }
-
-    /// Inspects one exact verified local image bounded by `ExecutionContext` (C7, A10).
-    pub(crate) fn inspect_image_blocking(
-        &self,
-        digest: &str,
-        ctx: &ExecutionContext,
-    ) -> Result<serde_json::Value, &'static str> {
-        ctx.check_gate().map_err(|abort| match abort {
-            GateAbort::Cancelled => "image.inspect cancelled",
-            GateAbort::DeadlineExceeded => "image.inspect deadline exceeded",
-            GateAbort::EpochFailed => "image.inspect epoch failed",
-        })?;
-        #[cfg(test)]
-        if let Some(layout) = &self.fixture_storage_layout {
-            if layout.digest != digest {
-                return Err("fixture image digest mismatch");
-            }
-            return Ok(layout.result_json());
-        }
-        self.persistent_volumes
-            .inspect_image_before(digest, ctx)
-            .map(|layout| layout.result_json())
-    }
-}
-
 /// Returns whether an acquire reference is an exact local-only content digest.
 fn is_canonical_local_digest(reference: &str) -> bool {
     reference.strip_prefix("sha256:").is_some_and(|hash| {
@@ -2447,6 +1786,7 @@ fn is_canonical_local_digest(reference: &str) -> bool {
 }
 
 /// Requires a ready route and live retained response task for Harness readiness.
+#[cfg(test)]
 fn harness_bridge_is_live(
     bridge: Option<&OpenSandboxBridge>,
     bootstrap_monitor: Option<&WorkerBootstrapMonitor>,
@@ -2505,7 +1845,7 @@ pub struct EpochCoordinator {
     #[cfg(test)]
     current_sandbox: Option<SandboxRef>,
     /// Native resources owned by each exact admitted incarnation (r15, A2).
-    // L4-DELETE: authoritative Sandbox facts moved to HostControl::sandbox_state (D1).
+    #[cfg(test)]
     live_sandboxes: BTreeMap<String, IncarnationResources>,
     /// Monotonic per-Epoch Host readiness sequence reported to Core on each connect/reconnect (H2).
     host_sequence: u64,
@@ -2542,6 +1882,7 @@ pub(crate) struct EpochIncarnationBindings {
     admitted_slots: BTreeMap<String, SandboxIncarnation>,
     /// Configured physical slot capacity (0 or 1 defaults to 1).
     max_slots: usize,
+    #[cfg(test)]
     stopped: BTreeMap<String, SandboxIncarnation>,
 }
 
@@ -2559,19 +1900,15 @@ pub(crate) enum StopIncarnationError {
 /// One Epoch-local original reservation, held even when the provider reply is lost.
 #[derive(Clone)]
 pub(crate) struct SandboxIncarnation {
-    pub(crate) object_id: String,
     pub(crate) id: String,
     pub(crate) original_request: String,
     pub(crate) attempt: String,
     pub(crate) storage: StorageAttachmentRequest,
     pub(crate) native_id: Option<String>,
     pub(crate) stop_deadline: Option<Instant>,
-    /// Monotonic `exec_id` currently executing an off-lock lifecycle mutation on this incarnation (C7 CAS).
-    pub(crate) owner_exec_id: Option<u64>,
-    /// Monotonic `exec_id` currently executing an off-lock transfer mutation on this incarnation (C7 CAS).
-    pub(crate) transfer_exec_id: Option<u64>,
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct IncarnationResources {
     pub(crate) sandbox: Option<SandboxRef>,
@@ -2691,123 +2028,6 @@ impl MemberFailureSignal {
 }
 
 /// Secret-bearing string scrubbed in-place on drop (C7, A7).
-// L4-DELETE: replaced by SecretBuf in staging.rs (D8).
-pub(crate) struct ZeroizingString(String);
-
-impl ZeroizingString {
-    pub(crate) fn new(value: String) -> Self {
-        Self(value)
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub(crate) fn to_owned_secret(&self) -> String {
-        self.0.clone()
-    }
-}
-
-impl Drop for ZeroizingString {
-    fn drop(&mut self) {
-        // SAFETY: filling a UTF-8 buffer with ASCII NUL (0x00) preserves valid UTF-8.
-        unsafe {
-            self.0.as_bytes_mut().fill(0);
-        }
-        self.0.clear();
-    }
-}
-
-/// Reason an execution aborted at or before an Effect-Start Permit (G1, G2, C7).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum GateAbort {
-    Cancelled,
-    DeadlineExceeded,
-    EpochFailed,
-}
-
-/// Unified per-execution cancellation, absolute deadline, and Epoch-liveness context (C7, Boundary #4/#5).
-#[derive(Clone)]
-pub(crate) struct ExecutionContext {
-    pub(crate) exec_id: u64,
-    pub(crate) deadline_at: Instant,
-    pub(crate) cancelled: Arc<AtomicBool>,
-    pub(crate) notify: Arc<tokio::sync::Notify>,
-    pub(crate) epoch_failed: MemberFailureSignal,
-}
-
-impl ExecutionContext {
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn is_epoch_failed(&self) -> bool {
-        self.epoch_failed.is_failed()
-    }
-
-    pub(crate) fn remaining(&self) -> Duration {
-        self.deadline_at.saturating_duration_since(Instant::now())
-    }
-
-    /// Synchronous contact-point check validating cancellation, absolute deadline, and Epoch liveness.
-    pub(crate) fn check_gate(&self) -> Result<(), GateAbort> {
-        if self.is_cancelled() {
-            return Err(GateAbort::Cancelled);
-        }
-        if self.is_epoch_failed() {
-            return Err(GateAbort::EpochFailed);
-        }
-        if Instant::now() >= self.deadline_at {
-            return Err(GateAbort::DeadlineExceeded);
-        }
-        Ok(())
-    }
-
-    /// Races any async future against cancellation, Epoch failure, and `deadline_at` (G1, G4, A3, A7).
-    pub(crate) async fn run_cancellable<F, T>(&self, fut: F) -> Result<T, GateAbort>
-    where
-        F: std::future::Future<Output = T>,
-    {
-        let notified = self.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        self.check_gate()?;
-        let deadline_sleep =
-            tokio::time::sleep_until(tokio::time::Instant::from_std(self.deadline_at));
-        tokio::select! {
-            biased;
-            () = &mut notified => Err(self.check_gate().err().unwrap_or(GateAbort::Cancelled)),
-            () = self.epoch_failed.cancelled() => Err(GateAbort::EpochFailed),
-            () = deadline_sleep => Err(GateAbort::DeadlineExceeded),
-            value = fut => Ok(value),
-        }
-    }
-
-    /// Sleeps for at most `backoff` clamped down to `deadline_at`, interruptibly via `notify` and `epoch_failed`.
-    pub(crate) async fn sleep_backoff(&self, backoff: Duration) -> Result<(), GateAbort> {
-        self.check_gate()?;
-        let rem = self.remaining();
-        if rem.is_zero() {
-            return Err(GateAbort::DeadlineExceeded);
-        }
-        let wait = backoff.min(rem);
-        self.run_cancellable(tokio::time::sleep(wait)).await?;
-        self.check_gate()
-    }
-}
-
-/// Races any async operation against `ExecutionContext` (cancellation, Epoch failure, and deadline).
-pub(crate) async fn race_execution_context<F, T>(
-    fut: F,
-    ctx: &ExecutionContext,
-) -> Result<T, GateAbort>
-where
-    F: std::future::Future<Output = T>,
-{
-    ctx.run_cancellable(fut).await
-}
-
-/// Sole owner of Runtime Epoch member handles and whole-group fencing.
 struct EpochMemberMonitor {
     mount_namespace: Option<Arc<OwnedFd>>,
     fence: mpsc::SyncSender<Option<EpochFault>>,
@@ -3028,47 +2248,6 @@ impl EpochMemberMonitor {
         }
     }
 
-    /// Non-blocking liveness check for pure in-memory coordinator critical sections (C6).
-    /// Returns any monitor worker handle to join after releasing the coordinator lock.
-    fn check_liveness_nonblocking(&mut self) -> Result<(), (EpochFault, Option<JoinHandle<()>>)> {
-        let mut detached_worker = if self.member_failure_signal.is_failed() {
-            self.worker.take()
-        } else {
-            None
-        };
-        let fault = match self.member_failure.try_recv() {
-            Ok(fault) => Some(fault),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Some(EpochFault::MemberExited(Some(MemberFailure::new(
-                    MemberFailureSubject::Unknown,
-                    MemberObservation::ProofUnavailable(MemberProofKind::MonitorDisconnected),
-                ))))
-            }
-            Err(mpsc::TryRecvError::Empty) => Self::watched_task_failure(&self.harness_tasks)
-                .map(|failure| EpochFault::MemberExited(Some(failure))),
-        };
-        if let Some(fault) = fault {
-            if let Some(worker) = self.request_fence_detached(fault.clone()) {
-                detached_worker = Some(worker);
-            }
-            let reported = self.member_failure.try_recv().unwrap_or(fault);
-            return Err((reported, detached_worker));
-        }
-        if let Some(worker) = detached_worker {
-            return Err((EpochFault::MemberExited(None), Some(worker)));
-        }
-        Ok(())
-    }
-
-    /// Requests one export-before-fence without blocking inside the coordinator critical section (C6).
-    fn request_fence_detached(&mut self, fault: EpochFault) -> Option<JoinHandle<()>> {
-        if let Some(inspection) = &self.inspection {
-            inspection.close();
-        }
-        let _ = self.fence.try_send(Some(fault));
-        self.worker.take()
-    }
-
     /// Joins the existing fence before a completed local effect can publish its result.
     fn check_liveness(&mut self) -> Result<(), EpochFault> {
         // The monitor publishes the fence before it can finish cleanup and send the fault.
@@ -3205,6 +2384,7 @@ async fn sandbox_delete_with_observation(
     (deletion.await, summary)
 }
 
+#[cfg(test)]
 async fn observe_sandbox_before_stop(
     observation: impl std::future::Future<Output = Option<serde_json::Value>>,
     operation_deadline: tokio::time::Instant,
@@ -3366,9 +2546,12 @@ impl EpochCoordinator {
                     return Err(EpochFault::PartialStart);
                 }
             };
-            let docker_ingress = match crate::docker_ingress::DockerIngress::start(
+            let docker_ingress = match crate::docker_ingress::DockerIngress::start_with_ctx(
                 &plan.run_root().join("gateway-docker.sock"),
                 plan.docker_socket(),
+                Arc::new(crate::exec_ctx::SystemClock::new()),
+                crate::exec_ctx::EpochCancelToken::new(),
+                None,
             ) {
                 Ok(ingress) => ingress,
                 Err(_) => {
@@ -3494,6 +2677,7 @@ impl EpochCoordinator {
             route_projection: OuterRouteProjection::new(),
             #[cfg(test)]
             current_sandbox: None,
+            #[cfg(test)]
             live_sandboxes: BTreeMap::new(),
             host_sequence: 0,
             docker_ingress: Some(docker_ingress),
@@ -3526,36 +2710,6 @@ impl EpochCoordinator {
         }
     }
 
-    /// Test-only readiness entry matching legacy witness fixtures while running all I/O off-lock (C7, A11).
-    #[cfg(test)]
-    pub(crate) async fn capture_readiness_inventory(
-        coordinator: &tokio::sync::Mutex<Self>,
-        receipt_store: &tokio::sync::Mutex<crate::receipt_store::ReceiptStore>,
-    ) -> Result<(), &'static str> {
-        let docker_socket = {
-            let coord_guard = coordinator.lock().await;
-            if coord_guard.docker_ingress.is_none() || coord_guard.fixture_stop_daemon.is_some() {
-                return Ok(());
-            }
-            coord_guard.image_backend.docker_socket().to_path_buf()
-        };
-        {
-            let store_guard = receipt_store.lock().await;
-            store_guard
-                .check_identity()
-                .map_err(|_| "Sandbox readiness receipt store unavailable")?;
-        }
-        let _containers =
-            crate::sandbox_stop::observe_readiness_containers(&docker_socket).await?;
-        let has_projection = {
-            let coord_guard = coordinator.lock().await;
-            coord_guard.source_projection.is_some()
-        };
-        if !has_projection {
-            return Err("Sandbox readiness mount owner unavailable");
-        }
-        Err("Sandbox readiness mount owner unavailable")
-    }
 }
 
 /// Snapshot inputs captured purely in memory before off-loop readiness observation (O1, D11).
@@ -3589,11 +2743,28 @@ pub(crate) struct WorkerEnv {
     pub file_staging_root: PathBuf,
     pub collection_scan_root: PathBuf,
     pub startup_context: opentelemetry::trace::SpanContext,
+    #[cfg(test)]
+    pub fixture_incarnation_names: BTreeMap<String, String>,
 }
 
 impl EpochCoordinator {
     /// Captures immutable per-Epoch worker handles for Image, Storage, and Transfer workers (D2).
     pub(crate) fn worker_env(&self) -> WorkerEnv {
+        #[cfg(test)]
+        let fixture_incarnation_names = self
+            .incarnation_bindings()
+            .map(|bindings| {
+                bindings
+                    .admitted_slots
+                    .values()
+                    .filter_map(|entry| {
+                        crate::openshell_address::sandbox_name(&entry.id)
+                            .ok()
+                            .map(|name| (name, entry.id.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         WorkerEnv {
             physical_epoch: self.physical_epoch.clone(),
             client: self.client.clone(),
@@ -3606,6 +2777,8 @@ impl EpochCoordinator {
             file_staging_root: self.file_staging_root.clone(),
             collection_scan_root: self.collection_scan_root().to_path_buf(),
             startup_context: self.startup_context.clone(),
+            #[cfg(test)]
+            fixture_incarnation_names,
         }
     }
 
@@ -3647,37 +2820,43 @@ impl EpochCoordinator {
         }
     }
 
-    /// Captures pure in-memory inputs for readiness census; returns `Ok(None)` for test fixtures
-    /// without a real Docker ingress mount owner (O1).
-    pub(crate) fn prepare_readiness_check(&self) -> Result<Option<ReadinessCheckInput>, &'static str> {
+    /// Captures pure in-memory readiness inputs from `HostControl` plus the Epoch's mount owner (O1, D1).
+    pub(crate) fn prepare_readiness_check_with_control(
+        &self,
+        control: &crate::host_control::HostControl,
+    ) -> Result<Option<ReadinessCheckInput>, &'static str> {
         #[cfg(test)]
         if self.docker_ingress.is_none() || self.fixture_stop_daemon.is_some() {
             return Ok(None);
         }
         let docker_socket = self.image_backend.docker_socket().to_path_buf();
-        let bindings = self
+        let slot_count = self
             .incarnation_bindings()
-            .ok_or("Sandbox readiness ledger unavailable")?;
-        let slot_count = bindings.max_slots.max(1);
-        let known: BTreeMap<
+            .map_or(1, |bindings| bindings.max_slots.max(1));
+        let mut known: BTreeMap<
             String,
             (
                 SandboxIncarnation,
                 Option<crate::credential_carrier::CredentialMountView>,
             ),
-        > = bindings
-            .admitted_slots
-            .values()
-            .map(|entry| {
-                let credential_view = self
-                    .live_sandboxes
-                    .get(&entry.id)
-                    .and_then(|resources| resources.credential_view.clone());
-                crate::openshell_address::sandbox_name(&entry.id)
-                    .map(|name| (name, (entry.clone(), credential_view)))
-                    .map_err(|_| "Sandbox readiness ledger identity invalid")
-            })
-            .collect::<Result<_, _>>()?;
+        > = BTreeMap::new();
+        for snap in control.readiness_known_sandboxes() {
+            let inc = SandboxIncarnation {
+                id: snap.incarnation_id,
+                original_request: snap.original_request,
+                attempt: String::new(),
+                storage: crate::persistent_volume::StorageAttachmentRequest {
+                    storage_ref: snap.storage.storage_ref,
+                    scope_digest: snap.storage.scope_digest,
+                    attachment_generation: snap.storage.attachment_generation,
+                    layout_digest: snap.storage.layout_digest,
+                    targets: Vec::new(),
+                },
+                native_id: snap.native_id,
+                stop_deadline: snap.stop_in_progress.then(Instant::now),
+            };
+            known.insert(snap.sandbox_name, (inc, snap.credential_view));
+        }
         let projection = self
             .source_projection
             .clone()
@@ -3692,43 +2871,7 @@ impl EpochCoordinator {
         }))
     }
 
-    /// Captures pure in-memory readiness inputs from `HostControl` plus the Epoch's mount owner (O1, D1).
-    pub(crate) fn prepare_readiness_check_with_control(
-        &self,
-        control: &crate::host_control::HostControl,
-    ) -> Result<Option<ReadinessCheckInput>, &'static str> {
-        let Some(mut input) = self.prepare_readiness_check()? else {
-            return Ok(None);
-        };
-        for snap in control.readiness_known_sandboxes() {
-            if input.known.contains_key(&snap.sandbox_name) {
-                continue;
-            }
-            let inc = SandboxIncarnation {
-                object_id: snap.object_id,
-                id: snap.incarnation_id,
-                original_request: snap.original_request,
-                attempt: String::new(),
-                storage: crate::persistent_volume::StorageAttachmentRequest {
-                    storage_ref: snap.storage.storage_ref,
-                    scope_digest: snap.storage.scope_digest,
-                    attachment_generation: snap.storage.attachment_generation,
-                    layout_digest: snap.storage.layout_digest,
-                    targets: Vec::new(),
-                },
-                native_id: snap.native_id,
-                stop_deadline: snap.stop_in_progress.then(Instant::now),
-                owner_exec_id: None,
-                transfer_exec_id: None,
-            };
-            input
-                .known
-                .insert(snap.sandbox_name, (inc, snap.credential_view));
-        }
-        Ok(Some(input))
-    }
-
-    /// Runs off-loop readiness checks against `SharedReceiptStore` without `ReceiptWriterHandle` (O1, D6).
+    /// Runs off-loop readiness checks against `SharedReceiptStore` (O1, D6).
     pub(crate) async fn execute_readiness_check_shared(
         input: ReadinessCheckInput,
         receipts: crate::receipt_store::SharedReceiptStore,
@@ -3912,185 +3055,6 @@ impl EpochCoordinator {
         })
     }
 
-    /// Runs all readiness receipt, container, and mount checks completely off-lock so the owner
-    /// loop can await this future inside `tokio::select!` without suspending ticks or exits (O1).
-    /// On untracked labeled containers, returns `(reason, untracked)` so `HostControl` emits T25 (D11).
-    pub(crate) async fn execute_readiness_check_off_loop(
-        input: ReadinessCheckInput,
-        receipt_writer: crate::receipt_store::ReceiptWriterHandle,
-    ) -> Result<ReadinessCheckOutput, (&'static str, Vec<(String, String)>)> {
-        receipt_writer
-            .check_identity()
-            .await
-            .map_err(|_| ("Sandbox readiness receipt store unavailable", Vec::new()))?;
-        let containers = crate::sandbox_stop::observe_readiness_containers(&input.docker_socket)
-            .await
-            .map_err(|reason| (reason, Vec::new()))?;
-        let slot_count = input.slot_count;
-        let known = input.known;
-        let projection = input.projection;
-        let persistent_volumes = input.persistent_volumes;
-        let computed = crate::attempt_runtime::spawn_epoch_blocking("readiness-probe", move || {
-            let (root, mounted) = projection
-                .readiness_mounts()
-                .map_err(|reason| (reason, Vec::new()))?;
-            if mounted.iter().any(|path| {
-                path.strip_prefix(&root)
-                    .ok()
-                    .and_then(|relative| relative.components().next())
-                    .and_then(|name| name.as_os_str().to_str())
-                    .is_none_or(|name| !known.contains_key(name))
-            }) {
-                return Err(("Sandbox readiness cannot attribute a mounted source", Vec::new()));
-            }
-            let untracked: Vec<(String, String)> = containers
-                .iter()
-                .filter(|item| !known.contains_key(&item.name))
-                .map(|item| (item.name.clone(), item.native_id.clone()))
-                .collect();
-            if !untracked.is_empty() {
-                return Err(("Sandbox readiness cannot attribute a container", untracked));
-            }
-            let mut workloads = BTreeMap::new();
-            let mut suspect = BTreeSet::new();
-            for item in &containers {
-                let (entry, _) = known
-                    .get(&item.name)
-                    .ok_or(("Sandbox readiness cannot attribute a container", Vec::new()))?;
-                if entry.native_id.as_deref() != Some(item.native_id.as_str()) {
-                    suspect.insert(&entry.id);
-                    continue;
-                }
-                let home = root.join(&item.name);
-                let mounts = item
-                    .mounts
-                    .as_array()
-                    .ok_or(("Sandbox readiness mount inventory invalid", Vec::new()))?;
-                if mounts.iter().any(|row| {
-                    row["Source"].as_str().is_none_or(|source| {
-                        let path = Path::new(source);
-                        path.starts_with(&root) && !path.starts_with(&home)
-                    })
-                }) {
-                    return Err((
-                        "Sandbox readiness mount source has no original owner",
-                        Vec::new(),
-                    ));
-                }
-                if item.workload && workloads.insert(&entry.id, item).is_some() {
-                    suspect.insert(&entry.id);
-                }
-            }
-            let mut candidates = Vec::new();
-            let mut live_mounts = BTreeSet::new();
-            for (name, (entry, credential_view)) in &known {
-                if suspect.contains(&entry.id) {
-                    continue;
-                }
-                let Some(item) = workloads.get(&entry.id) else {
-                    continue;
-                };
-                let home = root.join(name);
-                let rows = item
-                    .mounts
-                    .as_array()
-                    .ok_or(("Sandbox readiness mount inventory invalid", Vec::new()))?;
-                let volume = persistent_volumes.inspect(
-                    &entry.storage.storage_ref,
-                    entry.storage.attachment_generation,
-                );
-                let ledger_matches = volume["state"] == "attached"
-                    && volume["attachment"]["sandboxId"].as_str() == Some(name.as_str())
-                    && volume["scopeDigest"].as_str() == Some(entry.storage.scope_digest.as_str())
-                    && volume["layoutDigest"].as_str() == Some(entry.storage.layout_digest.as_str());
-                let mut volumes = 0;
-                for (index, target) in entry.storage.targets.iter().enumerate() {
-                    let source = home.join(index.to_string());
-                    let retained = volume["targets"].as_array().is_some_and(|targets| {
-                        targets.iter().any(|row| {
-                            row["target"].as_str() == Some(target.target.as_str())
-                                && row["volumeRef"].as_str() == Some(target.volume_ref.as_str())
-                                && row["initialized"] == true
-                        })
-                    });
-                    if retained
-                        && mounted.contains(&source)
-                        && rows
-                            .iter()
-                            .filter(|row| {
-                                row["Destination"].as_str() == Some(target.target.as_str())
-                                    && row["Type"] == "bind"
-                                    && row["RW"] == true
-                                    && row["Source"].as_str().map(Path::new)
-                                        == Some(source.as_path())
-                            })
-                            .count()
-                            == 1
-                    {
-                        volumes += 1;
-                    }
-                }
-                if ledger_matches && volumes > 0 {
-                    live_mounts.insert(entry.storage.storage_ref.clone());
-                }
-                let (carrier_mounts_len, carrier_mounts_ok) = match credential_view {
-                    Some(view) => (view.len(), view.verify_mounts(&item.mounts).is_ok()),
-                    None => (0, true),
-                };
-                let expected_mounts = entry.storage.targets.len() + carrier_mounts_len;
-                let reported_mounts = rows
-                    .iter()
-                    .filter_map(|row| row["Source"].as_str())
-                    .map(Path::new)
-                    .filter(|source| source.starts_with(&home))
-                    .collect::<BTreeSet<_>>();
-                let actual_mounts = mounted
-                    .iter()
-                    .filter(|source| source.starts_with(&home))
-                    .map(PathBuf::as_path)
-                    .collect::<BTreeSet<_>>();
-                // Omit an unverified survivor, not its reservation. Core quarantines the original.
-                if item.ready
-                    && ledger_matches
-                    && entry.stop_deadline.is_none()
-                    && volumes == entry.storage.targets.len()
-                    && actual_mounts.len() == expected_mounts
-                    && actual_mounts == reported_mounts
-                    && carrier_mounts_ok
-                {
-                    candidates.push(crate::receipt_store::LiveCreateCandidate {
-                        id: entry.id.clone(),
-                        original_request: entry.original_request.clone(),
-                        attempt: entry.attempt.clone(),
-                        storage: entry.storage.clone(),
-                    });
-                }
-            }
-            Ok((
-                live_mounts,
-                candidates,
-                !containers.is_empty() || !mounted.is_empty(),
-            ))
-        })
-        .await
-        .map_err(|_| ("Sandbox readiness mount owner unavailable", Vec::new()))??;
-        let (live_mounts, candidates, has_containers_or_mounts) = computed;
-        let confirmed_ids: Vec<String> = if candidates.is_empty() {
-            Vec::new()
-        } else {
-            receipt_writer
-                .confirm_live_creates(candidates)
-                .await
-                .map_err(|reason| (reason, Vec::new()))?
-        };
-        Ok(ReadinessCheckOutput {
-            slot_count,
-            live_mounts,
-            confirmed_ids,
-            has_containers_or_mounts,
-        })
-    }
-
     /// Commits a verified off-loop readiness snapshot purely in memory on the owner loop (O1).
     pub(crate) fn commit_readiness_check(
         &mut self,
@@ -4129,54 +3093,6 @@ impl EpochCoordinator {
                 live_sandboxes,
                 live_mounts: output.live_mounts.into_iter().collect(),
             })
-    }
-
-    /// Pure non-blocking inspection returning `(object_id, incarnation_id)` for any live Sandbox
-    /// whose standing bridge or bootstrap monitor has exited unexpectedly (D11 T16 emitter).
-    #[allow(dead_code)]
-    pub(crate) fn poll_standing_health_losses(&self) -> Vec<(String, String)> {
-        let Some(bindings) = self.incarnation_bindings() else {
-            return Vec::new();
-        };
-        let mut losses = Vec::new();
-        for (incarnation_id, inc) in &bindings.admitted_slots {
-            if inc.stop_deadline.is_some() {
-                continue;
-            }
-            if let Some(row) = self.live_sandboxes.get(incarnation_id)
-                && (row.bridge.is_some() || row.bootstrap.is_some())
-                && !harness_bridge_is_live(row.bridge.as_ref(), row.bootstrap.as_ref())
-            {
-                losses.push((inc.object_id.clone(), incarnation_id.clone()));
-            }
-        }
-        losses
-    }
-
-    /// Reads ledger, daemon and kernel facts before allowing an H2 readiness publication.
-    /// Zero filesystem, Docker, carrier-mutex, or receipt I/O runs while holding `coordinator` (C7, A11).
-    // L4-DELETE: replaced by O1 non-blocking prepare/execute/commit readiness check on owner loop.
-    #[allow(dead_code)]
-    pub(crate) async fn capture_readiness_inventory_with_handles(
-        coordinator: &tokio::sync::Mutex<Self>,
-        state_rx: &mut tokio::sync::mpsc::UnboundedReceiver<HostStateRequest>,
-        receipt_writer: &crate::receipt_store::ReceiptWriterHandle,
-    ) -> Result<(), &'static str> {
-        let Some(input) = coordinator.lock().await.prepare_readiness_check()? else {
-            return Ok(());
-        };
-        let fut = Self::execute_readiness_check_off_loop(input, receipt_writer.clone());
-        tokio::pin!(fut);
-        let output = loop {
-            tokio::select! {
-                biased;
-                Some(req) = state_rx.recv() => {
-                    coordinator.lock().await.handle_state_request(req);
-                }
-                res = &mut fut => break res.map_err(|(reason, _)| reason)?,
-            }
-        };
-        coordinator.lock().await.commit_readiness_check(output)
     }
 
     /// Returns only the ended startup context for one optional later-effect link.
@@ -4232,11 +3148,18 @@ impl EpochCoordinator {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn incarnation_id_for_name(&self, name: &str) -> Option<&str> {
         self.incarnation_bindings()?.admitted_slots.values().find_map(|entry| {
             (crate::openshell_address::sandbox_name(&entry.id).as_deref() == Ok(name))
                 .then_some(entry.id.as_str())
         })
+    }
+
+    /// Returns a cloned handle to the persistent volume store for tests.
+    #[cfg(test)]
+    pub(crate) fn persistent_volumes_handle(&self) -> PersistentVolumeStore {
+        self.persistent_volumes.clone()
     }
 
     /// Reserves the original incarnation before the first attachment or provider effect.
@@ -4247,16 +3170,15 @@ impl EpochCoordinator {
         request: &LifecycleEffectRequest,
         storage: &StorageAttachmentRequest,
     ) -> Result<(), crate::openshell_address::AddressError> {
-        self.reserve_incarnation_with_owner(id, id, request, storage, None)
+        self.reserve_incarnation_with_owner(id, request, storage)
     }
 
+    #[cfg(test)]
     fn reserve_incarnation_with_owner(
         &mut self,
-        object_id: &str,
         id: &str,
         request: &LifecycleEffectRequest,
         storage: &StorageAttachmentRequest,
-        owner_exec_id: Option<u64>,
     ) -> Result<(), crate::openshell_address::AddressError> {
         use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow};
 
@@ -4285,15 +3207,12 @@ impl EpochCoordinator {
             return Err(AddressError::Conflict);
         }
         let incarnation = SandboxIncarnation {
-            object_id: object_id.to_owned(),
             id: id.to_owned(),
             original_request: request.request_id().to_owned(),
             attempt: request.attempt_lineage().to_owned(),
             storage: storage.clone(),
             native_id: None,
             stop_deadline: None,
-            owner_exec_id,
-            transfer_exec_id: None,
         };
         let bindings = self
             .incarnation_bindings_mut()
@@ -4334,6 +3253,7 @@ impl EpochCoordinator {
     }
 
     /// Returns the provider scope owned by this coordinator and its private SDK connection.
+    #[cfg(test)]
     fn incarnation_scope(&self) -> crate::openshell_address::ProviderScope<'_> {
         crate::openshell_address::ProviderScope {
             gateway: self.client.endpoint(),
@@ -4343,6 +3263,7 @@ impl EpochCoordinator {
     }
 
     /// Reads the reserved row fields used by the canonical provider adapter.
+    #[cfg(test)]
     fn incarnation_row<'a>(
         &'a self,
         incarnation: &'a SandboxIncarnation,
@@ -4359,6 +3280,7 @@ impl EpochCoordinator {
     }
 
     /// A scoped Create failure must not end an independent original on the same Epoch.
+    #[cfg(test)]
     pub(crate) fn has_create_sibling(&self, incarnation_id: &str) -> bool {
         self.incarnation_bindings().is_some_and(|bindings| {
             bindings.admitted_slots.keys().any(|candidate| candidate != incarnation_id)
@@ -4636,6 +3558,7 @@ impl EpochCoordinator {
     }
 
     /// Projects the original storage tuple for an admitted incarnation before stop (r07, G5).
+    #[cfg(test)]
     pub(crate) fn admitted_storage(
         &self,
         id: &str,
@@ -4647,21 +3570,6 @@ impl EpochCoordinator {
         let bindings = self.incarnation_bindings()?;
         bindings
             .admitted_slots
-            .get(id)
-            .map(|entry| &entry.storage)
-    }
-
-    /// Projects the original storage tuple after the exact Stop returned a detach readback.
-    pub(crate) fn stopped_storage(
-        &self,
-        id: &str,
-        origin: &str,
-    ) -> Option<&StorageAttachmentRequest> {
-        if origin != self.physical_epoch {
-            return None;
-        }
-        self.incarnation_bindings()?
-            .stopped
             .get(id)
             .map(|entry| &entry.storage)
     }
@@ -5461,27 +4369,6 @@ impl EpochCoordinator {
         Ok(values)
     }
 
-    /// Returns a cloneable, lock-free handle for off-loop image object executors.
-    #[allow(dead_code)]
-    pub(crate) fn image_executor_handle(&self) -> ImageExecutorHandle {
-        ImageExecutorHandle {
-            epoch_root: self.epoch_root.clone(),
-            run_root: self.run_root.clone(),
-            image_store: self.image_store.clone(),
-            image_backend: self.image_backend.clone(),
-            persistent_volumes: self.persistent_volumes.clone(),
-            #[cfg(test)]
-            fixture_storage_layout: self.fixture_storage_layout.clone(),
-        }
-    }
-
-    /// A definite no-Sandbox observation names the failed Create, never a sibling.
-    pub(crate) fn has_no_live_sandbox(&self, sandbox_id: &str) -> bool {
-        self.incarnation_id_for_name(sandbox_id).is_none_or(|id| {
-            self.live_sandboxes.get(id).is_none_or(|row| row.sandbox.is_none())
-        })
-    }
-
     /// Verifies the selected image and prepares one exact retained attachment.
     #[cfg(test)]
     pub fn prepare_storage(
@@ -5561,13 +4448,7 @@ impl EpochCoordinator {
             .inspect(storage_ref, attachment_generation)
     }
 
-    /// The original shim starts once. Reconnection reuses the live route projection.
-    pub(crate) fn can_start_incarnation_bridge(&self, id: &str) -> bool {
-        self.live_sandboxes.get(id).is_some_and(|row| {
-            row.sandbox.is_some() && row.bridge.is_none() && row.bootstrap.is_none()
-        })
-    }
-
+    #[cfg(test)]
     pub(crate) fn has_live_incarnation_bridge(&self, id: &str) -> bool {
         self.live_sandboxes.get(id).is_some_and(|row| {
             harness_bridge_is_live(row.bridge.as_ref(), row.bootstrap.as_ref())
@@ -5874,18 +4755,55 @@ impl EpochCoordinator {
         })
     }
 
-    /// Legacy synchronous test shim kept only for untouched `#[cfg(test)]` image-acquisition tests (V-5).
+    /// Test-only synchronous image-acquisition helper for untouched unit tests (V-5).
     #[cfg(test)]
     pub fn acquire_image(
         &mut self,
         request_id: &str,
         reference: &str,
     ) -> Result<ImageEffectEvidence, &'static str> {
-        let handle = self.image_executor_handle();
+        let ctx = crate::exec_ctx::ExecCtx::bind(
+            crate::host_control::AttemptId::for_test(1),
+            crate::exec_ctx::OwnerBudget::new(900_000, None, None),
+            Instant::now(),
+            Arc::new(crate::exec_ctx::SystemClock::new()),
+            crate::exec_ctx::AttemptCancelHandle::new(),
+            crate::exec_ctx::EpochCancelToken::new(),
+        );
         let digest = tokio::task::block_in_place(|| {
-            self.runtime
-                .block_on(handle.acquire_image_async(request_id, reference))
+            self.runtime.block_on(async {
+                if is_canonical_local_digest(reference) {
+                    Ok(reference.to_owned())
+                } else {
+                    let acquisition = RegistryAcquisition::validate(
+                        crate::image_acquisition::AcquisitionTrigger::AuthorizedAttempt,
+                        reference,
+                        &BTreeSet::from(["docker.io".to_owned(), "ghcr.io".to_owned()]),
+                    )
+                    .map_err(|_| "image.acquire rejected")?;
+                    let acquired_at = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| "image.acquire clock unavailable")?
+                        .as_secs();
+                    let staging = self.epoch_root.join("acquisitions").join(format!(
+                        "acquire-{}-{}",
+                        request_id,
+                        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+                    ));
+                    if let Some(parent) = staging.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    acquisition
+                        .acquire_with_ctx(&ctx, &staging, &self.image_store, acquired_at)
+                        .await
+                        .map_err(|error| error.report_effect_failure(&mut io::stderr().lock()))
+                }
+            })
         })?;
+        let contacted = AtomicBool::new(false);
+        self.image_backend
+            .import_attempt_image_with_ctx(&self.image_store, &digest, &ctx, &contacted)
+            .map_err(|_| "image.acquire import failed")?;
         let evidence = ImageEffectEvidence::new(request_id, &digest);
         evidence
             .validate_result_identity(request_id)
@@ -6288,3062 +5206,6 @@ impl Drop for EpochCoordinator {
         if let Some(daemon) = &self.fixture_stop_daemon {
             daemon.abort();
         }
-    }
-}
-
-/// Full 6-tuple identity witness validated on every `apply_host_mutation` call (C7, Boundary #2, A12).
-// L4-DELETE: replaced by HostControl AttemptKey + PublicationProposal (D1, D4, D7).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HostIdentity {
-    pub(crate) object_id: String,
-    pub(crate) incarnation_id: String,
-    pub(crate) attachment_generation: u64,
-    pub(crate) exec_id: u64,
-    pub(crate) expected_native_id: Option<String>,
-    pub(crate) expected_transfer_exec_id: Option<u64>,
-}
-
-/// Failure from `EpochCoordinator::apply_host_mutation` (C7, Boundary #2, A12).
-// L4-DELETE: replaced by HostControl PublicationRefusal + ControlEvent::InvalidateEpoch (D1, D7).
-pub(crate) enum HostApplyError {
-    /// Identity witness or precondition did not match; NO state mutated, NO fence, NO ingress close.
-    Mismatch(&'static str),
-    /// Epoch member fault observed after identity matched; caller joins detached monitor worker off-lock.
-    EpochFault(Option<JoinHandle<()>>),
-}
-
-/// Closed set of Host state mutations applied exclusively through `EpochCoordinator::apply_host_mutation` (C7, Boundary #2).
-// L4-DELETE: replaced by HostControl PublicationProposal + AttemptReturns (D1, D2, D7).
-pub(crate) enum HostMutation {
-    CreateRetireUnmaterialized {
-        request: LifecycleEffectRequest,
-    },
-    CreateBindReady {
-        sandbox: SandboxRef,
-        carrier: Option<crate::credential_carrier::CredentialCarrier>,
-    },
-    CreateRejectedBeginStop {
-        name: String,
-        resident_id: Option<String>,
-        carrier: Option<crate::credential_carrier::CredentialCarrier>,
-        stop_deadline: Instant,
-    },
-    CreateUncertain {
-        request: LifecycleEffectRequest,
-        carrier: Option<crate::credential_carrier::CredentialCarrier>,
-        loss: CreateCertaintyLossPoint,
-        elapsed: Duration,
-    },
-    BridgeCommitOpened {
-        bridge: OpenSandboxBridge,
-        exec_monitor: WorkerBootstrapMonitor,
-    },
-    BridgeTakeForClose,
-    ReleaseLifecycleClaim,
-    StopReproveDeleted,
-    StopReprovePending {
-        shared_host_dead: bool,
-    },
-    StopOriginalDeleted {
-        name: String,
-    },
-    StopOriginalPending {
-        resources: IncarnationResources,
-        shared_host_dead: bool,
-    },
-    CommitStaticProviderEvidence {
-        binding: crate::openshell_provider_delivery::StaticProviderBinding,
-        material: ZeroizingString,
-    },
-    CredentialTakeForImport,
-    CredentialReturnAfterImport {
-        carrier: crate::credential_carrier::CredentialCarrier,
-    },
-    ReleaseTransferClaim,
-}
-
-/// By-value outcome returned by `EpochCoordinator::apply_host_mutation` (C7, Boundary #2).
-// L4-DELETE: replaced by HostControl PublicationDecision + AttemptLoans (D1, D2, D7).
-pub(crate) enum HostApplyOutcome {
-    Unit,
-    StopPlan(Box<StopOriginalPlan>),
-    Bridge(OpenSandboxBridge),
-    Storage(StorageAttachmentRequest),
-    StaticProviderCommitted {
-        binding: crate::openshell_provider_delivery::StaticProviderBinding,
-        prior: Vec<crate::openshell_provider_delivery::StaticProviderBinding>,
-    },
-    CredentialCarrier(crate::credential_carrier::CredentialCarrier),
-    FenceWorker(Option<JoinHandle<()>>),
-}
-
-/// Request from an off-loop executor to the sole `EpochCoordinator` owner (C7, Boundary #1).
-// L4-DELETE: replaced by HostControl AttemptGrant + publish/exited (D1, D2).
-pub(crate) enum HostStateRequest {
-    PersistentVolumesHandle {
-        ctx: ExecutionContext,
-        reply: tokio::sync::oneshot::Sender<PersistentVolumeStore>,
-    },
-    IncarnationIdForName {
-        name: String,
-        reply: tokio::sync::oneshot::Sender<Option<String>>,
-    },
-    HasNoLiveSandbox {
-        sandbox_name: String,
-        reply: tokio::sync::oneshot::Sender<bool>,
-    },
-    LookupStopStorage {
-        incarnation_id: String,
-        physical_epoch: String,
-        ctx: ExecutionContext,
-        reply: tokio::sync::oneshot::Sender<Option<StorageAttachmentRequest>>,
-    },
-    BeginCreatePlan {
-        object_id: String,
-        incarnation_id: String,
-        expected_epoch: String,
-        request: LifecycleEffectRequest,
-        storage: StorageAttachmentRequest,
-        ctx: ExecutionContext,
-        reply: tokio::sync::oneshot::Sender<Result<Box<CreatePlan>, &'static str>>,
-    },
-    BeginBridgeOpenPlan {
-        incarnation_id: String,
-        generation: u64,
-        ctx: ExecutionContext,
-        reply: tokio::sync::oneshot::Sender<Result<BridgeOpenDecision, &'static str>>,
-    },
-    BeginBridgeClosePlan {
-        incarnation_id: String,
-        generation: u64,
-        ctx: ExecutionContext,
-        reply: tokio::sync::oneshot::Sender<Option<Box<BridgeClosePlan>>>,
-    },
-    BeginStopPlan {
-        incarnation_id: String,
-        origin: String,
-        name: String,
-        stop_deadline: Instant,
-        ctx: ExecutionContext,
-        reply: tokio::sync::oneshot::Sender<StopPlan>,
-    },
-    PlanTransferImport {
-        incarnation_id: String,
-        generation: u64,
-        ctx: ExecutionContext,
-        reply: tokio::sync::oneshot::Sender<Result<Box<ImportPlan>, &'static str>>,
-    },
-    PlanTransferExport {
-        incarnation_id: String,
-        ctx: ExecutionContext,
-        reply: tokio::sync::oneshot::Sender<Result<Box<ExportPlan>, &'static str>>,
-    },
-    PlanTransferCollect {
-        sandbox_name: String,
-        storage_ref: String,
-        scope_digest: String,
-        attachment_generation: u64,
-        ctx: ExecutionContext,
-        reply: tokio::sync::oneshot::Sender<Result<Box<CollectPlan>, &'static str>>,
-    },
-    ApplyMutation {
-        expected: HostIdentity,
-        mutation: HostMutation,
-        reply: tokio::sync::oneshot::Sender<Result<HostApplyOutcome, HostApplyError>>,
-    },
-    TakeBridgeForClose {
-        expected: HostIdentity,
-        ctx: ExecutionContext,
-        reply: tokio::sync::oneshot::Sender<Result<HostApplyOutcome, HostApplyError>>,
-    },
-}
-
-/// Lock-free channel handle to the sole `EpochCoordinator` state writer (C7, Boundary #1).
-// L4-DELETE: replaced by HostControl pure owner + AttemptRuntime (D1, D2, D3).
-#[derive(Clone)]
-pub(crate) struct HostStateHandle {
-    tx: tokio::sync::mpsc::UnboundedSender<HostStateRequest>,
-}
-
-impl HostStateHandle {
-    /// Creates a production `(handle, receiver)` pair served directly on the owner loop in `main.rs`.
-    #[allow(dead_code)]
-    pub(crate) fn channel() -> (Self, tokio::sync::mpsc::UnboundedReceiver<HostStateRequest>) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        (Self { tx }, rx)
-    }
-
-    /// Test-only adapter bridging legacy witness fixtures that construct `Arc<Mutex<EpochCoordinator>>`.
-    #[cfg(test)]
-    pub(crate) fn spawn_test_adapter_with_meta(
-        coordinator: Arc<tokio::sync::Mutex<EpochCoordinator>>,
-    ) -> (
-        Self,
-        opentelemetry::trace::SpanContext,
-        MemberFailureSignal,
-    ) {
-        let (startup_context, epoch_failed) = coordinator
-            .try_lock()
-            .map(|guard| {
-                (
-                    guard.startup_context().clone(),
-                    guard.member_failure_signal(),
-                )
-            })
-            .unwrap_or_else(|_| {
-                (
-                    opentelemetry::trace::SpanContext::empty_context(),
-                    MemberFailureSignal::new(),
-                )
-            });
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HostStateRequest>();
-        tokio::spawn(async move {
-            while let Some(req) = rx.recv().await {
-                let mut guard = coordinator.lock().await;
-                guard.handle_state_request(req);
-            }
-        });
-        (Self { tx }, startup_context, epoch_failed)
-    }
-
-    pub(crate) async fn persistent_volumes_handle(
-        &self,
-        ctx: &ExecutionContext,
-    ) -> Result<PersistentVolumeStore, GateAbort> {
-        ctx.check_gate()?;
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(HostStateRequest::PersistentVolumesHandle {
-                ctx: ctx.clone(),
-                reply,
-            })
-            .map_err(|_| GateAbort::EpochFailed)?;
-        ctx.run_cancellable(rx)
-            .await?
-            .map_err(|_| ctx.check_gate().err().unwrap_or(GateAbort::EpochFailed))
-    }
-
-    pub(crate) async fn incarnation_id_for_name(&self, name: String) -> Option<String> {
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(HostStateRequest::IncarnationIdForName { name, reply })
-            .ok()?;
-        rx.await.ok().flatten()
-    }
-
-    pub(crate) async fn has_no_live_sandbox(&self, sandbox_name: String) -> bool {
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        if self
-            .tx
-            .send(HostStateRequest::HasNoLiveSandbox {
-                sandbox_name,
-                reply,
-            })
-            .is_err()
-        {
-            return false;
-        }
-        rx.await.unwrap_or(false)
-    }
-
-    pub(crate) async fn lookup_stop_storage(
-        &self,
-        incarnation_id: String,
-        physical_epoch: String,
-        ctx: &ExecutionContext,
-    ) -> Result<Option<StorageAttachmentRequest>, GateAbort> {
-        ctx.check_gate()?;
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(HostStateRequest::LookupStopStorage {
-                incarnation_id,
-                physical_epoch,
-                ctx: ctx.clone(),
-                reply,
-            })
-            .map_err(|_| GateAbort::EpochFailed)?;
-        ctx.run_cancellable(rx)
-            .await?
-            .map_err(|_| ctx.check_gate().err().unwrap_or(GateAbort::EpochFailed))
-    }
-
-    pub(crate) async fn begin_create_plan(
-        &self,
-        object_id: String,
-        incarnation_id: String,
-        expected_epoch: String,
-        request: LifecycleEffectRequest,
-        storage: StorageAttachmentRequest,
-        ctx: &ExecutionContext,
-    ) -> Result<Result<Box<CreatePlan>, &'static str>, GateAbort> {
-        ctx.check_gate()?;
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(HostStateRequest::BeginCreatePlan {
-                object_id,
-                incarnation_id,
-                expected_epoch,
-                request,
-                storage,
-                ctx: ctx.clone(),
-                reply,
-            })
-            .map_err(|_| GateAbort::EpochFailed)?;
-        ctx.run_cancellable(rx)
-            .await?
-            .map_err(|_| ctx.check_gate().err().unwrap_or(GateAbort::EpochFailed))
-    }
-
-    pub(crate) async fn begin_bridge_open_plan(
-        &self,
-        incarnation_id: String,
-        generation: u64,
-        ctx: &ExecutionContext,
-    ) -> Result<Result<BridgeOpenDecision, &'static str>, GateAbort> {
-        ctx.check_gate()?;
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(HostStateRequest::BeginBridgeOpenPlan {
-                incarnation_id,
-                generation,
-                ctx: ctx.clone(),
-                reply,
-            })
-            .map_err(|_| GateAbort::EpochFailed)?;
-        ctx.run_cancellable(rx)
-            .await?
-            .map_err(|_| ctx.check_gate().err().unwrap_or(GateAbort::EpochFailed))
-    }
-
-    pub(crate) async fn begin_bridge_close_plan(
-        &self,
-        incarnation_id: String,
-        generation: u64,
-        ctx: &ExecutionContext,
-    ) -> Result<Option<Box<BridgeClosePlan>>, GateAbort> {
-        ctx.check_gate()?;
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(HostStateRequest::BeginBridgeClosePlan {
-                incarnation_id,
-                generation,
-                ctx: ctx.clone(),
-                reply,
-            })
-            .map_err(|_| GateAbort::EpochFailed)?;
-        ctx.run_cancellable(rx)
-            .await?
-            .map_err(|_| ctx.check_gate().err().unwrap_or(GateAbort::EpochFailed))
-    }
-
-    pub(crate) async fn begin_stop_plan(
-        &self,
-        incarnation_id: String,
-        origin: String,
-        name: String,
-        stop_deadline: Instant,
-        ctx: &ExecutionContext,
-    ) -> Result<StopPlan, GateAbort> {
-        ctx.check_gate()?;
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(HostStateRequest::BeginStopPlan {
-                incarnation_id,
-                origin,
-                name,
-                stop_deadline,
-                ctx: ctx.clone(),
-                reply,
-            })
-            .map_err(|_| GateAbort::EpochFailed)?;
-        ctx.run_cancellable(rx)
-            .await?
-            .map_err(|_| ctx.check_gate().err().unwrap_or(GateAbort::EpochFailed))
-    }
-
-    pub(crate) async fn plan_transfer_import(
-        &self,
-        incarnation_id: String,
-        generation: u64,
-        ctx: &ExecutionContext,
-    ) -> Result<Result<Box<ImportPlan>, &'static str>, GateAbort> {
-        ctx.check_gate()?;
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(HostStateRequest::PlanTransferImport {
-                incarnation_id,
-                generation,
-                ctx: ctx.clone(),
-                reply,
-            })
-            .map_err(|_| GateAbort::EpochFailed)?;
-        ctx.run_cancellable(rx)
-            .await?
-            .map_err(|_| ctx.check_gate().err().unwrap_or(GateAbort::EpochFailed))
-    }
-
-    pub(crate) async fn plan_transfer_export(
-        &self,
-        incarnation_id: String,
-        ctx: &ExecutionContext,
-    ) -> Result<Result<Box<ExportPlan>, &'static str>, GateAbort> {
-        ctx.check_gate()?;
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(HostStateRequest::PlanTransferExport {
-                incarnation_id,
-                ctx: ctx.clone(),
-                reply,
-            })
-            .map_err(|_| GateAbort::EpochFailed)?;
-        ctx.run_cancellable(rx)
-            .await?
-            .map_err(|_| ctx.check_gate().err().unwrap_or(GateAbort::EpochFailed))
-    }
-
-    pub(crate) async fn plan_transfer_collect(
-        &self,
-        sandbox_name: String,
-        storage_ref: String,
-        scope_digest: String,
-        attachment_generation: u64,
-        ctx: &ExecutionContext,
-    ) -> Result<Result<Box<CollectPlan>, &'static str>, GateAbort> {
-        ctx.check_gate()?;
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(HostStateRequest::PlanTransferCollect {
-                sandbox_name,
-                storage_ref,
-                scope_digest,
-                attachment_generation,
-                ctx: ctx.clone(),
-                reply,
-            })
-            .map_err(|_| GateAbort::EpochFailed)?;
-        ctx.run_cancellable(rx)
-            .await?
-            .map_err(|_| ctx.check_gate().err().unwrap_or(GateAbort::EpochFailed))
-    }
-
-    /// Submits one post-plan mutation to the sole writer through `apply_host_mutation` (C7, Boundary #2).
-    pub(crate) async fn apply_host_mutation(
-        &self,
-        expected: HostIdentity,
-        mutation: HostMutation,
-    ) -> Result<HostApplyOutcome, HostApplyError> {
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        if self
-            .tx
-            .send(HostStateRequest::ApplyMutation {
-                expected,
-                mutation,
-                reply,
-            })
-            .is_err()
-        {
-            return Err(HostApplyError::EpochFault(None));
-        }
-        rx.await.unwrap_or(Err(HostApplyError::EpochFault(None)))
-    }
-
-    /// Takes a live bridge handle for close only while `ctx` has not been cancelled/timed-out/fenced (C7, A3).
-    pub(crate) async fn take_bridge_for_close(
-        &self,
-        expected: HostIdentity,
-        ctx: &ExecutionContext,
-    ) -> Result<Result<HostApplyOutcome, HostApplyError>, GateAbort> {
-        ctx.check_gate()?;
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(HostStateRequest::TakeBridgeForClose {
-                expected,
-                ctx: ctx.clone(),
-                reply,
-            })
-            .map_err(|_| GateAbort::EpochFailed)?;
-        ctx.run_cancellable(rx)
-            .await?
-            .map_err(|_| ctx.check_gate().err().unwrap_or(GateAbort::EpochFailed))
-    }
-}
-
-/// Joins a detached monitor worker handle after releasing the coordinator critical section (C6).
-pub(crate) fn join_detached_worker(worker: Option<JoinHandle<()>>) {
-    if let Some(worker) = worker {
-        let _ = worker.join();
-    }
-}
-
-fn incarnation_scope_for<'a>(
-    client: &'a NanoHostOpenShellClient,
-    physical_epoch: &'a str,
-) -> crate::openshell_address::ProviderScope<'a> {
-    crate::openshell_address::ProviderScope {
-        gateway: client.endpoint(),
-        workspace: crate::openshell_address::GATEWAY_WORKSPACE,
-        host_epoch: physical_epoch,
-    }
-}
-
-fn incarnation_row_for<'a>(
-    scope: crate::openshell_address::ProviderScope<'a>,
-    incarnation: &'a SandboxIncarnation,
-) -> crate::openshell_address::IncarnationRow<'a> {
-    crate::openshell_address::IncarnationRow {
-        scope,
-        incarnation: &incarnation.id,
-        mapping_version: 1,
-        create_intent: &incarnation.original_request,
-        native_id: incarnation.native_id.as_deref(),
-        attachment_generation: incarnation.storage.attachment_generation,
-        stopped: incarnation.stop_deadline.is_some(),
-    }
-}
-
-/// Owned snapshot for proving an admitted incarnation against the Gateway off-lock (C7).
-#[derive(Clone)]
-pub(crate) struct ProvePlan {
-    pub(crate) identity: HostIdentity,
-    #[cfg(test)]
-    pub(crate) cas: HostIdentity,
-    pub(crate) sandbox: SandboxRef,
-    pub(crate) client: NanoHostOpenShellClient,
-    pub(crate) runtime: Handle,
-    pub(crate) physical_epoch: String,
-    pub(crate) docker_socket: PathBuf,
-    pub(crate) incarnation: SandboxIncarnation,
-}
-
-impl ProvePlan {
-    /// Inspects the admitted incarnation natively async under `ExecutionContext` (C7, A7, A10).
-    /// No `spawn_blocking` queue stall and no independent 5s timeout cap.
-    pub(crate) async fn prove_before_async(
-        &self,
-        ctx: &ExecutionContext,
-    ) -> Result<SandboxRef, crate::openshell_address::AddressError> {
-        use crate::openshell_address::{AddressError, BoundAddress};
-
-        if ctx.check_gate().is_err() {
-            return Err(AddressError::Unknown);
-        }
-        let scope = incarnation_scope_for(&self.client, &self.physical_epoch);
-        let mut rows = [incarnation_row_for(scope, &self.incarnation)];
-        let address = BoundAddress::from_rows(scope, &mut rows, &self.incarnation.id)?;
-        let observed = race_execution_context(self.client.inspect_incarnation(&address), ctx)
-            .await
-            .map_err(|_| AddressError::Unknown)??;
-        let observed = observed.ok_or(AddressError::Unknown)?;
-        if observed.phase != openshell_sdk::SandboxPhase::Ready
-            || observed.name != self.sandbox.name
-        {
-            return Err(AddressError::Conflict);
-        }
-        Ok(self.sandbox.clone())
-    }
-
-    /// Blocking-pool wrapper for `prove_before_async` that checks `ExecutionContext` immediately
-    /// upon worker entry so a withdrawn queued proof never contacts the Gateway (C7, A7).
-    pub(crate) fn prove_before(
-        &self,
-        ctx: &ExecutionContext,
-    ) -> Result<SandboxRef, crate::openshell_address::AddressError> {
-        use crate::openshell_address::AddressError;
-        if ctx.check_gate().is_err() {
-            return Err(AddressError::Unknown);
-        }
-        self.runtime.block_on(self.prove_before_async(ctx))
-    }
-}
-
-/// Owned snapshot for executing Sandbox Create off-lock (C7).
-pub(crate) struct CreatePlan {
-    pub(crate) identity: HostIdentity,
-    #[cfg(test)]
-    pub(crate) cas: HostIdentity,
-    pub(crate) name: String,
-    pub(crate) request: LifecycleEffectRequest,
-    pub(crate) storage: StorageAttachmentRequest,
-    pub(crate) incarnation: SandboxIncarnation,
-    pub(crate) client: NanoHostOpenShellClient,
-    pub(crate) runtime: Handle,
-    pub(crate) persistent_volumes: PersistentVolumeStore,
-    pub(crate) docker_socket: PathBuf,
-    pub(crate) run_root: PathBuf,
-    pub(crate) physical_epoch: String,
-    pub(crate) mount_namespace: Option<Arc<OwnedFd>>,
-    pub(crate) source_projection: Option<crate::sandbox_stop::SourceProjection>,
-    pub(crate) docker_ingress: Option<crate::docker_ingress::DockerIngressHandle>,
-    #[cfg(test)]
-    pub(crate) has_s0_docker: bool,
-    #[cfg(test)]
-    pub(crate) fixture_storage_failure: Option<&'static str>,
-    #[cfg(test)]
-    pub(crate) fixture_storage_layout: Option<crate::persistent_volume::ImageStorageLayout>,
-}
-
-/// Outcome of the off-lock Gateway Create call, returned by value for `apply_host_mutation` (C7).
-pub(crate) enum CreateOffLockOutcome {
-    Ready {
-        sandbox: SandboxRef,
-        credential_mismatch: bool,
-    },
-    Rejected {
-        resident_id: Option<String>,
-        absent: bool,
-    },
-    Uncertain {
-        loss: CreateCertaintyLossPoint,
-        reason: &'static str,
-        elapsed: Duration,
-    },
-    PreContactErr(&'static str),
-}
-
-impl CreatePlan {
-    /// Verifies the image and prepares one retained attachment bounded by `ExecutionContext`.
-    /// Flips `started` at the contact-point permit immediately before storage mutation (C7, A3, A10).
-    pub(crate) fn prepare_storage(
-        &mut self,
-        image_digest: &str,
-        ctx: &ExecutionContext,
-        started: &AtomicBool,
-    ) -> Result<Vec<StorageMount>, &'static str> {
-        ctx.check_gate()
-            .map_err(|_| "sandbox Create aborted before storage attach")?;
-        #[cfg(test)]
-        if let Some(error) = self.fixture_storage_failure {
-            return Err(error);
-        }
-        let permit = || {
-            ctx.check_gate()
-                .map_err(|_| "sandbox Create aborted before storage attach")?;
-            started.store(true, Ordering::SeqCst);
-            Ok(())
-        };
-        #[cfg(test)]
-        if let Some(layout) = &self.fixture_storage_layout {
-            let mut mounts = self
-                .persistent_volumes
-                .attach_before(&self.name, &self.storage, layout, ctx, permit)?;
-            if self.has_s0_docker {
-                return Ok(mounts);
-            }
-            for mount in &mut mounts {
-                mount.source = Path::new(crate::persistent_volume::PERSISTENT_VOLUME_ROOT)
-                    .join("create-fixture")
-                    .join(
-                        mount
-                            .source
-                            .file_name()
-                            .ok_or("fixture volume name unavailable")?,
-                    );
-            }
-            return Ok(mounts);
-        }
-        let layout = self
-            .persistent_volumes
-            .inspect_image_before(image_digest, ctx)?;
-        self.persistent_volumes
-            .attach_before(&self.name, &self.storage, &layout, ctx, permit)
-    }
-
-    /// Prepares transient credential sources off-lock bounded by `ExecutionContext` and returns the
-    /// owned `CredentialCarrier` by value (zero mutex, C7, A10, A11).
-    pub(crate) fn prepare_credentials(
-        &self,
-        image_digest: &str,
-        bindings: Vec<crate::credential_carrier::CredentialBinding>,
-        mounts: &mut Vec<StorageMount>,
-        ctx: &ExecutionContext,
-    ) -> Result<Option<crate::credential_carrier::CredentialCarrier>, &'static str> {
-        if bindings.is_empty() {
-            return Ok(None);
-        }
-        ctx.check_gate()
-            .map_err(|_| "sandbox Create aborted before credential prepare")?;
-        let layout = self
-            .persistent_volumes
-            .inspect_image_before(image_digest, ctx)?;
-        ctx.check_gate()
-            .map_err(|_| "sandbox Create aborted before credential prepare")?;
-        let points = self.persistent_volumes.prepare_credential_targets(
-            mounts,
-            &bindings,
-            layout.uid,
-            layout.gid,
-        )?;
-        let namespace = self
-            .mount_namespace
-            .clone()
-            .ok_or("credential backend mount domain unavailable")?;
-        ctx.check_gate()
-            .map_err(|_| "sandbox Create aborted before credential prepare")?;
-        let carrier = crate::credential_carrier::CredentialCarrier::create_in_namespace(
-            namespace,
-            &self.run_root,
-            &self.name,
-            bindings,
-            layout.uid,
-            layout.gid,
-            points,
-        )?;
-        mounts.extend(carrier.mounts());
-        Ok(Some(carrier))
-    }
-
-    /// Removes an unsubmitted writer off-lock when preparation failed before Gateway contact.
-    pub(crate) fn release_unsubmitted_storage(&mut self) -> Result<(), &'static str> {
-        self.persistent_volumes
-            .release_unsubmitted_writer(&WriterAbsenceProof(Some(&self.name)), &self.storage)
-    }
-
-    /// Inspects the target volume association off-lock.
-    pub(crate) fn inspect_storage(&self) -> serde_json::Value {
-        self.persistent_volumes
-            .inspect(&self.storage.storage_ref, self.storage.attachment_generation)
-    }
-
-    /// Runs source projection, Docker ingress admission, Gateway Create, and credential mount proof off-lock
-    /// strictly under `ExecutionContext` (zero independent 120s timeout, contact-point permits, C7, A3, A10).
-    pub(crate) fn execute_create_off_lock(
-        &self,
-        spec: SandboxSpec,
-        policy: SandboxPolicy,
-        mounts: &[StorageMount],
-        carrier: &mut Option<crate::credential_carrier::CredentialCarrier>,
-        ctx: &ExecutionContext,
-        started: &AtomicBool,
-    ) -> CreateOffLockOutcome {
-        use crate::openshell_address::BoundAddress;
-
-        if ctx.check_gate().is_err() {
-            return CreateOffLockOutcome::PreContactErr("sandbox Create aborted before contact");
-        }
-        let projection = match self
-            .source_projection
-            .as_ref()
-            .map(|projection| projection.prepare(&self.name, mounts))
-            .transpose()
-        {
-            Ok(projection) => projection,
-            Err(reason) => return CreateOffLockOutcome::PreContactErr(reason),
-        };
-        if ctx.check_gate().is_err() {
-            return CreateOffLockOutcome::PreContactErr("sandbox Create aborted before contact");
-        }
-        if let Some(ingress) = &self.docker_ingress
-            && let Err(reason) = ingress.admit(&self.name)
-        {
-            return CreateOffLockOutcome::PreContactErr(reason);
-        }
-        if let Some(path) = &projection
-            && let Some(carrier) = carrier.as_mut()
-            && let Some(first) = mounts.iter().position(|mount| mount.credential.is_some())
-        {
-            carrier.record_projection(path.clone(), first);
-        }
-        if ctx.check_gate().is_err() {
-            return CreateOffLockOutcome::PreContactErr("sandbox Create deadline exceeded");
-        }
-        let started_at = Instant::now();
-        let scope = incarnation_scope_for(&self.client, &self.physical_epoch);
-        let mut rows = [incarnation_row_for(scope, &self.incarnation)];
-        let Ok(address) = BoundAddress::from_rows(scope, &mut rows, &self.incarnation.id) else {
-            return CreateOffLockOutcome::PreContactErr("sandbox Create original address conflicts");
-        };
-        // Contact-point permit immediately before Gateway Create RPC (A3).
-        if ctx.check_gate().is_err() {
-            return CreateOffLockOutcome::PreContactErr("sandbox Create aborted before contact");
-        }
-        started.store(true, Ordering::SeqCst);
-        let raced = tokio::task::block_in_place(|| {
-            self.runtime.block_on(race_execution_context(
-                self.client.create_projected_incarnation(
-                    &address,
-                    self.request.request_id(),
-                    spec,
-                    policy,
-                    (mounts, projection.as_deref()),
-                    tokio::time::Instant::from_std(ctx.deadline_at),
-                ),
-                ctx,
-            ))
-        });
-        let result = match raced {
-            Ok(result) => result,
-            Err(_) => {
-                return CreateOffLockOutcome::Uncertain {
-                    loss: CreateCertaintyLossPoint::CreateRequestUnproved,
-                    reason: "sandbox Create interrupted after contact",
-                    elapsed: started_at.elapsed(),
-                };
-            }
-        };
-        match result {
-            Ok(IncarnationCreate::Ready(sandbox)) => {
-                let credential_mismatch = carrier.as_ref().is_some_and(|carrier| {
-                    tokio::task::block_in_place(|| {
-                        self.runtime.block_on(race_execution_context(
-                            crate::resource_summary::observe_credential_mounts(
-                                &self.docker_socket,
-                                &sandbox.id,
-                                &sandbox.name,
-                            ),
-                            ctx,
-                        ))
-                    })
-                    .ok()
-                    .flatten()
-                    .ok_or("credential mount proof unavailable")
-                    .and_then(|rows| carrier.verify_mounts(&rows))
-                    .is_err()
-                });
-                CreateOffLockOutcome::Ready {
-                    sandbox,
-                    credential_mismatch,
-                }
-            }
-            Ok(IncarnationCreate::Rejected(resident)) => CreateOffLockOutcome::Rejected {
-                absent: resident.is_none(),
-                resident_id: resident.map(|sandbox| sandbox.id),
-            },
-            Err(failure) => {
-                let (loss, reason) = match failure {
-                    IncarnationCreateFailure::ObservationUnproved(reason) => {
-                        (CreateCertaintyLossPoint::CreateRequestUnproved, reason)
-                    }
-                    IncarnationCreateFailure::Unproved(_, loss) => {
-                        (loss, "sandbox Create provider result unproved")
-                    }
-                };
-                CreateOffLockOutcome::Uncertain {
-                    loss,
-                    reason,
-                    elapsed: started_at.elapsed(),
-                }
-            }
-        }
-    }
-}
-
-/// Owned snapshot for opening a Sandbox Worker Shim bridge off-lock (C7).
-pub(crate) struct BridgeOpenPlan {
-    pub(crate) prove: ProvePlan,
-    pub(crate) route_projection: OuterRouteProjection,
-}
-
-/// Result of planning a Sandbox bridge open inside the owner loop.
-pub(crate) enum BridgeOpenDecision {
-    AlreadyOpen,
-    NotReady,
-    Execute(Box<BridgeOpenPlan>),
-}
-
-impl BridgeOpenPlan {
-    /// Proves the incarnation and executes `OpenBridge` natively async under `ExecutionContext` (C7, A3, A10).
-    pub(crate) async fn execute_incarnation_bridge(
-        &self,
-        request: &LifecycleEffectRequest,
-        mut bootstrap: WorkerBootstrapRequest,
-        ctx: &ExecutionContext,
-    ) -> Result<Option<(OpenSandboxBridge, WorkerBootstrapMonitor)>, &'static str> {
-        let Ok(sandbox) = self.prove.prove_before_async(ctx).await else {
-            return Ok(None);
-        };
-        if ctx.check_gate().is_err() {
-            return Err("bridge open aborted");
-        }
-        bootstrap.sandbox_id.clone_from(&sandbox.id);
-        let routes = Some(self.route_projection.clone());
-        let outcome = race_execution_context(
-            self.prove.client.execute_lifecycle_effect(
-                request,
-                #[cfg(test)]
-                None,
-                None,
-                Some(bootstrap),
-                routes,
-                #[cfg(test)]
-                None,
-            ),
-            ctx,
-        )
-        .await
-        .map_err(|_| "bridge result unavailable")?
-        .map_err(|_| "bridge result unavailable")?;
-        match outcome {
-            LifecycleEffectResult::BridgeOpened {
-                bridge,
-                exec_monitor,
-            } => {
-                if !harness_bridge_is_live(Some(&bridge), Some(&exec_monitor)) {
-                    return Err("bridge result unavailable");
-                }
-                Ok(Some((bridge, exec_monitor)))
-            }
-            _ => Err("bridge result conflicts with its original"),
-        }
-    }
-}
-
-/// Owned snapshot for closing a Sandbox Worker Shim bridge off-lock (C7).
-pub(crate) struct BridgeClosePlan {
-    pub(crate) prove: ProvePlan,
-}
-
-impl BridgeClosePlan {
-    /// Closes one taken bridge handle against the Gateway natively async under `ExecutionContext` (C7, A10).
-    pub(crate) async fn execute_close_off_lock(
-        &self,
-        request: &LifecycleEffectRequest,
-        bridge: OpenSandboxBridge,
-        ctx: &ExecutionContext,
-    ) {
-        if ctx.check_gate().is_err() {
-            return;
-        }
-        let _ = race_execution_context(
-            self.prove.client.execute_lifecycle_effect(
-                request,
-                #[cfg(test)]
-                None,
-                Some(bridge),
-                None,
-                None,
-                #[cfg(test)]
-                None,
-            ),
-            ctx,
-        )
-        .await;
-    }
-}
-
-/// Owned snapshot for re-proving an already-stopped incarnation off-lock (C7).
-pub(crate) struct StopReprovePlan {
-    pub(crate) identity: HostIdentity,
-    pub(crate) original: SandboxIncarnation,
-    pub(crate) name: String,
-    pub(crate) client: NanoHostOpenShellClient,
-    pub(crate) runtime: Handle,
-    pub(crate) persistent_volumes: PersistentVolumeStore,
-    pub(crate) docker_socket: PathBuf,
-    pub(crate) run_root: PathBuf,
-    pub(crate) physical_epoch: String,
-    pub(crate) docker_ingress: Option<crate::docker_ingress::DockerIngressHandle>,
-    pub(crate) source_projection: Option<crate::sandbox_stop::SourceProjection>,
-    #[cfg(test)]
-    pub(crate) fixture_stop_cgroup_root: Option<PathBuf>,
-}
-
-/// Outcome of off-lock stopped-incarnation re-proof (C7).
-pub(crate) enum StopReproveOutcome {
-    Deleted,
-    Pending { shared_host_dead: bool },
-}
-
-impl StopReprovePlan {
-    /// Executes physical absence re-proof without holding `EpochCoordinator`, strictly bounded by `ExecutionContext`.
-    pub(crate) fn execute(&self, ctx: &ExecutionContext) -> StopReproveOutcome {
-        use crate::openshell_address::BoundAddress;
-
-        let reprove = (|| -> Result<(), &'static str> {
-            ctx.check_gate()
-                .map_err(|_| "original Sandbox stop re-proof allowance ended")?;
-            let admitted = self
-                .docker_ingress
-                .as_ref()
-                .ok_or("Docker admission unavailable")?
-                .closed_mutations(&self.name)?
-                .ok_or("original Docker mutations remain unproved")?;
-            let sources = self.source_projection.as_ref();
-            #[cfg(not(test))]
-            if sources.is_none() {
-                return Err("Sandbox source projections unavailable");
-            }
-            #[cfg(test)]
-            if sources.is_none() && self.fixture_stop_cgroup_root.is_none() {
-                return Err("Sandbox source projections unavailable");
-            }
-            ctx.check_gate()
-                .map_err(|_| "original Sandbox stop re-proof allowance ended")?;
-            if let Some(sources) = sources {
-                sources.require_absent(&self.name)?;
-                sources.require_carrier_absent(&self.run_root, &self.name)?;
-            }
-            ctx.check_gate()
-                .map_err(|_| "original Sandbox stop re-proof allowance ended")?;
-            let native = self.original.native_id.as_deref();
-            tokio::task::block_in_place(|| {
-                self.runtime.block_on(async {
-                    race_execution_context(
-                        async {
-                            if native.is_none() {
-                                if !admitted.is_empty() {
-                                    return Err("rejected Create has retained Docker mutations");
-                                }
-                                let scope =
-                                    incarnation_scope_for(&self.client, &self.physical_epoch);
-                                let mut rows = [incarnation_row_for(scope, &self.original)];
-                                let address =
-                                    BoundAddress::from_rows(scope, &mut rows, &self.original.id)
-                                        .map_err(|_| "rejected Create stop address conflicts")?;
-                                if self
-                                    .client
-                                    .observe_create_rejection_scope(&address)
-                                    .await?
-                                    .is_some()
-                                {
-                                    return Err("rejected Create is present in Gateway inventory");
-                                }
-                            }
-                            crate::sandbox_stop::StopContainers::observe(
-                                &self.docker_socket,
-                                &self.name,
-                                native,
-                                admitted,
-                                #[cfg(test)]
-                                self.fixture_stop_cgroup_root.as_deref(),
-                            )
-                            .await?
-                            .prove_absent()
-                            .await
-                        },
-                        ctx,
-                    )
-                    .await
-                    .map_err(|_| "original Sandbox stop re-proof allowance ended")?
-                })
-            })?;
-            ctx.check_gate()
-                .map_err(|_| "original Sandbox stop re-proof allowance ended")?;
-            self.persistent_volumes
-                .require_stopped_writer_detached(&self.name, &self.original.storage)
-        })();
-        match reprove {
-            Ok(()) => StopReproveOutcome::Deleted,
-            Err(stage) if self.original.native_id.is_none() => {
-                eprintln!("nanohost rejected Create stop re-proof pending: {stage}");
-                let shared_host_dead = self
-                    .docker_ingress
-                    .as_ref()
-                    .is_none_or(|ingress| !ingress.is_live())
-                    || self
-                        .source_projection
-                        .as_ref()
-                        .is_none_or(|sources| sources.require_closed_gate().is_err());
-                StopReproveOutcome::Pending { shared_host_dead }
-            }
-            Err(_) => StopReproveOutcome::Pending {
-                shared_host_dead: false,
-            },
-        }
-    }
-}
-
-/// Owned snapshot for stopping an active admitted incarnation off-lock (C7).
-pub(crate) struct StopOriginalPlan {
-    pub(crate) identity: HostIdentity,
-    #[cfg(test)]
-    pub(crate) cas: HostIdentity,
-    pub(crate) original: SandboxIncarnation,
-    pub(crate) name: String,
-    pub(crate) resources: IncarnationResources,
-    pub(crate) client: NanoHostOpenShellClient,
-    pub(crate) runtime: Handle,
-    pub(crate) persistent_volumes: PersistentVolumeStore,
-    pub(crate) docker_socket: PathBuf,
-    pub(crate) run_root: PathBuf,
-    pub(crate) docker_ingress: Option<crate::docker_ingress::DockerIngressHandle>,
-    pub(crate) source_projection: Option<crate::sandbox_stop::SourceProjection>,
-    #[cfg(test)]
-    pub(crate) fixture_stop_cgroup_root: Option<PathBuf>,
-}
-
-/// Outcome of off-lock physical Stop execution (C7).
-pub(crate) enum StopOriginalOutcome {
-    Deleted {
-        resource_summary: Option<serde_json::Value>,
-    },
-    Pending {
-        shared_host_dead: bool,
-    },
-}
-
-impl StopOriginalPlan {
-    /// Executes physical container freeze/kill/remove, source withdrawal, volume detach, and provider cleanup
-    /// off-lock, taking a fresh `ExecutionContext` gate permit before every mutating step (C7, A3, A10).
-    pub(crate) fn execute(
-        &mut self,
-        rejected_create_absent: bool,
-        ctx: &ExecutionContext,
-    ) -> StopOriginalOutcome {
-        let stop_res = (|| -> Result<Option<serde_json::Value>, std::borrow::Cow<'static, str>> {
-            let stop_deadline = self
-                .original
-                .stop_deadline
-                .ok_or("original Sandbox stop allowance unavailable")?;
-            let mut stop_ctx = ctx.clone();
-            stop_ctx.deadline_at = stop_ctx.deadline_at.min(stop_deadline);
-            stop_ctx
-                .check_gate()
-                .map_err(|_| "original Sandbox stop allowance ended")?;
-            let ingress = self
-                .docker_ingress
-                .as_ref()
-                .ok_or("Docker admission unavailable")?;
-            let sources = self.source_projection.as_ref();
-            #[cfg(not(test))]
-            if sources.is_none() {
-                return Err("Sandbox source projections unavailable".into());
-            }
-            #[cfg(test)]
-            if sources.is_none() && self.fixture_stop_cgroup_root.is_none() {
-                return Err("Sandbox source projections unavailable".into());
-            }
-            let admitted = tokio::task::block_in_place(|| {
-                stop_ctx
-                    .check_gate()
-                    .map_err(|_| "original Sandbox stop allowance ended")?;
-                let mut joined = ingress.close(&self.name)?;
-                while joined.is_none() && stop_ctx.check_gate().is_ok() {
-                    let wait = Duration::from_millis(20).min(stop_ctx.remaining());
-                    if wait.is_zero() {
-                        break;
-                    }
-                    std::thread::sleep(wait);
-                    if stop_ctx.check_gate().is_err() {
-                        break;
-                    }
-                    joined = ingress.close(&self.name)?;
-                }
-                joined.ok_or("original Docker mutations remain unproved")
-            })?;
-            let native = self.original.native_id.as_deref();
-            if native.is_none() && (!rejected_create_absent || !admitted.is_empty()) {
-                return Err("original native Sandbox identity unavailable".into());
-            }
-            self.resources.bridge.take();
-            stop_ctx
-                .check_gate()
-                .map_err(|_| "original Sandbox stop allowance ended")?;
-            let containers = tokio::task::block_in_place(|| {
-                self.runtime.block_on(async {
-                    race_execution_context(
-                        crate::sandbox_stop::StopContainers::observe(
-                            &self.docker_socket,
-                            &self.name,
-                            native,
-                            admitted,
-                            #[cfg(test)]
-                            self.fixture_stop_cgroup_root.as_deref(),
-                        ),
-                        &stop_ctx,
-                    )
-                    .await
-                    .map_err(|_| "original Sandbox stop allowance ended")?
-                })
-            })?;
-            // Never swallow a cancel/deadline/epoch abort during pre-delete observation and proceed to freeze (A3).
-            stop_ctx
-                .check_gate()
-                .map_err(|_| "original Sandbox stop allowance ended")?;
-            let resource_summary = match native {
-                Some(native) => tokio::task::block_in_place(|| {
-                    self.runtime.block_on(async {
-                        race_execution_context(
-                            observe_sandbox_before_stop(
-                                crate::resource_summary::observe_before_delete(
-                                    &self.docker_socket,
-                                    native,
-                                    &self.name,
-                                ),
-                                stop_ctx.deadline_at.into(),
-                            ),
-                            &stop_ctx,
-                        )
-                        .await
-                    })
-                })
-                .map_err(|_| "original Sandbox stop allowance ended")?,
-                None => None,
-            };
-            // Fresh contact-point permit before cgroup freeze (A3).
-            stop_ctx
-                .check_gate()
-                .map_err(|_| "original Sandbox stop allowance ended")?;
-            containers.freeze_before(&stop_ctx)?;
-            stop_ctx
-                .check_gate()
-                .map_err(|_| "original Sandbox stop allowance ended")?;
-            if let Some(sources) = sources {
-                sources.withdraw(&self.name)?;
-            }
-            if let Some(carrier) = self.resources.credentials.as_mut() {
-                carrier.withdraw_sources()?;
-            }
-            // Fresh contact-point permit before cgroup kill (A3).
-            stop_ctx
-                .check_gate()
-                .map_err(|_| "original Sandbox stop allowance ended")?;
-            containers.kill_join_before(&stop_ctx)?;
-            if let Some(monitor) = self.resources.bootstrap.take() {
-                monitor.discard_after_sandbox_deletion();
-            }
-            stop_ctx
-                .check_gate()
-                .map_err(|_| "original Sandbox stop allowance ended")?;
-            if let Some(carrier) = self.resources.credentials.as_mut() {
-                carrier.remove_after_absence()?;
-                self.resources.credentials = None;
-                self.resources.credential_view = None;
-            }
-            if let Some(sources) = sources {
-                sources.require_absent(&self.name)?;
-                sources.require_carrier_absent(&self.run_root, &self.name)?;
-            }
-            stop_ctx
-                .check_gate()
-                .map_err(|_| "original Sandbox stop allowance ended")?;
-            tokio::task::block_in_place(|| {
-                self.runtime.block_on(async {
-                    race_execution_context(
-                        containers.remove_and_prove(stop_ctx.deadline_at),
-                        &stop_ctx,
-                    )
-                    .await
-                    .map_err(|_| "original Sandbox stop allowance ended")?
-                })
-            })?;
-            stop_ctx
-                .check_gate()
-                .map_err(|_| "original Sandbox stop allowance ended")?;
-            self.persistent_volumes
-                .detach_stopped_writer(&self.name, &self.original.storage)?;
-            if !self.resources.providers.is_empty() {
-                stop_ctx
-                    .check_gate()
-                    .map_err(|_| "original Sandbox stop allowance ended")?;
-                tokio::task::block_in_place(|| {
-                    self.runtime.block_on(async {
-                        race_execution_context(
-                            self.client.remove_static_providers(&self.resources.providers),
-                            &stop_ctx,
-                        )
-                        .await
-                        .map_err(|_| "Sandbox Provider cleanup unproved")?
-                        .map_err(|_| "Sandbox Provider cleanup unproved")
-                    })
-                })?;
-                self.resources.providers.clear();
-            }
-            stop_ctx
-                .check_gate()
-                .map_err(|_| "original Sandbox stop allowance ended")?;
-            Ok(resource_summary)
-        })();
-        match stop_res {
-            Ok(resource_summary) => StopOriginalOutcome::Deleted { resource_summary },
-            Err(stage) => {
-                eprintln!("nanohost Sandbox stop pending: {stage}");
-                let shared_host_dead = self
-                    .docker_ingress
-                    .as_ref()
-                    .is_none_or(|ingress| !ingress.is_live())
-                    || self
-                        .source_projection
-                        .as_ref()
-                        .is_none_or(|sources| sources.require_closed_gate().is_err());
-                if !shared_host_dead
-                    && let Some(ingress) = self.docker_ingress.as_ref()
-                {
-                    let _ = ingress.close(&self.name);
-                }
-                StopOriginalOutcome::Pending { shared_host_dead }
-            }
-        }
-    }
-}
-
-/// Dispatch result from planning one physical Stop iteration inside the owner loop (C7).
-pub(crate) enum StopPlan {
-    Reprove(Box<StopReprovePlan>),
-    Original(Box<StopOriginalPlan>),
-    Unmaterialized,
-    Refused,
-    EpochFault(Option<JoinHandle<()>>),
-}
-
-/// Owned snapshot for executing `transfer.import` off-lock (C7).
-pub(crate) struct ImportPlan {
-    pub(crate) prove: ProvePlan,
-}
-
-/// Outcome of off-lock `transfer.import` execution (C7).
-pub(crate) enum ImportOffLockOutcome {
-    Succeeded(serde_json::Value),
-    /// Non-cancel error that requires exact Sandbox cleanup before classifying failure.
-    FailedNeedsCleanup,
-    /// Interrupted/timed-out or native-unproved error without cleanup conversion.
-    Unproved(&'static str),
-}
-
-impl ImportPlan {
-    /// Prepares static-provider binding and validates/reads the sealed body into a `ZeroizingString`
-    /// BEFORE any contact-point permit or `providers` mutation (C7, A7).
-    pub(crate) fn prepare_static_provider_off_lock(
-        &self,
-        request_id: &str,
-        relative_path: &Path,
-        entry: &crate::sandbox_bridge::ImportEntry,
-        metadata: &serde_json::Value,
-        ctx: &ExecutionContext,
-    ) -> Result<
-        (
-            crate::openshell_provider_delivery::StaticProviderBinding,
-            ZeroizingString,
-            u64,
-        ),
-        &'static str,
-    > {
-        ctx.check_gate()
-            .map_err(|_| "reference.import Provider aborted before contact")?;
-        let binding = crate::openshell_provider_delivery::prepare_static_binding(metadata)
-            .map_err(|_| "reference.import Provider intent invalid")?;
-        if metadata.get("expectedReceiptId").is_some() {
-            return Err("reference.import Provider replacement unavailable");
-        }
-        let file = match entry {
-            crate::sandbox_bridge::ImportEntry::File {
-                executable: false,
-                file,
-            } if file.length() > 0 && file.length() <= 1024 * 1024 => file,
-            _ => return Err("reference.import Provider carriage invalid"),
-        };
-        let request = FileEffectRequest {
-            artifact_submission: false,
-            request_id: request_id.into(),
-            sandbox_id: self.prove.sandbox.name.clone(),
-            slot: "runtime-credential".into(),
-            relative_path: relative_path.to_path_buf(),
-            sha256: file.digest().into(),
-            byte_length: file.length(),
-            kind: FileEffectKind::ImportReference { executable: false },
-            presence: FileEffectPresence::Required,
-        };
-        request
-            .validate()
-            .map_err(|_| "reference.import Provider address invalid")?;
-        let mut source = read_import_staging(file, &request)
-            .map_err(|_| "reference.import Provider sealed body invalid")?;
-        let mut bytes = vec![0_u8; file.length() as usize];
-        std::io::Read::read_exact(&mut source, &mut bytes)
-            .map_err(|_| "reference.import Provider body incomplete")?;
-        let material = match String::from_utf8(bytes) {
-            Ok(text) => ZeroizingString::new(text),
-            Err(err) => {
-                let mut raw = err.into_bytes();
-                raw.fill(0);
-                return Err("reference.import Provider material encoding invalid");
-            }
-        };
-        Ok((binding, material, file.length()))
-    }
-
-    /// Activates one static provider off-lock under `ExecutionContext` (no independent 90s timeout, C7, A10).
-    pub(crate) fn activate_static_provider_off_lock(
-        &self,
-        relative_path: &Path,
-        byte_length: u64,
-        prior: &[crate::openshell_provider_delivery::StaticProviderBinding],
-        binding: &crate::openshell_provider_delivery::StaticProviderBinding,
-        material: ZeroizingString,
-        ctx: &ExecutionContext,
-    ) -> ImportOffLockOutcome {
-        use crate::openshell_provider::ProviderRefusal;
-        if ctx.check_gate().is_err() {
-            return ImportOffLockOutcome::Unproved("reference.import failed or unknown");
-        }
-        let secret = material.to_owned_secret();
-        drop(material);
-        let result = tokio::task::block_in_place(|| {
-            self.prove.runtime.block_on(race_execution_context(
-                self.prove
-                    .client
-                    .activate_static_provider(&self.prove.sandbox, prior, binding, secret),
-                ctx,
-            ))
-        })
-        .unwrap_or(Err(ProviderRefusal::NativeUnproved));
-        match result {
-            Ok(proof) => ImportOffLockOutcome::Succeeded(serde_json::json!({
-                "byteLength": byte_length,
-                "reference": format!(
-                    "sandbox://{}/runtime-credential/{}",
-                    self.prove.incarnation.id,
-                    relative_path.display()
-                ),
-                "providerProtection": proof,
-            })),
-            Err(ProviderRefusal::NativeUnproved) => {
-                ImportOffLockOutcome::Unproved("reference.import failed or unknown")
-            }
-            Err(_) => ImportOffLockOutcome::FailedNeedsCleanup,
-        }
-    }
-
-    /// Imports one verified regular file or directory off-lock under `ExecutionContext` (C7, A3, A10).
-    pub(crate) fn import_file_or_dir_off_lock(
-        &self,
-        request_id: &str,
-        slot: &str,
-        relative_path: &Path,
-        entry: &crate::sandbox_bridge::ImportEntry,
-        ctx: &ExecutionContext,
-        started: &AtomicBool,
-    ) -> ImportOffLockOutcome {
-        let (sha256, byte_length, kind) = match entry {
-            crate::sandbox_bridge::ImportEntry::File { executable, file } => (
-                file.digest(),
-                file.length(),
-                FileEffectKind::ImportReference {
-                    executable: *executable,
-                },
-            ),
-            crate::sandbox_bridge::ImportEntry::Directory => {
-                ("", 0, FileEffectKind::ImportDirectory)
-            }
-        };
-        let request = FileEffectRequest {
-            artifact_submission: false,
-            request_id: request_id.to_string(),
-            sandbox_id: self.prove.sandbox.name.clone(),
-            slot: slot.to_string(),
-            relative_path: relative_path.to_path_buf(),
-            sha256: sha256.to_string(),
-            byte_length,
-            kind,
-            presence: FileEffectPresence::Required,
-        };
-        if request.validate().is_err() {
-            return ImportOffLockOutcome::Unproved("reference.import request rejected");
-        }
-        if ctx.check_gate().is_err() {
-            return ImportOffLockOutcome::Unproved("reference.import aborted before contact");
-        }
-        let mut source = match entry {
-            crate::sandbox_bridge::ImportEntry::File { file, .. } => {
-                match read_import_staging(file, &request) {
-                    Ok(source) => Some(source),
-                    Err(_) => return ImportOffLockOutcome::FailedNeedsCleanup,
-                }
-            }
-            crate::sandbox_bridge::ImportEntry::Directory => None,
-        };
-        let mut empty_source = std::io::empty();
-        let source: &mut dyn std::io::Read = match source.as_mut() {
-            Some(source) => source,
-            None => &mut empty_source,
-        };
-        let Ok(command) = request.helper_command() else {
-            return ImportOffLockOutcome::FailedNeedsCleanup;
-        };
-        let expected = if kind == FileEffectKind::ImportDirectory {
-            String::new()
-        } else {
-            format!("{} {}\n", request.sha256, request.byte_length)
-        };
-        // Contact-point permit immediately before mutating exec_sandbox_interactive RPC (A3).
-        if ctx.check_gate().is_err() {
-            return ImportOffLockOutcome::Unproved("reference.import aborted before contact");
-        }
-        started.store(true, Ordering::SeqCst);
-        let mut acknowledgement = Vec::new();
-        let result = tokio::task::block_in_place(|| {
-            self.prove.runtime.block_on(race_execution_context(
-                self.prove.client.exec_sandbox_interactive(
-                    &self.prove.sandbox.name,
-                    &command,
-                    source,
-                    byte_length as usize,
-                    &mut acknowledgement,
-                    expected.len(),
-                ),
-                ctx,
-            ))
-        });
-        match result {
-            Ok(Ok(result))
-                if result.exit_status == 0 && acknowledgement == expected.as_bytes() =>
-            {
-                let carriage = EffectCarriage::reference(
-                    &request.request_id,
-                    &format!(
-                        "sandbox://{}/{}/{}",
-                        self.prove.incarnation.id,
-                        request.slot,
-                        request.relative_path.display()
-                    ),
-                    request.byte_length,
-                );
-                match carriage {
-                    Ok(carriage) => match carriage.complete() {
-                        Ok(reference) => ImportOffLockOutcome::Succeeded(serde_json::json!({
-                            "byteLength": carriage.byte_length(),
-                            "reference": reference,
-                        })),
-                        Err(reason) => ImportOffLockOutcome::Unproved(reason),
-                    },
-                    Err(_) => ImportOffLockOutcome::FailedNeedsCleanup,
-                }
-            }
-            Ok(Ok(_)) => {
-                eprintln!("stage=reference-import outcome=stdout-acknowledgement");
-                ImportOffLockOutcome::FailedNeedsCleanup
-            }
-            Ok(Err(_)) => ImportOffLockOutcome::FailedNeedsCleanup,
-            Err(_) => ImportOffLockOutcome::Unproved("reference.import failed or unknown"),
-        }
-    }
-
-    /// Imports one runtime credential into an owned `CredentialCarrier` off-lock under `ExecutionContext` (C7, A3, A10, A11).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn import_credential_off_lock(
-        &self,
-        carrier: &mut crate::credential_carrier::CredentialCarrier,
-        request_id: &str,
-        slot: &str,
-        relative_path: &Path,
-        entry: &crate::sandbox_bridge::ImportEntry,
-        ctx: &ExecutionContext,
-        started: &AtomicBool,
-    ) -> Result<serde_json::Value, ImportOffLockOutcome> {
-        let crate::sandbox_bridge::ImportEntry::File {
-            executable: false,
-            file,
-        } = entry
-        else {
-            return Err(ImportOffLockOutcome::FailedNeedsCleanup);
-        };
-        // Contact-point permit immediately before mutating memory inode (A3).
-        if ctx.check_gate().is_err() {
-            return Err(ImportOffLockOutcome::Unproved(
-                "reference.import aborted before contact",
-            ));
-        }
-        started.store(true, Ordering::SeqCst);
-        let mount = if slot == "runtime-credential-replace" {
-            let components = relative_path
-                .iter()
-                .map(|value| {
-                    value
-                        .to_str()
-                        .ok_or(ImportOffLockOutcome::FailedNeedsCleanup)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if components.len() != 3
-                || components.iter().any(|value| {
-                    value.len() != 64
-                        || !value
-                            .bytes()
-                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-                })
-            {
-                return Err(ImportOffLockOutcome::FailedNeedsCleanup);
-            }
-            carrier
-                .replace(
-                    &self.prove.sandbox.name,
-                    Path::new(components[0]),
-                    components[1],
-                    components[2],
-                    file,
-                )
-                .map_err(|_| ImportOffLockOutcome::FailedNeedsCleanup)?
-        } else {
-            carrier
-                .import(&self.prove.sandbox.name, relative_path, file)
-                .map_err(|_| ImportOffLockOutcome::FailedNeedsCleanup)?
-        };
-        let rows = tokio::task::block_in_place(|| {
-            self.prove.runtime.block_on(race_execution_context(
-                crate::resource_summary::observe_credential_mounts(
-                    &self.prove.docker_socket,
-                    &self.prove.sandbox.id,
-                    &self.prove.sandbox.name,
-                ),
-                ctx,
-            ))
-        })
-        .map_err(|_| ImportOffLockOutcome::Unproved("reference.import failed or unknown"))?
-        .ok_or(ImportOffLockOutcome::FailedNeedsCleanup)?;
-        carrier
-            .verify_mounts(&rows)
-            .map_err(|_| ImportOffLockOutcome::FailedNeedsCleanup)?;
-        let command = vec![
-            "/usr/local/bin/openkit-file-effect".to_string(),
-            "credential.verify".to_string(),
-            "--path".to_string(),
-            mount.target().to_string(),
-            "--length".to_string(),
-            file.length().to_string(),
-        ];
-        let mut source = file
-            .reader()
-            .map_err(|_| ImportOffLockOutcome::FailedNeedsCleanup)?;
-        let expected = b"OPENKIT_CREDENTIAL_MOUNT_V1\n";
-        let mut acknowledgement = Vec::new();
-        let result = tokio::task::block_in_place(|| {
-            self.prove.runtime.block_on(race_execution_context(
-                self.prove.client.exec_sandbox_interactive(
-                    &self.prove.sandbox.name,
-                    &command,
-                    &mut source,
-                    file.length() as usize,
-                    &mut acknowledgement,
-                    expected.len(),
-                ),
-                ctx,
-            ))
-        })
-        .map_err(|_| ImportOffLockOutcome::Unproved("reference.import failed or unknown"))?
-        .map_err(|_| ImportOffLockOutcome::FailedNeedsCleanup)?;
-        if result.exit_status != 0 || acknowledgement != expected {
-            return Err(ImportOffLockOutcome::FailedNeedsCleanup);
-        }
-        let carriage = EffectCarriage::reference(
-            request_id,
-            &format!(
-                "sandbox://{}/{}/{}",
-                self.prove.incarnation.id,
-                slot,
-                relative_path.display()
-            ),
-            file.length(),
-        )
-        .map_err(|_| ImportOffLockOutcome::FailedNeedsCleanup)?;
-        let reference = carriage
-            .complete()
-            .map_err(ImportOffLockOutcome::Unproved)?;
-        Ok(serde_json::json!({
-            "byteLength": carriage.byte_length(),
-            "reference": reference,
-            "credentialProtection": {
-                "ephemeral": true,
-                "outsideRetainedStorage": true,
-                "excludedFromCapture": true,
-                "excludedFromExport": true
-            }
-        }))
-    }
-}
-
-/// Owned snapshot for executing `transfer.export` off-lock (C7).
-pub(crate) struct ExportPlan {
-    pub(crate) prove: ProvePlan,
-    pub(crate) file_staging_root: PathBuf,
-}
-
-/// Outcome of off-lock `transfer.export` execution (C7).
-pub(crate) enum ExportOffLockOutcome {
-    Retained(RetainedExportResult),
-    Absent,
-    NotRegular,
-    NeedsCleanup(&'static str),
-    Aborted,
-}
-
-impl ExportPlan {
-    /// Exports one regular file from the proved Sandbox without holding `EpochCoordinator` (C7, A10).
-    pub(crate) fn export_file(
-        &self,
-        request: &FileEffectRequest,
-        terminal_barrier_proved: bool,
-        final_status: bool,
-        ctx: &ExecutionContext,
-    ) -> Result<ExportOffLockOutcome, &'static str> {
-        if self.prove.sandbox.name.as_str() != request.sandbox_id.as_str() {
-            return Err("file.export current sandbox mismatch");
-        }
-        if request.kind != FileEffectKind::ExportFile
-            || (!request.artifact_submission && (!terminal_barrier_proved || !final_status))
-        {
-            return Err("file.export terminal barrier missing");
-        }
-        request
-            .validate()
-            .map_err(|_| "file.export request rejected")?;
-        if ctx.check_gate().is_err() {
-            return Ok(ExportOffLockOutcome::Aborted);
-        }
-        let command = request.helper_command()?;
-        let mut stage = crate::file_transfer::FileStage::create(
-            &self.file_staging_root,
-            request.byte_length,
-            0,
-        )
-        .map_err(|_| "file.export capacity unavailable")?;
-        if ctx.check_gate().is_err() {
-            return Ok(ExportOffLockOutcome::Aborted);
-        }
-        let mut empty = std::io::empty();
-        let result = tokio::task::block_in_place(|| {
-            self.prove.runtime.block_on(race_execution_context(
-                self.prove.client.exec_sandbox_interactive(
-                    &self.prove.sandbox.name,
-                    &command,
-                    &mut empty,
-                    0,
-                    &mut stage,
-                    request.byte_length as usize,
-                ),
-                ctx,
-            ))
-        });
-        match result {
-            Ok(Ok(result)) if result.exit_status == 0 => {
-                match stage_export(request, stage, terminal_barrier_proved) {
-                    Ok(retained) => Ok(ExportOffLockOutcome::Retained(retained)),
-                    Err(error) => Ok(ExportOffLockOutcome::NeedsCleanup(error)),
-                }
-            }
-            Ok(Ok(result))
-                if result.exit_status == 2
-                    && result.stdout_bytes == 0
-                    && request.presence == FileEffectPresence::Optional =>
-            {
-                Ok(ExportOffLockOutcome::Absent)
-            }
-            Ok(Ok(result))
-                if request.artifact_submission
-                    && result.exit_status == 3
-                    && result.stdout_bytes == 0 =>
-            {
-                Ok(ExportOffLockOutcome::NotRegular)
-            }
-            Ok(Ok(_)) | Ok(Err(_)) => Ok(ExportOffLockOutcome::NeedsCleanup(
-                "file.export failed or unknown",
-            )),
-            Err(_) => Ok(ExportOffLockOutcome::Aborted),
-        }
-    }
-}
-
-/// Owned snapshot for executing `transfer.collect` off-lock (C7).
-pub(crate) struct CollectPlan {
-    pub(crate) prove: ProvePlan,
-    pub(crate) persistent_volumes: PersistentVolumeStore,
-    pub(crate) collection_scan_root: PathBuf,
-    pub(crate) native_provider_values: Vec<String>,
-}
-
-impl EpochCoordinator {
-    /// Returns a cloneable, lock-free handle to persistent volume storage.
-    pub(crate) fn persistent_volumes_handle(&self) -> PersistentVolumeStore {
-        self.persistent_volumes.clone()
-    }
-
-    /// Processes one legacy off-loop executor request on the owner loop while keeping
-    /// `HostControl` authoritative for Sandbox facts, provider material, and Epoch health (D1).
-    // L4-DELETE: deleted once L4 ports object_executors.rs off HostStateRequest.
-    #[allow(dead_code)]
-    pub(crate) fn handle_state_request_with_control(
-        &mut self,
-        req: HostStateRequest,
-        control: &mut crate::host_control::HostControl,
-        now: Instant,
-    ) {
-        match req {
-            HostStateRequest::ApplyMutation {
-                expected,
-                mutation,
-                reply,
-            } => {
-                // Capture authority metadata before forwarding into legacy apply_host_mutation.
-                let provider_copy = match &mutation {
-                    HostMutation::CommitStaticProviderEvidence { binding, material } => Some((
-                        expected.incarnation_id.clone(),
-                        binding.clone(),
-                        crate::staging::SecretBuf::from_string(material.to_owned_secret()),
-                    )),
-                    _ => None,
-                };
-                let is_create_bind = matches!(mutation, HostMutation::CreateBindReady { .. });
-                let is_stop_deleted = matches!(
-                    mutation,
-                    HostMutation::StopOriginalDeleted { .. } | HostMutation::StopReproveDeleted
-                );
-                let res = self.apply_host_mutation(&expected, mutation);
-                match &res {
-                    Ok(_) => {
-                        if is_create_bind
-                            && let Some(inc) = self
-                                .incarnation_bindings()
-                                .and_then(|b| b.admitted_slots.get(&expected.incarnation_id))
-                        {
-                            let row = self.live_sandboxes.get(&expected.incarnation_id);
-                            let facts = crate::host_control::SandboxFacts {
-                                incarnation_id: inc.id.clone(),
-                                sandbox_id: inc.object_id.clone(),
-                                sandbox_binding_ref: String::new(),
-                                sandbox_integration_binding_ref: String::new(),
-                                origin_physical_epoch: self.physical_epoch.clone(),
-                                native_id: inc.native_id.clone(),
-                                storage: crate::host_control::SandboxStorageTuple {
-                                    storage_ref: inc.storage.storage_ref.clone(),
-                                    attachment_generation: inc.storage.attachment_generation,
-                                    scope_digest: inc.storage.scope_digest.clone(),
-                                    layout_digest: inc.storage.layout_digest.clone(),
-                                },
-                                credential_view: row.and_then(|r| r.credential_view.clone()),
-                                bridge_open: row.is_some_and(|r| r.bridge.is_some()),
-                                static_provider_names: row
-                                    .map(|r| {
-                                        r.providers
-                                            .iter()
-                                            .map(|p| p.provider_name.clone())
-                                            .collect()
-                                    })
-                                    .unwrap_or_default(),
-                                standing_services: Vec::new(),
-                                cleanup_facts: None,
-                            };
-                            control.record_legacy_sandbox_facts(inc.id.clone(), facts);
-                        }
-                        if let Some((sbx_id, binding, secret)) = provider_copy {
-                            control.record_legacy_provider_material(sbx_id, binding, secret);
-                        }
-                        if is_stop_deleted {
-                            control.retire_legacy_sandbox_facts(&expected.incarnation_id);
-                        }
-                    }
-                    Err(HostApplyError::EpochFault(_)) => {
-                        if let Some((_, _, secret)) = provider_copy {
-                            secret.zero_now();
-                        }
-                        let _ = control.step(
-                            crate::host_control::ControlEvent::InvalidateEpoch {
-                                reason: "coordinator_epoch_fault".to_owned(),
-                            },
-                            now,
-                        );
-                    }
-                    Err(HostApplyError::Mismatch(_)) => {
-                        if let Some((_, _, secret)) = provider_copy {
-                            secret.zero_now();
-                        }
-                    }
-                }
-                let _ = reply.send(res);
-            }
-            other => self.handle_state_request(other),
-        }
-    }
-
-    /// Processes one off-loop executor request synchronously in pure memory on the sole owner loop (C7, Boundary #1).
-    // L4-DELETE: replaced by HostControl::step / HostControl::publish on the owner loop (D1).
-    pub(crate) fn handle_state_request(&mut self, req: HostStateRequest) {
-        match req {
-            HostStateRequest::PersistentVolumesHandle { ctx, reply } => {
-                if !reply.is_closed() && ctx.check_gate().is_ok() {
-                    let _ = reply.send(self.persistent_volumes_handle());
-                }
-            }
-            HostStateRequest::IncarnationIdForName { name, reply } => {
-                let _ = reply.send(self.incarnation_id_for_name(&name).map(str::to_owned));
-            }
-            HostStateRequest::HasNoLiveSandbox {
-                sandbox_name,
-                reply,
-            } => {
-                let _ = reply.send(self.has_no_live_sandbox(&sandbox_name));
-            }
-            HostStateRequest::LookupStopStorage {
-                incarnation_id,
-                physical_epoch,
-                ctx,
-                reply,
-            } => {
-                if !reply.is_closed() && ctx.check_gate().is_ok() {
-                    let storage = self
-                        .stopped_storage(&incarnation_id, &physical_epoch)
-                        .or_else(|| self.admitted_storage(&incarnation_id, &physical_epoch))
-                        .cloned();
-                    let _ = reply.send(storage);
-                }
-            }
-            HostStateRequest::BeginCreatePlan {
-                object_id,
-                incarnation_id,
-                expected_epoch,
-                request,
-                storage,
-                ctx,
-                reply,
-            } => {
-                if !reply.is_closed() && ctx.check_gate().is_ok() {
-                    let plan = self
-                        .begin_create_plan_for_object(
-                            &object_id,
-                            &incarnation_id,
-                            &expected_epoch,
-                            &request,
-                            &storage,
-                            ctx.exec_id,
-                        )
-                        .map(Box::new);
-                    let _ = reply.send(plan);
-                }
-            }
-            HostStateRequest::BeginBridgeOpenPlan {
-                incarnation_id,
-                generation,
-                ctx,
-                reply,
-            } => {
-                if !reply.is_closed() && ctx.check_gate().is_ok() {
-                    let decision =
-                        self.begin_bridge_open_plan(&incarnation_id, generation, ctx.exec_id);
-                    let _ = reply.send(decision);
-                }
-            }
-            HostStateRequest::BeginBridgeClosePlan {
-                incarnation_id,
-                generation,
-                ctx,
-                reply,
-            } => {
-                if !reply.is_closed() && ctx.check_gate().is_ok() {
-                    let plan = self
-                        .begin_bridge_close_plan(&incarnation_id, generation, ctx.exec_id)
-                        .map(Box::new);
-                    let _ = reply.send(plan);
-                }
-            }
-            HostStateRequest::BeginStopPlan {
-                incarnation_id,
-                origin,
-                name,
-                stop_deadline,
-                ctx,
-                reply,
-            } => {
-                if !reply.is_closed() && ctx.check_gate().is_ok() {
-                    let plan = self.begin_stop_plan(
-                        &incarnation_id,
-                        &origin,
-                        &name,
-                        stop_deadline,
-                        ctx.exec_id,
-                    );
-                    let _ = reply.send(plan);
-                }
-            }
-            HostStateRequest::PlanTransferImport {
-                incarnation_id,
-                generation,
-                ctx,
-                reply,
-            } => {
-                if !reply.is_closed() && ctx.check_gate().is_ok() {
-                    let plan = self
-                        .plan_transfer_import(&incarnation_id, generation, ctx.exec_id)
-                        .map(Box::new);
-                    let _ = reply.send(plan);
-                }
-            }
-            HostStateRequest::PlanTransferExport {
-                incarnation_id,
-                ctx,
-                reply,
-            } => {
-                if !reply.is_closed() && ctx.check_gate().is_ok() {
-                    let plan = self
-                        .plan_transfer_export(&incarnation_id, ctx.exec_id)
-                        .map(Box::new);
-                    let _ = reply.send(plan);
-                }
-            }
-            HostStateRequest::PlanTransferCollect {
-                sandbox_name,
-                storage_ref,
-                scope_digest,
-                attachment_generation,
-                ctx,
-                reply,
-            } => {
-                if !reply.is_closed() && ctx.check_gate().is_ok() {
-                    let plan = self
-                        .plan_transfer_collect(
-                            &sandbox_name,
-                            &storage_ref,
-                            &scope_digest,
-                            attachment_generation,
-                            ctx.exec_id,
-                        )
-                        .map(Box::new);
-                    let _ = reply.send(plan);
-                }
-            }
-            HostStateRequest::ApplyMutation {
-                expected,
-                mutation,
-                reply,
-            } => {
-                let res = self.apply_host_mutation(&expected, mutation);
-                let _ = reply.send(res);
-            }
-            HostStateRequest::TakeBridgeForClose {
-                expected,
-                ctx,
-                reply,
-            } => {
-                if !reply.is_closed() && ctx.check_gate().is_ok() {
-                    let res =
-                        self.apply_host_mutation(&expected, HostMutation::BridgeTakeForClose);
-                    let _ = reply.send(res);
-                }
-            }
-        }
-    }
-
-    /// Single atomic CAS commit point for all Host state mutations (C7, Boundary #2, A12).
-    ///
-    /// Validates the full 6-tuple `HostIdentity` `(object_id, incarnation_id, attachment_generation,
-    /// exec_id, expected_native_id, expected_transfer_exec_id)` AND all row preconditions BEFORE
-    /// changing any state, closing any ingress, or requesting any Epoch fence.
-    // L4-DELETE: replaced by HostControl::publish + HostControl::exited (D1, D7).
-    pub(crate) fn apply_host_mutation(
-        &mut self,
-        expected: &HostIdentity,
-        mutation: HostMutation,
-    ) -> Result<HostApplyOutcome, HostApplyError> {
-        let matches_6tuple = |inc: &SandboxIncarnation, require_transfer_owner: bool| -> bool {
-            let exec_ok = if require_transfer_owner {
-                inc.transfer_exec_id == Some(expected.exec_id)
-            } else {
-                inc.owner_exec_id == Some(expected.exec_id)
-            };
-            inc.object_id == expected.object_id
-                && inc.id == expected.incarnation_id
-                && inc.storage.attachment_generation == expected.attachment_generation
-                && inc.native_id == expected.expected_native_id
-                && inc.transfer_exec_id == expected.expected_transfer_exec_id
-                && exec_ok
-        };
-
-        match mutation {
-            HostMutation::CreateRetireUnmaterialized { request } => {
-                let valid = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .admitted_slots
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|inc| {
-                            matches_6tuple(inc, false)
-                                && inc.original_request == request.request_id()
-                                && inc.attempt == request.attempt_lineage()
-                                && inc.native_id.is_none()
-                                && inc.stop_deadline.is_none()
-                        })
-                });
-                if !valid {
-                    return Err(HostApplyError::Mismatch("create retire identity mismatch"));
-                }
-                let empty_resources =
-                    self.live_sandboxes
-                        .get(&expected.incarnation_id)
-                        .is_none_or(|row| {
-                            row.sandbox.is_none()
-                                && row.credentials.is_none()
-                                && row.bridge.is_none()
-                                && row.bootstrap.is_none()
-                                && row.providers.is_empty()
-                        });
-                if !empty_resources {
-                    return Err(HostApplyError::Mismatch(
-                        "create retire resources non-empty",
-                    ));
-                }
-                if let Some(bindings) = self.incarnation_bindings_mut() {
-                    bindings.admitted_slots.remove(&expected.incarnation_id);
-                }
-                self.live_sandboxes.remove(&expected.incarnation_id);
-                Ok(HostApplyOutcome::Unit)
-            }
-            HostMutation::CreateBindReady { sandbox, carrier } => {
-                // Validate ALL preconditions BEFORE mutating either `admitted_slots` or `live_sandboxes` (A12).
-                let valid_slot = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .admitted_slots
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|inc| {
-                            matches_6tuple(inc, false) && inc.stop_deadline.is_none()
-                        })
-                });
-                if !valid_slot {
-                    return Err(HostApplyError::Mismatch("sandbox Create CAS mismatch"));
-                }
-                if !self.live_sandboxes.contains_key(&expected.incarnation_id) {
-                    return Err(HostApplyError::Mismatch(
-                        "sandbox Create lost its original resources",
-                    ));
-                }
-                let bindings = self
-                    .incarnation_bindings_mut()
-                    .ok_or(HostApplyError::Mismatch("sandbox Create lost its original reservation"))?;
-                let inc = bindings
-                    .admitted_slots
-                    .get_mut(&expected.incarnation_id)
-                    .ok_or(HostApplyError::Mismatch("sandbox Create CAS mismatch"))?;
-                inc.native_id = Some(sandbox.id.clone());
-                inc.owner_exec_id = None;
-                #[cfg(test)]
-                {
-                    self.current_sandbox = Some(sandbox.clone());
-                }
-                let row = self
-                    .live_sandboxes
-                    .get_mut(&expected.incarnation_id)
-                    .expect("validated live_sandboxes row");
-                row.sandbox = Some(sandbox);
-                if let Some(carrier) = carrier {
-                    row.credential_view = Some(carrier.mount_view());
-                    row.credentials = Some(carrier);
-                }
-                Ok(HostApplyOutcome::Unit)
-            }
-            HostMutation::CreateRejectedBeginStop {
-                name,
-                resident_id,
-                carrier,
-                stop_deadline,
-            } => {
-                let valid = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .admitted_slots
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|inc| {
-                            matches_6tuple(inc, false) && inc.stop_deadline.is_none()
-                        })
-                });
-                if !valid {
-                    return Err(HostApplyError::Mismatch("sandbox Create CAS mismatch"));
-                }
-                let original = {
-                    let bindings = self
-                        .incarnation_bindings_mut()
-                        .ok_or(HostApplyError::Mismatch("sandbox Create CAS mismatch"))?;
-                    let inc = bindings
-                        .admitted_slots
-                        .get_mut(&expected.incarnation_id)
-                        .ok_or(HostApplyError::Mismatch("sandbox Create CAS mismatch"))?;
-                    inc.native_id = resident_id.clone();
-                    inc.stop_deadline = Some(stop_deadline);
-                    inc.clone()
-                };
-                let mut resources = self
-                    .live_sandboxes
-                    .remove(&expected.incarnation_id)
-                    .unwrap_or_default();
-                if let Some(carrier) = carrier {
-                    resources.credential_view = Some(carrier.mount_view());
-                    resources.credentials = Some(carrier);
-                }
-                let next_identity = HostIdentity {
-                    object_id: original.object_id.clone(),
-                    incarnation_id: expected.incarnation_id.clone(),
-                    attachment_generation: expected.attachment_generation,
-                    exec_id: expected.exec_id,
-                    expected_native_id: resident_id,
-                    expected_transfer_exec_id: original.transfer_exec_id,
-                };
-                Ok(HostApplyOutcome::StopPlan(Box::new(StopOriginalPlan {
-                    #[cfg(test)]
-                    cas: next_identity.clone(),
-                    identity: next_identity,
-                    original,
-                    name,
-                    resources,
-                    client: self.client.clone(),
-                    runtime: self.runtime.clone(),
-                    persistent_volumes: self.persistent_volumes.clone(),
-                    docker_socket: self.image_backend.docker_socket().to_path_buf(),
-                    run_root: self.run_root.clone(),
-                    docker_ingress: self.docker_ingress.as_ref().map(|ingress| ingress.handle()),
-                    source_projection: self.source_projection.clone(),
-                    #[cfg(test)]
-                    fixture_stop_cgroup_root: self.fixture_stop_cgroup_root.clone(),
-                })))
-            }
-            HostMutation::CreateUncertain {
-                request,
-                carrier,
-                loss,
-                elapsed,
-            } => {
-                // Full 6-tuple check BEFORE any mutation, ingress close, or Epoch fence (A12).
-                let valid = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .admitted_slots
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|inc| matches_6tuple(inc, false))
-                });
-                if !valid {
-                    return Err(HostApplyError::Mismatch(
-                        "sandbox Create uncertain identity mismatch",
-                    ));
-                }
-                if let Some(bindings) = self.incarnation_bindings_mut()
-                    && let Some(inc) = bindings.admitted_slots.get_mut(&expected.incarnation_id)
-                {
-                    inc.owner_exec_id = None;
-                }
-                if let Some(carrier) = carrier
-                    && let Some(row) = self.live_sandboxes.get_mut(&expected.incarnation_id)
-                {
-                    row.credential_view = Some(carrier.mount_view());
-                    row.credentials = Some(carrier);
-                }
-                let worker = if self.has_create_sibling(&expected.incarnation_id) {
-                    if let Some(ingress) = &self.docker_ingress {
-                        let _ = ingress.close(request.sandbox_id());
-                    }
-                    None
-                } else {
-                    self.monitor
-                        .request_fence_detached(EpochFault::CreateOutcomeUncertain(
-                            CreateUncertainty::new(
-                                loss,
-                                request.sandbox_id(),
-                                request.request_id(),
-                                elapsed,
-                            ),
-                        ))
-                };
-                Ok(HostApplyOutcome::FenceWorker(worker))
-            }
-            HostMutation::BridgeCommitOpened {
-                bridge,
-                exec_monitor,
-            } => {
-                let valid_slot = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .admitted_slots
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|inc| {
-                            matches_6tuple(inc, false) && inc.stop_deadline.is_none()
-                        })
-                });
-                if !valid_slot {
-                    return Err(HostApplyError::Mismatch("bridge open CAS mismatch"));
-                }
-                let valid_row = self
-                    .live_sandboxes
-                    .get(&expected.incarnation_id)
-                    .is_some_and(|row| row.bridge.is_none() && row.bootstrap.is_none());
-                if !valid_row {
-                    return Err(HostApplyError::Mismatch(
-                        "bridge original already owns its bootstrap",
-                    ));
-                }
-                let row = self
-                    .live_sandboxes
-                    .get_mut(&expected.incarnation_id)
-                    .expect("validated live_sandboxes row");
-                row.bridge = Some(bridge);
-                row.bootstrap = Some(exec_monitor);
-                if let Some(bindings) = self.incarnation_bindings_mut()
-                    && let Some(inc) = bindings.admitted_slots.get_mut(&expected.incarnation_id)
-                {
-                    inc.owner_exec_id = None;
-                }
-                Ok(HostApplyOutcome::Unit)
-            }
-            HostMutation::BridgeTakeForClose => {
-                let valid_slot = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .admitted_slots
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|inc| matches_6tuple(inc, false))
-                });
-                if !valid_slot {
-                    return Err(HostApplyError::Mismatch("bridge close CAS mismatch"));
-                }
-                let bridge = self
-                    .live_sandboxes
-                    .get_mut(&expected.incarnation_id)
-                    .and_then(|row| row.bridge.take())
-                    .ok_or(HostApplyError::Mismatch("bridge unavailable"))?;
-                Ok(HostApplyOutcome::Bridge(bridge))
-            }
-            HostMutation::ReleaseLifecycleClaim => {
-                let mut released = false;
-                if let Some(bindings) = self.incarnation_bindings_mut() {
-                    if let Some(inc) = bindings.admitted_slots.get_mut(&expected.incarnation_id)
-                        && matches_6tuple(inc, false)
-                    {
-                        inc.owner_exec_id = None;
-                        released = true;
-                    } else if let Some(stopped) = bindings.stopped.get_mut(&expected.incarnation_id)
-                        && matches_6tuple(stopped, false)
-                    {
-                        stopped.owner_exec_id = None;
-                        released = true;
-                    }
-                }
-                if !released {
-                    return Err(HostApplyError::Mismatch("lifecycle claim release mismatch"));
-                }
-                Ok(HostApplyOutcome::Unit)
-            }
-            HostMutation::StopReproveDeleted => {
-                let valid = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .stopped
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|stopped| matches_6tuple(stopped, false))
-                });
-                if !valid {
-                    return Err(HostApplyError::Mismatch("sandbox Stop CAS mismatch"));
-                }
-                let bindings = self
-                    .incarnation_bindings_mut()
-                    .ok_or(HostApplyError::Mismatch("sandbox Stop CAS mismatch"))?;
-                let stopped = bindings
-                    .stopped
-                    .get_mut(&expected.incarnation_id)
-                    .ok_or(HostApplyError::Mismatch("sandbox Stop CAS mismatch"))?;
-                stopped.owner_exec_id = None;
-                Ok(HostApplyOutcome::Storage(stopped.storage.clone()))
-            }
-            HostMutation::StopReprovePending { shared_host_dead } => {
-                // Validate 6-tuple BEFORE requesting any fence (A12).
-                let valid = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .stopped
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|stopped| matches_6tuple(stopped, false))
-                });
-                if !valid {
-                    return Err(HostApplyError::Mismatch(
-                        "sandbox Stop reprove pending CAS mismatch",
-                    ));
-                }
-                if let Some(bindings) = self.incarnation_bindings_mut()
-                    && let Some(stopped) = bindings.stopped.get_mut(&expected.incarnation_id)
-                {
-                    stopped.owner_exec_id = None;
-                }
-                if shared_host_dead {
-                    return Err(HostApplyError::EpochFault(
-                        self.monitor
-                            .request_fence_detached(EpochFault::DeleteOutcomeUncertain),
-                    ));
-                }
-                self.monitor
-                    .check_liveness_nonblocking()
-                    .map_err(|(_fault, worker)| HostApplyError::EpochFault(worker))?;
-                Ok(HostApplyOutcome::Unit)
-            }
-            HostMutation::StopOriginalDeleted { name } => {
-                let valid = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .admitted_slots
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|inc| {
-                            matches_6tuple(inc, false) && inc.stop_deadline.is_some()
-                        })
-                });
-                if !valid {
-                    return Err(HostApplyError::Mismatch("sandbox Stop CAS mismatch"));
-                }
-                let bindings = self
-                    .incarnation_bindings_mut()
-                    .ok_or(HostApplyError::Mismatch("sandbox Stop CAS mismatch"))?;
-                let mut original = bindings
-                    .admitted_slots
-                    .remove(&expected.incarnation_id)
-                    .ok_or(HostApplyError::Mismatch("sandbox Stop CAS mismatch"))?;
-                original.owner_exec_id = None;
-                let storage = original.storage.clone();
-                bindings
-                    .stopped
-                    .insert(expected.incarnation_id.clone(), original);
-                self.live_sandboxes.remove(&expected.incarnation_id);
-                #[cfg(test)]
-                if self
-                    .current_sandbox
-                    .as_ref()
-                    .is_some_and(|sandbox| sandbox.name == name)
-                {
-                    self.current_sandbox = None;
-                }
-                #[cfg(not(test))]
-                let _ = name;
-                Ok(HostApplyOutcome::Storage(storage))
-            }
-            HostMutation::StopOriginalPending {
-                resources,
-                shared_host_dead,
-            } => {
-                // Validate full 6-tuple BEFORE restoring resources or requesting any fence (A12).
-                let valid = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .admitted_slots
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|inc| {
-                            matches_6tuple(inc, false) && inc.stop_deadline.is_some()
-                        })
-                });
-                if !valid {
-                    return Err(HostApplyError::Mismatch(
-                        "sandbox Stop pending CAS mismatch",
-                    ));
-                }
-                if let Some(bindings) = self.incarnation_bindings_mut()
-                    && let Some(inc) = bindings.admitted_slots.get_mut(&expected.incarnation_id)
-                {
-                    inc.owner_exec_id = None;
-                }
-                self.live_sandboxes
-                    .insert(expected.incarnation_id.clone(), resources);
-                if shared_host_dead {
-                    return Err(HostApplyError::EpochFault(
-                        self.monitor
-                            .request_fence_detached(EpochFault::DeleteOutcomeUncertain),
-                    ));
-                }
-                self.monitor
-                    .check_liveness_nonblocking()
-                    .map_err(|(_fault, worker)| HostApplyError::EpochFault(worker))?;
-                Ok(HostApplyOutcome::Unit)
-            }
-            HostMutation::CommitStaticProviderEvidence {
-                mut binding,
-                material,
-            } => {
-                let valid_slot = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .admitted_slots
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|inc| {
-                            matches_6tuple(inc, true)
-                                && inc.stop_deadline.is_none()
-                                && inc.owner_exec_id.is_none()
-                        })
-                });
-                if !valid_slot {
-                    return Err(HostApplyError::Mismatch(
-                        "reference.import Provider CAS mismatch",
-                    ));
-                }
-                let existing_providers = match self.live_sandboxes.get(&expected.incarnation_id) {
-                    Some(row) => &row.providers,
-                    #[cfg(test)]
-                    None => &self.static_provider_bindings,
-                    #[cfg(not(test))]
-                    None => {
-                        return Err(HostApplyError::Mismatch(
-                            "reference.import Provider incarnation unavailable",
-                        ));
-                    }
-                };
-                let prior = existing_providers.clone();
-                if let Some(existing) = prior
-                    .iter()
-                    .find(|value| value.provider_name == binding.provider_name)
-                {
-                    binding
-                        .comparison_values
-                        .clone_from(&existing.comparison_values);
-                }
-                if !binding
-                    .comparison_values
-                    .iter()
-                    .any(|v| v == material.as_str())
-                {
-                    if binding.comparison_values.len() >= 8 {
-                        return Err(HostApplyError::Mismatch(
-                            "reference.import Provider comparison bound exceeded",
-                        ));
-                    }
-                    binding.comparison_values.push(material.to_owned_secret());
-                }
-                let providers = match self.live_sandboxes.get_mut(&expected.incarnation_id) {
-                    Some(row) => &mut row.providers,
-                    #[cfg(test)]
-                    None => &mut self.static_provider_bindings,
-                    #[cfg(not(test))]
-                    None => unreachable!("validated live_sandboxes row"),
-                };
-                if let Some(existing) = providers
-                    .iter_mut()
-                    .find(|value| value.provider_name == binding.provider_name)
-                {
-                    *existing = binding.clone();
-                } else {
-                    providers.push(binding.clone());
-                }
-                Ok(HostApplyOutcome::StaticProviderCommitted { binding, prior })
-            }
-            HostMutation::CredentialTakeForImport => {
-                let valid_slot = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .admitted_slots
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|inc| {
-                            matches_6tuple(inc, true)
-                                && inc.stop_deadline.is_none()
-                                && inc.owner_exec_id.is_none()
-                        })
-                });
-                if !valid_slot {
-                    return Err(HostApplyError::Mismatch(
-                        "credential import CAS mismatch",
-                    ));
-                }
-                let carrier = self
-                    .live_sandboxes
-                    .get_mut(&expected.incarnation_id)
-                    .and_then(|row| row.credentials.take())
-                    .ok_or(HostApplyError::Mismatch("credential binding unavailable"))?;
-                Ok(HostApplyOutcome::CredentialCarrier(carrier))
-            }
-            HostMutation::CredentialReturnAfterImport { carrier } => {
-                let valid_slot = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .admitted_slots
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|inc| matches_6tuple(inc, true))
-                });
-                if !valid_slot {
-                    return Err(HostApplyError::Mismatch(
-                        "credential return CAS mismatch",
-                    ));
-                }
-                let row = self
-                    .live_sandboxes
-                    .get_mut(&expected.incarnation_id)
-                    .ok_or(HostApplyError::Mismatch("credential binding unavailable"))?;
-                row.credential_view = Some(carrier.mount_view());
-                row.credentials = Some(carrier);
-                Ok(HostApplyOutcome::Unit)
-            }
-            HostMutation::ReleaseTransferClaim => {
-                let valid = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings
-                        .admitted_slots
-                        .get(&expected.incarnation_id)
-                        .is_some_and(|inc| matches_6tuple(inc, true))
-                });
-                if !valid {
-                    return Err(HostApplyError::Mismatch(
-                        "transfer claim release CAS mismatch",
-                    ));
-                }
-                if let Some(bindings) = self.incarnation_bindings_mut()
-                    && let Some(inc) = bindings.admitted_slots.get_mut(&expected.incarnation_id)
-                {
-                    inc.transfer_exec_id = None;
-                }
-                Ok(HostApplyOutcome::Unit)
-            }
-        }
-    }
-
-    /// Test-only adapter forwarding into `apply_host_mutation` for legacy witness fixtures (C7, A12).
-    // L4-DELETE: replaced by HostControl::publish (D7).
-    #[cfg(test)]
-    pub(crate) fn commit_create_ready(
-        &mut self,
-        cas: &HostIdentity,
-        sandbox: SandboxRef,
-        carrier: Option<crate::credential_carrier::CredentialCarrier>,
-    ) -> Result<(), &'static str> {
-        match self.apply_host_mutation(cas, HostMutation::CreateBindReady { sandbox, carrier }) {
-            Ok(HostApplyOutcome::Unit) => Ok(()),
-            Err(HostApplyError::Mismatch(reason)) => Err(reason),
-            _ => Err("sandbox Create CAS mismatch"),
-        }
-    }
-
-    /// Test-only adapter forwarding into `apply_host_mutation` for legacy witness fixtures (C7, A12).
-    // L4-DELETE: replaced by HostControl::publish (D7).
-    #[cfg(test)]
-    pub(crate) fn commit_static_provider_evidence(
-        &mut self,
-        cas: &HostIdentity,
-        binding: &mut crate::openshell_provider_delivery::StaticProviderBinding,
-        material: &str,
-    ) -> Result<Vec<crate::openshell_provider_delivery::StaticProviderBinding>, &'static str> {
-        match self.apply_host_mutation(
-            cas,
-            HostMutation::CommitStaticProviderEvidence {
-                binding: binding.clone(),
-                material: ZeroizingString::new(material.to_owned()),
-            },
-        ) {
-            Ok(HostApplyOutcome::StaticProviderCommitted {
-                binding: committed,
-                prior,
-            }) => {
-                *binding = committed;
-                Ok(prior)
-            }
-            Err(HostApplyError::Mismatch(reason)) => Err(reason),
-            _ => Err("reference.import Provider CAS mismatch"),
-        }
-    }
-
-    /// Test-only adapter forwarding into `apply_host_mutation` for legacy witness fixtures (C7, A12).
-    // L4-DELETE: replaced by HostControl::exited (D2, D7).
-    #[cfg(test)]
-    pub(crate) fn commit_stop_original_pending(
-        &mut self,
-        cas: &HostIdentity,
-        resources: IncarnationResources,
-        shared_host_dead: bool,
-    ) -> Result<(), Option<JoinHandle<()>>> {
-        match self.apply_host_mutation(
-            cas,
-            HostMutation::StopOriginalPending {
-                resources,
-                shared_host_dead,
-            },
-        ) {
-            Ok(HostApplyOutcome::Unit) => Ok(()),
-            Err(HostApplyError::EpochFault(worker)) => Err(worker),
-            Err(HostApplyError::Mismatch(_)) => Ok(()),
-            _ => Ok(()),
-        }
-    }
-
-    /// Pure in-memory read-only snapshot for proving an admitted incarnation off-lock (C7).
-    fn plan_prove_incarnation_readonly(
-        &self,
-        id: &str,
-        generation: Option<u64>,
-        exec_id: u64,
-        require_unclaimed: bool,
-    ) -> Result<ProvePlan, crate::openshell_address::AddressError> {
-        use crate::openshell_address::AddressError;
-
-        let bindings = self.incarnation_bindings().ok_or(AddressError::Unknown)?;
-        let incarnation = bindings
-            .admitted_slots
-            .get(id)
-            .ok_or(AddressError::Conflict)?;
-        let observed = self
-            .live_sandboxes
-            .get(id)
-            .and_then(|row| row.sandbox.as_ref());
-        #[cfg(test)]
-        let observed = observed.or(self.current_sandbox.as_ref().filter(|sandbox| {
-            crate::openshell_address::sandbox_name(id).as_deref() == Ok(sandbox.name.as_str())
-        }));
-        let sandbox = observed.ok_or(AddressError::Conflict)?;
-        if incarnation.id != id
-            || incarnation.stop_deadline.is_some()
-            || generation.is_some_and(|value| value != incarnation.storage.attachment_generation)
-            || incarnation.native_id.as_deref() != Some(&sandbox.id)
-            || (require_unclaimed
-                && incarnation.owner_exec_id.is_some()
-                && incarnation.owner_exec_id != Some(exec_id))
-        {
-            return Err(AddressError::Conflict);
-        }
-        let identity = HostIdentity {
-            object_id: incarnation.object_id.clone(),
-            incarnation_id: incarnation.id.clone(),
-            attachment_generation: incarnation.storage.attachment_generation,
-            exec_id,
-            expected_native_id: incarnation.native_id.clone(),
-            expected_transfer_exec_id: incarnation.transfer_exec_id,
-        };
-        Ok(ProvePlan {
-            #[cfg(test)]
-            cas: identity.clone(),
-            identity,
-            sandbox: sandbox.clone(),
-            client: self.client.clone(),
-            runtime: self.runtime.clone(),
-            physical_epoch: self.physical_epoch.clone(),
-            docker_socket: self.image_backend.docker_socket().to_path_buf(),
-            incarnation: incarnation.clone(),
-        })
-    }
-
-    /// Test-only prove plan that also claims `transfer_exec_id` so subsequent provider commits check the full 6-tuple (C7, A12).
-    #[cfg(test)]
-    pub(crate) fn plan_prove_incarnation(
-        &mut self,
-        id: &str,
-        generation: Option<u64>,
-        exec_id: u64,
-        require_unclaimed: bool,
-    ) -> Result<ProvePlan, crate::openshell_address::AddressError> {
-        use crate::openshell_address::AddressError;
-        let mut plan =
-            self.plan_prove_incarnation_readonly(id, generation, exec_id, require_unclaimed)?;
-        let bindings = self
-            .incarnation_bindings_mut()
-            .ok_or(AddressError::Unknown)?;
-        let inc = bindings
-            .admitted_slots
-            .get_mut(id)
-            .ok_or(AddressError::Conflict)?;
-        if inc.transfer_exec_id.is_some() && inc.transfer_exec_id != Some(exec_id) {
-            return Err(AddressError::Conflict);
-        }
-        inc.transfer_exec_id = Some(exec_id);
-        plan.identity.expected_transfer_exec_id = Some(exec_id);
-        plan.cas.expected_transfer_exec_id = Some(exec_id);
-        plan.incarnation.transfer_exec_id = Some(exec_id);
-        Ok(plan)
-    }
-
-    /// Test-only 5-arg wrapper delegating to `begin_create_plan_for_object`.
-    // L4-DELETE: replaced by HostControl AttemptGrant (D1, D2).
-    #[cfg(test)]
-    pub(crate) fn begin_create_plan(
-        &mut self,
-        id: &str,
-        expected_epoch: &str,
-        request: &LifecycleEffectRequest,
-        storage: &StorageAttachmentRequest,
-        exec_id: u64,
-    ) -> Result<CreatePlan, &'static str> {
-        self.begin_create_plan_for_object(id, id, expected_epoch, request, storage, exec_id)
-    }
-
-    /// Pure in-memory reservation and snapshot for off-lock Sandbox Create (C7).
-    // L4-DELETE: replaced by HostControl AttemptGrant (D1, D2).
-    pub(crate) fn begin_create_plan_for_object(
-        &mut self,
-        object_id: &str,
-        id: &str,
-        expected_epoch: &str,
-        request: &LifecycleEffectRequest,
-        storage: &StorageAttachmentRequest,
-        exec_id: u64,
-    ) -> Result<CreatePlan, &'static str> {
-        if expected_epoch != self.physical_epoch {
-            return Err("sandbox Create scope invalid");
-        }
-        self.reserve_incarnation_with_owner(object_id, id, request, storage, Some(exec_id))
-            .map_err(|_| "sandbox Create reservation refused")?;
-        let incarnation = self
-            .incarnation_bindings()
-            .and_then(|bindings| bindings.admitted_slots.get(id))
-            .cloned()
-            .ok_or("sandbox Create lost its original reservation")?;
-        let identity = HostIdentity {
-            object_id: incarnation.object_id.clone(),
-            incarnation_id: id.to_owned(),
-            attachment_generation: storage.attachment_generation,
-            exec_id,
-            expected_native_id: None,
-            expected_transfer_exec_id: None,
-        };
-        Ok(CreatePlan {
-            #[cfg(test)]
-            cas: identity.clone(),
-            identity,
-            name: request.sandbox_id().to_owned(),
-            request: request.clone(),
-            storage: storage.clone(),
-            incarnation,
-            client: self.client.clone(),
-            runtime: self.runtime.clone(),
-            persistent_volumes: self.persistent_volumes.clone(),
-            docker_socket: self.image_backend.docker_socket().to_path_buf(),
-            run_root: self.run_root.clone(),
-            physical_epoch: self.physical_epoch.clone(),
-            mount_namespace: self.monitor.mount_namespace.clone(),
-            source_projection: self.source_projection.clone(),
-            docker_ingress: self.docker_ingress.as_ref().map(|ingress| ingress.handle()),
-            #[cfg(test)]
-            has_s0_docker: self.has_s0_docker(),
-            #[cfg(test)]
-            fixture_storage_failure: self.fixture_storage_failure,
-            #[cfg(test)]
-            fixture_storage_layout: self.fixture_storage_layout.clone(),
-        })
-    }
-
-    /// Pure in-memory plan for opening a Sandbox Worker Shim bridge off-lock (C7).
-    // L4-DELETE: replaced by HostControl AttemptGrant + adopt_standing (D1, D3).
-    pub(crate) fn begin_bridge_open_plan(
-        &mut self,
-        id: &str,
-        generation: u64,
-        exec_id: u64,
-    ) -> Result<BridgeOpenDecision, &'static str> {
-        if self.has_live_incarnation_bridge(id) {
-            return Ok(BridgeOpenDecision::AlreadyOpen);
-        }
-        if !self.can_start_incarnation_bridge(id) {
-            return Ok(BridgeOpenDecision::NotReady);
-        }
-        let prove = match self.plan_prove_incarnation_readonly(id, Some(generation), exec_id, true) {
-            Ok(prove) => prove,
-            Err(_) => return Ok(BridgeOpenDecision::NotReady),
-        };
-        if let Some(bindings) = self.incarnation_bindings_mut()
-            && let Some(inc) = bindings.admitted_slots.get_mut(id)
-        {
-            inc.owner_exec_id = Some(exec_id);
-        } else {
-            return Ok(BridgeOpenDecision::NotReady);
-        }
-        Ok(BridgeOpenDecision::Execute(Box::new(BridgeOpenPlan {
-            prove,
-            route_projection: self.route_projection.clone(),
-        })))
-    }
-
-    /// Pure in-memory plan for closing a live Sandbox bridge off-lock (C7).
-    // L4-DELETE: replaced by HostControl AttemptLoans (D1, D2).
-    pub(crate) fn begin_bridge_close_plan(
-        &mut self,
-        id: &str,
-        generation: u64,
-        exec_id: u64,
-    ) -> Option<BridgeClosePlan> {
-        if !self.has_live_incarnation_bridge(id) {
-            return None;
-        }
-        let prove = self
-            .plan_prove_incarnation_readonly(id, Some(generation), exec_id, true)
-            .ok()?;
-        if let Some(bindings) = self.incarnation_bindings_mut()
-            && let Some(inc) = bindings.admitted_slots.get_mut(id)
-        {
-            inc.owner_exec_id = Some(exec_id);
-            Some(BridgeClosePlan { prove })
-        } else {
-            None
-        }
-    }
-
-    /// Pure in-memory plan for one physical Stop iteration off-lock (C7).
-    /// Claims `owner_exec_id` on BOTH admitted AND stopped rows so every commit checks the full 6-tuple (A12).
-    // L4-DELETE: replaced by HostControl AttemptGrant + AttemptLoans (D1, D2).
-    pub(crate) fn begin_stop_plan(
-        &mut self,
-        id: &str,
-        origin: &str,
-        name: &str,
-        stop_deadline: Instant,
-        exec_id: u64,
-    ) -> StopPlan {
-        use crate::openshell_address::sandbox_name;
-
-        if let Err((_fault, worker)) = self.monitor.check_liveness_nonblocking() {
-            return StopPlan::EpochFault(worker);
-        }
-        if origin != self.physical_epoch || sandbox_name(id).as_deref() != Ok(name) {
-            return StopPlan::Refused;
-        }
-        let is_stopped = self
-            .incarnation_bindings()
-            .is_some_and(|bindings| bindings.stopped.contains_key(id));
-        if is_stopped {
-            let stopped = {
-                let Some(bindings) = self.incarnation_bindings_mut() else {
-                    return StopPlan::Refused;
-                };
-                let Some(stopped) = bindings.stopped.get_mut(id) else {
-                    return StopPlan::Refused;
-                };
-                if stopped.owner_exec_id.is_some() && stopped.owner_exec_id != Some(exec_id) {
-                    return StopPlan::Refused;
-                }
-                stopped.owner_exec_id = Some(exec_id);
-                stopped.clone()
-            };
-            let identity = HostIdentity {
-                object_id: stopped.object_id.clone(),
-                incarnation_id: stopped.id.clone(),
-                attachment_generation: stopped.storage.attachment_generation,
-                exec_id,
-                expected_native_id: stopped.native_id.clone(),
-                expected_transfer_exec_id: stopped.transfer_exec_id,
-            };
-            return StopPlan::Reprove(Box::new(StopReprovePlan {
-                identity,
-                original: stopped,
-                name: name.to_owned(),
-                client: self.client.clone(),
-                runtime: self.runtime.clone(),
-                persistent_volumes: self.persistent_volumes.clone(),
-                docker_socket: self.image_backend.docker_socket().to_path_buf(),
-                run_root: self.run_root.clone(),
-                physical_epoch: self.physical_epoch.clone(),
-                docker_ingress: self.docker_ingress.as_ref().map(|ingress| ingress.handle()),
-                source_projection: self.source_projection.clone(),
-                #[cfg(test)]
-                fixture_stop_cgroup_root: self.fixture_stop_cgroup_root.clone(),
-            }));
-        }
-        let admitted_exists = self
-            .incarnation_bindings()
-            .is_some_and(|bindings| bindings.admitted_slots.contains_key(id));
-        if !admitted_exists {
-            return if self.has_no_live_sandbox(name) {
-                StopPlan::Unmaterialized
-            } else {
-                StopPlan::Refused
-            };
-        }
-        let original = {
-            let Some(bindings) = self.incarnation_bindings_mut() else {
-                return StopPlan::Refused;
-            };
-            let Some(inc) = bindings.admitted_slots.get_mut(id) else {
-                return StopPlan::Refused;
-            };
-            if (inc.owner_exec_id.is_some() && inc.owner_exec_id != Some(exec_id))
-                || inc.transfer_exec_id.is_some()
-            {
-                return StopPlan::Refused;
-            }
-            let effective_deadline = inc
-                .stop_deadline
-                .map_or(stop_deadline, |existing| existing.min(stop_deadline));
-            inc.stop_deadline = Some(effective_deadline);
-            inc.owner_exec_id = Some(exec_id);
-            inc.clone()
-        };
-        let resources = self.live_sandboxes.remove(id).unwrap_or_default();
-        let identity = HostIdentity {
-            object_id: original.object_id.clone(),
-            incarnation_id: original.id.clone(),
-            attachment_generation: original.storage.attachment_generation,
-            exec_id,
-            expected_native_id: original.native_id.clone(),
-            expected_transfer_exec_id: original.transfer_exec_id,
-        };
-        StopPlan::Original(Box::new(StopOriginalPlan {
-            #[cfg(test)]
-            cas: identity.clone(),
-            identity,
-            original,
-            name: name.to_owned(),
-            resources,
-            client: self.client.clone(),
-            runtime: self.runtime.clone(),
-            persistent_volumes: self.persistent_volumes.clone(),
-            docker_socket: self.image_backend.docker_socket().to_path_buf(),
-            run_root: self.run_root.clone(),
-            docker_ingress: self.docker_ingress.as_ref().map(|ingress| ingress.handle()),
-            source_projection: self.source_projection.clone(),
-            #[cfg(test)]
-            fixture_stop_cgroup_root: self.fixture_stop_cgroup_root.clone(),
-        }))
-    }
-
-    /// Pure in-memory plan for off-lock `transfer.import` claiming `transfer_exec_id` (C7, A12).
-    // L4-DELETE: replaced by HostControl AttemptGrant + AttemptLoans (D1, D2).
-    pub(crate) fn plan_transfer_import(
-        &mut self,
-        id: &str,
-        generation: u64,
-        exec_id: u64,
-    ) -> Result<ImportPlan, &'static str> {
-        let mut prove = self
-            .plan_prove_incarnation_readonly(id, Some(generation), exec_id, true)
-            .map_err(|_| "reference.import attachment binding refused")?;
-        let bindings = self
-            .incarnation_bindings_mut()
-            .ok_or("reference.import attachment binding refused")?;
-        let inc = bindings
-            .admitted_slots
-            .get_mut(id)
-            .ok_or("reference.import attachment binding refused")?;
-        if inc.transfer_exec_id.is_some() && inc.transfer_exec_id != Some(exec_id) {
-            return Err("reference.import attachment binding refused");
-        }
-        inc.transfer_exec_id = Some(exec_id);
-        prove.identity.expected_transfer_exec_id = Some(exec_id);
-        #[cfg(test)]
-        {
-            prove.cas.expected_transfer_exec_id = Some(exec_id);
-        }
-        prove.incarnation.transfer_exec_id = Some(exec_id);
-        Ok(ImportPlan { prove })
-    }
-
-    /// Pure in-memory plan for off-lock `transfer.export` (C7).
-    // L4-DELETE: replaced by HostControl AttemptGrant (D1, D2).
-    pub(crate) fn plan_transfer_export(
-        &self,
-        id: &str,
-        exec_id: u64,
-    ) -> Result<ExportPlan, &'static str> {
-        let prove = self
-            .plan_prove_incarnation_readonly(id, None, exec_id, true)
-            .map_err(|_| "binding_conflict")?;
-        Ok(ExportPlan {
-            prove,
-            file_staging_root: self.file_staging_root.clone(),
-        })
-    }
-
-    /// Pure in-memory plan for off-lock `transfer.collect` (C7).
-    // L4-DELETE: replaced by HostControl AttemptGrant (D1, D2).
-    pub(crate) fn plan_transfer_collect(
-        &self,
-        sandbox_name: &str,
-        storage_ref: &str,
-        scope_digest: &str,
-        attachment_generation: u64,
-        exec_id: u64,
-    ) -> Result<CollectPlan, &'static str> {
-        let id = self
-            .incarnation_id_for_name(sandbox_name)
-            .ok_or("collection Sandbox unproved")?;
-        let incarnation = self
-            .incarnation_bindings()
-            .and_then(|bindings| bindings.admitted_slots.get(id))
-            .ok_or("collection Sandbox unproved")?;
-        if storage_ref != incarnation.storage.storage_ref
-            || scope_digest != incarnation.storage.scope_digest
-        {
-            return Err("collection Sandbox binding conflicts");
-        }
-        let prove = self
-            .plan_prove_incarnation_readonly(id, Some(attachment_generation), exec_id, true)
-            .map_err(|_| "collection Sandbox binding conflicts")?;
-        if prove.sandbox.name != sandbox_name {
-            return Err("collection Sandbox binding conflicts");
-        }
-        let bindings = self
-            .live_sandboxes
-            .get(id)
-            .filter(|row| row.sandbox.is_some())
-            .map(|row| &row.providers);
-        #[cfg(test)]
-        let bindings = bindings.or_else(|| {
-            self.current_sandbox_name()
-                .is_ok_and(|name| name == sandbox_name)
-                .then_some(&self.static_provider_bindings)
-        });
-        let bindings = bindings.ok_or("Provider check Sandbox unproved")?;
-        let mut native_provider_values = Vec::new();
-        for binding in bindings {
-            if binding.comparison_values.is_empty() {
-                return Err("Provider check material unavailable");
-            }
-            native_provider_values.extend(binding.comparison_values.iter().cloned());
-        }
-        Ok(CollectPlan {
-            prove,
-            persistent_volumes: self.persistent_volumes.clone(),
-            collection_scan_root: self.collection_scan_root().to_path_buf(),
-            native_provider_values,
-        })
     }
 }
 
@@ -10053,21 +5915,6 @@ fn wait_for_child_success_cancellable(
     false
 }
 
-/// Waits for a direct child under `ExecutionContext` and actively kills and reaps on cancel/deadline/epoch fault (C7, A10).
-fn wait_for_child_success_ctx(child: &mut Child, ctx: &ExecutionContext) -> bool {
-    while ctx.check_gate().is_ok() {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success() && ctx.check_gate().is_ok(),
-            Ok(None) => thread::sleep(ctx.remaining().min(Duration::from_millis(10))),
-            Err(_) => break,
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    false
-}
-
-/// Stops and reaps all children, including after a partial start.
 fn terminate_children(children: &mut [Child]) {
     for child in children.iter_mut() {
         let _ = child.kill();
@@ -13449,7 +9296,6 @@ mod tests {
         for owner in [
             "execute_lifecycle_effect",
             "RegistryAcquisition::validate",
-            "BuildPlan::validate",
             "reference.import",
             "file.export",
         ] {
@@ -13458,6 +9304,10 @@ mod tests {
                 "missing composed effect owner {owner}"
             );
         }
+        assert!(
+            include_str!("image_acquisition.rs").contains("BuildPlan::validate"),
+            "missing composed effect owner BuildPlan::validate in image_acquisition.rs"
+        );
         let lifecycle = source
             .split_once("pub fn execute_lifecycle_effect(")
             .expect("lifecycle effect owner")

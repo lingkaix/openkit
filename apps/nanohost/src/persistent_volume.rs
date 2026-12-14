@@ -9,7 +9,10 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(test)]
+use std::process::Child;
+use std::process::{Command, Stdio};
+#[cfg(test)]
 use std::thread::sleep;
 use std::time::Duration;
 #[cfg(test)]
@@ -389,23 +392,7 @@ impl PersistentVolumeStore {
         parse_image_inspect(digest, &output)
     }
 
-    /// Reads one exact locally installed image without acquisition or build, bounded by `ExecutionContext` (C7, A10).
-    // L4-DELETE: replace callers with `inspect_image_with_ctx`.
-    pub(crate) fn inspect_image_before(
-        &self,
-        digest: &str,
-        ctx: &crate::epoch_coordinator::ExecutionContext,
-    ) -> Result<ImageStorageLayout, &'static str> {
-        validate_digest(digest)?;
-        let output = self.docker_output_before(
-            &["image", "inspect", "--format", "{{json .}}", digest],
-            ctx,
-        )?;
-        parse_image_inspect(digest, &output)
-    }
-
     /// Initializes only new targets, records attachment, and returns fixed mounts, bounded by `ExecCtx` (D5).
-    #[allow(dead_code)]
     pub(crate) fn attach_with_ctx(
         &mut self,
         sandbox_id: &str,
@@ -502,141 +489,6 @@ impl PersistentVolumeStore {
                 .sort_by(|left, right| left.target.cmp(&right.target));
             self.write_metadata(&association, &metadata)?;
             self.seed_target_with_ctx(
-                &association,
-                &layout.digest,
-                binding,
-                layout.uid,
-                layout.gid,
-                ctx,
-            )?;
-            metadata
-                .targets
-                .iter_mut()
-                .find(|stored| stored.target == binding.target)
-                .expect("new target retained")
-                .initialized = true;
-            self.write_metadata(&association, &metadata)?;
-        }
-        metadata.state = "attached".to_string();
-        metadata.attachment = Some(StoredAttachment {
-            extensions: metadata
-                .attachment
-                .as_ref()
-                .map_or_else(serde_json::Map::new, |attachment| {
-                    attachment.extensions.clone()
-                }),
-            generation: request.attachment_generation,
-            sandbox_id: sandbox_id.to_owned(),
-        });
-        self.write_metadata(&association, &metadata)?;
-        Ok(request
-            .targets
-            .iter()
-            .map(|binding| StorageMount {
-                source: self.volume_path(&association, &binding.volume_ref),
-                target: binding.target.clone(),
-                credential: None,
-            })
-            .collect())
-    }
-
-    /// Initializes only new targets, records attachment, and returns fixed mounts, bounded by `ExecutionContext` (C7, A3, A10).
-    // L4-DELETE: replace callers with `attach_with_ctx`.
-    pub(crate) fn attach_before(
-        &mut self,
-        sandbox_id: &str,
-        request: &StorageAttachmentRequest,
-        layout: &ImageStorageLayout,
-        ctx: &crate::epoch_coordinator::ExecutionContext,
-        mut on_first_mutation: impl FnMut() -> Result<(), &'static str>,
-    ) -> Result<Vec<StorageMount>, &'static str> {
-        ctx.check_gate().map_err(|_| "persistent storage attach aborted")?;
-        validate_attachment_request(sandbox_id, request, layout)?;
-        verify_private_directory(&self.root, self.owner_uid)
-            .map_err(|_| "persistent volume root identity invalid")?;
-        let association = self.association_path(&request.storage_ref);
-        if path_present_nofollow(&self.purging_path(&request.storage_ref))
-            .map_err(|_| "persistent storage purge lookup unavailable")?
-        {
-            return Err("persistent storage purge outcome unknown");
-        }
-        let previous = path_present_nofollow(&association)
-            .map_err(|_| "persistent storage association lookup unavailable")?
-            .then(|| self.read_metadata(&association))
-            .transpose()?;
-        let (available_bytes, _) = filesystem_capacity(&self.root)
-            .map_err(|_| "persistent storage capacity unavailable")?;
-        if available_bytes == 0 {
-            return Err("persistent storage capacity unavailable");
-        }
-        if let Some(metadata) = &previous {
-            if metadata.storage_ref != request.storage_ref
-                || metadata.scope_digest != request.scope_digest
-                || metadata.uid != layout.uid
-                || metadata.gid != layout.gid
-                || metadata.family != layout.family
-                || metadata.version != layout.version
-                || metadata.os != layout.os
-                || metadata.architecture != layout.architecture
-                || metadata.state == "unknown"
-                || (metadata.attachment.is_none()
-                    && request.attachment_generation <= metadata.attachment_generation)
-                || metadata.attachment.as_ref().is_some_and(|attachment| {
-                    attachment.generation != request.attachment_generation
-                        || attachment.sandbox_id != sandbox_id
-                        || metadata.layout_digest != request.layout_digest
-                })
-            {
-                return Err("persistent storage identity conflict");
-            }
-            for target in &metadata.targets {
-                if !target.initialized {
-                    return Err("persistent storage initialization incomplete");
-                }
-                verify_volume_directory(
-                    &self.volume_path(&association, &target.volume_ref),
-                    metadata.uid,
-                    metadata.gid,
-                )
-                .map_err(|_| "persistent storage target unavailable")?;
-            }
-            if request.targets.iter().any(|binding| {
-                metadata.targets.iter().any(|stored| {
-                    (stored.target == binding.target) != (stored.volume_ref == binding.volume_ref)
-                })
-            }) {
-                return Err("persistent storage target identity conflict");
-            }
-        }
-        ctx.check_gate().map_err(|_| "persistent storage attach aborted")?;
-        on_first_mutation()?;
-        let mut metadata = match previous {
-            Some(metadata) => metadata,
-            None => self.create_association(&association, request, layout)?,
-        };
-        metadata.layout_digest = request.layout_digest.clone();
-        metadata.attachment_generation = request.attachment_generation;
-        for binding in &request.targets {
-            if metadata
-                .targets
-                .iter()
-                .any(|stored| stored.target == binding.target)
-            {
-                continue;
-            }
-            ctx.check_gate().map_err(|_| "persistent storage seed cleanup uncertain")?;
-            metadata.state = "initializing".to_string();
-            metadata.targets.push(StoredTarget {
-                extensions: serde_json::Map::new(),
-                target: binding.target.clone(),
-                volume_ref: binding.volume_ref.clone(),
-                initialized: false,
-            });
-            metadata
-                .targets
-                .sort_by(|left, right| left.target.cmp(&right.target));
-            self.write_metadata(&association, &metadata)?;
-            self.seed_target_before(
                 &association,
                 &layout.digest,
                 binding,
@@ -1133,9 +985,8 @@ impl PersistentVolumeStore {
         self.purge_with_permit(storage_ref, expected_generation, || ctx.check())
     }
 
-    /// Purges one exact detached association with contact-point permits before rename and deletion (C7, A3).
-    // L4-DELETE: replace legacy callers with `purge_with_ctx`.
-    pub(crate) fn purge_with_permit<E>(
+    /// Internal purge helper taking contact-point permits before rename and deletion (D5, A3).
+    fn purge_with_permit<E>(
         &mut self,
         storage_ref: &str,
         expected_generation: u64,
@@ -1524,81 +1375,6 @@ impl PersistentVolumeStore {
         Ok(())
     }
 
-    // L4-DELETE: replace callers with `seed_target_with_ctx`.
-    fn seed_target_before(
-        &self,
-        association: &Path,
-        image_digest: &str,
-        binding: &StorageTargetBinding,
-        uid: u32,
-        gid: u32,
-        ctx: &crate::epoch_coordinator::ExecutionContext,
-    ) -> Result<(), &'static str> {
-        ctx.check_gate()
-            .map_err(|_| "persistent storage seed cleanup uncertain")?;
-        let key = component_key(&binding.volume_ref);
-        let staging = association.join(format!(".seed-{key}"));
-        if path_exists_nofollow(&staging) {
-            return Err("persistent storage initialization incomplete");
-        }
-        // No request has been issued, so a missing daemon has no seed to join.
-        if !self
-            .docker_socket
-            .try_exists()
-            .map_err(|_| "persistent storage seed container failed")?
-        {
-            return Err("persistent storage seed container failed");
-        }
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&staging)
-            .map_err(|_| "persistent storage staging unavailable")?;
-        let seed_identity = format!("{}:{}", association.display(), binding.volume_ref);
-        let container = format!("openkit-seed-{}", &component_key(&seed_identity)[..24]);
-        if self
-            .docker_status_before(
-                &[
-                    "create",
-                    "--pull=never",
-                    "--network=none",
-                    "--read-only",
-                    "--name",
-                    &container,
-                    image_digest,
-                ],
-                ctx,
-            )
-            .is_err()
-        {
-            let _ = self.docker_status_before(&["rm", "--volumes", &container], ctx);
-            let _ = fs::remove_dir_all(&staging);
-            return Err("persistent storage seed cleanup uncertain");
-        }
-        let copied = self.docker_extract_seed_before(&container, &binding.target, &staging, ctx);
-        let removed = self.docker_status_before(&["rm", "--volumes", &container], ctx);
-        let root_mode = settle_seed_copy(copied, removed, &staging)?;
-        if validate_seed_tree(&staging).is_err() {
-            fs::remove_dir_all(&staging)
-                .map_err(|_| "persistent storage seed cleanup uncertain")?;
-            return Err("persistent storage seed rejected");
-        }
-        if finalize_seed_root(&staging, uid, gid, root_mode).is_err() {
-            fs::remove_dir_all(&staging)
-                .map_err(|_| "persistent storage seed cleanup uncertain")?;
-            return Err("persistent storage finalization failed");
-        }
-        let volume = association.join("volumes").join(key);
-        if fs::rename(&staging, &volume).is_err() {
-            fs::remove_dir_all(&staging)
-                .map_err(|_| "persistent storage seed cleanup uncertain")?;
-            return Err("persistent storage publication failed");
-        }
-        File::open(association.join("volumes"))
-            .and_then(|directory| directory.sync_all())
-            .map_err(|_| "persistent storage publication failed")?;
-        Ok(())
-    }
-
     fn association_path(&self, storage_ref: &str) -> PathBuf {
         self.root.join(component_key(storage_ref))
     }
@@ -1810,93 +1586,6 @@ impl PersistentVolumeStore {
         if !exit.success() {
             return Err(SeedCopyFailure::CopyFailed);
         }
-        extracted.map_err(|_| SeedCopyFailure::ArchiveRefused)
-    }
-
-    // L4-DELETE: replace callers with `docker_status_with_ctx`.
-    fn docker_status_before(
-        &self,
-        arguments: &[&str],
-        ctx: &crate::epoch_coordinator::ExecutionContext,
-    ) -> Result<(), &'static str> {
-        ctx.check_gate().map_err(|_| "private Docker command aborted")?;
-        let mut child = self
-            .docker_command()
-            .args(arguments)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|_| "private Docker command failed")?;
-        wait_child_cancellable(&mut child, ctx)
-    }
-
-    // L4-DELETE: replace callers with `docker_output_with_ctx`.
-    fn docker_output_before(
-        &self,
-        arguments: &[&str],
-        ctx: &crate::epoch_coordinator::ExecutionContext,
-    ) -> Result<Vec<u8>, &'static str> {
-        ctx.check_gate()
-            .map_err(|_| "private Docker inspection aborted")?;
-        let mut child = self
-            .docker_command()
-            .args(arguments)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|_| "private Docker inspection failed")?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or("private Docker inspection failed")?;
-        let reader = NonBlockingPipeReader::new(stdout, || {
-            ctx.check_gate().map_err(|_| ())?;
-            let rem = ctx.remaining();
-            if rem.is_zero() { Err(()) } else { Ok(rem) }
-        })
-        .map_err(|_| "private Docker inspection failed")?;
-        let output = read_bounded(reader, MAX_DOCKER_INSPECT_BYTES);
-        if wait_child_cancellable(&mut child, ctx).is_err() {
-            return Err("private Docker inspection failed");
-        }
-        output.map_err(|_| "private Docker inspection failed")
-    }
-
-    // L4-DELETE: replace callers with `docker_extract_seed_with_ctx`.
-    fn docker_extract_seed_before(
-        &self,
-        container: &str,
-        target: &str,
-        staging: &Path,
-        ctx: &crate::epoch_coordinator::ExecutionContext,
-    ) -> Result<u32, SeedCopyFailure> {
-        if ctx.check_gate().is_err() {
-            return Err(SeedCopyFailure::CopyFailed);
-        }
-        let source = format!("{container}:{target}/.");
-        let mut command = self.docker_command();
-        command.args(["cp", "--archive", &source, "-"]);
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|_| SeedCopyFailure::CopyFailed)?;
-        let stdout = child.stdout.take().ok_or(SeedCopyFailure::CopyFailed)?;
-        let reader = NonBlockingPipeReader::new(stdout, || {
-            ctx.check_gate().map_err(|_| ())?;
-            let rem = ctx.remaining();
-            if rem.is_zero() { Err(()) } else { Ok(rem) }
-        })
-        .map_err(|_| SeedCopyFailure::CopyFailed)?;
-        let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            extract_seed_archive(reader, staging)
-        }));
-        let status = wait_child_cancellable(&mut child, ctx);
-        let extracted = extracted.map_err(|_| SeedCopyFailure::ExtractorPanicked)?;
-        status.map_err(|_| SeedCopyFailure::CopyFailed)?;
         extracted.map_err(|_| SeedCopyFailure::ArchiveRefused)
     }
 
@@ -3517,37 +3206,6 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
         Err(io::Error::other("output bound exceeded"))
     } else {
         Ok(output)
-    }
-}
-
-fn wait_child_cancellable(
-    child: &mut Child,
-    ctx: &crate::epoch_coordinator::ExecutionContext,
-) -> Result<(), &'static str> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(_)) => return Err("private Docker command failed"),
-            Ok(None) => {
-                if ctx.check_gate().is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("private Docker command aborted");
-                }
-                let rem = ctx.remaining();
-                if rem.is_zero() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("private Docker command timed out");
-                }
-                sleep(Duration::from_millis(10).min(rem));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("private Docker command failed");
-            }
-        }
     }
 }
 
@@ -5394,11 +5052,11 @@ pub(crate) mod tests {
         let file = vol.join("data.txt");
         fs::write(&file, b"kept").unwrap();
         let result = store.purge_with_permit("storage-keep", 1, || {
-            Err(crate::epoch_coordinator::GateAbort::Cancelled)
+            Err(crate::exec_ctx::ExecAbortReason::Cancelled)
         });
         assert_eq!(
             result,
-            Err((crate::epoch_coordinator::GateAbort::Cancelled, false))
+            Err((crate::exec_ctx::ExecAbortReason::Cancelled, false))
         );
         assert_eq!(fs::read(&file).unwrap(), b"kept");
         assert_eq!(store.inspect("storage-keep", 1)["state"], "available");

@@ -18,6 +18,7 @@ pub(crate) struct StaticProviderBinding {
     pub(crate) base_policy: SandboxPolicy,
     pub(crate) expires_at_ms: Option<i64>,
     /// Raw-frame deny-list values. Never project these into metadata, effects or Worker input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) comparison_values: Vec<String>,
 }
 

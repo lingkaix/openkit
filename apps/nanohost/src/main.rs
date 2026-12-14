@@ -28,8 +28,6 @@ mod image_store_cli;
 mod live_inspection;
 mod nanocore_session;
 mod object_contract;
-#[allow(dead_code)] // L4-DELETE: kept compiling until independent test author ports old witness files.
-mod object_executors;
 #[allow(dead_code)] // Inventory and stop adapters await their qualified producer.
 mod openshell_address;
 mod openshell_client;
@@ -787,11 +785,18 @@ impl SessionControlLoop {
                             )
                         }
                         HostObjectKind::Storage => {
+                            #[cfg_attr(not(test), allow(unused_mut))]
+                            let mut incarnation_by_sandbox_name =
+                                self.control.incarnation_by_sandbox_name();
+                            #[cfg(test)]
+                            for (name, inc_id) in &self.worker_env.fixture_incarnation_names {
+                                incarnation_by_sandbox_name
+                                    .entry(name.clone())
+                                    .or_insert_with(|| inc_id.clone());
+                            }
                             let deps = persistent_volume::StorageWorkerDeps {
                                 store: self.worker_env.persistent_volumes.clone(),
-                                incarnation_by_sandbox_name: self
-                                    .control
-                                    .incarnation_by_sandbox_name(),
+                                incarnation_by_sandbox_name,
                             };
                             self.attempt_runtime.spawn(
                                 grant,

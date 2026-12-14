@@ -2506,6 +2506,14 @@ async fn execute_physical_stop_once(
         Ok(resource_summary) => PhysicalStopStep::Deleted { resource_summary },
         Err(stage) => {
             eprintln!("nanohost Sandbox stop pending: {stage}");
+            // If the attempt context already ended (T22 cancel, deadline, or epoch fence),
+            // return immediately without queueing a fallback blocking job or misclassifying
+            // a cancelled/expired Stop as a new shared-host Epoch fault.
+            if ctx.check().is_err() {
+                return PhysicalStopStep::Pending {
+                    shared_host_dead: false,
+                };
+            }
             let shared_host_dead = deps
                 .docker_ingress
                 .as_ref()
@@ -3058,10 +3066,10 @@ async fn issue_sandbox_stop(
                     }];
                     let address = BoundAddress::from_rows(scope, &mut rows, &spec.incarnation_id)
                         .map_err(|_| "rejected Create stop address conflicts")?;
-                    let observed = ctx
-                        .run_cancellable(deps.client.observe_create_rejection_scope(&address))
-                        .await
-                        .map_err(|_| "original Sandbox stop re-proof allowance ended")??;
+                    let observed = deps
+                        .client
+                        .observe_create_rejection_scope_with_ctx(ctx, &address)
+                        .await?;
                     if observed.is_some() {
                         return Err("rejected Create is present in Gateway inventory");
                     }
@@ -3197,6 +3205,17 @@ async fn issue_sandbox_stop(
             PhysicalStopStep::Pending {
                 shared_host_dead: true,
             } => {
+                if let Err(abort) = ctx.check() {
+                    return IssueResult::Uncertain {
+                        what: match abort {
+                            ExecAbortReason::Cancelled => "sandbox_stop_cancelled",
+                            ExecAbortReason::DeadlineExceeded => "sandbox_stop_pending_deadline",
+                            ExecAbortReason::EpochFailed => "sandbox_stop_epoch_fault",
+                        }
+                        .to_owned(),
+                        inspection: "epoch_replacement_required".to_owned(),
+                    };
+                }
                 return IssueResult::EpochFault {
                     reason: "sandbox_stop_epoch_fault".to_owned(),
                 };

@@ -44,7 +44,8 @@ function listProductionRustFiles(dir) {
     } else if (
       entry.endsWith('.rs') &&
       !entry.endsWith('_tests.rs') &&
-      entry !== 'witness_harness.rs'
+      entry !== 'witness_harness.rs' &&
+      entry !== 'session_test_peer.rs'
     ) {
       out.push(full);
     }
@@ -259,11 +260,12 @@ const report = {
 if (jsonOutput) {
   console.log(JSON.stringify(report, null, 2));
 } else {
-  const status = report.mode === 'strict' && findings.length > 0 ? 'FAIL' : 'WARN';
+  const status = report.mode === 'strict' ? (findings.length > 0 ? 'FAIL' : 'PASS') : 'WARN';
   console.log(
     `[check-host-exec:${status}] mode=${report.mode} total=${report.totalFindings} l0-module=${byScope['l0-module']} legacy-module=${byScope['legacy-module']} byRule=${JSON.stringify(byRule)}`
   );
-  for (const f of report.l0Violations) {
+  const toPrint = strict ? findings : report.l0Violations;
+  for (const f of toPrint) {
     console.log(`  [${f.rule}] ${f.file}:${f.line} ${f.message}`);
   }
 }

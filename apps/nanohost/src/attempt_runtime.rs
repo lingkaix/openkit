@@ -629,7 +629,9 @@ where
     let tx = EPOCH_BLOCKING_TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
         let rx = Arc::new(Mutex::new(rx));
-        for idx in 0..2 {
+        // 6 dedicated epoch-blocking threads: accommodates live_inspection's 4 concurrent
+        // measurement slots plus readiness/receipt commits without touching Tokio's attempt pool.
+        for idx in 0..6 {
             let rx_worker = Arc::clone(&rx);
             let _ = std::thread::Builder::new()
                 .name(format!("nanohost-epoch-blocking-{idx}"))

@@ -515,6 +515,7 @@ impl ImageStore {
     /// # Errors
     ///
     /// Preserves retained bytes and reports unavailable state when the deadline expires.
+    #[cfg(test)]
     pub fn read_verified_before(
         &self,
         digest: &str,

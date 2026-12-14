@@ -21,7 +21,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::epoch_coordinator::MemberFailureSignal;
-use crate::exec_ctx::{EpochCancelToken, ExecCtx, ExecDeadline, OwnerBudget, SystemClock};
+use crate::exec_ctx::{ExecCtx, ExecDeadline};
+#[cfg(test)]
+use crate::exec_ctx::{EpochCancelToken, OwnerBudget, SystemClock};
 
 tokio::task_local! {
     static MEMBER_FAILURE_WATCH: MemberFailureSignal;
@@ -65,7 +67,6 @@ use tokio::sync::{RwLock, Semaphore, watch};
 
 use crate::credential_slots::{
     CredentialSelectionContext, CredentialSlot, SelectedCredential, SlotPairPaths,
-    select_usable_credential,
 };
 use crate::epoch_coordinator::{MemberFailure, RuntimeEffectKind};
 use crate::sandbox_bridge::{
@@ -867,7 +868,6 @@ pub(crate) async fn connect_verified_session_transport_with_ctx(
 ///
 /// Returns a bounded error when the exact origin, TCP rendezvous, server name,
 /// or configured trust posture cannot produce a verified stream.
-// L4-DELETE: replace callers with `connect_verified_session_transport_with_ctx`.
 pub async fn connect_verified_session_transport(
     rendezvous_url: &str,
     transport: &VerifiedSessionTransport,
@@ -1073,15 +1073,34 @@ fn rendezvous_uses_https(rendezvous_url: &str) -> bool {
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
 }
 
-/// Selects usable S-2b-2 slot material and presents at most that one slot.
-///
-/// Consumes `credential_slots::select_usable_credential`. Does not search
-/// outside the declared slot pair and does not invent a second secret format.
+/// Selects usable S-2b-2 slot material via `SecretBuf` and presents at most that one slot.
 pub fn select_and_present_credential(
     paths: &SlotPairPaths,
     context: &CredentialSelectionContext,
 ) -> CredentialPresentationOutcome {
-    present_selected_credential(&select_usable_credential(paths, context))
+    match crate::credential_slots::select_usable_credential_secret(paths, context) {
+        crate::credential_slots::SelectedSecretCredential::Empty => {
+            CredentialPresentationOutcome::NonReady
+        }
+        crate::credential_slots::SelectedSecretCredential::Usable {
+            slot,
+            token_id,
+            secret,
+            ..
+        } => {
+            let Ok(sealed) = secret.seal_for_delivery() else {
+                return CredentialPresentationOutcome::NonReady;
+            };
+            let Ok(text) = sealed.as_str() else {
+                return CredentialPresentationOutcome::NonReady;
+            };
+            CredentialPresentationOutcome::Presented {
+                slot,
+                token_id,
+                secret: text.to_owned(),
+            }
+        }
+    }
 }
 
 /// Presents at most the S-2b-2 selected credential for one authentication attempt.
@@ -2369,7 +2388,6 @@ pub(crate) async fn exchange_objects_with_ctx(
 /// Exchanges one complete bounded `HostObjectInventory` snapshot for the full `HostDesiredSet`.
 ///
 /// This route is the sole H1 60 s lease renewal on transport revision 5.
-// L4-DELETE: replace callers with `exchange_objects_with_ctx`.
 pub async fn exchange_objects(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2543,8 +2561,7 @@ pub(crate) async fn fetch_object_build_input_with_ctx(
 
 /// Fetches and completely verifies one active `image.build` object's Dockerfile bytes under the
 /// object-addressed byte route `POST /api/nanohost/transport/objects/bytes/build-input`.
-// L4-DELETE: replace callers with `fetch_object_build_input_with_ctx`.
-pub async fn fetch_object_build_input(
+async fn fetch_object_build_input(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     object_id: &str,
@@ -2646,7 +2663,7 @@ pub(crate) async fn fetch_transfer_import_bytes_with_ctx(
     staging_root: &std::path::Path,
     seal_on_complete: bool,
 ) -> Result<(RawImportEntry, Option<serde_json::Value>), &'static str> {
-    ctx.run_cancellable(fetch_transfer_import_bytes(
+    ctx.run_cancellable(fetch_transfer_import_bytes_inner(
         authority,
         sender,
         object_id,
@@ -2659,8 +2676,19 @@ pub(crate) async fn fetch_transfer_import_bytes_with_ctx(
 
 /// Fetches and completely verifies one active `transfer.import` object's payload and optional
 /// provider-binding prefix under `POST /api/nanohost/transport/objects/bytes/import` (R6).
-// L4-DELETE: replace callers with `fetch_transfer_import_bytes_with_ctx`.
+#[cfg(test)]
 pub async fn fetch_transfer_import_bytes(
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    object_id: &str,
+    staging_root: &std::path::Path,
+    seal_on_complete: bool,
+) -> Result<(RawImportEntry, Option<serde_json::Value>), &'static str> {
+    fetch_transfer_import_bytes_inner(authority, sender, object_id, staging_root, seal_on_complete)
+        .await
+}
+
+async fn fetch_transfer_import_bytes_inner(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     object_id: &str,
@@ -2903,8 +2931,7 @@ pub(crate) async fn upload_transfer_export_bytes_with_ctx(
 }
 
 /// Streams one exported file payload under `POST /api/nanohost/transport/objects/bytes/export`.
-// L4-DELETE: replace callers with `upload_transfer_export_bytes_with_ctx`.
-pub async fn upload_transfer_export_bytes(
+async fn upload_transfer_export_bytes(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     object_id: &str,
@@ -3000,8 +3027,7 @@ pub(crate) async fn fetch_transfer_collect_checks_with_ctx(
 }
 
 /// Fetches ephemeral runtime-env check values under `POST /api/nanohost/transport/objects/bytes/collect-checks` (R6).
-// L4-DELETE: replace callers with `fetch_transfer_collect_checks_with_ctx`.
-pub async fn fetch_transfer_collect_checks(
+async fn fetch_transfer_collect_checks(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     object_id: &str,
@@ -3072,8 +3098,7 @@ pub(crate) async fn upload_transfer_collect_candidate_with_ctx(
 }
 
 /// Streams a workspace collection candidate archive under `POST /api/nanohost/transport/objects/bytes/collect`.
-#[cfg_attr(not(test), allow(dead_code))]
-// L4-DELETE: replace callers with `upload_transfer_collect_candidate_with_ctx`.
+#[cfg(test)]
 pub async fn upload_transfer_collect_candidate(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -3086,20 +3111,6 @@ pub async fn upload_transfer_collect_candidate(
         EpochCancelToken::new(),
     );
     upload_transfer_collect_candidate_inner(&deadline, authority, sender, object_id, result).await
-}
-
-/// Streams a workspace collection candidate archive bounded by the caller's absolute deadline (G4).
-// L4-DELETE: replace callers with `upload_transfer_collect_candidate_with_ctx`.
-pub async fn upload_transfer_collect_candidate_before(
-    authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
-    object_id: &str,
-    result: &crate::workspace_collect::WorkspaceCollectDelivery,
-    deadline: tokio::time::Instant,
-) -> Result<(), &'static str> {
-    let exec_deadline = ExecDeadline::from_std_deadline(deadline.into_std());
-    upload_transfer_collect_candidate_inner(&exec_deadline, authority, sender, object_id, result)
-        .await
 }
 
 async fn upload_transfer_collect_candidate_inner(

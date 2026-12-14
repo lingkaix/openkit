@@ -13,9 +13,8 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -520,92 +519,8 @@ pub fn execute_collect(
     collector.collect(&command)
 }
 
-/// Runs the production collection scan completely off-lock using a by-value `CollectPlan` and `ExecCtx` (D5).
-// L4-DELETE: replace callers with `run_transfer_collect_attempt` / `execute_collect_direct_with_ctx`.
-#[allow(dead_code)]
-pub(crate) fn execute_collect_with_exec_ctx(
-    plan: &crate::epoch_coordinator::CollectPlan,
-    request_id: &str,
-    input: &serde_json::Value,
-    ctx: &ExecCtx,
-) -> WorkspaceCollectDelivery {
-    execute_collect_with_plan_inner(
-        plan,
-        request_id,
-        input,
-        CollectCancelCtx::Exec(ctx.as_deadline().clone()),
-    )
-}
-
-/// Runs the production collection scan completely off-lock using a by-value `CollectPlan` and `ExecutionContext` (C7, A10).
-// L4-DELETE: replace callers with `execute_collect_with_exec_ctx`.
-pub(crate) fn execute_collect_with_plan(
-    plan: &crate::epoch_coordinator::CollectPlan,
-    request_id: &str,
-    input: &serde_json::Value,
-    ctx: &crate::epoch_coordinator::ExecutionContext,
-) -> WorkspaceCollectDelivery {
-    execute_collect_with_plan_inner(
-        plan,
-        request_id,
-        input,
-        CollectCancelCtx::Legacy(ctx.clone()),
-    )
-}
-
-fn execute_collect_with_plan_inner(
-    plan: &crate::epoch_coordinator::CollectPlan,
-    request_id: &str,
-    input: &serde_json::Value,
-    ctx: CollectCancelCtx,
-) -> WorkspaceCollectDelivery {
-    let started = Instant::now();
-    if ctx.check().is_err() {
-        return effect_failed(request_id);
-    }
-    let mut command = match validate_collect_value(input) {
-        Ok(command) if command.request_id == request_id => command,
-        _ => return effect_failed(request_id),
-    };
-    let Ok(name) = crate::openshell_address::sandbox_name(&command.sandbox_id) else {
-        return effect_failed(request_id);
-    };
-    command.sandbox_id = name;
-    let resolved = match plan.persistent_volumes.resolve_collection(&command) {
-        Ok(resolved) => resolved,
-        Err(_) => return effect_failed(request_id),
-    };
-    if ctx.check().is_err() {
-        return effect_failed(request_id);
-    }
-    command.native_provider_values = plan.native_provider_values.clone();
-    let git_bin = match pinned_git() {
-        Ok(path) => path,
-        Err(()) => return effect_failed(request_id),
-    };
-    let store = store_directory(
-        &plan.collection_scan_root,
-        &command.storage_ref,
-        &resolved.volume_ref,
-        &command.work_slot,
-    );
-    let mut collector = match WorkspaceCollector::open_with_fd_started_ctx(
-        &git_bin,
-        &store,
-        resolved.worktree,
-        started,
-        Some(ctx),
-    ) {
-        Ok(collector) => collector,
-        Err(()) => return effect_failed(request_id),
-    };
-    collector.started = started;
-    collector.collect(&command)
-}
-
 /// Runs `workspace.collect` directly from immutable worker inputs and `RevocableView` provider secrets
 /// without `CollectPlan` or `ExecutionContext` (D2, D5, D8).
-#[allow(dead_code)]
 pub(crate) fn execute_collect_direct_with_ctx(
     persistent_volumes: &PersistentVolumeStore,
     collection_scan_root: &Path,
@@ -1403,29 +1318,24 @@ impl CollectLimits {
 #[derive(Clone)]
 enum CollectCancelCtx {
     Exec(ExecDeadline),
-    // L4-DELETE: legacy `epoch_coordinator::ExecutionContext` bridge.
-    Legacy(crate::epoch_coordinator::ExecutionContext),
 }
 
 impl CollectCancelCtx {
     fn deadline_at(&self) -> Instant {
         match self {
             Self::Exec(d) => d.deadline_at(),
-            Self::Legacy(c) => c.deadline_at,
         }
     }
 
     fn check(&self) -> Result<(), ()> {
         match self {
             Self::Exec(d) => d.check().map_err(|_| ()),
-            Self::Legacy(c) => c.check_gate().map_err(|_| ()),
         }
     }
 
     fn remaining(&self) -> Duration {
         match self {
             Self::Exec(d) => d.remaining(),
-            Self::Legacy(c) => c.remaining(),
         }
     }
 }
@@ -3124,42 +3034,24 @@ fn check_capture_live(deadline: Instant, ctx: Option<&CollectCancelCtx>) -> Resu
 
 enum ManagedChild {
     Registered(RegisteredChild),
-    Legacy(Child, u32),
 }
 
 impl ManagedChild {
     fn kill_and_reap(&mut self) -> Option<ExitStatus> {
         match self {
             Self::Registered(registered) => registered.kill_and_reap(),
-            Self::Legacy(child, pid) => {
-                kill_group(*pid);
-                child.wait().ok()
-            }
         }
     }
 
     fn wait_until_exit(
         self,
-        deadline: Instant,
-        ctx: Option<&CollectCancelCtx>,
+        _deadline: Instant,
+        _ctx: Option<&CollectCancelCtx>,
     ) -> Result<ExitStatus, ScanFault> {
         match self {
             Self::Registered(registered) => registered
                 .wait_blocking()
                 .map_err(|_| ScanFault::Failed),
-            Self::Legacy(mut child, pid) => loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => return Ok(status),
-                    Ok(None) if check_capture_live(deadline, ctx).is_ok() => {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    _ => {
-                        kill_group(pid);
-                        let _ = child.wait();
-                        return Err(ScanFault::Failed);
-                    }
-                }
-            },
         }
     }
 }
@@ -3215,10 +3107,6 @@ fn capture_with_ctx(
                     .register_child(child, true)
                     .map_err(|_| ScanFault::Failed)?,
             )
-        }
-        Some(CollectCancelCtx::Legacy(_)) => {
-            let pid = child.id();
-            ManagedChild::Legacy(child, pid)
         }
     };
 

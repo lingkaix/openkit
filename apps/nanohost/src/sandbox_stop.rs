@@ -607,66 +607,8 @@ impl StopContainers {
         Ok(found)
     }
 
-    // L4-DELETE: superseded by `freeze_with_ctx(&ExecCtx)`
-    /// Freezes every extant original group and observes frozen state before source withdrawal,
-    /// checking `ExecutionContext` before writing any cgroup control file and during wait (C7, A3).
-    pub(crate) fn freeze_before(
-        &self,
-        ctx: &crate::epoch_coordinator::ExecutionContext,
-    ) -> Result<(), &'static str> {
-        for group in &self.groups {
-            ctx.check_gate()
-                .map_err(|_| "Sandbox cgroup freeze aborted before control write")?;
-            if cgroup_state(group, &self.cgroup_root)?.is_some() {
-                ctx.check_gate()
-                    .map_err(|_| "Sandbox cgroup freeze aborted before control write")?;
-                write_control(group, &self.cgroup_root, "cgroup.freeze", b"1")?;
-                wait_state_cancellable(group, &self.cgroup_root, ctx, |(_, frozen)| frozen)?;
-            }
-        }
-        Ok(())
-    }
-
-    // L4-DELETE: superseded by `kill_join_with_ctx(&ExecCtx)`
-    /// Joins the original tasks and clears the freezer, checking `ExecutionContext` before each control write (C7, A3).
-    pub(crate) fn kill_join_before(
-        &self,
-        ctx: &crate::epoch_coordinator::ExecutionContext,
-    ) -> Result<(), &'static str> {
-        for group in &self.groups {
-            ctx.check_gate()
-                .map_err(|_| "Sandbox cgroup kill aborted before control write")?;
-            if let Some((populated, frozen)) = cgroup_state(group, &self.cgroup_root)? {
-                if populated && !frozen {
-                    return Err("Sandbox cgroup is no longer frozen");
-                }
-                if populated {
-                    ctx.check_gate()
-                        .map_err(|_| "Sandbox cgroup kill aborted before control write")?;
-                    write_control(group, &self.cgroup_root, "cgroup.kill", b"1")?;
-                    wait_state_cancellable(group, &self.cgroup_root, ctx, |(populated, _)| {
-                        !populated
-                    })?;
-                }
-                if cgroup_state(group, &self.cgroup_root)?.is_some() {
-                    ctx.check_gate()
-                        .map_err(|_| "Sandbox cgroup unfreeze aborted before control write")?;
-                    write_control(group, &self.cgroup_root, "cgroup.freeze", b"0")?;
-                    wait_state_cancellable(
-                        group,
-                        &self.cgroup_root,
-                        ctx,
-                        |(populated, frozen)| !populated && !frozen,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Freezes every extant original group and observes frozen state before source withdrawal,
     /// checking `ExecCtx` before each cgroup control write and during wait (D5, A3).
-    #[allow(dead_code)]
     pub(crate) fn freeze_with_ctx(&self, ctx: &crate::exec_ctx::ExecCtx) -> Result<(), &'static str> {
         for group in &self.groups {
             ctx.check()
@@ -756,6 +698,7 @@ impl StopContainers {
     }
 
     /// Removes exact stopped daemon records and checks that no original appeared again.
+    #[cfg(test)]
     pub(crate) async fn remove_and_prove(
         &self,
         deadline: Instant,
@@ -1008,28 +951,6 @@ fn write_control(group: &Path, root: &Path, name: &str, value: &[u8]) -> Result<
     })
 }
 
-// L4-DELETE: superseded by `wait_state_with_ctx`
-fn wait_state_cancellable(
-    group: &Path,
-    root: &Path,
-    ctx: &crate::epoch_coordinator::ExecutionContext,
-    predicate: impl Fn((bool, bool)) -> bool,
-) -> Result<(), &'static str> {
-    loop {
-        if cgroup_state(group, root)?.is_none_or(&predicate) {
-            return Ok(());
-        }
-        ctx.check_gate()
-            .map_err(|_| "Sandbox cgroup transition aborted before completion")?;
-        let wait = Duration::from_millis(20).min(ctx.remaining());
-        if wait.is_zero() {
-            return Err("Sandbox cgroup transition unproved at deadline");
-        }
-        std::thread::sleep(wait);
-    }
-}
-
-#[allow(dead_code)]
 fn wait_state_with_ctx(
     group: &Path,
     root: &Path,

@@ -21,7 +21,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::{net::UnixStream, task::JoinHandle};
 
-use crate::exec_ctx::{Clock, EpochCancelToken, ExecCtx, ExecDeadline, OwnerBudget, SystemClock};
+use crate::exec_ctx::{Clock, EpochCancelToken, ExecCtx, ExecDeadline, OwnerBudget};
+#[cfg(test)]
+use crate::exec_ctx::SystemClock;
 
 const STARTUP_OWNER: &str = "gateway-bootstrap";
 const OBSERVATION_BOUND: Duration = Duration::from_secs(100);
@@ -137,26 +139,6 @@ impl DockerIngressHandle {
         Ok(())
     }
 
-    /// Admits one new name. A stopped name is never admitted again in this Epoch.
-    // L4-DELETE: replace callers with `admit_with_ctx`.
-    pub(crate) fn admit(&self, name: &str) -> Result<(), &'static str> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "Docker admission unavailable")?;
-        if !self.is_live()
-            || state.active.contains(STARTUP_OWNER)
-            || state.entries.contains_key(name)
-        {
-            return Err("Docker admission conflicts with the original");
-        }
-        state
-            .entries
-            .insert(name.to_owned(), Incarnation::default());
-        state.active.insert(name.to_owned());
-        Ok(())
-    }
-
     /// Closes ingress before reporting whether every admitted mutation is joined.
     pub(crate) fn close(&self, name: &str) -> Result<Option<BTreeSet<String>>, &'static str> {
         let mut state = self
@@ -247,8 +229,8 @@ impl DockerIngress {
         })
     }
 
-    /// Binds the Gateway-only socket before the Gateway starts.
-    // L4-DELETE: replace callers with `start_with_ctx`.
+    /// Test-only helper starting `DockerIngress` with default clock/epoch.
+    #[cfg(test)]
     pub(crate) fn start(path: &Path, upstream: &Path) -> io::Result<Self> {
         Self::start_with_ctx(
             path,
