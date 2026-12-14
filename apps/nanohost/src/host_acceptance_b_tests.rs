@@ -98,18 +98,30 @@ async fn uncertain_seed_cleanup_fences_epoch() {
 
 #[tokio::test]
 async fn withdrawal_during_pre_dispatch_readback_still_settles_create() {
-    let (dir, mut session, object) = create_case("readback", false);
+    use crate::boundary_tests::host_u3_cases_a_tests::{frame, run_in_child, send};
+    if run_in_child() {
+        return;
+    }
+    let (dir, mut session, mut object) = create_case("readback", false);
     let q = object.spec["createRequestId"].as_str().unwrap().to_owned();
     let receipt = dir.0.join(format!("receipts/{q}.json"));
-    if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() {return;}
-    let (_guard,pause) = crate::exec_core::test_points::arm_writer_index_before_driver_copy();
-    let grant = launch(&mut session, object);
-    timeout(LIMIT,pause.wait_arrived()).await.expect("admitted Create");
+    let (_guard, pause) = crate::exec_core::test_points::arm_after_layout_refusal();
+    let event = frame(&mut session, 1, vec![object.clone()]).await;
+    let actions = session.control.step(event, session.clock.now());
+    let grant = actions.iter().find_map(|action| match action {
+        ControlAction::SpawnAttempt { grant, .. } => {
+            Some(crate::boundary_tests::create_receipt_witness_tests::DispatchedAttempt::from(grant))
+        }
+        _ => None,
+    }).expect("Create grant");
+    session.apply_control_actions(actions, None, None).unwrap();
+    timeout(LIMIT, pause.wait_arrived()).await.expect("layout refusal before readback");
+    assert_eq!(pause.arrived_count(), 1);
     let initial: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
     assert!(initial["outcome"].is_null());
-    withdraw(&mut session, &grant, Dispatch::CancelAttempt {
-        id: grant.key.object_id.clone(), kind: grant.kind,
-    });
+    object.want = HostObjectWant::Absent;
+    send(&mut session, 2, vec![object]).await;
+    assert!(grant.ctx.check().is_err(), "cancellation missed the active attempt");
     pause.release();
     let exit = timeout(LIMIT, next_exit(&mut session)).await.unwrap();
     assert_eq!(exit.key(), &grant.key);
