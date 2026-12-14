@@ -197,10 +197,22 @@ export interface HostIncarnationSupervisor {
   hasLiveWriterForDatabase(databaseKey: string): boolean;
 }
 
+function isExactReplayCommandAck(ack: CommandFinalAck): ack is CommandFinalAck & {
+  readonly decisionState: 'COMMITTED';
+  readonly productWritten: false;
+  readonly exactReplay: true;
+} {
+  return (
+    ack.decisionState === 'COMMITTED' && ack.productWritten === false && ack.exactReplay === true
+  );
+}
+
 function isCommittedProductCommandAck(
   ack: CommandFinalAck
 ): ack is CommandFinalAck & { readonly decisionState: 'COMMITTED'; readonly productWritten: true } {
-  return ack.decisionState === 'COMMITTED' && ack.productWritten === true;
+  return (
+    ack.decisionState === 'COMMITTED' && ack.productWritten === true && ack.exactReplay !== true
+  );
 }
 
 function isAuditOnlyCommittedCommandAck(ack: CommandFinalAck): ack is CommandFinalAck & {
@@ -247,6 +259,14 @@ export function settleAttemptFromFinalAck<
   if (!('ackKind' in ack)) {
     const commandAck = ack.ack;
     if (value === undefined) return null;
+    if (isExactReplayCommandAck(commandAck)) {
+      return {
+        ok: true,
+        writeDisposition: 'exact-replay',
+        ack: commandAck,
+        value,
+      };
+    }
     if (isCommittedProductCommandAck(commandAck)) {
       return {
         ok: true,

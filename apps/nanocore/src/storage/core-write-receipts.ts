@@ -397,10 +397,12 @@ export function recordDecidingReceiptInTx(
         revision: input.revision ?? null,
         stages: input.stages,
         expiresAt,
-        ...(withReply && encodedReply.ok ? { replayReply: encodedReply.value } : {}),
+        ...(withReply && encodedReply.ok
+          ? { replayReply: encodedReply.value }
+          : { replyNotRetained: true }),
       });
     let candidate = buildMetaJson(includeReplayReply);
-    if (includeReplayReply && candidate.length > 65_536) {
+    if (includeReplayReply && candidate.length > 16_384) {
       includeReplayReply = false;
       candidate = buildMetaJson(false);
     }

@@ -444,6 +444,7 @@ import {
   buildCandidateClassifiedOutcome,
   type CoreWriteV101Context,
   createCoreJournalHandoffHooks,
+  createVerifiedNoWritePredicate,
   createWorkerSeamRuntime,
   dispatchWorkerOpenBarrier,
   enforceHostTenureInTxHelper,
@@ -1217,6 +1218,20 @@ function domainRefusal(
       message: error.message,
       status: error.status,
       reasonCode: error.code,
+    };
+  if (
+    operation === 'core-journal' &&
+    error instanceof CoreWriteReceiptConflictError &&
+    request?.operation === 'core-journal' &&
+    request.input.kind === 'host-desired-objects' &&
+    request.input.mutation.kind === 'apply-sync'
+  )
+    return {
+      operation: 'core-journal',
+      code: 'core_journal_refused',
+      message: error.message,
+      status: 409,
+      reasonCode: 'nanohost_object_sync_rejected',
     };
   if (
     operation === 'worker-image' &&
@@ -6020,11 +6035,19 @@ function flush(owner: OwnedDatabase): void {
       : primarySqlStageFor(owner);
     const stageCell = v101.stagePlan ? stageCellFor(v101, sqlStage) : v101.decisionCell;
     let bodyStarted = false;
+    const replayState = { exactReplayMatched: false };
+    let replayReplyNotRetained = false;
+    let verifiedNoWriteInTx = false;
     const isApplySync =
       !isRefusalAudit &&
       request.operation === 'core-journal' &&
       request.input.kind === 'host-desired-objects' &&
       request.input.mutation.kind === 'apply-sync';
+    const isAdvanceWant =
+      !isRefusalAudit &&
+      request.operation === 'core-journal' &&
+      request.input.kind === 'host-desired-objects' &&
+      request.input.mutation.kind === 'advance-want';
 
     const txResult = owner.writer.commitWithDecisionWord<ControlWorkerReply>(
       {
@@ -6032,7 +6055,8 @@ function flush(owner: OwnedDatabase): void {
         deadline: v101.deadline,
         stage: sqlStage,
         originalKey: v101.originalKey,
-        isVerifiedNoWrite: isApplySync ? ALWAYS_TRUE : undefined,
+        isVerifiedNoWrite:
+          isApplySync || isAdvanceWant ? createVerifiedNoWritePredicate(replayState) : undefined,
         onCutpoint: makeDecisionCutpointHook(v101, request, stageCell),
       },
       (sqlite) => {
@@ -6051,17 +6075,7 @@ function flush(owner: OwnedDatabase): void {
               : owner.scopeDb?.scope === 'workspace'
                 ? 'workspace-idempotency-requests'
                 : null;
-        const isLaterDesiredAdvanceSharingAdmissionKey =
-          request.operation === 'core-journal' &&
-          request.input.kind === 'host-desired-objects' &&
-          request.input.mutation.kind === 'advance-want' &&
-          request.input.mutation.advanceRequestId === undefined &&
-          v101.originalKey.key === request.input.mutation.objectId;
-        if (
-          receiptOwnerKind !== null &&
-          !isLaterDesiredAdvanceSharingAdmissionKey &&
-          !isApplySync
-        ) {
+        if (receiptOwnerKind !== null) {
           const existingReceipt = lookupDecidingReceiptInTx(
             sqlite,
             receiptOwnerKind,
@@ -6076,45 +6090,49 @@ function flush(owner: OwnedDatabase): void {
             );
           }
           if (existingReceipt.status === 'match') {
+            replayState.exactReplayMatched = true;
             const replayed = extractReplayReplyFromReceipt(existingReceipt.receipt);
             if (isControlWorkerReply(replayed)) {
               const replayedReply = { ...replayed, id: request.id } as ControlWorkerReply;
               structuredClone(replayedReply);
               return replayedReply;
             }
+            // R6 / RA07: Exact replay whose reply was not retained (> 16 KiB) MUST NEVER re-run the handler.
+            replayReplyNotRetained = true;
+            if (request.operation === 'write') {
+              return {
+                version: CONTROL_WORKER_VERSION,
+                id: request.id,
+                status: 'ok',
+                operation: 'write',
+                results: [],
+              };
+            }
+            throw new Error('Committed receipt matched; original reply body is not retained.');
           }
         }
         const changesBefore =
-          receiptOwnerKind !== null && isApplySync
+          receiptOwnerKind !== null && (isApplySync || isAdvanceWant)
             ? (drizzle(sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ??
               0)
             : 0;
         const result = applyRequest(request.operation, owner, sqlite, request);
         if (!isControlWorkerReply(result)) throw new Error('Invalid database writer result.');
         structuredClone(result);
-        if (
-          receiptOwnerKind !== null &&
-          !isLaterDesiredAdvanceSharingAdmissionKey &&
-          result.status === 'ok'
-        ) {
-          const changesAfter = isApplySync
-            ? (drizzle(sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ??
-              0)
-            : 1;
-          const shouldRecord = isApplySync
-            ? changesAfter > changesBefore &&
-              lookupDecidingReceiptInTx(
-                sqlite,
-                receiptOwnerKind,
-                v101.originalKey,
-                v101.inputDigest
-              ).status === 'absent'
-            : lookupDecidingReceiptInTx(
-                sqlite,
-                receiptOwnerKind,
-                v101.originalKey,
-                v101.inputDigest
-              ).status === 'absent';
+        if (receiptOwnerKind !== null && result.status === 'ok') {
+          const changesAfter =
+            isApplySync || isAdvanceWant
+              ? (drizzle(sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ??
+                0)
+              : 1;
+          const hadChanges = isApplySync || isAdvanceWant ? changesAfter > changesBefore : true;
+          if (!hadChanges) {
+            verifiedNoWriteInTx = true;
+          }
+          const shouldRecord =
+            hadChanges &&
+            lookupDecidingReceiptInTx(sqlite, receiptOwnerKind, v101.originalKey, v101.inputDigest)
+              .status === 'absent';
           if (shouldRecord) {
             recordDecidingReceiptInTx(sqlite, {
               ownerKind: receiptOwnerKind,
@@ -6155,9 +6173,15 @@ function flush(owner: OwnedDatabase): void {
           domain: refusal?.status === 'error' ? refusal.domain : undefined,
           auditWritten: true,
         });
+      } else if (replayState.exactReplayMatched) {
+        v101.decisionState = 'COMMITTED';
+        v101.productWritten = false;
+        v101.auditWritten = false;
+        v101.exactReplay = true;
+        if (replayReplyNotRetained) v101.replyNotRetained = true;
       } else {
         v101.decisionState = 'COMMITTED';
-        v101.productWritten = !isAuditOnly;
+        v101.productWritten = !isAuditOnly && !verifiedNoWriteInTx;
         v101.auditWritten = isAuditOnly;
       }
       maybePauseSyncAtCutpoint('after-commit-before-reply', {
@@ -6170,10 +6194,18 @@ function flush(owner: OwnedDatabase): void {
       });
     } else if (txResult.reason === 'no-write-verified' && txResult.value) {
       outcome = txResult.value;
-      v101.decisionState = 'NOT_COMMITTED';
-      v101.productWritten = false;
-      v101.auditWritten = false;
-      v101.verifiedNoWrite = true;
+      if (replayState.exactReplayMatched) {
+        v101.decisionState = 'COMMITTED';
+        v101.productWritten = false;
+        v101.auditWritten = false;
+        v101.exactReplay = true;
+        if (replayReplyNotRetained) v101.replyNotRetained = true;
+      } else {
+        v101.decisionState = 'NOT_COMMITTED';
+        v101.productWritten = false;
+        v101.auditWritten = false;
+        v101.verifiedNoWrite = true;
+      }
     } else {
       const error = txResult.error;
       const unknown =

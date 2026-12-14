@@ -27,11 +27,13 @@ import type {
 } from '../storage/core-write-ports.js';
 import {
   type AbsoluteMonotonicDeadline,
+  attachClassifiedWriteInputDigest,
   deadlineFromTimeoutMs,
   freezeCoreWriteCommand,
   freezeEntry,
   freezePlainEntryValue,
   projectFrozenCommandPayloadCopy,
+  readClassifiedWriteInputDigest,
   remainingTimeMs,
 } from '../storage/core-write-ports.js';
 import {
@@ -55,15 +57,8 @@ import { WorkerImageSettlementIdentitySchema } from './worker-image-settlements-
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const EXCHANGE_WRITE_TIMEOUT_MS = 10_000;
 const EXCHANGE_TEMPORARY_RETRY_DELAY_MS = 25;
-let exchangeCommandSeq = 1_000_000;
 
-/** Carries the exact frozen command `inputDigest` alongside `NanoHostClassifiedWriteError` for W8/B11 reconciliation. */
-const classifiedWriteInputDigests = new WeakMap<NanoHostClassifiedWriteError, string>();
-
-/** Reads the frozen command `inputDigest` associated with a classified exchange write failure (B11). */
-export function readClassifiedWriteInputDigest(error: NanoHostClassifiedWriteError): string {
-  return classifiedWriteInputDigests.get(error) ?? '';
-}
+export { readClassifiedWriteInputDigest };
 
 /**
  * Shared S4 validator for image settlement request IDs (64 lowercase hex), used at both
@@ -1087,7 +1082,7 @@ export function createNanoHostObjectExchange(
         const command = freezeCoreWriteCommand({
           family: 'host-desired-objects',
           operation: 'core-journal',
-          commandId: exchangeCommandSeq++,
+          commandId: 0,
           owner: v2.coreOpening,
           originalKey,
           expectedTenure: tenure,
@@ -1139,11 +1134,11 @@ export function createNanoHostObjectExchange(
             submitted.outcome.domainCode === 'revoked')
         ) {
           const classified = new NanoHostClassifiedWriteError(lastTemporaryOutcome);
-          classifiedWriteInputDigests.set(classified, command.inputDigest);
+          attachClassifiedWriteInputDigest(classified, command.inputDigest);
           throw classified;
         }
         const classified = new NanoHostClassifiedWriteError(submitted.outcome);
-        classifiedWriteInputDigests.set(classified, command.inputDigest);
+        attachClassifiedWriteInputDigest(classified, command.inputDigest);
         throw classified;
       }
     }
@@ -2403,7 +2398,7 @@ export function createNanoHostObjectExchange(
     const frozenEntry = freezeCoreWriteCommand({
       family: 'host-desired-objects',
       operation: 'core-journal',
-      commandId: exchangeCommandSeq++,
+      commandId: 0,
       owner: {
         kind: 'server',
         ownerId: 'server',

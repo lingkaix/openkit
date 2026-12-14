@@ -111,6 +111,8 @@ export interface CommandFinalAck {
   readonly stages: readonly StageCommitOutcome[];
   readonly productWritten: boolean | 'unknown';
   readonly auditWritten: boolean | 'unknown';
+  readonly exactReplay?: boolean | undefined;
+  readonly replyNotRetained?: boolean | undefined;
   readonly observedAtMs: MonotonicMs;
 }
 

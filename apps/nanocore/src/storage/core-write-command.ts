@@ -848,16 +848,12 @@ export function freezeCoreWriteCommand<
     validateHostTenureBinding(expectedTenure);
   }
 
-  const inputDigest = sha256CanonicalJson(
-    encodeCanonicalTaggedValue({
-      family: rawFamily,
-      operation: rawOperation,
-      hostAuthorityFamily,
-      databaseKey: owner.databaseKey,
-      originalKey,
-      payload: payloadPair.privateValue,
-    })
-  );
+  const inputDigest = computeCanonicalOperationDigest({
+    operation: rawOperation,
+    databaseKey: owner.databaseKey,
+    originalKey,
+    payload: payloadPair.privateValue,
+  });
 
   const stagePlan = rawStagePlan ?? null;
   const decisionCell =
@@ -915,6 +911,68 @@ export function projectFrozenCommandPayloadCopy<Payload>(
 }
 
 /**
+ * Normalizes a frozen command payload for the single canonical semantic input digest (R2):
+ * excludes non-semantic wall-clock send time (`observedAt`) from `host-desired-objects` mutations
+ * so identical logical retries at different wall times produce the exact same deciding digest
+ * (RA14, RA15, RB09, RB10, RB26).
+ */
+function normalizePayloadForSemanticDigest(operation: string, payload: unknown): unknown {
+  if (
+    operation === 'core-journal' &&
+    payload !== null &&
+    typeof payload === 'object' &&
+    !Array.isArray(payload)
+  ) {
+    const record = payload as Record<string, unknown>;
+    const input = record.input;
+    if (
+      input !== null &&
+      typeof input === 'object' &&
+      !Array.isArray(input) &&
+      (input as Record<string, unknown>).kind === 'host-desired-objects'
+    ) {
+      const inputRec = input as Record<string, unknown>;
+      const mutation = inputRec.mutation;
+      if (mutation !== null && typeof mutation === 'object' && !Array.isArray(mutation)) {
+        const mutRec = mutation as Record<string, unknown>;
+        if ('observedAt' in mutRec) {
+          const { observedAt: _wallTime, ...semanticMutation } = mutRec;
+          return {
+            ...record,
+            input: {
+              ...inputRec,
+              mutation: semanticMutation,
+            },
+          };
+        }
+      }
+    }
+  }
+  return payload;
+}
+
+/**
+ * Single canonical semantic input digester shared across all write entries, replays, and W8
+ * readback (R2, RA14, RA15, RB09, RB10, RB26). Never hashes wall-clock send time, retry count,
+ * deadline, connection occurrence, or attempt ID.
+ */
+export function computeCanonicalOperationDigest(input: {
+  readonly operation: string;
+  readonly databaseKey: string;
+  readonly originalKey: CoreWriteOriginalKey;
+  readonly payload: unknown;
+}): string {
+  return sha256CanonicalJson(
+    encodeCanonicalTaggedValue({
+      operation: input.operation,
+      databaseKey: input.databaseKey,
+      originalKey: input.originalKey,
+      payload: normalizePayloadForSemanticDigest(input.operation, input.payload),
+    })
+  );
+}
+
+/**
  * Copies and freezes any caller-supplied plain data record synchronously at entry before any `await`
  * (A-P1, D9, D13, D14, D17). Refuses proxies, functions, non-plain prototypes, and accessors without
  * executing any getter.
@@ -969,7 +1027,39 @@ export function freezeCallOptions<T extends FrozenCoreWriteCallOptions | undefin
     | MultiStageDecisionPlan
     | null
     | undefined;
-  const stagePermit = readOwnDataField(outer, 'stagePermit') as unknown;
+  const rawStagePermit = readOwnDataField(outer, 'stagePermit');
+  let stagePermit: unknown;
+  if (rawStagePermit !== undefined) {
+    const permitOuter = assertPlainOuterObject(rawStagePermit, 'CoreWriteStagePermit');
+    const permitCopy: Record<string, unknown> = Object.create(null);
+    for (const key of Reflect.ownKeys(permitOuter)) {
+      if (typeof key === 'symbol') {
+        throw new CoreWriteEntryError(
+          'forbidden_value',
+          'Symbol keys are forbidden on stagePermit.'
+        );
+      }
+      const desc = Object.getOwnPropertyDescriptor(permitOuter, key);
+      if (!desc || 'get' in desc || 'set' in desc || !('value' in desc)) {
+        throw new CoreWriteEntryError(
+          'accessor_or_proxy',
+          `Stage permit property "${key}" must be a plain data property.`
+        );
+      }
+      if (key === 'decisionCell') {
+        permitCopy[key] = desc.value;
+      } else if (desc.value !== undefined) {
+        permitCopy[key] = cloneAndFreezePlainValue(
+          desc.value,
+          0,
+          caps,
+          counters,
+          new Set()
+        ).privateValue;
+      }
+    }
+    stagePermit = Object.freeze(permitCopy);
+  }
   const internalReattachOpen = readOwnDataField(outer, 'internalReattachOpen') as
     | boolean
     | undefined;
@@ -1142,8 +1232,40 @@ function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unkno
 
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
-    // Non-plain runtime instances (AbortSignal, Uint8Array, Buffer, Map, Set, class instances).
-    return value;
+    if (types.isUint8Array(value)) {
+      if (types.isSharedArrayBuffer(value.buffer)) {
+        throw new CoreWriteEntryError(
+          'forbidden_value',
+          'SharedArrayBuffer-backed byte views are forbidden in entry payloads.'
+        );
+      }
+      const copied = Buffer.isBuffer(value)
+        ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+        : new Uint8Array(value);
+      return Buffer.isBuffer(value) ? Buffer.from(copied) : copied;
+    }
+    if (types.isArrayBuffer(value)) {
+      return value.slice(0);
+    }
+    if (
+      value instanceof AbortSignal ||
+      types.isSharedArrayBuffer(value) ||
+      value instanceof Error ||
+      value instanceof RegExp ||
+      value instanceof URL ||
+      value instanceof Date ||
+      value instanceof Map ||
+      value instanceof Set ||
+      value instanceof Promise ||
+      (typeof MessagePort !== 'undefined' && value instanceof MessagePort)
+    ) {
+      return value instanceof Date ? new Date(value.getTime()) : value;
+    }
+    // Reject arbitrary non-plain class instances (and any prototype accessors) without reading getters (R2 / RA01).
+    throw new CoreWriteEntryError(
+      'accessor_or_proxy',
+      'Entry input must be plain data; non-plain class instances are forbidden.'
+    );
   }
 
   const record = value as Record<PropertyKey, unknown>;

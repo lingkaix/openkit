@@ -305,6 +305,11 @@ import {
   tryMainRevoke,
   tryMainRevokeStagePlan,
 } from './core-write-decision-word.js';
+import {
+  computeCanonicalOperationDigest,
+  createSealedCoreWriteEntry,
+  type SealedEntryFrozenInput,
+} from './core-write-entry.js';
 import { settleAttemptFromFinalAck } from './core-write-final-ack.js';
 import type {
   CaptureGeneration,
@@ -346,11 +351,12 @@ import {
   requiresCurrentReadyTenure,
   resolveHostAuthorityWriteFamily,
 } from './core-write-tenure.js';
-import { bindCoreWriteTestSeams } from './core-write-test-seams.js';
+import { bindCoreWriteTestSeams, emitCoreWriteEntryObservation } from './core-write-test-seams.js';
 import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
   hasRemainingTime,
+  narrowDeadline,
   nowMonotonicMs,
   remainingTimeMs,
 } from './core-write-time.js';
@@ -1623,7 +1629,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   readonly #nanoHostJournalReceivers = new WeakMap<Opening, NanoHostJournalReceiverBinding>();
   private readonly nanoHostResultPorts = new WeakMap<WriterHost, MessagePort>();
   private readonly armedWorkerSeamMessages = new Map<string, CoreWriteTestSeamControlMessage>();
-  private readonly readWorkerClient = new CoreWriteC1ReadWorkerClient();
+  private readonly readWorkerClient = new CoreWriteC1ReadWorkerClient((worker, message) => {
+    this.c1.postRaw(worker, message);
+  });
   private readonly clientIncarnationId = randomUUID().slice(0, 12);
   private nextId = 0;
   private readonly backing = new Map<string | undefined, DatabaseBacking>();
@@ -1641,6 +1649,38 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     active: boolean;
   }>();
 
+  private readonly sealedEntry = createSealedCoreWriteEntry<
+    WriterHost,
+    ControlFrozenNativeCall,
+    NativeCapacityReservation,
+    Pending['schemaApplicationFacts'],
+    ControlStorePublicationGuard,
+    CoreWriteCallOptions
+  >({
+    dispatchSealedAttempt: (
+      commandOrFrozen,
+      materialParts,
+      target,
+      recovery,
+      preparedCapacity,
+      schemaApplicationFacts,
+      publicationGuard,
+      schedulerWorkspaceId,
+      callOptions
+    ) =>
+      this.request(
+        commandOrFrozen,
+        materialParts,
+        target,
+        recovery,
+        preparedCapacity,
+        schemaApplicationFacts,
+        publicationGuard,
+        schedulerWorkspaceId,
+        callOptions
+      ),
+  });
+
   private readonly c1 = bindCoreWriteC1ClientRuntime(
     this as unknown as CoreWriteC1ClientHost<BackupPauseTicket>,
     {
@@ -1649,6 +1689,16 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       readPhysicalDatabaseIdentity,
       nanoHostStoreDescriptor,
       serverOwnerUnavailable,
+      dispatchFrozen: (input, callOptions) =>
+        this.sealedEntry.executeFrozen(
+          input as SealedEntryFrozenInput,
+          callOptions as CoreWriteCallOptions | undefined
+        ),
+      executeSealed: (...args) =>
+        this.sealedEntry.execute(...(args as Parameters<typeof this.sealedEntry.execute>)),
+      postRaw: (target, message, transferList) => {
+        target.postMessage(message, [...(transferList ?? [])]);
+      },
     }
   );
 
@@ -3790,7 +3840,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         }
         try {
           const currentOpeningRequestId = opening.openingRequestId ?? openingRequestId;
-          const reply = (await this.request({
+          const reply = (await this.sealedEntry.execute({
             operation: 'nanohost-owner',
             database,
             openingRequestId: currentOpeningRequestId,
@@ -4018,7 +4068,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               this.c1.hasDatabaseHold(coreDatabase)
             )
               throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-            const reply = await this.request({
+            const reply = await this.sealedEntry.execute({
               operation: 'core-journal',
               database: coreDatabase,
               input: { ...input, kind: 'retirement-inspection-intent', openingRequestId },
@@ -4036,7 +4086,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
 
       opening.verifyRunBoundAccessToken = (input) =>
         onHost0CoreAndNative(async (core, openingRequestId, ownerIdentity) => {
-          const reply = await this.request({
+          const reply = await this.sealedEntry.execute({
             operation: 'access-token-verification',
             database: core.command.database,
             input,
@@ -4063,7 +4113,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           if (!canaryObservation)
             throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
           const json = JSON.stringify({ ...input, canaryObservation });
-          const reply = await this.request(
+          const reply = await this.sealedEntry.execute(
             {
               operation: 'standalone-audit',
               database: core.command.database,
@@ -4279,7 +4329,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 'workspaceSteps' in input &&
                 terminalRelease.inspect(reader, input).state === 'settled';
               try {
-                const reply = await this.request({
+                const reply = await this.sealedEntry.execute({
                   operation: 'nanohost-terminal-release',
                   database: coreKey,
                   openingRequestId,
@@ -4380,7 +4430,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               const coreKey = core.command.database;
               if (this.c1.hasRootBackupHold() || this.c1.hasDatabaseHold(coreKey))
                 throw new ControlStoreWorkerError('busy', 'not-committed');
-              const reply = await this.request({
+              const reply = await this.sealedEntry.execute({
                 operation: 'nanohost-terminal-release',
                 database: coreKey,
                 openingRequestId,
@@ -4424,7 +4474,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 readCurrent(() => undefined, true);
                 if (this.c1.hasRootBackupHold() || this.c1.hasDatabaseHold(coreKey))
                   throw new ControlStoreWorkerError('busy', 'not-committed');
-                const reply = await this.request({
+                const reply = await this.sealedEntry.execute({
                   operation: 'nanohost-first-submission',
                   database: coreKey,
                   openingRequestId: coreOpeningRequestId,
@@ -4519,7 +4569,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           await onHost0CoreAndNative((core, _, nanoHostOwnerIdentity) =>
             withWorkspaceForAttempt(attemptId, async (workspaceOwnerIdentity) => {
               try {
-                const reply = await this.request({
+                const reply = await this.sealedEntry.execute({
                   operation: 'core-journal',
                   database: core.command.database,
                   input: original,
@@ -4724,7 +4774,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           const idleAcknowledgedAt =
             inspectIdleClose && readCurrent((sqlite) => inspectIdleClose({ sqlite }, original))
               ? await onHost0CoreAndNative(async (core, openingRequestId, ownerIdentity) => {
-                  const reply = await this.request({
+                  const reply = await this.sealedEntry.execute({
                     operation: 'harness-lifecycle',
                     database: core.command.database,
                     input: original,
@@ -4768,7 +4818,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         },
         acknowledge: (input) =>
           onHost0CoreAndNative(async (core, openingRequestId, ownerIdentity) => {
-            const reply = await this.request({
+            const reply = await this.sealedEntry.execute({
               operation: 'harness-lifecycle',
               database: core.command.database,
               input: { ...input, kind: 'result.acknowledge' },
@@ -5088,7 +5138,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               await onHost0CoreAndNative((core, _, nanoHostOwnerIdentity) =>
                 withWorkspaceForAttempt(input.attemptId, async (workspaceOwnerIdentity) => {
                   try {
-                    const reply = await this.request({
+                    const reply = await this.sealedEntry.execute({
                       operation: 'core-journal',
                       database: core.command.database,
                       input: { kind: 'undelivered-refusal-successor', ...input },
@@ -5314,7 +5364,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               try {
                 return await this.runOperation(
                   async () => {
-                    const reply = await this.request({
+                    const reply = await this.sealedEntry.execute({
                       operation: 'execution-attempt',
                       database: coreKey,
                       input: {
@@ -5577,7 +5627,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       )
         return unavailable;
       try {
-        const reply = await this.request({
+        const reply = await this.sealedEntry.execute({
           operation: 'nanohost-epoch-kernel',
           database,
           openingRequestId: core.openingRequestId,
@@ -5661,7 +5711,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       )
         return unavailable;
       try {
-        const reply = await this.request({
+        const reply = await this.sealedEntry.execute({
           operation: 'communication-kernel',
           database,
           openingRequestId: coreOpening.openingRequestId,
@@ -5811,7 +5861,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           return communicationHeld;
         try {
           const json = JSON.stringify(CommunicationWriterCommandSchema.parse(mutation));
-          const reply = await this.request(
+          const reply = await this.sealedEntry.execute(
             {
               operation: 'communication-owner',
               database,
@@ -6053,7 +6103,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     )
       return held;
 
-    const reply = await this.request({
+    const reply = await this.sealedEntry.execute({
       operation: 'repair-kernel',
       database,
       openingRequestId: opening.openingRequestId,
@@ -6094,7 +6144,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const core = currentCore();
       if (!core) return unavailable;
       try {
-        const reply = await this.request({
+        const reply = await this.sealedEntry.execute({
           operation: 'server-work-kernel',
           database,
           openingRequestId: core.openingRequestId,
@@ -6238,7 +6288,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       ): Promise<Extract<ServerWorkOwnerMutationResult, { kind: Kind }>> => {
         assertCurrent();
         try {
-          const reply = (await this.request(
+          const reply = (await this.sealedEntry.execute(
             {
               operation: 'server-work-owner',
               database,
@@ -6869,7 +6919,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           binding.database
         );
       const submit = () =>
-        this.request(
+        this.sealedEntry.execute(
           {
             ...binding,
             operation: 'open',
@@ -7017,7 +7067,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       recovery && 'kind' in recovery && recovery.kind === 'workspace-lifecycle'
         ? recovery.workspaceRestore
         : undefined;
-    const reply = await this.request(
+    const reply = await this.sealedEntry.execute(
       {
         operation: 'write',
         database,
@@ -7037,7 +7087,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     workspaceId: string,
     recovery?: ControlRecoveryNativeCall
   ): Promise<boolean> {
-    const reply = await this.request(
+    const reply = await this.sealedEntry.execute(
       { operation: 'recovery-history', database, workspaceId },
       undefined,
       undefined,
@@ -7053,7 +7103,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     recovery?: ControlRecoveryNativeCall
   ): Promise<ControlRecoverySafetyResult> {
     input = freezeEntry(input);
-    const reply = await this.request(
+    const reply = await this.sealedEntry.execute(
       { operation: 'recovery-safety', database, input },
       undefined,
       undefined,
@@ -7069,7 +7119,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     recovery?: ControlRecoveryNativeCall
   ): Promise<void> {
     input = freezeEntry(input);
-    await this.request(
+    await this.sealedEntry.execute(
       { operation: 'recovery-move-out', database, input },
       undefined,
       undefined,
@@ -7118,7 +7168,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     }
     const call = { ...recovery, pin: { hold, input } };
     await this.open(command, call, options);
-    await this.request(
+    await this.sealedEntry.execute(
       { operation: 'recovery-capture-pin', database: command.database, input },
       undefined,
       undefined,
@@ -7147,7 +7197,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     recovery?: ControlRecoveryNativeCall
   ): Promise<void> {
     input = freezeEntry(input);
-    await this.request(
+    await this.sealedEntry.execute(
       { operation: 'recovery-capture', database, input },
       undefined,
       undefined,
@@ -7162,7 +7212,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     recovery?: ControlRecoveryNativeCall
   ): Promise<void> {
     input = freezeEntry(input);
-    await this.request(
+    await this.sealedEntry.execute(
       { operation: 'recovery-cleanup', database, input },
       undefined,
       undefined,
@@ -7210,7 +7260,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               ? JSON.stringify(entry)
               : undefined;
           const reply = scheduler
-            ? await this.request(
+            ? await this.sealedEntry.execute(
                 {
                   operation: 'transition',
                   database,
@@ -7232,7 +7282,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 entry.input.mode === 'create' ? entry.input.entry.workspaceId : undefined
               )
             : json === undefined
-              ? await this.request({
+              ? await this.sealedEntry.execute({
                   operation: 'transition',
                   database,
                   transition: entry as Exclude<
@@ -7240,7 +7290,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                     { kind: 'command-receipt' | 'scheduler-work' }
                   >,
                 })
-              : await this.request(
+              : await this.sealedEntry.execute(
                   {
                     operation: 'transition',
                     database,
@@ -7302,7 +7352,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     transition: ControlProductTransition,
     guard?: ControlStorePublicationGuard
   ): Promise<void> {
-    await this.request(
+    await this.sealedEntry.execute(
       { operation: 'products', database, transition },
       undefined,
       undefined,
@@ -7321,7 +7371,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<ControlItemAppend['item']> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({
+      const reply = await this.sealedEntry.execute({
         operation: 'item',
         database,
         input,
@@ -7348,7 +7398,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     return this.runOperation(
       async () => {
         try {
-          const reply = await this.request({
+          const reply = await this.sealedEntry.execute({
             operation: 'event',
             database,
             input: ControlEventAppendSchema.parse(input),
@@ -7376,7 +7426,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   /** Publishes only the named sealed-Turn entry category after native preparation and FULL acknowledgement. */
   async publication(database: string, input: ControlPublicationInput): Promise<void> {
     input = freezeEntry(input);
-    await this.request({ operation: 'publication', database, input });
+    await this.sealedEntry.execute({ operation: 'publication', database, input });
   }
 
   /** Commits the complete Workspace cleanup projection on its admitted scoped handle; physical release authority remains with its existing producer. */
@@ -7395,7 +7445,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       cleanup.launchId !== scope.launchId
     )
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-    const reply = await this.request({
+    const reply = await this.sealedEntry.execute({
       operation: 'project-cleanup',
       database,
       input: { ...cleanup, packageDigest: commandInputHash(environmentPackage) },
@@ -7416,9 +7466,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           byteLength: Buffer.byteLength(json),
         };
         try {
-          await this.request({ operation: 'thread-read-membership', database, input: wire }, [
-            json,
-          ]);
+          await this.sealedEntry.execute(
+            { operation: 'thread-read-membership', database, input: wire },
+            [json]
+          );
           return undefined;
         } catch (error) {
           if (
@@ -7460,7 +7511,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           contentMount: scope.contentMount,
         });
         if (!db.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
-        const reply = await this.request({
+        const reply = await this.sealedEntry.execute({
           operation: 'runtime-policy-publication',
           database,
           input,
@@ -7565,13 +7616,16 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                   'outer-core-sql',
                 ])
               : null);
+          if (options?.decisionCell && readDecisionWord(options.decisionCell).state !== 'OPEN') {
+            throw new ControlStoreWorkerError('precondition', 'not-committed');
+          }
           const ownerRef = this.getOpeningRef(database);
           const frozenCommand =
             options && ownerRef
               ? freezeCoreWriteCommand({
                   family: 'vault',
                   operation: 'vault',
-                  commandId: this.c1.allocateCommandId(),
+                  commandId: 0,
                   owner: ownerRef,
                   originalKey: options.originalKey ?? {
                     kind: 'receipt',
@@ -7601,7 +7655,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 db.dataRoot,
                 (nanoHostPeers) =>
                   frozenCommand
-                    ? this.request(
+                    ? this.sealedEntry.execute(
                         { kind: 'frozen', frozenCommand, nanoHostPeers },
                         undefined,
                         undefined,
@@ -7610,9 +7664,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                         undefined,
                         undefined,
                         undefined,
-                        { signal: options?.signal }
+                        { signal: options?.signal, decisionCell: options?.decisionCell }
                       )
-                    : this.request(
+                    : this.sealedEntry.execute(
                         { operation: 'vault', database, input, nanoHostPeers },
                         undefined,
                         undefined,
@@ -7626,7 +7680,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 peerScope === 'core'
               )
             : frozenCommand
-              ? await this.request(
+              ? await this.sealedEntry.execute(
                   { kind: 'frozen', frozenCommand },
                   undefined,
                   undefined,
@@ -7637,7 +7691,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                   undefined,
                   { signal: options?.signal }
                 )
-              : await this.request(
+              : await this.sealedEntry.execute(
                   { operation: 'vault', database, input },
                   undefined,
                   undefined,
@@ -7695,7 +7749,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<ControlNanoHostTransportResult> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'nanohost-transport', database, input });
+      const reply = await this.sealedEntry.execute({
+        operation: 'nanohost-transport',
+        database,
+        input,
+      });
       return (reply as Extract<Success, { operation: 'nanohost-transport' }>).result;
     } catch (error) {
       if (
@@ -7722,7 +7780,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<ControlBetterAuthResult> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'better-auth', database, input });
+      const reply = await this.sealedEntry.execute({ operation: 'better-auth', database, input });
       return (reply as Extract<Success, { operation: 'better-auth' }>).result;
     } catch (error) {
       if (
@@ -7739,7 +7797,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   async adminRecovery(database: string, input: ControlAdminRecoveryInput): Promise<string> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'admin-recovery', database, input });
+      const reply = await this.sealedEntry.execute({
+        operation: 'admin-recovery',
+        database,
+        input,
+      });
       return (reply as Extract<Success, { operation: 'admin-recovery' }>).auditEventId;
     } catch (error) {
       if (error instanceof ControlStoreWorkerError && error.domain?.operation === 'admin-recovery')
@@ -7809,6 +7871,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                   'outer-core-sql',
                 ])
               : null);
+          if (options?.decisionCell && readDecisionWord(options.decisionCell).state !== 'OPEN') {
+            throw new ControlStoreWorkerError('precondition', 'not-committed');
+          }
           const ownerRef = this.getOpeningRef(database);
           let frozenCommand: FrozenCoreWriteCommand | undefined;
           if (options && ownerRef) {
@@ -7817,7 +7882,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             frozenCommand = freezeCoreWriteCommand({
               family: 'app-kernel',
               operation: 'app-kernel',
-              commandId: this.c1.allocateCommandId(),
+              commandId: 0,
               owner: ownerRef,
               originalKey: options.originalKey ?? {
                 kind: 'revision',
@@ -7847,7 +7912,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               : undefined;
           try {
             const result = frozenCommand
-              ? await this.request(
+              ? await this.sealedEntry.execute(
                   { kind: 'frozen', frozenCommand },
                   undefined,
                   undefined,
@@ -7858,7 +7923,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                   undefined,
                   { signal: options?.signal }
                 )
-              : await this.request(
+              : await this.sealedEntry.execute(
                   { operation: 'app-kernel', database, input: wire, content: new ArrayBuffer(0) },
                   [json],
                   undefined,
@@ -7947,7 +8012,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
     await this.runOperation(
       async () => {
-        await this.request({ operation: 'worker-control-evidence', database: native, input });
+        await this.sealedEntry.execute({
+          operation: 'worker-control-evidence',
+          database: native,
+          input,
+        });
       },
       undefined,
       native,
@@ -7975,7 +8044,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           byteLength: Buffer.byteLength(json),
         };
         try {
-          const reply = await this.request(
+          const reply = await this.sealedEntry.execute(
             { operation: 'generative-presentation', database, input: wire },
             [json]
           );
@@ -8012,7 +8081,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<ControlWorkObservationResult> {
     input = freezeEntry(input);
     bodies = freezeEntry(bodies);
-    const reply = await this.request({ operation: 'observation', database, input }, bodies);
+    const reply = await this.sealedEntry.execute(
+      { operation: 'observation', database, input },
+      bodies
+    );
     return (reply as Extract<Success, { operation: 'observation' }>).result;
   }
 
@@ -8023,7 +8095,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<Extract<Success, { operation: 'provenance' }>['result']> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'provenance', database, input });
+      const reply = await this.sealedEntry.execute({ operation: 'provenance', database, input });
       return (reply as Extract<Success, { operation: 'provenance' }>).result;
     } catch (error) {
       if (error instanceof ControlStoreWorkerError && error.domain?.operation === 'provenance')
@@ -8039,7 +8111,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<ControlPendingCommandResult> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'pending', database, input });
+      const reply = await this.sealedEntry.execute({ operation: 'pending', database, input });
       return (reply as Extract<Success, { operation: 'pending' }>).result;
     } catch (error) {
       if (error instanceof ControlStoreWorkerError && error.domain?.operation === 'pending') {
@@ -8109,7 +8181,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     try {
       assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
       const core = `core:${coreDbPath(dataRoot)}`;
-      const selected = await this.request({
+      const selected = await this.sealedEntry.execute({
         operation: 'core-journal',
         database: core,
         input: {
@@ -8153,7 +8225,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       return await this.postWithNanoHostProof(database, dataRoot, async (nanoHostPeers) => {
         const writer = this.openings.get(database);
         try {
-          const reply = await this.request({
+          const reply = await this.sealedEntry.execute({
             operation: 'journal',
             database,
             nanoHostPeers,
@@ -8175,7 +8247,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           )
             throw error;
           try {
-            const reply = await this.request({
+            const reply = await this.sealedEntry.execute({
               operation: 'journal',
               database,
               nanoHostPeers,
@@ -8278,7 +8350,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
             }
             try {
-              await this.request({
+              await this.sealedEntry.execute({
                 operation: 'nanohost-owner',
                 database: nativeDatabase,
                 openingRequestId: nativeOpeningRequestId,
@@ -8291,7 +8363,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             }
           }
           // All Task proofs consumed below are immutable originals on the physically pinned Native owner.
-          const reply = await this.request({
+          const reply = await this.sealedEntry.execute({
             operation: 'journal',
             database: workspaceDatabase,
             input,
@@ -8342,7 +8414,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             },
           });
         }
-        const reply = await this.request({
+        const reply = await this.sealedEntry.execute({
           operation: 'journal',
           database: workspaceDatabase,
           input,
@@ -8358,7 +8430,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
       return this.#postOriginalWorkspaceStop(database.dataRoot, database.attempt, input);
     }
-    const reply = await this.request({ operation: 'journal', database, input });
+    const reply = await this.sealedEntry.execute({ operation: 'journal', database, input });
     return (reply as Extract<Success, { operation: 'journal' }>).resultJson;
   }
 
@@ -8434,7 +8506,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 productOwner: scope.owner,
                 contentMount: scope.contentMount,
               }),
-              this.request({ operation: 'local-identity', database, input }),
+              this.sealedEntry.execute({ operation: 'local-identity', database, input }),
             ])
           )[1];
         } else {
@@ -8444,7 +8516,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             !isDeepStrictEqual(admitted.command.productOwner, scope.owner)
           )
             throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-          reply = await this.request({ operation: 'local-identity', database, input });
+          reply = await this.sealedEntry.execute({ operation: 'local-identity', database, input });
         }
         if (reply.operation !== 'local-identity')
           throw new ControlStoreWorkerError('invalid-request', 'unknown');
@@ -8487,7 +8559,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 productOwner: scope.owner,
                 contentMount: scope.contentMount,
               }),
-              this.request({ operation: 'bootstrap-consume', database, input }),
+              this.sealedEntry.execute({ operation: 'bootstrap-consume', database, input }),
             ])
           )[1];
         } else {
@@ -8497,7 +8569,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             !isDeepStrictEqual(admitted.command.productOwner, scope.owner)
           )
             throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-          reply = await this.request({ operation: 'bootstrap-consume', database, input });
+          reply = await this.sealedEntry.execute({
+            operation: 'bootstrap-consume',
+            database,
+            input,
+          });
         }
         if (reply.operation !== 'bootstrap-consume')
           throw new ControlStoreWorkerError('invalid-request', 'unknown');
@@ -8540,7 +8616,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 productOwner: scope.owner,
                 contentMount: scope.contentMount,
               }),
-              this.request({ operation: 'bootstrap-ensure', database, input }),
+              this.sealedEntry.execute({ operation: 'bootstrap-ensure', database, input }),
             ])
           )[1];
         } else {
@@ -8550,7 +8626,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             !isDeepStrictEqual(admitted.command.productOwner, scope.owner)
           )
             throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-          reply = await this.request({ operation: 'bootstrap-ensure', database, input });
+          reply = await this.sealedEntry.execute({
+            operation: 'bootstrap-ensure',
+            database,
+            input,
+          });
         }
         if (reply.operation !== 'bootstrap-ensure')
           throw new ControlStoreWorkerError('invalid-request', 'unknown');
@@ -8593,7 +8673,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 productOwner: scope.owner,
                 contentMount: scope.contentMount,
               }),
-              this.request({ operation: 'access-token-lifecycle', database, input }),
+              this.sealedEntry.execute({ operation: 'access-token-lifecycle', database, input }),
             ])
           )[1];
         } else {
@@ -8603,7 +8683,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             !isDeepStrictEqual(admitted.command.productOwner, scope.owner)
           )
             throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-          reply = await this.request({ operation: 'access-token-lifecycle', database, input });
+          reply = await this.sealedEntry.execute({
+            operation: 'access-token-lifecycle',
+            database,
+            input,
+          });
         }
         if (reply.operation !== 'access-token-lifecycle')
           throw new ControlStoreWorkerError('invalid-request', 'unknown');
@@ -8669,7 +8753,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                   productOwner: scope.owner,
                   contentMount: scope.contentMount,
                 }),
-                this.request({ operation: 'security-trigger', database, input }),
+                this.sealedEntry.execute({ operation: 'security-trigger', database, input }),
               ])
             )[1];
           } else {
@@ -8679,7 +8763,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               !isDeepStrictEqual(admitted.command.productOwner, scope.owner)
             )
               throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-            reply = await this.request({ operation: 'security-trigger', database, input });
+            reply = await this.sealedEntry.execute({
+              operation: 'security-trigger',
+              database,
+              input,
+            });
           }
           if (reply.operation !== 'security-trigger')
             throw new ControlStoreWorkerError('invalid-request', 'unknown');
@@ -8727,7 +8815,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             productOwner: scope.owner,
             contentMount: scope.contentMount,
           }),
-          this.request({ operation: 'server-admin-token-default', database, input }),
+          this.sealedEntry.execute({ operation: 'server-admin-token-default', database, input }),
         ])
       )[1];
     } else {
@@ -8737,7 +8825,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         !isDeepStrictEqual(admitted.command.productOwner, scope.owner)
       )
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-      reply = await this.request({ operation: 'server-admin-token-default', database, input });
+      reply = await this.sealedEntry.execute({
+        operation: 'server-admin-token-default',
+        database,
+        input,
+      });
     }
     if (reply.operation !== 'server-admin-token-default' || typeof reply.result !== 'boolean')
       throw new ControlStoreWorkerError('invalid-request', 'unknown');
@@ -8779,7 +8871,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         assertScopeAdmitted(dataRoot, 'workspace', wire.data.workspaceId);
         const admitted = this.openings.get(opening.database);
         await this.admitOpen({ ...opening, create: admitted?.command.create ?? false });
-        const reply = await this.request(
+        const reply = await this.sealedEntry.execute(
           {
             operation: 'workspace-queue-input',
             database: opening.database,
@@ -8856,7 +8948,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 productOwner: scope.owner,
                 contentMount: scope.contentMount,
               }),
-              this.request(command, [json]),
+              this.sealedEntry.execute(command, [json]),
             ])
           )[1];
         } else {
@@ -8866,7 +8958,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             !isDeepStrictEqual(admitted.command.productOwner, scope.owner)
           )
             throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-          reply = await this.request(command, [json]);
+          reply = await this.sealedEntry.execute(command, [json]);
         }
         if (reply.operation !== 'standalone-audit' || reply.result !== null)
           throw new ControlStoreWorkerError('invalid-request', 'unknown');
@@ -9000,7 +9092,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           identity: `${metadata.dev}:${metadata.ino}`,
         },
       };
-      const pending = this.request(
+      const pending = this.sealedEntry.execute(
         { operation: 'resolved-agent-setup', database, input },
         undefined,
         undefined,
@@ -9230,7 +9322,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   /** Publishes only the original Server Notebook Audit; command receipts use transition. */
   async scopedNotebookSql(database: string, input: ControlScopedNotebookSqlInput): Promise<void> {
     input = freezeEntry(input);
-    const reply = await this.request({ operation: 'scoped-notebook-sql', database, input });
+    const reply = await this.sealedEntry.execute({
+      operation: 'scoped-notebook-sql',
+      database,
+      input,
+    });
     if (reply.operation !== 'scoped-notebook-sql' || reply.result !== null)
       throw new ControlStoreWorkerError('invalid-request', 'unknown');
   }
@@ -9281,7 +9377,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           productOwner: scope.owner,
           contentMount: scope.contentMount,
         }),
-        this.request({ operation: 'boot-audit', database, input }),
+        this.sealedEntry.execute({ operation: 'boot-audit', database, input }),
       ]);
       return;
     }
@@ -9291,7 +9387,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       !isDeepStrictEqual(admitted.command.productOwner, scope.owner)
     )
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-    await this.request({ operation: 'boot-audit', database, input });
+    await this.sealedEntry.execute({ operation: 'boot-audit', database, input });
   }
 
   /** Uses the existing Core physical owner for the closed Server ledger cases. */
@@ -9347,7 +9443,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           )
             throw new ControlStoreWorkerError('busy', 'not-committed');
           const transfer = prepareControlCapabilityTransfer(input);
-          const reply = await this.request(
+          const reply = await this.sealedEntry.execute(
             {
               operation: 'capability',
               database,
@@ -9424,7 +9520,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   async goal(database: string, input: ControlGoalInput): Promise<ControlGoalCommandResult> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'goal', database, input });
+      const reply = await this.sealedEntry.execute({ operation: 'goal', database, input });
       return (reply as Extract<Success, { operation: 'goal' }>).result;
     } catch (error) {
       if (error instanceof ControlStoreWorkerError && error.domain?.operation === 'goal') {
@@ -9522,7 +9618,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           });
           const json = JSON.stringify(owned);
           try {
-            const reply = await this.request(
+            const reply = await this.sealedEntry.execute(
               {
                 operation: 'schema-application',
                 database,
@@ -9575,7 +9671,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       async () => {
         try {
           const transfer = prepareControlMaterialTransfer(input);
-          const reply = await this.request(
+          const reply = await this.sealedEntry.execute(
             { operation: 'material', database, input: transfer.input },
             transfer.parts
           );
@@ -9615,7 +9711,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       async () => {
         const { payload, ...metadata } = command;
         const json = JSON.stringify(payload);
-        const reply = await this.request(
+        const reply = await this.sealedEntry.execute(
           {
             operation: 'worker-control-final-status',
             database,
@@ -9646,7 +9742,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       async () => {
         const { payload, ...metadata } = command;
         const json = JSON.stringify(payload);
-        const reply = await this.request(
+        const reply = await this.sealedEntry.execute(
           {
             operation: 'worker-control-heartbeat',
             database,
@@ -9677,7 +9773,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       async () => {
         const { payload, ...metadata } = command;
         const json = JSON.stringify(payload);
-        const reply = await this.request(
+        const reply = await this.sealedEntry.execute(
           {
             operation: 'worker-control-record',
             database,
@@ -9787,7 +9883,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             nanoHostOwnerIdentity?: string
           ) => {
             authorize();
-            const reply = await this.request(
+            const reply = await this.sealedEntry.execute(
               {
                 operation: 'core-journal',
                 database,
@@ -9884,7 +9980,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     this.assertAccepting();
     if (input.kind === 'read-original-allocation') {
-      const reply = await this.request(
+      const reply = await this.sealedEntry.execute(
         { operation: 'core-journal', database, input },
         undefined,
         undefined,
@@ -9982,6 +10078,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       }
       if ((input.kind === 'image-result' || input.kind === 'idle-intent') && !nativeRead)
         throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+      if (options?.decisionCell && readDecisionWord(options.decisionCell).state !== 'OPEN') {
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
       const ownerRef = this.getOpeningRef(database);
       const idleDecisionCell =
         input.kind === 'idle-intent' && !options?.stagePlan
@@ -10001,7 +10100,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               ...options,
               ...(coreJournalStagePlan
                 ? {
-                    decisionCell: coreJournalStagePlan.stages[0]!.cell,
+                    decisionCell: options?.decisionCell ?? coreJournalStagePlan.stages[0]!.cell,
                     stagePlan: coreJournalStagePlan,
                   }
                 : {}),
@@ -10013,7 +10112,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               family:
                 input.kind === 'host-desired-objects' ? 'host-desired-objects' : 'core-journal',
               operation: 'core-journal',
-              commandId: this.c1.allocateCommandId(),
+              commandId: 0,
               owner: ownerRef,
               originalKey: options.originalKey ?? {
                 kind: 'receipt',
@@ -10039,7 +10138,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       return await this.runOperation(
         async () => {
           const reply = frozenCommand
-            ? await this.request(
+            ? await this.sealedEntry.execute(
                 { kind: 'frozen', frozenCommand },
                 undefined,
                 undefined,
@@ -10048,9 +10147,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 undefined,
                 undefined,
                 undefined,
-                { signal: options?.signal }
+                { signal: options?.signal, decisionCell: options?.decisionCell }
               )
-            : await this.request(
+            : await this.sealedEntry.execute(
                 {
                   operation: 'core-journal',
                   database,
@@ -10106,7 +10205,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   async workerImage(database: string, input: ControlWorkerImageInput): Promise<void> {
     input = freezeEntry(input);
     try {
-      await this.request({ operation: 'worker-image', database, input });
+      await this.sealedEntry.execute({ operation: 'worker-image', database, input });
     } catch (error) {
       if (error instanceof ControlStoreWorkerError && error.domain?.operation === 'worker-image') {
         if (error.domain.code === 'unsupported_retained_format')
@@ -10135,14 +10234,18 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const native = this.openings.get(`server-owner:${serverStoragePath(dataRoot, 'nanohost')}`);
       if (native?.verifyRunBoundAccessToken) return native.verifyRunBoundAccessToken(input);
     }
-    const reply = await this.request({ operation: 'access-token-verification', database, input });
+    const reply = await this.sealedEntry.execute({
+      operation: 'access-token-verification',
+      database,
+      input,
+    });
     return (reply as Extract<Success, { operation: 'access-token-verification' }>).result;
   }
 
   /** Commits the exact separate remote request Audit after the covering FULL fsync. */
   async remoteMcpAudit(database: string, input: ControlRemoteMcpAudit): Promise<void> {
     input = freezeEntry(input);
-    await this.request({ operation: 'remote-mcp-audit', database, input });
+    await this.sealedEntry.execute({ operation: 'remote-mcp-audit', database, input });
   }
 
   /** Commits the current RuntimeTarget fact before its caller claims durable completion. */
@@ -10152,7 +10255,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<ControlRuntimeTargetResult> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'runtime-target', database, input });
+      const reply = await this.sealedEntry.execute({
+        operation: 'runtime-target',
+        database,
+        input,
+      });
       return (reply as Extract<Success, { operation: 'runtime-target' }>).result;
     } catch (error) {
       if (error instanceof ControlStoreWorkerError && error.domain?.operation === 'runtime-target')
@@ -10165,7 +10272,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   async workspaceStageReview(database: string, input: ControlWorkspaceStageReview): Promise<void> {
     input = freezeEntry(input);
     try {
-      await this.request({ operation: 'workspace-stage-review', database, input });
+      await this.sealedEntry.execute({ operation: 'workspace-stage-review', database, input });
     } catch (error) {
       if (
         error instanceof ControlStoreWorkerError &&
@@ -10183,7 +10290,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<WorkspaceReconciliationRecord | null> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({
+      const reply = await this.sealedEntry.execute({
         operation: 'workspace-recovery-decision',
         database,
         input,
@@ -10239,7 +10346,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   async workspaceTakeover(database: string, input: ControlWorkspaceTakeover): Promise<boolean> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'workspace-takeover', database, input });
+      const reply = await this.sealedEntry.execute({
+        operation: 'workspace-takeover',
+        database,
+        input,
+      });
       return (reply as Extract<Success, { operation: 'workspace-takeover' }>).result;
     } catch (error) {
       if (
@@ -10337,7 +10448,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     guard = freezeEntry(guard);
     try {
       const post = (nanoHostFinalGuard?: NanoHostFinalGuard, nanoHostPeers?: NanoHostProofPeers) =>
-        this.request({
+        this.sealedEntry.execute({
           operation: 'workspace-capture',
           database,
           input,
@@ -10388,7 +10499,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     input = freezeEntry(input);
     try {
       const post = (binding?: ControlWorkspaceLifecycleCall) =>
-        this.request(
+        this.sealedEntry.execute(
           { operation: 'private-workspace', database, input },
           undefined,
           undefined,
@@ -10448,7 +10559,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     input = freezeEntry(input);
     try {
       const post = (nanoHostPeers?: NanoHostProofPeers) =>
-        this.request({
+        this.sealedEntry.execute({
           operation: 'workspace-baseline',
           database,
           input,
@@ -10482,7 +10593,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<ControlWorkspaceBackendHandoffResult> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'workspace-backend-handoff', database, input });
+      const reply = await this.sealedEntry.execute({
+        operation: 'workspace-backend-handoff',
+        database,
+        input,
+      });
       return (reply as Extract<Success, { operation: 'workspace-backend-handoff' }>).result;
     } catch (error) {
       if (
@@ -10502,7 +10617,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<import('@openkit/app-api-schemas').WorkspaceSyncReviewItem> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'workspace-review-decision', database, input });
+      const reply = await this.sealedEntry.execute({
+        operation: 'workspace-review-decision',
+        database,
+        input,
+      });
       return (reply as Extract<Success, { operation: 'workspace-review-decision' }>).result;
     } catch (error) {
       if (
@@ -10540,7 +10659,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<void> {
     input = freezeEntry(input);
     try {
-      await this.request({ operation: 'workspace-review-finish', database, input });
+      await this.sealedEntry.execute({ operation: 'workspace-review-finish', database, input });
     } catch (error) {
       if (
         error instanceof ControlStoreWorkerError &&
@@ -10582,7 +10701,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<ControlAutomationScannerResult> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'automation-scanner', database, input });
+      const reply = await this.sealedEntry.execute({
+        operation: 'automation-scanner',
+        database,
+        input,
+      });
       const result = (reply as Extract<Success, { operation: 'automation-scanner' }>).result;
       if (result.kind === 'denied')
         throw new OperationError(
@@ -10620,7 +10743,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<ControlWorkspaceApplyPlan> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'workspace-apply-plan', database, input });
+      const reply = await this.sealedEntry.execute({
+        operation: 'workspace-apply-plan',
+        database,
+        input,
+      });
       return (reply as Extract<Success, { operation: 'workspace-apply-plan' }>).result;
     } catch (error) {
       if (
@@ -10709,14 +10836,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const reply =
         process.env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR === '1'
           ? await this.runSimulatorNative(database, (native, simulatorCoreIdentity) =>
-              this.request({
+              this.sealedEntry.execute({
                 operation: 'backend-session',
                 database: native,
                 input,
                 simulatorCoreIdentity,
               })
             )
-          : await this.request({ operation: 'backend-session', database, input });
+          : await this.sealedEntry.execute({ operation: 'backend-session', database, input });
       return (reply as Extract<Success, { operation: 'backend-session' }>).result;
     } catch (error) {
       if (
@@ -10746,7 +10873,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         input.kind === 'create'
           ? await (() => {
               const { preparationJson, ...metadata } = input;
-              return this.request(
+              return this.sealedEntry.execute(
                 {
                   operation: 'execution-attempt',
                   database,
@@ -10757,14 +10884,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             })()
           : input.kind === 'simulator-final'
             ? await this.runSimulatorNative(database, (native, simulatorCoreIdentity) =>
-                this.request({
+                this.sealedEntry.execute({
                   operation: 'execution-attempt',
                   database: native,
                   input,
                   simulatorCoreIdentity,
                 })
               )
-            : await this.request({ operation: 'execution-attempt', database, input });
+            : await this.sealedEntry.execute({ operation: 'execution-attempt', database, input });
       return (reply as Extract<Success, { operation: 'execution-attempt' }>).result;
     } catch (error) {
       if (
@@ -10790,7 +10917,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         if (!owner) throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
         return (await owner.harnessLifecycle(input)) ?? null;
       }
-      const reply = await this.request({ operation: 'harness-lifecycle', database, input });
+      const reply = await this.sealedEntry.execute({
+        operation: 'harness-lifecycle',
+        database,
+        input,
+      });
       return (reply as Extract<Success, { operation: 'harness-lifecycle' }>).result;
     } catch (error) {
       if (
@@ -10816,7 +10947,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<WorkerStorageBinding> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'worker-storage-binding', database, input });
+      const reply = await this.sealedEntry.execute({
+        operation: 'worker-storage-binding',
+        database,
+        input,
+      });
       return (reply as Extract<Success, { operation: 'worker-storage-binding' }>).result;
     } catch (error) {
       if (
@@ -10850,7 +10985,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       path: opening.path,
       identity: opening.identity,
     };
-    await this.request(
+    await this.sealedEntry.execute(
       { operation: 'recovery-source-reactivation', database, input },
       undefined,
       undefined,
@@ -10881,7 +11016,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       path: opening.path,
       identity: opening.identity,
     };
-    await this.request(
+    await this.sealedEntry.execute(
       { operation: 'recovery-target-preparation', database, input },
       undefined,
       undefined,
@@ -10911,7 +11046,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       path: opening.path,
       identity: opening.identity,
     };
-    const reply = await this.request(
+    const reply = await this.sealedEntry.execute(
       { operation: 'recovery-target-registration', database, input },
       undefined,
       undefined,
@@ -10941,7 +11076,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       path: opening.path,
       identity: opening.identity,
     };
-    const reply = await this.request(
+    const reply = await this.sealedEntry.execute(
       { operation: 'workspace-deletion', database, input },
       undefined,
       undefined,
@@ -11021,7 +11156,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         };
       }
       const submit = () =>
-        this.request(
+        this.sealedEntry.execute(
           { operation: 'core-sharing', database, input: prepared },
           undefined,
           undefined,
@@ -11062,7 +11197,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<import('@openkit/app-api-schemas').CandidateSetRecord> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'evaluation-candidate', database, input });
+      const reply = await this.sealedEntry.execute({
+        operation: 'evaluation-candidate',
+        database,
+        input,
+      });
       return (reply as Extract<Success, { operation: 'evaluation-candidate' }>).result;
     } catch (error) {
       if (
@@ -11084,7 +11223,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<ControlReviewCommandResult> {
     input = freezeEntry(input);
     try {
-      const reply = await this.request({ operation: 'review', database, input });
+      const reply = await this.sealedEntry.execute({ operation: 'review', database, input });
       return (reply as Extract<Success, { operation: 'review' }>).result;
     } catch (error) {
       if (error instanceof ControlStoreWorkerError && error.domain?.operation === 'review') {
@@ -11105,7 +11244,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     input: ControlTerminalTransition
   ): Promise<ControlTerminalResult> {
     input = freezeEntry(input);
-    const reply = await this.request({ operation: 'terminal', database, input });
+    const reply = await this.sealedEntry.execute({ operation: 'terminal', database, input });
     return (reply as Extract<Success, { operation: 'terminal' }>).result;
   }
 
@@ -11122,7 +11261,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         database,
         this.openings.get(database)?.openingGeneration
       );
-    const reply = await this.request(
+    const reply = await this.sealedEntry.execute(
       { operation: 'checkpoint', database },
       undefined,
       undefined,
@@ -11139,7 +11278,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   /** Requests bounded native reclamation; false preserves the existing blocked result. */
   async reclaim(database: string, callOptions?: CoreWriteCallOptions): Promise<boolean> {
     callOptions = freezeCallOptions(callOptions);
-    const reply = await this.request(
+    const reply = await this.sealedEntry.execute(
       { operation: 'reclaim', database },
       undefined,
       undefined,
@@ -11285,7 +11424,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               child.input.input.workspaceId !== workspaceId
         )
           throw new ControlStoreWorkerError('precondition', 'not-committed');
-        const result = await this.request(
+        const result = await this.sealedEntry.execute(
           { ...child, database: command.database },
           undefined,
           undefined,
@@ -11321,7 +11460,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         database,
         this.openings.get(database)?.openingGeneration
       );
-      await this.request(
+      await this.sealedEntry.execute(
         { operation: 'checkpoint', database, truncate: true },
         undefined,
         undefined,
@@ -11430,7 +11569,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         const stagePermit =
           callOptions?.stagePermit ??
           this.c1.mintLifecycleStagePermit('close', database, opening?.openingGeneration);
-        await this.request(
+        await this.sealedEntry.execute(
           { operation: 'close', database },
           undefined,
           undefined,
@@ -11486,7 +11625,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           // Accepted ACK continuations can create an idle metadata reader before releasing their own.
           closeWorkspaceProductReadHandles(opening.path);
         }
-        const reply = await this.request(
+        const reply = await this.sealedEntry.execute(
           { operation: 'recovery-seal', database },
           undefined,
           undefined,
@@ -11876,7 +12015,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         );
         const hosts = this.hosts.filter((host) => host.worker && !host.failed);
         const releases = await Promise.allSettled(
-          hosts.map((host) => this.request({ operation: 'shutdown-readers' }, undefined, host))
+          hosts.map((host) =>
+            this.sealedEntry.execute({ operation: 'shutdown-readers' }, undefined, host)
+          )
         );
         const drained = [];
         for (const release of releases) {
@@ -11906,7 +12047,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         if (coldUsers.size) await drainMainScopeReadHandles([...coldUsers.values()]);
         const shutdowns = await Promise.allSettled(
           hosts.map((host) =>
-            this.request(
+            this.sealedEntry.execute(
               {
                 operation: 'shutdown',
                 ...(host === this.hosts[0] && coldUsers.size ? { coldUsers: [...coldUsers] } : {}),
@@ -11998,7 +12139,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         return Promise.reject(error);
       }
     }
-    const deadline =
+    const baseDeadline =
       frozenCommand?.deadline ??
       (callOptions?.deadline
         ? {
@@ -12006,6 +12147,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             originBudgetMs: callOptions.deadline.originBudgetMs,
           }
         : deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS));
+    const deadline = callOptions?.stagePermit?.deadline
+      ? narrowDeadline(baseDeadline, callOptions.stagePermit.deadline)
+      : baseDeadline;
     if (!hasRemainingTime(deadline, nowMonotonicMs())) {
       return Promise.reject(new ControlStoreWorkerError('busy', 'not-committed'));
     }
@@ -12266,11 +12410,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           posted.input.kind === 'retirement-inspection-result' ||
           posted.input.kind === 'retirement-inspection-scope' ||
           posted.input.kind === 'retirement-inspection-intent');
-      const frozenId = frozenCommand?.commandId;
-      const id =
-        frozenId !== undefined && !this.pending.has(frozenId)
-          ? frozenId
-          : this.c1.allocateCommandId();
+      let id = this.c1.allocateCommandId();
+      while (this.pending.has(id)) {
+        id = this.c1.allocateCommandId();
+      }
       const request: ControlWorkerRequest = {
         ...posted,
         version: CONTROL_WORKER_VERSION,
@@ -12505,12 +12648,13 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           );
         }
         const commandFamily = resolveHostAuthorityWriteFamily(command);
+        const activeTenure = entry.expectedTenure ?? entry.frozenCommand?.expectedTenure;
         if (
-          callOptions?.expectedTenure?.connectionId &&
+          activeTenure?.connectionId &&
           (commandFamily === null || requiresCurrentReadyTenure(commandFamily))
         ) {
           entry.detachConnection = this.connectionRegistry.register(
-            callOptions.expectedTenure.connectionId,
+            activeTenure.connectionId,
             stagePlan ?? decisionCell
           );
         }
@@ -12523,6 +12667,22 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         }
         this.pending.set(id, entry);
         handedToPending = true;
+        emitCoreWriteEntryObservation({
+          kind: 'enqueue',
+          operation: entry.request.operation,
+          databaseKey: 'database' in entry.command ? entry.command.database : 'control-store',
+          originalKey: entry.originalKey,
+          inputDigest:
+            entry.frozenCommand?.inputDigest ??
+            computeCanonicalOperationDigest({
+              operation: entry.command.operation,
+              databaseKey: 'database' in entry.command ? entry.command.database : 'control-store',
+              originalKey: entry.originalKey,
+              payload: entry.command,
+            }),
+          attemptId: id,
+          connectionGeneration: activeTenure?.connectionGeneration,
+        });
         if (database !== undefined && !borrowed)
           this.outstanding.set(database, (this.outstanding.get(database) ?? 0) + 1);
         if (publicationGuard && cancelUnposted)
@@ -12813,7 +12973,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           ...(predecessorCommandId !== undefined ? { predecessorCommandId } : {}),
         },
         originalKey: entry.originalKey,
-        inputDigest: entry.frozenCommand?.inputDigest ?? commandInputHash(innerCommand),
+        inputDigest:
+          entry.frozenCommand?.inputDigest ??
+          computeCanonicalOperationDigest({
+            operation: innerCommand.operation,
+            databaseKey: 'database' in innerCommand ? innerCommand.database : 'control-store',
+            originalKey: entry.originalKey,
+            payload: innerCommand,
+          }),
         expectedTenure: resolvedExpectedTenure,
         deadline: entry.deadline,
         decisionCell: entry.decisionCell,
@@ -12837,7 +13004,16 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       if (!targetPort) {
         throw new ControlStoreWorkerError('unavailable', 'not-committed');
       }
-      targetPort.postMessage(wireMessage, [...transferList]);
+      emitCoreWriteEntryObservation({
+        kind: 'post',
+        operation: request.operation,
+        databaseKey: 'database' in entry.command ? entry.command.database : 'control-store',
+        originalKey: entry.originalKey,
+        inputDigest: envelope.inputDigest,
+        attemptId: request.id,
+        connectionGeneration: resolvedExpectedTenure?.connectionGeneration,
+      });
+      this.c1.postRaw(targetPort, wireMessage, transferList);
       if ('database' in entry.command && typeof entry.command.database === 'string') {
         this.reconciler.recordPostedIncarnation(
           entry.command.database,
