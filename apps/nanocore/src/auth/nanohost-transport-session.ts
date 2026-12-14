@@ -8,10 +8,16 @@
  * consumed by the real listener owner in `index.ts` (Unit 2).
  */
 
+import { randomUUID } from 'node:crypto';
 import { Http2ServerRequest } from 'node:http2';
 
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
 
+import type {
+  ExactCloseIdentity,
+  TargetPublicationBarrier,
+} from '../storage/core-write-publication.js';
+import type { HostTenureBinding } from '../storage/core-write-tenure.js';
 import { isLoopbackHost } from './loopback-host.js';
 
 /** Role of one connection generation for a NanoHost identity. */
@@ -35,6 +41,10 @@ export interface NanoHostTransportPhysicalConnectionCloseResult {
   readonly closedGeneration: number | null;
   /** Promoted successor generation, when one exists. */
   readonly authoritativeGeneration: number | null;
+  /** Process-local connection identifier revoked synchronously before close publication (W4/W7). */
+  readonly connectionId?: string | null;
+  /** Original close occurrence key handed to the publication barrier before waiting (W7). */
+  readonly originalOccurrenceKey?: string | null;
 }
 
 /** Resolved dedicated NanoHost native HTTP/2 listener. */
@@ -55,6 +65,12 @@ export interface AdmitNanoHostTransportSessionInput {
   readonly connectionGeneration: number;
   /** Opaque native HTTP/2 physical connection identity. */
   readonly physicalConnection: object;
+  /** Optional durable RuntimeTarget id bound to this session for publication barrier fencing (W7). */
+  readonly targetId?: string;
+  /** Optional deployment id bound to this session for 7-tuple Host tenure revocation (D1-W5). */
+  readonly deploymentId?: string;
+  /** Optional explicit process-local connection identifier (defaults to a fresh UUID). */
+  readonly connectionId?: string;
   /** Persists the exact close result after process-local fencing. */
   readonly onClose?: (
     result: NanoHostTransportPhysicalConnectionCloseResult
@@ -95,6 +111,34 @@ export interface NanoHostTransportSessionAuthority {
    * @returns Bound generation, or null when the connection is unknown.
    */
   connectionGeneration(physicalConnection: object): number | null;
+
+  /**
+   * Reads the process-local connection identifier bound to one physical connection (D1-W5).
+   *
+   * @param physicalConnection Physical connection identity to inspect.
+   * @returns Bound `connectionId`, or null when the connection is unknown.
+   */
+  connectionId?(physicalConnection: object): string | null;
+
+  /**
+   * Binds the shared per-target publication barrier so close and fence events synchronously
+   * revoke the connection's `connectionId` before any async close publication (W4, W7, D1-W5).
+   */
+  bindPublicationBarrier?(barrier: TargetPublicationBarrier): void;
+
+  /**
+   * Attaches the full durable target tenure metadata (targetId, deploymentId, physicalEpoch, receiptStoreId)
+   * to an already admitted physical connection and returns its complete 7-tuple `HostTenureBinding`.
+   */
+  bindSessionTargetTenure?(
+    physicalConnection: object,
+    tenure: {
+      readonly targetId: string;
+      readonly deploymentId: string;
+      readonly physicalEpoch: string;
+      readonly receiptStoreId: string;
+    }
+  ): HostTenureBinding | null;
 
   /**
    * Records that the predecessor generation is fenced for one identity.
@@ -145,8 +189,15 @@ export interface NanoHostTransportSessionAuthority {
 interface SessionRecord {
   readonly identityId: string;
   readonly connectionGeneration: number;
+  readonly connectionId: string;
   readonly predecessorGeneration: number | null;
   readonly physicalConnection: object;
+  targetId: string;
+  deploymentId: string;
+  physicalEpoch: string;
+  receiptStoreId: string;
+  revokedSynchronously: boolean;
+  closeOccurrenceKey: string | null;
   role: NanoHostTransportSessionRole;
   onClose?: AdmitNanoHostTransportSessionInput['onClose'];
 }
@@ -213,6 +264,39 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
   const sessionsByConnection = new WeakMap<object, SessionRecord>();
   const authoritativeByIdentity = new Map<string, number>();
   const pendingSuccessorByIdentity = new Map<string, number>();
+  let publicationBarrier: TargetPublicationBarrier | undefined;
+
+  const toTenureBinding = (record: SessionRecord): HostTenureBinding => ({
+    targetId: record.targetId,
+    deploymentId: record.deploymentId,
+    identityId: record.identityId,
+    physicalEpoch: record.physicalEpoch,
+    connectionGeneration: record.connectionGeneration,
+    connectionId: record.connectionId,
+    receiptStoreId: record.receiptStoreId,
+  });
+
+  /** Synchronously revokes the session connectionId in Main before any async close/wait (W4, W7, D1-W5). */
+  const revokeRecordSynchronously = (
+    record: SessionRecord,
+    observedAuthorityGeneration: number | null,
+    entry: ExactCloseIdentity['entry'] = 'session-close'
+  ): string => {
+    const originalOccurrenceKey =
+      record.closeOccurrenceKey ??
+      `${entry}:${record.targetId}:${record.connectionGeneration}:${record.connectionId}`;
+    record.closeOccurrenceKey = originalOccurrenceKey;
+    if (!record.revokedSynchronously) {
+      record.revokedSynchronously = true;
+      publicationBarrier?.revokeSessionSynchronously(toTenureBinding(record), {
+        originalOccurrenceKey,
+        closedGeneration: record.connectionGeneration,
+        observedAuthorityGeneration,
+        entry,
+      });
+    }
+    return originalOccurrenceKey;
+  };
 
   /** Fences a predecessor and promotes only its exact pending successor. */
   const fenceAndPromote = (identityId: string, predecessorGeneration: number): number | null => {
@@ -226,7 +310,9 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
     }
     const successorGeneration = pendingSuccessorByIdentity.get(identityId);
     if (successorGeneration === undefined) {
-      return authoritativeByIdentity.get(identityId) ?? null;
+      const nextAuthority = authoritativeByIdentity.get(identityId) ?? null;
+      revokeRecordSynchronously(predecessor, nextAuthority);
+      return nextAuthority;
     }
     const successor = sessions.get(sessionKey(identityId, successorGeneration));
     if (
@@ -234,11 +320,14 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
       successor.role !== 'candidate' ||
       successor.predecessorGeneration !== predecessorGeneration
     ) {
-      return authoritativeByIdentity.get(identityId) ?? null;
+      const nextAuthority = authoritativeByIdentity.get(identityId) ?? null;
+      revokeRecordSynchronously(predecessor, nextAuthority);
+      return nextAuthority;
     }
     successor.role = 'authoritative';
     authoritativeByIdentity.set(identityId, successorGeneration);
     pendingSuccessorByIdentity.delete(identityId);
+    revokeRecordSynchronously(predecessor, successorGeneration);
     return successorGeneration;
   };
 
@@ -248,13 +337,23 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
   ): NanoHostTransportPhysicalConnectionCloseResult => {
     const record = sessionsByConnection.get(physicalConnection);
     if (!record) {
-      return { authoritativeGeneration: null, closedGeneration: null, identityId: null };
+      return {
+        authoritativeGeneration: null,
+        closedGeneration: null,
+        identityId: null,
+        connectionId: null,
+        originalOccurrenceKey: null,
+      };
     }
     if (record.role === 'fenced' || record.role === 'rejected') {
+      const authoritativeGeneration = authoritativeByIdentity.get(record.identityId) ?? null;
+      const originalOccurrenceKey = revokeRecordSynchronously(record, authoritativeGeneration);
       return {
-        authoritativeGeneration: authoritativeByIdentity.get(record.identityId) ?? null,
+        authoritativeGeneration,
         closedGeneration: record.connectionGeneration,
         identityId: record.identityId,
+        connectionId: record.connectionId,
+        originalOccurrenceKey,
       };
     }
     if (record.role === 'candidate') {
@@ -262,17 +361,24 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
       if (pendingSuccessorByIdentity.get(record.identityId) === record.connectionGeneration) {
         pendingSuccessorByIdentity.delete(record.identityId);
       }
+      const authoritativeGeneration = authoritativeByIdentity.get(record.identityId) ?? null;
+      const originalOccurrenceKey = revokeRecordSynchronously(record, authoritativeGeneration);
       return {
-        authoritativeGeneration: authoritativeByIdentity.get(record.identityId) ?? null,
+        authoritativeGeneration,
         closedGeneration: record.connectionGeneration,
         identityId: record.identityId,
+        connectionId: record.connectionId,
+        originalOccurrenceKey,
       };
     }
     const authoritativeGeneration = fenceAndPromote(record.identityId, record.connectionGeneration);
+    const originalOccurrenceKey = revokeRecordSynchronously(record, authoritativeGeneration);
     return {
       authoritativeGeneration,
       closedGeneration: record.connectionGeneration,
       identityId: record.identityId,
+      connectionId: record.connectionId,
+      originalOccurrenceKey,
     };
   };
 
@@ -347,7 +453,14 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
       const record = storeSession(sessions, key, {
         identityId: input.identityId,
         connectionGeneration: input.connectionGeneration,
+        connectionId: input.connectionId ?? randomUUID(),
         physicalConnection: input.physicalConnection,
+        targetId: input.targetId ?? input.identityId,
+        deploymentId: input.deploymentId ?? '',
+        physicalEpoch: '',
+        receiptStoreId: '',
+        revokedSynchronously: false,
+        closeOccurrenceKey: null,
         onClose: input.onClose,
         predecessorGeneration,
         role: authoritative === undefined ? 'authoritative' : 'candidate',
@@ -399,6 +512,24 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
       return sessionsByConnection.get(physicalConnection)?.connectionGeneration ?? null;
     },
 
+    connectionId(physicalConnection) {
+      return sessionsByConnection.get(physicalConnection)?.connectionId ?? null;
+    },
+
+    bindPublicationBarrier(barrier) {
+      publicationBarrier = barrier;
+    },
+
+    bindSessionTargetTenure(physicalConnection, tenure) {
+      const record = sessionsByConnection.get(physicalConnection);
+      if (!record) return null;
+      record.targetId = tenure.targetId;
+      record.deploymentId = tenure.deploymentId;
+      record.physicalEpoch = tenure.physicalEpoch;
+      record.receiptStoreId = tenure.receiptStoreId;
+      return toTenureBinding(record);
+    },
+
     fencePredecessor(identityId, predecessorGeneration) {
       fenceAndPromote(identityId, predecessorGeneration);
     },
@@ -416,6 +547,9 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
       }
       authoritativeByIdentity.delete(identityId);
       pendingSuccessorByIdentity.delete(identityId);
+      if (record !== undefined) {
+        revokeRecordSynchronously(record, null);
+      }
     },
 
     discardPendingSuccessor(identityId) {

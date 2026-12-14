@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import type Database from 'better-sqlite3';
 import type { z } from 'zod';
 import type {
@@ -7,6 +8,7 @@ import type {
 } from '../auth/nanohost-transport-codecs.js';
 import type { NanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
+import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type {
   ControlCoreIdleDeleteResult,
@@ -15,6 +17,18 @@ import type {
   RetirementInspectionIntent,
   SandboxReleaseRefusalAttachmentSchema,
 } from './core-journal-codecs.js';
+import type { CoreWriteClassifiedOutcome } from './core-write-outcomes.js';
+import type { AdmittedNanoHostOwnerV2, CoreWriteClientPort } from './core-write-ports.js';
+import type {
+  ExactCloseIdentity,
+  TargetPublicationBarrier,
+  TargetPublicationDiagnostic,
+  TargetPublicationStage,
+  TargetPublicationToken,
+  TargetPublicationWaitResult,
+} from './core-write-publication.js';
+import type { HostTenureBinding } from './core-write-tenure.js';
+import { nowMonotonicMs, remainingTimeMs } from './core-write-time.js';
 import type { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
 import type { NanoHostRuntimeTargetEpochKernel } from './nanohost-epoch-invalidation.js';
 import {
@@ -27,6 +41,420 @@ import {
   RuntimeTargetRefusal,
 } from './runtime-target-codecs.js';
 import type { StorageResult } from './storage-owner.js';
+
+/** Typed classified write error surfacing Database `CoreWriteClassifiedOutcome` to route projectors (W9, D1-W9, A12). */
+export class NanoHostClassifiedWriteError extends Error {
+  constructor(
+    readonly outcome: CoreWriteClassifiedOutcome,
+    readonly originalStatus?: 400 | 401 | 403 | 409 | 413 | 500 | 503
+  ) {
+    super(
+      outcome.outcomeClass === 'temporary'
+        ? outcome.detail
+        : outcome.outcomeClass === 'refused'
+          ? outcome.message
+          : `NanoHost storage write outcome is unknown (${outcome.reason}).`
+    );
+    this.name = 'NanoHostClassifiedWriteError';
+  }
+}
+
+/** Recovery obligation recorded when a target publication transition is lost (W7, D1-W7). */
+export interface TargetPublicationRecoveryObligation {
+  readonly targetId: string;
+  readonly originalOccurrenceKey: string;
+  readonly stage: TargetPublicationStage;
+  readonly reason: string;
+  readonly recordedAtMs: number;
+}
+
+/** Extended controller returned by `createTargetPublicationBarrier` for C3 transport/session wiring & B12 diagnostics. */
+export interface TargetPublicationBarrierController extends TargetPublicationBarrier {
+  /** Records the currently authenticated `HostTenureBinding` for `binding.targetId`. */
+  registerActiveConnection(binding: HostTenureBinding): void;
+  /** Binds C1's `CoreWriteClientPort.revokeConnectionCommands` so synchronous session revocation races W4 decision words (A1, D1-W5). */
+  bindConnectionCommandRevoker(revoker: (connectionId: string) => number): void;
+  /** Inspects the currently active publication stage for `targetId`, or `null` when idle. */
+  activeStage(targetId: string): TargetPublicationStage | null;
+  /** Allows the transition owner holding `token` to confirm its own intermediate stage without exposing it to dependent callers (W7). */
+  isOwnerTokenActive(token: TargetPublicationToken): boolean;
+  /** Records one B12 diagnostic entry (`owner`, `originalKey`, `stage`, `firstFailedCheck`, `waitReason`, `posted`). */
+  recordDiagnostic(diagnostic: TargetPublicationDiagnostic): void;
+  /** Subscribes to live B12 publication/close diagnostics. */
+  onDiagnostic(listener: (diagnostic: TargetPublicationDiagnostic) => void): () => void;
+  /** Returns bounded retained B12 diagnostics for inspection and witness assertions. */
+  diagnostics(): readonly TargetPublicationDiagnostic[];
+  /** Returns pending original-key recovery obligations from lost transitions (optionally filtered by `targetId`). */
+  recoveryObligations(targetId?: string): readonly TargetPublicationRecoveryObligation[];
+  /** Marks a pending recovery obligation resolved by its exact `originalOccurrenceKey`. */
+  resolveRecoveryObligation(originalOccurrenceKey: string): boolean;
+  /** Returns the pinned `ExactCloseIdentity` handed over before waiting for `originalOccurrenceKey`. */
+  pendingCloseIdentity(originalOccurrenceKey: string): ExactCloseIdentity | null;
+}
+
+export interface CreateTargetPublicationBarrierOptions {
+  readonly owner?: string;
+  readonly revokeConnectionCommands?: (connectionId: string) => number;
+  readonly maxDiagnostics?: number;
+}
+
+interface ActivePublicationEntry {
+  readonly targetId: string;
+  readonly originalOccurrenceKey: string;
+  stage: Exclude<TargetPublicationStage, 'published' | 'lost'>;
+  readonly waiters: Set<(result: TargetPublicationWaitResult) => void>;
+}
+
+/**
+ * Implements the single per-target publication barrier & synchronous session revocation owner (W7, D1-W7, A1, B12).
+ *
+ * - Dependent callers (`awaitPublished`) wait only within their own absolute monotonic deadline and non-suppressible `AbortSignal`.
+ * - Waiter timeout or abort exits immediately without cancelling the underlying publication or blocking later publications.
+ * - Independent reads never call `awaitPublished` and proceed directly against the bounded off-Main WAL snapshot pool.
+ * - A lost transition calls `markPublicationLost`, records an original-key recovery obligation, and clears the barrier slot.
+ * - `revokeSessionSynchronously` immediately marks `connectionId` revoked in Main and invokes C1's `revokeConnectionCommands`.
+ */
+export function createTargetPublicationBarrier(
+  options: CreateTargetPublicationBarrierOptions = {}
+): TargetPublicationBarrierController {
+  const ownerName = options.owner ?? 'nanohost-transport-owner';
+  const maxDiagnostics = options.maxDiagnostics ?? 256;
+  let connectionRevoker = options.revokeConnectionCommands;
+
+  const activeByTarget = new Map<string, ActivePublicationEntry>();
+  const lastPublishedGenerationByTarget = new Map<string, number>();
+  const activeConnectionByTarget = new Map<string, HostTenureBinding>();
+  const revokedConnections = new Set<string>();
+  const pendingCloseByOccurrence = new Map<string, ExactCloseIdentity>();
+  const obligationsByOccurrence = new Map<string, TargetPublicationRecoveryObligation>();
+  const diagnosticBuffer: TargetPublicationDiagnostic[] = [];
+  const diagnosticListeners = new Set<(diagnostic: TargetPublicationDiagnostic) => void>();
+
+  const recordDiagnostic = (diagnostic: TargetPublicationDiagnostic): void => {
+    diagnosticBuffer.push(diagnostic);
+    if (diagnosticBuffer.length > maxDiagnostics) {
+      diagnosticBuffer.shift();
+    }
+    for (const listener of [...diagnosticListeners]) {
+      try {
+        listener(diagnostic);
+      } catch {
+        // Diagnostics never break transport publication.
+      }
+    }
+  };
+
+  const settleWaiters = (
+    entry: ActivePublicationEntry,
+    result: TargetPublicationWaitResult
+  ): void => {
+    const callbacks = [...entry.waiters];
+    entry.waiters.clear();
+    for (const notify of callbacks) {
+      notify(result);
+    }
+  };
+
+  return {
+    beginPublication(targetId, originalOccurrenceKey, stage): TargetPublicationToken {
+      const existing = activeByTarget.get(targetId);
+      if (existing && existing.originalOccurrenceKey === originalOccurrenceKey) {
+        existing.stage = stage;
+      } else {
+        if (existing) {
+          // A predecessor occurrence was superseded without explicit completion: record it lost and wake its waiters cleanly.
+          obligationsByOccurrence.set(existing.originalOccurrenceKey, {
+            targetId,
+            originalOccurrenceKey: existing.originalOccurrenceKey,
+            stage: existing.stage,
+            reason: 'superseded_before_publication',
+            recordedAtMs: nowMonotonicMs(),
+          });
+          settleWaiters(existing, {
+            state: 'recovery-required',
+            originalOccurrenceKey: existing.originalOccurrenceKey,
+            reason: 'superseded_before_publication',
+          });
+        }
+        activeByTarget.set(targetId, {
+          targetId,
+          originalOccurrenceKey,
+          stage,
+          waiters: new Set(),
+        });
+      }
+      recordDiagnostic({
+        owner: ownerName,
+        originalKey: originalOccurrenceKey,
+        stage,
+        firstFailedCheck: null,
+        waitReason: null,
+        posted: false,
+      });
+      return Object.freeze({ targetId, originalOccurrenceKey, stage });
+    },
+
+    completePublication(token, publishedGeneration): void {
+      const entry = activeByTarget.get(token.targetId);
+      if (!entry || entry.originalOccurrenceKey !== token.originalOccurrenceKey) {
+        recordDiagnostic({
+          owner: ownerName,
+          originalKey: token.originalOccurrenceKey,
+          stage: 'published',
+          firstFailedCheck: 'stale_publication_token',
+          waitReason: null,
+          posted: true,
+        });
+        return;
+      }
+      activeByTarget.delete(token.targetId);
+      pendingCloseByOccurrence.delete(token.originalOccurrenceKey);
+      obligationsByOccurrence.delete(token.originalOccurrenceKey);
+      lastPublishedGenerationByTarget.set(token.targetId, publishedGeneration);
+      recordDiagnostic({
+        owner: ownerName,
+        originalKey: token.originalOccurrenceKey,
+        stage: 'published',
+        firstFailedCheck: null,
+        waitReason: null,
+        posted: true,
+      });
+      settleWaiters(entry, { state: 'published', publishedGeneration });
+    },
+
+    markPublicationLost(token, reason): void {
+      const entry = activeByTarget.get(token.targetId);
+      const isMatchingActive = entry?.originalOccurrenceKey === token.originalOccurrenceKey;
+      if (isMatchingActive && entry) {
+        activeByTarget.delete(token.targetId);
+      }
+      obligationsByOccurrence.set(token.originalOccurrenceKey, {
+        targetId: token.targetId,
+        originalOccurrenceKey: token.originalOccurrenceKey,
+        stage: 'lost',
+        reason,
+        recordedAtMs: nowMonotonicMs(),
+      });
+      recordDiagnostic({
+        owner: ownerName,
+        originalKey: token.originalOccurrenceKey,
+        stage: 'lost',
+        firstFailedCheck: reason,
+        waitReason: reason,
+        posted: true,
+      });
+      if (isMatchingActive && entry) {
+        settleWaiters(entry, {
+          state: 'recovery-required',
+          originalOccurrenceKey: token.originalOccurrenceKey,
+          reason,
+        });
+      }
+    },
+
+    awaitPublished(targetId, deadline, signal): Promise<TargetPublicationWaitResult> {
+      const entry = activeByTarget.get(targetId);
+      if (!entry) {
+        return Promise.resolve({
+          state: 'published',
+          publishedGeneration: lastPublishedGenerationByTarget.get(targetId) ?? 0,
+        });
+      }
+      if (signal?.aborted) {
+        recordDiagnostic({
+          owner: ownerName,
+          originalKey: entry.originalOccurrenceKey,
+          stage: entry.stage,
+          firstFailedCheck: 'caller_aborted_before_wait',
+          waitReason: `waiting_on_${entry.stage}`,
+          posted: false,
+        });
+        return Promise.resolve({
+          state: 'caller-aborted',
+          waitReason: `waiting_on_${entry.stage}`,
+        });
+      }
+      const remaining = remainingTimeMs(deadline);
+      if (remaining <= 0) {
+        recordDiagnostic({
+          owner: ownerName,
+          originalKey: entry.originalOccurrenceKey,
+          stage: entry.stage,
+          firstFailedCheck: 'caller_deadline_expired_before_wait',
+          waitReason: `waiting_on_${entry.stage}`,
+          posted: false,
+        });
+        return Promise.resolve({
+          state: 'caller-expired',
+          waitReason: `waiting_on_${entry.stage}`,
+        });
+      }
+      return new Promise<TargetPublicationWaitResult>((resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let abortDisp: Disposable | undefined;
+
+        const finish = (result: TargetPublicationWaitResult): void => {
+          if (settled) return;
+          settled = true;
+          entry.waiters.delete(onPublication);
+          if (timer !== undefined) clearTimeout(timer);
+          if (abortDisp) abortDisp[Symbol.dispose]();
+          resolve(result);
+        };
+
+        const onPublication = (result: TargetPublicationWaitResult): void => {
+          finish(result);
+        };
+
+        entry.waiters.add(onPublication);
+
+        timer = setTimeout(
+          () => {
+            recordDiagnostic({
+              owner: ownerName,
+              originalKey: entry.originalOccurrenceKey,
+              stage: entry.stage,
+              firstFailedCheck: 'caller_deadline_expired',
+              waitReason: `waiting_on_${entry.stage}`,
+              posted: false,
+            });
+            finish({ state: 'caller-expired', waitReason: `waiting_on_${entry.stage}` });
+          },
+          Math.max(1, Math.ceil(remaining))
+        );
+        timer.unref?.();
+
+        if (signal) {
+          // Non-suppressible abort subscription with post-registration check (W4/W7).
+          abortDisp = addAbortListener(signal, () => {
+            recordDiagnostic({
+              owner: ownerName,
+              originalKey: entry.originalOccurrenceKey,
+              stage: entry.stage,
+              firstFailedCheck: 'caller_aborted',
+              waitReason: `waiting_on_${entry.stage}`,
+              posted: false,
+            });
+            finish({ state: 'caller-aborted', waitReason: `waiting_on_${entry.stage}` });
+          });
+          if (signal.aborted) {
+            recordDiagnostic({
+              owner: ownerName,
+              originalKey: entry.originalOccurrenceKey,
+              stage: entry.stage,
+              firstFailedCheck: 'caller_aborted_post_register',
+              waitReason: `waiting_on_${entry.stage}`,
+              posted: false,
+            });
+            finish({ state: 'caller-aborted', waitReason: `waiting_on_${entry.stage}` });
+          }
+        }
+      });
+    },
+
+    revokeSessionSynchronously(binding, closeIdentity): void {
+      revokedConnections.add(binding.connectionId);
+      const current = activeConnectionByTarget.get(binding.targetId);
+      if (current && current.connectionId === binding.connectionId) {
+        activeConnectionByTarget.delete(binding.targetId);
+      } else {
+        for (const [targetId, active] of activeConnectionByTarget.entries()) {
+          if (active.connectionId === binding.connectionId) {
+            activeConnectionByTarget.delete(targetId);
+          }
+        }
+      }
+      pendingCloseByOccurrence.set(closeIdentity.originalOccurrenceKey, closeIdentity);
+      connectionRevoker?.(binding.connectionId);
+      recordDiagnostic({
+        owner: ownerName,
+        originalKey: closeIdentity.originalOccurrenceKey,
+        stage: 'closing',
+        firstFailedCheck: `session_revoked:${closeIdentity.entry}:gen=${closeIdentity.closedGeneration}`,
+        waitReason: null,
+        posted: false,
+      });
+    },
+
+    isOriginalConnectionCurrent(expected): boolean {
+      if (revokedConnections.has(expected.connectionId)) return false;
+      const current = activeConnectionByTarget.get(expected.targetId);
+      if (!current) return true;
+      return (
+        current.connectionId === expected.connectionId &&
+        current.connectionGeneration === expected.connectionGeneration &&
+        current.physicalEpoch === expected.physicalEpoch &&
+        current.deploymentId === expected.deploymentId &&
+        current.identityId === expected.identityId &&
+        current.receiptStoreId === expected.receiptStoreId
+      );
+    },
+
+    registerActiveConnection(binding): void {
+      revokedConnections.delete(binding.connectionId);
+      activeConnectionByTarget.set(binding.targetId, binding);
+    },
+
+    bindConnectionCommandRevoker(revoker): void {
+      connectionRevoker = revoker;
+    },
+
+    activeStage(targetId): TargetPublicationStage | null {
+      return activeByTarget.get(targetId)?.stage ?? null;
+    },
+
+    isOwnerTokenActive(token): boolean {
+      const entry = activeByTarget.get(token.targetId);
+      return entry !== undefined && entry.originalOccurrenceKey === token.originalOccurrenceKey;
+    },
+
+    recordDiagnostic,
+
+    onDiagnostic(listener): () => void {
+      diagnosticListeners.add(listener);
+      return () => {
+        diagnosticListeners.delete(listener);
+      };
+    },
+
+    diagnostics(): readonly TargetPublicationDiagnostic[] {
+      return [...diagnosticBuffer];
+    },
+
+    recoveryObligations(targetId): readonly TargetPublicationRecoveryObligation[] {
+      const all = [...obligationsByOccurrence.values()];
+      return targetId ? all.filter((item) => item.targetId === targetId) : all;
+    },
+
+    resolveRecoveryObligation(originalOccurrenceKey): boolean {
+      return obligationsByOccurrence.delete(originalOccurrenceKey);
+    },
+
+    pendingCloseIdentity(originalOccurrenceKey): ExactCloseIdentity | null {
+      return pendingCloseByOccurrence.get(originalOccurrenceKey) ?? null;
+    },
+  };
+}
+
+/**
+ * Returns the C1-implemented `CoreWriteClientPort` when merged onto `getControlStoreWorkerClient()`,
+ * or `null` while running isolated on pre-merge base `de66b5848` (A1).
+ */
+export function resolveCoreWriteClientPort(): CoreWriteClientPort | null {
+  const candidate = getControlStoreWorkerClient() as unknown as Partial<CoreWriteClientPort>;
+  if (
+    typeof candidate.submitWrite === 'function' &&
+    typeof candidate.submitBarrier === 'function' &&
+    typeof candidate.bindAdmittedNanoHostOwnerV2 === 'function' &&
+    typeof candidate.revokeConnectionCommands === 'function' &&
+    candidate.reader !== undefined &&
+    candidate.reconciler !== undefined
+  ) {
+    return candidate as CoreWriteClientPort;
+  }
+  return null;
+}
 
 export interface NanoHostReleaseRefusal {
   record(
@@ -63,6 +491,10 @@ export type { RetirementInspectionIntent };
 
 /** The private A2 binding keeps all transport reads on its acknowledged NanoHost generation. */
 export interface AdmittedNanoHostTransportStorage {
+  /** Next-generation C0 R3/C1 owner binding injected with C3's shared `TargetPublicationBarrier` (A1, W6, W7). */
+  readonly v2?: AdmittedNanoHostOwnerV2 | undefined;
+  /** Shared per-target publication barrier owned by C3 (`createTargetPublicationBarrier`) (W7, D1-W7). */
+  readonly publicationBarrier?: TargetPublicationBarrierController | undefined;
   readonly owner: {
     /** Opening-bound Core receipt entry for the authenticated transport. */
     readonly receiveEffectResult?: ReceiveNanoHostEffectResult | undefined;
@@ -75,9 +507,11 @@ export interface AdmittedNanoHostTransportStorage {
       readonly target: NanoHostRuntimeTargetRecord;
       closeDisconnected(authoritativeGeneration: number | null): Promise<void>;
     }>;
+    // CORE-WRITE-DELETE-AT-MERGE: superseded by `v2.readNanoHostSnapshot` (W6, A1)
     read<Value>(query: (sqlite: Database.Database) => Value): StorageResult<'nanohost', Value>;
     /** Reads the original incarnation's durable ingress decision through the admitted owner. */
     readIngressSealed(incarnationId: string): StorageResult<'nanohost', boolean>;
+    // CORE-WRITE-DELETE-AT-MERGE: superseded by `TargetPublicationBarrier.awaitPublished` + `BoundedSnapshotReader` (W2, W6, W7)
     afterWorkerControlAcknowledgement?<Value>(
       read: () => Value | Promise<Value>,
       signal?: AbortSignal
@@ -106,12 +540,14 @@ export class NanoHostAcknowledgementUnavailable extends Error {
   }
 }
 
+// CORE-WRITE-DELETE-AT-MERGE: legacy helper replaced by `TargetPublicationBarrier.awaitPublished` + `BoundedSnapshotReader` (W2, W6, W7)
 /** Reuses the serving owner's bounded wait without changing synchronous fixture reads. */
 export function afterAdmittedNanoHostAcknowledgement<Value>(
   storage: AdmittedNanoHostTransportStorage | undefined,
   read: () => Value,
   signal?: AbortSignal
 ): Value | Promise<Value> {
+  if (storage?.v2) return read();
   const owner = storage?.owner;
   if (!owner?.afterWorkerControlAcknowledgement) return read();
   return owner.afterWorkerControlAcknowledgement(read, signal).catch((error: unknown) => {
@@ -121,12 +557,37 @@ export function afterAdmittedNanoHostAcknowledgement<Value>(
   });
 }
 
+function publicationStageForTransition(
+  input: ControlRuntimeTargetInput
+): Exclude<TargetPublicationStage, 'published' | 'lost'> {
+  switch (input.kind) {
+    case 'allocate':
+      return 'allocating';
+    case 'ready':
+      return 'ready-committing';
+    case 'close':
+      return 'closing';
+    default:
+      return 'recovery-closing';
+  }
+}
+
 /** Captures a distinct authenticated transport occurrence before submitting its original tuple. */
 export async function transitionAdmittedNanoHostRuntimeTarget(
-  { owner, kernel }: AdmittedNanoHostTransportStorage,
-  input: ControlRuntimeTargetInput
+  { owner, kernel, publicationBarrier }: AdmittedNanoHostTransportStorage,
+  input: ControlRuntimeTargetInput,
+  options?: {
+    readonly occurrenceId?: string;
+    readonly closeIdentity?: ExactCloseIdentity;
+  }
 ): Promise<StorageResult<'nanohost' | 'control-kernel', ControlRuntimeTargetResult>> {
-  const occurrenceId = randomUUID();
+  const occurrenceId = options?.occurrenceId ?? randomUUID();
+  const stage = publicationStageForTransition(input);
+  const targetId = 'targetId' in input ? input.targetId : undefined;
+  const token =
+    targetId && publicationBarrier
+      ? publicationBarrier.beginPublication(targetId, occurrenceId, stage)
+      : undefined;
   const submit = async () => {
     const original = owner.read((sqlite) =>
       prepareNanoHostRuntimeTargetTransition(sqlite, input, occurrenceId)
@@ -137,8 +598,24 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
     return original;
   };
   try {
-    return await (owner.afterWorkerControlAcknowledgement?.(submit) ?? submit());
+    const result = await submit();
+    if (token && publicationBarrier) {
+      if (result.state === 'ready') {
+        const publishedGeneration =
+          result.value?.connectionGeneration ?? options?.closeIdentity?.closedGeneration ?? 0;
+        publicationBarrier.completePublication(token, publishedGeneration);
+      } else {
+        publicationBarrier.markPublicationLost(token, `transition_unavailable:${result.reason}`);
+      }
+    }
+    return result;
   } catch (error) {
+    if (token && publicationBarrier) {
+      publicationBarrier.markPublicationLost(
+        token,
+        error instanceof Error ? error.message : 'transition_failed'
+      );
+    }
     if (error instanceof ControlStoreWorkerError && input.kind !== 'close') {
       if (
         error.commit === 'not-committed' &&

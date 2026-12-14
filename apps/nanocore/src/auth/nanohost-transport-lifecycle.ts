@@ -1,12 +1,16 @@
 /** Composes original native credential tuples with separately owned file/process/readiness effects. */
+import { randomUUID } from 'node:crypto';
 import {
   type HostsPort,
   recordNanoHostRuntimeTargetConnectionClose,
 } from '../runtime/nanohost-runtime-target.js';
+import type { ExactCloseIdentity } from '../storage/core-write-publication.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import type { CoreDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
   type AdmittedNanoHostTransportStorage,
+  NanoHostClassifiedWriteError,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
 import type { Actor } from './identity.js';
@@ -71,6 +75,9 @@ export interface FenceNanoHostTransportOnTokenUnusableResult {
 
 type NanoHostFencingStorage = CoreDb | AdmittedNanoHostTransportStorage;
 
+const FENCING_READ_TIMEOUT_MS = 10_000;
+const FENCING_CLOSE_TIMEOUT_MS = 10_000;
+
 function readFencingStorage<Value>(
   storage: NanoHostFencingStorage,
   read: (owner: { readonly sqlite: CoreDb['sqlite'] }) => Value
@@ -82,16 +89,26 @@ function readFencingStorage<Value>(
   return result.value;
 }
 
-/** Fences process authority before attempting the exact durable readiness close. */
-export async function fenceNanoHostTransportAuthority(
+async function readFencingTarget(
   storage: NanoHostFencingStorage,
-  authority: NanoHostTransportSessionAuthority,
-  identityId: string,
-  observedAt: string
-): Promise<void> {
-  // Process authority must stop even when reading or updating its durable readiness witness fails.
-  authority.fenceAuthoritative(identityId);
-  const target = readFencingStorage(
+  identityId: string
+): Promise<{ readonly connectionGeneration: number; readonly targetId: string } | undefined> {
+  if ('owner' in storage && storage.v2) {
+    const observed = await storage.v2.readNanoHostSnapshot(
+      'nanohost.runtime-target',
+      { targetId: identityId },
+      deadlineFromTimeoutMs(FENCING_READ_TIMEOUT_MS)
+    );
+    if (observed.state === 'proved-absent') return undefined;
+    if (observed.state !== 'value') throw new Error('NanoHost transport storage is unavailable.');
+    return observed.value && observed.value.identityId === identityId
+      ? {
+          targetId: observed.value.targetId,
+          connectionGeneration: observed.value.connectionGeneration,
+        }
+      : undefined;
+  }
+  return readFencingStorage(
     storage,
     ({ sqlite }) =>
       sqlite
@@ -103,6 +120,35 @@ export async function fenceNanoHostTransportAuthority(
         | { readonly connectionGeneration: number; readonly targetId: string }
         | undefined
   );
+}
+
+async function readFencingToken(
+  storage: NanoHostFencingStorage,
+  tokenId: string
+): Promise<NanoHostTransportTokenRecord | null> {
+  if ('owner' in storage && storage.v2) {
+    const observed = await storage.v2.readNanoHostSnapshot(
+      'nanohost.transport-token',
+      { mode: 'by-id', tokenId },
+      deadlineFromTimeoutMs(FENCING_READ_TIMEOUT_MS)
+    );
+    if (observed.state === 'proved-absent') return null;
+    if (observed.state !== 'value') throw new Error('NanoHost transport storage is unavailable.');
+    return observed.value;
+  }
+  return readFencingStorage(storage, (owner) => getNanoHostTransportTokenRecord(owner, tokenId));
+}
+
+/** Fences process authority before attempting the exact durable readiness close. */
+export async function fenceNanoHostTransportAuthority(
+  storage: NanoHostFencingStorage,
+  authority: NanoHostTransportSessionAuthority,
+  identityId: string,
+  observedAt: string
+): Promise<void> {
+  // Process authority must stop even when reading or updating its durable readiness witness fails.
+  authority.fenceAuthoritative(identityId);
+  const target = await readFencingTarget(storage, identityId);
   if (!target) return;
   const close = {
     authoritativeGeneration: null,
@@ -110,11 +156,32 @@ export async function fenceNanoHostTransportAuthority(
     observedAt,
     targetId: target.targetId,
   };
+  const closeIdentity: ExactCloseIdentity = {
+    originalOccurrenceKey: `session-close:fence:${target.targetId}:${target.connectionGeneration}:${randomUUID()}`,
+    closedGeneration: target.connectionGeneration,
+    observedAuthorityGeneration: null,
+    entry: 'session-close',
+  };
   if ('owner' in storage) {
-    const outcome = await transitionAdmittedNanoHostRuntimeTarget(storage, {
-      kind: 'close',
-      ...close,
-    });
+    if (storage.v2) {
+      const closed = await storage.v2.submitTargetClose({
+        targetId: target.targetId,
+        closeIdentity,
+        expectedTenure: null,
+        deadline: deadlineFromTimeoutMs(FENCING_CLOSE_TIMEOUT_MS),
+        liveControl: {},
+      });
+      if (!closed.ok) throw new NanoHostClassifiedWriteError(closed.outcome);
+      return;
+    }
+    const outcome = await transitionAdmittedNanoHostRuntimeTarget(
+      storage,
+      {
+        kind: 'close',
+        ...close,
+      },
+      { occurrenceId: closeIdentity.originalOccurrenceKey, closeIdentity }
+    );
     if (outcome.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
   } else {
     const recordClose: HostsPort = recordNanoHostRuntimeTargetConnectionClose.bind(
@@ -131,9 +198,7 @@ export async function fenceNanoHostTransportOnTokenUnusable(
   authority: NanoHostTransportSessionAuthority,
   input: FenceNanoHostTransportOnTokenUnusableInput
 ): Promise<FenceNanoHostTransportOnTokenUnusableResult> {
-  const record = readFencingStorage(storage, (owner) =>
-    getNanoHostTransportTokenRecord(owner, input.tokenId)
-  );
+  const record = await readFencingToken(storage, input.tokenId);
   if (record && evaluateNanoHostTransportTokenUsability(record, input.now).usable) {
     return { usable: true, fenced: false };
   }
@@ -161,9 +226,7 @@ export async function abortNanoHostTransportRotation(
     ...(input.now ? { now: new Date(input.now.getTime()) } : {}),
   };
   const admin = actor ? { ...actor } : undefined;
-  const predecessor = readFencingStorage(storage, (owner) =>
-    getNanoHostTransportTokenRecord(owner, snapshot.predecessorTokenId)
-  );
+  const predecessor = await readFencingToken(storage, snapshot.predecessorTokenId);
   const writer =
     admin && snapshot.administratorTransport
       ? snapshot.administratorTransport
