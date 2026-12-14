@@ -132,6 +132,7 @@ export interface HostDesiredSyncObligationHooks {
       | { readonly kind: 'failure'; readonly failureCode: 'effect_failed' };
     readonly observer: HostDesiredSyncObserver | null;
   }): { readonly commit: () => boolean; readonly acquisitionDecisionDigest: string } | null;
+  hasSchedulerExecutionAttempt?(attemptId: string): boolean;
   admitSandboxAllocation?(input: {
     readonly targetId: string;
     readonly spec: z.output<typeof HostSandboxObjectSpecSchema>;
@@ -2274,7 +2275,7 @@ export function applyNanoHostDesiredObjectsMutation(
   }
 
   if (input.kind === 'upsert') {
-    const cleanedMeta = stripUndefinedEntries(input.settlementMeta);
+    let cleanedMeta = stripUndefinedEntries(input.settlementMeta);
     const { resolvedOriginEpochId } = validateHostDesiredObjectAdmission(
       input.object,
       cleanedMeta,
@@ -2284,6 +2285,35 @@ export function applyNanoHostDesiredObjectsMutation(
         obligationHooks,
       }
     );
+    // WB4 / DB16: Core determines Sandbox allocation journal duty from `scheduler_execution_attempts`,
+    // never trusting a caller flag (`commitAllocationDecision`) to omit the obligation.
+    if (
+      input.object.kind === 'sandbox' &&
+      input.object.want === 'run' &&
+      !cleanedMeta?.originalExecutionRef &&
+      obligationHooks?.admitSandboxAllocation
+    ) {
+      const parsedSpec = HostSandboxObjectSpecSchema.safeParse(input.object.spec);
+      if (
+        parsedSpec.success &&
+        obligationHooks.hasSchedulerExecutionAttempt?.(parsedSpec.data.attemptId) === true
+      ) {
+        const admitted = obligationHooks.admitSandboxAllocation({
+          targetId: input.targetId,
+          spec: parsedSpec.data,
+          observedAt: input.observedAt,
+        });
+        cleanedMeta = {
+          ...(cleanedMeta ?? {}),
+          originalExecutionRef: {
+            executionId: admitted.executionId,
+            stepId: admitted.stepId,
+          },
+          attemptId: parsedSpec.data.attemptId,
+          createRequestId: parsedSpec.data.createRequestId,
+        };
+      }
+    }
     const existing = orm
       .select()
       .from(hostDesiredObjects)

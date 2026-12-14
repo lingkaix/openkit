@@ -492,7 +492,10 @@ export function resolveTargetPublicationBarrier(
 ): TargetPublicationBarrierController | undefined {
   if (!storageOrOwner) return undefined;
   if ('owner' in storageOrOwner) {
-    const explicit = storageOrOwner.publicationBarrier;
+    const v2Barrier = storageOrOwner.v2?.publicationBarrier as
+      | TargetPublicationBarrierController
+      | undefined;
+    const explicit = storageOrOwner.publicationBarrier ?? v2Barrier;
     if (explicit) {
       defaultBarriersByOwner.set(storageOrOwner.owner, explicit);
       return explicit;

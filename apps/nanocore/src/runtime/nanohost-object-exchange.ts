@@ -738,28 +738,29 @@ export function createNanoHostObjectExchange(
   }
 
   function cacheCommittedRecord(record: StoredNanoHostDesiredObject): void {
-    let byId = committedRecordsByTarget.get(record.targetId);
+    const frozenRecord = freezePlainEntryValue(record);
+    let byId = committedRecordsByTarget.get(frozenRecord.targetId);
     if (!byId) {
       byId = new Map();
-      committedRecordsByTarget.set(record.targetId, byId);
+      committedRecordsByTarget.set(frozenRecord.targetId, byId);
     }
-    byId.set(record.objectId, record);
-    const prevRev = committedRevisionByTarget.get(record.targetId) ?? 0;
-    if (record.desiredRevision > prevRev) {
-      committedRevisionByTarget.set(record.targetId, record.desiredRevision);
+    byId.set(frozenRecord.objectId, frozenRecord);
+    const prevRev = committedRevisionByTarget.get(frozenRecord.targetId) ?? 0;
+    if (frozenRecord.desiredRevision > prevRev) {
+      committedRevisionByTarget.set(frozenRecord.targetId, frozenRecord.desiredRevision);
     }
-    const existingSet = committedObjectsByTarget.get(record.targetId);
+    const existingSet = committedObjectsByTarget.get(frozenRecord.targetId);
     if (existingSet) {
-      const nextSet = existingSet.filter((obj) => obj.id !== record.objectId);
-      if (record.forgottenAt === null) {
+      const nextSet = existingSet.filter((obj) => obj.id !== frozenRecord.objectId);
+      if (frozenRecord.forgottenAt === null) {
         nextSet.push({
-          id: record.objectId,
-          kind: record.kind,
-          want: record.want,
-          spec: record.spec,
+          id: frozenRecord.objectId,
+          kind: frozenRecord.kind,
+          want: frozenRecord.want,
+          spec: frozenRecord.spec,
         } as HostDesiredObject);
       }
-      committedObjectsByTarget.set(record.targetId, nextSet);
+      committedObjectsByTarget.set(frozenRecord.targetId, nextSet);
     }
   }
 
@@ -775,7 +776,7 @@ export function createNanoHostObjectExchange(
       committedRecordsByTarget.set(targetId, byId);
     }
     for (const record of records) {
-      byId.set(record.objectId, record);
+      byId.set(record.objectId, freezePlainEntryValue(record));
     }
     committedRevisionByTarget.set(targetId, revision);
     committedObjectsByTarget.set(targetId, objects);
@@ -785,17 +786,17 @@ export function createNanoHostObjectExchange(
     switch (result.kind) {
       case 'upsert':
       case 'admit-sandbox-allocation':
-        cacheCommittedRecord(result.record);
+        notifyWaiters(result.record.targetId, result.record);
         committedRevisionByTarget.set(result.record.targetId, result.revision);
         break;
       case 'advance-want':
         if (result.record) {
-          cacheCommittedRecord(result.record);
+          notifyWaiters(result.record.targetId, result.record);
           committedRevisionByTarget.set(result.record.targetId, result.revision);
         }
         break;
       case 'complete-handoff':
-        cacheCommittedRecord(result.record);
+        notifyWaiters(result.record.targetId, result.record);
         committedRevisionByTarget.set(result.record.targetId, result.revision);
         if (result.objects) {
           committedObjectsByTarget.set(result.record.targetId, result.objects);
@@ -1200,7 +1201,8 @@ export function createNanoHostObjectExchange(
     targetId: string,
     objectId: string
   ): StoredNanoHostDesiredObject | null {
-    return committedRecordsByTarget.get(targetId)?.get(objectId) ?? null;
+    const cached = committedRecordsByTarget.get(targetId)?.get(objectId) ?? null;
+    return cached ? structuredClone(cached) : null;
   }
 
   async function readDesiredObjectAsync(
@@ -1224,7 +1226,7 @@ export function createNanoHostObjectExchange(
       if (observed.state === 'proved-absent') return null;
       if (observed.state === 'value') {
         if (observed.value) cacheCommittedRecord(observed.value);
-        return observed.value;
+        return observed.value ? structuredClone(observed.value) : null;
       }
       throw new NanoHostObjectExchangeError(
         503,
@@ -1483,12 +1485,17 @@ export function createNanoHostObjectExchange(
     targetId: string,
     objectId: string,
     predicate: (status: HostObjectStatus, record: StoredNanoHostDesiredObject) => boolean,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onTerminalRecord?: (record: StoredNanoHostDesiredObject) => Error | null
   ): Promise<HostObjectStatus> {
     const cached = readDesiredObject(targetId, objectId);
     const cachedStatus = committedStatusOf(cached);
     if (cached && cachedStatus && predicate(cachedStatus, cached)) {
       return cachedStatus;
+    }
+    if (cached && onTerminalRecord) {
+      const terminalErr = onTerminalRecord(cached);
+      if (terminalErr) throw terminalErr;
     }
     if (signal?.aborted) {
       throw signal.reason instanceof Error
@@ -1516,7 +1523,15 @@ export function createNanoHostObjectExchange(
         const observed = committedStatusOf(record);
         if (observed && predicate(observed, record)) {
           cleanup();
-          resolve(observed);
+          resolve(structuredClone(observed));
+          return;
+        }
+        if (onTerminalRecord) {
+          const terminalErr = onTerminalRecord(record);
+          if (terminalErr) {
+            cleanup();
+            reject(terminalErr);
+          }
         }
       };
       const onAbort = () => {
@@ -2604,7 +2619,19 @@ export function createNanoHostObjectExchange(
         }
         return observed.phase === 'unknown' || observed.phase === 'absent';
       },
-      request.signal
+      request.signal,
+      (record) => {
+        // WB6 / DB08: Committed mark-zero cancellation (`want === 'forget' && settledAt !== null`
+        // with no Host status) wakes durable waiters immediately without waiting for a Host report.
+        if (record.want === 'forget' && record.settledAt !== null && record.lastStatus === null) {
+          return new NanoHostObjectExchangeError(
+            409,
+            'nanohost_object_absent',
+            `NanoHost image object ${request.objectId} was cancelled before Host contact.`
+          );
+        }
+        return null;
+      }
     );
     if (status.phase === 'succeeded') {
       return { ...status.result };
@@ -2795,7 +2822,8 @@ export function createNanoHostObjectExchange(
   }
 
   async function withdrawSandboxObject(
-    rawRequest: HostSandboxWithdrawRequest
+    rawRequest: HostSandboxWithdrawRequest,
+    preFrozenEntry?: ReturnType<typeof freezeExchangeEntry>
   ): Promise<{ readonly targetId: string; readonly objectId: string; readonly revision: number }> {
     rawRequest = freezeEntry(rawRequest);
     // B-P3 / D06: Synchronously freeze ALL plain withdrawal inputs and original connection tenure
@@ -2819,7 +2847,8 @@ export function createNanoHostObjectExchange(
     });
     const authorize = rawRequest.authorize;
     const signal = rawRequest.signal;
-    const entry = freezeExchangeEntry({ explicitTargetId: frozen.targetId, signal });
+    const entry =
+      preFrozenEntry ?? freezeExchangeEntry({ explicitTargetId: frozen.targetId, signal });
     const targetId = entry.targetId;
     const opLabel = frozen.operationLabel;
     const opId = frozen.deleteRequestId ?? frozen.incarnationId;
@@ -3076,6 +3105,7 @@ export function createNanoHostObjectExchange(
       ...(request.deleteObligationRegistered ? { deleteObligationRegistered: true } : {}),
       operationLabel: 'bridge.close',
       authorize: request.authorize,
+      signal: request.signal,
     });
     const status = await waitForObjectStatus(
       withdrawn.targetId,
@@ -3113,10 +3143,14 @@ export function createNanoHostObjectExchange(
     });
     const authorize = rawRequest.authorize;
     const signal = rawRequest.signal;
+    // WB4 / DB23: Freeze original Ready tenure synchronously BEFORE awaiting retained-proof snapshot read
+    // so a delayed stop never adopts a successor Ready connection.
+    const entry = freezeExchangeEntry({ signal });
+    const stopOpLabel = frozen.operationLabel ?? 'sandbox.stop';
     // S6 (B16 / D27): Evaluate late live Delete against already-retained exact_stop proof using
     // the ONE shared coverage predicate without Host contact or want regression.
     // An idle Delete (`idleDeleteReceiptRequired === true`) MUST NOT bypass occurrence verification.
-    const existingTargetId = resolveTargetId();
+    const existingTargetId = entry.targetId;
     const existing =
       existingTargetId && !frozen.idleDeleteReceiptRequired
         ? await readDesiredObjectAsync(existingTargetId, frozen.incarnationId, signal)
@@ -3143,17 +3177,21 @@ export function createNanoHostObjectExchange(
         frozen.sandboxId
       );
     }
-    const withdrawn = await withdrawSandboxObject({
-      incarnationId: frozen.incarnationId,
-      sandboxId: frozen.sandboxId,
-      originPhysicalEpoch: frozen.originPhysicalEpoch,
-      stopMode: 'live',
-      ...(frozen.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true as const } : {}),
-      deleteRequestId: frozen.deleteRequestId,
-      operationLabel: frozen.operationLabel,
-      authorize,
-      signal,
-    });
+    assertFrozenEntryActive(entry, stopOpLabel, frozen.deleteRequestId);
+    const withdrawn = await withdrawSandboxObject(
+      {
+        incarnationId: frozen.incarnationId,
+        sandboxId: frozen.sandboxId,
+        originPhysicalEpoch: frozen.originPhysicalEpoch,
+        stopMode: 'live',
+        ...(frozen.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true as const } : {}),
+        deleteRequestId: frozen.deleteRequestId,
+        operationLabel: frozen.operationLabel,
+        authorize,
+        signal,
+      },
+      entry
+    );
     const status = await waitForObjectStatus(
       withdrawn.targetId,
       withdrawn.objectId,

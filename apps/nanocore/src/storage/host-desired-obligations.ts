@@ -626,6 +626,14 @@ export function createCoreHostObligationHooks(
         },
       };
     },
+    hasSchedulerExecutionAttempt(attemptId) {
+      try {
+        requireSchedulerExecutionAttempt(db, attemptId);
+        return true;
+      } catch {
+        return false;
+      }
+    },
     admitSandboxAllocation({ targetId, spec, observedAt }) {
       let attempt: ReturnType<typeof requireSchedulerExecutionAttempt>;
       try {
