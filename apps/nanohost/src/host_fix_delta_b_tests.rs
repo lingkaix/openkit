@@ -3,22 +3,23 @@
 #[cfg(target_os = "linux")]
 mod transfers {
     use crate::exec_core::{ExecCtx, ExecutorOutcome, AttemptResidue, test_points as points};
-    use crate::object_contract::FailureResidue;
+    use crate::contract::FailureResidue;
     use crate::host_u3_cases_a_tests::run_in_child;
     use crate::host_u3_cases_b_tests::{self as boundary, start_import};
-    use crate::file_transfer::{FileStage, OpenShellTransferClient, TransferImportFetcher, TransferImportWorkerDeps, run_transfer_import_attempt};
-    use crate::nanocore_session::RawImportEntry;
-    use crate::sandbox_bridge::ImportEntry;
+    use crate::exec_core::FileStage;
+use crate::workers::{OpenShellTransferClient, TransferImportFetcher, TransferImportWorkerDeps, run_transfer_import_attempt};
+    use crate::session::RawImportEntry;
+    use crate::exec_core::ImportEntry;
     use serde_json::{Value, json};
     use std::{fs, io::Write, path::Path, pin::Pin, sync::Arc};
     use sha2::{Sha256,Digest};
     use crate::exec_core::{AttemptWorkResult, SpawnOutcome};
     use crate::create_receipt_witness_tests as f;
-    use crate::epoch_coordinator::EpochCoordinator;
+    use crate::epoch_runtime::EpochCoordinator;
     use crate::exec_core::Clock;
     use crate::exec_core::{GuardedReceiptAdmission, ReceiptKey};
     use crate::release_recut_tests::Dispatch;
-    use crate::object_contract::{HostDesiredObject, HostObjectKind, HostObjectWant};
+    use crate::contract::{HostDesiredObject, HostObjectKind, HostObjectWant};
     use crate::session_test_peer::FixtureRoot;
     use std::time::{Duration, Instant};
     use tokio::time::timeout;
@@ -113,7 +114,7 @@ mod transfers {
     fn sync_workers_use_one_delivery_entry() {
         // Ruling 8 is structural. Check the active calls AND their separate admission and settlement.
         let gate = include_str!("exec_core/guarded_mutation.rs");
-        let calls = [include_str!("image_acquisition.rs"), include_str!("persistent_volume.rs")]
+        let calls = [include_str!("workers/image_acquisition.rs"), include_str!("durable_store/persistent_volume.rs")]
             .iter().map(|s| s.matches("GuardedMutation::guarded::<").count()).sum::<usize>();
         let separate = gate.split_once("fn guarded<").and_then(|(_, s)| s.split_once("fn guarded_async<"))
             .is_some_and(|(body, _)| body.contains(".write_admitted_if_permitted(")
@@ -171,10 +172,10 @@ mod transfers {
         tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1)
             .build().unwrap().block_on(async {
             let (dir, mut s) = session("release");
-            let ingress = crate::docker_ingress::DockerIngress::start(
+            let ingress = crate::epoch_runtime::DockerIngress::start(
                 &dir.0.join("gate"), &dir.0.join("unused")).unwrap();
             ingress.finish_startup().unwrap();
-            let name = crate::openshell_address::sandbox_name(ID).unwrap();
+            let name = crate::contract::sandbox_name(ID).unwrap();
             ingress.admit(&name).unwrap();
             s.sandbox_deps.docker_ingress = Some(ingress.handle());
             s.sandbox_deps.fixture_stop_cgroup_root = Some(dir.0.clone());
@@ -235,8 +236,8 @@ mod transfers {
     async fn local_staging_refusal_is_not_a_sent_import() {
         let (_dir, mut s) = session("local");
         f::resident(&mut s, "native-id".into());
-        let name = crate::openshell_address::sandbox_name(ID).unwrap();
-        let (sdk, gateway) = crate::openshell_client::tests::create_gateway_fixture_for(
+        let name = crate::contract::sandbox_name(ID).unwrap();
+        let (sdk, gateway) = crate::epoch_runtime::tests::create_gateway_fixture_for(
             "ready-collection", &name, Some((ID, &s.worker_env.physical_epoch))).await;
         let mut client = s.worker_env.client.clone();
         client.fixture_client(sdk);
@@ -246,6 +247,7 @@ mod transfers {
             }),
             fetcher: Some(Arc::new(ChangedSource)), provider_publisher:None,
              file_staging_root:s.worker_env.file_staging_root.clone(),
+            vault: crate::epoch_runtime::StandingResourceVault::new(),
         };
         let (grant, loans) = f::admit(&mut s, HostDesiredObject {
             id:"7".repeat(64), kind:HostObjectKind::Transfer, want:HostObjectWant::Run,
@@ -318,7 +320,7 @@ mod transfers {
         let dir = root("scan");
         let root = dir.0.join("receipts");
         let moved = dir.0.join("paused");
-        let context = crate::credential_slots::CredentialSelectionContext {
+        let context = crate::exec_core::CredentialSelectionContext {
             identity_id: "identity".into(), deployment_id:"deployment".into(),
         };
         let open = || ReceiptStore::open(&root, &dir.0.join("unused"), &dir.0.join("marker"),
@@ -371,7 +373,7 @@ mod transfers {
 // DOCKER_MODULE
 #[cfg(all(test, target_os = "linux"))]
 mod reservations {
-    use crate::docker_ingress::DockerIngress;
+    use crate::epoch_runtime::DockerIngress;
     use crate::exec_core::test_points;
     use crate::host_u3_cases_a_tests::{LIMIT,root,run_in_child};
     use crate::host_u3_cases_b_tests::create;

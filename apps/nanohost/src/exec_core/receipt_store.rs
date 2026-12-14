@@ -15,11 +15,87 @@ use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
-use crate::credential_slots::CredentialSelectionContext;
-use super::guarded_mutation::{
-    GuardedReceiptAdmission, GuardedReceiptSettlement, ReadbackEvidence, ReceiptKey,
-    ReceiptStoreAccess, SettledReceiptEvidence,
+use super::capabilities::CredentialSelectionContext;
+use crate::contract::{
+    PERSISTENT_VOLUME_ROOT, StorageAttachmentRequest, hex_id, is_incarnation, is_physical_epoch,
+    receipt_binding,
 };
+
+/// Host-side receipt keys — strictly scoped to `Create` and `Stop` (Delta 1 D6).
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum ReceiptKey {
+    Create {
+        request_id: String,
+        attempt_id: String,
+        sandbox_id: String,
+        storage_ref: String,
+        attachment_generation: u64,
+    },
+    Stop {
+        delete_request_id: String,
+        sandbox_id: String,
+        incarnation_id: String,
+    },
+}
+
+/// Settled evidence carried in a replayed receipt or returned by `readback(Key) -> Evidence`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SettledReceiptEvidence {
+    Create(CreateOutcome),
+    StopDeleted {
+        storage_ref: String,
+        scope_digest: String,
+        attachment_generation: u64,
+        outcome_digest: String,
+    },
+}
+
+/// Result of writing `Admitted` to the Host receipt store on the dedicated writer thread (U9).
+///
+/// Non-`Clone`: `First` carries the unique, non-`Clone` `SettlementPermit` bound to the
+/// original `ReceiptKey`.
+#[derive(Debug)]
+pub(crate) enum GuardedReceiptAdmission {
+    /// First admission recorded and synced; caller holds the unique `SettlementPermit`.
+    First(SettlementPermit),
+    /// Receipt already exists and is still pending/in-flight — NEVER treated as proved deletion.
+    PendingInFlight,
+    /// Receipt already settled with exact durable evidence.
+    Replay(SettledReceiptEvidence),
+}
+
+/// Durable readback state returned by `GuardedMutation::readback(Key) -> Evidence` (Delta 1).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ReadbackEvidence {
+    Absent,
+    PendingAdmitted,
+    Settled(SettledReceiptEvidence),
+}
+
+/// Settlement payload consumed alongside a `SettlementPermit` or `RecoveryPermit`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum GuardedReceiptSettlement {
+    CreateCreated {
+        outcome_digest: String,
+    },
+    CreatePreDispatchFailed {
+        storage_evidence: StorageEvidence,
+        outcome_digest: String,
+    },
+    StopDeleted {
+        storage_ref: String,
+        scope_digest: String,
+        attachment_generation: u64,
+        outcome_digest: String,
+    },
+}
+
+/// Test-only missing-Stop observation hook (no dependency on external test modules, U10 MG1).
+#[cfg(test)]
+pub(crate) trait ReconnectGateHook: Send + Sync {
+    fn missing_stop(&self);
+    fn successor(&self);
+}
 
 /// Unforgeable settlement right minted ONLY by the receipt writer on `First` admission (U9).
 ///
@@ -195,7 +271,7 @@ pub(crate) struct ReceiptStore {
     _lock: File,
     identity: StoreIdentity,
     #[cfg(test)]
-    pub(crate) reconnect_gate: Option<std::sync::Arc<crate::release_recut_tests::ReconnectGate>>,
+    pub(crate) reconnect_gate: Option<Arc<dyn ReconnectGateHook>>,
 }
 
 impl ReceiptStore {
@@ -207,7 +283,7 @@ impl ReceiptStore {
     ) -> io::Result<Self> {
         Self::open(
             Path::new(ROOT),
-            Path::new(crate::persistent_volume::PERSISTENT_VOLUME_ROOT),
+            Path::new(PERSISTENT_VOLUME_ROOT),
             rebuild_marker,
             context,
             epoch,
@@ -221,7 +297,7 @@ impl ReceiptStore {
         context: &CredentialSelectionContext,
         epoch: &str,
     ) -> io::Result<Self> {
-        if !crate::nanocore_session::is_physical_epoch(epoch) {
+        if !is_physical_epoch(epoch) {
             return Err(invalid());
         }
         match DirBuilder::new().mode(0o700).create(root) {
@@ -254,7 +330,7 @@ impl ReceiptStore {
                     && identity.identity_id == context.identity_id
                     && identity.deployment_id == context.deployment_id
                     && hex_id(&identity.store_instance_id)
-                    && crate::nanocore_session::is_physical_epoch(
+                    && is_physical_epoch(
                         &identity.current_physical_epoch,
                     )
                     && identity
@@ -367,11 +443,11 @@ impl ReceiptStore {
         // A conflicting tuple of current IDs can settle only as a typed no-effect refusal.
         // Non-Core identities cannot even enter the receipt store.
         for key in ["incarnationId", "sandboxId", "backendSessionId"] {
-            if !crate::openshell_address::is_incarnation(required_id(input, key)?) {
+            if !is_incarnation(required_id(input, key)?) {
                 return Err(invalid());
             }
         }
-        if let Some(binding) = crate::openshell_address::receipt_binding(input) {
+        if let Some(binding) = receipt_binding(input) {
             record.extensions.insert("hostBinding".to_owned(), binding);
         }
         match self.read_record(request_id) {
@@ -411,7 +487,7 @@ impl ReceiptStore {
             } => {
                 if !hex_id(request_id)
                     || !valid_id(attempt_id)
-                    || !crate::openshell_address::is_incarnation(sandbox_id)
+                    || !is_incarnation(sandbox_id)
                     || !valid_id(storage_ref)
                     || !(1..=9_007_199_254_740_991).contains(attachment_generation)
                     || self.identity.retired_in_current_epoch.contains(request_id)
@@ -468,7 +544,7 @@ impl ReceiptStore {
                 incarnation_id,
             } => {
                 if !hex_id(delete_request_id)
-                    || !crate::openshell_address::is_incarnation(sandbox_id)
+                    || !is_incarnation(sandbox_id)
                     || sandbox_id != incarnation_id
                     || self
                         .identity
@@ -727,9 +803,9 @@ impl ReceiptStore {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 #[cfg(test)]
                 if matches!(key, ReceiptKey::Stop { .. })
-                    && let Some(gate) = &self.reconnect_gate
+                    && let Some(hook) = &self.reconnect_gate
                 {
-                    gate.missing_stop_receipt();
+                    hook.missing_stop();
                 }
                 return Ok(ReadbackEvidence::Absent);
             }
@@ -810,7 +886,7 @@ impl ReceiptStore {
         self.check_identity()?;
         if origin_epoch != self.identity.current_physical_epoch
             || !hex_id(request_id)
-            || !crate::openshell_address::is_incarnation(sandbox_id)
+            || !is_incarnation(sandbox_id)
             || sandbox_id != incarnation_id
             || !valid_id(storage_ref)
             || !(1..=9_007_199_254_740_991).contains(&attachment_generation)
@@ -1066,7 +1142,7 @@ impl ReceiptStore {
             || next.identity_id != committed.identity_id
             || next.deployment_id != committed.deployment_id
             || next.store_instance_id != committed.store_instance_id
-            || !crate::nanocore_session::is_physical_epoch(&next.current_physical_epoch)
+            || !is_physical_epoch(&next.current_physical_epoch)
         {
             return Err(invalid());
         }
@@ -1177,9 +1253,9 @@ impl ReceiptStore {
             || (record.operation != "sandbox.create" && record.operation != "sandbox.delete")
             || record.identity_id != self.identity.identity_id
             || record.deployment_id != self.identity.deployment_id
-            || !crate::nanocore_session::is_physical_epoch(&record.origin_physical_epoch)
+            || !is_physical_epoch(&record.origin_physical_epoch)
             || !valid_id(&record.attempt_id)
-            || !crate::openshell_address::is_incarnation(&record.sandbox_id)
+            || !is_incarnation(&record.sandbox_id)
             || (record.operation == "sandbox.delete" && record.attempt_id != record.sandbox_id)
             || !valid_id(&record.storage_ref)
             || !(1..=9_007_199_254_740_991).contains(&record.attachment_generation)
@@ -1364,14 +1440,6 @@ fn canonical_json(value: &Value, output: &mut String) -> Result<(), &'static str
     Ok(())
 }
 
-/// NanoHost effect identities and digests use unprefixed lowercase SHA-256.
-pub(crate) fn hex_id(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 512
@@ -1471,7 +1539,7 @@ pub(crate) struct LiveCreateCandidate {
     pub(crate) id: String,
     pub(crate) original_request: String,
     pub(crate) attempt: String,
-    pub(crate) storage: crate::persistent_volume::StorageAttachmentRequest,
+    pub(crate) storage: StorageAttachmentRequest,
 }
 
 /// Immutable read-only snapshot of `ReceiptStore`'s committed records (U8 / U9 / Ruling 7).
@@ -1487,7 +1555,7 @@ pub(crate) struct ReceiptIndexSnapshot {
     staged_keys: BTreeSet<String>,
     quarantined_keys: BTreeSet<String>,
     #[cfg(test)]
-    reconnect_gate: Option<Arc<crate::release_recut_tests::ReconnectGate>>,
+    reconnect_gate: Option<Arc<dyn ReconnectGateHook>>,
 }
 
 impl ReceiptIndexSnapshot {
@@ -1572,9 +1640,9 @@ impl ReceiptIndexSnapshot {
         #[cfg(test)]
         if matches!(res, Ok(ReadbackEvidence::Absent))
             && matches!(key, ReceiptKey::Stop { .. })
-            && let Some(gate) = &self.reconnect_gate
+            && let Some(hook) = &self.reconnect_gate
         {
-            gate.missing_stop_receipt();
+            hook.missing_stop();
         }
         res
     }
@@ -1666,7 +1734,7 @@ impl ReceiptIndexSnapshot {
         request_id: &str,
         attempt_id: &str,
         sandbox_id: &str,
-        storage: &crate::persistent_volume::StorageAttachmentRequest,
+        storage: &StorageAttachmentRequest,
     ) -> bool {
         match self.lookup(request_id) {
             ("retired", None) => true,
@@ -1843,7 +1911,7 @@ impl SharedReceiptStore {
         let committed_version_writer = Arc::clone(&committed_version);
         let (writer_tx, mut writer_rx) =
             tokio::sync::mpsc::unbounded_channel::<ReceiptWriterCmd>();
-        let _ = super::attempt_runtime::spawn_epoch_thread("nanohost-receipt-writer", move || {
+        let _ = super::exec_ctx::spawn_epoch_thread("nanohost-receipt-writer", move || {
             let mut driver_subs: Vec<tokio::sync::mpsc::UnboundedSender<Arc<ReceiptIndexSnapshot>>> =
                 Vec::new();
             let publish_snapshot = |current: &mut ReceiptIndexSnapshot,
@@ -2305,8 +2373,40 @@ impl SharedReceiptStore {
     }
 }
 
-impl ReceiptStoreAccess for SharedReceiptStore {
-    fn write_admitted_async<'a>(
+impl super::kernel::SettledStopLookup for Arc<ReceiptIndexSnapshot> {
+    fn settled_stop_evidence(
+        &self,
+        delete_request_id: &str,
+        sandbox_id: &str,
+        incarnation_id: &str,
+    ) -> Option<(String, String, u64)> {
+        <ReceiptIndexSnapshot as super::kernel::SettledStopLookup>::settled_stop_evidence(
+            self.as_ref(),
+            delete_request_id,
+            sandbox_id,
+            incarnation_id,
+        )
+    }
+}
+
+impl super::kernel::SettledStopLookup for ReceiptIndexSnapshot {
+    fn settled_stop_evidence(
+        &self,
+        delete_request_id: &str,
+        sandbox_id: &str,
+        incarnation_id: &str,
+    ) -> Option<(String, String, u64)> {
+        let key = ReceiptKey::Stop {
+            delete_request_id: delete_request_id.to_owned(),
+            sandbox_id: sandbox_id.to_owned(),
+            incarnation_id: incarnation_id.to_owned(),
+        };
+        self.settled_stop_evidence(&key)
+    }
+}
+
+impl SharedReceiptStore {
+    pub(super) fn write_admitted_async<'a>(
         &'a self,
         ctx: &'a super::exec_ctx::ExecCtx,
         key: &'a ReceiptKey,
@@ -2361,7 +2461,7 @@ impl ReceiptStoreAccess for SharedReceiptStore {
         })
     }
 
-    fn write_settled_async<'a>(
+    pub(super) fn write_settled_async<'a>(
         &'a self,
         permit: SettlementPermit,
         settlement: GuardedReceiptSettlement,
@@ -2381,7 +2481,7 @@ impl ReceiptStoreAccess for SharedReceiptStore {
         })
     }
 
-    fn acquire_recovery_permit_async<'a>(
+    pub(super) fn acquire_recovery_permit_async<'a>(
         &'a self,
         ctx: &'a super::exec_ctx::ExecCtx,
         key: &'a ReceiptKey,
@@ -2416,7 +2516,7 @@ impl ReceiptStoreAccess for SharedReceiptStore {
         })
     }
 
-    fn write_settled_recovered_async<'a>(
+    pub(super) fn write_settled_recovered_async<'a>(
         &'a self,
         permit: RecoveryPermit,
         settlement: GuardedReceiptSettlement,
@@ -2436,7 +2536,7 @@ impl ReceiptStoreAccess for SharedReceiptStore {
         })
     }
 
-    fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
+    pub(super) fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
         self.snapshot().readback(key)
     }
 }
@@ -2872,8 +2972,8 @@ mod tests {
 
         // R6: the kernel owns physical dispatch now. An accepted newer
         // snapshot may repeat absent while the same Stop is still pending.
-        use super::super::host_kernel::{HostKernel, KernelAction, KernelEvent};
-        use crate::object_contract::{HostDesiredSet, canonical_json_string};
+        use super::super::kernel::{HostKernel, KernelAction, KernelEvent};
+        use crate::contract::{HostDesiredSet, canonical_json_string};
         let mut input = Fixture::command();
         input["imageDigest"] = json!(format!("sha256:{}", "d".repeat(64)));
         input["policyIntent"] = json!({});
@@ -2883,7 +2983,27 @@ mod tests {
             "targets":[{"target":"/workspace","volumeRef":"volume-a-root"}],
         });
         input["requestId"] = json!(create_request_id(&input).unwrap());
-        let mut object = crate::create_receipt_witness_tests::sandbox_object(input, EPOCH_1);
+        let mut object = json!({
+            "id": input["sandboxId"],
+            "kind": "sandbox",
+            "want": "run",
+            "spec": {
+                "incarnationId": input["incarnationId"],
+                "sandboxId": input["sandboxId"],
+                "attemptId": input["attemptId"],
+                "leaseId": input["leaseId"],
+                "packageSnapshotId": input["packageSnapshotId"],
+                "backendSessionId": input["backendSessionId"],
+                "originPhysicalEpoch": EPOCH_1,
+                "createRequestId": input["requestId"],
+                "deleteRequestId": key,
+                "imageDigest": input["imageDigest"],
+                "sandboxBindingRef": input["sandboxBindingRef"],
+                "sandboxIntegrationBindingRef": input["sandboxIntegrationBindingRef"],
+                "policyIntent": input["policyIntent"],
+                "storage": input["storage"],
+            },
+        });
         object["spec"]["deleteRequestId"] = json!(key);
         let id = object["id"].as_str().unwrap().to_owned();
         let desired = |revision: u64, object: &Value| {

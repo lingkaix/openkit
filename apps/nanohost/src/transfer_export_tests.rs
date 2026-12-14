@@ -1,16 +1,16 @@
 //! R6 / T09: Core supplies incarnation IDs, not provider names. Only the
 //! proved native Sandbox may supply the bytes for a retained transfer.
 
-use super::EpochCoordinator;
-use crate::credential_slots::CredentialSelectionContext;
+use crate::epoch_runtime::EpochCoordinator;
+use crate::exec_core::CredentialSelectionContext;
 use crate::exec_core::ExecutorOutcome;
 use crate::release_recut_tests::{Dispatch, Observation};
-use crate::object_contract::HostObjectKind;
+use crate::contract::HostObjectKind;
 use crate::create_receipt_witness_tests::{completion, resident, start, test_session};
-use crate::openshell_address::sandbox_name;
-use crate::openshell_client::tests::create_gateway_fixture_for;
+use crate::contract::sandbox_name;
+use crate::epoch_runtime::tests::create_gateway_fixture_for;
 use crate::exec_core::ReceiptStore;
-use crate::sandbox_bridge::FILE_EFFECT_MAX_BYTES;
+use crate::epoch_runtime::FILE_EFFECT_MAX_BYTES;
 use crate::session_test_peer::FixtureRoot;
 use serde_json::json;
 use sha2::{Digest, Sha256};

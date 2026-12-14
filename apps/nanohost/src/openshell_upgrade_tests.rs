@@ -29,9 +29,10 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
-use crate::openshell_release::{supervisor_image, version};
-use crate::sandbox_bridge::{
-    FORWARD_FRAME_CHANNEL_CAPACITY, SANDBOX_INTEGRATION_TARGET, TcpForwardByteStream,
+use crate::contract::{supervisor_image, version};
+use crate::contract::SANDBOX_INTEGRATION_TARGET;
+use crate::epoch_runtime::{
+    FORWARD_FRAME_CHANNEL_CAPACITY, TcpForwardByteStream,
     serve_sandbox_http2,
 };
 

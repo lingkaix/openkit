@@ -4,19 +4,19 @@
 //! Each pause point uses an RAII `PauseGuard` so dropping the guard clears the hook and
 //! releases any waiting worker thread or async task.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use super::host_control::{AttemptOp, HostControl, SandboxStorageTuple};
+use super::capabilities::{
+    AttemptOp, SandboxStorageTuple, StandingCustodyHandle, StandingCustodyId,
+};
+use super::host_control::HostControl;
 use super::receipt_store::SharedReceiptStore;
 use super::staging::{SecretBuf, SecretWipeObserver};
-use crate::object_contract::HostObjectKind;
-use crate::openshell_client::WorkerBootstrapMonitor;
-use crate::openshell_provider_delivery::StaticProviderBinding;
+use crate::contract::{HostObjectKind, StaticProviderBinding};
 
 /// Shared pause barrier usable from both async tasks and blocking OS threads.
 #[derive(Clone)]
@@ -376,9 +376,9 @@ pub(crate) fn seed_standing_resident_for_test(
     incarnation_id: &str,
     origin_physical_epoch: &str,
     storage: SandboxStorageTuple,
-    monitor: Option<WorkerBootstrapMonitor>,
+    monitor: Option<StandingCustodyHandle>,
     binding: Option<(StaticProviderBinding, SecretBuf)>,
-    empty_carrier_root: Option<&Path>,
+    carrier: Option<(StandingCustodyHandle, Option<StandingCustodyId>)>,
 ) {
     control.seed_standing_resident_for_test(
         object_id,
@@ -388,7 +388,7 @@ pub(crate) fn seed_standing_resident_for_test(
         storage,
         monitor,
         binding,
-        empty_carrier_root,
+        carrier,
     );
 }
 
@@ -554,4 +554,28 @@ pub(crate) async fn hit_ingress_before_connect_async() {
     if let Some(p) = current_slot(slot(&INGRESS_BEFORE_CONNECT_SLOT)) {
         p.arrive_and_wait_async().await;
     }
+}
+
+// === 9. H2 poll-send timestamp observer (for slow_pull_tests, replaces prod->test edge) ===
+
+tokio::task_local! {
+    static POLL_SENDS: std::cell::Cell<Option<(tokio::time::Instant, std::time::Duration)>>;
+}
+
+pub(crate) fn note_poll_send() {
+    let _ = POLL_SENDS.try_with(|sends| {
+        let now = tokio::time::Instant::now();
+        let gap = sends
+            .get()
+            .map_or(std::time::Duration::ZERO, |(last, max)| max.max(now - last));
+        sends.set(Some((now, gap)));
+    });
+}
+
+pub(crate) async fn scope_poll_sends<F: std::future::Future>(f: F) -> F::Output {
+    POLL_SENDS.scope(std::cell::Cell::new(None), f).await
+}
+
+pub(crate) fn read_poll_sends() -> Option<(tokio::time::Instant, std::time::Duration)> {
+    POLL_SENDS.try_with(std::cell::Cell::get).ok().flatten()
 }

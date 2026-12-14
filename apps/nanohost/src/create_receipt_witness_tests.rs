@@ -29,11 +29,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
-use crate::epoch_coordinator::EpochCoordinator;
-use crate::openshell_client::tests::{
+use crate::epoch_runtime::EpochCoordinator;
+use crate::epoch_runtime::tests::{
     CreateGatewayFixture, create_gateway_fixture_for, on_create_fixture_stack,
 };
-use crate::persistent_volume::tests::{stored_layout, test_store};
+use crate::durable_store::tests::{stored_layout, test_store};
 
 const ADMIT: &str = "/api/nanohost/transport/session/admit";
 const READINESS: &str = "/api/nanohost/transport/session/readiness";
@@ -340,7 +340,7 @@ fn assert_filesystem_capacity_positive(path: &Path) {
 fn preseed_32_escaped_max_targets(
     volumes: &Path,
     storage_ref: &str,
-) -> (crate::persistent_volume::ImageStorageLayout, Value) {
+) -> (crate::durable_store::ImageStorageLayout, Value) {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
     let mut pairs = Vec::with_capacity(32);
@@ -540,10 +540,10 @@ async fn serve_connection(
     let mut builder = h2::server::Builder::new();
     builder
         .initial_connection_window_size(
-            crate::sandbox_bridge::CONNECTION_RECEIVE_WINDOW_BYTES as u32,
+            crate::contract::CONNECTION_RECEIVE_WINDOW_BYTES as u32,
         )
-        .initial_window_size(crate::sandbox_bridge::PER_STREAM_RECEIVE_WINDOW_BYTES as u32)
-        .max_send_buffer_size(crate::sandbox_bridge::PER_STREAM_RECEIVE_WINDOW_BYTES);
+        .initial_window_size(crate::contract::PER_STREAM_RECEIVE_WINDOW_BYTES as u32)
+        .max_send_buffer_size(crate::contract::PER_STREAM_RECEIVE_WINDOW_BYTES);
     let Ok(mut connection) = builder.handshake(socket).await else {
         return;
     };
@@ -605,8 +605,8 @@ async fn serve_connection(
                     let mut response = http::Response::builder().status(status);
                     if path == ADMIT {
                         response = response.header(
-                            crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
-                            crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+                            crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                            crate::contract::NANOHOST_TRANSPORT_REVISION.trim(),
                         );
                     }
 
@@ -908,7 +908,7 @@ fn shared<T>(value: T) -> Shared<T> {
 #[test]
 fn host_transport_revision_is_five() {
     assert_eq!(
-        crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+        crate::contract::NANOHOST_TRANSPORT_REVISION.trim(),
         "5"
     );
 }
@@ -1813,11 +1813,11 @@ use crate::exec_core::{
 };
 use crate::exec_core::ExecutorOutcome;
 use crate::release_recut_tests::{Dispatch, Observation};
-use crate::object_contract::{
+use crate::contract::{
     FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
 };
 use crate::exec_core::{ReceiptStore, SharedReceiptStore};
-use crate::sandbox_worker::OwnerControlBridge;
+use crate::workers::OwnerControlBridge;
 
 pub(crate) fn test_session(host: &EpochCoordinator, store: ReceiptStore) -> SessionControlLoop {
     let receipts = SharedReceiptStore::try_new(store).unwrap();
@@ -1826,7 +1826,7 @@ pub(crate) fn test_session(host: &EpochCoordinator, store: ReceiptStore) -> Sess
 
 pub(crate) fn session_with_store(host: &EpochCoordinator, receipts: SharedReceiptStore) -> SessionControlLoop {
     let (bridge, rx) = OwnerControlBridge::channel();
-    let deps = host.sandbox_worker_deps(receipts.clone(), bridge.clone());
+    let deps = crate::workers::build_sandbox_worker_deps(&host, receipts.clone(), bridge.clone(), crate::epoch_runtime::StandingResourceVault::new());
     let mut session = SessionControlLoop::new(
         2, bridge, rx, deps, host.worker_env(), receipts, Arc::new(SystemClock::new()),
     );
@@ -1864,7 +1864,7 @@ pub(crate) fn desired(
         revision,
         objects: vec![object],
     };
-    let canonical_bytes = crate::object_contract::canonical_json_string(&json!(desired));
+    let canonical_bytes = crate::contract::canonical_json_string(&json!(desired));
     session.control.step(ControlEvent::DesiredReceived {
         desired, canonical_bytes, core_remaining_ms: BTreeMap::new(),
     }, now)
@@ -1893,7 +1893,7 @@ pub(crate) fn collection_facts(native_id: String) -> SandboxFacts {
             scope_digest: format!("sha256:{}", "b".repeat(64)),
             layout_digest: stored_layout().layout_digest(),
         },
-        credential_view: None, bridge_open: false, static_provider_names: Vec::new(),
+        credential_view_custody: None, bridge_open: false, static_provider_names: Vec::new(),
         standing_services: Vec::new(), cleanup_facts: None,
     }
 }
@@ -2066,8 +2066,8 @@ fn b6_r7_cancelled_acquire_joins_blocking_import_before_executor_finished() {
             let run = root.run(1);
             let receipts = receipt_root(&root.0);
             let mut coordinator = witness_coordinator(&receipts, &run);
-            let archive = crate::image_acquisition::test_oci_archive(b"join-import");
-            let digest = crate::image_acquisition::oci_manifest_digest(&archive).unwrap();
+            let archive = crate::durable_store::test_oci_archive(b"join-import");
+            let digest = crate::durable_store::oci_manifest_digest(&archive).unwrap();
             let tar = run.join("image.tar");
             fs::write(&tar, archive).unwrap();
             coordinator
@@ -2120,7 +2120,7 @@ else:
             let pid = gate.peer_cred().unwrap().pid().unwrap();
             let child = PathBuf::from(format!("/proc/{pid}"));
             assert!(child.try_exists().unwrap());
-            let grace = Duration::from_millis(crate::object_contract::CANCEL_JOIN_GRACE_MS);
+            let grace = Duration::from_millis(crate::contract::CANCEL_JOIN_GRACE_MS);
             let deadline = tokio::time::Instant::now() + grace;
             withdraw(&mut runtime, &grant,
                 Dispatch::CancelAttempt {

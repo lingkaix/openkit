@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::create_receipt_witness_tests as fixtures;
-use crate::epoch_coordinator::EpochCoordinator;
+use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::ReceiptStore;
 use crate::release_recut_tests as release;
 use crate::session_test_peer::FixtureRoot;
@@ -24,7 +24,7 @@ fn root(label: &str) -> FixtureRoot {
 fn store(root: &FixtureRoot) -> SharedReceiptStore {
     SharedReceiptStore::try_new(ReceiptStore::open(
         &root.0.join("records"), &root.0.join("unused"), &root.0.join("marker"),
-        &crate::credential_slots::CredentialSelectionContext {
+        &crate::exec_core::CredentialSelectionContext {
             identity_id: "identity".into(), deployment_id: "deployment".into(),
         }, PHYSICAL,
     ).unwrap()).unwrap()
@@ -401,8 +401,8 @@ fn reconnect_cut(commit: bool) {
         let dir = root(if commit { "commit" } else { "handshake" });
         let (mut host, _) = EpochCoordinator::collection_fixture(&dir.0);
         host.fixture_invalidation_reports(&dir.0);
-        let image = crate::image_acquisition::test_oci_archive(b"owner-clock");
-        let digest = crate::image_acquisition::oci_manifest_digest(&image).unwrap();
+        let image = crate::durable_store::test_oci_archive(b"owner-clock");
+        let digest = crate::durable_store::oci_manifest_digest(&image).unwrap();
         let archive = dir.0.join("archive");
         fs::write(&archive, image).unwrap();
         host.worker_env().image_store.admit_local_archive(
@@ -542,7 +542,7 @@ async fn docker_first_forward_distinguishes_connection_failure_from_lost_result(
     let path = dir.0.join("ingress");
     let clock = Arc::new(SystemClock::new());
     let epoch = EpochCancelToken::new();
-    let ingress = crate::docker_ingress::DockerIngress::start_with_ctx(
+    let ingress = crate::epoch_runtime::DockerIngress::start_with_ctx(
         &path, &upstream, clock.clone(), epoch.clone(), None,
     ).unwrap();
     ingress.finish_startup().unwrap();
@@ -599,8 +599,9 @@ async fn docker_first_forward_distinguishes_connection_failure_from_lost_result(
 // knows only the read responses needed to reach the first write.
 mod provider {
     use super::*;
-    use crate::file_transfer::{self, FileStage, TransferImportFetcher};
-    use crate::nanocore_session::RawImportEntry;
+    use crate::exec_core::FileStage;
+    use crate::workers::{self, TransferImportFetcher};
+    use crate::session::RawImportEntry;
 
     use std::io::Write;
     use std::path::Path;
@@ -639,8 +640,8 @@ mod provider {
         let mut metadata = field(10, b"native-id");
         metadata.extend(field(18, EpochCoordinator::COLLECTION_FIXTURE_NAME.as_bytes()));
         for (key, value) in [
-            (crate::openshell_address::INCARNATION_LABEL, ID),
-            (crate::openshell_address::EPOCH_LABEL, PHYSICAL),
+            (crate::contract::INCARNATION_LABEL, ID),
+            (crate::contract::EPOCH_LABEL, PHYSICAL),
         ] {
             metadata.extend(field(34, &[field(10, key.as_bytes()), field(18, value.as_bytes())].concat()));
         }
@@ -649,7 +650,7 @@ mod provider {
     }
 
     fn config() -> Vec<u8> {
-        let policy = crate::openshell_provider_delivery::prepare_static_binding(&intent()).unwrap().base_policy;
+        let policy = crate::contract::prepare_static_binding(&intent()).unwrap().base_policy;
         let fs = policy.filesystem.unwrap();
         let mut paths = Vec::new();
         for path in fs.read_only { paths.extend(field(18, path.as_bytes())); }
@@ -671,7 +672,7 @@ mod provider {
                 Ok((RawImportEntry {
                     incarnation_id: ID.into(), attachment_generation: 1,
                     slot: "runtime-credential".into(), relative_path: "private/input".into(),
-                    entry: crate::sandbox_bridge::ImportEntry::File {
+                    entry: crate::exec_core::ImportEntry::File {
                         executable: false, file: stage.complete(None).unwrap(),
                     },
                 }, Some(intent())))
@@ -698,7 +699,7 @@ mod provider {
                 let headers = http::Response::builder().header("content-type", "application/grpc");
                 let payload = match method.as_str() {
                     "GetSandbox" => ready(),
-                    "Health" => [vec![8, 1], field(18, crate::openshell_release::version().unwrap().as_bytes())].concat(),
+                    "Health" => [vec![8, 1], field(18, crate::contract::version().unwrap().as_bytes())].concat(),
                     "GetSandboxConfig" if cut == Cut::Refused => Vec::new(),
                     "GetSandboxConfig" if cut == Cut::WriteLost => config(),
                     "ListSandboxProviders" => Vec::new(),
@@ -725,8 +726,8 @@ mod provider {
         let mut s = fixtures::open_session(&dir.0, &dir.0.join("receipts"), &host);
         fixtures::resident(&mut s, "native-id".into());
 
-        let deps = file_transfer::TransferImportWorkerDeps {
-            sandbox_client: Arc::new(file_transfer::OpenShellTransferClient {
+        let deps = crate::workers::TransferImportWorkerDeps {
+            sandbox_client: Arc::new(crate::workers::OpenShellTransferClient {
                 client: s.worker_env.client.clone(), physical_epoch: host.physical_epoch().into(),
                 docker_socket: s.worker_env.docker_socket.clone(),
             }),
@@ -735,6 +736,7 @@ mod provider {
 
 
             file_staging_root: s.worker_env.file_staging_root.clone(),
+            vault: crate::epoch_runtime::StandingResourceVault::new(),
         };
         let request = object(&"8".repeat(64), HostObjectKind::Transfer, json!({
             "operation":"import","incarnationId":ID,"sandboxId":ID,"attachmentGeneration":1,
@@ -743,7 +745,7 @@ mod provider {
         }));
         let (grant, loans) = fixtures::admit(&mut s, request);
         registered(s.attempt_runtime.spawn(grant, loans, move |g, l, h| async move {
-            file_transfer::run_transfer_import_attempt(deps, g, l, h).await
+            crate::workers::run_transfer_import_attempt(deps, g, l, h).await
         }));
         let mut peak_material = 0;
         let exit = timeout(WATCHDOG, async {
@@ -795,7 +797,7 @@ async fn staged_temp_dir_cleaned_off_loop_via_attempt_runtime_before_attempt_exi
     };
     use crate::exec_core::{AttemptGrant, AttemptOp, AttemptResidue};
     use crate::exec_core::ExecutorOutcome;
-    use crate::object_contract::HostObjectKind;
+    use crate::contract::HostObjectKind;
     use crate::exec_core::{AttemptId,AttemptKey};
 
     let root = std::env::temp_dir().join(format!(

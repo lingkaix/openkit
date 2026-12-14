@@ -2,7 +2,7 @@
 use crate::SessionControlLoop;
 use crate::exec_core::{AttemptWorkResult, SpawnOutcome};
 use crate::create_receipt_witness_tests::{admit, collection_facts, desired, open_session, resident};
-use crate::epoch_coordinator::EpochCoordinator;
+use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::Clock;
 use crate::exec_core::{
     GuardedMutation, GuardedReceiptSettlement, IssueResult, ReadbackEvidence, ReceiptKey,
@@ -13,7 +13,7 @@ use crate::exec_core::{
     PublicationDecision, PublicationProposal,
 };
 use crate::exec_core::ExecutorOutcome;
-use crate::object_contract::{
+use crate::contract::{
     FailureResidue, HostDesiredSet, HostObjectWant::{Absent, Run}, HostSessionRef,
     DEADLINE_SANDBOX_RELEASE_MS, OBJECT_SCHEMA_VERSION, canonical_json_string,
 };
@@ -198,7 +198,7 @@ async fn cancellation_waiting_for_store_writes_no_create_receipt() {
     let (grant, _) = admit(&mut s, sandbox(ID, Run));
     let store = crate::exec_core::SharedReceiptStore::try_new(ReceiptStore::open(&root.0.join("admission"),
         &root.0.join("unused"), &root.0.join("marker"),
-        &crate::credential_slots::CredentialSelectionContext {
+        &crate::exec_core::CredentialSelectionContext {
             identity_id: "identity".into(), deployment_id: "deployment".into(),
         }, EPOCH).unwrap()).unwrap();
     let key = ReceiptKey::Create {
@@ -342,7 +342,7 @@ async fn receipt_wait_does_not_stall_owner_timing() {
     let (grant, loans) = admit(&mut s, sandbox(ID, Run));
     let store = std::sync::Arc::new(crate::exec_core::SharedReceiptStore::try_new(ReceiptStore::open(
         &root.0.join("delayed"), &root.0.join("unused"), &root.0.join("marker"),
-        &crate::credential_slots::CredentialSelectionContext {
+        &crate::exec_core::CredentialSelectionContext {
             identity_id: "identity".into(), deployment_id: "deployment".into(),
         }, EPOCH).unwrap()).unwrap());
     let key = ReceiptKey::Create {
@@ -407,21 +407,23 @@ fn admit(store: &SharedReceiptStore, key: &ReceiptKey) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs mount-namespace runner: physical lab"]
 async fn reconnect_reports_the_live_writer_and_mount() {
-    use crate::persistent_volume::{PERSISTENT_VOLUME_ROOT, StorageMount, tests::stored_association};
+    use crate::contract::PERSISTENT_VOLUME_ROOT;
+use crate::epoch_runtime::StorageMount;
+use crate::durable_store::{tests::stored_association};
     use std::path::Path;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let volumes = Path::new(PERSISTENT_VOLUME_ROOT);
-    assert!(crate::sandbox_stop::mount_present(volumes).unwrap(), "provide a private empty mount");
+    assert!(crate::epoch_runtime::mount_present(volumes).unwrap(), "provide a private empty mount");
     assert!(std::fs::read_dir(volumes).unwrap().next().is_none());
     let (root, mut host, initial) = setup("readiness");
     drop(initial);
     let sock = root.0.join("docker.sock");
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-    let gate = crate::docker_ingress::DockerIngress::start(&root.0.join("gate.sock"), &sock).unwrap();
+    let gate = crate::epoch_runtime::DockerIngress::start(&root.0.join("gate.sock"), &sock).unwrap();
     gate.finish_startup().unwrap();
     let sources = host.fixture_s0_docker(&sock, gate, &root.0.join("cgroup"), None);
-    let state = crate::live_inspection::InspectionState::new(
+    let state = crate::observe::InspectionState::new(
         EPOCH.into(), 1).unwrap();
     host.fixture_attach_inspection_state(state.clone());
     let mut s = open_session(&root.0, &root.0.join("mounted-receipts"), &host);
@@ -444,7 +446,7 @@ async fn reconnect_reports_the_live_writer_and_mount() {
     s.control.set_sandbox_create_request(ID, "ab".repeat(32));
     let labels = json!({
         "openshell.ai/managed-by": "openshell",
-        "openshell.ai/sandbox-namespace": crate::openshell_address::GATEWAY_WORKSPACE,
+        "openshell.ai/sandbox-namespace": crate::contract::GATEWAY_WORKSPACE,
         "openshell.ai/isolation-role": "sandbox",
         "openshell.ai/sandbox-name": name, "openshell.ai/sandbox-id": "native-a",
     });
@@ -463,10 +465,10 @@ async fn reconnect_reports_the_live_writer_and_mount() {
                 text.len()).as_bytes()).await.unwrap();
         }
     });
-    let input = host.prepare_readiness_check_with_control(&s.control).unwrap().unwrap();
+    let input = host.prepare_readiness_check_with_control(&s.control, &s.sandbox_deps.vault).unwrap().unwrap();
     let result = EpochCoordinator::execute_readiness_check_shared(input, s.shared_receipts.clone()).await;
     projection.withdraw(name).unwrap();
-    crate::sandbox_stop::unmount(&sources).unwrap();
+    crate::epoch_runtime::unmount(&sources).unwrap();
     std::fs::remove_dir_all(association).unwrap();
     peer.await.unwrap();
     host.commit_readiness_check(result.unwrap()).expect("live Sandbox must survive reconnect");
@@ -498,8 +500,8 @@ exit 0
     host.fixture_image_probe(program);
     let backend = host.worker_env().image_backend;
     let digest = format!("sha256:{}", "a".repeat(64));
-    let object = crate::object_contract::HostDesiredObject {
-        id: "probe".into(), kind: crate::object_contract::HostObjectKind::Image, want: Run,
+    let object = crate::contract::HostDesiredObject {
+        id: "probe".into(), kind: crate::contract::HostObjectKind::Image, want: Run,
         spec: json!({"operation":"inspect", "imageDigest":digest}),
     };
     let (grant, loans) = admit(&mut s, object);
@@ -543,7 +545,7 @@ async fn refuse_provider_for_wrong_sandbox_and_wipe_it() {
     let observer = material.wipe_observer();
     let decision = s.control.publish(import.key, PublicationProposal::NewProviderMaterial {
         sandbox_id: other.into(),
-        binding: crate::openshell_provider_delivery::StaticProviderBinding {
+        binding: crate::contract::StaticProviderBinding {
             metadata: json!({}), profile: Default::default(), provider_name: "test".into(),
             deployment: "d".into(), workspace: "ws".into(), grant: "g".into(),
             base_policy: Default::default(), expires_at_ms: None, comparison_values: vec![],

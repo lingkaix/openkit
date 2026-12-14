@@ -10,9 +10,9 @@ use openshell_sdk::raw::proto::{
 };
 use openshell_sdk::raw::proto::{NetworkAccessPreset, NetworkEnforcementMode, NetworkTlsMode};
 
-use crate::openshell_provider_evidence::normalize_provider;
-use crate::openshell_provider_policy::verify_effective_policy;
-use crate::openshell_provider_refresh::{ProviderFacilities, require_facilities};
+use crate::contract::normalize_provider;
+use crate::contract::verify_effective_policy;
+use crate::contract::{ProviderFacilities, require_facilities};
 
 const PROVIDER_LAYER: &str = "_provider_oki_deployment_workspace_grant";
 const SENTINELS: [&str; 6] = [
@@ -345,8 +345,8 @@ fn provider_unknown_or_absent_required_facilities_refuse_the_profile() {
 #[test]
 fn provider_admission_keeps_raw_refusal_and_uses_private_reference_carriage() {
     // Source wiring only; factory behavior and private-codec tests prove their own boundaries.
-    let sandbox_worker = include_str!("sandbox_worker.rs");
-    let transfer_worker = include_str!("file_transfer.rs");
+    let sandbox_worker = include_str!("workers/sandbox_worker.rs");
+    let transfer_worker = include_str!("workers/file_transfer.rs");
     assert!(sandbox_worker.contains("providers: Vec::new(),"));
     assert!(transfer_worker.contains("nanocore_session::fetch_transfer_import_bytes_with_ctx("));
     assert!(transfer_worker.contains("if let Some(mut metadata) = raw_provider_binding"));
@@ -501,10 +501,10 @@ fn health_wire(status: u8, version: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn provider_release_identity_comes_from_observed_gateway_health() {
-    use crate::epoch_coordinator::EpochFault;
-    use crate::openshell_client::observed_release_identity;
+    use crate::epoch_runtime::EpochFault;
+    use crate::epoch_runtime::observed_release_identity;
 
-    let pinned = crate::openshell_release::version().unwrap();
+    let pinned = crate::contract::version().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let (client, server) = sdk_peer(
             vec!["/openshell.v1.OpenShell/Health"],
@@ -549,7 +549,7 @@ async fn provider_release_identity_comes_from_observed_gateway_health() {
 
 #[tokio::test]
 async fn provider_sdk_errors_are_closed_for_all_dormant_native_effects() {
-    use crate::openshell_client::{dormant_provider_create, dormant_provider_import};
+    use crate::epoch_runtime::{dormant_provider_create, dormant_provider_import};
     use openshell_sdk::raw::proto::ProviderProfile;
     // Pinned stock method names, rather than a double of any SDK client method.
     const METHODS: [&str; 2] = [
@@ -592,8 +592,8 @@ async fn provider_sdk_errors_are_closed_for_all_dormant_native_effects() {
 
 #[tokio::test]
 async fn provider_sdk_foreign_deployment_identifiers_refuse_before_native_requests() {
-    use crate::openshell_client::{dormant_provider_create, dormant_provider_import};
-    use crate::openshell_provider::ProviderRefusal;
+    use crate::epoch_runtime::{dormant_provider_create, dormant_provider_import};
+    use crate::contract::ProviderRefusal;
     use openshell_sdk::raw::proto::ProviderProfile;
     // Mechanism owner: a NanoHost must never mutate artifacts outside its own prefix.
     tokio::time::timeout(std::time::Duration::from_secs(10), async {

@@ -38,10 +38,10 @@ impl R5Create {
     }
 
     async fn launch(&mut self) -> r5::Pause {
-        let name = crate::openshell_address::sandbox_name(OTHER).unwrap();
+        let name = crate::contract::sandbox_name(OTHER).unwrap();
         let mut volumes = self.runtime.worker_env.persistent_volumes.clone();
         volumes
-            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
                 Some(&name),
             ))
             .unwrap();
@@ -151,7 +151,7 @@ fn r5_reconnect_census_does_not_wait_for_queued_receipt_io() {
             .await
             .unwrap()
             .unwrap();
-            crate::sandbox_stop::observe_readiness_containers(&socket).await
+            crate::epoch_runtime::observe_readiness_containers(&socket).await
         });
         let early = timeout(Duration::from_millis(500), &mut census).await;
         let independent = reads.load(Ordering::SeqCst) > 0;

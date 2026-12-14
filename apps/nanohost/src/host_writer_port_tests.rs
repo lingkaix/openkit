@@ -7,7 +7,7 @@ use crate::exec_core::{
     test_points as points,
 };
 use crate::host_u3_cases_a_tests::{ID, LIMIT, open, root, run_in_child};
-use crate::object_contract::FailureResidue;
+use crate::contract::FailureResidue;
 use crate::session_test_peer::FixtureRoot;
 use std::sync::Arc;
 use tokio::time::timeout;

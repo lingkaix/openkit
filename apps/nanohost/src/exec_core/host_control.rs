@@ -13,157 +13,31 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use crate::credential_carrier::{CredentialCarrier, CredentialMountView};
-use super::attempt_runtime::AttemptExitNotice;
-use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget};
-use super::host_kernel::{ExecutorOutcome, HostKernel, KernelAction, KernelEvent};
-use crate::object_contract::{
-    FailureResidue, HostDesiredSet, HostObjectAbsenceProof, HostObjectInventory, HostObjectKind,
-    HostObjectStatus, HostObjectWant, HostTransferObjectSpec, class_deadline_ms, parse_image_spec,
-    parse_sandbox_spec, parse_transfer_spec,
+use super::attempt_runtime::{
+    AttemptExitNotice, AttemptGrant, AttemptLoans, AttemptProof, AttemptResidue, AttemptReturns,
 };
-use crate::openshell_client::WorkerBootstrapMonitor;
-use crate::openshell_provider_delivery::StaticProviderBinding;
-use crate::persistent_volume::StorageTargetBinding;
-use super::receipt_store::{ReceiptIndexSnapshot, StorageEvidence};
-use crate::sandbox_bridge::OpenSandboxBridge;
+use super::capabilities::{
+    AttemptId, AttemptKey, AttemptOp, RetainedCleanupFacts, SandboxFacts, SandboxStorageTuple,
+    StandingCustodyHandle, StandingCustodyId, StandingServiceKind, StandingServiceRecord,
+};
+use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget};
+use super::kernel::{
+    ExecutorOutcome, HostKernel, KernelAction, KernelEvent, T24_DEADLINE_BEFORE_START_CAUSE,
+};
+use super::receipt_store::ReceiptIndexSnapshot;
 use super::staging::{MaterialRevocationScope, RevocableView, SecretBuf};
-
-/// Canonical `phase == "failed"` cause emitted by `T24` (`queued -> failed` on deadline expiry).
-///
-/// The rev-5 wire contract requires `attempt` on `phase == "failed"` to be a positive integer
-/// (`>= 1`). On `T24`, `HostControl` mints a Host-global monotonic `AttemptId` without acquiring
-/// any resource pool claims or spawning a worker, recording `residue: FailureResidue::None` and
-/// `detail: { "neverStarted": true }` so `T17` consumes the retained never-started proof with no
-/// Create receipt (Delta 1 D12).
-pub(crate) const T24_DEADLINE_BEFORE_START_CAUSE: &str = "deadline_exceeded_before_start";
-
-/// Host-global strictly monotonic attempt identity (D4 / SC2).
-///
-/// The inner `u64` is private to `host_control`; only `HostControl` can mint production values.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) struct AttemptId(u64);
-
-impl AttemptId {
-    /// Returns the positive monotonic `u64` value for wire reporting and diagnostics.
-    pub(crate) const fn as_u64(self) -> u64 {
-        self.0
-    }
-
-    /// Test-only constructor for pure unit tests outside `host_control`.
-    #[cfg(test)]
-    pub(crate) const fn for_test(id: u64) -> Self {
-        Self(id)
-    }
-}
-
-/// Exact attempt target key tying one `AttemptId` to its owning `object_id`.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) struct AttemptKey {
-    pub object_id: String,
-    pub attempt_id: AttemptId,
-}
-
-impl AttemptKey {
-    /// Creates an `AttemptKey` pairing `object_id` with `attempt_id`.
-    pub(crate) fn new(object_id: impl Into<String>, attempt_id: AttemptId) -> Self {
-        Self {
-            object_id: object_id.into(),
-            attempt_id,
-        }
-    }
-}
+use crate::contract::{
+    FailureResidue, HostDesiredSet, HostObjectAbsenceProof, HostObjectInventory, HostObjectKind,
+    HostObjectStatus, HostObjectWant, HostTransferObjectSpec, StaticProviderBinding,
+    StorageTargetBinding, class_deadline_ms, parse_image_spec, parse_sandbox_spec,
+    parse_transfer_spec, sandbox_name,
+};
 
 /// Monotonic Host physical Epoch health latch owned by `HostControl` (D1, I8).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum EpochHealth {
     Healthy,
     Invalidated { reason: String },
-}
-
-/// Storage identity tuple bound to one standing Sandbox incarnation.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SandboxStorageTuple {
-    pub storage_ref: String,
-    pub attachment_generation: u64,
-    pub scope_digest: String,
-    pub layout_digest: String,
-}
-
-/// Standing service categories adopted under a Sandbox incarnation before `Running` (Delta 1 D3).
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum StandingServiceKind {
-    Bridge,
-    BootstrapMonitor,
-}
-
-/// Metadata record for a standing service adopted under an incarnation (not an attempt child).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StandingServiceRecord {
-    pub kind: StandingServiceKind,
-    pub incarnation_id: String,
-    pub service_id: String,
-}
-
-/// Immutable snapshot of standing Sandbox facts cloned into an `AttemptGrant` (D1, D2).
-#[derive(Clone)]
-pub(crate) struct SandboxFacts {
-    pub incarnation_id: String,
-    pub sandbox_id: String,
-    pub sandbox_binding_ref: String,
-    pub sandbox_integration_binding_ref: String,
-    pub origin_physical_epoch: String,
-    pub native_id: Option<String>,
-    pub storage: SandboxStorageTuple,
-    pub credential_view: Option<CredentialMountView>,
-    pub bridge_open: bool,
-    pub static_provider_names: Vec<String>,
-    pub standing_services: Vec<StandingServiceRecord>,
-    pub cleanup_facts: Option<RetainedCleanupFacts>,
-}
-
-impl SandboxFacts {
-    /// R2 / H-P2: compares every admitted identity field including `layout_digest` and both
-    /// binding refs before allowing publication or update of a target record.
-    pub(crate) fn matches_admitted_identity(&self, admitted: &Self) -> bool {
-        self.incarnation_id == admitted.incarnation_id
-            && self.sandbox_id == admitted.sandbox_id
-            && self.sandbox_binding_ref == admitted.sandbox_binding_ref
-            && self.sandbox_integration_binding_ref == admitted.sandbox_integration_binding_ref
-            && self.origin_physical_epoch == admitted.origin_physical_epoch
-            && self.storage.storage_ref == admitted.storage.storage_ref
-            && self.storage.attachment_generation == admitted.storage.attachment_generation
-            && self.storage.scope_digest == admitted.storage.scope_digest
-            && self.storage.layout_digest == admitted.storage.layout_digest
-    }
-}
-
-impl std::fmt::Debug for SandboxFacts {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SandboxFacts")
-            .field("incarnation_id", &self.incarnation_id)
-            .field("sandbox_id", &self.sandbox_id)
-            .field("sandbox_binding_ref", &self.sandbox_binding_ref)
-            .field("origin_physical_epoch", &self.origin_physical_epoch)
-            .field("native_id", &self.native_id)
-            .field("storage", &self.storage)
-            .field("has_credential_view", &self.credential_view.is_some())
-            .field("bridge_open", &self.bridge_open)
-            .field("static_provider_names", &self.static_provider_names)
-            .field("standing_services", &self.standing_services)
-            .field("cleanup_facts", &self.cleanup_facts)
-            .finish()
-    }
-}
-
-/// Partial-work cleanup facts retained when Create is cancelled after attach or projection
-/// and before Gateway Create (Delta 1 O2).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct RetainedCleanupFacts {
-    pub storage_attached: bool,
-    pub projection_prepared: bool,
-    pub ingress_admitted: bool,
-    pub native_id: Option<String>,
 }
 
 /// Immutable snapshot of one tracked Sandbox for off-loop readiness census (O1, D1, H-P2).
@@ -179,7 +53,7 @@ pub(crate) struct ReadinessSandboxSnapshot {
     pub attempt_id: String,
     pub storage: SandboxStorageTuple,
     pub storage_targets: Vec<StorageTargetBinding>,
-    pub credential_view: Option<CredentialMountView>,
+    pub credential_view_custody: Option<StandingCustodyId>,
     pub stop_in_progress: bool,
 }
 
@@ -199,9 +73,9 @@ mod target_table {
         /// False at T04 admission (grants NO access); becomes true only after accepted publication.
         pub(super) published: bool,
         pub(super) facts: SandboxFacts,
-        pub(super) carrier: Option<CredentialCarrier>,
-        pub(super) bridge: Option<OpenSandboxBridge>,
-        pub(super) bootstrap: Option<WorkerBootstrapMonitor>,
+        pub(super) carrier: Option<StandingCustodyHandle>,
+        pub(super) bridge: Option<StandingCustodyHandle>,
+        pub(super) bootstrap: Option<StandingCustodyHandle>,
         pub(super) stop_in_progress: bool,
     }
 
@@ -230,6 +104,7 @@ mod target_table {
         sandbox_state: BTreeMap<String, OwnedSandboxState>,
         provider_material: BTreeMap<String, Vec<ProviderMaterialEntry>>,
         attempt_targets: BTreeMap<AttemptId, AttemptTargetBinding>,
+        pending_retired_custody: Vec<StandingCustodyId>,
     }
 
     impl TargetTable {
@@ -238,7 +113,12 @@ mod target_table {
                 sandbox_state: BTreeMap::new(),
                 provider_material: BTreeMap::new(),
                 attempt_targets: BTreeMap::new(),
+                pending_retired_custody: Vec::new(),
             }
+        }
+
+        pub(super) fn take_pending_retired_custody(&mut self) -> Vec<StandingCustodyId> {
+            std::mem::take(&mut self.pending_retired_custody)
         }
 
         /// THE ONE TARGET RESOLVER (R1): finds a Sandbox target record exclusively through the
@@ -289,7 +169,7 @@ mod target_table {
                     };
                     if !self.sandbox_state.contains_key(&parsed.sandbox_id) {
                         let sandbox_name =
-                            crate::openshell_address::sandbox_name(&parsed.incarnation_id)
+                            sandbox_name(&parsed.incarnation_id)
                                 .unwrap_or_else(|_| parsed.incarnation_id.clone());
                         let storage_targets: Vec<StorageTargetBinding> = parsed
                             .storage
@@ -315,7 +195,7 @@ mod target_table {
                                 scope_digest: parsed.storage.scope_digest.clone(),
                                 layout_digest: parsed.storage.layout_digest.clone(),
                             },
-                            credential_view: None,
+                            credential_view_custody: None,
                             bridge_open: false,
                             static_provider_names: Vec::new(),
                             standing_services: Vec::new(),
@@ -597,7 +477,7 @@ mod target_table {
             key: &AttemptKey,
             sandbox_id: &str,
             facts: SandboxFacts,
-            carrier: Option<CredentialCarrier>,
+            carrier: Option<StandingCustodyHandle>,
         ) -> PublicationDecision {
             let Some((binding, owned)) = self.resolve_attempt_target_mut(key) else {
                 return PublicationDecision::Revoked(PublicationRefusal::ObjectNotFound);
@@ -634,7 +514,7 @@ mod target_table {
             key: &AttemptKey,
             sandbox_id: &str,
             service: StandingServiceRecord,
-            bridge: Option<OpenSandboxBridge>,
+            bridge: Option<StandingCustodyHandle>,
         ) -> PublicationDecision {
             let Some((binding, owned)) = self.resolve_attempt_target_mut(key) else {
                 return PublicationDecision::Revoked(PublicationRefusal::ObjectNotFound);
@@ -736,21 +616,24 @@ mod target_table {
             &mut self,
             key: &AttemptKey,
             sandbox_id: &str,
-            monitor: WorkerBootstrapMonitor,
+            monitor: StandingCustodyHandle,
         ) -> PublicationDecision {
             let Some((binding, owned)) = self.resolve_attempt_target_mut(key) else {
-                monitor.discard_after_sandbox_deletion();
+                monitor.mark_retired();
+                self.pending_retired_custody.push(monitor.id());
                 return PublicationDecision::Revoked(PublicationRefusal::ObjectNotFound);
             };
             if !binding.is_sandbox_owner
                 || binding.op != AttemptOp::StartObject
                 || binding.target_sandbox_id != sandbox_id
             {
-                monitor.discard_after_sandbox_deletion();
+                monitor.mark_retired();
+                self.pending_retired_custody.push(monitor.id());
                 return PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch);
             }
             if let Some(prev) = owned.bootstrap.replace(monitor) {
-                prev.discard_after_sandbox_deletion();
+                prev.mark_retired();
+                self.pending_retired_custody.push(prev.id());
             }
             PublicationDecision::Accepted
         }
@@ -783,10 +666,22 @@ mod target_table {
             };
             #[cfg(test)]
             super::super::test_points::hit_standing_monitor_custody_blocking();
-            if let Some(owned) = self.sandbox_state.remove(&sandbox_key)
-                && let Some(monitor) = owned.bootstrap
-            {
-                monitor.discard_after_sandbox_deletion();
+            if let Some(owned) = self.sandbox_state.remove(&sandbox_key) {
+                if let Some(monitor) = owned.bootstrap {
+                    monitor.mark_retired();
+                    self.pending_retired_custody.push(monitor.id());
+                }
+                if let Some(carrier) = owned.carrier {
+                    carrier.mark_retired();
+                    self.pending_retired_custody.push(carrier.id());
+                }
+                if let Some(bridge) = owned.bridge {
+                    bridge.mark_retired();
+                    self.pending_retired_custody.push(bridge.id());
+                }
+                if let Some(view_id) = owned.facts.credential_view_custody {
+                    self.pending_retired_custody.push(view_id);
+                }
             }
             if let Some(entries) = self.provider_material.remove(&sandbox_key) {
                 for entry in entries {
@@ -810,7 +705,8 @@ mod target_table {
             super::super::test_points::hit_standing_monitor_custody_blocking();
             if let Some(owned) = self.sandbox_state.get_mut(&sandbox_key) {
                 if let Some(monitor) = owned.bootstrap.take() {
-                    monitor.discard_after_sandbox_deletion();
+                    monitor.mark_retired();
+                    self.pending_retired_custody.push(monitor.id());
                 }
                 owned.facts.static_provider_names.clear();
                 owned.published = false;
@@ -846,11 +742,11 @@ mod target_table {
             incarnation_id: &str,
             origin_physical_epoch: &str,
             storage: SandboxStorageTuple,
-            monitor: Option<WorkerBootstrapMonitor>,
+            monitor: Option<StandingCustodyHandle>,
             binding: Option<(StaticProviderBinding, SecretBuf)>,
-            empty_carrier_root: Option<&std::path::Path>,
+            carrier: Option<(StandingCustodyHandle, Option<StandingCustodyId>)>,
         ) {
-            let sandbox_name = crate::openshell_address::sandbox_name(incarnation_id)
+            let sbx_name = sandbox_name(incarnation_id)
                 .unwrap_or_else(|_| incarnation_id.to_owned());
             let mut static_provider_names = Vec::new();
             if let Some((b, secret)) = binding {
@@ -861,8 +757,10 @@ mod target_table {
                     .or_default()
                     .push(ProviderMaterialEntry { binding: b, secret });
             }
-            let carrier = empty_carrier_root
-                .map(|root| CredentialCarrier::empty_for_test(root, sandbox_id));
+            let (carrier_handle, view_custody) = match carrier {
+                Some((h, v)) => (Some(h), v),
+                None => (None, None),
+            };
             let facts = SandboxFacts {
                 incarnation_id: incarnation_id.to_owned(),
                 sandbox_id: sandbox_id.to_owned(),
@@ -871,7 +769,7 @@ mod target_table {
                 origin_physical_epoch: origin_physical_epoch.to_owned(),
                 native_id: None,
                 storage,
-                credential_view: carrier.as_ref().map(CredentialCarrier::mount_view),
+                credential_view_custody: view_custody,
                 bridge_open: false,
                 static_provider_names,
                 standing_services: Vec::new(),
@@ -881,13 +779,13 @@ mod target_table {
                 sandbox_id.to_owned(),
                 OwnedSandboxState {
                     object_id: object_id.to_owned(),
-                    sandbox_name,
+                    sandbox_name: sbx_name,
                     original_request: String::new(),
                     lease_id: String::new(),
                     storage_targets: Vec::new(),
                     published: true,
                     facts,
-                    carrier,
+                    carrier: carrier_handle,
                     bridge: None,
                     bootstrap: monitor,
                     stop_in_progress: false,
@@ -914,11 +812,11 @@ mod target_table {
                     && !(owned
                         .bridge
                         .as_ref()
-                        .is_some_and(OpenSandboxBridge::harness_ready)
+                        .is_some_and(StandingCustodyHandle::is_alive)
                         && owned
                             .bootstrap
                             .as_ref()
-                            .is_some_and(WorkerBootstrapMonitor::is_live))
+                            .is_some_and(StandingCustodyHandle::is_alive))
                 {
                     losses.push((owned.object_id.clone(), owned.facts.incarnation_id.clone()));
                 }
@@ -963,7 +861,7 @@ mod target_table {
                     attempt_id: owned.lease_id.clone(),
                     storage: owned.facts.storage.clone(),
                     storage_targets: owned.storage_targets.clone(),
-                    credential_view: owned.facts.credential_view.clone(),
+                    credential_view_custody: owned.facts.credential_view_custody,
                     stop_in_progress: owned.stop_in_progress,
                 })
                 .collect()
@@ -1021,114 +919,6 @@ mod target_table {
 
 use target_table::TargetTable;
 
-/// Which lifecycle operation an `AttemptGrant` executes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AttemptOp {
-    StartObject,
-    StopObject,
-}
-
-/// Immutable per-attempt grant passed by value into `AttemptRuntime::spawn` (U1 / U4).
-///
-/// Non-`Clone`, non-`Default`, non-`Deserialize`, private `_sealed` field; constructed ONLY
-/// inside `HostControl` at T04 admission.
-#[derive(Debug)]
-pub(crate) struct AttemptGrant {
-    pub key: AttemptKey,
-    pub kind: HostObjectKind,
-    pub op: AttemptOp,
-    pub spec: Value,
-    pub budget: OwnerBudget,
-    pub admitted_at: Instant,
-    pub deadline_at: Instant,
-    pub ctx: ExecCtx,
-    pub sandbox_facts: Option<SandboxFacts>,
-    pub material_scope: MaterialRevocationScope,
-    _sealed: (),
-}
-
-#[cfg(test)]
-impl AttemptGrant {
-    /// Unit-test fixture constructor for isolated worker tests (SUP-HOST-CFGTEST-BOUNDARY-1214).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn for_unit_test(
-        key: AttemptKey,
-        kind: HostObjectKind,
-        op: AttemptOp,
-        spec: Value,
-        budget: OwnerBudget,
-        admitted_at: Instant,
-        deadline_at: Instant,
-        ctx: ExecCtx,
-        sandbox_facts: Option<SandboxFacts>,
-    ) -> Self {
-        Self {
-            key,
-            kind,
-            op,
-            spec,
-            budget,
-            admitted_at,
-            deadline_at,
-            ctx,
-            sandbox_facts,
-            material_scope: MaterialRevocationScope::standalone(),
-            _sealed: (),
-        }
-    }
-}
-
-/// Complete set of admission-bound loans matched once at T04 against full identity (U4).
-///
-/// If `AttemptRuntime::spawn` fails before registration, `Failed { grant, loans, reason }` returns
-/// the original unstarted grant and loans synchronously so custody is never lost.
-#[derive(Default)]
-pub(crate) struct AttemptLoans {
-    pub sandbox_id: Option<String>,
-    pub carrier: Option<CredentialCarrier>,
-    pub bridge: Option<OpenSandboxBridge>,
-    pub static_provider_bindings: Vec<StaticProviderBinding>,
-    pub provider_secret_views: Vec<RevocableView>,
-    pub has_live_sandbox_named: bool,
-}
-
-/// Handles and late physical evidence returned by an attempt on exit (Delta 1 D2, D7, O2).
-#[derive(Default)]
-pub(crate) struct AttemptReturns {
-    pub sandbox_id: Option<String>,
-    pub carrier: Option<CredentialCarrier>,
-    pub bridge: Option<OpenSandboxBridge>,
-    pub late_native_id: Option<String>,
-    pub cleanup_facts: Option<RetainedCleanupFacts>,
-}
-
-/// Residue reported on `exited(...)` (Delta 1).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AttemptResidue {
-    None,
-    Present,
-    Unknown,
-}
-
-impl From<AttemptResidue> for FailureResidue {
-    fn from(value: AttemptResidue) -> Self {
-        match value {
-            AttemptResidue::None => Self::None,
-            AttemptResidue::Present => Self::Present,
-            AttemptResidue::Unknown => Self::Unknown,
-        }
-    }
-}
-
-/// Optional proof attached to an attempt exit (Delta 1).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum AttemptProof {
-    CreateReceipt { outcome_digest: String },
-    StorageEvidence(StorageEvidence),
-    PhysicalAbsence(HostObjectAbsenceProof),
-    NeverStarted,
-}
-
 /// Proposal submitted by an attempt to `HostControl::publish` (D7, Delta 1).
 pub(crate) enum PublicationProposal {
     /// New in-memory provider material; gated by full D7 publication check.
@@ -1141,13 +931,13 @@ pub(crate) enum PublicationProposal {
     NewSandboxFacts {
         sandbox_id: String,
         facts: SandboxFacts,
-        carrier: Option<CredentialCarrier>,
+        carrier: Option<StandingCustodyHandle>,
     },
     /// Standing service adoption before `Running` (Delta 1 D3); gated by D7.
     AdoptStandingService {
         sandbox_id: String,
         service: StandingServiceRecord,
-        bridge: Option<OpenSandboxBridge>,
+        bridge: Option<StandingCustodyHandle>,
     },
     /// Matching late physical evidence (native id, cleanup facts, release proof) accepted
     /// for the exact attempt even after T13/cancel/deadline without reopening access (Delta 1 D7).
@@ -1207,7 +997,7 @@ pub(crate) enum ControlEvent {
         key: AttemptKey,
         facts: Value,
         sandbox_facts: Option<SandboxFacts>,
-        carrier: Option<CredentialCarrier>,
+        carrier: Option<StandingCustodyHandle>,
     },
     AttemptExited(AttemptExitNotice),
     /// Standing service handoff (bridge or bootstrap monitor) before `Running` (Delta 1 D3).
@@ -1215,7 +1005,7 @@ pub(crate) enum ControlEvent {
         key: AttemptKey,
         sandbox_id: String,
         service: StandingServiceRecord,
-        bridge: Option<OpenSandboxBridge>,
+        bridge: Option<StandingCustodyHandle>,
     },
     /// T16 production health-loss event (D11).
     StandingHealthLost {
@@ -1253,6 +1043,10 @@ pub(crate) enum ControlAction {
     },
     EpochInvalidated {
         reason: String,
+    },
+    /// Retired heavy standing resources to discard off-loop in `epoch_runtime::StandingResourceVault` (U10 R4).
+    RetireStandingCustody {
+        custody_ids: Vec<StandingCustodyId>,
     },
 }
 
@@ -1385,7 +1179,7 @@ impl HostControl {
         let class_cap_ms = class_deadline_ms(kind, spec);
         let spec_user_limit_ms = match kind {
             HostObjectKind::Image => parse_image_spec(spec).ok().and_then(|parsed| match parsed {
-                crate::object_contract::HostImageObjectSpec::Build {
+                crate::contract::HostImageObjectSpec::Build {
                     time_limit_seconds, ..
                 } => Some(time_limit_seconds.saturating_mul(1_000)),
                 _ => None,
@@ -1398,7 +1192,7 @@ impl HostControl {
     fn mint_attempt_id(&mut self) -> AttemptId {
         let id = self.next_attempt_id;
         self.next_attempt_id = self.next_attempt_id.checked_add(1).expect("AttemptId overflow");
-        AttemptId(id)
+        AttemptId::from_raw(id)
     }
 
     /// Checks the D7 publication gate for new in-memory authority (B3, H-P1):
@@ -1535,7 +1329,7 @@ impl HostControl {
         key: AttemptKey,
         facts: Value,
         sandbox_facts: Option<SandboxFacts>,
-        carrier: Option<CredentialCarrier>,
+        carrier: Option<StandingCustodyHandle>,
         now: Instant,
     ) -> PublicationDecision {
         if let Some(sbx_facts) = sandbox_facts {
@@ -2016,10 +1810,10 @@ impl HostControl {
                         dispatched_this_pass.push((id.clone(), kind, AttemptOp::StartObject));
                     }
                     out.push(ControlAction::SpawnAttempt {
-                        grant: AttemptGrant {
+                        grant: AttemptGrant::new_admitted(
                             key,
                             kind,
-                            op: AttemptOp::StartObject,
+                            AttemptOp::StartObject,
                             spec,
                             budget,
                             admitted_at,
@@ -2027,8 +1821,7 @@ impl HostControl {
                             ctx,
                             sandbox_facts,
                             material_scope,
-                            _sealed: (),
-                        },
+                        ),
                         loans,
                     });
                 }
@@ -2078,19 +1871,18 @@ impl HostControl {
                         dispatched_this_pass.push((id.clone(), kind, AttemptOp::StopObject));
                     }
                     out.push(ControlAction::SpawnAttempt {
-                        grant: AttemptGrant {
+                        grant: AttemptGrant::new_admitted(
                             key,
                             kind,
-                            op: AttemptOp::StopObject,
+                            AttemptOp::StopObject,
                             spec,
                             budget,
-                            admitted_at: now,
+                            now,
                             deadline_at,
                             ctx,
                             sandbox_facts,
                             material_scope,
-                            _sealed: (),
-                        },
+                        ),
                         loans,
                     });
                 }
@@ -2141,6 +1933,12 @@ impl HostControl {
             out.push(ControlAction::EscalateExpiredQueuedStop {
                 object_id: id,
                 deadline_at: self.instant_for_ms(deadline_ms),
+            });
+        }
+        let retired_custody = self.targets.take_pending_retired_custody();
+        if !retired_custody.is_empty() {
+            out.push(ControlAction::RetireStandingCustody {
+                custody_ids: retired_custody,
             });
         }
     }
@@ -2229,20 +2027,25 @@ impl HostControl {
             .test_seed_sandbox_create_request(sandbox_id, create_request_id);
     }
 
-    /// Attaches a standing `WorkerBootstrapMonitor` under the D7 publication gate via R1 (A08).
+    /// Attaches a standing bootstrap monitor custody handle under the D7 publication gate via R1 (A08).
     pub(crate) fn attach_standing_bootstrap(
         &mut self,
         key: &AttemptKey,
         sandbox_id: &str,
-        monitor: WorkerBootstrapMonitor,
+        monitor: StandingCustodyHandle,
         now: Instant,
     ) -> PublicationDecision {
         if let Err(refusal) = self.check_publication_gate(key, now) {
-            monitor.discard_after_sandbox_deletion();
+            monitor.mark_retired();
             return PublicationDecision::Revoked(refusal);
         }
         self.targets
             .attach_standing_bootstrap(key, sandbox_id, monitor)
+    }
+
+    /// Drains any standing custody IDs retired outside `step` (e.g. `attach_standing_bootstrap` replacement).
+    pub(crate) fn drain_retired_standing_custody(&mut self) -> Vec<StandingCustodyId> {
+        self.targets.take_pending_retired_custody()
     }
 
     /// Pure non-blocking inspection returning `(object_id, incarnation_id)` for any live Sandbox
@@ -2308,9 +2111,9 @@ impl HostControl {
         incarnation_id: &str,
         origin_physical_epoch: &str,
         storage: SandboxStorageTuple,
-        monitor: Option<WorkerBootstrapMonitor>,
+        monitor: Option<StandingCustodyHandle>,
         binding: Option<(StaticProviderBinding, SecretBuf)>,
-        empty_carrier_root: Option<&std::path::Path>,
+        carrier: Option<(StandingCustodyHandle, Option<StandingCustodyId>)>,
     ) {
         self.targets.test_seed_standing_resident(
             object_id,
@@ -2320,7 +2123,7 @@ impl HostControl {
             storage,
             monitor,
             binding,
-            empty_carrier_root,
+            carrier,
         );
     }
 
@@ -2372,7 +2175,7 @@ fn status_id_ref(status: &HostObjectStatus) -> &str {
 mod tests {
     use super::*;
     use super::super::exec_ctx::ManualClock;
-    use crate::object_contract::{HostDesiredObject, HostSessionRef, canonical_json_string};
+    use crate::contract::{HostDesiredObject, HostSessionRef, canonical_json_string};
 
     fn make_control() -> (HostControl, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::new(1_000));

@@ -1,7 +1,7 @@
 //! Pure reducer unit tests. I/O scenarios remain in release_recut_tests.
 use super::{ExecutorOutcome, HostKernel, KernelAction, KernelEvent};
-use crate::epoch_coordinator::EpochCoordinator;
-use crate::object_contract::{
+use crate::epoch_runtime::EpochCoordinator;
+use crate::contract::{
     FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectKind,
     HostObjectWant::{self, Absent, Forget, Run},
     HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string,
@@ -507,7 +507,7 @@ mod effects {
     const STOP_AT: u64 = 100;
     const DEADLINE: u64 = STOP_AT + 120_000;
     const JOIN_WINDOW: Duration =
-        Duration::from_millis(crate::object_contract::CANCEL_JOIN_GRACE_MS);
+        Duration::from_millis(crate::contract::CANCEL_JOIN_GRACE_MS);
     const GRACE: u64 = DEADLINE + 15_000;
 
     fn health_lost(exec: u64) -> KernelEvent {

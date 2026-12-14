@@ -18,15 +18,151 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use std::time::Instant;
+
+use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
 
-use super::host_control::{
-    AttemptGrant, AttemptKey, AttemptLoans, AttemptProof, AttemptResidue, AttemptReturns,
+use super::capabilities::{
+    AttemptKey, AttemptOp, RetainedCleanupFacts, SandboxFacts, StandingCustodyHandle,
     StandingServiceRecord,
 };
-use super::host_kernel::ExecutorOutcome;
-use crate::object_contract::FailureResidue;
-use super::staging::StagedTempDir;
+use super::exec_ctx::{ExecCtx, OwnerBudget};
+use super::kernel::ExecutorOutcome;
+use super::receipt_store::StorageEvidence;
+use super::staging::{MaterialRevocationScope, RevocableView, StagedTempDir};
+use crate::contract::{
+    FailureResidue, HostObjectAbsenceProof, HostObjectKind, StaticProviderBinding,
+};
+
+/// Immutable per-attempt grant passed by value into `AttemptRuntime::spawn` (U1 / U4).
+///
+/// Non-`Clone`, non-`Default`, non-`Deserialize`, private `_sealed` field; constructed ONLY
+/// inside `HostControl` at T04 admission.
+#[derive(Debug)]
+pub(crate) struct AttemptGrant {
+    pub key: AttemptKey,
+    pub kind: HostObjectKind,
+    pub op: AttemptOp,
+    pub spec: Value,
+    pub budget: OwnerBudget,
+    pub admitted_at: Instant,
+    pub deadline_at: Instant,
+    pub ctx: ExecCtx,
+    pub sandbox_facts: Option<SandboxFacts>,
+    pub material_scope: MaterialRevocationScope,
+    _sealed: (),
+}
+
+impl AttemptGrant {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_admitted(
+        key: AttemptKey,
+        kind: HostObjectKind,
+        op: AttemptOp,
+        spec: Value,
+        budget: OwnerBudget,
+        admitted_at: Instant,
+        deadline_at: Instant,
+        ctx: ExecCtx,
+        sandbox_facts: Option<SandboxFacts>,
+        material_scope: MaterialRevocationScope,
+    ) -> Self {
+        Self {
+            key,
+            kind,
+            op,
+            spec,
+            budget,
+            admitted_at,
+            deadline_at,
+            ctx,
+            sandbox_facts,
+            material_scope,
+            _sealed: (),
+        }
+    }
+
+    /// Unit-test fixture constructor for isolated worker tests (SUP-HOST-CFGTEST-BOUNDARY-1214).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_unit_test(
+        key: AttemptKey,
+        kind: HostObjectKind,
+        op: AttemptOp,
+        spec: Value,
+        budget: OwnerBudget,
+        admitted_at: Instant,
+        deadline_at: Instant,
+        ctx: ExecCtx,
+        sandbox_facts: Option<SandboxFacts>,
+    ) -> Self {
+        Self {
+            key,
+            kind,
+            op,
+            spec,
+            budget,
+            admitted_at,
+            deadline_at,
+            ctx,
+            sandbox_facts,
+            material_scope: MaterialRevocationScope::standalone(),
+            _sealed: (),
+        }
+    }
+}
+
+/// Complete set of admission-bound loans matched once at T04 against full identity (U4 / U10 R4).
+///
+/// Carries only lightweight custody handles (`StandingCustodyHandle`); heavy I/O handles
+/// stay in `epoch_runtime::StandingResourceVault`.
+#[derive(Default)]
+pub(crate) struct AttemptLoans {
+    pub sandbox_id: Option<String>,
+    pub carrier: Option<StandingCustodyHandle>,
+    pub bridge: Option<StandingCustodyHandle>,
+    pub static_provider_bindings: Vec<StaticProviderBinding>,
+    pub provider_secret_views: Vec<RevocableView>,
+    pub has_live_sandbox_named: bool,
+}
+
+/// Handles and late physical evidence returned by an attempt on exit (Delta 1 D2, D7, O2).
+#[derive(Default)]
+pub(crate) struct AttemptReturns {
+    pub sandbox_id: Option<String>,
+    pub carrier: Option<StandingCustodyHandle>,
+    pub bridge: Option<StandingCustodyHandle>,
+    pub late_native_id: Option<String>,
+    pub cleanup_facts: Option<RetainedCleanupFacts>,
+}
+
+/// Residue reported on attempt exit (Delta 1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AttemptResidue {
+    None,
+    Present,
+    Unknown,
+}
+
+impl From<AttemptResidue> for FailureResidue {
+    fn from(value: AttemptResidue) -> Self {
+        match value {
+            AttemptResidue::None => Self::None,
+            AttemptResidue::Present => Self::Present,
+            AttemptResidue::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// Optional proof attached to an attempt exit (Delta 1).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum AttemptProof {
+    CreateReceipt { outcome_digest: String },
+    StorageEvidence(StorageEvidence),
+    PhysicalAbsence(HostObjectAbsenceProof),
+    NeverStarted,
+}
 
 static CHILD_TICKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -133,6 +269,13 @@ impl AttemptExitNotice {
 
     pub(crate) fn proof(&self) -> Option<&AttemptProof> {
         self.proof.as_ref()
+    }
+
+    /// Test point 14: read-only check that the returned standing bridge handle exists and its
+    /// harness is ready without exposing the bridge handle.
+    #[cfg(test)]
+    pub(crate) fn returned_bridge_ready_for_test(&self) -> bool {
+        self.returns.bridge.as_ref().is_some_and(|b| b.is_alive())
     }
 
     pub(super) fn into_parts(
@@ -934,19 +1077,6 @@ where
     done_rx
 }
 
-/// Spawns a named OS thread for Epoch member supervision or detached fence teardown from the
-/// single `attempt_runtime` spawner boundary (`SC2 == 0`).
-pub(crate) fn spawn_epoch_thread<T, F>(
-    name: &'static str,
-    f: F,
-) -> std::io::Result<std::thread::JoinHandle<T>>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    std::thread::Builder::new().name(name.to_owned()).spawn(f)
-}
-
 /// Runs a short scoped helper thread (for example private mount-namespace unshare) from the
 /// single `attempt_runtime` spawner boundary (`SC2 == 0`).
 pub(crate) fn run_scoped_thread<T, F>(f: F) -> Result<T, Box<dyn std::any::Any + Send>>
@@ -1163,7 +1293,7 @@ impl AttemptRuntime {
                 reason: "attempt runtime admission is closed".to_owned(),
             };
         }
-        let lane_pool = if grant.op == super::host_control::AttemptOp::StopObject {
+        let lane_pool = if grant.op == AttemptOp::StopObject {
             &self.inner.release_lanes
         } else {
             &self.inner.exec_lanes
@@ -1200,7 +1330,7 @@ impl AttemptRuntime {
         }
 
         let guard = AttemptExitGuard::new(Arc::clone(&entry));
-        let is_release = grant.op == super::host_control::AttemptOp::StopObject;
+        let is_release = grant.op == AttemptOp::StopObject;
         let handle = AttemptHandle {
             key: key.clone(),
             runtime: self.clone(),
@@ -1516,8 +1646,8 @@ mod tests {
     use super::super::exec_ctx::{
         AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
     };
-    use super::super::host_control::{AttemptId, AttemptOp, StandingServiceKind};
-    use crate::object_contract::HostObjectKind;
+    use super::super::capabilities::{AttemptId, StandingServiceKind};
+    use crate::contract::HostObjectKind;
     use serde_json::json;
 
     fn test_grant(id: u64, object_id: &str) -> AttemptGrant {

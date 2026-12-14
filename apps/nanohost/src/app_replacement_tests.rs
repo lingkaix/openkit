@@ -1,9 +1,9 @@
 //! App replacement through the native Core listener, resident shim, and NanoHost session owner.
 
-use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
-use crate::live_inspection::{InspectionState, ReadinessInventory};
-use crate::openshell_client::{WorkerBootstrapCompletion, WorkerBootstrapMonitor};
-use crate::sandbox_bridge::OpenSandboxBridge;
+use crate::epoch_runtime::{EpochCoordinator, EpochFault};
+use crate::observe::{InspectionState, ReadinessInventory};
+use crate::epoch_runtime::{WorkerBootstrapCompletion, WorkerBootstrapMonitor};
+use crate::epoch_runtime::OpenSandboxBridge;
 use crate::session_test_peer::{AppPeer, FixtureRoot, session_inputs};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -101,7 +101,7 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
             tokio::spawn(async move {
                 projection
                     .forward(
-                        crate::sandbox_bridge::RouteFamily::WorkerControl,
+                        crate::contract::RouteFamily::WorkerControl,
                         request,
                         respond,
                         BINDING,

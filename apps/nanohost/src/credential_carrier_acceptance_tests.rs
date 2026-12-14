@@ -17,9 +17,11 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::credential_carrier::{CredentialBinding, CredentialCarrier, parse_bindings};
-use crate::file_transfer::{FileStage, VerifiedFile};
-use crate::persistent_volume::{PersistentVolumeStore, StorageMount};
+use crate::contract::{CredentialBinding, parse_bindings};
+use crate::epoch_runtime::CredentialCarrier;
+use crate::exec_core::{FileStage, VerifiedFile};
+use crate::durable_store::PersistentVolumeStore;
+use crate::epoch_runtime::StorageMount;
 
 /// Runtime-only synthetic material; never format it in an assertion or diagnostic.
 fn synthetic() -> Vec<u8> {
@@ -49,8 +51,8 @@ impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("openkit-carrier-oracle-{}", component()));
         fs::create_dir_all(&root).unwrap();
-        let store = crate::persistent_volume::tests::test_store(&root.join("retained"));
-        let (_, volume) = crate::persistent_volume::tests::stored_association(
+        let store = crate::durable_store::tests::test_store(&root.join("retained"));
+        let (_, volume) = crate::durable_store::tests::stored_association(
             &store,
             "storage-one",
             "sandbox-one",
@@ -85,8 +87,13 @@ impl Fixture {
     }
 
     fn prepare(&self, binding: CredentialBinding) -> Result<Vec<File>, &'static str> {
+        let vol_mounts: Vec<crate::contract::VolumeMount> = self
+            .mounts()
+            .into_iter()
+            .map(|m| crate::contract::VolumeMount { source: m.source, target: m.target })
+            .collect();
         self.store.prepare_credential_targets(
-            &self.mounts(),
+            &vol_mounts,
             &[binding],
             unsafe { libc::geteuid() },
             unsafe { libc::getegid() },
@@ -422,7 +429,7 @@ fn credential_carrier_import_refuses_short_long_and_wrong_digest_bodies() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn credential_carrier_capture_refuses_copied_plaintext_without_publishing_bytes() {
     let fixture = Fixture::new();
-    use crate::epoch_coordinator::EpochCoordinator;
+    use crate::epoch_runtime::EpochCoordinator;
 
     let (coordinator, worktree) =
         EpochCoordinator::admitted_collection_fixture(&fixture.root.join("collection")).await;
@@ -436,8 +443,8 @@ async fn credential_carrier_capture_refuses_copied_plaintext_without_publishing_
         "checkValues":{"runtimeEnv":[String::from_utf8(material.clone()).unwrap()],
             "loopbackDigests":[format!("{:x}", Sha256::digest(synthetic())), format!("{:x}", Sha256::digest(synthetic()))]}
     });
-    let delivery = crate::workspace_collect::execute_collect(&coordinator, &request_id, &input);
-    let crate::workspace_collect::WorkspaceCollectDelivery::Json { body, .. } = delivery else {
+    let delivery = crate::workers::execute_collect(&coordinator, &request_id, &input);
+    let crate::durable_store::WorkspaceCollectDelivery::Json { body, .. } = delivery else {
         panic!("credential-bearing capture published a candidate");
     };
     let output: Value = serde_json::from_slice(&body).unwrap();
@@ -532,7 +539,7 @@ fn credential_carrier_qualified_tmpfs_lifetime_and_single_file_projection() {
             "carrier mount flag missing"
         );
     }
-    let config = crate::openshell_client::storage_driver_config(&mounts)
+    let config = crate::epoch_runtime::storage_driver_config(&mounts)
         .unwrap()
         .unwrap();
     let docker = match config.fields["docker"].kind.as_ref().unwrap() {
@@ -1030,7 +1037,7 @@ fn credential_carrier_qualified_installed_helper_accepts_exact_readonly_view_and
 /// Complete outer carriage is checked before any helper sees its declared frame.
 #[tokio::test]
 async fn credential_carrier_outer_import_refuses_excess_in_one_or_split_data_frames() {
-    use crate::nanocore_session::fetch_transfer_import_bytes;
+    use crate::session::fetch_transfer_import_bytes;
     use bytes::Bytes;
     for case in [
         "exact",
@@ -1122,7 +1129,7 @@ async fn credential_carrier_outer_import_refuses_excess_in_one_or_split_data_fra
                 "sbxi_00000000-0000-7000-8000-000000000001"
             );
             assert_eq!(entry.attachment_generation, 1);
-            let crate::sandbox_bridge::ImportEntry::File { file, .. } = entry.entry else {
+            let crate::exec_core::ImportEntry::File { file, .. } = entry.entry else {
                 panic!("file import changed kind");
             };
             let mut actual = Vec::new();
@@ -1253,7 +1260,7 @@ fn credential_carrier_qualified_earlier_backend_sees_source_and_caller_can_manag
         "earlier backend cannot see carrier source"
     );
     assert!(
-        crate::openshell_client::storage_driver_config(&mounts)
+        crate::epoch_runtime::storage_driver_config(&mounts)
             .unwrap()
             .is_some(),
         "renderer could not prove namespace-scoped source"
@@ -1381,7 +1388,7 @@ fn credential_carrier_qualified_fenced_recovery_handles_namespace_loss_and_parti
                 "namespace loss did not leave an empty underlying directory"
             );
         }
-        crate::credential_carrier::remove_fenced_epoch_carriers(&run_root).unwrap();
+        crate::epoch_runtime::remove_fenced_epoch_carriers(&run_root).unwrap();
         assert!(!carrier_root.exists(), "fenced carrier residue survived");
     }
     for case in [
@@ -1426,7 +1433,7 @@ fn credential_carrier_qualified_fenced_recovery_handles_namespace_loss_and_parti
                 "foreign fixture mount failed"
             );
         }
-        let result = crate::credential_carrier::remove_fenced_epoch_carriers(&run_root);
+        let result = crate::epoch_runtime::remove_fenced_epoch_carriers(&run_root);
         if case == "empty-partial" {
             assert!(
                 result.is_ok() && !generated.exists(),

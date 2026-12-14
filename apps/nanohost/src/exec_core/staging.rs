@@ -7,12 +7,21 @@
 //! are removed on the isolated cleanup lane before `AttemptExited`.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, compiler_fence};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+use ring::rand::{SecureRandom, SystemRandom};
+use sha2::{Digest, Sha256};
+
+use crate::contract::{CHUNK_BYTES, EVIDENCE_BYTES};
+
+const FILE_STAGE_RESERVE_BYTES: u64 = 1_000_000_000;
+static FILE_STAGE_RESERVED_BYTES: Mutex<u64> = Mutex::new(0);
 
 static STAGED_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1028,6 +1037,377 @@ impl Drop for StagedTempDir {
         let _ = self.remove_now();
     }
 }
+
+/// A private partial file. Drop removes its complete request directory on every exit,
+/// and scrubs/truncates any unsealed anonymous memory stage before closing its descriptor.
+pub(crate) struct FileStage {
+    file: File,
+    directory: Option<PathBuf>,
+    length: u64,
+    maximum: u64,
+    remaining: u64,
+    sealed: bool,
+    digest: Sha256,
+}
+
+impl FileStage {
+    /// Reserves worst-case overlap before the first body write, on the supplied local disk.
+    pub(crate) fn create(root: &Path, maximum: u64, overlap: u64) -> io::Result<Self> {
+        let mut parent = PathBuf::new();
+        for component in root.components() {
+            parent.push(component);
+            if !parent.exists() {
+                match fs::DirBuilder::new().mode(0o700).create(&parent) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            if !fs::symlink_metadata(&parent)?.file_type().is_dir() {
+                return Err(file_stage_invalid());
+            }
+        }
+        let directory_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)?;
+        let wanted = maximum
+            .checked_add(overlap)
+            .and_then(|bytes| bytes.checked_add(65_536))
+            .ok_or_else(file_stage_invalid)?;
+        let mut reserved = FILE_STAGE_RESERVED_BYTES
+            .lock()
+            .map_err(|_| file_stage_invalid())?;
+        let next_reserved = reserved.checked_add(wanted).ok_or_else(file_stage_invalid)?;
+        require_file_stage_capacity(&directory_fd, next_reserved)?;
+        let mut random = [0_u8; 24];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| file_stage_invalid())?;
+        let directory = root.join(
+            random
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        );
+        fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(directory.join("partial"))
+        {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = fs::remove_dir(&directory);
+                return Err(error);
+            }
+        };
+        *reserved = next_reserved;
+        Ok(Self {
+            file,
+            directory: Some(directory),
+            length: 0,
+            maximum,
+            remaining: wanted,
+            sealed: false,
+            digest: Sha256::new(),
+        })
+    }
+
+    /// Stages credential carriage only in a sealed anonymous memory inode.
+    /// No disk reservation or pathname is created for this private branch.
+    pub(crate) fn create_memory(maximum: u64) -> io::Result<Self> {
+        if maximum > EVIDENCE_BYTES {
+            return Err(file_stage_invalid());
+        }
+        let raw = unsafe {
+            libc::memfd_create(
+                c"openkit-private-import".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            file: unsafe { File::from_raw_fd(raw) },
+            directory: None,
+            length: 0,
+            maximum,
+            remaining: 0,
+            sealed: false,
+            digest: Sha256::new(),
+        })
+    }
+
+    /// Verifies a complete source before a helper or a retained result can use it.
+    pub(crate) fn complete(mut self, expected: Option<(u64, &str)>) -> io::Result<VerifiedFile> {
+        self.file.sync_all()?;
+        if let Some(directory) = &self.directory {
+            require_file_stage_capacity(
+                &File::open(directory)?,
+                *FILE_STAGE_RESERVED_BYTES
+                    .lock()
+                    .map_err(|_| file_stage_invalid())?,
+            )?;
+        }
+        let digest = format!("sha256:{:x}", self.digest.clone().finalize());
+        if expected.is_some_and(|(length, hash)| length != self.length || hash != digest) {
+            return Err(file_stage_invalid());
+        }
+        self.file.seek(SeekFrom::Start(0))?;
+        if let Some(directory) = &self.directory {
+            fs::rename(directory.join("partial"), directory.join("payload"))?;
+            File::open(directory)?.sync_all()?;
+        } else {
+            if unsafe {
+                libc::fcntl(
+                    self.file.as_raw_fd(),
+                    libc::F_ADD_SEALS,
+                    libc::F_SEAL_WRITE
+                        | libc::F_SEAL_GROW
+                        | libc::F_SEAL_SHRINK
+                        | libc::F_SEAL_SEAL,
+                )
+            } != 0
+            {
+                return Err(file_stage_invalid());
+            }
+            self.sealed = true;
+        }
+        Ok(VerifiedFile {
+            stage: self,
+            digest,
+            revoked: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Returns actual bytes, used to refuse nonempty optional absence or helper refusal.
+    pub(crate) fn length(&self) -> u64 {
+        self.length
+    }
+
+    /// Verifies a complete source while deferring anonymous memory seals until delivery gate entry.
+    pub(crate) fn complete_unsealed(
+        mut self,
+        expected: Option<(u64, &str)>,
+    ) -> io::Result<VerifiedFile> {
+        self.file.sync_all()?;
+        if let Some(directory) = &self.directory {
+            require_file_stage_capacity(
+                &File::open(directory)?,
+                *FILE_STAGE_RESERVED_BYTES
+                    .lock()
+                    .map_err(|_| file_stage_invalid())?,
+            )?;
+        }
+        let digest = format!("sha256:{:x}", self.digest.clone().finalize());
+        if expected.is_some_and(|(length, hash)| length != self.length || hash != digest) {
+            return Err(file_stage_invalid());
+        }
+        self.file.seek(SeekFrom::Start(0))?;
+        if let Some(directory) = &self.directory {
+            fs::rename(directory.join("partial"), directory.join("payload"))?;
+            File::open(directory)?.sync_all()?;
+        }
+        Ok(VerifiedFile {
+            stage: self,
+            digest,
+            revoked: Arc::new(AtomicBool::new(false)),
+        })
+    }
+}
+
+fn scrub_and_truncate_memfd(file: &mut File, length: u64) {
+    if length > 0 && file.seek(SeekFrom::Start(0)).is_ok() {
+        let zeros = [0_u8; CHUNK_BYTES];
+        let mut left = length;
+        while left > 0 {
+            let chunk = left.min(zeros.len() as u64) as usize;
+            if file.write_all(&zeros[..chunk]).is_err() {
+                break;
+            }
+            left -= chunk as u64;
+        }
+    }
+    let _ = file.set_len(0);
+}
+
+impl Write for FileStage {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > CHUNK_BYTES || bytes.len() as u64 > self.maximum - self.length {
+            return Err(file_stage_invalid());
+        }
+        let written = self.file.write(bytes)?;
+        self.digest.update(&bytes[..written]);
+        self.length += written as u64;
+        if self.directory.is_some() {
+            self.remaining -= written as u64;
+            *FILE_STAGE_RESERVED_BYTES
+                .lock()
+                .map_err(|_| file_stage_invalid())? -= written as u64;
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Drop for FileStage {
+    fn drop(&mut self) {
+        if let Some(directory) = &self.directory {
+            if fs::remove_dir_all(directory).is_ok()
+                && let Ok(mut reserved) = FILE_STAGE_RESERVED_BYTES.lock()
+            {
+                *reserved -= self.remaining;
+            }
+        } else if !self.sealed && self.length > 0 {
+            if self.file.metadata().is_ok_and(|meta| meta.len() > 0) {
+                scrub_and_truncate_memfd(&mut self.file, self.length);
+            } else {
+                let _ = self.file.set_len(0);
+            }
+        }
+    }
+}
+
+/// Complete exact body retained on disk or sealed memfd. Transient carriage only.
+pub(crate) struct VerifiedFile {
+    stage: FileStage,
+    digest: String,
+    revoked: Arc<AtomicBool>,
+}
+
+impl VerifiedFile {
+    #[cfg(test)]
+    pub(crate) fn stage_directory_for_test(&self) -> Option<&Path> {
+        self.stage.directory.as_deref()
+    }
+
+    /// Reopens and rehashes the same single-link regular file before each delivery attempt.
+    pub(crate) fn reader(&self) -> io::Result<File> {
+        if self.revoked.load(Ordering::SeqCst) {
+            return Err(file_stage_invalid());
+        }
+        let mut file = if let Some(directory) = &self.stage.directory {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(directory.join("payload"))?
+        } else {
+            self.stage.file.try_clone()?
+        };
+        file.seek(SeekFrom::Start(0))?;
+        let before = file.metadata()?;
+        if !before.is_file()
+            || before.nlink() != if self.stage.directory.is_some() { 1 } else { 0 }
+            || before.len() != self.length()
+        {
+            return Err(file_stage_invalid());
+        }
+        let mut hash = Sha256::new();
+        let mut buffer = [0_u8; CHUNK_BYTES];
+        let mut read = 0_u64;
+        while read < self.length() {
+            let wanted = (self.length() - read).min(CHUNK_BYTES as u64) as usize;
+            let count = file.read(&mut buffer[..wanted])?;
+            if count == 0 {
+                return Err(file_stage_invalid());
+            }
+            hash.update(&buffer[..count]);
+            read += count as u64;
+        }
+        let after = file.metadata()?;
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || after.len() != before.len()
+            || after.nlink() != before.nlink()
+            || before.mtime() != after.mtime()
+            || before.mtime_nsec() != after.mtime_nsec()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+            || format!("sha256:{:x}", hash.finalize()) != self.digest
+        {
+            return Err(file_stage_invalid());
+        }
+        file.seek(SeekFrom::Start(0))?;
+        Ok(file)
+    }
+
+    /// Actual immutable body size.
+    pub(crate) fn length(&self) -> u64 {
+        self.stage.length
+    }
+
+    /// Digest of the exact body, independent of transfer framing.
+    pub(crate) fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    /// Applies immutable seals to an unsealed anonymous memory inode immediately before delivery.
+    pub(crate) fn seal_for_delivery(&mut self) -> io::Result<()> {
+        if self.revoked.load(Ordering::SeqCst) {
+            return Err(file_stage_invalid());
+        }
+        if self.stage.directory.is_some() || self.stage.sealed {
+            return Ok(());
+        }
+        if unsafe {
+            libc::fcntl(
+                self.stage.file.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_WRITE
+                    | libc::F_SEAL_GROW
+                    | libc::F_SEAL_SHRINK
+                    | libc::F_SEAL_SEAL,
+            )
+        } != 0
+        {
+            return Err(file_stage_invalid());
+        }
+        self.stage.sealed = true;
+        Ok(())
+    }
+}
+
+/// One completely admitted source entry for the existing reference import.
+pub(crate) enum ImportEntry {
+    /// Exact verified bytes and the normalized executable fact.
+    File {
+        /// Only worker-supply files may be executable.
+        executable: bool,
+        /// Staged bytes with verified digest and length.
+        file: VerifiedFile,
+    },
+    /// A declared worker-supply directory with no file payload or metadata.
+    Directory,
+}
+
+fn file_stage_invalid() -> io::Error {
+    io::Error::other("File carriage integrity verification failed.")
+}
+
+fn require_file_stage_capacity(directory: &File, reserved: u64) -> io::Result<()> {
+    let mut state = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::fstatvfs(directory.as_raw_fd(), state.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let state = unsafe { state.assume_init() };
+    let available = u128::from(state.f_bavail) * u128::from(state.f_frsize);
+    if available < u128::from(FILE_STAGE_RESERVE_BYTES) + u128::from(reserved) {
+        return Err(io::Error::other("File carriage capacity unavailable."));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "u3_material_port_tests.rs"]
+mod u3_material_port_tests;
 
 #[cfg(test)]
 mod tests {

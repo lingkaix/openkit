@@ -2,12 +2,12 @@
 //! desired snapshots. Only the production H2 client decodes their contents.
 use crate::SessionControlLoop;
 use crate::create_receipt_witness_tests as fixture;
-use crate::epoch_coordinator::EpochCoordinator;
+use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::Clock;
 use crate::exec_core::ControlEvent;
 use crate::exec_core::{GuardedReceiptSettlement, ReceiptKey};
 use crate::exec_core::{ReceiptStore, SharedReceiptStore, StorageEvidence};
-use crate::object_contract::{
+use crate::contract::{
     HostDesiredObject,
     HostObjectWant::{Absent, Forget, Run},
 };
@@ -97,7 +97,7 @@ pub(super) async fn frame(
     });
     let (desired, canonical_bytes) = timeout(
         LIMIT,
-        crate::nanocore_session::exchange_objects("http://core:80", &mut tx, &inventory),
+        crate::session::exchange_objects("http://core:80", &mut tx, &inventory),
     )
     .await
     .unwrap()
@@ -306,7 +306,7 @@ async fn standing_monitor_owned_until_proved_stop() {
     let dir = root("monitor-stop");
     let (_host, mut s) = session(&dir.0);
     seed_stop(&s.shared_receipts, ID);
-    let bridge = crate::sandbox_bridge::OpenSandboxBridge::new(
+    let bridge = crate::epoch_runtime::OpenSandboxBridge::new(
         tokio::spawn(std::future::pending()),
         String::new(),
         ID.into(),
@@ -315,7 +315,7 @@ async fn standing_monitor_owned_until_proved_stop() {
     let task = tokio::spawn(std::future::pending());
     let probe = task.abort_handle();
     let monitor =
-        crate::openshell_client::WorkerBootstrapMonitor::from_test_task(task, bridge.task_handle());
+        crate::epoch_runtime::WorkerBootstrapMonitor::from_test_task(task, bridge.task_handle());
     seed_resident(&mut s, Some(monitor), false, None);
     assert!(points::observe_standing_monitor_alive(&s.control, ID));
     let (_guard, pause) = points::arm_standing_monitor_custody();
@@ -346,7 +346,7 @@ pub(super) async fn metadata_session(
     EpochCoordinator,
     SessionControlLoop,
     tokio::sync::mpsc::UnboundedReceiver<String>,
-    crate::docker_ingress::DockerIngress,
+    crate::epoch_runtime::DockerIngress,
 ) {
     let (mut host, _) = EpochCoordinator::collection_fixture(dir);
     host.fixture_invalidation_reports(dir);
@@ -355,10 +355,10 @@ pub(super) async fn metadata_session(
     let mut s = fixture::open_session(dir, &dir.join("receipts"), &host);
     fixture::resident(&mut s, "native-id".into());
     let gate =
-        crate::docker_ingress::DockerIngress::start(&dir.join("admitted"), &dir.join("d.sock"))
+        crate::epoch_runtime::DockerIngress::start(&dir.join("admitted"), &dir.join("d.sock"))
             .unwrap();
     gate.finish_startup().unwrap();
-    gate.admit(&crate::openshell_address::sandbox_name(ID).unwrap())
+    gate.admit(&crate::contract::sandbox_name(ID).unwrap())
         .unwrap();
     s.sandbox_deps.docker_ingress = Some(gate.handle());
     (host, s, peer, gate)

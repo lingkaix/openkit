@@ -7,7 +7,7 @@ mod r5;
 
 const STOP_AT: u64 = 100;
 const DEADLINE: u64 = STOP_AT + 120_000;
-const JOIN_WINDOW: Duration = Duration::from_millis(crate::object_contract::CANCEL_JOIN_GRACE_MS);
+const JOIN_WINDOW: Duration = Duration::from_millis(crate::contract::CANCEL_JOIN_GRACE_MS);
 const GRACE: u64 = DEADLINE + 15_000;
 
 fn health_lost(exec: u64) -> Observation {
@@ -429,8 +429,8 @@ async fn gs_04_promoted_stop_interrupts_active_daemon_io_at_its_original_deadlin
 #[cfg(target_os = "linux")]
 mod image {
     use super::*;
-    use crate::image_acquisition::{oci_manifest_digest, test_oci_archive};
-    use crate::image_store::StoreLineage;
+    use crate::durable_store::{oci_manifest_digest, test_oci_archive};
+    use crate::durable_store::StoreLineage;
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -693,8 +693,8 @@ mod transfer_gate {
             EpochCoordinator::COLLECTION_FIXTURE_NAME.as_bytes(),
         ));
         for (key, value) in [
-            (crate::openshell_address::INCARNATION_LABEL, ORIGINAL),
-            (crate::openshell_address::EPOCH_LABEL, EPOCH),
+            (crate::contract::INCARNATION_LABEL, ORIGINAL),
+            (crate::contract::EPOCH_LABEL, EPOCH),
         ] {
             let entry = [field(0x0a, key.as_bytes()), field(0x12, value.as_bytes())].concat();
             metadata.extend(field(0x22, &entry));
@@ -761,19 +761,19 @@ mod transfer_gate {
     // Pause after the real H2 body is fully verified. On cancellation still hand
     // the successful fetch to the worker; only the production proof gate can refuse it.
     struct HeldImport {
-        fetcher: crate::file_transfer::H2TransferImportFetcher,
+        fetcher: crate::workers::H2TransferImportFetcher,
         release: Arc<tokio::sync::Notify>,
         staged: Arc<tokio::sync::Notify>,
     }
 
-    impl crate::file_transfer::TransferImportFetcher for HeldImport {
+    impl crate::workers::TransferImportFetcher for HeldImport {
         fn fetch_import<'a>(
             &'a self,
             ctx: &'a crate::exec_core::ExecCtx,
             id: &'a str,
             root: &'a std::path::Path,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<
-            (crate::nanocore_session::RawImportEntry, Option<Value>), &'static str,
+            (crate::session::RawImportEntry, Option<Value>), &'static str,
         >> + Send + 'a>> {
             Box::pin(async move {
                 let body = self.fetcher.fetch_import(ctx, id, root).await?;
@@ -829,7 +829,7 @@ mod transfer_gate {
             let release = Arc::new(tokio::sync::Notify::new());
             let staged = Arc::new(tokio::sync::Notify::new());
             let grant = if private {
-                use crate::file_transfer::{
+                use crate::workers::{
                     H2TransferImportFetcher, OpenShellTransferClient, TransferImportWorkerDeps,
                     run_transfer_import_attempt,
                 };
@@ -849,6 +849,7 @@ mod transfer_gate {
 
 
                     file_staging_root: env.file_staging_root.clone(),
+                    vault: crate::epoch_runtime::StandingResourceVault::new(),
                 };
                 let observed = DispatchedAttempt::from(&grant);
                 let spawn = runtime.attempt_runtime.spawn(grant, loans,
@@ -1104,7 +1105,7 @@ mod sibling_progress {
     include!("r5_create_tests.rs");
 
     use super::*;
-    use crate::persistent_volume::tests::{stored_association, stored_layout, test_store};
+    use crate::durable_store::tests::{stored_association, stored_layout, test_store};
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1118,7 +1119,7 @@ mod sibling_progress {
     // Distinct incarnation, storage, lease and command identities. Use the same
     // real policy and request-digest envelope as the Core receipt witnesses.
     fn second_sandbox(root: &FixtureRoot) -> Value {
-        let name = crate::openshell_address::sandbox_name(OTHER).unwrap();
+        let name = crate::contract::sandbox_name(OTHER).unwrap();
         let store = test_store(&root.0.join("volumes"));
         stored_association(&store, "storage-two", &name, 1);
         let fixtures: Vec<Value> =
@@ -1164,7 +1165,7 @@ mod sibling_progress {
                 tokio::select! {
                     biased;
                     Some(msg) = runtime.owner_rx.recv() => {
-                        if let crate::sandbox_worker::OwnerControlMsg::AttemptProgress {
+                        if let crate::workers::OwnerControlMsg::AttemptProgress {
                             key, facts: Some(facts), ..
                         } = &msg {
                             created |= key == &grant.key && facts["state"] == "created"
@@ -1229,7 +1230,7 @@ mod sibling_progress {
             spec: json!({
                 "operation":"export","purpose":"terminal","incarnationId":OTHER,"sandboxId":OTHER,
                 "slot":"outputs","relativePath":"report.txt","presence":"required",
-                "maxByteLength":crate::sandbox_bridge::FILE_EFFECT_MAX_BYTES,
+                "maxByteLength":crate::epoch_runtime::FILE_EFFECT_MAX_BYTES,
                 "packageSnapshotId":spec["packageSnapshotId"],"leaseId":spec["leaseId"],
                 "backendSessionId":OTHER,"terminalBarrierProved":true,"finalStatusAccepted":true
             }),
@@ -1301,11 +1302,11 @@ mod sibling_progress {
         });
         let (mut host, peer, native) = stop_peer(&root).await;
         let spec = second_sandbox(&root);
-        let name = crate::openshell_address::sandbox_name(OTHER).unwrap();
+        let name = crate::contract::sandbox_name(OTHER).unwrap();
         // The Create peer returns Ready, then declines the Worker Shim RPC.
         // No delete is sent to this peer. Use a fresh peer for the subsequent
         // file/Stop phase, keeping the same native ID, name and Epoch.
-        let (client, mut gateway) = crate::openshell_client::tests::create_gateway_fixture_for(
+        let (client, mut gateway) = crate::epoch_runtime::tests::create_gateway_fixture_for(
             "foreign-delete-completed",
             &name,
             Some((OTHER, EPOCH)),
@@ -1317,7 +1318,7 @@ mod sibling_progress {
         let mut runtime = stop_session(&root, &host, native);
         if op != Operation::Create {
             create(&mut runtime, &spec).await;
-            let (client, next) = crate::openshell_client::tests::create_gateway_fixture_for(
+            let (client, next) = crate::epoch_runtime::tests::create_gateway_fixture_for(
                 "ready-export",
                 &name,
                 Some((OTHER, EPOCH)),
@@ -1326,8 +1327,8 @@ mod sibling_progress {
             assert_eq!(host.inspect_storage("storage-two", 1)["state"], "attached");
             host.fixture_gateway(client);
             runtime.worker_env = host.worker_env();
-            runtime.sandbox_deps = host.sandbox_worker_deps(
-                runtime.shared_receipts.clone(), runtime.owner_bridge.clone(),
+            runtime.sandbox_deps = crate::workers::build_sandbox_worker_deps(&host, 
+                runtime.shared_receipts.clone(), runtime.owner_bridge.clone(), crate::epoch_runtime::StandingResourceVault::new(),
             );
             gateway.peer.abort();
             gateway = next;

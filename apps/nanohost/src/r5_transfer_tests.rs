@@ -99,7 +99,7 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         let proof_ctx = create.ctx.clone();
         let proof_facts = facts.clone();
         let proof = tokio::spawn(async move {
-            crate::file_transfer::prove_sandbox_with_ctx(
+            crate::workers::prove_sandbox_with_ctx(
                 &env.client, &env.physical_epoch, &proof_facts, &proof_ctx,
             ).await
         });
@@ -115,10 +115,10 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         body.send_trailers(trailers).unwrap();
         let observed = timeout(Duration::from_secs(3), proof).await.unwrap().unwrap().unwrap();
         assert_eq!(observed.id, "native-id");
-        let bridge = crate::sandbox_bridge::OpenSandboxBridge::new(
+        let bridge = crate::epoch_runtime::OpenSandboxBridge::new(
             tokio::spawn(std::future::pending()), "fixture-only".into(), "binding".into(), true,
         );
-        let bootstrap = crate::openshell_client::WorkerBootstrapMonitor::from_test_task(
+        let bootstrap = crate::epoch_runtime::WorkerBootstrapMonitor::from_test_task(
             tokio::spawn(std::future::pending()), bridge.task_handle(),
         );
         use crate::exec_core::{PublicationProposal, StandingServiceKind, StandingServiceRecord};
@@ -126,12 +126,12 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
             sandbox_id: ORIGINAL.into(), facts, carrier: None,
         }, session.clock.now());
         session.control.publish(create.key.clone(), PublicationProposal::AdoptStandingService {
-            sandbox_id: ORIGINAL.into(), bridge: Some(bridge),
+            sandbox_id: ORIGINAL.into(), bridge: Some(session.sandbox_deps.vault.store_bridge(bridge)),
             service: StandingServiceRecord {
                 kind: StandingServiceKind::Bridge, incarnation_id: ORIGINAL.into(), service_id: "bridge".into(),
             },
         }, session.clock.now());
-        session.control.attach_standing_bootstrap(&create.key, ORIGINAL, bootstrap, session.clock.now());
+        session.control.attach_standing_bootstrap(&create.key, ORIGINAL, session.sandbox_deps.vault.store_bootstrap(bootstrap), session.clock.now());
         crate::create_receipt_witness_tests::join_fixture_create(
             &mut session, create.key, json!({"bridgeOpen":true}), None,
         );

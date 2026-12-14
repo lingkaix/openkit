@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::image_store::{
+use crate::durable_store::{
     ImageStore, LocalArchiveError, StoreEntryStatus, StoreError, StoreLineage,
 };
 

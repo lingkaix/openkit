@@ -1,6 +1,36 @@
 //! Real Node native HTTPS/HTTP2 admission and durable readiness regression.
 
-use super::*;
+use crate::session::*;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use bytes::Bytes;
+use http::Response;
+use rustls::ClientConnection;
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use crate::contract::{NANOHOST_TRANSPORT_REVISION, NANOHOST_TRANSPORT_REVISION_HEADER};
+use crate::exec_core::{CredentialSelectionContext, CredentialSlot};
+
+fn test_startup_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(120)
+}
+
+fn test_outer_credentials() -> (CredentialSelectionContext, CredentialPresentationOutcome) {
+    let context = CredentialSelectionContext {
+        identity_id: "nanohost-a".to_string(),
+        deployment_id: "deployment-a".to_string(),
+    };
+    let presentation = CredentialPresentationOutcome::Presented {
+        slot: CredentialSlot::A,
+        token_id: "token-a".to_string(),
+        secret: "okt_FAKE_714a".to_string(),
+    };
+    (context, presentation)
+}
+
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -134,12 +164,12 @@ async fn assert_native_tls_ready(fragment: bool) {
         },
     )
     .expect("exclusive fixture CA trust");
-    let (mut context, mut presentation) = super::tests::test_outer_credentials();
+    let (mut context, mut presentation) = test_outer_credentials();
     context.deployment_id = input["deploymentId"].as_str().unwrap().to_owned();
     if let CredentialPresentationOutcome::Presented { secret, .. } = &mut presentation {
         *secret = input["secret"].as_str().unwrap().to_owned();
     }
-    let startup_deadline = super::tests::test_startup_deadline();
+    let startup_deadline = test_startup_deadline();
     let generation = tokio::time::timeout(Duration::from_secs(5), async {
         let io = if fragment {
             AsyncRustlsClientStream {
@@ -299,7 +329,7 @@ async fn assert_silent_startup<IO: AsyncRead + AsyncWrite + Unpin + Send + 'stat
     let started = tokio::time::Instant::now();
     let startup_deadline = started + Duration::from_secs(120);
     tokio::time::advance(connection_elapsed).await;
-    let (context, presentation) = super::tests::test_outer_credentials();
+    let (context, presentation) = test_outer_credentials();
     let failure = tokio::time::timeout(
         Duration::from_secs(121) - connection_elapsed,
         run_outer_session(
@@ -377,8 +407,8 @@ async fn ready_session_outlives_startup_deadline() {
             }
         }
     });
-    let (context, presentation) = super::tests::test_outer_credentials();
-    let startup_deadline = super::tests::test_startup_deadline();
+    let (context, presentation) = test_outer_credentials();
+    let startup_deadline = test_startup_deadline();
     let result = run_outer_session(
         client,
         "http://localhost",
@@ -442,12 +472,12 @@ async fn assert_native_tls_verification_rejected(
 ) {
     let origin = format!("https://{host}:{}", input["port"].as_u64().unwrap());
     let transport = prepare_verified_session_transport(&origin, &trust).unwrap();
-    let (mut context, mut presentation) = super::tests::test_outer_credentials();
+    let (mut context, mut presentation) = test_outer_credentials();
     context.deployment_id = input["deploymentId"].as_str().unwrap().to_owned();
     if let CredentialPresentationOutcome::Presented { secret, .. } = &mut presentation {
         *secret = input["secret"].as_str().unwrap().to_owned();
     }
-    let startup_deadline = super::tests::test_startup_deadline();
+    let startup_deadline = test_startup_deadline();
     let failure = tokio::time::timeout(Duration::from_secs(5), async {
         let io = connect_verified_session_transport(&origin, &transport, startup_deadline)
             .await
