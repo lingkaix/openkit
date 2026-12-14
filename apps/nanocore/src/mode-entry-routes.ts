@@ -3001,6 +3001,7 @@ export function createConversationService({
       turn: z.infer<typeof TurnSchema>,
       launchId: string | null
     ) => void | Promise<void>;
+    readonly awaitBeforeDispatch?: Promise<void>;
   }) => Promise<z.infer<typeof TurnSchema>>;
   readonly goalServices?: () => GoalOwnerServices;
   readonly knowledgeAgent?: import('./operation-composition.js').OperationInvocationDependencies['knowledgeAgent'];
@@ -5585,6 +5586,7 @@ export function createConversationService({
                     requestedAgentId: delegation.taskDecision!.worker.agentId,
                     ...(proposed.modelId ? { modelId: proposed.modelId } : {}),
                     reservedTurnId,
+                    awaitBeforeDispatch: publication,
                     onTurnCreated: async (created, launchId) => {
                       await onAdmitted(created, launchId);
                       const taskDb = repositoryWorkspaceDb(targetWorkspaceId);
@@ -6032,6 +6034,7 @@ export function createTaskStartOperation({
       turn: z.infer<typeof TurnSchema>,
       launchId: string | null
     ) => void | Promise<void>;
+    readonly awaitBeforeDispatch?: Promise<void>;
   }) => Promise<z.infer<typeof TurnSchema>>;
   readonly workerCoordinatorCandidates: (
     store: FsStore,
