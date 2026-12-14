@@ -218,6 +218,37 @@ async fn stop_with_observation(tag: &str, expected: &str, observation: Value) {
         "expected T21 with claims pinned, got {obj}, same volume admitted={admitted}");
 }
 
+// A full snapshot can omit a same-Epoch object without proving its absence.
+#[tokio::test]
+async fn same_epoch_omission_keeps_unknown_sandbox_and_volume() {
+    let (_root, _host, mut s) = setup("same-epoch-omission");
+    resident(&mut s, "native-a".into());
+    let grant = stop(&mut s);
+    let loans = crate::exec_core::test_points::empty_loans_for_test();
+    let spawn = s.attempt_runtime.spawn(grant, loans, |_, _, _| async move {
+        AttemptWorkResult::simple(ExecutorOutcome::Unknown {
+            what: "sandbox_stop_epoch_fault".into(),
+            inspection: "epoch_replacement_required".into(),
+            detail: None,
+        }, AttemptResidue::Unknown)
+    });
+    assert!(matches!(spawn, SpawnOutcome::Registered { .. }));
+    let notice = s.attempt_done_rx.recv().await.unwrap();
+    assert!(s.handle_attempt_exit(notice, None, None).is_ok());
+    assert_eq!(status(&mut s, ID)["phase"], "unknown");
+
+    let mut next = sandbox(OTHER, Run);
+    next.spec["storage"] = sandbox(ID, Run).spec["storage"].clone();
+    let actions = send(&mut s, 1, 3, vec![next]);
+    assert!(!actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. })));
+    let held = status(&mut s, ID);
+    assert_eq!(held["phase"], "unknown");
+    assert_eq!(held["inspection"], "epoch_replacement_required");
+    let waiting = status(&mut s, OTHER);
+    assert_eq!(waiting["phase"], "queued");
+    assert!(waiting["waitsFor"].as_array().unwrap().contains(&json!("vol:storage-one")));
+}
+
 #[tokio::test]
 async fn t20_requires_generation() {
     stop_with_observation("writer-gen", "exact_stop_attachment_generation_missing_or_mismatch", json!({

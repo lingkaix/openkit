@@ -2667,6 +2667,12 @@ fn check_retained_receipts(recovery: Recovery) {
                 })
                 .await;
                 assert!(status(&inventory, &id).is_none(), "prior object still held");
+                if successor_epoch {
+                    for q in &qs {
+                        assert!(receipts.join(format!("{q}.json")).is_file(),
+                            "omission must not retire a prior receipt");
+                    }
+                }
                 for next in &replacements {
                     let entry = status(&inventory, next["id"].as_str().unwrap()).unwrap();
                     let q = next["spec"]["createRequestId"].as_str().unwrap();
