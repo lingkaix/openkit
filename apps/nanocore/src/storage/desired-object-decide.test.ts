@@ -706,7 +706,9 @@ function lostReply(state: State, event: Keyed) {
     stages: [{ stage: 'outer-core-sql', disposition: 'committed', originalKey: event.originalKey }],
     responseJson: null,
     createdAt: observedAt,
-    expiresAt: '2026-12-15T00:00:00.000Z',
+    acknowledgedAt: null,
+    expiresAt: null,
+    receiptSeq: 1,
   };
   const replay = decide({ ...durable, existingReceipt: { status: 'match', receipt } }, event);
   expect(replay.disposition).toBe('exact-replay');

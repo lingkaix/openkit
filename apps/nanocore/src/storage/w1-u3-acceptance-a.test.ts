@@ -693,3 +693,129 @@ it('RA24 reusing a pause token on another database cannot lose the original hold
     core.sqlite.close();
   }
 }, 10000);
+
+it('RA08 maintenance cannot discard a receipt whose original ACK was lost', async () => {
+  const { client, f, h, originalKey, insert, count, posts } = await sqlSetup();
+  const kill = arm((s) =>
+    s.armKillAfterCommitBeforeReply({
+      databaseKey: f.database,
+      operation: 'write',
+      originalKey,
+    })
+  );
+  try {
+    const pending = observe(insert());
+    const ended = await within(kill.killed);
+    expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
+    expect(posts()).toHaveLength(1);
+    const cmd = posts()[0]!;
+    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+      timeout: 5000,
+    });
+    expect(count()).toBe(1);
+    const receiptCount = () =>
+      h.core.sqlite
+        .prepare("SELECT count(*) FROM idempotency_requests WHERE request_id='replay-probe'")
+        .pluck()
+        .get();
+    expect(receiptCount()).toBe(1);
+    expect(
+      h.core.sqlite
+        .prepare(
+          "SELECT acknowledged_at,expires_at FROM idempotency_requests WHERE request_id='replay-probe'"
+        )
+        .get()
+    ).toEqual({ acknowledged_at: null, expires_at: null });
+    await client.transition(f.database, {
+      kind: 'command-receipt',
+      stage: 'maintenance',
+      scope: { coreId: 'server' },
+      referenceTime: new Date(Date.now() + 90 * 86400000).toISOString(),
+    });
+    const evidence = await client.reconciler.readbackByOriginalKey({
+      databaseKey: f.database,
+      originalKey: cmd.originalKey,
+      inputDigest: cmd.inputDigest,
+    });
+    expect({ rows: count(), receipts: receiptCount(), evidence: evidence.kind }).toEqual({
+      rows: 1,
+      receipts: 1,
+      evidence: 'committed',
+    });
+  } finally {
+    kill.disarm();
+  }
+});
+
+it('RA09 a maintenance-pruned acknowledged SQL write is not proof of non-commit', async () => {
+  const { client, f, h, insert, count, posts } = await sqlSetup();
+  expect((await insert()).disposition).toBe('committed');
+  expect(posts()).toHaveLength(1);
+  const cmd = posts()[0]!;
+  const rows = () =>
+    h.core.sqlite
+      .prepare("SELECT count(*) FROM idempotency_requests WHERE request_id='replay-probe'")
+      .pluck()
+      .get();
+  expect(rows()).toBe(1);
+  await client.transition(f.database, {
+    kind: 'command-receipt',
+    stage: 'maintenance',
+    scope: { coreId: 'server' },
+    referenceTime: new Date(Date.now() + 90 * 86400000).toISOString(),
+  });
+  expect.soft(rows()).toBe(0);
+  expect
+    .soft(
+      h.core.sqlite
+        .prepare('SELECT count(*) FROM receipt_prune_horizon WHERE prune_generation>0')
+        .pluck()
+        .get()
+    )
+    .toBe(1);
+  const kill = arm((s) => s.armKillAfterCommitBeforeReply(f.target('later')));
+  try {
+    const pending = f.submit('later');
+    const ended = await within(kill.killed);
+    await pending;
+    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+      timeout: 5000,
+    });
+    const evidence = await client.reconciler.readbackByOriginalKey({
+      databaseKey: f.database,
+      originalKey: cmd.originalKey,
+      inputDigest: cmd.inputDigest,
+    });
+    expect({ rows: count(), evidence: evidence.kind }).toEqual({
+      rows: 1,
+      evidence: 'still-unknown',
+    });
+  } finally {
+    kill.disarm();
+  }
+});
+
+it('RA22 a withheld ACK cannot be reconciled while the original attempt is still pending', async () => {
+  const { f, client } = await setup();
+  const wire = f.observePosts();
+  const id = 'before-deadline';
+  const loss = arm((s) => s.armDropReplyKeepWorkerAlive(f.target(id)));
+  const pending = f.submit(id, undefined, 10000);
+  try {
+    await within(loss.dropped);
+    expect(wire.posted(id)).toHaveLength(1);
+    const evidence = await client.reconciler.readbackByOriginalKey({
+      databaseKey: f.database,
+      originalKey: f.target(id).originalKey,
+      inputDigest: wire.posted(id)[0]!.inputDigest,
+    });
+    expect(wire.writer(id).threadId).toBeGreaterThan(0);
+    expect(evidence.kind).toBe('still-unknown');
+  } finally {
+    loss.deliverLateReply();
+    await within(pending);
+    loss.disarm();
+  }
+}, 15000);

@@ -31,6 +31,7 @@ import {
 import {
   type CoreWriteEntryObservation,
   observeCoreWriteEntry,
+  readCoreWriteWorkerCounters,
 } from '../storage/core-write-test-points.js';
 import {
   host,
@@ -361,11 +362,15 @@ it('RB24 WB1 a no-op advance of an absent object produces no extra receipt', asy
       .prepare('SELECT request_key FROM idempotency_requests ORDER BY request_key')
       .pluck()
       .all();
+  const counters = growthCounters(f);
+  const initial = counters();
   const before = receipts();
   expect(f.object(objectId)).toBeNull();
   await observe(f.exchange.advanceDesiredWant(targetId, objectId, 'absent'));
   expect(f.object(objectId)).toBeNull();
   expect(receipts()).toEqual(before);
+  expect(counters()).toEqual(initial);
+  await verifyGrowthControl(f);
 });
 
 function admittedReadinessTarget<Target extends { readonly coreDb: ReturnType<typeof openCoreDb> }>(
@@ -698,5 +703,77 @@ it('RB29 WB4 transfer withdrawal cannot adopt the successor after a snapshot wai
     resume.resolve();
     await withdrawal;
     hook.mockRestore();
+  }
+}, 20000);
+
+function growthCounters(f: Awaited<ReturnType<typeof open>>) {
+  const databaseKey = journal(f).database;
+  return () => readCoreWriteWorkerCounters(databaseKey);
+}
+async function verifyGrowthControl(f: Awaited<ReturnType<typeof open>>) {
+  const counters = growthCounters(f);
+  const before = counters();
+  await f.exchange.upsertDesiredObject(targetId, simpleImage('9'.repeat(64)));
+  const after = counters();
+  expect(after.coreWrites).toBeGreaterThan(before.coreWrites);
+  expect(after.receiptInserts).toBeGreaterThan(before.receiptInserts);
+  expect(after.fullTransactions).toBeGreaterThan(before.fullTransactions);
+}
+
+it('unchanged heartbeat Sync adds no Core write, receipt or FULL transaction', async () => {
+  const f = await open();
+  await f.sync(1, 0);
+  const counters = growthCounters(f);
+  const before = counters();
+  const receipts = () =>
+    f.core.sqlite
+      .prepare('SELECT request_key FROM idempotency_requests ORDER BY request_key')
+      .pluck()
+      .all();
+  const prior = receipts();
+  await f.sync(2, 0);
+  expect(counters()).toEqual(before);
+  expect(receipts()).toEqual(prior);
+  await verifyGrowthControl(f);
+});
+
+it('RB30 WB5 loss of a committed withdrawal receipt does not prove non-commit', async () => {
+  const f = await open();
+  await f.exchange.upsertDesiredObject(targetId, simpleImage());
+  await f.sync(1, 0);
+  const client = getControlStoreWorkerClient();
+  const wire = journal(f).observePosts();
+  const databaseKey = journal(f).database;
+  const kill = arm((s) =>
+    s.armKillAfterCommitBeforeReply({ databaseKey, operation: 'core-journal' })
+  );
+  const pending = observe(f.exchange.withdrawImageObject(objectId, targetId));
+  try {
+    const { originalKey, hostIncarnation } = await within(kill.killed);
+    await within(pending);
+    expect(wire.posted(originalKey.key)).toHaveLength(1);
+    const [post] = wire.posted(originalKey.key);
+    await client.reconciler.awaitWorkerExit(hostIncarnation);
+    expect(wire.writer(originalKey.key).threadId).toBe(-1);
+    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+      timeout: 5000,
+    });
+    const read = (inputDigest: string) =>
+      client.reconciler.readbackByOriginalKey({ databaseKey, originalKey, inputDigest });
+    expect((await read(post!.inputDigest)).kind).toBe('committed');
+    const other = post!.inputDigest.replace(/[a-f0-9]$/, (c) => (c === 'a' ? 'b' : 'a'));
+    expect((await read(other)).kind).toBe('input-conflict');
+    expect(f.object(objectId)?.want).toBe('absent');
+    expect(
+      f.core.sqlite
+        .prepare(
+          "DELETE FROM idempotency_requests WHERE command_name='core-write.receipt' AND request_id=? AND input_hash=?"
+        )
+        .run(originalKey.key, post!.inputDigest).changes
+    ).toBe(1);
+    expect((await read(post!.inputDigest)).kind).toBe('still-unknown');
+  } finally {
+    kill.disarm();
+    await pending;
   }
 }, 20000);

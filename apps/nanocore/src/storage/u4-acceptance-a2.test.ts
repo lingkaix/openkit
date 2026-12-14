@@ -24,9 +24,16 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { CONTROL_WORKER_VERSION } from './control-store-worker-protocol.js';
 import { freezeCoreWriteCommand } from './core-write-command.js';
+import { isFrozenPayloadRetained } from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, targetId } from './core-write-witness-host.fixture.js';
-import { arm, journal, observe, within } from './core-write-witness-journal.fixture.js';
+import {
+  arm,
+  journal,
+  observe,
+  whilePayloadIsLive,
+  within,
+} from './core-write-witness-journal.fixture.js';
 import { openCoreDb, serverStoragePath } from './db.js';
 import { readbackNanoHostNativeByOriginalKey } from './nanohost-epoch-invalidation-native.js';
 import { createTargetPublicationBarrier } from './nanohost-transport-owner.js';
@@ -166,30 +173,14 @@ it('D4 overlapping conflicting submissions keep the committed command digest', a
 
 it('D5 direct journal releases confirmed commands while the database stays open', async () => {
   const { f, client } = await setup();
-  const commands = await import('./core-write-command.js');
   async function one(key: string) {
     const { input, options } = f.admission(key);
-    const freeze = vi.spyOn(commands, 'freezeCoreWriteCommand');
-    try {
-      await client.coreJournal(f.database, input, options);
-      expect(f.object(key)?.want).toBe('run');
-      for (const result of freeze.mock.results) {
-        if (
-          result.type === 'return' &&
-          result.value.operation === 'core-journal' &&
-          result.value.originalKey.key === key
-        ) {
-          return new WeakRef(result.value);
-        }
-      }
-      throw new Error(`No frozen journal command for ${key}`);
-    } finally {
-      // Release the spy's strong references before forcing collection.
-      freeze.mockRestore();
-    }
+    await whilePayloadIsLive(f, key, () => client.coreJournal(f.database, input, options));
+    expect(f.object(key)?.want).toBe('run');
+    return options.originalKey;
   }
-  const refs: WeakRef<object>[] = [];
-  for (let i = 0; i < 8; i++) refs.push(await one(`retention-${i}`));
+  const keys = [];
+  for (let i = 0; i < 8; i++) keys.push(await one('retention-' + i));
   const witness = new WeakRef({});
   await delay(0);
   const session = new Session();
@@ -200,7 +191,8 @@ it('D5 direct journal releases confirmed commands while the database stays open'
     session.disconnect();
   }
   expect(witness.deref()).toBeUndefined();
-  expect(refs.filter((r) => r.deref() !== undefined).length).toBe(0);
+  expect(keys.filter(isFrozenPayloadRetained)).toHaveLength(0);
+  expect(client.getOpeningRef(f.database)).toBeDefined();
 }, 15000);
 
 it('D6 after restart recover Native close with the original posted command digest', async () => {
