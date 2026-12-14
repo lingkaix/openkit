@@ -1032,7 +1032,6 @@ impl Drop for StagedTempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::host_control::AttemptId;
 
     #[test]
     fn secret_buf_zeroes_on_withdrawal_seal_and_drop() {

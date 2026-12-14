@@ -195,6 +195,8 @@ static MATERIAL_QUEUED_PUBLICATION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>
     OnceLock::new();
 static MATERIAL_REGISTRATION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static STANDING_MONITOR_CUSTODY_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static WRITER_BEFORE_ADMISSION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static WRITER_BEFORE_INDEX_PUBLISH_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static WRITER_INDEX_BEFORE_DRIVER_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static EPOCH_CLOSE_NOTIFICATION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static INGRESS_BEFORE_CONNECT_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
@@ -410,7 +412,31 @@ pub(crate) fn observe_standing_monitor_alive(control: &HostControl, sandbox_id: 
     control.has_standing_bootstrap_for_test(sandbox_id)
 }
 
-// === 4. Writer index (after durable commit, before driver copy) ===
+// === 4. Writer index (before admission, before index publish, before driver copy) ===
+
+/// Point 12: pause before the receipt writer rechecks the permit on admission (wired in U9).
+pub(crate) fn arm_writer_before_admission() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&WRITER_BEFORE_ADMISSION_SLOT))
+}
+
+#[allow(dead_code)]
+pub(crate) fn hit_writer_before_admission_blocking() {
+    if let Some(p) = current_slot(slot(&WRITER_BEFORE_ADMISSION_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+/// Point 13: pause after durable commit, before index publication send (wired in U9).
+pub(crate) fn arm_writer_before_index_publish() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&WRITER_BEFORE_INDEX_PUBLISH_SLOT))
+}
+
+#[allow(dead_code)]
+pub(crate) fn hit_writer_before_index_publish_blocking() {
+    if let Some(p) = current_slot(slot(&WRITER_BEFORE_INDEX_PUBLISH_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
 
 pub(crate) fn arm_writer_index_before_driver_copy() -> (PauseGuard, PauseController) {
     arm_slot(slot(&WRITER_INDEX_BEFORE_DRIVER_SLOT))

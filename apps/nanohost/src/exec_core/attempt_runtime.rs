@@ -1587,6 +1587,7 @@ mod tests {
             sandbox_id: Some("sbx-loan".to_owned()),
             carrier: None,
             bridge: None,
+            ..AttemptLoans::default()
         };
         let outcome = runtime.spawn(test_grant(3, "sbx-loan"), loans, |_g, _l, _h| async {
             AttemptWorkResult::simple(
