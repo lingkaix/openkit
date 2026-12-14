@@ -1120,12 +1120,38 @@ impl HostKernel {
         }
     }
 
+    /// Returns true if `(kind, spec)` identifies a Sandbox originating in a different physical
+    /// Epoch than `current_epoch` (U3 / 14:27Z ruling / H2).
+    fn spec_is_prior_epoch_sandbox(
+        kind: HostObjectKind,
+        spec: &Value,
+        current_epoch: Option<&str>,
+    ) -> bool {
+        kind == HostObjectKind::Sandbox
+            && current_epoch.is_some_and(|epoch| {
+                crate::contract::Contract::parse_sandbox_spec(spec)
+                    .ok()
+                    .is_some_and(|parsed| parsed.origin_physical_epoch != epoch)
+            })
+    }
+
+    fn is_prior_epoch_sandbox(&self, kind: HostObjectKind, spec: &Value) -> bool {
+        let current_epoch = self.session.as_ref().map(|s| s.physical_epoch.as_str());
+        Self::spec_is_prior_epoch_sandbox(kind, spec, current_epoch)
+    }
+
     /// Single enforcement point for I1: constructs `ObjectPhaseState::Absent` only with a
     /// `HostObjectAbsenceProof` whose kind matches the transition's provenance.
     fn transition_to_absent(
         obj: &mut ManagedObject,
         proof: HostObjectAbsenceProof,
+        current_epoch: Option<&str>,
     ) -> Result<(), &'static str> {
+        if matches!(proof, HostObjectAbsenceProof::NeverStarted)
+            && Self::spec_is_prior_epoch_sandbox(obj.kind, &obj.spec, current_epoch)
+        {
+            return Err("prior-epoch sandbox cannot prove NeverStarted");
+        }
         let valid = match (&obj.phase, &proof) {
             (ObjectPhaseState::Queued { .. }, HostObjectAbsenceProof::NeverStarted) => true,
             (ObjectPhaseState::Failed { .. }, HostObjectAbsenceProof::NeverStarted)
@@ -1357,12 +1383,8 @@ impl HostKernel {
                         // A prior-Epoch Sandbox cannot be declared NeverStarted by this Epoch and
                         // Host never invents an EpochReplacement fence_ref from unequal Epoch strings;
                         // its outcome stays unproved (`unknown`) until Core approves replacement.
-                        let prior_epoch_sandbox = entry.kind == HostObjectKind::Sandbox
-                            && crate::contract::Contract::parse_sandbox_spec(&entry.spec).ok().is_some_and(|spec| {
-                                self.session
-                                    .as_ref()
-                                    .is_some_and(|s| spec.origin_physical_epoch != s.physical_epoch)
-                            });
+                        let prior_epoch_sandbox =
+                            self.is_prior_epoch_sandbox(entry.kind, &entry.spec);
                         let phase = if prior_epoch_sandbox {
                             ObjectPhaseState::UnknownPreRelease {
                                 attempt: 1,
@@ -1456,6 +1478,7 @@ impl HostKernel {
         enum WithdrawalPlan {
             None,
             QueuedToAbsent,
+            PriorEpochUnproved,
             CancelAttempt {
                 kind: HostObjectKind,
                 attempt: u64,
@@ -1470,95 +1493,135 @@ impl HostKernel {
             RtcTerminalToAbsent,
         }
 
+        let current_epoch = self.session.as_ref().map(|s| s.physical_epoch.clone());
         let plan = match self.objects.get(id) {
             None => WithdrawalPlan::None,
-            Some(obj) => match (obj.kind, &obj.phase) {
-                (_, ObjectPhaseState::Queued { .. }) => WithdrawalPlan::QueuedToAbsent,
-                (
-                    kind,
-                    ObjectPhaseState::Attempting {
-                        attempt,
-                        exec_id,
-                        cancelling_grace_ms,
-                        ..
-                    },
-                ) => {
-                    // I7 / OQ-5: preserve an already-armed T12 cancel grace deadline.
-                    let emit_cancel = cancelling_grace_ms.is_none();
-                    let grace_deadline_ms = cancelling_grace_ms
-                        .unwrap_or_else(|| now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS));
-                    WithdrawalPlan::CancelAttempt {
+            Some(obj) => {
+                let is_prior = Self::spec_is_prior_epoch_sandbox(
+                    obj.kind,
+                    &obj.spec,
+                    current_epoch.as_deref(),
+                );
+                match (obj.kind, &obj.phase) {
+                    (_, ObjectPhaseState::Queued { .. }) => {
+                        if is_prior {
+                            WithdrawalPlan::PriorEpochUnproved
+                        } else {
+                            WithdrawalPlan::QueuedToAbsent
+                        }
+                    }
+                    (
+                        kind,
+                        ObjectPhaseState::Attempting {
+                            attempt,
+                            exec_id,
+                            cancelling_grace_ms,
+                            ..
+                        },
+                    ) => {
+                        // I7 / OQ-5: preserve an already-armed T12 cancel grace deadline.
+                        let emit_cancel = cancelling_grace_ms.is_none();
+                        let grace_deadline_ms = cancelling_grace_ms
+                            .unwrap_or_else(|| now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS));
+                        WithdrawalPlan::CancelAttempt {
+                            kind,
+                            attempt: *attempt,
+                            exec_id: *exec_id,
+                            grace_deadline_ms,
+                            emit_cancel,
+                            unjoined: false,
+                        }
+                    }
+                    (
+                        kind,
+                        ObjectPhaseState::UnknownCancelUnjoined {
+                            attempt, exec_id, ..
+                        },
+                    ) => WithdrawalPlan::CancelAttempt {
                         kind,
                         attempt: *attempt,
                         exec_id: *exec_id,
-                        grace_deadline_ms,
-                        emit_cancel,
-                        unjoined: false,
+                        grace_deadline_ms: now_ms,
+                        emit_cancel: false,
+                        unjoined: true,
+                    },
+                    // Delta 1 D12 + U3 / H2: T24-failed same-Epoch Sandbox never started and holds
+                    // zero standing claims; prior-Epoch Sandboxes cannot claim NeverStarted and
+                    // preserve their receipts until reconciled omission (T26).
+                    (HostObjectKind::Sandbox, ObjectPhaseState::Failed { .. })
+                        if Self::is_t24_never_started_failure(obj) =>
+                    {
+                        if is_prior {
+                            WithdrawalPlan::PriorEpochUnproved
+                        } else {
+                            WithdrawalPlan::QueuedToAbsent
+                        }
                     }
+                    (HostObjectKind::Sandbox, ObjectPhaseState::UnknownPreRelease { .. })
+                        if is_prior =>
+                    {
+                        WithdrawalPlan::None
+                    }
+                    // I3: Every Sandbox that left Queued (Running, Failed with ANY residue including
+                    // FailureResidue::None, or UnknownPreRelease) unconditionally enqueues Stop.
+                    (
+                        HostObjectKind::Sandbox,
+                        ObjectPhaseState::Running { attempt, .. }
+                        | ObjectPhaseState::Failed { attempt, .. }
+                        | ObjectPhaseState::UnknownPreRelease { attempt, .. },
+                    ) => WithdrawalPlan::EnqueueSandboxStop { attempt: *attempt },
+                    // OQ-1: UnknownReleaseFailed, active Releasing, and Absent are no-ops.
+                    (
+                        HostObjectKind::Sandbox,
+                        ObjectPhaseState::UnknownReleaseFailed { .. }
+                        | ObjectPhaseState::Releasing { .. }
+                        | ObjectPhaseState::Absent { .. }
+                        | ObjectPhaseState::Succeeded { .. },
+                    ) => WithdrawalPlan::None,
+                    // OQ-6 / G3: run-to-completion Succeeded|Failed(None) -> Absent; uncertain residue / Unknown stays non-absent.
+                    (
+                        HostObjectKind::Image | HostObjectKind::Storage | HostObjectKind::Transfer,
+                        ObjectPhaseState::Succeeded { .. }
+                        | ObjectPhaseState::Failed {
+                            residue: FailureResidue::None,
+                            ..
+                        },
+                    ) => WithdrawalPlan::RtcTerminalToAbsent,
+                    (
+                        HostObjectKind::Image | HostObjectKind::Storage | HostObjectKind::Transfer,
+                        ObjectPhaseState::Failed { .. }
+                        | ObjectPhaseState::UnknownPreRelease { .. }
+                        | ObjectPhaseState::UnknownReleaseFailed { .. }
+                        | ObjectPhaseState::Releasing { .. }
+                        | ObjectPhaseState::Absent { .. }
+                        | ObjectPhaseState::Running { .. },
+                    ) => WithdrawalPlan::None,
                 }
-                (
-                    kind,
-                    ObjectPhaseState::UnknownCancelUnjoined {
-                        attempt, exec_id, ..
-                    },
-                ) => WithdrawalPlan::CancelAttempt {
-                    kind,
-                    attempt: *attempt,
-                    exec_id: *exec_id,
-                    grace_deadline_ms: now_ms,
-                    emit_cancel: false,
-                    unjoined: true,
-                },
-                // Delta 1 D12: T24-failed Sandbox never started and holds zero standing claims;
-                // T17 consumes the retained never-started proof directly without queueing Stop.
-                (HostObjectKind::Sandbox, ObjectPhaseState::Failed { .. })
-                    if Self::is_t24_never_started_failure(obj) =>
-                {
-                    WithdrawalPlan::QueuedToAbsent
-                }
-                // I3: Every Sandbox that left Queued (Running, Failed with ANY residue including
-                // FailureResidue::None, or UnknownPreRelease) unconditionally enqueues Stop.
-                (
-                    HostObjectKind::Sandbox,
-                    ObjectPhaseState::Running { attempt, .. }
-                    | ObjectPhaseState::Failed { attempt, .. }
-                    | ObjectPhaseState::UnknownPreRelease { attempt, .. },
-                ) => WithdrawalPlan::EnqueueSandboxStop { attempt: *attempt },
-                // OQ-1: UnknownReleaseFailed, active Releasing, and Absent are no-ops.
-                (
-                    HostObjectKind::Sandbox,
-                    ObjectPhaseState::UnknownReleaseFailed { .. }
-                    | ObjectPhaseState::Releasing { .. }
-                    | ObjectPhaseState::Absent { .. }
-                    | ObjectPhaseState::Succeeded { .. },
-                ) => WithdrawalPlan::None,
-                // OQ-6 / G3: run-to-completion Succeeded|Failed(None) -> Absent; uncertain residue / Unknown stays non-absent.
-                (
-                    HostObjectKind::Image | HostObjectKind::Storage | HostObjectKind::Transfer,
-                    ObjectPhaseState::Succeeded { .. }
-                    | ObjectPhaseState::Failed {
-                        residue: FailureResidue::None,
-                        ..
-                    },
-                ) => WithdrawalPlan::RtcTerminalToAbsent,
-                (
-                    HostObjectKind::Image | HostObjectKind::Storage | HostObjectKind::Transfer,
-                    ObjectPhaseState::Failed { .. }
-                    | ObjectPhaseState::UnknownPreRelease { .. }
-                    | ObjectPhaseState::UnknownReleaseFailed { .. }
-                    | ObjectPhaseState::Releasing { .. }
-                    | ObjectPhaseState::Absent { .. }
-                    | ObjectPhaseState::Running { .. },
-                ) => WithdrawalPlan::None,
-            },
+            }
         };
 
         match plan {
             WithdrawalPlan::None => {}
             WithdrawalPlan::QueuedToAbsent => {
                 if let Some(obj) = self.objects.get_mut(id)
-                    && Self::transition_to_absent(obj, HostObjectAbsenceProof::NeverStarted).is_ok()
+                    && Self::transition_to_absent(
+                        obj,
+                        HostObjectAbsenceProof::NeverStarted,
+                        current_epoch.as_deref(),
+                    )
+                    .is_ok()
                 {
+                    self.dirty = true;
+                }
+            }
+            WithdrawalPlan::PriorEpochUnproved => {
+                if let Some(obj) = self.objects.get_mut(id) {
+                    obj.phase = ObjectPhaseState::UnknownPreRelease {
+                        attempt: 1,
+                        what: "prior_epoch_absence_unproved".to_string(),
+                        inspection: "epoch_replacement_required".to_string(),
+                        detail: None,
+                    };
                     self.dirty = true;
                 }
             }
@@ -1599,7 +1662,12 @@ impl HostKernel {
             }
             WithdrawalPlan::RtcTerminalToAbsent => {
                 if let Some(obj) = self.objects.get_mut(id)
-                    && Self::transition_to_absent(obj, HostObjectAbsenceProof::NeverStarted).is_ok()
+                    && Self::transition_to_absent(
+                        obj,
+                        HostObjectAbsenceProof::NeverStarted,
+                        current_epoch.as_deref(),
+                    )
+                    .is_ok()
                 {
                     self.dirty = true;
                 }
@@ -1827,9 +1895,12 @@ impl HostKernel {
                                 ..
                             }
                             | ExecutorOutcome::Absent { .. } => {
+                                let current_epoch =
+                                    self.session.as_ref().map(|s| s.physical_epoch.as_str());
                                 let _ = Self::transition_to_absent(
                                     obj,
                                     HostObjectAbsenceProof::NeverStarted,
+                                    current_epoch,
                                 );
                             }
                         }
@@ -1929,8 +2000,15 @@ impl HostKernel {
                         }
                         // T20 (I1, I2): sole path releasing Sandbox standing_pools.
                         self.release_standing_pools(id, &wire_proof);
+                        let current_epoch =
+                            self.session.as_ref().map(|s| s.physical_epoch.clone());
                         if let Some(obj) = self.objects.get_mut(id)
-                            && Self::transition_to_absent(obj, wire_proof).is_ok()
+                            && Self::transition_to_absent(
+                                obj,
+                                wire_proof,
+                                current_epoch.as_deref(),
+                            )
+                            .is_ok()
                         {
                             self.dirty = true;
                         }
