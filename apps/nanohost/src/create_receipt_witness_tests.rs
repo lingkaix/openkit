@@ -2976,13 +2976,27 @@ fn r1_h01_stop_ack_keeps_other_incarnation_create() {
 
 #[test]
 fn r1_h04_prior_epoch_does_not_report_unpublished_commit_absent() {
+    check_pending_receipt(crate::exec_core::test_points::arm_writer_before_index_publish);
+}
+
+#[test]
+fn r2_02_disk_commit_is_pending_until_publication() {
+    check_pending_receipt(crate::exec_core::test_points::arm_writer_after_disk_commit);
+}
+
+fn check_pending_receipt(
+    arm: fn() -> (
+        crate::exec_core::test_points::PauseGuard,
+        crate::exec_core::test_points::PauseController,
+    ),
+) {
     if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() {
         return;
     }
     use crate::boundary_tests::host_u3_cases_a_tests as h;
     use crate::exec_core::test_points as p;
-    witness(|| {
-        Box::pin(async {
+    witness(move || {
+        Box::pin(async move {
             let root = WitnessRoot::new("h04-absent");
             let run = root.run(1);
             let receipts = receipt_root(&root.0);
@@ -2991,7 +3005,7 @@ fn r1_h04_prior_epoch_does_not_report_unpublished_commit_absent() {
             let (q, body) = retained_command(129, 129);
             let first: crate::contract::HostDesiredObject =
                 serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
-            let (_guard, pause) = p::arm_writer_before_index_publish();
+            let (_guard, pause) = arm();
             h::send(&mut s, 1, vec![first.clone()]).await;
             tokio::time::timeout(h::LIMIT, pause.wait_arrived())
                 .await
@@ -3012,7 +3026,7 @@ fn r1_h04_prior_epoch_does_not_report_unpublished_commit_absent() {
             let before = h::status(&mut s, &other.id);
             pause.release();
             h::join(&mut s).await;
-            assert!(on_disk && ahead);
+            assert!(on_disk);
             assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
             assert_eq!(before["cause"], "prior_epoch_receipt");
             assert_eq!(
@@ -3020,6 +3034,7 @@ fn r1_h04_prior_epoch_does_not_report_unpublished_commit_absent() {
                 ("unknown", Some("unknown")),
                 "prior report during commit"
             );
+            assert!(ahead, "writer version must precede the disk commit");
         })
     });
 }
