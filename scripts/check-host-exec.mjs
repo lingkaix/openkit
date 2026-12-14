@@ -1,11 +1,9 @@
 #!/usr/bin/env node
-/**
- * NanoHost execution boundaries SC1–SC8 (D10). Rust visibility owns capability
- * construction. Check production spellings and imports, without expanding macros.
- * Strict mode also fails if either side of a rule's self-check changes verdict.
+/** NanoHost module graph and narrow source checks complement Rust privacy and clippy.
+ * Scan declarations before removing test-only code. No filename suffix is an exemption.
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,29 +15,6 @@ const jsonOutput = args.includes('--json');
 
 const srcDir = join(repoRoot, 'apps', 'nanohost', 'src');
 
-/** Collect all `.rs` files under `apps/nanohost/src/`, skipping `*_tests.rs` fixtures. */
-function listProductionRustFiles(dir) {
-  const out = [];
-  for (const entry of readdirSync(dir)) {
-    const full = join(dir, entry);
-    const st = statSync(full);
-    if (st.isDirectory()) {
-      out.push(...listProductionRustFiles(full));
-    } else if (
-      entry.endsWith('.rs') &&
-      !entry.endsWith('_tests.rs') &&
-      entry !== 'witness_harness.rs' &&
-      entry !== 'session_test_peer.rs' &&
-      entry !== 'test_points.rs'
-    ) {
-      out.push(full);
-    }
-  }
-  return out.sort();
-}
-
-// Preserve offsets for diagnostics. Quoted braces and comment text must not
-// truncate an inline test or hide production code after it.
 function mask(source) {
   const trivia =
     /\/\/[^\n]*|\/\*|(?:br|r)(#*)"[\s\S]*?"\1|b?"(?:\\[\s\S]|[^"\\])*"|b?'(?:\\.|[^'\\\n])'/g;
@@ -85,11 +60,12 @@ function production(source) {
     const start = test.lastIndex;
     const declaration =
       /^\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*(?:fn|mod|impl|struct|enum|trait|use|let|static|type)\b/;
-    const item = declaration.test(text.slice(start)) ? /[;{]/g : /[;{},]/g;
+    const call = /^\s*(?:\w+\s*::\s*)*\w+\s*\(/.test(text.slice(start));
+    const item = declaration.test(text.slice(start)) ? /[;{]/g : call ? /\(/g : /[;{},]/g;
     item.lastIndex = start;
     const boundary = item.exec(text);
     if (!boundary || boundary[0] === '}') continue;
-    const end = 1 + (boundary[0] !== '{' ? boundary.index : closing(text, boundary.index));
+    const end = 1 + ('{('.includes(boundary[0]) ? closing(text, boundary.index) : boundary.index);
     text =
       text.slice(0, match.index) +
       text.slice(match.index, end).replace(/[^\n]/g, ' ') +
@@ -101,7 +77,7 @@ function production(source) {
 
 // Expand grouped imports as well as function, type and module aliases. Resolve
 // call paths only, so an unused import alone cannot stand in for a bad call.
-function imports(text) {
+function imports(text, visit) {
   const names = new Map();
   function group(prefix, segment) {
     for (let i = 0; i < segment.length; ) {
@@ -114,6 +90,7 @@ function imports(text) {
         i = close + 1;
       } else {
         const [target, alias] = path.replace(/::self\b/, '').split(/\s+as\s+/);
+        if (target && !target.endsWith('::')) visit?.(target);
         if (target && !target.endsWith('::') && !target.endsWith('*')) {
           names.set(alias ?? target.split('::').at(-1), target);
         }
@@ -125,147 +102,354 @@ function imports(text) {
   return names;
 }
 
-const core = new Set([
-  'host_control.rs',
-  'kernel.rs',
-  'capabilities.rs',
-  'attempt_runtime.rs',
-  'exec_ctx.rs',
-  'guarded_mutation.rs',
-  'receipt_store.rs',
-  'staging.rs',
+const groups = [
+  'contract',
+  'exec_core',
+  'observe',
+  'durable_store',
+  'epoch_runtime',
+  'session',
+  'workers',
+  'root',
+];
+const privateUnits = new Map([
+  ['exec_core/kernel.rs', 'host_reducer_tests'],
+  ['exec_core/credential_slots.rs', 'u3_slot_port_tests'],
+  ['exec_core/staging.rs', 'u3_material_port_tests'],
+  ['session/nanocore_session.rs', 'u3_collect_port_tests'],
+  ['observe/telemetry.rs', 'u3_telemetry_port_tests'],
 ]);
+const nestedUnits = new Set(['session/nanocore_session.rs', 'exec_core/credential_slots.rs']);
+const testModules = new Set([
+  'boundary_tests',
+  'test_support',
+  'test_points',
+  ...privateUnits.values(),
+]);
+const groupOf = (file) => (file.includes('/') ? file.split('/')[0] : 'root');
+const cfgTest = /#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/;
+const moduleDecl = /((?:#\s*\[[^\]]*\]\s*)*)(pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*([;{])/g;
 
-function check(pathname, source) {
-  const file = pathname.replace(/^exec_core\//, '');
+function walk(dir, sources) {
+  for (const file of readdirSync(dir).sort()) {
+    const path = join(dir, file);
+    if (statSync(path).isDirectory()) walk(path, sources);
+    else if (file.endsWith('.rs')) sources.set(relative(srcDir, path), readFileSync(path, 'utf8'));
+  }
+}
+
+// Only files reached through a test module can be omitted. Production wins
+// when one source file is named from both sides of the boundary.
+function moduleFiles(sources, units) {
+  const children = new Map(),
+    fixtures = new Set(),
+    live = new Set();
+  for (const [file, source] of sources) {
+    const masked = mask(source);
+    const body = production(source);
+    const edges = [];
+    for (const m of masked.matchAll(moduleDecl)) {
+      if (m[4] !== ';') continue;
+      const attr = source.slice(m.index, m.index + m[1].length);
+      const path = /\bpath\s*=\s*"([^"]+)"/.exec(attr)?.[1];
+      const base = /(^|\/)(main|mod|lib)\.rs$/.test(file) ? posix.dirname(file) : file.slice(0, -3);
+      const nested = nestedUnits.has(file) && privateUnits.get(file) === m[3];
+      const dir = nested ? posix.join(base, 'tests') : posix.dirname(file);
+      const relativePath = path ? posix.join(dir, path) : posix.join(base, `${m[3]}.rs`);
+      const target = sources.has(relativePath) ? relativePath : posix.join(base, m[3], 'mod.rs');
+      if (!sources.has(target)) continue;
+      if (cfgTest.test(m[1]) || !body.slice(m.index, m.index + m[0].length).trim()) {
+        fixtures.add(target);
+        if (groupOf(file) !== 'root' && m[3] !== 'test_points') units.set(target, file);
+      } else edges.push(target);
+    }
+    children.set(file, edges);
+  }
+  for (const file of ['main.rs', 'lib.rs']) if (sources.has(file)) live.add(file);
+  for (const roots of [fixtures, live]) {
+    for (const file of roots) for (const next of children.get(file) ?? []) roots.add(next);
+  }
+  return new Set([...fixtures].filter((file) => !live.has(file)));
+}
+
+// S5 owner list. The task and process exceptions are per function.
+// File exceptions cover storage, networking, locks and clocks in the named owners.
+const approvals = new Map();
+function approve(file, ...sites) {
+  if (!approvals.has(file)) approvals.set(file, new Set());
+  for (const site of sites) approvals.get(file).add(site);
+}
+approve(
+  'exec_core/attempt_runtime.rs',
+  'spawn',
+  'spawn_reaper',
+  'spawn_standing_service',
+  'spawn_epoch_standing_task',
+  'spawn_in_join_set',
+  'run_blocking',
+  'run_blocking_cancellable',
+  'run_metadata_blocking',
+  'run_startup_block_in_place',
+  'cleanup',
+  'dispatch_isolated_cleanup',
+  'dispatch_release_blocking',
+  'spawn_epoch_blocking'
+);
+approve('exec_core/exec_ctx.rs', 'command_pgid', 'spawn_epoch_thread');
+approve('exec_core/credential_slots.rs', 'spawn_slot_child');
+approve('epoch_runtime/epoch_coordinator.rs', 'gateway_cert_command', 'spawn_member');
+for (const file of [
+  'exec_core/attempt_runtime.rs',
+  'exec_core/exec_ctx.rs',
+  'exec_core/receipt_store.rs',
+  'exec_core/credential_slots.rs',
+  'exec_core/staging.rs',
+  'durable_store/image_store.rs',
+  'durable_store/persistent_volume.rs',
+  'durable_store/oci_archive.rs',
+  'durable_store/collect_staging.rs',
+  'epoch_runtime/credential_carrier.rs',
+  'epoch_runtime/epoch_coordinator.rs',
+  'epoch_runtime/epoch_evidence.rs',
+  'epoch_runtime/source_projection.rs',
+  'epoch_runtime/stop_verifier.rs',
+  'epoch_runtime/docker_ingress.rs',
+  'epoch_runtime/sandbox_bridge.rs',
+  'epoch_runtime/openshell_client.rs',
+  'epoch_runtime/fault.rs',
+  'epoch_runtime/route_projection.rs',
+  'epoch_runtime/standing_vault.rs',
+  'epoch_runtime/start_barrier.rs',
+  'epoch_runtime/docker_image.rs',
+  'observe/live_inspection.rs',
+  'observe/resource_summary.rs',
+  'session/nanocore_session.rs',
+  'workers/image_acquisition.rs',
+  'workers/workspace_collect.rs',
+  'workers/sandbox_worker.rs',
+  'image_store_cli.rs',
+  'main.rs',
+])
+  approve(file, '*');
+const pure = new Set(['exec_core/kernel.rs', 'exec_core/host_control.rs', 'exec_core/driver.rs']);
+// A private test may reach its own owner and the facades below it.
+function unitImports(owner, text, report) {
+  function inspect(path, index) {
+    const [head, target] = path.split('::');
+    if (
+      head === 'crate' &&
+      (!groups.includes(target) || groups.indexOf(target) >= groups.indexOf(groupOf(owner)))
+    )
+      report(index, `private test imports outside its owner: ${path}`);
+    if (head === 'super' && target === 'super')
+      report(index, 'private test reaches above its owner');
+  }
+  const body = text.replace(/\buse\s+[^;]+;/g, (statement, index) => {
+    imports(statement, (path) => inspect(path, index));
+    return statement.replace(/[^\n]/g, ' ');
+  });
+  for (const m of body.matchAll(/\b(?:crate|super)\s*::\s*\w+/g))
+    inspect(m[0].replace(/\s/g, ''), m.index);
+}
+
+function check(file, source, graph, allows = approvals) {
   const findings = [];
+  const group = groupOf(file);
+  const control = pure.has(file) || group === 'contract';
+  const masked = mask(source);
   const text = production(source);
-  const aliases = imports(text);
-  const base = file.split('/').at(-1);
-  const kernel = pathname === 'exec_core/kernel.rs';
-  const owner = base === 'host_control.rs' || kernel;
-  const runtime = base === 'attempt_runtime.rs';
-  const epoch = base === 'epoch_coordinator.rs';
-  const context = base === 'exec_ctx.rs';
-  const receipt = base === 'guarded_mutation.rs' || base === 'receipt_store.rs';
-  const staging = base === 'staging.rs';
-  function flag(rule, index, message) {
+  function flag(rule, i, message) {
     findings.push({
       rule,
-      file: `apps/nanohost/src/${pathname}`,
-      line: text.slice(0, index).split('\n').length,
-      scope: core.has(base) ? 'l0-module' : 'legacy-module',
+      file: `apps/nanohost/src/${file}`,
+      line: source.slice(0, i).split('\n').length,
+      scope: group === 'exec_core' ? 'l0-module' : 'legacy-module',
       message,
     });
   }
-  function reject(rule, pattern, message) {
-    for (const m of text.matchAll(pattern)) flag(rule, m.index, message);
+  function reject(rule, pattern, message, input = text) {
+    for (const m of input.matchAll(pattern)) flag(rule, m.index, message);
   }
 
-  if (owner) {
-    reject('SC1', /\basync\s+fn\b|\.\s*await\b/g, 'async work in pure control');
-  }
-  if (base === 'host_control.rs') {
-    for (const m of text.matchAll(/\bstruct\s+HostControl\s*\{/g)) {
-      const start = m.index + m[0].length;
-      const fields = text.slice(start, closing(text, start - 1));
-      for (const f of fields.matchAll(
-        /\bpub\b(?:\s*\([^)]*\))?\s*(?:kernel|targets|sandbox_state|provider_material|epoch_health|secret_registry)\s*:/g
-      ))
-        flag('SC5', start + f.index, 'public HostControl authority field');
-    }
-    const resolverMod = /\bmod\s+target_table\s*\{/.exec(text);
-    const resolverStart = resolverMod ? resolverMod.index : -1;
-    const resolverEnd = resolverMod
-      ? closing(text, resolverMod.index + resolverMod[0].length - 1)
-      : -1;
-    for (const m of text.matchAll(/\.\s*(?:sandbox_state|provider_material|attempt_targets)\b/g)) {
-      if (!(resolverStart >= 0 && m.index > resolverStart && m.index < resolverEnd)) {
-        flag('SC5', m.index, 'direct target-map access outside target_table resolver');
+  // MG1 checks module declarations and paths even when a cfg block would hide them.
+  for (const m of masked.matchAll(moduleDecl)) {
+    const [, attrs, visibility, name, end] = m;
+    const path = source.slice(m.index, m.index + attrs.length).match(/\bpath\s*=\s*"([^"]+)"/)?.[1];
+    const test = cfgTest.test(attrs);
+    const unit =
+      privateUnits.get(file) === name &&
+      (path === `${name}.rs` ||
+        (name === 'host_reducer_tests' && path === '../host_reducer_tests.rs'));
+    if (test && !visibility && group === 'root' && name === 'tests' && end === '{') continue;
+    if (test && !visibility && group !== 'root') {
+      if (name === 'tests' && end === '{') {
+        const start = m.index + m[0].length;
+        unitImports(file, masked.slice(start, closing(masked, start - 1)), (i, msg) =>
+          flag('MG1', start + i, msg)
+        );
+        continue;
       }
+      if (
+        end === ';' &&
+        ((name === 'fixtures' && (!path || /(?:^|\/)fixtures\.rs$/.test(path))) ||
+          (path && name !== 'test_points' && /_tests\.rs$/.test(path)))
+      )
+        continue;
     }
-  }
-  // SC5. Check each owner method or message independently. A sandbox ID can
-  // corroborate an attempt target, but cannot select one on its own.
-  function checkTargetArgs(name, index, fields) {
-    // Before Stop admission this one parameter is a kernel object ID.
-    if (name === 'admit_settled_stop_replay') fields = fields.replace(/\bid\s*:\s*&str\b/, '');
-    const sandbox =
-      /\b\w*(?:sandbox_id|sbx_id)\s*:|\bSandboxId\b|\b_*(?:id|sid|sandbox|sbx|target|target_id)\s*:\s*(?:&\s*(?:'\w+\s+)?)?(?:str|String)\b/;
-    if (!sandbox.test(fields)) return;
-    const keys =
-      /(?:^|,)\s*(?:mut\s+)?\w+\s*:\s*(?:&\s*(?:'\w+\s+)?)?(?:\w+\s*::\s*)*(\w+)\s*(?=,|$)/g;
-    for (const k of fields.matchAll(keys)) {
-      if ((aliases.get(k[1]) ?? k[1]).split('::').at(-1) === 'AttemptKey') return;
-    }
-    flag('SC5', index, `${name} accepts a sandbox ID without an AttemptKey`);
-  }
-  const ownerApi = /\b(?:HostControl|OwnerControlBridge|TargetTable|SessionControlLoop)\b/;
-  const ownerBlocks = [];
-  for (const m of text.matchAll(/\bimpl\b[^;{}]*\{/g)) {
-    if (!ownerApi.test(m[0])) continue;
-    const open = m.index + m[0].length - 1;
-    ownerBlocks.push([open, closing(text, open)]);
-  }
-  for (const fn of text.matchAll(/\bfn\s+(\w+)\s*(?:<[^;{}]*?>\s*)?\(/g)) {
-    const open = fn.index + fn[0].length - 1;
-    const args = text.slice(open + 1, closing(text, open));
+    const rootTest = group === 'root' && ['test_support', 'boundary_tests'].includes(name);
+    const points = file === 'exec_core/mod.rs' && name === 'test_points';
     if (
-      ownerApi.test(args) ||
-      ownerBlocks.some(([a, b]) => a < fn.index && fn.index < b) ||
-      ((base === 'host_control.rs' || base === 'sandbox_worker.rs') &&
-        /\b\w*(?:sandbox_id|sbx_id)\s*:/.test(args))
-    ) {
-      checkTargetArgs(fn[1], fn.index, args);
+      end === ';' &&
+      ((test && (points || (!visibility && rootTest))) ||
+        (unit && !visibility && (test || !text.slice(m.index, m.index + m[0].length).trim())))
+    )
+      continue;
+    if (test || testModules.has(name) || path?.endsWith('_tests.rs'))
+      flag('MG1', m.index, 'test module outside its owner');
+    if (name === 'stop_verifier' && file !== 'epoch_runtime/mod.rs')
+      flag('MG1', m.index, 'stop_verifier belongs to epoch_runtime/mod.rs');
+  }
+  if (!groups.includes(group)) flag('MG1', 0, `unknown source group ${group}`);
+  function dependency(path, index) {
+    const parts = path.split('::');
+    if (parts.includes('stop_verifier') && file !== 'epoch_runtime/mod.rs')
+      flag('MG1', index, 'only epoch_runtime/mod.rs names stop_verifier');
+    if (parts.some((p) => testModules.has(p))) flag('MG1', index, 'production names a test module');
+    const head = parts[0];
+    if (!['crate', 'super'].includes(head)) return;
+    let target;
+    if (head === 'crate') target = parts[1];
+    else {
+      const depth = file.split('/').length - (file.endsWith('/mod.rs') ? 1 : 0);
+      if (parts.slice(0, depth).every((p) => p === 'super') && parts.length > depth)
+        target = parts[depth];
     }
+    if (file === 'exec_core/kernel.rs' && target !== 'contract')
+      flag('MG1', index, 'kernel may only depend on contract');
+    if (!target) return;
+    const next = groups.includes(target) ? target : 'root';
+    if (next === group) return;
+    graph.get(group)?.add(next);
+    if (groups.indexOf(next) >= groups.indexOf(group))
+      flag('MG1', index, `upward edge ${group} -> ${next}`);
   }
-  for (const m of text.matchAll(/\benum\s+OwnerControlMsg\s*\{/g)) {
-    const start = m.index + m[0].length;
-    const body = text.slice(start, closing(text, start - 1));
-    for (const v of body.matchAll(/\b(\w+)\s*\{([^{}]*)\}/g)) {
-      checkTargetArgs(v[1], start + v.index, v[2]);
-    }
+  for (const m of text.matchAll(/\buse\s+([^;]+);/g)) {
+    imports(m[0], (path) => {
+      dependency(path, m.index);
+      if (control && /^(?:std|tokio)::(?:fs|net)(?:::|$)/.test(path) && !isAddress(path))
+        flag('MG4', m.index, 'I/O import in pure code');
+    });
   }
-  reject('SC2', /\bstruct\s+AttemptId\s*\(\s*pub\b/g, 'public AttemptId constructor');
-  if (pathname !== 'exec_core/capabilities.rs')
-    reject('SC2', /\bstruct\s+AttemptId\b/g, 'AttemptId belongs to exec_core/capabilities');
-  // SC2. Keep the joined exit private even before a caller uses a new constructor.
-  const isNotice = (name) =>
-    (aliases.get(name) ?? name)?.split('::').at(-1) === 'AttemptExitNotice';
-  for (const m of text.matchAll(/\btype\s+(\w+)\s*=\s*(?:\w+\s*::\s*)*(\w+)\s*;/g)) {
-    if (isNotice(m[2])) aliases.set(m[1], 'AttemptExitNotice');
+  const expressions = text.replace(/\buse\s+[^;]+;/g, (s) => s.replace(/[^\n]/g, ' '));
+
+  for (const m of masked.matchAll(/\binclude\s*!\s*\(/g)) {
+    const end = closing(masked, m.index + m[0].length - 1);
+    const arg = source.slice(m.index, end);
+    if (/_tests\.rs|test_points\.rs|(?:test_support|boundary_tests)\//.test(arg))
+      flag('MG1', m.index, 'test files must be declared as test modules');
   }
-  for (const m of text.matchAll(/\bstruct\s+AttemptExitNotice\s*\{/g)) {
-    const start = m.index + m[0].length;
-    const fields = text.slice(start, closing(text, start - 1));
-    if (!runtime || !/(?:^|,)\s*(?:pub\s*\(\s*self\s*\)\s*)?\w+\s*:(?!:)/.test(fields))
-      flag('SC2', m.index, 'AttemptExitNotice needs a private field in attempt_runtime');
-  }
-  const noticeImpls = [];
-  for (const m of text.matchAll(/\bimpl\s+(?:\w+\s*::\s*)*(\w+)\s*\{/g)) {
-    if (!isNotice(m[1])) continue;
-    const open = m.index + m[0].length - 1;
-    noticeImpls.push([open, closing(text, open)]);
-  }
-  // Trait constructors are callable without an explicit pub on the method.
-  for (const m of text.matchAll(
-    /\bimpl\b[^;{}]*?\b(?:From|TryFrom|Default|FromStr)\b[^;{}]*?\bfor\s+(?:\w+\s*::\s*)*(\w+)\s*\{/g
+
+  // MG2. Inspect the original attributes before removing cfg(test) declarations.
+  for (const m of masked.matchAll(
+    /(?:#\s*\[[^\]]*\]\s*)+pub\b(?:\s*\([^)]*\))?\s+(\w+)\s+(\w+)/g
   )) {
-    if (isNotice(m[1])) flag('SC2', m.index, 'public AttemptExitNotice trait constructor');
+    if (!cfgTest.test(m[0])) continue;
+    const fixtureExport =
+      file === `${group}/mod.rs` && m[1] === 'use' && /\bpub\s*\(\s*crate\s*\)/.test(m[0]);
+    if (fixtureExport && !masked.slice(m.index, masked.indexOf(';', m.index)).includes('*'))
+      continue;
+    if (!(file === 'exec_core/mod.rs' && m[1] === 'mod' && m[2] === 'test_points'))
+      flag('MG2', m.index, 'test visibility in a production file');
   }
-  const publicFn =
-    /\bpub\b(?!\s*\(\s*self\s*\))(?:\s*\([^)]*\))?\s+(?:(?:async|const|unsafe)\s+)*fn\s+\w+\s*(?:<[^;{}]*?>\s*)?\(/g;
-  for (const fn of text.matchAll(publicFn)) {
-    const inNotice = noticeImpls.some(([a, b]) => a < fn.index && fn.index < b);
-    if (!runtime && !inNotice) continue;
-    const end = closing(text, fn.index + fn[0].length - 1);
-    // Check the constructed type. A channel can carry notices between modules.
-    const result =
-      /^\s*->\s*(?:(?:\w+\s*::\s*)*(?:Box|Result|Option)\s*<\s*)*(?:\w+\s*::\s*)*(\w+)/.exec(
-        text.slice(end + 1)
+  for (const m of text.matchAll(/\bpub\b(?:\s*\(\s*([^)]+)\))?\s*(\w+)?/g)) {
+    const visibility = m[1]?.trim();
+    const reexport = m[2] === 'use';
+    if (reexport && text.slice(m.index, text.indexOf(';', m.index)).includes('*'))
+      flag('MG2', m.index, 'glob re-export');
+    if (visibility === 'super') continue;
+    if (m[2] === 'mod') flag('MG2', m.index, 'public module');
+    else if (
+      visibility &&
+      group !== 'root' &&
+      !(file === `${group}/mod.rs` && reexport && visibility === 'crate')
+    )
+      flag('MG2', m.index, 'visibility outside a group facade');
+  }
+
+  // MG3. A function grant does not extend to the containing module.
+  for (const m of text.matchAll(
+    /#(!?)\s*\[\s*(?:cfg_attr\s*\([^\]]*?,\s*)?(?:allow|expect)\s*\(([^\]]*)\)\s*\]/g
+  )) {
+    if (
+      !/\bclippy\s*::\s*(?:disallowed_methods|disallowed_types|all|restriction)\b|\bwarnings\b/.test(
+        m[2]
+      )
+    )
+      continue;
+    const rest = text.slice(m.index + m[0].length);
+    const fn =
+      /^\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*fn\s+(\w+)/.exec(
+        rest
       )?.[1];
-    if (isNotice(result) || (inNotice && result === 'Self'))
-      flag('SC2', fn.index, 'public AttemptExitNotice constructor');
+    const site =
+      m[1] &&
+      !text
+        .slice(0, m.index)
+        .replace(/#!\[[^\]]+\]/g, '')
+        .trim()
+        ? '*'
+        : fn;
+    if (!site || !allows.get(file)?.has(site) || /\b(?:all|restriction|warnings)\b/.test(m[2]))
+      flag('MG3', m.index, 'unlisted clippy allowance');
+    else if (!/\breason\s*=/.test(m[2]) && !/\/\/[^\n]*\S\s*$/.test(source.slice(0, m.index)))
+      flag('MG3', m.index, 'missing reason for clippy allowance');
+  }
+
+  // MG4. A renamed import or helper body is still part of the owner.
+  if (control) {
+    reject(
+      'MG4',
+      /\b(?:async|await|Mutex|RwLock|Condvar|TcpStream|UnixStream|TcpListener|UnixListener)\b|\.\s*(?:lock|try_lock)\s*\(/g,
+      'async, lock or I/O in pure code'
+    );
+  }
+  function isAddress(path) {
+    return /^std::net::(?:Ip(?:v[46])?Addr|SocketAddr(?:V[46])?)(?:::|$)/.test(path);
+  }
+  const aliases = imports(text);
+  const staging = file === 'exec_core/staging.rs';
+  const receipt = ['exec_core/receipt_store.rs', 'exec_core/guarded_mutation.rs'].includes(file);
+  for (const m of expressions.matchAll(/\b(?:\w+\s*::\s*)*\w+/g)) {
+    const parts = m[0].replace(/\s/g, '').split('::');
+    if (parts.length > 1 || testModules.has(parts[0])) dependency(parts.join('::'), m.index);
+    const path = [aliases.get(parts[0]) ?? parts[0], ...parts.slice(1)].join('::');
+    if (control && /^(?:std|tokio)::(?:fs|net)(?:::|$)/.test(path) && !isAddress(path))
+      flag('MG4', m.index, 'I/O in pure code');
+    const name = path.split('::').at(-1);
+    const before = text.slice(Math.max(0, m.index - 70), m.index);
+    const after = text.slice(m.index + m[0].length);
+    const call = /^\s*(?:::\s*<[^;(){}]*>)?\s*\(/.test(after);
+    if (/\bfn\s*$/.test(before)) continue;
+    if (
+      (group === 'workers' || group === 'root') &&
+      /^(?:timeout|timeout_at|sleep|sleep_until|interval)$/.test(name) &&
+      (call || path.includes('::')) &&
+      !(
+        file === 'main.rs' &&
+        /\breview_tick\s*=\s*$/.test(before) &&
+        path === 'tokio::time::interval'
+      )
+    )
+      flag('SC3', m.index, 'worker timer outside exec_ctx');
+    if (
+      !receipt &&
+      /^(?:write_(?:settled|admitted)(?:_async)?|guarded_write_\w+|write_admitted_if_permitted)$/.test(
+        name
+      )
+    )
+      flag('SC4', m.index, 'receipt writer reference outside owner');
+    if (!staging && /^with_unsealed_(?:bytes|utf8)$/.test(name) && !call)
+      flag('SC6', m.index, 'unsealed callback reference outside staging');
   }
   if (!staging) {
     reject(
@@ -284,606 +468,261 @@ function check(pathname, source) {
     }
   }
 
-  function inside(index, allowed) {
-    const before = text.slice(0, index);
-    const fn = [...before.matchAll(/\bfn\s+(\w+)\b/g)].at(-1);
-    if (!fn || !allowed.includes(fn[1])) return false;
-    const start = before.indexOf('{', fn.index);
-    return start >= 0 && closing(text, start) >= index;
-  }
-  // SC2 follows the two dispatch points. A fact message shares step() with
-  // AttemptExited, so checking the enclosing function alone is insufficient.
-  const dispatch = [];
-  const control = base === 'host_control.rs';
-  const inArm = (i, event) =>
-    dispatch.some(([kind, start, end]) => kind === event && start < i && i < end);
-  const eventEnum = kernel && /\benum\s+KernelEvent\s*\{/.exec(text);
-  const enumEnd = eventEnum && closing(text, eventEnum.index + eventEnum[0].length - 1);
-  function checkExitPath(i, name, path, before, after, call) {
-    if (
-      !runtime &&
-      name === 'AttemptExitNotice' &&
-      /^\s*\{/.test(after) &&
-      !/(?:\b(?:impl|struct|for)|->)\s*$/.test(before)
-    ) {
-      const close = closing(text, text.indexOf('{', i));
-      if (!/^\s*=(?!=)/.test(text.slice(close + 1)))
-        flag('SC2', i, 'AttemptExitNotice literal outside attempt_runtime');
-    }
-    if (!runtime && call && /(?:^|::)AttemptExitNotice(?:::\w+)?$/.test(path))
-      flag('SC2', i, 'AttemptExitNotice constructor outside attempt_runtime');
-    const event =
-      /^(?:AttemptRunning|AttemptExited|SpawnFailed|ExecutorRunning|ExecutorFinished)$/.test(name);
-    if (event && /^\s*[{(]/.test(after) && !/\bstruct\s*$/.test(before)) {
-      const openIdx = text.indexOf(after.trimStart()[0], i);
-      const close = closing(text, openIdx);
-      const following = text.slice(close + 1);
-      const arm = /^\s*=>\s*/.exec(following);
-      if (arm && !/\|\s*$/.test(before)) {
-        const start = close + 1 + arm[0].length;
-        let end = start;
-        // A match arm is a block or one expression, possibly a multi-line call.
-        for (; end < text.length && !',}'.includes(text[end]); end++) {
-          if ('({['.includes(text[end])) {
-            end = closing(text, end);
-            if (text[start] === '{') break;
-          }
-        }
-        dispatch.push([name, start - 1, end]);
-      }
-      if (
-        (eventEnum && i > eventEnum.index && i < enumEnd) ||
-        /^\s*(?:=>|\||if\b|=)/.test(following)
-      )
-        return;
-      if (name === 'AttemptExited' && control && inArm(i, 'AttemptRunning'))
-        flag('SC2', i, 'running facts cannot supply an exit');
-      if (!name.startsWith('Executor')) return;
-      // Failed admission or spawn has no physical worker to join.
-      const neverStarted =
-        name === 'ExecutorFinished' &&
-        control &&
-        (inArm(i, 'SpawnFailed') ||
-          inside(i, ['translate_kernel_actions', 'handle_spawn_failure'])) &&
-        /\boutcome\s*:\s*ExecutorOutcome\s*::\s*Failed\b/.test(text.slice(i, close));
-      if (!neverStarted && !(control && inArm(i, 'AttemptExited')))
-        flag('SC2', i, 'executor transition outside joined exit');
-    }
-    if (call && control && name === 'exited' && inArm(i, 'AttemptRunning'))
-      flag('SC2', i, 'running facts cannot supply an exit');
-    if (call && /^(?:handle_executor_running|handle_executor_finished)$/.test(name)) {
-      const dispatchEvent =
-        name === 'handle_executor_running' ? 'ExecutorRunning' : 'ExecutorFinished';
-      if (!kernel || !inArm(i, dispatchEvent))
-        flag('SC2', i, 'executor handler outside exit dispatch');
-    }
-    const release = call && name === 'release_transient_pools';
-    const running =
-      /(?:^|::)ObjectPhaseState::Running$/.test(path) && /\.phase\s*=\s*$/.test(before);
-    if (!release && !running) return;
-    const handlers = ['handle_executor_running'];
-    if (release) handlers.push('handle_executor_finished');
-    if (
-      !(
-        kernel &&
-        (inside(i, handlers) ||
-          inArm(i, 'ExecutorRunning') ||
-          (release && inArm(i, 'ExecutorFinished')))
-      ) &&
-      !(control && inArm(i, 'AttemptExited'))
-    )
-      flag('SC2', i, 'T08 or transient claim release outside exit dispatch');
-  }
-  let reviewTick = false;
-  const paths = /\b[a-zA-Z_]\w*(?:\s*::\s*[a-zA-Z_]\w*)*/g;
-  for (const m of text.matchAll(paths)) {
-    const i = m.index;
-    const raw = m[0].replace(/\s+/g, '');
-    const first = raw.split('::', 1)[0];
-    const path = (aliases.get(first) ?? first) + raw.slice(first.length);
-    const name = path.split('::').at(-1);
-    const after = text.slice(i + m[0].length, i + m[0].length + 256);
-    const before = text.slice(Math.max(i - 150, 0), i);
-    const call = /^\s*(?:::\s*<[^;()]*>)?\s*\(/.test(after) && !/\bfn\s*$/.test(before);
-    const method = /\.\s*$/.test(before);
-    // Rust permits a visible function to travel as a value. Check its
-    // original name at imports and references, even without a call.
-    if (
-      !receipt &&
-      /^(?:write_(?:settled|admitted)_async|guarded_write_\w+|write_admitted_if_permitted)$/.test(
-        name
-      )
-    ) {
-      flag('SC4', i, 'receipt writer reference outside receipt owner');
-    }
-    if (
-      !staging &&
-      !call &&
-      /^with_unsealed_(?:bytes|utf8)$/.test(name) &&
-      !/\bfn\s*$/.test(before)
-    ) {
-      flag('SC6', i, 'unsealed callback reference outside staging');
-    }
-    if (
-      !runtime &&
-      !call &&
-      (/(?:^|::)(?:spawn_blocking|block_in_place)$/.test(path) ||
-        /(?:^|::)(?:tokio(?:::task)?|thread)::spawn$/.test(path))
-    ) {
-      flag('SC2', i, 'task or thread reference outside attempt_runtime');
-    }
-    if (
-      !context &&
-      !call &&
-      /(?:^|::)tokio::time::(?:timeout|timeout_at|sleep|sleep_until|interval)$/.test(path)
-    ) {
-      flag('SC3', i, 'timer reference outside exec_ctx');
-    }
-    const spawner =
-      call &&
-      (/^(?:spawn_blocking|block_in_place)$/.test(name) ||
-        /(?:^|::)(?:tokio(?:::task)?|thread)::spawn$/.test(path) ||
-        (name === 'spawn' && !method && !path.includes('::')));
-    if (
-      owner &&
-      (spawner ||
-        /^(?:(?:std|tokio)::(?:fs|process|net|io)|reqwest)(?:::|$)/.test(path) ||
-        /(?:^|::)(?:Mutex|RwLock|JoinHandle|Command)$/.test(path) ||
-        (call && /^(?:join|lock|spawn|sleep)$/.test(name)))
-    ) {
-      flag('SC1', i, 'I/O, lock or task operation in pure control');
-    }
-    if (!runtime && spawner) flag('SC2', i, 'task or thread outside attempt_runtime');
-    checkExitPath(i, name, path, before, after, call);
-    if (call && !context && /^(?:timeout|timeout_at|sleep|sleep_until|interval)$/.test(name)) {
-      if (
-        !reviewTick &&
-        file === 'main.rs' &&
-        path === 'tokio::time::interval' &&
-        /\breview_tick\s*=\s*$/.test(before)
-      )
-        reviewTick = true;
-      else flag('SC3', i, 'timer outside exec_ctx');
-    }
-    if (!receipt && call && /(?:^|::)(?:OpenOptions::new|fs::write)$/.test(path)) {
-      const end = text.indexOf(';', i);
-      const statement = text.slice(i, end < 0 ? text.length : end);
-      if (
-        /receipt/i.test(statement) ||
-        /["'][^"'\n]*receipt/i.test(source.slice(i, i + statement.length))
-      )
-        flag('SC4', i, 'direct receipt file write');
-    }
-    // Synchronous receipt writes are fixture setup only, even in the two receipt modules.
-    if (/^(?:write_admitted|write_settled)$/.test(name) && (call || /\bfn\s*$/.test(before)))
-      flag('SC4', i, 'test-only receipt write in production');
-    if (
-      !receipt &&
-      call &&
-      (/^(?:admit|settle|admit_create|admit_stop|settle_create|settle_stop|admit_if_permitted)$/.test(
-        name
-      ) ||
-        /(?:^|::)MutationDisposition::/.test(path))
-    ) {
-      flag('SC4', i, 'unguarded receipt or disposition');
-    }
-    if (!receipt && /(?:^|::)MutationDisposition$/.test(path) && /^\s*\{/.test(after))
-      flag('SC4', i, 'direct mutation disposition');
-    if (
-      !kernel &&
-      name === 'DEADLINE_SANDBOX_RELEASE_MS' &&
-      !/\bconst\s*$/.test(before) &&
-      !/\buse\s+[^;]*$/.test(before)
-    ) {
-      flag('SC5', i, 'release deadline belongs to exec_core/kernel');
-    }
-    if (/(?:^|::)tokio::process::Command\b/.test(path)) {
-      flag('SC7', i, 'tokio::process::Command bypasses ExecCtx::spawn_pgid');
-    }
-    const daemon =
-      epoch &&
-      call &&
-      (name === 'spawn' || name === 'new') &&
-      inside(i, ['generate_gateway_auth', 'gateway_cert_command', 'spawn_member']);
-    if (!context && !daemon && call) {
-      const thread =
-        method &&
-        name === 'spawn' &&
-        /(?:Builder\s*::\s*new\s*\([^;]*|\b(?:scope|jobs|exchanges)\s*\.\s*)$/.test(before);
-      if (thread && !runtime) flag('SC2', i, 'thread or task outside attempt_runtime');
-      if (
-        /(?:^|::)Command::new$/.test(path) ||
-        (name === 'spawn' && method && !thread && !/\battempt_runtime\s*\.\s*$/.test(before))
-      ) {
-        flag('SC7', i, 'unmanaged child outside ExecCtx');
-      }
-    }
-    if (
-      call &&
-      /(?:^|::)EpochCancelToken::(?:new|default)$/.test(path) &&
-      !(epoch && inside(i, ['start', 'start_with_namespaces']))
-    ) {
-      flag('SC8', i, 'independent Epoch cancellation source');
-    }
-  }
   return findings;
 }
 
-// Exercise each forbidden feature in isolation. Another finding cannot make a
-// missing rule look red. The corresponding permitted sample must be clean.
 const samples = [
   [
-    'SC4',
-    'worker.rs',
-    'fn work() { let finish = ReceiptStoreAccess::write_settled_async; finish(store, key, payload); }',
-    'exec_core/guarded_mutation.rs',
-    'fn issue() { let finish = ReceiptStoreAccess::write_settled_async; }',
+    'MG2',
+    'observe/mod.rs',
+    '#[cfg(test)] pub(crate) use telemetry::*;',
+    '#[cfg(test)] pub(crate) use telemetry::provider_for_endpoint;',
   ],
   [
-    'SC4',
-    'worker.rs',
-    'use crate::exec_core::receipt_store::{guarded_write_admitted as put};',
+    'MG1',
+    'main.rs',
+    '#[cfg(test)] mod other_tests;',
+    '#[cfg(test)] mod tests { use crate::boundary_tests::Helper; }',
+  ],
+  [
+    'MG1',
+    'observe/owner.rs',
+    '#[cfg(test)] mod tests { use crate::workers::Helper; }',
+    '#[cfg(test)] mod tests { use super::*; use crate::contract::Spec; }',
+  ],
+  [
+    'MG1',
+    'exec_core/owner.rs',
+    '#[cfg(test)] mod tests { fn test() { crate::runtime::foo(); } }',
+    '#[cfg(test)] mod tests { fn test() { super::foo(); } }',
+  ],
+  ['MG2', 'workers/image.rs', 'pub(in crate::workers) struct Item;', 'pub struct Item;'],
+  ['MG2', 'workers/image.rs', '#[cfg(test)] pub fn helper() {}', '#[cfg(test)] mod fixtures;'],
+  [
+    'MG1',
+    'workers/tool.rs',
+    'fn f(){ if ready() { crate::exec_core::test_points::pause(); } }',
+    'fn f(){ #[cfg(test)] if ready() { crate::exec_core::test_points::pause(); } }',
+  ],
+  [
+    'MG1',
+    'workers/tool.rs',
+    'fn f(){ call(a, crate::exec_core::test_points::Kind::A); }',
+    'fn f(){ #[cfg(test)] call(a, crate::exec_core::test_points::Kind::A); }',
+  ],
+  [
+    'MG1',
+    'observe/metrics.rs',
+    'use crate::{workers::*, contract::Data};',
+    'use crate::{exec_core::Id, contract::Data};',
+  ],
+  ['MG1', 'observe/sub.rs', 'use super::super::workers::Job;', 'use super::Metric;'],
+  [
+    'MG4',
+    'contract/addr.rs',
+    'fn run() { std::net::TcpStream::connect(a); }',
+    'fn parse() { a.parse::<std::net::Ipv6Addr>(); }',
+  ],
+  [
+    'MG1',
+    'session/nanocore_session.rs',
+    '#[cfg(test)] mod tests { #[path = "other_tests.rs"] mod other; }',
+    '#[cfg(test)] mod tests { #[path = "u3_collect_port_tests.rs"] mod u3_collect_port_tests; }',
+  ],
+  ['MG1', 'contract/helper.rs', 'use crate::{session::Driver as D};', 'use super::Thing;'],
+  [
+    'MG1',
+    'observe/cache_tests.rs',
+    'fn helper() { crate::workers::run(); }',
+    'fn renamed() { crate::contract::decode(); }',
+  ],
+  ['MG1', 'exec_core/kernel.rs', 'use super::host_control::Attempt;', 'use crate::contract::Spec;'],
+  ['MG1', 'epoch_runtime/helper.rs', 'use super::stop_verifier::Verifier;', 'use super::Evidence;'],
+  [
+    'MG1',
+    'workers/worker.rs',
+    'macro_rules! go { () => { crate::test_support::run() } }',
+    'macro_rules! go { () => { crate::session::send() } }',
+  ],
+  [
+    'MG1',
+    'exec_core/kernel.rs',
+    '#[cfg(test)] #[path = "other_tests.rs"] pub mod other;',
+    '#[cfg(test)] #[path = "../host_reducer_tests.rs"] mod host_reducer_tests;',
+  ],
+  ['MG1', 'exec_core/mod.rs', 'mod test_points;', '#[cfg(test)] pub(crate) mod test_points;'],
+  [
+    'MG1',
+    'workers/helper.rs',
+    'include!("helper_tests.rs");',
+    'const DOC: &str = "helper_tests.rs";',
+  ],
+  ['MG2', 'workers/mod.rs', 'pub(super) use image::*;', 'pub(super) use image::Name;'],
+  ['MG2', 'exec_core/mod.rs', 'pub(crate) use kernel::*;', 'pub(crate) use kernel::Exit;'],
+  ['MG2', 'workers/mod.rs', 'pub(crate) mod image;', 'mod image;'],
+  ['MG2', 'workers/helper.rs', 'pub(crate) fn f() {}', 'pub(super) fn f() {}'],
+  ['MG2', 'main.rs', '#[cfg(test)] pub(crate) fn helper() {}', '#[cfg(test)] fn helper() {}'],
+  [
+    'MG3',
+    'workers/tool.rs',
+    '// task\n#[allow(clippy::disallowed_methods)] fn extra() {}',
+    '// task\n#[allow(clippy::disallowed_methods)] fn launch() {}',
+  ],
+  [
+    'MG3',
     'exec_core/receipt_store.rs',
-    'fn issue() { let put = Self::guarded_write_admitted; }',
+    '#![allow(clippy::disallowed_methods)]',
+    '// writer\n#![allow(clippy::disallowed_methods)]',
   ],
+  ['MG3', 'workers/tool.rs', '// task\n#![allow(clippy::disallowed_methods)]', 'fn helper() {}'],
+  ['MG4', 'exec_core/driver.rs', 'fn f() { io.await; }', 'fn f() { let _ = "io.await"; }'],
+  ['MG4', 'exec_core/kernel.rs', 'use std::{sync::Mutex as M};', 'use std::sync::Arc;'],
   [
-    'SC6',
-    'worker.rs',
-    'fn work() { view.with_unsealed_utf8(|s| String::from(s)); }',
-    'worker.rs',
-    'fn work() { view.with_unsealed_utf8(|s| s.is_empty()); }',
+    'MG4',
+    'exec_core/host_control.rs',
+    'fn helper() { state.lock(); }',
+    'fn helper() { state.snapshot(); }',
   ],
-  [
-    'SC6',
-    'worker.rs',
-    'use std::vec::Vec as Owned; fn work() { view.with_unsealed_bytes(|b| Owned::from(b)); }',
-    'worker.rs',
-    'fn work() { view.with_unsealed_bytes(|b| usize::from(b[0])); }',
-  ],
-  [
-    'SC6',
-    'worker.rs',
-    'fn work() { let extract = RevocableView::with_unsealed_bytes; }',
-    'exec_core/staging.rs',
-    'fn work() { let extract = RevocableView::with_unsealed_bytes; }',
-  ],
-  [
-    'SC2',
-    'worker.rs',
-    'use tokio::task::{spawn_blocking as queue}; fn work() { let schedule = queue; }',
-    'exec_core/attempt_runtime.rs',
-    'fn start() { let schedule = tokio::task::spawn_blocking; }',
-  ],
+  ['MG4', 'contract/decode.rs', 'use std::{fs as files};', 'use std::{fmt as show};'],
+  ['MG4', 'exec_core/driver.rs', 'use tokio::net::TcpStream;', 'use crate::contract::Spec;'],
   [
     'SC3',
-    'worker.rs',
-    'use tokio::time as clock; fn work() { let delay = clock::sleep; }',
-    'exec_core/exec_ctx.rs',
-    'fn work() { let delay = tokio::time::sleep; }',
+    'workers/transfer.rs',
+    'use tokio::time::sleep as wait; fn f() { let later = wait; }',
+    'fn f() { ctx.check(); }',
   ],
+  ['SC3', 'workers/transfer.rs', 'fn f() { client.timeout(d); }', 'fn f() { client.build(); }'],
   [
-    'SC1',
-    'exec_core/kernel.rs',
-    'async fn decide() {}',
-    'session/kernel.rs',
-    'async fn observe() {}',
-  ],
-  [
-    'SC2',
-    'session/capabilities.rs',
-    'struct AttemptId(u64);',
-    'exec_core/capabilities.rs',
-    'pub(crate) struct AttemptId(u64);',
-  ],
-  [
-    'SC2',
-    'exec_core/capabilities.rs',
-    'pub(crate) struct AttemptId(pub(crate) u64);',
-    'exec_core/capabilities.rs',
-    'impl AttemptId { fn as_u64(&self) -> u64 { self.0 } }',
-  ],
-  [
-    'SC1',
-    'host_control.rs',
-    'use std::sync::{RwLock as Lock}; fn step() { Lock::new(1); }',
-    'host_control.rs',
-    'fn step() { let _ = "async fn read() {}"; }',
-  ],
-  [
-    'SC2',
-    'worker.rs',
-    'use tokio::task as t; fn work() { t::block_in_place\n(|| work()); }',
-    'attempt_runtime.rs',
-    'fn start() { tokio::spawn(work()); }',
-  ],
-  // an_external_notice_cannot_complete_a_live_create
-  [
-    'SC2',
-    'main.rs',
-    'fn finish() { send(crate::attempt_runtime::AttemptExitNotice { key, outcome, returns, residue, proof }); }',
-    'main.rs',
-    'fn apply(notice: AttemptExitNotice) { send(notice); }',
-  ],
-  [
-    'SC2',
-    'worker.rs',
-    'use crate::attempt_runtime::{AttemptExitNotice as Exit}; fn finish() { Exit::from_result(result); }',
-    'attempt_runtime.rs',
-    'fn finish() { send(AttemptExitNotice::new(result)); }',
-  ],
-  [
-    'SC2',
-    'attempt_runtime.rs',
-    'impl AttemptExitNotice { pub(crate) fn from_result(result: Outcome) -> Self { todo!() } }',
-    'attempt_runtime.rs',
-    'impl AttemptExitNotice { fn new() -> Self { todo!() } #[cfg(test)] pub(crate) fn for_unit_test() -> Self { Self::new() } }',
-  ],
-  [
-    'SC2',
-    'attempt_runtime.rs',
-    'pub(crate) struct AttemptExitNotice { pub key: AttemptKey, pub(crate) outcome: Outcome }',
-    'attempt_runtime.rs',
-    'pub(crate) struct AttemptExitNotice { pub key: AttemptKey, _sealed: () }',
-  ],
-  [
-    'SC2',
-    'attempt_runtime.rs',
-    'impl From<Outcome> for AttemptExitNotice { fn from(result: Outcome) -> Self { todo!() } }',
-    'attempt_runtime.rs',
-    'pub(crate) fn channel() -> Receiver<AttemptExitNotice> { todo!() }',
-  ],
-  [
-    'SC2',
-    'host_control.rs',
-    'fn step() { match e { ControlEvent::AttemptExited {..} => {}, ControlEvent::AttemptRunning {..} => { send(KernelEvent::ExecutorRunning {}); } } }',
-    'host_control.rs',
-    'fn step() { match e { ControlEvent::AttemptRunning {..} => { attach(); }, ControlEvent::AttemptExited {..} => { send(KernelEvent::ExecutorRunning {}); } } }',
-  ],
-  [
-    'SC2',
-    'exec_core/kernel.rs',
-    'fn forget_object() { self.release_transient_pools\n(id); }',
-    'exec_core/kernel.rs',
-    'fn handle_executor_finished() { self.release_transient_pools(id); }',
-  ],
-  [
-    'SC2',
-    'exec_core/kernel.rs',
-    'fn decide() { match e { KernelEvent::Progress {..} => { self.handle_executor_running(id); } } }',
-    'exec_core/kernel.rs',
-    'fn decide() { match e { KernelEvent::ExecutorRunning {..} => { self.handle_executor_running(id); } } } fn handle_executor_running() { self.release_transient_pools(id); }',
-  ],
-  [
-    'SC2',
-    'exec_core/kernel.rs',
-    'fn attach() { obj.phase = ObjectPhaseState::Running { facts }; }',
-    'worker.rs',
-    'fn mark_running() { send(OwnerControlMsg::MarkRunning {}); send(ControlEvent::AttemptRunning {}); }',
-  ],
-  [
-    'SC2',
-    'host_control.rs',
-    'fn step() { match e { ControlEvent::AttemptRunning {..} => self.exited(key), } }',
-    'host_control.rs',
-    'use KernelEvent::ExecutorRunning as T; fn step() { match e { ControlEvent::AttemptExited {..} => self.kernel.decide(T { id, attempt, facts }, now), } }',
-  ],
-  [
-    'SC3',
-    'worker.rs',
-    'use tokio::time::{sleep as wait}; fn work() { wait\n(delay); }',
-    'main.rs',
-    'fn run() { let review_tick = tokio::time::interval(period); }',
-  ],
-  [
-    'SC3',
-    'worker.rs',
-    'fn work() { client\n.timeout(limit); }',
-    'worker.rs',
-    'fn work() { ctx.check(); }',
-  ],
-  [
-    'SC3',
-    'worker.rs',
-    'fn work() { timeout(limit, call()); }',
-    'exec_ctx.rs',
-    'fn delay() { sleep(limit); }',
+    'SC4',
+    'workers/tool.rs',
+    'fn f() { store.write_admitted(key); }',
+    'fn f() { store.lookup_receipt(id); }',
   ],
   [
     'SC4',
-    'worker.rs',
-    'use std::fs::write as put; fn work() { put(receipt_path, bytes); }',
-    'worker.rs',
-    'fn work() { std::fs::write(output, bytes); }',
+    'workers/tool.rs',
+    'use crate::exec_core::{write_settled_async as settle}; fn f() { let put = settle; }',
+    'fn f() { observe(); }',
   ],
   [
     'SC4',
-    'worker.rs',
-    'fn work() { store.\nwrite_admitted\n(key); }',
-    'guarded_mutation.rs',
-    'async fn issue() { store.\nwrite_admitted_async\n(ctx, key).await; }',
-  ],
-  // generic_admit_cannot_write_without_a_permit
-  [
-    'SC4',
-    'guarded_mutation.rs',
-    'fn issue() { s.shared_receipts.write_admitted(&key); }',
-    'guarded_mutation.rs',
-    '#[cfg(test)] fn seed() { s.shared_receipts.write_admitted(&key); }',
-  ],
-  [
-    'SC4',
-    'receipt_store.rs',
-    'fn write_settled(&self, key: &ReceiptKey, value: Settlement) {}',
-    'receipt_store.rs',
-    '#[cfg(test)] fn write_settled(&self, key: &ReceiptKey, value: Settlement) {}',
-  ],
-  [
-    'SC4',
-    'worker.rs',
-    'use receipt_store::guarded_write_settled as commit; fn work() { commit(item); }',
-    'receipt_store.rs',
-    'fn commit() { store.guarded_write_settled(item); }',
-  ],
-  [
-    'SC4',
-    'worker.rs',
-    'async fn work() { store.write_admitted_async(ctx, key).await; }',
-    'guarded_mutation.rs',
-    'async fn issue() { store.write_admitted_async(ctx, key).await; }',
-  ],
-  [
-    'SC4',
-    'worker.rs',
-    'async fn work() { store.write_settled_async(key, payload).await; }',
-    'guarded_mutation.rs',
-    'async fn settle() { store.write_settled_async(key, payload).await; }',
-  ],
-  [
-    'SC5',
-    'host_control.rs',
-    'struct HostControl { pub(crate)\nsecret_registry: Registry }',
-    'host_control.rs',
-    'struct HostControl { secret_registry: Registry }',
-  ],
-  [
-    'SC5',
-    'host_control.rs',
-    'fn stop() { now.saturating_add(DEADLINE_SANDBOX_RELEASE_MS); }',
-    'exec_core/kernel.rs',
-    'fn stop() { now.saturating_add(DEADLINE_SANDBOX_RELEASE_MS); }',
-  ],
-  [
-    'SC5',
-    'host_control.rs',
-    'fn lookup(&self, id: &str) { self.sandbox_state.get(id); }',
-    'host_control.rs',
-    'mod target_table { fn resolve(&self, id: &str) { self.sandbox_state.get(id); } }',
-  ],
-  // owner_message_cannot_rewrite_original_request_by_id
-  [
-    'SC5',
-    'sandbox_worker.rs',
-    'impl OwnerControlBridge { async fn set_sandbox_create_request(&self,\n sandbox_id: String, create_request_id: String, ctx: &ExecCtx) {} }',
-    'sandbox_worker.rs',
-    'impl OwnerControlBridge { async fn set_sandbox_create_request(&self, key: AttemptKey, create_request_id: String, ctx: &ExecCtx) {} }',
-  ],
-  // stop_cannot_clear_another_targets_provider_record
-  [
-    'SC5',
-    'sandbox_worker.rs',
-    'impl OwnerControlBridge { async fn clear_static_providers(&self, sandbox_id: String, ctx: &ExecCtx) {} }',
-    'sandbox_worker.rs',
-    'impl OwnerControlBridge { async fn clear_static_providers(&self, key: AttemptKey, ctx: &ExecCtx) {} }',
-  ],
-  [
-    'SC5',
-    'sandbox_worker.rs',
-    'enum OwnerControlMsg { Publish { key: AttemptKey }, ClearStaticProviders { sandbox_id: String } }',
-    'sandbox_worker.rs',
-    'enum OwnerControlMsg { Publish { key: AttemptKey }, ClearStaticProviders { key: AttemptKey } }',
-  ],
-  [
-    'SC5',
-    'host_control.rs',
-    'impl HostControl { fn lend(&self, id: &str) -> Vec<Binding> { todo!() } }',
-    'host_control.rs',
-    'impl HostControl { fn lend(&self, key: &AttemptKey) -> Vec<Binding> { todo!() } }',
-  ],
-  [
-    'SC5',
-    'host_control.rs',
-    'impl TargetTable { fn attach(&mut self, key: Option<AttemptKey>, sandbox_id: &str) {} }',
-    'host_control.rs',
-    'impl TargetTable { fn attach(&mut self, key: &AttemptKey, sandbox_id: &str) {} }',
+    'workers/tool.rs',
+    'fn f() { let put = Store::write_admitted_async; }',
+    'fn f() { let read = Store::readback; }',
   ],
   [
     'SC6',
-    'worker.rs',
-    'fn work() { send(OwnerControlMsg::RegisterSecret {}); }',
-    'staging.rs',
-    'fn register() { let buf = SecretBuf::new(data); }',
+    'workers/transfer.rs',
+    'fn f() { view.with_unsealed_utf8(|s| s.to_owned()); }',
+    'fn f() { view.is_sealed(); }',
   ],
   [
     'SC6',
-    'worker.rs',
-    'fn work() { SecretBuf::new(view.with_unsealed_bytes(|b| b.to_vec())); }',
-    'worker.rs',
-    'fn work() { view.zero_now(); }',
+    'workers/helper.rs',
+    'use std::vec::Vec as Owned; fn f() { view.with_unsealed_bytes(|b| Owned::from(b)); }',
+    'fn f() { view.zero_now(); }',
   ],
   [
     'SC6',
-    'worker.rs',
-    'fn work() { view.with_unsealed_utf8(|s| s.to_owned()); }',
-    'worker.rs',
-    'fn work() { view.with_unsealed_utf8(|s| s.len()); }',
-  ],
-  [
-    'SC7',
-    'worker.rs',
-    'fn work() { process.spawn(); }',
-    'exec_ctx.rs',
-    'fn spawn_pgid() { command.spawn(); }',
-  ],
-  [
-    'SC7',
-    'worker.rs',
-    'use std::process::Command as Cmd; fn run() { Cmd::new(tool); }',
-    'epoch_coordinator.rs',
-    'fn spawn_member() { command.spawn(); }',
-  ],
-  [
-    'SC7',
-    'exec_ctx.rs',
-    'fn meta() { tokio::process::Command::new("docker"); }',
-    'exec_ctx.rs',
-    'fn spawn_pgid() { std::process::Command::new("docker"); }',
-  ],
-  [
-    'SC8',
-    'epoch_coordinator.rs',
-    'fn acquire_image() { EpochCancelToken::new(); }',
-    'epoch_coordinator.rs',
-    'fn start() { EpochCancelToken::new(); }',
-  ],
-  [
-    'SC8',
-    'worker.rs',
-    '#[cfg(test)] mod t { fn helper() {} } fn run() { EpochCancelToken::new(); }',
-    'worker.rs',
-    '#[cfg(test)] fn helper() { EpochCancelToken::new(); }',
+    'workers/helper.rs',
+    'fn f() { let read = View::with_unsealed_bytes; }',
+    'fn f() { view.is_sealed(); }',
   ],
 ];
-
-const findings = [];
-let red = 0;
-let green = 0;
+const sampleApprovals = new Map([
+  ['workers/tool.rs', new Set(['launch'])],
+  ['exec_core/receipt_store.rs', new Set(['*'])],
+]);
 const rules = new Set();
-for (const [rule, badFile, bad, goodFile, good] of samples) {
+let red = 0,
+  green = 0;
+for (const [rule, file, bad, good] of samples) {
   rules.add(rule);
-  if (check(badFile, bad).some((f) => f.rule === rule)) red++;
-  else
+  const wrong = check(file, bad, new Map(), sampleApprovals);
+  const right = check(file, good, new Map(), sampleApprovals);
+  if (wrong.some((f) => f.rule === rule)) red++;
+  else throw new Error(`missed ${rule} in ${file}: ${bad}`);
+  if (!right.length) green++;
+  else throw new Error(`false positive in ${file}: ${JSON.stringify(right)}`);
+}
+for (const rule of ['MG1', 'MG2', 'MG3', 'MG4', 'SC3', 'SC4', 'SC6'])
+  if (!rules.has(rule)) throw new Error(`no samples for ${rule}`);
+const graph = new Map(groups.map((g) => [g, new Set()]));
+const sources = new Map();
+walk(srcDir, sources);
+const units = new Map();
+const fixtures = moduleFiles(sources, units);
+const findings = [];
+for (const [file, source] of sources) {
+  if (!fixtures.has(file)) findings.push(...check(file, source, graph));
+}
+const fixtureInventory = {};
+for (const [file, owner] of units) {
+  if (!fixtures.has(file)) continue;
+  const code = mask(sources.get(file));
+  function issue(rule, i, message) {
     findings.push({
       rule,
-      scope: 'l0-module',
-      file: badFile,
-      line: 1,
-      message: 'red sample escaped',
+      file: `apps/nanohost/src/${file}`,
+      line: code.slice(0, i).split('\n').length,
+      scope: 'legacy-module',
+      message,
     });
-  if (!check(goodFile, good).length) green++;
-  else
-    findings.push({
-      rule,
-      scope: 'l0-module',
-      file: goodFile,
-      line: 1,
-      message: 'green sample rejected',
-    });
+  }
+  unitImports(owner, code, (i, msg) => issue('MG1', i, msg));
+  const fixture = file.endsWith('/fixtures.rs');
+  const methods = [];
+  for (const m of code.matchAll(/\bpub\s*\(\s*crate\s*\)\s*(?:async\s+)?(?:fn\s+(\w+))?/g)) {
+    if (!fixture || !m[1]) issue('MG2', m.index, 'test export outside a fixture function');
+    else methods.push(m[1]);
+  }
+  if (fixture) fixtureInventory[file] = methods.sort();
 }
-if (Array.from({ length: 8 }, (_, i) => `SC${i + 1}`).some((rule) => !rules.has(rule)))
-  throw new Error('missing SC1–SC8 samples');
-for (const file of listProductionRustFiles(srcDir)) {
-  findings.push(...check(relative(srcDir, file), readFileSync(file, 'utf8')));
+const fixtureCount = Object.values(fixtureInventory).flat().length;
+// Limit the initial migration to the public test functions present before S5.
+// Lower this ceiling when fixture functions leave the inventory.
+const fixtureLimit = 147;
+if (fixtureCount > fixtureLimit)
+  findings.push({
+    rule: 'MG2',
+    file: 'apps/nanohost/src',
+    line: 1,
+    scope: 'legacy-module',
+    message: `fixture inventory grew beyond ${fixtureLimit}`,
+  });
+
+// Count re-exported names and callable methods on re-exported types once.
+const facade = new Set(),
+  coreEntries = new Set();
+for (const group of groups.slice(0, -1)) {
+  const mod = production(sources.get(`${group}/mod.rs`) ?? '');
+  const types = new Set();
+  for (const statement of mod.matchAll(/\bpub\s*\(\s*crate\s*\)\s*use\s+[^;]+;/g)) {
+    for (const [name, path] of imports(statement[0])) {
+      const item = path.split('::').at(-1);
+      types.add(item);
+      facade.add(`${group}::${name}`);
+    }
+  }
+  for (const [file, source] of sources) {
+    if (groupOf(file) !== group || fixtures.has(file)) continue;
+    const body = production(source);
+    if (group === 'exec_core')
+      for (const m of body.matchAll(/\bpub\s+(?:async\s+)?fn\s+(\w+)/g))
+        if (types.has(m[1])) coreEntries.add(`${group}::${m[1]}`);
+    for (const m of body.matchAll(/\bimpl(?:\s*<[^{};]*?>)?\s+(\w+)\b([^{};]*)\{/g)) {
+      if (!types.has(m[1]) || /\bfor\b/.test(m[2])) continue;
+      const start = m.index + m[0].length;
+      const methods = body.slice(start, closing(body, start - 1));
+      for (const fn of methods.matchAll(/\bpub\s+(?:(?:async|unsafe|const)\s+)*fn\s+(\w+)/g)) {
+        const entry = [group, m[1], fn[1]].join('::');
+        facade.add(entry);
+        if (group === 'exec_core') coreEntries.add(entry);
+      }
+    }
+  }
 }
+const edges = Object.fromEntries([...graph].map(([g, targets]) => [g, [...targets].sort()]));
 const byRule = {};
 const byScope = { 'l0-module': 0, 'legacy-module': 0 };
 for (const f of findings) {
@@ -892,6 +731,11 @@ for (const f of findings) {
 }
 
 const report = {
+  graph: edges,
+  fixtureInventory,
+  fixtureCount,
+  facadeCount: facade.size,
+  execCoreEntries: coreEntries.size,
   samples: { rules: rules.size, total: samples.length, red, green },
   mode: strict ? 'strict' : 'warn-only',
   ok: strict ? findings.length === 0 : true,
@@ -909,6 +753,18 @@ if (jsonOutput) {
   console.log(
     `[check-host-exec:${status}] mode=${report.mode} rules=${rules.size} red=${red}/${samples.length} green=${green}/${samples.length} total=${report.totalFindings} l0-module=${byScope['l0-module']} legacy-module=${byScope['legacy-module']} byRule=${JSON.stringify(byRule)}`
   );
+  for (const [group, deps] of Object.entries(edges))
+    console.log(`  ${group} -> ${deps.join(', ') || '-'}`);
+  console.log(
+    '  facade=' +
+      facade.size +
+      ' exec_core executable=' +
+      coreEntries.size +
+      ' fixtures=' +
+      fixtureCount
+  );
+  for (const [file, names] of Object.entries(fixtureInventory))
+    console.log(`  ${file} ${names.join(', ')}`);
   const toPrint = strict ? findings : report.l0Violations;
   for (const f of toPrint) {
     console.log(`  [${f.rule}] ${f.file}:${f.line} ${f.message}`);
