@@ -366,7 +366,8 @@ function check(file, source, graph, allows = approvals) {
     const reexport = m[2] === 'use';
     if (reexport && text.slice(m.index, text.indexOf(';', m.index)).includes('*'))
       flag('MG2', m.index, 'glob re-export');
-    if (visibility === 'super') continue;
+    if (visibility === 'super' || (group !== 'root' && visibility === `in crate::${group}`))
+      continue;
     if (m[2] === 'mod') flag('MG2', m.index, 'public module');
     else if (
       visibility &&
@@ -472,6 +473,7 @@ function check(file, source, graph, allows = approvals) {
 }
 
 const samples = [
+  ['MG2', 'workers/image.rs', 'pub(crate) type X = u8;', 'pub(in crate::workers) type X = u8;'],
   [
     'MG2',
     'observe/mod.rs',
@@ -496,7 +498,7 @@ const samples = [
     '#[cfg(test)] mod tests { fn test() { crate::runtime::foo(); } }',
     '#[cfg(test)] mod tests { fn test() { super::foo(); } }',
   ],
-  ['MG2', 'workers/image.rs', 'pub(in crate::workers) struct Item;', 'pub struct Item;'],
+  ['MG2', 'workers/image.rs', 'pub(in crate::other) struct Item;', 'pub struct Item;'],
   ['MG2', 'workers/image.rs', '#[cfg(test)] pub fn helper() {}', '#[cfg(test)] mod fixtures;'],
   [
     'MG1',
@@ -693,9 +695,14 @@ if (fixtureCount > fixtureLimit)
 
 // Count re-exported names and callable methods on re-exported types once.
 const facade = new Set(),
+  methods = new Set(),
   coreEntries = new Set();
-for (const group of groups.slice(0, -1)) {
-  const mod = production(sources.get(`${group}/mod.rs`) ?? '');
+for (const group of groups) {
+  const files =
+    group === 'root'
+      ? [...sources.keys()].filter((file) => groupOf(file) === 'root' && !fixtures.has(file))
+      : [`${group}/mod.rs`];
+  const mod = files.map((file) => production(sources.get(file) ?? '')).join('\n');
   const types = new Set();
   for (const statement of mod.matchAll(/\bpub\s*\(\s*crate\s*\)\s*use\s+[^;]+;/g)) {
     for (const [name, path] of imports(statement[0])) {
@@ -713,15 +720,24 @@ for (const group of groups.slice(0, -1)) {
     for (const m of body.matchAll(/\bimpl(?:\s*<[^{};]*?>)?\s+(\w+)\b([^{};]*)\{/g)) {
       if (!types.has(m[1]) || /\bfor\b/.test(m[2])) continue;
       const start = m.index + m[0].length;
-      const methods = body.slice(start, closing(body, start - 1));
-      for (const fn of methods.matchAll(/\bpub\s+(?:(?:async|unsafe|const)\s+)*fn\s+(\w+)/g)) {
+      const implBody = body.slice(start, closing(body, start - 1));
+      for (const fn of implBody.matchAll(/\bpub\s+(?:(?:async|unsafe|const)\s+)*fn\s+(\w+)/g)) {
         const entry = [group, m[1], fn[1]].join('::');
-        facade.add(entry);
+        methods.add(entry);
         if (group === 'exec_core') coreEntries.add(entry);
       }
     }
   }
 }
+const facadeLimit = 160;
+if (facade.size > facadeLimit)
+  findings.push({
+    rule: 'MG2',
+    file: 'apps/nanohost/src',
+    line: 1,
+    scope: 'legacy-module',
+    message: `facade-pub-crate ${facade.size} exceeds ${facadeLimit}`,
+  });
 const edges = Object.fromEntries([...graph].map(([g, targets]) => [g, [...targets].sort()]));
 const byRule = {};
 const byScope = { 'l0-module': 0, 'legacy-module': 0 };
@@ -735,6 +751,7 @@ const report = {
   fixtureInventory,
   fixtureCount,
   facadeCount: facade.size,
+  facadeMethods: methods.size,
   execCoreEntries: coreEntries.size,
   samples: { rules: rules.size, total: samples.length, red, green },
   mode: strict ? 'strict' : 'warn-only',
@@ -756,12 +773,7 @@ if (jsonOutput) {
   for (const [group, deps] of Object.entries(edges))
     console.log(`  ${group} -> ${deps.join(', ') || '-'}`);
   console.log(
-    '  facade=' +
-      facade.size +
-      ' exec_core executable=' +
-      coreEntries.size +
-      ' fixtures=' +
-      fixtureCount
+    `  facade-pub-crate=${facade.size} facade-methods=${methods.size} exec-core-executable=${coreEntries.size} fixtures=${fixtureCount}`
   );
   for (const [file, names] of Object.entries(fixtureInventory))
     console.log(`  ${file} ${names.join(', ')}`);
