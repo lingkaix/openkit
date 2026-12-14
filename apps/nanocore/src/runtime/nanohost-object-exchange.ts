@@ -56,6 +56,41 @@ const HEX64_RE = /^[0-9a-f]{64}$/;
 const EXCHANGE_WRITE_TIMEOUT_MS = 10_000;
 const EXCHANGE_TEMPORARY_RETRY_DELAY_MS = 25;
 
+/**
+ * Shared process-wide commit-notice bus keyed by `(dataRoot, targetId, objectId)` (Ruling 8 / RB12).
+ * Holds ONLY wake callbacks — zero cached desired-object rows or answers.
+ */
+const sharedCommitWaiters = new Map<string, Set<() => void>>();
+
+function sharedCommitNoticeKey(dataRoot: string, targetId: string, objectId: string): string {
+  return `${dataRoot}\u0000${targetId}\u0000${objectId}`;
+}
+
+function subscribeSharedCommitNotice(
+  dataRoot: string,
+  targetId: string,
+  objectId: string,
+  onCommit: () => void
+): () => void {
+  const key = sharedCommitNoticeKey(dataRoot, targetId, objectId);
+  let set = sharedCommitWaiters.get(key);
+  if (!set) {
+    set = new Set();
+    sharedCommitWaiters.set(key, set);
+  }
+  set.add(onCommit);
+  return () => {
+    set?.delete(onCommit);
+    if (set?.size === 0) sharedCommitWaiters.delete(key);
+  };
+}
+
+function emitSharedCommitNotice(dataRoot: string, targetId: string, objectId: string): void {
+  const callbacks = sharedCommitWaiters.get(sharedCommitNoticeKey(dataRoot, targetId, objectId));
+  if (!callbacks) return;
+  for (const notify of [...callbacks]) notify();
+}
+
 export { readClassifiedWriteInputDigest };
 
 /**
@@ -721,6 +756,17 @@ export function createNanoHostObjectExchange(
   const committedObjectsByTarget = new Map<string, readonly HostDesiredObject[]>();
   /** Waiters receive committed worker records directly with zero Main-thread SQLite reads (B-P5 / D30). */
   const waiters = new Map<string, Set<(record: StoredNanoHostDesiredObject) => void>>();
+  /** Per-connection monotonic Sync cursor advancing on write-free heartbeats as well as Core writes (RB01 / Ruling 7). */
+  const syncCursorByConnection = new WeakMap<
+    object,
+    {
+      readonly physicalEpoch: string;
+      readonly connectionGeneration: number;
+      readonly lastAcceptedSeq: number;
+      readonly lastSyncDigest: string;
+      readonly lastReply: HostDesiredSet;
+    }
+  >();
 
   function committedStatusOf(
     record: StoredNanoHostDesiredObject | null | undefined
@@ -901,10 +947,16 @@ export function createNanoHostObjectExchange(
   }
 
   function notifyWaiters(targetId: string, record: StoredNanoHostDesiredObject): void {
-    cacheCommittedRecord(record);
-    const callbacks = waiters.get(waiterKey(targetId, record.objectId));
-    if (!callbacks) return;
-    for (const notify of [...callbacks]) notify(record);
+    const cloned = structuredClone(record);
+    cacheCommittedRecord(cloned);
+    const callbacks = waiters.get(waiterKey(targetId, cloned.objectId));
+    if (callbacks) {
+      for (const notify of [...callbacks]) notify(structuredClone(cloned));
+    }
+    const coreDb = deps.readCoreDb();
+    if (coreDb) {
+      emitSharedCommitNotice(coreDb.dataRoot, targetId, cloned.objectId);
+    }
   }
 
   function requireCoreDb(): CoreDb {
@@ -1497,13 +1549,22 @@ export function createNanoHostObjectExchange(
     signal?: AbortSignal,
     onTerminalRecord?: (record: StoredNanoHostDesiredObject) => Error | null
   ): Promise<HostObjectStatus> {
-    const cached = readDesiredObject(targetId, objectId);
-    const cachedStatus = committedStatusOf(cached);
-    if (cached && cachedStatus && predicate(cachedStatus, cached)) {
-      return cachedStatus;
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error('NanoHost object wait aborted.');
     }
-    if (cached && onTerminalRecord) {
-      const terminalErr = onTerminalRecord(cached);
+    // Ruling 8 / RB12: Never strand a durable waiter on a stale per-instance cached Run;
+    // when the off-Main reader is available, ALWAYS read fresh committed state from Core.
+    const initial = deps.readNativeStorage()?.v2
+      ? await readDesiredObjectAsync(targetId, objectId, signal)
+      : readDesiredObject(targetId, objectId);
+    const initialStatus = committedStatusOf(initial);
+    if (initial && initialStatus && predicate(initialStatus, initial)) {
+      return structuredClone(initialStatus);
+    }
+    if (initial && onTerminalRecord) {
+      const terminalErr = onTerminalRecord(initial);
       if (terminalErr) throw terminalErr;
     }
     if (signal?.aborted) {
@@ -1520,11 +1581,13 @@ export function createNanoHostObjectExchange(
       }
       let settled = false;
       let abortCleanup: Disposable | undefined;
+      let sharedUnsubscribe: (() => void) | undefined;
       const cleanup = () => {
         if (settled) return;
         settled = true;
         set?.delete(onRecord);
         if (set?.size === 0) waiters.delete(key);
+        sharedUnsubscribe?.();
         abortCleanup?.[Symbol.dispose]();
       };
       const onRecord = (record: StoredNanoHostDesiredObject) => {
@@ -1543,6 +1606,17 @@ export function createNanoHostObjectExchange(
           }
         }
       };
+      const reloadFromCore = () => {
+        if (settled || !deps.readNativeStorage()?.v2) return;
+        void readDesiredObjectAsync(targetId, objectId, signal).then(
+          (loaded) => {
+            if (loaded) onRecord(loaded);
+          },
+          () => {
+            // Keep waiting for live Sync commits if off-Main snapshot read is temporarily unavailable.
+          }
+        );
+      };
       const onAbort = () => {
         cleanup();
         reject(
@@ -1552,6 +1626,15 @@ export function createNanoHostObjectExchange(
         );
       };
       set.add(onRecord);
+      const coreDb = deps.readCoreDb();
+      if (coreDb) {
+        sharedUnsubscribe = subscribeSharedCommitNotice(
+          coreDb.dataRoot,
+          targetId,
+          objectId,
+          reloadFromCore
+        );
+      }
       if (signal) {
         abortCleanup = addAbortListener(signal, onAbort);
         if (signal.aborted) {
@@ -1559,19 +1642,11 @@ export function createNanoHostObjectExchange(
           return;
         }
       }
-      const recheck = readDesiredObject(targetId, objectId);
-      if (recheck) {
-        onRecord(recheck);
+      if (deps.readNativeStorage()?.v2) {
+        reloadFromCore();
       } else {
-        // Cold cache miss (e.g. post-restart recovery): load once off-Main without blocking Main SQLite.
-        void readDesiredObjectAsync(targetId, objectId, signal).then(
-          (loaded) => {
-            if (loaded) onRecord(loaded);
-          },
-          () => {
-            // Keep waiting for live Sync commits if off-Main snapshot read is temporarily unavailable.
-          }
-        );
+        const recheck = readDesiredObject(targetId, objectId);
+        if (recheck) onRecord(recheck);
       }
     });
   }
@@ -1740,6 +1815,33 @@ export function createNanoHostObjectExchange(
     const barrier =
       readiness.nativeStorage?.v2?.publicationBarrier ??
       readiness.nativeStorage?.publicationBarrier;
+    const syncBodyDigest = sha256Hex(canonicalJsonText(inventory));
+
+    // RB01 / Ruling 7: Enforce monotonic per-connection replay cursor even across write-free heartbeats.
+    const existingCursor = syncCursorByConnection.get(physicalConnection);
+    if (
+      existingCursor &&
+      existingCursor.physicalEpoch === readiness.physicalEpoch &&
+      existingCursor.connectionGeneration === readiness.connectionGeneration
+    ) {
+      if (inventory.seq < existingCursor.lastAcceptedSeq) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_sync_invalid',
+          `Host inventory seq ${inventory.seq} regressed behind accepted cursor ${existingCursor.lastAcceptedSeq}.`
+        );
+      }
+      if (inventory.seq === existingCursor.lastAcceptedSeq) {
+        if (syncBodyDigest !== existingCursor.lastSyncDigest) {
+          throw new NanoHostObjectExchangeError(
+            409,
+            'nanohost_object_sync_invalid',
+            `Host inventory seq ${inventory.seq} replay body conflicts with previously accepted Sync.`
+          );
+        }
+        return structuredClone(existingCursor.lastReply);
+      }
+    }
 
     // B-P5 (D01 / B01 / B07 / D02 / D30): Core `apply-sync` ALWAYS commits first with the
     // unmodified authenticated inventory (zero pre-Sync SQLite reads, zero pre-Sync Native writes,
@@ -1801,27 +1903,30 @@ export function createNanoHostObjectExchange(
         );
       }
       return reply;
-    })().catch((error) => translateRefusal(error));
+    })().catch((error) => {
+      syncCursorByConnection.delete(physicalConnection);
+      return translateRefusal(error);
+    });
 
     let finalRevision = syncResult.revision;
     let finalObjects = syncResult.objects;
     const recordById = new Map<string, StoredNanoHostDesiredObject>();
     for (const record of syncResult.records) {
-      recordById.set(record.objectId, record);
+      recordById.set(record.objectId, structuredClone(record));
     }
     for (const update of syncResult.observedUpdates) {
-      recordById.set(update.record.objectId, update.record);
+      recordById.set(update.record.objectId, structuredClone(update.record));
     }
     const notifiedRecordsById = new Map<string, StoredNanoHostDesiredObject>();
     for (const update of syncResult.observedUpdates) {
       await runBuiltinStatusObserver(
-        update.record,
-        update.status,
+        structuredClone(update.record),
+        structuredClone(update.status),
         readiness,
         observedAt,
         physicalConnection
       );
-      notifiedRecordsById.set(update.record.objectId, update.record);
+      notifiedRecordsById.set(update.record.objectId, structuredClone(update.record));
     }
 
     const completeOutboxHandoff = async (handoffInput: {
@@ -1975,11 +2080,19 @@ export function createNanoHostObjectExchange(
       }
     }
 
+    // RB13 / Ruling 8: Pass an independent deep clone to every status consumer so no consumer can
+    // mutate or replace the committed answer delivered to durable waiters.
     for (const update of syncResult.observedUpdates) {
       const latestRecord = recordById.get(update.record.objectId) ?? update.record;
       const kindConsumers = consumers.get(latestRecord.kind) ?? [];
       for (const consumer of kindConsumers) {
-        await consumer(latestRecord, update.status, readiness, observedAt, physicalConnection);
+        await consumer(
+          structuredClone(latestRecord),
+          structuredClone(update.status),
+          readiness,
+          observedAt,
+          physicalConnection
+        );
       }
     }
 
@@ -1998,7 +2111,7 @@ export function createNanoHostObjectExchange(
     }
 
     for (const record of notifiedRecordsById.values()) {
-      notifyWaiters(readiness.targetId, record);
+      notifyWaiters(readiness.targetId, structuredClone(record));
     }
 
     // S1: Build desired set strictly from the committed `apply-sync` / `complete-handoff` result.
@@ -2019,6 +2132,13 @@ export function createNanoHostObjectExchange(
         `Desired set snapshot (${encodedBytes} bytes) exceeds ${NANOHOST_OBJECT_EXCHANGE_MAX_BYTES} bytes.`
       );
     }
+    syncCursorByConnection.set(physicalConnection, {
+      physicalEpoch: readiness.physicalEpoch,
+      connectionGeneration: readiness.connectionGeneration,
+      lastAcceptedSeq: inventory.seq,
+      lastSyncDigest: syncBodyDigest,
+      lastReply: structuredClone(desired),
+    });
     return desired;
   }
 
@@ -3139,15 +3259,20 @@ export function createNanoHostObjectExchange(
       (observed) =>
         observed.phase === 'releasing' ||
         observed.phase === 'absent' ||
-        observed.phase === 'failed' ||
+        (observed.phase === 'failed' &&
+          observed.kind === 'sandbox' &&
+          observed.residue === 'none') ||
         observed.phase === 'unknown',
       request.signal
     );
-    if (status.phase === 'unknown') {
+    if (
+      status.phase === 'unknown' ||
+      (status.phase === 'failed' && status.kind === 'sandbox' && status.residue !== 'none')
+    ) {
       throw new NanoHostObjectExchangeError(
         409,
         'recovery_required',
-        `NanoHost Sandbox ${request.incarnationId} bridge close ended unknown.`
+        `NanoHost Sandbox ${request.incarnationId} bridge close ended without clean closure.`
       );
     }
     return { sandboxId: request.sandboxId, state: 'closed' };
