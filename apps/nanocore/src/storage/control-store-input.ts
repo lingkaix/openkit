@@ -111,3 +111,35 @@ export function readWorkerCollectionLoss(refs: readonly string[]): WorkerCollect
     return null;
   }
 }
+
+/** A close replay compares the original placement and Native observation across Core phase changes. */
+export function hashNanoHostRecoveryObservation({
+  lease,
+  session,
+  proof,
+}: {
+  readonly lease: {
+    readonly grant: unknown;
+    readonly attempt: {
+      readonly queueEntryId: unknown;
+      readonly workspaceId: unknown;
+      readonly threadId: unknown;
+      readonly launchId: unknown;
+      readonly createdAt: unknown;
+    };
+  };
+  readonly session: unknown;
+  readonly proof: unknown;
+}): string {
+  const { queueEntryId, workspaceId, threadId, launchId, createdAt } = lease.attempt;
+  return commandInputHash({
+    grant: lease.grant,
+    queueEntryId,
+    workspaceId,
+    threadId,
+    launchId,
+    createdAt,
+    session,
+    proof,
+  });
+}

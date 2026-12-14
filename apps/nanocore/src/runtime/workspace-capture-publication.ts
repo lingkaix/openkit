@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { WorkspaceReconciliationRecord } from '@openkit/app-api-schemas';
+import { commandInputHash } from '../storage/control-store-input.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { hashNanoHostFinalDecision } from '../storage/control-store-worker-protocol.js';
 import type {
   NanoHostAcceptedFinalCommitment,
   NanoHostFinalCloseDecision,
@@ -58,7 +58,7 @@ async function publish(
     guard && {
       dataRoot: db.dataRoot,
       attemptId: guard.attemptId,
-      commitmentHash: hashNanoHostFinalDecision(guard.commitment),
+      commitmentHash: commandInputHash(guard.commitment),
     }
   );
 }

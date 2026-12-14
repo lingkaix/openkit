@@ -190,6 +190,7 @@
         "apps/nanocore/src/storage/core-write-test-points.ts",
         "apps/nanocore/src/storage/core-write-test-seams.ts",
         "apps/nanocore/src/storage/core-write-time.ts",
+        "apps/nanocore/src/storage/core-write-types.ts",
         "apps/nanocore/src/storage/core-write-worker-helpers.ts",
         "apps/nanocore/src/storage/desired-object-decide.ts",
         "apps/nanocore/src/storage/data-root-backup.ts",
@@ -236,6 +237,7 @@
           "path": "apps/nanocore/src/storage/control-store-input.ts",
           "exports": [
             "commandInputHash",
+            "hashNanoHostRecoveryObservation",
             "presentControlFacts",
             "workerCollectionLossKind",
             "workerCollectionOperations"
@@ -368,9 +370,30 @@
           "path": "apps/nanocore/src/storage/control-store-config.ts",
           "exports": [
             "CONTROL_STORE_BUDGET",
+            "CONTROL_WORKER_LIMITS",
             "ControlStoreNoSpaceError",
             "configureOwnedSqlite",
             "controlStoreDriverFailure"
+          ]
+        },
+        {
+          "id": "P00",
+          "path": "apps/nanocore/src/storage/core-write-types.ts",
+          "exports": [
+            "ControlInitializationScope",
+            "ControlPhysicalForecastFiles",
+            "ControlProvenanceInput",
+            "ControlSqlResult",
+            "ControlSqlRow",
+            "ControlSqlStatement",
+            "ControlSqlValue",
+            "ControlWorkerDomainRefusal",
+            "ControlWorkerFailureCode",
+            "CoreWriteOpenCommand",
+            "CoreWriteOperationName",
+            "CoreWriteSqlOutcome",
+            "ServerOwnerDescriptor",
+            "UnscopedOpenFile"
           ]
         },
         {
@@ -1195,7 +1218,8 @@
             "BoundedSnapshotReader",
             "CaptureGateReadRequest",
             "CoreWriteReadQueryMap",
-            "CoreWriteReadQueryName"
+            "CoreWriteReadQueryName",
+            "NanoHostCaptureGateInput"
           ]
         },
         {
@@ -2199,6 +2223,7 @@
       "to": "Execution",
       "importers": [
         "apps/nanocore/src/storage/control-store-worker-client.ts",
+        "apps/nanocore/src/storage/control-store-worker-protocol.ts",
         "apps/nanocore/src/storage/core-write-c1-reconciler.ts",
         "apps/nanocore/src/storage/core-write-c2a-read-worker.ts",
         "apps/nanocore/src/storage/core-write-entry.ts",
@@ -2268,13 +2293,15 @@
       "to": "Database",
       "importers": [
         "apps/nanocore/src/app.ts",
+        "apps/nanocore/src/audit-events.ts",
         "apps/nanocore/src/config/runtime-config.ts",
         "apps/nanocore/src/operation-composition.ts",
         "apps/nanocore/src/operation-error.ts"
       ],
       "targets": [
         "apps/nanocore/src/storage/control-store-config.ts",
-        "apps/nanocore/src/storage/core-write-ports.ts"
+        "apps/nanocore/src/storage/core-write-ports.ts",
+        "apps/nanocore/src/storage/core-write-types.ts"
       ]
     },
     {

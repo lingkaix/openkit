@@ -16,7 +16,7 @@ import {
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { readAuditEventRowV1 } from './policy/retained-records-v1.js';
-import type { ControlSqlStatement } from './storage/control-store-worker-protocol.js';
+import type { ControlSqlStatement } from './storage/core-write-types.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './storage/db.js';
 
 /** Input for recording one server-owned audit event. */

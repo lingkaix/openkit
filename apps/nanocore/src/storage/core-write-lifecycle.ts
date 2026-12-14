@@ -1,7 +1,7 @@
 import type { ControlCheckpoint } from './control-store.js';
-import type { ControlWorkerCommand } from './control-store-worker-protocol.js';
 import type { DecisionCellRef } from './core-write-decision-word.js';
 import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
+import type { CoreWriteOpenCommand } from './core-write-types.js';
 import type {
   RuntimePolicyPublicationInput,
   RuntimePolicyPublicationResult,
@@ -17,7 +17,7 @@ export type ReaderGeneration = number & { readonly __brand: 'ReaderGeneration' }
 export type CaptureGeneration = number & { readonly __brand: 'CaptureGeneration' };
 
 /** Real OPEN command payload from `control-store-worker-protocol.ts` preserving create, initialize, and migrateServerOwner (A5). */
-export type CoreWriteOpenBarrierInput = Extract<ControlWorkerCommand, { operation: 'open' }>;
+export type CoreWriteOpenBarrierInput = CoreWriteOpenCommand;
 
 /** Closed set of worker FIFO lifecycle barrier operations (W3, D1-W3, A5). */
 export type WorkerBarrierKind =

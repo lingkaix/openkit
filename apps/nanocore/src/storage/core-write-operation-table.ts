@@ -1,6 +1,7 @@
 import { commandInputHash } from './control-store-input.js';
 import type {
   ControlWorkerCommand,
+  CoreWriteOperationCommand,
   NanoHostOwnerMutation,
 } from './control-store-worker-protocol.js';
 import type {
@@ -12,7 +13,6 @@ import { freezeEntry } from './core-write-command.js';
 import type { CoreWriteCommitStageKind, DecisionCellRef } from './core-write-decision-word.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
-import type { CoreWriteOperationCommand } from './core-write-ports.js';
 import type { ExactCloseIdentity } from './core-write-publication.js';
 import type { CoreWriteOpeningRef } from './core-write-reader-entry.js';
 import type {

@@ -37,10 +37,15 @@ import {
   ControlPhysicalForecastSchema,
   type ControlSchemaApplicationFacts,
   ControlSchemaApplicationFactsSchema,
-  type ControlSqlResult,
+  type ControlSchemaApplicationInput,
+  ControlSchemaApplicationInputSchema,
+  ControlSchemaApplicationRefusalSchema,
   type ControlWorkerCommand,
   type ControlWorkerReply,
   type ControlWorkerRequest,
+  ControlWorkspaceQueueInputWireSchema,
+  type CoreWriteOperationCommand,
+  type CoreWriteOperationOkReply,
   type CoreWriteOriginalSlotWireMessage,
   type CoreWriteTestSeamControlMessage,
   type CoreWriteTestSeamEventMessage,
@@ -90,8 +95,6 @@ import {
   type BindAdmittedNanoHostOwnerV2Input,
   buildCoreWriteFailureResult,
   type CoreWriteClientPort,
-  type CoreWriteOperationCommand,
-  type CoreWriteOperationOkReply,
   type CoreWritePortKind,
   type CoreWriteSubmitResult,
   type CoreWriteWireCommandEnvelope,
@@ -120,6 +123,7 @@ import {
   nowMonotonicMs,
   remainingTimeMs,
 } from './core-write-time.js';
+import type { CoreWriteSqlOutcome } from './core-write-types.js';
 import { serverStoragePath } from './db.js';
 import { resolveDataRootPath } from './fs-layout.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
@@ -162,24 +166,6 @@ export interface CoreWriteCallOptions {
   readonly expectedTenure?: HostTenureBinding | null | undefined;
   readonly originalKey?: CoreWriteOriginalKey | undefined;
 }
-
-/** Typed outcome returned by the public SQL write operation (`client.write`) (Oracle Ruling 4, S1c). */
-export type CoreWriteSqlOutcome =
-  | {
-      readonly disposition: 'committed';
-      readonly results: readonly ControlSqlResult[];
-      readonly replyNotRetained: false;
-    }
-  | {
-      readonly disposition: 'exact-replay';
-      readonly results: readonly ControlSqlResult[];
-      readonly replyNotRetained: false;
-    }
-  | {
-      readonly disposition: 'exact-replay';
-      readonly results: null;
-      readonly replyNotRetained: true;
-    };
 
 /** A caller may stop an unposted publication and observe actual settlement after posting. */
 export interface ControlStorePublicationGuard {
@@ -492,6 +478,29 @@ export interface CoreWriteEntry<
   hasPendingForPath(physicalPath: string): boolean;
   coreJournalClassified: CoreWriteClientPort['coreJournalClassified'];
   copyPublicInput<T>(databaseKey: string, value: T): T;
+  estimateProgressCopyBytes(
+    database: string,
+    progressPublication: Extract<ControlWorkerCommand, { operation: 'item' }>['input'],
+    target: Omit<OpenCommand, 'operation'>
+  ): number;
+  isValidOpenCommand(command: Omit<OpenCommand, 'operation'>): boolean;
+  parseSchemaApplicationFacts(raw: unknown): ControlSchemaApplicationFacts;
+  parseSchemaApplicationInput(raw: unknown): ControlSchemaApplicationInput;
+  parseSchemaApplicationRefusal(raw: unknown): {
+    readonly code: string;
+    readonly message: string;
+    readonly status: 400 | 403 | 409 | 503;
+    readonly details?: unknown;
+  };
+  parseWorkspaceQueueInputWire(raw: unknown):
+    | {
+        readonly success: true;
+        readonly data: Extract<
+          ControlWorkerCommand,
+          { operation: 'workspace-queue-input' }
+        >['input'];
+      }
+    | { readonly success: false };
   getOpeningRef(databaseKey: string): CoreWriteOwnerRef | null;
   revokeConnectionCommands(connectionId: string): number;
   reattachIsolatedHost(hostIndex: CoreWriteHostIndex, databaseKey?: string): Promise<boolean>;
@@ -3630,6 +3639,38 @@ export function createCoreWriteEntry<
       return false;
     },
     copyPublicInput,
+    estimateProgressCopyBytes: (database, progressPublication, target) =>
+      Math.max(
+        controlWorkerInputBytes({
+          operation: 'item',
+          database,
+          input: progressPublication,
+          version: CONTROL_WORKER_VERSION,
+          id: Number.MAX_SAFE_INTEGER,
+        }),
+        controlWorkerInputBytes({
+          ...target,
+          operation: 'open',
+          version: CONTROL_WORKER_VERSION,
+          id: Number.MAX_SAFE_INTEGER,
+        })
+      ) + 64,
+    isValidOpenCommand: (command) =>
+      isControlWorkerRequest({
+        ...command,
+        operation: 'open',
+        version: CONTROL_WORKER_VERSION,
+        id: 0,
+      }),
+    parseSchemaApplicationFacts: (raw) => ControlSchemaApplicationFactsSchema.parse(raw),
+    parseSchemaApplicationInput: (raw) => ControlSchemaApplicationInputSchema.parse(raw),
+    parseSchemaApplicationRefusal: (raw) => ControlSchemaApplicationRefusalSchema.parse(raw),
+    parseWorkspaceQueueInputWire: (raw) => {
+      const parsed = ControlWorkspaceQueueInputWireSchema.safeParse(raw);
+      return parsed.success
+        ? { success: true as const, data: parsed.data }
+        : { success: false as const };
+    },
     getOpeningRef,
     revokeConnectionCommands,
     reattachIsolatedHost,

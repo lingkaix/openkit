@@ -1,6 +1,6 @@
 import { types } from 'node:util';
 import type Database from 'better-sqlite3';
-import type { ControlWorkerCommand, ControlWorkerReply } from './control-store-worker-protocol.js';
+import type { ControlCoreJournalInput } from './core-journal-codecs.js';
 import type {
   CoreWriteLiveControl,
   CoreWriteOwnerRef,
@@ -39,38 +39,8 @@ import type {
   HostTenurePredicateRegistry,
 } from './core-write-tenure.js';
 import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
+import type { CoreWriteOperationName } from './core-write-types.js';
 import type { StorageResult } from './storage-owner.js';
-
-/** Typed map from real `ControlWorkerCommand['operation']` to its wire command shape from `Q` (A1, A2). */
-export type CoreWriteOperationCommand<
-  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
-> = Extract<ControlWorkerCommand, { readonly operation: Op }>;
-
-type OkControlWorkerReplyMember = Extract<ControlWorkerReply, { readonly status: 'ok' }>;
-
-/**
- * Distributes across `ControlWorkerReply` ok members whose `operation` is a union (such as `products`,
- * `publication`, `worker-control-evidence`, `boot-audit` at `Q:1894-1908`) so EVERY operation in
- * `ControlWorkerCommand['operation']` maps to a non-`never` ok reply shape (A16).
- */
-export type CoreWriteOperationOkReply<
-  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
-> = OkControlWorkerReplyMember extends infer Member
-  ? Member extends { readonly operation: infer MemberOp }
-    ? Op extends MemberOp
-      ? Omit<Member, 'operation'> & { readonly operation: Op }
-      : never
-    : never
-  : never;
-
-// Compile-time guard proving NO operation in `ControlWorkerCommand['operation']` evaluates to `never` (A16).
-type _AssertAllOperationsHaveOkReply = {
-  [Op in ControlWorkerCommand['operation']]: CoreWriteOperationOkReply<Op> extends never
-    ? ['MISSING_OK_REPLY_FOR_OPERATION', Op]
-    : true;
-}[ControlWorkerCommand['operation']];
-const _ALL_OPERATIONS_HAVE_OK_REPLY: _AssertAllOperationsHaveOkReply = true;
-void _ALL_OPERATIONS_HAVE_OK_REPLY;
 
 /**
  * Consistent result returned to Main callers from `CoreWriteClientPort.submitWrite` (A12, A17, A-P4/D16).
@@ -158,7 +128,8 @@ export interface CoreWriteCrossPortOrder {
  * and cross-port order; Main-local `WeakSet` brand stays on Main while the worker validates via `isCoreWriteWireCommandEnvelope`.
  */
 export interface CoreWriteWireCommandEnvelope<
-  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
+  Op extends CoreWriteOperationName = CoreWriteOperationName,
+  TCommand = { readonly operation: Op; readonly [key: string]: unknown },
 > {
   readonly kind: 'core-write-command';
   readonly protocolVersion: number;
@@ -173,12 +144,13 @@ export interface CoreWriteWireCommandEnvelope<
   readonly deadline: AbsoluteMonotonicDeadline;
   readonly decisionCell: DecisionCellRef;
   readonly stagePlan: MultiStageDecisionPlan | null;
-  readonly command: CoreWriteOperationCommand<Op>;
+  readonly command: TCommand;
 }
 
 /** Structured-cloneable final reply sent from worker (C2a) back to Main (C1) (A2). */
 export interface CoreWriteWireReplyEnvelope<
-  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
+  Op extends CoreWriteOperationName = CoreWriteOperationName,
+  TReply = unknown,
 > {
   readonly kind: 'core-write-reply';
   readonly protocolVersion: number;
@@ -187,7 +159,7 @@ export interface CoreWriteWireReplyEnvelope<
   readonly operation: Op;
   readonly originalKey: CoreWriteOriginalKey;
   readonly ack: CommandFinalAck;
-  readonly reply: ControlWorkerReply;
+  readonly reply: TReply;
   readonly outcome?: CoreWriteClassifiedOutcome | undefined;
 }
 
@@ -368,7 +340,7 @@ export interface CoreWriteClientPort {
   /** Typed Core-journal mutation returning classified outcome + canonical input digest (R1, R2). */
   coreJournalClassified(
     database: string,
-    input: Extract<ControlWorkerCommand, { readonly operation: 'core-journal' }>['input'],
+    input: ControlCoreJournalInput,
     options?: {
       readonly signal?: AbortSignal | undefined;
       readonly deadline?: AbsoluteMonotonicDeadline | undefined;
@@ -376,7 +348,11 @@ export interface CoreWriteClientPort {
       readonly originalKey?: CoreWriteOriginalKey | undefined;
     }
   ): Promise<{
-    readonly result: CoreWriteSubmitResult<CoreWriteOperationOkReply<'core-journal'>>;
+    readonly result: CoreWriteSubmitResult<{
+      readonly status: 'ok';
+      readonly operation: 'core-journal';
+      readonly result: string | null;
+    }>;
     readonly inputDigest: string;
   }>;
 
@@ -466,7 +442,13 @@ export interface AdmittedNanoHostOwnerV2 {
     readonly expectedTenure: HostTenureBinding | null;
     readonly deadline: AbsoluteMonotonicDeadline;
     readonly liveControl?: CoreWriteLiveControl | undefined;
-  }): Promise<CoreWriteSubmitResult<CoreWriteOperationOkReply<'nanohost-owner'>>>;
+  }): Promise<
+    CoreWriteSubmitResult<{
+      readonly status: 'ok';
+      readonly operation: 'nanohost-owner';
+      readonly result: unknown;
+    }>
+  >;
 }
 
 /**
@@ -505,7 +487,6 @@ export function readClassifiedWriteInputDigest(error: unknown): string {
 
 // Public Database C0 port re-exports (single boundary for cross-module Core-write consumers).
 export type { NanoHostCoreReads } from './control-kernel-port.js';
-export type { NanoHostCaptureGateInput } from './control-store-worker-protocol.js';
 export {
   type CoreWriteOwnerRef,
   computeCanonicalOperationDigest,
@@ -544,6 +525,7 @@ export {
   type TargetPublicationToken,
   type TargetPublicationWaitResult,
 } from './core-write-publication.js';
+export type { NanoHostCaptureGateInput } from './core-write-reads.js';
 export {
   readDecidingReceiptAsEvidence,
   readDecidingReceiptRow,
