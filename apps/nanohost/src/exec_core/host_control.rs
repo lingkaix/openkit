@@ -1072,7 +1072,7 @@ impl AttemptGrant {
             deadline_at,
             ctx,
             sandbox_facts,
-            material_scope: MaterialRevocationScope::detached(),
+            material_scope: MaterialRevocationScope::standalone(),
             _sealed: (),
         }
     }

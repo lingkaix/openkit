@@ -1823,7 +1823,7 @@ fn receipt_key_request_id(key: &ReceiptKey) -> &str {
 pub(crate) struct SharedReceiptStore {
     latest: tokio::sync::watch::Receiver<Arc<ReceiptIndexSnapshot>>,
     committed_version: Arc<AtomicU64>,
-    writer_tx: std::sync::mpsc::Sender<ReceiptWriterCmd>,
+    writer_tx: tokio::sync::mpsc::UnboundedSender<ReceiptWriterCmd>,
 }
 
 #[allow(dead_code)]
@@ -1841,7 +1841,8 @@ impl SharedReceiptStore {
         let (watch_tx, watch_rx) = tokio::sync::watch::channel(Arc::clone(&initial_arc));
         let committed_version = Arc::new(AtomicU64::new(0));
         let committed_version_writer = Arc::clone(&committed_version);
-        let (writer_tx, writer_rx) = std::sync::mpsc::channel::<ReceiptWriterCmd>();
+        let (writer_tx, mut writer_rx) =
+            tokio::sync::mpsc::unbounded_channel::<ReceiptWriterCmd>();
         let _ = super::attempt_runtime::spawn_epoch_thread("nanohost-receipt-writer", move || {
             let mut driver_subs: Vec<tokio::sync::mpsc::UnboundedSender<Arc<ReceiptIndexSnapshot>>> =
                 Vec::new();
@@ -1860,7 +1861,7 @@ impl SharedReceiptStore {
                 driver_subs.retain(|tx| tx.send(Arc::clone(&snapshot)).is_ok());
             };
 
-            while let Ok(cmd) = writer_rx.recv() {
+            while let Some(cmd) = writer_rx.blocking_recv() {
                 match cmd {
                     ReceiptWriterCmd::WriteAdmitted {
                         ctx,
@@ -2996,10 +2997,10 @@ mod tests {
             incarnation_id: sandbox_id.to_owned(),
         };
         let mut store = fixture.open(epoch).unwrap();
-        assert_eq!(
+        assert!(matches!(
             store.guarded_write_admitted(&stop_key).unwrap(),
-            GuardedReceiptAdmission::First
-        );
+            GuardedReceiptAdmission::First(_)
+        ));
         let mut staged = store.read_record(&stop_id).unwrap();
         staged.extensions.remove(STOP_STORAGE_PENDING_EXT);
         staged.storage_ref = "vol-final".to_owned();

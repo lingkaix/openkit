@@ -3846,11 +3846,14 @@ impl EpochCoordinator {
                 self.runtime.block_on(async {
                     race_cancel_deadline(
                         observe_sandbox_before_stop(
-                            crate::resource_summary::observe_before_delete(
+                            crate::resource_summary::observe_from_sources_with_ctx(
                                 &obs_ctx,
                                 self.image_backend.docker_socket(),
                                 native,
                                 name,
+                                std::path::Path::new("/usr/bin/docker"),
+                                std::path::Path::new("/proc"),
+                                std::path::Path::new("/sys/fs/cgroup"),
                             ),
                             deadline.into(),
                         ),
@@ -4740,11 +4743,14 @@ impl EpochCoordinator {
                                         .saturating_duration_since(tokio::time::Instant::now());
                                     dispatch(Some((sandbox.id.as_str(), remaining))).await
                                 },
-                                crate::resource_summary::observe_before_delete(
+                                crate::resource_summary::observe_from_sources_with_ctx(
                                     &obs_ctx,
                                     self.image_backend.docker_socket(),
                                     &sandbox.id,
                                     &sandbox.name,
+                                    std::path::Path::new("/usr/bin/docker"),
+                                    std::path::Path::new("/proc"),
+                                    std::path::Path::new("/sys/fs/cgroup"),
                                 ),
                                 operation_deadline,
                             )
