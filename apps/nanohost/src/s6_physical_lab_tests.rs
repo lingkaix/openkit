@@ -1487,10 +1487,9 @@ impl LabStop {
 }
 
 fn exact(outcome: &ExecutorOutcome) -> bool {
-    matches!(outcome, ExecutorOutcome::Absent {
-        proof: crate::contract::HostObjectAbsenceProof::ExactStop {
-            incarnation_id, origin_physical_epoch, observing_physical_epoch, ..
-        }
+    let ExecutorOutcome::Absent { proof } = outcome else { return false };
+    matches!(proof.as_wire_proof(), crate::contract::HostObjectAbsenceProof::ExactStop {
+        incarnation_id, origin_physical_epoch, observing_physical_epoch, ..
     } if incarnation_id == VECTOR_SBXI && origin_physical_epoch == observing_physical_epoch)
 }
 

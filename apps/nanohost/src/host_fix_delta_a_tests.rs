@@ -11,7 +11,7 @@ use crate::exec_core::{
 };
 use crate::exec_core::ExecutorOutcome;
 use crate::contract::{
-    HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectWant::{Absent, Forget, Run},
+    HostDesiredObject, HostDesiredSet, HostObjectWant::{Absent, Forget, Run},
     HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string,
 };
 use crate::release_recut_tests::{sandbox, transfer};
@@ -195,11 +195,10 @@ async fn stop_with_observation(tag: &str, observation: Value) {
     let (_root, _host, mut s) = setup(tag);
     resident(&mut s, "native-a".into());
     let grant = stop(&mut s);
-    let proof = HostObjectAbsenceProof::ExactStop {
-        incarnation_id: ID.into(), sandbox_id: ID.into(),
-        origin_physical_epoch: EPOCH.into(), observing_physical_epoch: EPOCH.into(),
-        writer_observation: observation, resource_summary: None,
-    };
+    let spec = crate::contract::parse_sandbox_spec(&grant.spec).unwrap();
+    let proof = crate::epoch_runtime::StopContainers::mint_exact_stop_proof(
+        &spec, EPOCH, observation, None,
+    ).expect("pass the original observation through the Stop verifier");
     let spawn = s.attempt_runtime.spawn(grant, Default::default(), |_, _, _| async move {
         AttemptWorkResult::simple(ExecutorOutcome::Absent { proof }, AttemptResidue::None)
     });
@@ -433,13 +432,13 @@ async fn accepted_late_proof_reaches_join() {
     let (_root, _host, mut s) = setup("proof");
     resident(&mut s, "native-a".into());
     let grant = stop(&mut s);
-    let proof = HostObjectAbsenceProof::ExactStop {
-        incarnation_id: ID.into(), sandbox_id: ID.into(),
-        origin_physical_epoch: EPOCH.into(), observing_physical_epoch: EPOCH.into(),
-        writer_observation: crate::workers::stopped_writer_projection(
-            "storage-one", &format!("sha256:{}", "b".repeat(64)), 1),
-        resource_summary: None,
-    };
+    let spec = crate::contract::parse_sandbox_spec(&grant.spec).unwrap();
+    let writer = crate::workers::stopped_writer_projection(
+        "storage-one", &format!("sha256:{}", "b".repeat(64)), 1,
+    );
+    let proof = crate::epoch_runtime::StopContainers::mint_exact_stop_proof(
+        &spec, EPOCH, writer, None,
+    ).unwrap();
     let owner = s.owner_bridge.clone();
     let spawn = s.attempt_runtime.spawn(grant, Default::default(), move |g, _, _| async move {
         let accepted = owner.publish_late_evidence(g.key, ID.into(), None, None, Some(proof)).await;

@@ -100,10 +100,21 @@ fn absence(id: &str) -> HostObjectAbsenceProof {
     }
 }
 
+fn stop_proof(id: &str) -> crate::exec_core::ExactStopProof {
+    let spec = parse_sandbox_spec(&sandbox(id).spec).unwrap();
+    let writer = crate::workers::stopped_writer_projection(&format!("storage-{id}"), DIGEST, 1);
+    let proof = crate::epoch_runtime::StopContainers::mint_exact_stop_proof(
+        &spec, EPOCH, writer, None,
+    ).unwrap();
+    assert_eq!(proof.as_wire_proof(), &absence(id));
+    proof
+}
+
 fn stopped(id: &str) -> AttemptWorkResult {
+    let proof = stop_proof(id);
     AttemptWorkResult {
-        outcome: ExecutorOutcome::Absent { proof: absence(id) }, returns: AttemptReturns::default(),
-        residue: AttemptResidue::None, proof: Some(AttemptProof::PhysicalAbsence(absence(id))),
+        outcome: ExecutorOutcome::Absent { proof: proof.clone() }, returns: AttemptReturns::default(),
+        residue: AttemptResidue::None, proof: Some(AttemptProof::PhysicalAbsence(proof)),
     }
 }
 
@@ -660,7 +671,7 @@ async fn w3_serial_transfers_ignore_stale_attempt_evidence() {
         let now = d.h.clock().now();
         let decision = d.h.control_mut().publish(stale.clone(), PublicationProposal::LatePhysicalEvidence {
             sandbox_id: "s".into(), native_id: Some("stale".into()),
-                cleanup_facts: None, release_proof: Some(absence("s")),
+                cleanup_facts: None, release_proof: Some(stop_proof("s")),
         }, now);
         assert!(matches!(decision, PublicationDecision::Revoked(_)));
         let mut duplicate = AttemptWorkResult::simple(success(), AttemptResidue::None);

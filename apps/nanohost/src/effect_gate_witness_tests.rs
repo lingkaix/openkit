@@ -1249,10 +1249,11 @@ mod sibling_progress {
         let event = joined(runtime).await;
         assert!(
             matches!(&event, Observation::ExecutorFinished {
-                id, attempt: 2, outcome: ExecutorOutcome::Absent {
-                    proof: HostObjectAbsenceProof::ExactStop { incarnation_id, .. }
-                }
-            } if id == OTHER && incarnation_id == OTHER),
+                id, attempt: 2, outcome: ExecutorOutcome::Absent { proof }
+            } if id == OTHER && matches!(
+                proof.as_wire_proof(),
+                HostObjectAbsenceProof::ExactStop { incarnation_id, .. } if incarnation_id == OTHER
+            )),
             "B Stop: {event:?}"
         );
     }
