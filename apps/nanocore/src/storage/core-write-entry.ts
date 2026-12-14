@@ -972,6 +972,58 @@ export function createCoreWriteEntry<
         deadline: deadlineFromTimeoutMs(5_000),
       });
     },
+    pumpNativeHandoffOutbox: async ({
+      databaseKey,
+      targetId,
+      objectId,
+      handoffKind,
+      observedAt,
+    }) => {
+      const opening = deps.openings.get(databaseKey);
+      let nanoHostOwnerIdentity: string | undefined;
+      if (opening?.command.dataRoot) {
+        for (const candidate of deps.openings.values()) {
+          if (
+            candidate.acknowledged &&
+            candidate.identity &&
+            candidate.command.dataRoot === opening.command.dataRoot &&
+            candidate.command.serverOwner?.owner === 'nanohost' &&
+            !candidate.retirement &&
+            hosts[candidate.hostIndex]?.failed !== true &&
+            !hasRootBackupHold()
+          ) {
+            nanoHostOwnerIdentity = candidate.identity;
+            break;
+          }
+        }
+      }
+      const outcome = await executeWithOutcome<'core-journal', string | null>(
+        {
+          operation: 'core-journal',
+          database: databaseKey,
+          input: {
+            kind: '__internal-pump-native-handoff-outbox',
+            targetId,
+            objectId,
+            handoffKind,
+            observedAt,
+          },
+          ...(nanoHostOwnerIdentity ? { nanoHostOwnerIdentity } : {}),
+        },
+        (reply) => reply.result,
+        {
+          callOptions: {
+            originalKey: {
+              kind: 'host-desired-object',
+              scope: targetId,
+              key: `complete-handoff:${objectId}:${handoffKind}`,
+            },
+            deadline: deadlineFromTimeoutMs(10_000),
+          },
+        }
+      );
+      return outcome.result;
+    },
   });
 
   const testSeamsController = new CoreWriteC1TestSeamController(reconciler, {

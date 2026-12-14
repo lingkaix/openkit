@@ -240,8 +240,8 @@ import {
 import { createNanoHostCoreReads } from './nanohost-core-reads-factory.js';
 import {
   applyNanoHostDesiredObjectsMutation,
-  completeNativeHandoffOutboxInTx,
   readNanoHostDesiredObject,
+  reconcileNativeHandoffOutboxInTx,
 } from './nanohost-desired-objects-native.js';
 import {
   NanoHostWorkerRetirementCoveredSchema,
@@ -5038,13 +5038,39 @@ function requireNanoHostJournalResultReplay(
 /** Decides one original Core journal tuple against current rows inside its savepoint and FULL commit. */
 export function applyControlCoreJournal(
   db: CoreDb,
-  input: ControlCoreJournalInput | ControlCoreImageResult,
+  input:
+    | ControlCoreJournalInput
+    | ControlCoreImageResult
+    | {
+        readonly kind: '__internal-pump-native-handoff-outbox';
+        readonly targetId: string;
+        readonly objectId: string;
+        readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
+        readonly observedAt: string;
+      },
   publication?: NativeRuntimePolicyPublication,
   nanoHost?: NanoHostCoreReads,
   idleCleanupNative?: CoreDb['sqlite'],
   hooks?: CoreJournalWorkerHooks
 ): string | null {
   assertControlProductWriter(db.sqlite);
+  if (input.kind === '__internal-pump-native-handoff-outbox') {
+    const reconciled = reconcileNativeHandoffOutboxInTx(
+      db.sqlite,
+      input,
+      buildCoreHostObligationHooksForJournal(
+        db,
+        {
+          settleIdleDelete: settleCoreIdleDeleteReceipt,
+          writeInspectionStep: writeRetirementInspectionStep,
+          settleInspectionResult: settleRetirementInspectionResult,
+        },
+        nanoHost,
+        hooks
+      )
+    );
+    return reconciled ? JSON.stringify(reconciled) : null;
+  }
   if (input.kind === 'read-original-allocation') {
     if (!idleCleanupNative) throw new CoreJournalRefusal('Allocation peer read is unavailable.');
     return JSON.stringify(readCommittedAllocationByCreateKey(idleCleanupNative, input.key));
@@ -5092,37 +5118,23 @@ export function applyControlCoreJournal(
       )
     );
   }
-  if (input.kind === 'complete-native-handoff-outbox') {
-    return JSON.stringify(
-      completeNativeHandoffOutboxInTx(
-        db.sqlite,
-        input.outbox,
-        buildCoreHostObligationHooksForJournal(
-          db,
-          {
-            settleIdleDelete: settleCoreIdleDeleteReceipt,
-            writeInspectionStep: writeRetirementInspectionStep,
-            settleInspectionResult: settleRetirementInspectionResult,
-          },
-          nanoHost,
-          hooks
-        )
-      )
-    );
-  }
   if (input.kind === 'image-abandon') {
     const alreadyObservable =
       !input.accepted && isImageDesiredObjectAlreadyObservable(db, input.ref);
-    const abandonAccepted = input.accepted || alreadyObservable;
-    const settledAt = new Date().toISOString();
-    const abandonDecision: DesiredStepTransition = {
-      obligationId: input.ref.stepId,
-      obligationKind: 'image-acquire',
-      outcome: abandonAccepted
-        ? { state: 'unknown', reason: 'Image acquisition outcome is unknown.', settledAt }
-        : { state: 'cancelled', reason: 'Image acquisition was not delivered.', settledAt },
-    };
-    abandonCoreImageWithDecision(db, input.ref, abandonAccepted, abandonDecision);
+    // RB31 / WB1: When an image acquisition is already observable to Host (contactLevel >= 1),
+    // local withdrawal (`accepted: false`) MUST leave the execution step `'intent'` and `settledAt: null`,
+    // only advancing desired-object `want -> 'absent'`.
+    if (!alreadyObservable) {
+      const settledAt = new Date().toISOString();
+      const abandonDecision: DesiredStepTransition = {
+        obligationId: input.ref.stepId,
+        obligationKind: 'image-acquire',
+        outcome: input.accepted
+          ? { state: 'unknown', reason: 'Image acquisition outcome is unknown.', settledAt }
+          : { state: 'cancelled', reason: 'Image acquisition was not delivered.', settledAt },
+      };
+      abandonCoreImageWithDecision(db, input.ref, input.accepted, abandonDecision);
+    }
     if (!input.accepted) {
       withdrawCancelledImageDesiredObject(
         db,

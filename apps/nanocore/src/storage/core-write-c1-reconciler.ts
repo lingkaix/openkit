@@ -81,6 +81,15 @@ export interface C1HostReconciliationHooks {
     originalKey: CoreWriteOriginalKey
   ) => boolean;
   readonly executeProductReadback?: ProductReadbackRouteExecutor | undefined;
+  readonly pumpNativeHandoffOutbox?:
+    | ((input: {
+        readonly databaseKey: string;
+        readonly targetId: string;
+        readonly objectId: string;
+        readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
+        readonly observedAt: string;
+      }) => Promise<string | null>)
+    | undefined;
 }
 
 function ackIdentityKey(ack: CommandFinalAck): string {
@@ -357,6 +366,17 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     }
     this.settledLateAcks.add(key);
     return true;
+  }
+
+  async pumpNativeHandoffOutbox(input: {
+    readonly databaseKey: string;
+    readonly targetId: string;
+    readonly objectId: string;
+    readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
+    readonly observedAt: string;
+  }): Promise<string | null> {
+    if (!this.hooks.pumpNativeHandoffOutbox) return null;
+    return this.hooks.pumpNativeHandoffOutbox(input);
   }
 
   clear(): void {

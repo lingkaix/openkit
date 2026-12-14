@@ -534,22 +534,6 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
       mutation: ControlNanoHostDesiredObjectsInputSchema,
     })
     .strict(),
-  z
-    .object({
-      kind: z.literal('complete-native-handoff-outbox'),
-      outbox: z
-        .object({
-          targetId: text.max(128),
-          objectId: text.max(128),
-          handoffKind: z.enum(['image-prepared', 'sandbox-runtime']),
-          originalKey: text.max(512),
-          resultDigest: text.max(256),
-          observedAt: text.max(128),
-          settleCoreIdleDelete: z.boolean().optional(),
-        })
-        .strict(),
-    })
-    .strict(),
   z.object({ kind: z.literal('image-abandon'), ref: stepRef, accepted: z.boolean() }).strict(),
   z
     .object({

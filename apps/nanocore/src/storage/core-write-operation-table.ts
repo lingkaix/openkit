@@ -429,7 +429,6 @@ export const CORE_WRITE_PERMISSION_TABLE: CoreWritePermissionTable =
     'core-journal.host-desired-objects.upsert': liveHostPermission(),
     'core-journal.host-desired-objects.withdraw-core-sandbox-allocation':
       originalRecordPermission(),
-    'core-journal.complete-native-handoff-outbox': originalRecordPermission(),
     'core-journal.idle-delete-result': originalRecordPermission(),
     'core-journal.idle-delete-scope': originalRecordPermission(),
     'core-journal.idle-intent': originalRecordPermission(),
@@ -549,6 +548,9 @@ export function resolveCoreWriteMutationKey(command: ControlWorkerCommand): Core
   if (command.operation === 'core-journal') {
     if (command.input.kind === 'host-desired-objects') {
       return `core-journal.host-desired-objects.${command.input.mutation.kind}`;
+    }
+    if (command.input.kind === '__internal-pump-native-handoff-outbox') {
+      return 'core-journal.host-desired-objects.advance-want';
     }
     return `core-journal.${command.input.kind}`;
   }
