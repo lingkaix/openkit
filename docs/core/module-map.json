@@ -1354,15 +1354,21 @@
         "apps/nanohost/Cargo.toml",
         "apps/nanohost/deploy/**",
         "apps/nanohost/package.json",
+        "apps/nanohost/src/attempt_runtime.rs",
+        "apps/nanohost/src/exec_ctx.rs",
+        "apps/nanohost/src/guarded_mutation.rs",
+        "apps/nanohost/src/host_control.rs",
         "apps/nanohost/src/host_kernel.rs",
         "apps/nanohost/src/main.rs",
         "apps/nanohost/src/nanocore_session.rs",
         "apps/nanohost/src/object_contract.rs",
-        "apps/nanohost/src/object_executors.rs",
         "apps/nanohost/src/resource_summary.rs",
         "apps/nanohost/src/runtime_identity.rs",
         "apps/nanohost/src/sandbox_bridge.rs",
-        "apps/nanohost/src/telemetry.rs"
+        "apps/nanohost/src/sandbox_worker.rs",
+        "apps/nanohost/src/staging.rs",
+        "apps/nanohost/src/telemetry.rs",
+        "apps/nanohost/src/witness_harness.rs"
       ],
       "ports": [
         {
@@ -1828,6 +1834,53 @@
     {
       "from": "Environment provider",
       "to": "Contracts"
+    },
+    {
+      "from": "Environment provider",
+      "to": "NanoHost node link",
+      "importers": [
+        "apps/nanohost/src/credential_carrier.rs",
+        "apps/nanohost/src/credential_slots.rs",
+        "apps/nanohost/src/docker_ingress.rs",
+        "apps/nanohost/src/epoch_coordinator.rs",
+        "apps/nanohost/src/file_transfer.rs",
+        "apps/nanohost/src/image_acquisition.rs",
+        "apps/nanohost/src/image_store.rs",
+        "apps/nanohost/src/live_inspection.rs",
+        "apps/nanohost/src/openshell_client.rs",
+        "apps/nanohost/src/persistent_volume.rs",
+        "apps/nanohost/src/receipt_store.rs",
+        "apps/nanohost/src/sandbox_stop.rs",
+        "apps/nanohost/src/workspace_collect.rs"
+      ],
+      "targets": [
+        "apps/nanohost/src/attempt_runtime.rs",
+        "apps/nanohost/src/exec_ctx.rs",
+        "apps/nanohost/src/guarded_mutation.rs",
+        "apps/nanohost/src/staging.rs"
+      ]
+    },
+    {
+      "from": "Environment provider",
+      "to": "NanoHost node link",
+      "importers": [
+        "apps/nanohost/src/file_transfer.rs",
+        "apps/nanohost/src/image_acquisition.rs",
+        "apps/nanohost/src/persistent_volume.rs",
+        "apps/nanohost/src/workspace_collect.rs"
+      ],
+      "targets": [
+        "apps/nanohost/src/host_control.rs",
+        "apps/nanohost/src/host_kernel.rs",
+        "apps/nanohost/src/nanocore_session.rs",
+        "apps/nanohost/src/object_contract.rs"
+      ]
+    },
+    {
+      "from": "Environment provider",
+      "to": "NanoHost node link",
+      "importers": ["apps/nanohost/src/file_transfer.rs"],
+      "targets": ["apps/nanohost/src/resource_summary.rs", "apps/nanohost/src/sandbox_bridge.rs"]
     },
     {
       "from": "NanoHost node link",

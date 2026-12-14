@@ -18,10 +18,6 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(test)]
-use openshell_sdk::raw::proto::SandboxPolicy;
-#[cfg(test)]
-use openshell_sdk::{SandboxRef, SandboxSpec};
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::{Context, KeyValue};
 use tokio::runtime::Handle;
@@ -29,24 +25,29 @@ use tokio::task::AbortHandle;
 use tokio::time::sleep;
 
 use crate::environment_provider::EnvironmentProvider;
-#[cfg(test)]
-use crate::environment_provider::LifecycleEffectError;
 use crate::epoch_evidence::{REBUILD_FENCE_STARTED_PATH, record_fence_started_at};
-#[cfg(test)]
-use crate::image_acquisition::{ImageEffectEvidence, RegistryAcquisition};
 use crate::image_acquisition::{retained_parent_alias, verify_raw_import_names_before};
 use crate::image_store::{ImageStore, StoreError};
 use crate::nanocore_session::OuterRouteProjection;
+use crate::openshell_client::{HarnessTaskHandles, NanoHostOpenShellClient};
+use crate::openshell_release;
+use crate::persistent_volume::{PersistentVolumeStore, StorageAttachmentRequest};
+
+#[cfg(test)]
+use openshell_sdk::raw::proto::SandboxPolicy;
+#[cfg(test)]
+use openshell_sdk::{SandboxRef, SandboxSpec};
+#[cfg(test)]
+use crate::environment_provider::LifecycleEffectError;
+#[cfg(test)]
+use crate::image_acquisition::{ImageEffectEvidence, RegistryAcquisition};
 #[cfg(test)]
 use crate::openshell_client::{
     IncarnationCreate, IncarnationCreateFailure, LifecycleEffectKind, LifecycleEffectRequest,
     LifecycleEffectResult, WorkerBootstrapMonitor, WorkerBootstrapRequest,
 };
-use crate::openshell_client::{HarnessTaskHandles, NanoHostOpenShellClient};
-use crate::openshell_release;
 #[cfg(test)]
 use crate::persistent_volume::StorageMount;
-use crate::persistent_volume::{PersistentVolumeStore, StorageAttachmentRequest};
 #[cfg(test)]
 use crate::sandbox_bridge::{
     EffectCarriage, FileEffectKind, FileEffectPresence, FileEffectRequest, OpenSandboxBridge,
