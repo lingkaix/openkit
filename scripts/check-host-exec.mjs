@@ -1,25 +1,9 @@
 #!/usr/bin/env node
 /**
- * D10 static check skeleton for the NanoHost execution re-cut (SUP-HOST-RECUT-1213).
- *
- * Implements SC1..SC6 across `apps/nanohost/src/`:
- * - SC1 (EP1 control purity): `host_control.rs` and `host_kernel.rs` contain zero async/await,
- *   filesystem/process/network I/O, spawns, joins, or locks.
- * - SC2 (EP1/EP2 single spawner & attempt custody): `tokio::spawn`, `spawn_blocking`, and
- *   `std::thread::spawn` appear only in `attempt_runtime.rs`; `AttemptId` inner `u64` is private
- *   to `host_control.rs`.
- * - SC3 (EP3 single deadline capability): `tokio::time::timeout`, `timeout_at`, `sleep_until`,
- *   and HTTP client timeout setters appear only in `exec_ctx.rs`.
- * - SC4 (EP4 guarded mutation & receipt writes): `ReceiptStore` write methods and
- *   `MutationDisposition` constructors appear only in `guarded_mutation.rs` (and `receipt_store.rs`).
- * - SC5 (EP1 private authority fields): `HostControl` fields `kernel`, `sandbox_state`,
- *   `provider_material`, and `epoch_health` stay private to `host_control.rs`.
- * - SC6 (EP5 secret & staging RAII): secret/credential byte buffers use `SecretBuf` and
- *   staging temp directories use `StagedTempDir` in `staging.rs`.
- *
- * Runs warn-only by default during L0..L3 (exit 0); pass `--strict` to fail on findings (L4).
+ * NanoHost execution boundaries SC1–SC8 (D10). Rust visibility owns capability
+ * construction. Check production spellings and imports, without expanding macros.
+ * Strict mode also fails if either side of a rule's self-check changes verdict.
  */
-
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,193 +37,423 @@ function listProductionRustFiles(dir) {
   return out.sort();
 }
 
-/**
- * Strips `#[cfg(test)] mod ... { ... }` blocks and `//` line comments so production static
- * checks ignore inline unit test modules and prose comments without truncating files that
- * contain individual `#[cfg(test)]` helper items earlier in the file.
- */
-function stripInlineTestsAndComments(source) {
-  const lines = source.split('\n');
-  const out = [];
-  let pendingCfgTest = false;
-  let skippingModDepth = 0;
-  let awaitingModBrace = false;
-
-  for (let i = 0; i < lines.length; i++) {
-    const clean = lines[i].replace(/\/\/.*$/, '');
-    if (skippingModDepth > 0 || awaitingModBrace) {
-      for (const ch of clean) {
-        if (ch === '{') {
-          skippingModDepth += 1;
-          awaitingModBrace = false;
-        } else if (ch === '}') {
-          skippingModDepth = Math.max(0, skippingModDepth - 1);
-        }
+// Preserve offsets for diagnostics. Quoted braces and comment text must not
+// truncate an inline test or hide production code after it.
+function mask(source) {
+  const trivia =
+    /\/\/[^\n]*|\/\*|(?:br|r)(#*)"[\s\S]*?"\1|b?"(?:\\[\s\S]|[^"\\])*"|b?'(?:\\.|[^'\\\n])'/g;
+  const blank = (s) => s.replace(/[^\n]/g, ' ');
+  let result = '';
+  let last = 0;
+  for (let match = trivia.exec(source); match; match = trivia.exec(source)) {
+    if (match[0] === '/*') {
+      const marker = /\/\*|\*\//g;
+      marker.lastIndex = trivia.lastIndex;
+      let depth = 1;
+      while (depth) {
+        const m = marker.exec(source);
+        if (!m) throw new Error('unterminated Rust block comment');
+        depth += m[0] === '/*' ? 1 : -1;
       }
-      continue;
+      trivia.lastIndex = marker.lastIndex;
     }
-    if (/^\s*#\[cfg\(test\)\]\s*$/.test(clean)) {
-      pendingCfgTest = true;
-      continue;
-    }
-    if (
-      /^\s*#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z0-9_]+/.test(clean) ||
-      (pendingCfgTest && /^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z0-9_]+/.test(clean))
-    ) {
-      pendingCfgTest = false;
-      if (clean.includes(';')) continue;
-      awaitingModBrace = true;
-      for (const ch of clean) {
-        if (ch === '{') {
-          skippingModDepth += 1;
-          awaitingModBrace = false;
-        } else if (ch === '}') {
-          skippingModDepth = Math.max(0, skippingModDepth - 1);
-        }
-      }
-      continue;
-    }
-    pendingCfgTest = false;
-    out.push({ lineNumber: i + 1, text: clean });
+    result +=
+      source.slice(last, match.index) +
+      blank(match[0] === '/*' ? source.slice(match.index, trivia.lastIndex) : match[0]);
+    last = trivia.lastIndex;
   }
-  return out;
+  return result + source.slice(last);
 }
 
-const findings = [];
-function addFinding(rule, file, lineNumber, message, scope) {
-  findings.push({
-    rule,
-    scope,
-    file: relative(repoRoot, file),
-    line: lineNumber,
-    message,
-  });
+function closing(text, start) {
+  const left = text[start];
+  const right = { '{': '}', '(': ')', '[': ']' }[left];
+  let depth = 1;
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] === left) depth++;
+    if (text[i] === right && --depth === 0) return i;
+  }
+  throw new Error('unbalanced Rust delimiters');
 }
 
-const L0_MODULES = new Set([
+function production(source) {
+  let text = mask(source);
+  const test =
+    /#\s*\[\s*(?:cfg\s*\(\s*(?:test|all\s*\(\s*test\s*,[^\]]*\))\s*\)|(?:tokio\s*::\s*)?test(?:\s*\([^\]]*\))?)\s*\]/g;
+  for (let match = test.exec(text); match; match = test.exec(text)) {
+    const start = test.lastIndex;
+    const declaration =
+      /^\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*(?:fn|mod|impl|struct|enum|trait|use|let|static|type)\b/;
+    const item = declaration.test(text.slice(start)) ? /[;{]/g : /[;{},]/g;
+    item.lastIndex = start;
+    const boundary = item.exec(text);
+    if (!boundary || boundary[0] === '}') continue;
+    const end = 1 + (boundary[0] !== '{' ? boundary.index : closing(text, boundary.index));
+    text =
+      text.slice(0, match.index) +
+      text.slice(match.index, end).replace(/[^\n]/g, ' ') +
+      text.slice(end);
+    test.lastIndex = end;
+  }
+  return text;
+}
+
+// Expand grouped imports as well as function, type and module aliases. Resolve
+// call paths only, so an unused import alone cannot stand in for a bad call.
+function imports(text) {
+  const names = new Map();
+  function group(prefix, segment) {
+    for (let i = 0; i < segment.length; ) {
+      const stop = segment.slice(i).search(/[,{]/);
+      const end = stop < 0 ? segment.length : i + stop;
+      const path = prefix + segment.slice(i, end).trim();
+      if (segment[end] === '{') {
+        const close = closing(segment, end);
+        group(path, segment.slice(end + 1, close));
+        i = close + 1;
+      } else {
+        const [target, alias] = path.replace(/::self\b/, '').split(/\s+as\s+/);
+        if (target && !target.endsWith('::') && !target.endsWith('*')) {
+          names.set(alias ?? target.split('::').at(-1), target);
+        }
+        i = end + 1;
+      }
+    }
+  }
+  for (const m of text.matchAll(/\buse\s+([^;]+);/g)) group('', m[1].replace(/\s*::\s*/g, '::'));
+  return names;
+}
+
+const core = new Set([
   'host_control.rs',
   'host_kernel.rs',
   'attempt_runtime.rs',
   'exec_ctx.rs',
   'guarded_mutation.rs',
+  'receipt_store.rs',
   'staging.rs',
 ]);
 
-const SC1_FORBIDDEN = [
-  { re: /\basync\s+fn\b/, desc: 'async fn in pure control module' },
-  { re: /\.await\b/, desc: '.await in pure control module' },
-  { re: /\b(?:std|tokio)::fs\b/, desc: 'filesystem I/O in pure control module' },
-  { re: /\b(?:std|tokio)::process\b/, desc: 'process I/O in pure control module' },
-  { re: /\btokio::net\b/, desc: 'network I/O in pure control module' },
-  { re: /\breqwest::/, desc: 'HTTP client call in pure control module' },
-  { re: /\bspawn_blocking\s*\(/, desc: 'spawn_blocking in pure control module' },
-  { re: /\btokio::spawn\s*\(/, desc: 'tokio::spawn in pure control module' },
-  { re: /\bJoinHandle\b/, desc: 'JoinHandle in pure control module' },
-  { re: /\bthread::(?:spawn|join)\b/, desc: 'thread spawn/join in pure control module' },
-  { re: /\bMutex\b/, desc: 'Mutex lock in pure control module' },
-];
+function check(file, source) {
+  const findings = [];
+  const text = production(source);
+  const aliases = imports(text);
+  const owner = file === 'host_control.rs' || file === 'host_kernel.rs';
+  const runtime = file === 'attempt_runtime.rs';
+  const epoch = file === 'epoch_coordinator.rs';
+  const context = file === 'exec_ctx.rs';
+  const receipt = file === 'guarded_mutation.rs' || file === 'receipt_store.rs';
+  const staging = file === 'staging.rs';
+  function flag(rule, index, message) {
+    findings.push({
+      rule,
+      file: `apps/nanohost/src/${file}`,
+      line: text.slice(0, index).split('\n').length,
+      scope: core.has(file) ? 'l0-module' : 'legacy-module',
+      message,
+    });
+  }
+  function reject(rule, pattern, message) {
+    for (const m of text.matchAll(pattern)) flag(rule, m.index, message);
+  }
 
-const SC2_SPAWN_RE =
-  /\b(?:tokio::spawn|tokio::task::spawn_blocking|spawn_blocking|std::thread::spawn|thread::spawn)\s*\(/;
-const SC3_TIMER_RE =
-  /\b(?:tokio::time::timeout|tokio::time::timeout_at|tokio::time::sleep_until|timeout_at\s*\(|sleep_until\s*\(|\.timeout\s*\()/;
-const SC4_RECEIPT_WRITE_RE =
-  /\b(?:admit_create|settle_create|admit_stop|settle_stop|admit_if_permitted)\s*\(/;
-
-for (const file of listProductionRustFiles(srcDir)) {
-  const base = file.split('/').pop();
-  const scope = L0_MODULES.has(base) ? 'l0-module' : 'legacy-module';
-  const raw = readFileSync(file, 'utf8');
-  const lines = stripInlineTestsAndComments(raw);
-
-  // SC1: control purity in host_control.rs and host_kernel.rs
-  if (base === 'host_control.rs' || base === 'host_kernel.rs') {
-    for (const { lineNumber, text } of lines) {
-      for (const { re, desc } of SC1_FORBIDDEN) {
-        if (re.test(text)) {
-          addFinding('SC1', file, lineNumber, desc, scope);
-        }
-      }
+  if (owner) {
+    reject('SC1', /\basync\s+fn\b|\.\s*await\b/g, 'async work in pure control');
+  }
+  if (file === 'host_control.rs') {
+    for (const m of text.matchAll(/\bstruct\s+HostControl\s*\{/g)) {
+      const start = m.index + m[0].length;
+      const fields = text.slice(start, closing(text, start - 1));
+      for (const f of fields.matchAll(
+        /\bpub\b(?:\s*\([^)]*\))?\s*(?:kernel|sandbox_state|provider_material|epoch_health|secret_registry)\s*:/g
+      ))
+        flag('SC5', start + f.index, 'public HostControl authority field');
+    }
+  }
+  reject('SC2', /\bstruct\s+AttemptId\s*\(\s*pub\b/g, 'public AttemptId constructor');
+  if (file !== 'host_control.rs')
+    reject('SC2', /\bstruct\s+AttemptId\b/g, 'AttemptId belongs to host_control');
+  if (!staging) {
+    reject(
+      'SC6',
+      /\b(?:Zeroizing\w*|RegisterSecret)\b/g,
+      'material must be registered synchronously in staging'
+    );
+    for (const m of text.matchAll(/\bwith_unsealed_bytes\s*\(/g)) {
+      const args = text.slice(m.index, closing(text, m.index + m[0].length - 1));
+      if (/\b(?:to_vec|to_owned|to_string|clone|SecretBuf)\b/.test(args))
+        flag('SC6', m.index, 'copy of revocable material');
     }
   }
 
-  // SC2: spawn only in attempt_runtime.rs; AttemptId inner u64 private in host_control.rs
-  if (base !== 'attempt_runtime.rs') {
-    for (const { lineNumber, text } of lines) {
-      if (SC2_SPAWN_RE.test(text)) {
-        addFinding('SC2', file, lineNumber, 'task/thread spawn outside attempt_runtime.rs', scope);
-      }
-    }
+  function inside(index, allowed) {
+    const before = text.slice(0, index);
+    const fn = [...before.matchAll(/\bfn\s+(\w+)\b/g)].at(-1);
+    if (!fn || !allowed.includes(fn[1])) return false;
+    const start = before.indexOf('{', fn.index);
+    return start >= 0 && closing(text, start) >= index;
   }
-  if (base === 'host_control.rs') {
-    for (const { lineNumber, text } of lines) {
-      if (/\bstruct\s+AttemptId\s*\(\s*pub\b/.test(text)) {
-        addFinding('SC2', file, lineNumber, 'AttemptId inner u64 must remain private', scope);
-      }
+  let reviewTick = false;
+  const paths = /\b[a-zA-Z_]\w*(?:\s*::\s*[a-zA-Z_]\w*)*/g;
+  for (const m of text.matchAll(paths)) {
+    const i = m.index;
+    const raw = m[0].replace(/\s+/g, '');
+    const first = raw.split('::', 1)[0];
+    const path = (aliases.get(first) ?? first) + raw.slice(first.length);
+    const name = path.split('::').at(-1);
+    const after = text.slice(i + m[0].length, i + m[0].length + 256);
+    const before = text.slice(Math.max(i - 150, 0), i);
+    const call = /^\s*(?:::\s*<[^;()]*>)?\s*\(/.test(after) && !/\bfn\s*$/.test(before);
+    const method = /\.\s*$/.test(before);
+    const spawner =
+      call &&
+      (/^(?:spawn_blocking|block_in_place)$/.test(name) ||
+        /(?:^|::)(?:tokio(?:::task)?|thread)::spawn$/.test(path) ||
+        (name === 'spawn' && !method && !path.includes('::')));
+    if (
+      owner &&
+      (spawner ||
+        /^(?:(?:std|tokio)::(?:fs|process|net|io)|reqwest)(?:::|$)/.test(path) ||
+        /(?:^|::)(?:Mutex|RwLock|JoinHandle|Command)$/.test(path) ||
+        (call && /^(?:join|lock|spawn|sleep)$/.test(name)))
+    ) {
+      flag('SC1', i, 'I/O, lock or task operation in pure control');
     }
-  }
-
-  // SC3: timers/timeouts only in exec_ctx.rs
-  if (base !== 'exec_ctx.rs') {
-    for (const { lineNumber, text } of lines) {
-      if (SC3_TIMER_RE.test(text)) {
-        addFinding('SC3', file, lineNumber, 'timeout/sleep_until outside exec_ctx.rs', scope);
-      }
+    if (!runtime && spawner) flag('SC2', i, 'task or thread outside attempt_runtime');
+    if (
+      name === 'MarkRunning' ||
+      name === 'AttemptRunning' ||
+      (name === 'ExecutorRunning' &&
+        !(file === 'host_control.rs' && inside(i, ['exited'])) &&
+        !(
+          file === 'host_kernel.rs' &&
+          (raw === 'ExecutorRunning' || /^\s*\{[^{}]*\}\s*=>/.test(after))
+        ))
+    ) {
+      flag('SC2', i, 'running transition outside joined exit');
     }
-  }
-
-  // SC4: receipt writes only in guarded_mutation.rs (and receipt_store.rs definition)
-  if (base !== 'guarded_mutation.rs' && base !== 'receipt_store.rs') {
-    for (const { lineNumber, text } of lines) {
-      if (SC4_RECEIPT_WRITE_RE.test(text)) {
-        addFinding(
-          'SC4',
-          file,
-          lineNumber,
-          'direct receipt write outside guarded_mutation.rs',
-          scope
-        );
-      }
-    }
-  }
-
-  // SC5: HostControl authority fields remain private
-  if (base === 'host_control.rs') {
-    let inHostControlStruct = false;
-    for (const { lineNumber, text } of lines) {
-      if (/\bstruct\s+HostControl\s*\{/.test(text)) {
-        inHostControlStruct = true;
-        continue;
-      }
-      if (inHostControlStruct && /^\s*\}/.test(text)) {
-        inHostControlStruct = false;
-        continue;
-      }
+    if (call && !context && /^(?:timeout|timeout_at|sleep|sleep_until|interval)$/.test(name)) {
       if (
-        inHostControlStruct &&
-        /\bpub\b.*\b(kernel|sandbox_state|provider_material|epoch_health)\s*:/.test(text)
+        !reviewTick &&
+        file === 'main.rs' &&
+        path === 'tokio::time::interval' &&
+        /\breview_tick\s*=\s*$/.test(before)
+      )
+        reviewTick = true;
+      else flag('SC3', i, 'timer outside exec_ctx');
+    }
+    if (!receipt && call && /(?:^|::)(?:OpenOptions::new|fs::write)$/.test(path)) {
+      const end = text.indexOf(';', i);
+      const statement = text.slice(i, end < 0 ? text.length : end);
+      if (
+        /receipt/i.test(statement) ||
+        /["'][^"'\n]*receipt/i.test(source.slice(i, i + statement.length))
+      )
+        flag('SC4', i, 'direct receipt file write');
+    }
+    if (
+      !receipt &&
+      call &&
+      (/^(?:write_admitted|write_settled|guarded_write_\w+|admit|settle|admit_create|admit_stop|settle_create|settle_stop|admit_if_permitted)$/.test(
+        name
+      ) ||
+        /(?:^|::)MutationDisposition::/.test(path))
+    ) {
+      flag('SC4', i, 'unguarded receipt or disposition');
+    }
+    if (!receipt && /(?:^|::)MutationDisposition$/.test(path) && /^\s*\{/.test(after))
+      flag('SC4', i, 'direct mutation disposition');
+    if (
+      file !== 'host_kernel.rs' &&
+      name === 'DEADLINE_SANDBOX_RELEASE_MS' &&
+      !/\bconst\s*$/.test(before) &&
+      !/\buse\s+[^;]*$/.test(before)
+    ) {
+      flag('SC5', i, 'release deadline belongs to host_kernel');
+    }
+    const daemon =
+      epoch &&
+      call &&
+      (name === 'spawn' || name === 'new') &&
+      inside(i, ['generate_gateway_auth', 'gateway_cert_command', 'spawn_member']);
+    if (!context && !daemon && call) {
+      const thread =
+        method &&
+        name === 'spawn' &&
+        /(?:Builder\s*::\s*new\s*\([^;]*|\b(?:scope|jobs|exchanges)\s*\.\s*)$/.test(before);
+      if (thread && !runtime) flag('SC2', i, 'thread or task outside attempt_runtime');
+      if (
+        /(?:^|::)Command::new$/.test(path) ||
+        (name === 'spawn' && method && !thread && !/\battempt_runtime\s*\.\s*$/.test(before))
       ) {
-        addFinding('SC5', file, lineNumber, 'HostControl authority field must be private', scope);
+        flag('SC7', i, 'unmanaged child outside ExecCtx');
       }
     }
-  }
-
-  // SC6: ZeroizingString/raw secret staging outside staging.rs
-  if (base !== 'staging.rs') {
-    for (const { lineNumber, text } of lines) {
-      if (/\bstruct\s+Zeroizing(?:String|JsonValue)\b/.test(text)) {
-        addFinding(
-          'SC6',
-          file,
-          lineNumber,
-          'legacy secret buffer wrapper outside staging.rs',
-          scope
-        );
-      }
+    if (
+      call &&
+      /(?:^|::)EpochCancelToken::(?:new|default)$/.test(path) &&
+      !(epoch && inside(i, ['start', 'start_with_namespaces']))
+    ) {
+      flag('SC8', i, 'independent Epoch cancellation source');
     }
   }
+  return findings;
 }
 
+// Exercise each forbidden feature in isolation. Another finding cannot make a
+// missing rule look red. The corresponding permitted sample must be clean.
+const samples = [
+  [
+    'SC1',
+    'host_control.rs',
+    'use std::sync::{RwLock as Lock}; fn step() { Lock::new(1); }',
+    'host_control.rs',
+    'fn step() { let _ = "async fn read() {}"; }',
+  ],
+  [
+    'SC2',
+    'worker.rs',
+    'use tokio::task as t; fn work() { t::block_in_place\n(|| work()); }',
+    'attempt_runtime.rs',
+    'fn start() { tokio::spawn(work()); }',
+  ],
+  [
+    'SC2',
+    'worker.rs',
+    'fn finish() { send(OwnerControlMsg::MarkRunning {}); }',
+    'host_control.rs',
+    'fn exited() { send(KernelEvent::ExecutorRunning {}); }',
+  ],
+  [
+    'SC3',
+    'worker.rs',
+    'use tokio::time::{sleep as wait}; fn work() { wait\n(delay); }',
+    'main.rs',
+    'fn run() { let review_tick = tokio::time::interval(period); }',
+  ],
+  [
+    'SC3',
+    'worker.rs',
+    'fn work() { client\n.timeout(limit); }',
+    'worker.rs',
+    'fn work() { ctx.check(); }',
+  ],
+  [
+    'SC3',
+    'worker.rs',
+    'fn work() { timeout(limit, call()); }',
+    'exec_ctx.rs',
+    'fn delay() { sleep(limit); }',
+  ],
+  [
+    'SC4',
+    'worker.rs',
+    'use std::fs::write as put; fn work() { put(receipt_path, bytes); }',
+    'worker.rs',
+    'fn work() { std::fs::write(output, bytes); }',
+  ],
+  [
+    'SC4',
+    'worker.rs',
+    'fn work() { store.\nwrite_admitted\n(key); }',
+    'guarded_mutation.rs',
+    'fn issue() { store.write_admitted(key); }',
+  ],
+  [
+    'SC4',
+    'worker.rs',
+    'use receipt_store::guarded_write_settled as commit; fn work() { commit(item); }',
+    'receipt_store.rs',
+    'fn commit() { store.guarded_write_settled(item); }',
+  ],
+  [
+    'SC5',
+    'host_control.rs',
+    'struct HostControl { pub(crate)\nsecret_registry: Registry }',
+    'host_control.rs',
+    'struct HostControl { secret_registry: Registry }',
+  ],
+  [
+    'SC5',
+    'host_control.rs',
+    'fn stop() { now.saturating_add(DEADLINE_SANDBOX_RELEASE_MS); }',
+    'host_kernel.rs',
+    'fn stop() { now.saturating_add(DEADLINE_SANDBOX_RELEASE_MS); }',
+  ],
+  [
+    'SC6',
+    'worker.rs',
+    'fn work() { send(OwnerControlMsg::RegisterSecret {}); }',
+    'staging.rs',
+    'fn register() { let buf = SecretBuf::new(data); }',
+  ],
+  [
+    'SC6',
+    'worker.rs',
+    'fn work() { SecretBuf::new(view.with_unsealed_bytes(|b| b.to_vec())); }',
+    'worker.rs',
+    'fn work() { view.zero_now(); }',
+  ],
+  [
+    'SC7',
+    'worker.rs',
+    'fn work() { process.spawn(); }',
+    'exec_ctx.rs',
+    'fn spawn_pgid() { command.spawn(); }',
+  ],
+  [
+    'SC7',
+    'worker.rs',
+    'use std::process::Command as Cmd; fn run() { Cmd::new(tool); }',
+    'epoch_coordinator.rs',
+    'fn spawn_member() { command.spawn(); }',
+  ],
+  [
+    'SC8',
+    'epoch_coordinator.rs',
+    'fn acquire_image() { EpochCancelToken::new(); }',
+    'epoch_coordinator.rs',
+    'fn start() { EpochCancelToken::new(); }',
+  ],
+  [
+    'SC8',
+    'worker.rs',
+    '#[cfg(test)] mod t { fn helper() {} } fn run() { EpochCancelToken::new(); }',
+    'worker.rs',
+    '#[cfg(test)] fn helper() { EpochCancelToken::new(); }',
+  ],
+];
+
+const findings = [];
+let red = 0;
+let green = 0;
+const rules = new Set();
+for (const [rule, badFile, bad, goodFile, good] of samples) {
+  rules.add(rule);
+  if (check(badFile, bad).some((f) => f.rule === rule)) red++;
+  else
+    findings.push({
+      rule,
+      scope: 'l0-module',
+      file: badFile,
+      line: 1,
+      message: 'red sample escaped',
+    });
+  if (!check(goodFile, good).length) green++;
+  else
+    findings.push({
+      rule,
+      scope: 'l0-module',
+      file: goodFile,
+      line: 1,
+      message: 'green sample rejected',
+    });
+}
+if (Array.from({ length: 8 }, (_, i) => `SC${i + 1}`).some((rule) => !rules.has(rule)))
+  throw new Error('missing SC1–SC8 samples');
+for (const file of listProductionRustFiles(srcDir)) {
+  findings.push(...check(relative(srcDir, file), readFileSync(file, 'utf8')));
+}
 const byRule = {};
 const byScope = { 'l0-module': 0, 'legacy-module': 0 };
 for (const f of findings) {
@@ -248,6 +462,7 @@ for (const f of findings) {
 }
 
 const report = {
+  samples: { rules: rules.size, total: samples.length, red, green },
   mode: strict ? 'strict' : 'warn-only',
   ok: strict ? findings.length === 0 : true,
   totalFindings: findings.length,
@@ -262,7 +477,7 @@ if (jsonOutput) {
 } else {
   const status = report.mode === 'strict' ? (findings.length > 0 ? 'FAIL' : 'PASS') : 'WARN';
   console.log(
-    `[check-host-exec:${status}] mode=${report.mode} total=${report.totalFindings} l0-module=${byScope['l0-module']} legacy-module=${byScope['legacy-module']} byRule=${JSON.stringify(byRule)}`
+    `[check-host-exec:${status}] mode=${report.mode} rules=${rules.size} red=${red}/${samples.length} green=${green}/${samples.length} total=${report.totalFindings} l0-module=${byScope['l0-module']} legacy-module=${byScope['legacy-module']} byRule=${JSON.stringify(byRule)}`
   );
   const toPrint = strict ? findings : report.l0Violations;
   for (const f of toPrint) {
