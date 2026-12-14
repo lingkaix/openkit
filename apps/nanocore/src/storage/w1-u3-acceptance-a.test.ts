@@ -182,6 +182,58 @@ it('a lost SQL ACK replays the same original key without another insert', async 
   }
 }, 15000);
 
+it('a keyless SQL write with a lost ACK stays unknown after COMMITTED', async () => {
+  const { client, f, h, count } = await sqlSetup();
+  const { events } = observeEntries();
+  const receipts = () =>
+    h.core.sqlite
+      .prepare(
+        "SELECT request_key FROM idempotency_requests WHERE command_name='core-write.receipt' ORDER BY request_key"
+      )
+      .pluck()
+      .all();
+  const before = receipts();
+  const kill = arm((s) =>
+    s.armKillAfterCommitBeforeReply({ databaseKey: f.database, operation: 'write' })
+  );
+  try {
+    const pending = observe(
+      client.write(f.database, [
+        { mode: 'run', sql: 'INSERT INTO replay_probe VALUES (1)', parameters: [] },
+      ])
+    );
+    const ended = await within(kill.killed);
+    kill.disarm();
+    expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
+    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+      timeout: 5000,
+    });
+    expect(count()).toBe(1);
+    expect.soft(receipts()).toEqual(before);
+    const posts = events.filter(
+      (e) => e.kind === 'post' && e.operation === 'write' && e.databaseKey === f.database
+    );
+    expect(posts).toHaveLength(1);
+    const { originalKey, inputDigest } = posts[0]!;
+    expect(originalKey).toEqual(ended.originalKey);
+    expect(
+      await client.reconciler.readbackByOriginalKey({
+        databaseKey: f.database,
+        originalKey,
+        inputDigest,
+      })
+    ).toMatchObject({
+      kind: 'still-unknown',
+      reason: 'decided-without-receipt',
+      originalKey,
+    });
+    expect(count()).toBe(1);
+  } finally {
+    kill.disarm();
+  }
+}, 15000);
+
 it('RA07 an oversized cached SQL reply cannot cause the mutation to run twice', async () => {
   const { insert, count, posts } = await sqlSetup(true);
   const first = await insert();
