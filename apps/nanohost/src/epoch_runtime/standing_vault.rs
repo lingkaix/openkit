@@ -42,7 +42,10 @@ pub struct StandingResourceVault {
 
 impl StandingResourceVault {
     pub fn new() -> Self {
-        Self::default()
+        let vault = Self::default();
+        #[cfg(test)]
+        fixtures::register_live_vault(&vault);
+        vault
     }
 
     /// Registers a `CredentialCarrier` and its immutable `CredentialMountView`, returning
@@ -131,17 +134,6 @@ impl StandingResourceVault {
     pub(super) fn credential_view(&self, id: StandingCustodyId) -> Option<CredentialMountView> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.credential_views.get(&id).cloned()
-    }
-
-    /// Updates atomic liveness flags on all standing bridge/monitor handles before T16 poll.
-    pub fn sync_health_flags(&self) {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for (bridge, alive) in guard.bridges.values() {
-            alive.store(bridge.harness_ready(), Ordering::Release);
-        }
-        for (monitor, alive) in guard.bootstraps.values() {
-            alive.store(monitor.is_live(), Ordering::Release);
-        }
     }
 
     /// Attaches the Epoch monitor fence channel + completion latch to this vault.
@@ -275,3 +267,6 @@ impl StandingResourceVault {
         drop(views);
     }
 }
+
+#[cfg(test)]
+pub(super) mod fixtures;

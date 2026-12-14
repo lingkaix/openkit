@@ -82,6 +82,8 @@ pub(crate) use source_projection::SourceProjection;
 #[cfg(test)]
 pub(crate) use source_projection::observe_readiness_containers;
 
+#[cfg(test)]
+pub(crate) use standing_vault::fixtures::{VaultHoldGuard, hold_session_vault};
 pub(crate) use standing_vault::StandingResourceVault;
 
 pub(crate) use start_barrier::require_previous_failure_group_gone;

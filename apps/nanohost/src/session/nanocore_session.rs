@@ -1211,6 +1211,17 @@ impl OuterSessionFailure {
         self.reconnect_after = reconnect_after;
         self
     }
+
+    /// Emits one reconnect diagnostic line to `stderr` off the session control loop (U8).
+    pub fn emit_reconnect_diagnostic_off_loop(&self) {
+        let line = self.to_string();
+        drop(crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+            "session.reconnect_diag",
+            move || {
+                let _ = writeln!(std::io::stderr().lock(), "{line}");
+            },
+        ));
+    }
 }
 
 impl std::fmt::Display for OuterSessionFailure {

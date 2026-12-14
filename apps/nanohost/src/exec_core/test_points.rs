@@ -610,3 +610,15 @@ pub(crate) fn read_poll_sends() -> Option<(tokio::time::Instant, std::time::Dura
 pub(crate) fn empty_loans_for_test() -> AttemptLoans {
     AttemptLoans::empty()
 }
+
+// === 12. Completed session-loop handle_tick counter (U8 long-held vault witness) ===
+
+static COMPLETED_TICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn record_completed_tick() {
+    COMPLETED_TICKS.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn completed_ticks() -> usize {
+    COMPLETED_TICKS.load(Ordering::SeqCst)
+}

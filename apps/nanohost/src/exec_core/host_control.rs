@@ -904,6 +904,12 @@ pub enum ControlEvent {
         kind: HostObjectKind,
         detail: Value,
     },
+    /// Bounded off-loop exchange completion tagged with its `connection_generation` (U8).
+    /// Stale completions from prior connection generations are ignored inside `HostControl::step`.
+    ExchangeCompleted {
+        generation: u64,
+        event: Box<ControlEvent>,
+    },
 }
 
 /// Pure commands returned by `HostControl::step(event, now)` for the imperative shell (D1, O3).
@@ -960,6 +966,7 @@ pub struct HostControl {
     active_cancels: BTreeMap<AttemptId, AttemptCancelHandle>,
     object_revoked: BTreeMap<String, Arc<AtomicBool>>,
     driver_index: Arc<ReceiptIndexSnapshot>,
+    active_generation: Option<u64>,
     objects: BTreeMap<String, ObjectControlMeta>,
     attempt_to_object: BTreeMap<AttemptId, String>,
     untracked_census: BTreeMap<String, HostObjectStatus>,
@@ -1005,6 +1012,7 @@ impl HostControl {
             active_cancels: BTreeMap::new(),
             object_revoked: BTreeMap::new(),
             driver_index,
+            active_generation: None,
             objects: BTreeMap::new(),
             attempt_to_object: BTreeMap::new(),
             untracked_census: BTreeMap::new(),
@@ -1265,11 +1273,18 @@ impl HostControl {
         let mut actions = Vec::new();
 
         match event {
+            ControlEvent::ExchangeCompleted { generation, event } => {
+                if self.active_generation != Some(generation) {
+                    return actions;
+                }
+                return self.step(*event, now);
+            }
             ControlEvent::SessionConnected {
                 physical_epoch,
                 connection_generation,
                 receipt_store_id,
             } => {
+                self.active_generation = Some(connection_generation);
                 let kernel_actions = self.kernel.decide_with_index(
                     KernelEvent::SessionConnected {
                         physical_epoch,
@@ -1282,6 +1297,7 @@ impl HostControl {
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }
             ControlEvent::SessionDisconnected => {
+                self.active_generation = None;
                 self.readiness_ready = false;
                 let kernel_actions = self.kernel.decide_with_index(
                     KernelEvent::SessionDisconnected,
