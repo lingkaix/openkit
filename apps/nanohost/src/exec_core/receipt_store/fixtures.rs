@@ -61,29 +61,4 @@ impl SharedReceiptStore {
         rx.recv()
             .map_err(|_| std::io::Error::other("receipt writer thread unavailable"))?
     }
-
-    /// Temporary test-only bridge for `host_writer_port_tests.rs:446` until TW ports it to
-    /// `ack_verified_for_test`; delegates strictly to `AckVerified` after reading the test record.
-    pub(crate) fn ack(&self, key: &str) -> std::io::Result<()> {
-        let (_, record) = self.snapshot().lookup(key);
-        let Some(rec) = record else {
-            return Ok(());
-        };
-        let typed = if rec.operation == "sandbox.create" {
-            ReceiptKey::Create {
-                request_id: rec.request_id,
-                attempt_id: rec.attempt_id,
-                sandbox_id: rec.sandbox_id,
-                storage_ref: rec.storage_ref,
-                attachment_generation: rec.attachment_generation,
-            }
-        } else {
-            ReceiptKey::Stop {
-                delete_request_id: rec.request_id,
-                sandbox_id: rec.sandbox_id,
-                incarnation_id: rec.attempt_id,
-            }
-        };
-        self.ack_verified_for_test(&typed, &rec.origin_physical_epoch)
-    }
 }
