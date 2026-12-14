@@ -2207,6 +2207,15 @@ mod tests {
             decision,
             PublicationDecision::Revoked(PublicationRefusal::DeadlineExceeded)
         );
+        assert!(observer.is_revoked());
+        assert!(!observer.is_wiped());
+        for action in ctrl.drain_off_loop_cleanup() {
+            if let ControlAction::ScrubProviderMaterial { buffers } = action {
+                for buf in buffers {
+                    buf.scrub_now();
+                }
+            }
+        }
         assert!(observer.is_wiped());
         assert_eq!(ctrl.provider_material_count("sbx-1"), 0);
 

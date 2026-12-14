@@ -583,26 +583,35 @@ pub(crate) async fn hit_ingress_before_connect_async() {
 
 // === 9. H2 poll-send timestamp observer (for slow_pull_tests, replaces prod->test edge) ===
 
-tokio::task_local! {
-    static POLL_SENDS: std::cell::Cell<Option<(tokio::time::Instant, std::time::Duration)>>;
+static POLL_SENDS: OnceLock<Mutex<Option<(tokio::time::Instant, std::time::Duration)>>> =
+    OnceLock::new();
+
+fn poll_sends_slot() -> &'static Mutex<Option<(tokio::time::Instant, std::time::Duration)>> {
+    POLL_SENDS.get_or_init(|| Mutex::new(None))
 }
 
 pub(crate) fn note_poll_send() {
-    let _ = POLL_SENDS.try_with(|sends| {
-        let now = tokio::time::Instant::now();
-        let gap = sends
-            .get()
-            .map_or(std::time::Duration::ZERO, |(last, max)| max.max(now - last));
-        sends.set(Some((now, gap)));
+    let mut guard = poll_sends_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = tokio::time::Instant::now();
+    let gap = guard.map_or(std::time::Duration::ZERO, |(last, max)| {
+        max.max(now.saturating_duration_since(last))
     });
+    *guard = Some((now, gap));
 }
 
 pub(crate) async fn scope_poll_sends<F: std::future::Future>(f: F) -> F::Output {
-    POLL_SENDS.scope(std::cell::Cell::new(None), f).await
+    *poll_sends_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    f.await
 }
 
 pub(crate) fn read_poll_sends() -> Option<(tokio::time::Instant, std::time::Duration)> {
-    POLL_SENDS.try_with(std::cell::Cell::get).ok().flatten()
+    *poll_sends_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 // === 11. Test-only empty AttemptLoans constructor (U4: rights types have no Default) ===

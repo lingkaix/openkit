@@ -1649,12 +1649,13 @@ mod tests {
         let sealed = buf2.seal_for_delivery().expect("first seal succeeds");
         assert_eq!(sealed.as_bytes(), b"api-key-123");
         assert!(buf2.is_sealed());
-        assert!(observer2.is_wiped());
+        assert!(!observer2.is_wiped());
         assert!(matches!(
             buf2.seal_for_delivery(),
             Err(SecretBufError::Zeroed)
         ));
         drop(sealed);
+        assert!(observer2.is_wiped());
 
         // 3. Automatic zeroing on drop.
         let buf3 = SecretBuf::from_string("drop-secret".to_owned());

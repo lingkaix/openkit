@@ -4631,7 +4631,7 @@ mod tests {
         let (joined, failure) = checkpoint
             .split_once("return Err(attach_member_failure(")
             .unwrap();
-        assert!(joined.contains("coordinator.lock().await.wait().await"));
+        assert!(joined.contains("coordinator.wait().await"));
         assert!(failure.contains("nanohost epoch member failed"));
     }
 
@@ -7650,6 +7650,15 @@ mod tests {
             ),
             PublicationDecision::Revoked(_)
         ));
+        assert!(observer.is_revoked());
+        assert!(!observer.is_wiped());
+        for action in control.drain_off_loop_cleanup() {
+            if let crate::exec_core::ControlAction::ScrubProviderMaterial { buffers } = action {
+                for buf in buffers {
+                    buf.scrub_now();
+                }
+            }
+        }
         assert!(observer.is_wiped());
         assert_eq!(control.provider_material_count(id), 0);
 

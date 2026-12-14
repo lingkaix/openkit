@@ -1692,9 +1692,10 @@ mod tests {
         );
         let sealed = secret.seal_for_delivery().expect("seal once at delivery");
         assert_eq!(sealed.as_bytes(), SECRET_B.as_bytes());
-        assert!(observer.is_wiped());
+        assert!(!observer.is_wiped());
         assert!(secret.is_sealed());
         drop(sealed);
+        assert!(observer.is_wiped());
 
         // Generation tie returns Empty (both loaded SecretBufs dropped and zeroed).
         fixture.write_usable_slot(CredentialSlot::A, "tok_a", 2, SECRET_A);
