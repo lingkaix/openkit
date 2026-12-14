@@ -652,6 +652,27 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
       ? publicationBarrier.beginPublication(targetId, occurrenceId, stage)
       : undefined;
   const submit = async () => {
+    // RA20 / Ruling 8: Prepare RuntimeTarget transitions off Main via the bounded read worker when V2 is bound.
+    if (storage.v2) {
+      const prepared = await storage.v2.readNanoHostSnapshot(
+        'nanohost.prepare-runtime-target-transition',
+        { input, occurrenceKey: occurrenceId },
+        deadlineFromTimeoutMs(DEFAULT_PUBLICATION_BARRIER_WAIT_MS),
+        signal
+      );
+      if (prepared.state === 'value') {
+        return owner.transitionRuntimeTarget(kernel, prepared.value);
+      }
+      if (prepared.state === 'failed-verification') {
+        throw new RuntimeTargetRefusal(prepared.reason);
+      }
+      if (input.kind === 'close') throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      return {
+        state: 'unavailable' as const,
+        owner: 'nanohost' as const,
+        reason: 'recovery-required' as const,
+      };
+    }
     const original = owner.read((sqlite) =>
       prepareNanoHostRuntimeTargetTransition(sqlite, input, occurrenceId)
     );

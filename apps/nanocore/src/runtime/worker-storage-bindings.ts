@@ -12,8 +12,8 @@ import {
 } from '../storage/lifecycle-commit-p03.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
-import {
-  type OriginalAllocationReadbackKey,
+import type {
+  OriginalAllocationReadbackKey,
   readCommittedAllocationByCreateKey,
 } from '../storage/sandbox-allocation-read.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
@@ -240,45 +240,51 @@ export interface SandboxVolumeAllocationInput {
   readonly maxActiveTurns: number;
 }
 
-/** Executes a coupled V1 + Sandbox(Allocating) post via P03 original-key readback (A3). */
+/** Executes a coupled V1 + Sandbox(Allocating) post via off-Main P03 original-key readback (A3, 15:28Z S5). */
 async function publishAllocationWithReadback(
   coreDb: CoreDb,
   post: () => Promise<WorkerStorageBinding>,
   key: OriginalAllocationReadbackKey
 ): Promise<WorkerStorageBinding> {
-  const readOriginal = () =>
-    requireNanoHostObservation(coreDb, (sqlite) => readCommittedAllocationByCreateKey(sqlite, key));
-  // A replay does not ask for a new reservation or a current allocation grant.
-  let original: ReturnType<typeof readOriginal> | undefined;
+  const file = await lstat(serverStoragePath(coreDb.dataRoot, 'nanohost')).catch(() => undefined);
+  const readOriginalOffMain = async (): Promise<ReturnType<
+    typeof readCommittedAllocationByCreateKey
+  > | null> => {
+    if (!file?.isFile() || file.nlink !== 1) return null;
+    const { client, database } = await bindingWriter(coreDb);
+    const outcome = await client.coreJournal(database, {
+      kind: 'read-original-allocation',
+      ownerIdentity: `${file.dev}:${file.ino}`,
+      key: {
+        storageRef: key.storageRef,
+        runtimeTargetId: key.runtimeTargetId,
+        originPhysicalEpoch: key.originPhysicalEpoch,
+        createRequestId: key.createRequestId,
+        sandboxRuntimeId: key.sandboxRuntimeId,
+        sandboxBindingRef: key.sandboxBindingRef,
+        expectedGeneration: key.expectedGeneration,
+      },
+    });
+    const result = outcome.result;
+    return result
+      ? (JSON.parse(result) as ReturnType<typeof readCommittedAllocationByCreateKey>)
+      : null;
+  };
+  // A replay does not ask for a new reservation or a current allocation grant (off-Main read).
+  let original: ReturnType<typeof readCommittedAllocationByCreateKey> | null = null;
   try {
-    original = readOriginal();
+    original = await readOriginalOffMain();
   } catch {
     // An unreadable owner is not proof of the original. Preserve normal admission for a new post.
   }
   if (original?.kind === 'committed') return original.value;
-  const file = await lstat(serverStoragePath(coreDb.dataRoot, 'nanohost')).catch(() => undefined);
   const outcome = await executeRegisteredCommitWithReadback({
     originalKey: `create:${key.createRequestId}`,
     postRegisteredMutation: post,
     readBackByOriginalKey: async () => {
       if (!file?.isFile() || file.nlink !== 1)
         return { kind: 'unknown', holdExit: 'allocation_file_not_pinned' };
-      const { client, database } = await bindingWriter(coreDb);
-      const outcome = await client.coreJournal(database, {
-        kind: 'read-original-allocation',
-        ownerIdentity: `${file.dev}:${file.ino}`,
-        key: {
-          storageRef: key.storageRef,
-          runtimeTargetId: key.runtimeTargetId,
-          originPhysicalEpoch: key.originPhysicalEpoch,
-          createRequestId: key.createRequestId,
-          sandboxRuntimeId: key.sandboxRuntimeId,
-          sandboxBindingRef: key.sandboxBindingRef,
-          expectedGeneration: key.expectedGeneration,
-        },
-      });
-      const result = outcome.result;
-      const observed = result ? (JSON.parse(result) as ReturnType<typeof readOriginal>) : null;
+      const observed = await readOriginalOffMain();
       // An ambiguous reply alone cannot prove that the original writer drained.
       return observed?.kind === 'committed' || observed?.kind === 'unknown'
         ? observed

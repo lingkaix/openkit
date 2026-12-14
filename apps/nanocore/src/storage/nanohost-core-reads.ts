@@ -776,6 +776,75 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
             verifiedCaptures,
           }) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
         }
+
+        case 'core.journal-workspace-scope': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.journal-workspace-scope']['params'];
+          const stepRow = drizzle(sqlite).get<{ readonly controlJson: string }>(sql`
+            SELECT control_json AS controlJson
+            FROM control_execution_steps
+            WHERE execution_id = ${params.executionId} AND step_id = ${params.stepId}
+            LIMIT 1
+          `);
+          if (!stepRow) {
+            return valueResult({ workspaceId: null }) as AsyncReadResult<
+              CoreWriteReadQueryMap[QueryName]['result']
+            >;
+          }
+          const control = JSON.parse(stepRow.controlJson) as {
+            readonly attemptId?: unknown;
+            readonly inputRefs?: unknown;
+          };
+          if (params.mode === 'idle-settle') {
+            if (typeof control.attemptId !== 'string' || control.attemptId.length === 0) {
+              return {
+                state: 'failed-verification',
+                reason: 'Idle-settle execution step has no attemptId.',
+              };
+            }
+            const attemptRow = drizzle(sqlite).get<{ readonly workspaceId: string }>(sql`
+              SELECT workspace_id AS workspaceId
+              FROM scheduler_execution_attempts
+              WHERE attempt_id = ${control.attemptId}
+              LIMIT 1
+            `);
+            if (!attemptRow) {
+              return {
+                state: 'failed-verification',
+                reason: 'Scheduler execution attempt for idle-settle is missing.',
+              };
+            }
+            return valueResult({ workspaceId: attemptRow.workspaceId }) as AsyncReadResult<
+              CoreWriteReadQueryMap[QueryName]['result']
+            >;
+          }
+          const inputRefs = Array.isArray(control.inputRefs)
+            ? control.inputRefs.filter((r): r is string => typeof r === 'string')
+            : [];
+          const workspaces = inputRefs.filter((ref) => ref.startsWith('workspace:'));
+          const lineages = inputRefs.filter((ref) => ref.startsWith('lineage:'));
+          if (workspaces.length !== 1 || lineages.length !== 1) {
+            return {
+              state: 'failed-verification',
+              reason: 'Containment original lineage is uncertain.',
+            };
+          }
+          const parsedLineage = JSON.parse(lineages[0]!.slice(8)) as {
+            readonly workspaceId?: unknown;
+          };
+          if (
+            typeof parsedLineage.workspaceId !== 'string' ||
+            workspaces[0] !== `workspace:${parsedLineage.workspaceId}`
+          ) {
+            return {
+              state: 'failed-verification',
+              reason: 'Containment original Workspace conflicts with its lineage.',
+            };
+          }
+          return valueResult({ workspaceId: parsedLineage.workspaceId }) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
       }
     }
   );

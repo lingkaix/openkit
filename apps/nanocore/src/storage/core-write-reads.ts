@@ -209,6 +209,13 @@ export interface CoreWriteReadQueryMap {
       readonly verifiedCaptures: readonly VerifiedWorkspaceCapture[];
     };
   };
+  // 12. Off-Main Core journal workspace scope resolution (RA11)
+  readonly 'core.journal-workspace-scope': {
+    readonly params:
+      | { readonly mode: 'idle-settle'; readonly executionId: string; readonly stepId: string }
+      | { readonly mode: 'containment'; readonly executionId: string; readonly stepId: string };
+    readonly result: { readonly workspaceId: string | null };
+  };
 }
 
 export type CoreWriteReadQueryName = keyof CoreWriteReadQueryMap;
