@@ -791,16 +791,9 @@ interface NanoHostOwnerReaders {
   readonly readPendingNanoHostEpochRetirement: typeof readPendingNanoHostEpochRetirement;
 }
 
-/** Serving composition supplies current proofs from the deciding owners immediately before posting. */
+/** Serving composition supplies the NanoHost enabled gate. */
 interface NanoHostServingGate {
   enabled(): boolean;
-  /** Admits the private Core journal opening during serving setup. */
-  readonly journalResults?: boolean;
-  verifyImagePublication?(input: NanoHostLocalWorkerImageInput): boolean;
-  verifyWorkspaceHandoff?(session: ControlBackendSessionResult): boolean;
-  /** Runs the full AEP snapshot + handle handoff verification inside the worker thread (off Main). */
-  readonly verifyWorkspaceHandoffInWorker?: boolean;
-  verifyStorageBinding?(input: NanoHostLocalWorkerStorageInput): boolean;
 }
 
 /** Private local methods for composition after owner and Core authority admission. */
@@ -3370,17 +3363,15 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       if (status.state !== 'ready') return status;
       const coreScope = nativeProductScope(root, { kind: 'server' });
       const coreDatabase = `core:${coreScope.path}`;
-      if (gate.journalResults) {
-        await this.open({
-          database: coreDatabase,
-          path: coreScope.path,
-          dataRoot: root,
-          create: false,
-          initialize: 'core',
-          productOwner: coreScope.owner,
-          contentMount: coreScope.contentMount,
-        });
-      }
+      await this.open({
+        database: coreDatabase,
+        path: coreScope.path,
+        dataRoot: root,
+        create: false,
+        initialize: 'core',
+        productOwner: coreScope.owner,
+        contentMount: coreScope.contentMount,
+      });
 
       const database = `server-owner:${serverStoragePath(root, owner)}`;
       const opening = this.openings.get(database);
@@ -3460,56 +3451,17 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           throw error;
         }
       };
-      const verifyPost = (mutation: NanoHostOwnerMutation, owedClose?: () => boolean): boolean => {
-        if (owedClose) {
-          return readCurrent(
-            (handle) => {
-              if (mutation.kind !== 'runtime-target') return true;
-              const transition = readers.inspectNanoHostRuntimeTargetTransition(
-                handle,
-                mutation.input
-              );
-              return transition.state === 'ready' && transition.value.state === 'pending';
-            },
-            true,
-            owedClose
-          );
-        }
-        assertCurrent(true);
-        switch (mutation.kind) {
-          case 'worker-image':
-            return gate.verifyImagePublication?.(mutation.input) === true;
-          case 'backend-session': {
-            if (mutation.input.kind !== 'handoff') return true;
-            const session = readCurrent(
-              (handle) => readBackendSession(handle, mutation.input.attemptId),
-              true
-            );
-            if (session instanceof TypeError)
-              throw new ControlStoreWorkerError('precondition', 'not-committed', {
-                operation: 'nanohost-owner',
-                code: 'backend_session_refused',
-                message: session.message,
-                errorName: 'TypeError',
-                status: 409,
-              });
-            return session !== null && gate.verifyWorkspaceHandoff?.(session) === true;
-          }
-          case 'worker-storage-binding':
-            return gate.verifyStorageBinding?.(mutation.input) === true;
-          default:
-            return true;
-        }
-      };
-
       const write = async <Kind extends NanoHostOwnerMutation['kind']>(
         mutation: NanoHostOwnerMutation & { kind: Kind },
         verifyStorageAttachment?: (sqlite: Database.Database) => boolean,
         owedClose?: () => boolean,
         authorizePost?: () => boolean
       ): Promise<Extract<NanoHostOwnerMutationResult, { kind: Kind }>> => {
-        if (owedClose) readCurrent(() => undefined, false, owedClose);
-        else assertCurrent();
+        if (owedClose) {
+          readCurrent(() => undefined, false, owedClose);
+        } else {
+          assertCurrent();
+        }
         if (authorizePost && !authorizePost()) {
           throw new ControlStoreWorkerError('precondition', 'not-committed');
         }
@@ -3517,8 +3469,23 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           if (!readCurrent(verifyStorageAttachment, true)) {
             throw new ControlStoreWorkerError('precondition', 'not-committed');
           }
-        } else if (!verifyPost(mutation, owedClose)) {
-          throw new ControlStoreWorkerError('precondition', 'not-committed');
+        } else if (owedClose) {
+          const pendingTransition = readCurrent(
+            (handle) => {
+              const currentMutation: NanoHostOwnerMutation = mutation;
+              if (currentMutation.kind !== 'runtime-target') return true;
+              const transition = readers.inspectNanoHostRuntimeTargetTransition(
+                handle,
+                currentMutation.input
+              );
+              return transition.state === 'ready' && transition.value.state === 'pending';
+            },
+            true,
+            owedClose
+          );
+          if (!pendingTransition) {
+            throw new ControlStoreWorkerError('precondition', 'not-committed');
+          }
         }
         try {
           const currentOpeningRequestId = opening.openingRequestId ?? openingRequestId;
@@ -4566,9 +4533,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                   kind: 'backend-session',
                   input: original,
                   coreIdentity,
-                  ...(gate.verifyWorkspaceHandoffInWorker
-                    ? { verifyWorkspaceHandoff: true as const }
-                    : {}),
                 })
               ).value
           );
@@ -5026,7 +4990,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             await write({ kind: 'prepared-image-result', input });
           },
           backendSession: async (input) => {
-            if (input.kind === 'handoff' && gate.verifyWorkspaceHandoffInWorker)
+            if (input.kind === 'handoff')
               return onHost0WithCore(
                 async (coreIdentity) =>
                   (
@@ -5034,7 +4998,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                       kind: 'backend-session',
                       input,
                       coreIdentity,
-                      verifyWorkspaceHandoff: true,
                     })
                   ).value
               );

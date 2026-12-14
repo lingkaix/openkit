@@ -2689,6 +2689,9 @@ function applyNanoHostOwnerMutation(
         return { kind: mutation.kind, value };
       });
     case 'worker-image':
+      if (mutation.input.kind !== 'environment') {
+        throw new ControlProductPreconditionError();
+      }
       return {
         kind: mutation.kind,
         value: applyControlWorkerImage({ sqlite }, mutation.input),
@@ -2722,14 +2725,21 @@ function applyNanoHostOwnerMutation(
       const input = mutation.input;
       if (
         (input.kind === 'transition' && input.toState === 'cleaned') ||
-        (input.kind === 'handoff' && mutation.verifyWorkspaceHandoff === true)
+        input.kind === 'handoff'
       ) {
         return withNanoHostCore(owner, mutation.coreIdentity, (core) => {
           if (input.kind === 'transition') {
             refuseOrdinaryLinkedBackendFinish(core, input.attemptId);
           } else {
             const session = getWorkerBackendSession({ sqlite }, input.attemptId);
-            if (!session) throw new ServerOwnerAdmissionError('recovery-required');
+            if (
+              !session ||
+              session.workspaceId.length === 0 ||
+              session.launchId.length === 0 ||
+              session.packageSnapshotId.length === 0
+            ) {
+              throw new ControlProductPreconditionError();
+            }
             let workspace: ReturnType<typeof openAdmittedWorkspaceReadDb> | undefined;
             try {
               workspace = openAdmittedWorkspaceReadDb(core.dataRoot, session.workspaceId);
@@ -3130,6 +3140,15 @@ function applyNanoHostOwnerMutation(
             }),
           };
         });
+      }
+      if (
+        !(
+          (mutation.input.kind === 'release' && mutation.input.cleanupProved) ||
+          mutation.input.kind === 'mark-unknown' ||
+          mutation.input.kind === 'purge-settle'
+        )
+      ) {
+        throw new ControlProductPreconditionError();
       }
       return {
         kind: mutation.kind,

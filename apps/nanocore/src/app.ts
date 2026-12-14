@@ -906,27 +906,7 @@ export async function prepareNanoHostOwner(
       readNanoHostEpochInvalidation,
       readPendingNanoHostEpochRetirement,
     },
-    {
-      journalResults: true,
-      // Activation has already rechecked its Administrator and exact candidate audiences.
-      verifyImagePublication: (input) => input.kind === 'environment',
-      // Only transitions after the caller's own decision: proved cleanup, an uncertain-contact
-      // fence, or the outcome of a purge that the Core-checked reservation already holds. Attempt-bound
-      // reservations and activations stay on `writeStorageAttachment`.
-      verifyStorageBinding: (input) =>
-        (input.kind === 'release' && input.cleanupProved) ||
-        input.kind === 'mark-unknown' ||
-        input.kind === 'purge-settle',
-      verifyWorkspaceHandoffInWorker: true,
-      verifyWorkspaceHandoff(session) {
-        return (
-          session.workspaceId.length > 0 &&
-          session.launchId.length > 0 &&
-          session.packageSnapshotId.length > 0
-        );
-      },
-      ...gate,
-    }
+    gate
   );
   if (owner.state !== 'ready') return owner;
   const dataRoot = resolve(coreDb.dataRoot);
