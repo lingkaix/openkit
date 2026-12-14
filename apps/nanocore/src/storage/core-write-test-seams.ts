@@ -448,16 +448,32 @@ export function resetCoreWriteWorkerCountersInternal(databaseKey?: string): void
 }
 
 const frozenPayloadWeakRefs = new Map<string, WeakRef<object>>();
+let frozenPayloadTrackingArmedCount = 0;
 
 function retentionKey(originalKey: CoreWriteOriginalKey): string {
   return `${originalKey.kind}\0${originalKey.scope}\0${originalKey.key}`;
 }
 
-/** Holds ONLY a `WeakRef` to the frozen payload object for an `originalKey` (15:37Z NEEDS-POINT: D5, A18). */
+/** Arms frozen-payload WeakRef tracking for tests (16:20Z SUP-ANSWER); production stores nothing when disarmed. */
+export function armFrozenPayloadRetentionInternal(): () => void {
+  frozenPayloadTrackingArmedCount += 1;
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    frozenPayloadTrackingArmedCount = Math.max(0, frozenPayloadTrackingArmedCount - 1);
+    if (frozenPayloadTrackingArmedCount === 0) {
+      frozenPayloadWeakRefs.clear();
+    }
+  };
+}
+
+/** Holds ONLY a `WeakRef` to the frozen payload object while retention tracking is armed (15:37Z + 16:20Z). */
 export function trackFrozenPayloadRetention(
   originalKey: CoreWriteOriginalKey,
   frozenPayload: unknown
 ): void {
+  if (frozenPayloadTrackingArmedCount === 0) return;
   if (frozenPayload === null || typeof frozenPayload !== 'object') return;
   frozenPayloadWeakRefs.set(retentionKey(originalKey), new WeakRef(frozenPayload));
 }

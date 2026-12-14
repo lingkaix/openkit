@@ -4,6 +4,7 @@
  */
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import {
+  armFrozenPayloadRetentionInternal,
   type CoreWriteDecisionTransitionEvent,
   type CoreWriteDecisionTransitionState,
   type CoreWriteEntryObservation,
@@ -56,8 +57,16 @@ export function resetCoreWriteWorkerCounters(databaseKey?: string): void {
 }
 
 /**
+ * Arms read-only WeakRef tracking for frozen payloads on Main (15:37Z + 16:20Z SUP-ANSWER: D5, A18).
+ * Production stores nothing when disarmed; calling the returned disposer clears all tracked WeakRefs.
+ */
+export function armFrozenPayloadRetention(): () => void {
+  return armFrozenPayloadRetentionInternal();
+}
+
+/**
  * Read-only probe returning `true` iff the frozen payload object recorded for `originalKey`
- * is still strongly retained on Main (15:37Z NEEDS-POINT: D5, A18). Holds only a `WeakRef`.
+ * while `armFrozenPayloadRetention()` is active is still strongly retained on Main.
  */
 export function isFrozenPayloadRetained(originalKey: CoreWriteOriginalKey): boolean {
   return isFrozenPayloadRetainedInternal(originalKey);

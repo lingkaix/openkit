@@ -13,6 +13,7 @@ import {
   type CommandFinalAck,
   type DecisionCellRef,
   type MultiStageDecisionPlan,
+  readDecisionWord,
   tryMainRevoke,
   tryMainRevokeStagePlan,
 } from './core-write-decision-word.js';
@@ -101,7 +102,15 @@ const MAX_POSTED_INCARNATION_KEYS = 10_000;
 export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   private readonly isolatedHosts = new Map<number, IsolatedHostRecord>();
   private readonly reattachFailedHosts = new Set<number>();
-  private readonly postedIncarnationByKey = new Map<string, string>();
+  private readonly postedIncarnationByKey = new Map<
+    string,
+    {
+      readonly hostIncarnation: string;
+      readonly decisionCell?: DecisionCellRef | undefined;
+      readonly stagePlan?: MultiStageDecisionPlan | null | undefined;
+      readonly inputDigest?: string | undefined;
+    }
+  >();
   private readonly settledLateAcks = new Set<string>();
   private readonly settledLateAckCells = new WeakSet<object>();
   private productReadbackExecutor: ProductReadbackRouteExecutor | undefined;
@@ -114,7 +123,12 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   recordPostedIncarnation(
     databaseKey: string,
     originalKey: CoreWriteOriginalKey,
-    hostIncarnation: string
+    hostIncarnation: string,
+    attempt?: {
+      readonly decisionCell: DecisionCellRef;
+      readonly stagePlan: MultiStageDecisionPlan | null;
+      readonly inputDigest: string;
+    }
   ): void {
     const key = postedIncarnationKey(databaseKey, originalKey);
     if (this.postedIncarnationByKey.has(key)) {
@@ -123,7 +137,16 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
       const oldest = this.postedIncarnationByKey.keys().next().value;
       if (oldest !== undefined) this.postedIncarnationByKey.delete(oldest);
     }
-    this.postedIncarnationByKey.set(key, hostIncarnation);
+    this.postedIncarnationByKey.set(key, {
+      hostIncarnation,
+      ...(attempt
+        ? {
+            decisionCell: attempt.decisionCell,
+            stagePlan: attempt.stagePlan,
+            inputDigest: attempt.inputDigest,
+          }
+        : {}),
+    });
   }
 
   /** Wires or replaces the product readback router (off-Main read worker). */
@@ -243,13 +266,28 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
         reason: 'worker-alive',
       };
     }
-    const postedIncarnation = this.postedIncarnationByKey.get(
+    const posted = this.postedIncarnationByKey.get(
       postedIncarnationKey(input.databaseKey, input.originalKey)
     );
     const workerRealExitObserved =
-      !liveInFlight &&
-      postedIncarnation !== undefined &&
-      this.hooks.isHostExited(postedIncarnation);
+      !liveInFlight && posted !== undefined && this.hooks.isHostExited(posted.hostIncarnation);
+    const attemptCells: readonly DecisionCellRef[] = posted?.stagePlan
+      ? posted.stagePlan.stages.map((stage) => stage.cell)
+      : posted?.decisionCell
+        ? [posted.decisionCell]
+        : [];
+    const cellStates = attemptCells.map((cell) => readDecisionWord(cell).state);
+    const anyReachedDecidingOrCommitted = cellStates.some(
+      (state) => state === 'DECIDING' || state === 'COMMITTED' || state === 'UNKNOWN'
+    );
+    const allEndedWithoutDeciding =
+      cellStates.length > 0 &&
+      cellStates.every(
+        (state) =>
+          state === 'NOT_COMMITTED' ||
+          (workerRealExitObserved && (state === 'OPEN' || state === 'REVOKED'))
+      );
+    const attemptEnded = workerRealExitObserved || allEndedWithoutDeciding;
     if (!this.productReadbackExecutor) {
       return {
         kind: 'still-unknown',
@@ -262,15 +300,34 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
       originalKey: input.originalKey,
       inputDigest: input.inputDigest,
       originalCommand: null,
-      workerRealExitObserved,
+      workerRealExitObserved: attemptEnded,
     });
-    // W8 / Static Rule 6: missing row cannot be `proved-not-committed` unless real worker exit was observed.
-    if (evidence.kind === 'proved-not-committed' && !workerRealExitObserved) {
-      return {
-        kind: 'still-unknown',
-        originalKey: input.originalKey,
-        reason: 'worker-alive',
-      };
+    if (evidence.kind === 'proved-not-committed') {
+      // 16:25Z SUP-ANSWER: Missing receipt proves non-commit ONLY when:
+      // (a) the attempt ended without reaching DECIDING (finalized NOT_COMMITTED or exited from OPEN/REVOKED),
+      // (b) no receipt exists and inputDigest binds to that exact posted attempt, and
+      // (c) receipt_prune_horizon did not prune (already enforced in executeProductReadback).
+      if (anyReachedDecidingOrCommitted) {
+        return {
+          kind: 'still-unknown',
+          originalKey: input.originalKey,
+          reason: 'decided-without-receipt',
+        };
+      }
+      if (!attemptEnded) {
+        return {
+          kind: 'still-unknown',
+          originalKey: input.originalKey,
+          reason: 'worker-alive',
+        };
+      }
+      if (posted?.inputDigest !== undefined && posted.inputDigest !== input.inputDigest) {
+        return {
+          kind: 'still-unknown',
+          originalKey: input.originalKey,
+          reason: 'incomplete-history',
+        };
+      }
     }
     return evidence;
   }

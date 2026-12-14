@@ -2183,7 +2183,12 @@ export function createCoreWriteEntry<
         reconciler.recordPostedIncarnation(
           entry.command.database,
           entry.originalKey,
-          entry.hostIncarnation
+          entry.hostIncarnation,
+          {
+            decisionCell: entry.decisionCell,
+            stagePlan: entry.stagePlan,
+            inputDigest: entry.inputDigest,
+          }
         );
       }
     } catch {
@@ -3671,17 +3676,21 @@ export function createCoreWriteEntry<
     }
     let resumeCommunication: (() => void) | null = null;
     const awaitWithinBudget = <T>(work: Promise<T>): Promise<T> => awaitSupervised(work, options);
-    const dependencies: Promise<void>[] = [];
-    for (const existing of backupTickets.values()) {
-      if (existing.state === 'released' || existing.state === 'cancelled') continue;
-      if (
-        database === undefined ||
-        existing.database === undefined ||
-        existing.database === database
-      ) {
-        dependencies.push(existing.released);
+    const collectActiveDependencies = (): Promise<void>[] => {
+      const depsList: Promise<void>[] = [];
+      for (const existing of backupTickets.values()) {
+        // RA21: A waiting ticket holds nothing and must not block non-conflicting captures or holds.
+        if (existing.state !== 'draining' && existing.state !== 'held') continue;
+        if (
+          database === undefined ||
+          existing.database === undefined ||
+          existing.database === database
+        ) {
+          depsList.push(existing.released);
+        }
       }
-    }
+      return depsList;
+    };
     let resolveReleased!: () => void;
     const released = new Promise<void>((resolveWait) => {
       resolveReleased = resolveWait;
@@ -3713,8 +3722,10 @@ export function createCoreWriteEntry<
     };
 
     try {
-      if (dependencies.length > 0) {
-        await awaitWithinBudget(Promise.all(dependencies));
+      let activeDeps = collectActiveDependencies();
+      while (activeDeps.length > 0) {
+        await awaitWithinBudget(Promise.all(activeDeps));
+        activeDeps = collectActiveDependencies();
       }
       assertAdmitted(options);
       deps.assertAccepting();
