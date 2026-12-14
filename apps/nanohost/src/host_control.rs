@@ -16,9 +16,9 @@ use crate::credential_carrier::{CredentialCarrier, CredentialMountView};
 use crate::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget};
 use crate::host_kernel::{ExecutorOutcome, HostKernel, KernelAction, KernelEvent};
 use crate::object_contract::{
-    DEADLINE_SANDBOX_RELEASE_MS, FailureResidue, HostDesiredSet, HostObjectAbsenceProof,
-    HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant, class_deadline_ms,
-    parse_image_spec,
+    FailureResidue, HostDesiredSet, HostObjectAbsenceProof, HostObjectInventory, HostObjectKind,
+    HostObjectStatus, HostObjectWant, HostTransferObjectSpec, class_deadline_ms, parse_image_spec,
+    parse_sandbox_spec, parse_transfer_spec,
 };
 use crate::openshell_client::WorkerBootstrapMonitor;
 use crate::openshell_provider_delivery::StaticProviderBinding;
@@ -390,22 +390,12 @@ pub(crate) enum ControlAction {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct ObjectControlMeta {
-    kind: HostObjectKind,
-    want: HostObjectWant,
-    budget: OwnerBudget,
-    admitted_at: Instant,
-    deadline_at: Instant,
-    cancelling: bool,
     active_attempt: Option<AttemptId>,
     active_op: Option<AttemptOp>,
     kernel_exec_id: Option<u64>,
     running_attempt: Option<(AttemptId, u64)>,
-    t24_failed: Option<HostObjectStatus>,
-    never_started: bool,
-    release_deadline_at: Option<Instant>,
-    queued_stop_escalated: bool,
 }
 
 /// Sole control-plane owner uniting `HostKernel`, standing Sandbox facts, provider material,
@@ -457,10 +447,13 @@ impl HostControl {
     }
 
     fn clock_ms_for(&self, now: Instant) -> u64 {
-        let from_instant = self
-            .origin_ms
-            .saturating_add(now.saturating_duration_since(self.origin_instant).as_millis() as u64);
-        from_instant.max(self.clock.now_ms())
+        self.origin_ms
+            .saturating_add(now.saturating_duration_since(self.origin_instant).as_millis() as u64)
+    }
+
+    fn instant_for_ms(&self, ms: u64) -> Instant {
+        self.origin_instant
+            + std::time::Duration::from_millis(ms.saturating_sub(self.origin_ms))
     }
 
     /// Purely computes the admission `OwnerBudget = min(class_cap, spec_user_limit, core_owner_remaining)` (D5).
@@ -488,8 +481,9 @@ impl HostControl {
         AttemptId(id)
     }
 
-    /// Checks the D7 publication gate for new in-memory authority (B3):
-    /// Epoch healthy, object exists, matching active attempt, not cancelling, `want == Run`, `now < deadline_at`.
+    /// Checks the D7 publication gate for new in-memory authority (B3, H-P1):
+    /// Epoch healthy, object exists in kernel, matching active attempt, not cancelling,
+    /// `want == Run`, `now < deadline`.
     pub(crate) fn check_publication_gate(
         &self,
         key: &AttemptKey,
@@ -498,19 +492,26 @@ impl HostControl {
         if !matches!(self.epoch_health, EpochHealth::Healthy) || self.epoch_cancel.is_invalidated() {
             return Err(PublicationRefusal::EpochInvalidated);
         }
-        let Some(meta) = self.objects.get(&key.object_id) else {
+        let Some((want, is_cancelling, deadline_ms)) = self.kernel.object_gate_state(&key.object_id)
+        else {
             return Err(PublicationRefusal::ObjectNotFound);
         };
-        if meta.active_attempt != Some(key.attempt_id) {
+        let active_matches = self
+            .objects
+            .get(&key.object_id)
+            .is_some_and(|meta| meta.active_attempt == Some(key.attempt_id));
+        if !active_matches {
             return Err(PublicationRefusal::AttemptMismatch);
         }
-        if meta.cancelling {
+        if is_cancelling {
             return Err(PublicationRefusal::ObjectCancelling);
         }
-        if meta.want != HostObjectWant::Run {
+        if want != HostObjectWant::Run {
             return Err(PublicationRefusal::WantNotRun);
         }
-        if now >= meta.deadline_at {
+        if let Some(dl_ms) = deadline_ms
+            && self.clock_ms_for(now) >= dl_ms
+        {
             return Err(PublicationRefusal::DeadlineExceeded);
         }
         Ok(())
@@ -704,88 +705,27 @@ impl HostControl {
                 canonical_bytes,
                 core_remaining_ms,
             } => {
-                // Record or tighten admission budgets and release deadlines before invoking kernel.
-                let mut tightened_ms: Vec<(String, u64)> = Vec::new();
-                for obj in &desired.objects {
-                    let core_rem = core_remaining_ms.get(&obj.id).copied();
-                    let budget = Self::compute_admission_budget(obj.kind, &obj.spec, core_rem);
-                    let entry = self
-                        .objects
-                        .entry(obj.id.clone())
-                        .or_insert_with(|| ObjectControlMeta {
-                            kind: obj.kind,
-                            want: obj.want,
-                            budget,
-                            admitted_at: now,
-                            deadline_at: budget.deadline_from(now),
-                            cancelling: false,
-                            active_attempt: None,
-                            active_op: None,
-                            kernel_exec_id: None,
-                            running_attempt: None,
-                            t24_failed: None,
-                            never_started: true,
-                            release_deadline_at: None,
-                            queued_stop_escalated: false,
-                        });
-                    if entry.want.allows_transition_to(obj.want) {
-                        let prev_want = entry.want;
-                        entry.want = obj.want;
-                        entry.deadline_at = OwnerBudget::tighten(entry.deadline_at, now, &budget);
-                        entry.budget = budget;
-                        if core_rem.is_some() {
-                            let dl_ms = self.origin_ms.saturating_add(
-                                entry
-                                    .deadline_at
-                                    .saturating_duration_since(self.origin_instant)
-                                    .as_millis() as u64,
-                            );
-                            tightened_ms.push((obj.id.clone(), dl_ms));
-                        }
-                        if prev_want == HostObjectWant::Run && obj.want >= HostObjectWant::Absent {
-                            // Delta 1 D5: release bound starts at withdrawal and includes T19 waiting.
-                            entry.release_deadline_at.get_or_insert_with(|| {
-                                now + std::time::Duration::from_millis(DEADLINE_SANDBOX_RELEASE_MS)
-                            });
-                            // D8: synchronous secret zeroing on withdrawal without waiting for workers.
-                            self.secret_registry.revoke_object(&obj.id);
-                        }
-                        if obj.want == HostObjectWant::Forget && entry.t24_failed.is_some() {
-                            entry.t24_failed = None;
-                        }
-                    }
-                }
-                for (id, dl_ms) in &tightened_ms {
-                    self.kernel.tighten_queued_deadline(id, *dl_ms);
-                }
-                // Delta 1 D12: check queued expiry on every scheduling pass before kernel promotes.
-                if self.expire_queued_deadlines(now) > 0 {
-                    actions.push(ControlAction::SendExchange);
-                }
-                let kernel_actions = self.kernel.decide(
-                    KernelEvent::DesiredReceived {
-                        desired,
-                        canonical_bytes,
-                    },
+                // H-P1: HostKernel validates session, connection_generation, revision,
+                // immutability, and wants FIRST. A refused snapshot has ZERO side effects.
+                let (kernel_actions, withdrawn_ids) = self.kernel.decide_desired_with_budgets(
+                    desired,
+                    canonical_bytes,
+                    &core_remaining_ms,
                     now_ms,
                 );
-                for (id, dl_ms) in tightened_ms {
-                    self.kernel.tighten_queued_deadline(&id, dl_ms);
+                for id in withdrawn_ids {
+                    // D8: synchronous secret zeroing ONLY on kernel-accepted withdrawal.
+                    self.secret_registry.revoke_object(&id);
                 }
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
-                self.check_expired_queued_stops(now, &mut actions);
             }
             ControlEvent::ExchangeFailed => {
                 let kernel_actions = self.kernel.decide(KernelEvent::ExchangeFailed, now_ms);
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }
             ControlEvent::Tick => {
-                if self.expire_queued_deadlines(now) > 0 {
-                    actions.push(ControlAction::SendExchange);
-                }
                 let kernel_actions = self.kernel.decide(KernelEvent::Tick, now_ms);
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
-                self.check_expired_queued_stops(now, &mut actions);
             }
             ControlEvent::AttemptProgress {
                 key,
@@ -826,12 +766,16 @@ impl HostControl {
                     );
                 }
                 if let Some(exec_id) = self.matching_kernel_exec_id(&key) {
+                    let will_run = self
+                        .kernel
+                        .object_gate_state(&key.object_id)
+                        .is_some_and(|(want, is_cancelling, _)| {
+                            want == HostObjectWant::Run && !is_cancelling
+                        });
                     if let Some(meta) = self.objects.get_mut(&key.object_id) {
-                        let will_run = meta.want == HostObjectWant::Run && !meta.cancelling;
                         meta.active_attempt = None;
                         meta.active_op = None;
                         meta.kernel_exec_id = None;
-                        meta.cancelling = false;
                         meta.running_attempt = if will_run {
                             Some((key.attempt_id, exec_id))
                         } else {
@@ -892,7 +836,6 @@ impl HostControl {
                     meta.active_attempt = None;
                     meta.active_op = None;
                     meta.kernel_exec_id = None;
-                    meta.cancelling = false;
                 }
                 if !suppress_unproved_stop {
                     // Delta 1 D12: check queued expiry before freed slot can promote a queued object.
@@ -923,7 +866,6 @@ impl HostControl {
                         meta.active_attempt = None;
                         meta.active_op = None;
                         meta.kernel_exec_id = None;
-                        meta.cancelling = false;
                     }
                     let kernel_actions = self.kernel.decide(
                         KernelEvent::ExecutorFinished {
@@ -1027,57 +969,10 @@ impl HostControl {
         actions
     }
 
-    /// Expires any `queued` (`want == Run`, `never_started`, no active attempt) object whose
-    /// admission deadline has elapsed (`T24`, Delta 1 D12). Returns the number of expired objects.
+    /// Expires any `queued` (`want == Run`, never started) object whose admission deadline has
+    /// elapsed (`T24`, Delta 1 D12). Single authority lives in `HostKernel`.
     pub(crate) fn expire_queued_deadlines(&mut self, now: Instant) -> usize {
-        let now_ms = self.clock_ms_for(now);
-        let kernel_expired = self.kernel.expire_queued_deadlines(now_ms);
-        let expired_ids: Vec<String> = self
-            .objects
-            .iter()
-            .filter(|(_, meta)| {
-                meta.want == HostObjectWant::Run
-                    && meta.never_started
-                    && meta.active_attempt.is_none()
-                    && meta.t24_failed.is_none()
-                    && now >= meta.deadline_at
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-
-        let meta_expired = expired_ids.len();
-        for id in expired_ids {
-            let attempt = self.mint_attempt_id().as_u64();
-            if let Some(meta) = self.objects.get_mut(&id) {
-                meta.t24_failed = Some(HostObjectStatus::Failed {
-                    id: id.clone(),
-                    kind: meta.kind,
-                    attempt,
-                    cause: T24_DEADLINE_BEFORE_START_CAUSE.to_owned(),
-                    residue: FailureResidue::None,
-                    detail: Some(json!({ "neverStarted": true })),
-                });
-            }
-        }
-        kernel_expired.max(meta_expired)
-    }
-
-    fn check_expired_queued_stops(&mut self, now: Instant, actions: &mut Vec<ControlAction>) {
-        for (object_id, meta) in &mut self.objects {
-            if meta.kind == HostObjectKind::Sandbox
-                && meta.want == HostObjectWant::Absent
-                && meta.active_attempt.is_none()
-                && !meta.queued_stop_escalated
-                && let Some(deadline_at) = meta.release_deadline_at
-                && now >= deadline_at
-            {
-                meta.queued_stop_escalated = true;
-                actions.push(ControlAction::EscalateExpiredQueuedStop {
-                    object_id: object_id.clone(),
-                    deadline_at,
-                });
-            }
-        }
+        self.kernel.expire_queued_deadlines(self.clock_ms_for(now))
     }
 
     fn translate_kernel_actions(
@@ -1086,6 +981,7 @@ impl HostControl {
         now: Instant,
         out: &mut Vec<ControlAction>,
     ) {
+        let now_ms = self.clock_ms_for(now);
         for action in kernel_actions {
             match action {
                 KernelAction::SendExchange => out.push(ControlAction::SendExchange),
@@ -1094,7 +990,7 @@ impl HostControl {
                     kind,
                     spec,
                     attempt: kernel_exec_id,
-                    deadline_ms: _,
+                    deadline_ms,
                 } => {
                     // D1/I8 + D12: refuse new starts if Epoch is invalidated or deadline already elapsed.
                     if !self.is_epoch_healthy() {
@@ -1108,16 +1004,11 @@ impl HostControl {
                                     detail: Some(json!({ "neverStarted": true })),
                                 },
                             },
-                            self.clock.now_ms(),
+                            now_ms,
                         );
                         continue;
                     }
-                    let already_expired = self
-                        .objects
-                        .get(&id)
-                        .is_some_and(|meta| meta.t24_failed.is_some() || now >= meta.deadline_at);
-                    if already_expired {
-                        let _ = self.expire_queued_deadlines(now);
+                    if now_ms >= deadline_ms {
                         let _ = self.kernel.decide(
                             KernelEvent::ExecutorFinished {
                                 id,
@@ -1128,31 +1019,23 @@ impl HostControl {
                                     detail: Some(json!({ "neverStarted": true })),
                                 },
                             },
-                            self.clock.now_ms(),
+                            now_ms,
                         );
                         out.push(ControlAction::SendExchange);
                         continue;
                     }
                     let attempt_id = self.mint_attempt_id();
                     let key = AttemptKey::new(id.clone(), attempt_id);
-                    let budget = self
-                        .objects
-                        .get(&id)
-                        .map(|m| m.budget)
-                        .unwrap_or_else(|| Self::compute_admission_budget(kind, &spec, None));
-                    let admitted_at = self.objects.get(&id).map(|m| m.admitted_at).unwrap_or(now);
-                    let deadline_at = self
-                        .objects
-                        .get(&id)
-                        .map(|m| m.deadline_at)
-                        .unwrap_or_else(|| budget.deadline_from(admitted_at));
-                    if let Some(meta) = self.objects.get_mut(&id) {
-                        meta.never_started = false;
-                        meta.cancelling = false;
-                        meta.active_attempt = Some(attempt_id);
-                        meta.active_op = Some(AttemptOp::StartObject);
-                        meta.kernel_exec_id = Some(kernel_exec_id);
-                    }
+                    let admitted_at_ms = self.kernel.object_admitted_at_ms(&id).unwrap_or(now_ms);
+                    let admitted_at = self.instant_for_ms(admitted_at_ms);
+                    let deadline_at = self.instant_for_ms(deadline_ms);
+                    let remaining_budget_ms = deadline_ms.saturating_sub(admitted_at_ms);
+                    let budget =
+                        Self::compute_admission_budget(kind, &spec, Some(remaining_budget_ms));
+                    let meta = self.objects.entry(id.clone()).or_default();
+                    meta.active_attempt = Some(attempt_id);
+                    meta.active_op = Some(AttemptOp::StartObject);
+                    meta.kernel_exec_id = Some(kernel_exec_id);
                     self.attempt_to_object.insert(attempt_id, id.clone());
                     let cancel = AttemptCancelHandle::new();
                     self.active_cancels.insert(attempt_id, cancel.clone());
@@ -1163,37 +1046,7 @@ impl HostControl {
                         cancel,
                         self.epoch_cancel.clone(),
                     );
-                    let (sandbox_facts, loans) = if kind == HostObjectKind::Transfer {
-                        if let Some(sbx_key) = self.resolve_sandbox_key(&id, &spec) {
-                            let needs_carrier = spec.get("operation").and_then(Value::as_str)
-                                == Some("import")
-                                && spec.get("credentialSlot").and_then(Value::as_bool)
-                                    == Some(true);
-                            if let Some(owned) = self.sandbox_state.get_mut(&sbx_key) {
-                                let facts = Some(owned.facts.clone());
-                                let loans = if needs_carrier {
-                                    AttemptLoans {
-                                        sandbox_id: Some(sbx_key),
-                                        carrier: owned.carrier.take(),
-                                        bridge: None,
-                                    }
-                                } else {
-                                    AttemptLoans::default()
-                                };
-                                (facts, loans)
-                            } else {
-                                (None, AttemptLoans::default())
-                            }
-                        } else {
-                            (None, AttemptLoans::default())
-                        }
-                    } else {
-                        let facts = self
-                            .resolve_sandbox_key(&id, &spec)
-                            .and_then(|k| self.sandbox_state.get(&k))
-                            .map(|s| s.facts.clone());
-                        (facts, AttemptLoans::default())
-                    };
+                    let (sandbox_facts, loans) = self.prepare_start_loans(kind, &id, &spec);
                     out.push(ControlAction::SpawnAttempt {
                         grant: AttemptGrant {
                             key,
@@ -1214,23 +1067,17 @@ impl HostControl {
                     kind,
                     spec,
                     attempt: kernel_exec_id,
-                    deadline_ms: _,
+                    deadline_ms,
                 } => {
                     let attempt_id = self.mint_attempt_id();
                     let key = AttemptKey::new(id.clone(), attempt_id);
-                    let budget = OwnerBudget::new(DEADLINE_SANDBOX_RELEASE_MS, None, None);
-                    let deadline_at = self
-                        .objects
-                        .get(&id)
-                        .and_then(|m| m.release_deadline_at)
-                        .unwrap_or_else(|| budget.deadline_from(now));
-                    if let Some(meta) = self.objects.get_mut(&id) {
-                        meta.cancelling = false;
-                        meta.active_attempt = Some(attempt_id);
-                        meta.active_op = Some(AttemptOp::StopObject);
-                        meta.kernel_exec_id = Some(kernel_exec_id);
-                        meta.running_attempt = None;
-                    }
+                    let deadline_at = self.instant_for_ms(deadline_ms);
+                    let budget = OwnerBudget::new(deadline_ms.saturating_sub(now_ms), None, None);
+                    let meta = self.objects.entry(id.clone()).or_default();
+                    meta.active_attempt = Some(attempt_id);
+                    meta.active_op = Some(AttemptOp::StopObject);
+                    meta.kernel_exec_id = Some(kernel_exec_id);
+                    meta.running_attempt = None;
                     self.attempt_to_object.insert(attempt_id, id.clone());
                     let cancel = AttemptCancelHandle::new();
                     self.active_cancels.insert(attempt_id, cancel.clone());
@@ -1241,10 +1088,7 @@ impl HostControl {
                         cancel,
                         self.epoch_cancel.clone(),
                     );
-                    let stop_key = self
-                        .resolve_sandbox_key(&id, &spec)
-                        .unwrap_or_else(|| id.clone());
-                    let (sandbox_facts, loans) = self.prepare_stop_loans(&stop_key);
+                    let (sandbox_facts, loans) = self.prepare_stop_loans_for_spec(&id, &spec);
                     out.push(ControlAction::SpawnAttempt {
                         grant: AttemptGrant {
                             key,
@@ -1262,14 +1106,18 @@ impl HostControl {
                 }
                 KernelAction::CancelAttempt { id, kind: _ } => {
                     self.secret_registry.revoke_object(&id);
-                    if let Some(meta) = self.objects.get_mut(&id) {
-                        meta.cancelling = true;
-                        if let Some(attempt_id) = meta.active_attempt
-                            && let Some(cancel) = self.active_cancels.get(&attempt_id)
-                        {
-                            cancel.cancel();
-                        }
+                    if let Some(meta) = self.objects.get(&id)
+                        && let Some(attempt_id) = meta.active_attempt
+                        && let Some(cancel) = self.active_cancels.get(&attempt_id)
+                    {
+                        cancel.cancel();
                     }
+                }
+                KernelAction::EscalateExpiredQueuedStop { id, deadline_ms } => {
+                    out.push(ControlAction::EscalateExpiredQueuedStop {
+                        object_id: id,
+                        deadline_at: self.instant_for_ms(deadline_ms),
+                    });
                 }
                 KernelAction::RetireSandboxReceipts {
                     id,
@@ -1314,48 +1162,102 @@ impl HostControl {
         }
     }
 
-    fn resolve_sandbox_key(&self, id: &str, spec: &Value) -> Option<String> {
-        if self.sandbox_state.contains_key(id) {
-            return Some(id.to_owned());
+    /// Exact target lookup for StartObject (H-P1 / H-P2): never matches on any single ID field.
+    fn prepare_start_loans(
+        &mut self,
+        kind: HostObjectKind,
+        id: &str,
+        spec: &Value,
+    ) -> (Option<SandboxFacts>, AttemptLoans) {
+        if kind != HostObjectKind::Transfer {
+            return (None, AttemptLoans::default());
         }
-        if let Some((key, _)) = self
-            .sandbox_state
-            .iter()
-            .find(|(_, owned)| owned.object_id == id)
-        {
-            return Some(key.clone());
-        }
-        if let Some(inc) = spec.get("incarnationId").and_then(Value::as_str)
-            && let Some((key, _)) = self
-                .sandbox_state
-                .iter()
-                .find(|(_, owned)| owned.facts.incarnation_id == inc)
-        {
-            return Some(key.clone());
-        }
-        if let Some(sbx) = spec.get("sandboxId").and_then(Value::as_str) {
-            if self.sandbox_state.contains_key(sbx) {
-                return Some(sbx.to_owned());
-            }
-            if let Some((key, _)) = self
-                .sandbox_state
-                .iter()
-                .find(|(_, owned)| owned.facts.sandbox_id == sbx)
-            {
-                return Some(key.clone());
-            }
-        }
-        None
-    }
-
-    fn prepare_stop_loans(&mut self, sandbox_id: &str) -> (Option<SandboxFacts>, AttemptLoans) {
-        let Some(owned) = self.sandbox_state.get_mut(sandbox_id) else {
+        let Ok(parsed) = parse_transfer_spec(spec) else {
             return (None, AttemptLoans::default());
         };
+        let (target_sandbox_id, target_incarnation_id, req_gen, req_storage, needs_carrier) =
+            match &parsed {
+                HostTransferObjectSpec::Import {
+                    incarnation_id,
+                    sandbox_id,
+                    attachment_generation,
+                    credential_slot,
+                    ..
+                } => (
+                    sandbox_id.as_str(),
+                    incarnation_id.as_str(),
+                    Some(*attachment_generation),
+                    None,
+                    credential_slot.unwrap_or(false),
+                ),
+                HostTransferObjectSpec::Export {
+                    incarnation_id,
+                    sandbox_id,
+                    ..
+                } => (sandbox_id.as_str(), incarnation_id.as_str(), None, None, false),
+                HostTransferObjectSpec::Collect {
+                    incarnation_id,
+                    sandbox_id,
+                    storage_ref,
+                    scope_digest,
+                    attachment_generation,
+                    ..
+                } => (
+                    sandbox_id.as_str(),
+                    incarnation_id.as_str(),
+                    Some(*attachment_generation),
+                    Some((storage_ref.as_str(), scope_digest.as_str())),
+                    false,
+                ),
+            };
+        let Some(owned) = self.sandbox_state.get_mut(target_sandbox_id) else {
+            let _ = id;
+            return (None, AttemptLoans::default());
+        };
+        let identity_matches = owned.facts.sandbox_id == target_sandbox_id
+            && owned.facts.incarnation_id == target_incarnation_id
+            && req_gen.is_none_or(|g| owned.facts.storage.attachment_generation == g)
+            && req_storage.is_none_or(|(sref, scope)| {
+                owned.facts.storage.storage_ref == sref
+                    && owned.facts.storage.scope_digest == scope
+            });
+        if !identity_matches {
+            return (None, AttemptLoans::default());
+        }
+        let facts = Some(owned.facts.clone());
+        let loans = if needs_carrier {
+            AttemptLoans {
+                sandbox_id: Some(target_sandbox_id.to_owned()),
+                carrier: owned.carrier.take(),
+                bridge: None,
+            }
+        } else {
+            AttemptLoans::default()
+        };
+        (facts, loans)
+    }
+
+    fn prepare_stop_loans_for_spec(
+        &mut self,
+        object_id: &str,
+        spec: &Value,
+    ) -> (Option<SandboxFacts>, AttemptLoans) {
+        let Ok(parsed) = parse_sandbox_spec(spec) else {
+            return (None, AttemptLoans::default());
+        };
+        let Some(owned) = self.sandbox_state.get_mut(&parsed.sandbox_id) else {
+            return (None, AttemptLoans::default());
+        };
+        if owned.object_id != object_id
+            || owned.facts.sandbox_id != parsed.sandbox_id
+            || owned.facts.incarnation_id != parsed.incarnation_id
+        {
+            return (None, AttemptLoans::default());
+        }
         owned.stop_in_progress = true;
         let facts = owned.facts.clone();
         let loans = AttemptLoans {
-            sandbox_id: Some(sandbox_id.to_owned()),
+            sandbox_id: Some(parsed.sandbox_id),
             carrier: owned.carrier.take(),
             bridge: owned.bridge.take(),
         };
@@ -1639,18 +1541,9 @@ impl HostControl {
 
     /// Returns the earliest pending admission or release deadline across tracked objects.
     pub(crate) fn next_deadline_at(&self) -> Option<Instant> {
-        self.objects
-            .values()
-            .filter_map(|meta| {
-                if meta.want == HostObjectWant::Run && meta.t24_failed.is_none() {
-                    Some(meta.deadline_at)
-                } else if meta.want == HostObjectWant::Absent {
-                    meta.release_deadline_at
-                } else {
-                    None
-                }
-            })
-            .min()
+        self.kernel
+            .next_deadline_ms()
+            .map(|ms| self.instant_for_ms(ms))
     }
 }
 
@@ -1931,11 +1824,16 @@ mod tests {
             matches!(a, ControlAction::SpawnAttempt { grant, .. } if grant.key.object_id == "obj-b")
         });
         assert!(!spawned_b, "expired queued obj-b must never start when slot frees");
-        let meta_b = ctrl.objects.get("obj-b").expect("obj-b tracked");
+        let inv = ctrl.snapshot_inventory(clock.now_ms()).expect("inventory");
+        let status_b = inv
+            .objects
+            .iter()
+            .find(|s| test_status_id(s) == "obj-b")
+            .expect("obj-b status");
         assert!(matches!(
-            meta_b.t24_failed,
-            Some(HostObjectStatus::Failed { ref cause, attempt, residue: FailureResidue::None, .. })
-                if cause == T24_DEADLINE_BEFORE_START_CAUSE && attempt >= 1
+            status_b,
+            HostObjectStatus::Failed { cause, attempt, residue: FailureResidue::None, .. }
+                if cause == T24_DEADLINE_BEFORE_START_CAUSE && *attempt >= 1
         ));
     }
 

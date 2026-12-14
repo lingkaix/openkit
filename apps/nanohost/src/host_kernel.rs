@@ -106,6 +106,12 @@ pub enum KernelAction {
         create_request_id: String,
         delete_request_id: String,
     },
+    /// O3 / H-P1: an expired queued Sandbox Stop has no worker; standing claims stay pinned
+    /// and the single owner escalation handler fences and invalidates the physical Epoch.
+    EscalateExpiredQueuedStop {
+        id: String,
+        deadline_ms: u64,
+    },
     #[allow(dead_code)]
     EndGeneration {
         reason: &'static str,
@@ -152,10 +158,10 @@ enum ReleasingState {
         grace_deadline_ms: u64,
         unjoined: bool,
     },
-    /// S10b (T22 from S8): queued Sandbox Stop passed release_deadline_ms; dequeued, waiting grace.
-    CancellingStopQueued {
-        grace_deadline_ms: u64,
-        unjoined: bool,
+    /// S10b (T22 / O3 from S8): queued Sandbox Stop passed release_deadline_ms with no worker;
+    /// standing claims remain pinned and escalation has been emitted.
+    StopQueuedExpired {
+        release_deadline_ms: u64,
     },
 }
 
@@ -167,9 +173,6 @@ impl ReleasingState {
             }
             | Self::CancellingStopRunning {
                 grace_deadline_ms, ..
-            }
-            | Self::CancellingStopQueued {
-                grace_deadline_ms, ..
             } => grace_deadline_ms,
             Self::StopQueued {
                 release_deadline_ms,
@@ -178,6 +181,9 @@ impl ReleasingState {
             | Self::StopRunning {
                 release_deadline_ms,
                 ..
+            }
+            | Self::StopQueuedExpired {
+                release_deadline_ms,
             } => release_deadline_ms,
         }
     }
@@ -261,6 +267,10 @@ struct ManagedObject {
     spec: Value,
     spec_canonical: String,
     admitted_order: u64,
+    admitted_at_ms: u64,
+    /// Single release deadline anchored at the first valid withdrawal (`want >= Absent`),
+    /// preserved across T13/T19/T22 (Delta 1 D5, H-P1).
+    release_deadline_ms: Option<u64>,
     phase: ObjectPhaseState,
     /// Standing claims (`slot:sandbox`, Sandbox `vol:*`) released exclusively on T20 proof (I2).
     standing_pools: Vec<String>,
@@ -440,6 +450,92 @@ impl HostKernel {
         self.applied_revision
     }
 
+    /// Single-truth publication gate query for `HostControl` (H-P1): returns
+    /// `(want, is_cancelling, active_deadline_ms)` directly from kernel state.
+    pub(crate) fn object_gate_state(&self, id: &str) -> Option<(HostObjectWant, bool, Option<u64>)> {
+        let obj = self.objects.get(id)?;
+        let (is_cancelling, deadline_ms) = match &obj.phase {
+            ObjectPhaseState::Queued { deadline_ms, .. } => (false, Some(*deadline_ms)),
+            ObjectPhaseState::Attempting {
+                deadline_ms,
+                cancelling_grace_ms,
+                ..
+            } => (cancelling_grace_ms.is_some(), Some(*deadline_ms)),
+            ObjectPhaseState::UnknownCancelUnjoined { .. } => (true, None),
+            ObjectPhaseState::Releasing { state, .. } => match state {
+                ReleasingState::CancellingAttempt { .. }
+                | ReleasingState::CancellingStopRunning { .. } => {
+                    (true, Some(state.active_deadline_ms()))
+                }
+                ReleasingState::StopQueued {
+                    release_deadline_ms,
+                    ..
+                }
+                | ReleasingState::StopRunning {
+                    release_deadline_ms,
+                    ..
+                }
+                | ReleasingState::StopQueuedExpired {
+                    release_deadline_ms,
+                } => (false, Some(*release_deadline_ms)),
+            },
+            _ => (false, None),
+        };
+        Some((obj.want, is_cancelling, deadline_ms))
+    }
+
+    /// Returns the kernel admission timestamp in ms for `id`.
+    pub(crate) fn object_admitted_at_ms(&self, id: &str) -> Option<u64> {
+        self.objects.get(id).map(|obj| obj.admitted_at_ms)
+    }
+
+    /// Returns the earliest pending admission or release deadline across tracked objects (H-P1).
+    pub(crate) fn next_deadline_ms(&self) -> Option<u64> {
+        self.objects
+            .values()
+            .filter_map(|obj| match &obj.phase {
+                ObjectPhaseState::Queued { deadline_ms, .. } => Some(*deadline_ms),
+                ObjectPhaseState::Attempting {
+                    deadline_ms,
+                    cancelling_grace_ms,
+                    ..
+                } => Some(cancelling_grace_ms.unwrap_or(*deadline_ms)),
+                ObjectPhaseState::Releasing { state, .. } => match state {
+                    ReleasingState::StopQueuedExpired { .. } => None,
+                    other => Some(other.active_deadline_ms()),
+                },
+                _ => None,
+            })
+            .min()
+    }
+
+    /// Applies a `DesiredReceived` snapshot with optional per-object Core remaining budgets,
+    /// returning `(actions, withdrawn_ids)` ONLY if the kernel accepts the snapshot (H-P1).
+    pub(crate) fn decide_desired_with_budgets(
+        &mut self,
+        desired: HostDesiredSet,
+        _canonical_bytes: String,
+        core_remaining_ms: &BTreeMap<String, u64>,
+        now_ms: u64,
+    ) -> (Vec<KernelAction>, Vec<String>) {
+        if self.generation_ended {
+            return (Vec::new(), Vec::new());
+        }
+        let mut actions = Vec::new();
+        self.exchange_in_flight = false;
+        self.last_review_at_ms = now_ms;
+        let withdrawn_ids = self.handle_desired(desired, core_remaining_ms, now_ms, &mut actions);
+        let _ = self.expire_queued_deadlines(now_ms);
+        self.schedule(now_ms, &mut actions);
+        if self.generation_ended {
+            return (actions, withdrawn_ids);
+        }
+        if self.dirty && self.connected && !self.exchange_in_flight {
+            actions.push(KernelAction::SendExchange);
+        }
+        (actions, withdrawn_ids)
+    }
+
     /// Builds a complete bounded `HostObjectInventory` snapshot for `POST /objects/exchange`.
     pub fn snapshot_inventory(&mut self, now_ms: u64) -> Option<HostObjectInventory> {
         let session = self.session.clone()?;
@@ -491,6 +587,13 @@ impl HostKernel {
                 connection_generation,
                 receipt_store_id,
             } => {
+                // H-P1: connection_generation must be strictly increasing per physical Epoch.
+                if let Some(prev) = &self.session
+                    && prev.physical_epoch == physical_epoch
+                    && connection_generation <= prev.connection_generation
+                {
+                    return actions;
+                }
                 // Reconnect preserves all in-flight work; hold new starts until first Desired (R2, R6).
                 let epoch_changed = self
                     .session
@@ -527,7 +630,9 @@ impl HostKernel {
             } => {
                 self.exchange_in_flight = false;
                 self.last_review_at_ms = now_ms;
-                self.handle_desired(desired, now_ms, &mut actions);
+                let empty_budgets = BTreeMap::new();
+                let _ = self.handle_desired(desired, &empty_budgets, now_ms, &mut actions);
+                let _ = self.expire_queued_deadlines(now_ms);
                 self.schedule(now_ms, &mut actions);
                 if self.generation_ended {
                     return actions;
@@ -597,7 +702,7 @@ impl HostKernel {
                 }
             }
             KernelEvent::ExecutorRunning { id, attempt, facts } => {
-                self.handle_executor_running(&id, attempt, facts, now_ms);
+                self.handle_executor_running(&id, attempt, facts, now_ms, &mut actions);
                 // T08/T19 + G6: release transient executor concurrency and schedule queued work without deadline sweeps.
                 self.schedule(now_ms, &mut actions);
                 if self.dirty && self.connected && !self.exchange_in_flight {
@@ -719,20 +824,6 @@ impl HostKernel {
         class_cap
     }
 
-    /// Tightens a `Queued` object's admission deadline (for example when Core supplies a tighter
-    /// remaining budget); never extends an existing bound (Delta 1 D5).
-    pub(crate) fn tighten_queued_deadline(&mut self, id: &str, deadline_ms: u64) {
-        if let Some(obj) = self.objects.get_mut(id)
-            && let ObjectPhaseState::Queued {
-                deadline_ms: stored,
-                ..
-            } = &mut obj.phase
-            && deadline_ms < *stored
-        {
-            *stored = deadline_ms;
-        }
-    }
-
     /// Expires any `Queued` object (`want == Run`, `start_allowed`) whose admission deadline has
     /// elapsed (`T24`, Delta 1 D12), acquiring zero resource pools and emitting no `StartObject`.
     pub(crate) fn expire_queued_deadlines(&mut self, now_ms: u64) -> usize {
@@ -852,22 +943,23 @@ impl HostKernel {
     fn handle_desired(
         &mut self,
         desired: HostDesiredSet,
+        core_remaining_ms: &BTreeMap<String, u64>,
         now_ms: u64,
         actions: &mut Vec<KernelAction>,
-    ) {
+    ) -> Vec<String> {
         let Some(session) = &self.session else {
-            return;
+            return Vec::new();
         };
         if desired.schema_version != OBJECT_SCHEMA_VERSION
             || desired.session.physical_epoch != session.physical_epoch
             || desired.session.connection_generation != session.connection_generation
             || desired.objects.len() > MAX_OBJECTS
         {
-            return;
+            return Vec::new();
         }
         // Stale revision is ignored (R2).
         if desired.revision < self.applied_revision {
-            return;
+            return Vec::new();
         }
         let content_canonical = Self::canonical_desired_content(&desired);
         // Equal revision must match desired content byte-for-byte independent of session generation (R2).
@@ -878,13 +970,13 @@ impl HostKernel {
                         self.ending_cause = Some("desired_revision_conflict");
                         self.dirty = true;
                     }
-                    return;
+                    return Vec::new();
                 }
             } else {
                 self.last_desired_canonical = Some(content_canonical);
             }
             self.awaiting_first_desired = false;
-            return;
+            return Vec::new();
         }
 
         // Pre-validate duplicate IDs, spec immutability, and monotonic wants before mutating (I10, R2).
@@ -892,7 +984,7 @@ impl HostKernel {
         let mut validated = Vec::with_capacity(desired.objects.len());
         for entry in desired.objects {
             if entry.id.is_empty() || entry.id.len() > 256 || !seen_ids.insert(entry.id.clone()) {
-                return;
+                return Vec::new();
             }
             let spec_canonical = canonical_json_string(&entry.spec);
             if let Some(existing) = self.objects.get(&entry.id) {
@@ -900,7 +992,7 @@ impl HostKernel {
                     || existing.spec_canonical != spec_canonical
                     || !existing.want.allows_transition_to(entry.want)
                 {
-                    return;
+                    return Vec::new();
                 }
             } else if (entry.kind == HostObjectKind::Image
                 && parse_image_spec(&entry.spec).is_err())
@@ -911,7 +1003,7 @@ impl HostKernel {
                 || (entry.kind == HostObjectKind::Transfer
                     && parse_transfer_spec(&entry.spec).is_err())
             {
-                return;
+                return Vec::new();
             }
             validated.push((entry, spec_canonical));
         }
@@ -934,6 +1026,7 @@ impl HostKernel {
 
         let mut to_withdraw = Vec::new();
         let mut to_forget = Vec::new();
+        let mut withdrawn_ids = Vec::new();
 
         for (entry, spec_canonical) in validated {
             match self.objects.get_mut(&entry.id) {
@@ -942,8 +1035,12 @@ impl HostKernel {
                         // T01: admit new object into Queued with admission deadline bound (D5, T24).
                         let order = self.next_admitted_order;
                         self.next_admitted_order += 1;
-                        let deadline_ms =
-                            now_ms.saturating_add(Self::admission_budget_ms(entry.kind, &entry.spec));
+                        let base_budget_ms = Self::admission_budget_ms(entry.kind, &entry.spec);
+                        let effective_ms = core_remaining_ms
+                            .get(&entry.id)
+                            .copied()
+                            .map_or(base_budget_ms, |core| base_budget_ms.min(core));
+                        let deadline_ms = now_ms.saturating_add(effective_ms);
                         self.objects.insert(
                             entry.id.clone(),
                             ManagedObject {
@@ -953,6 +1050,8 @@ impl HostKernel {
                                 spec: entry.spec,
                                 spec_canonical,
                                 admitted_order: order,
+                                admitted_at_ms: now_ms,
+                                release_deadline_ms: None,
                                 phase: ObjectPhaseState::Queued {
                                     waits_for: Vec::new(),
                                     start_allowed: true,
@@ -990,6 +1089,8 @@ impl HostKernel {
                                 spec: entry.spec,
                                 spec_canonical,
                                 admitted_order: order,
+                                admitted_at_ms: now_ms,
+                                release_deadline_ms: None,
                                 phase: ObjectPhaseState::Absent { proof },
                                 standing_pools: Vec::new(),
                                 transient_pools: Vec::new(),
@@ -1013,8 +1114,21 @@ impl HostKernel {
                 Some(existing) => {
                     let prev_want = existing.want;
                     existing.want = entry.want;
+                    if prev_want == HostObjectWant::Run && entry.want >= HostObjectWant::Absent {
+                        // H-P1 / Delta 1 D5: anchor ONE release deadline at the first valid withdrawal.
+                        existing
+                            .release_deadline_ms
+                            .get_or_insert_with(|| now_ms.saturating_add(DEADLINE_SANDBOX_RELEASE_MS));
+                        withdrawn_ids.push(entry.id.clone());
+                    }
                     match entry.want {
                         HostObjectWant::Run => {
+                            if let Some(&core_rem) = core_remaining_ms.get(&entry.id)
+                                && let ObjectPhaseState::Queued { deadline_ms, .. } =
+                                    &mut existing.phase
+                            {
+                                *deadline_ms = (*deadline_ms).min(now_ms.saturating_add(core_rem));
+                            }
                             // I10: T06 revocation (`start_allowed = false`) is permanent for this ID.
                         }
                         HostObjectWant::Absent => {
@@ -1046,6 +1160,7 @@ impl HostKernel {
                 }
             }
         }
+        withdrawn_ids
     }
 
     /// Single withdrawal choke point (I1, I2, I3, I7) driving every object with `want >= Absent`.
@@ -1192,7 +1307,7 @@ impl HostKernel {
                 }
             }
             WithdrawalPlan::EnqueueSandboxStop { attempt } => {
-                self.enqueue_sandbox_stop(id, attempt, now_ms, "want_absent");
+                self.enqueue_sandbox_stop(id, attempt, now_ms, "want_absent", actions);
             }
             WithdrawalPlan::RtcTerminalToAbsent => {
                 if let Some(obj) = self.objects.get_mut(id)
@@ -1204,20 +1319,46 @@ impl HostKernel {
         }
     }
 
-    fn enqueue_sandbox_stop(&mut self, id: &str, attempt: u64, now_ms: u64, step: &str) {
+    fn enqueue_sandbox_stop(
+        &mut self,
+        id: &str,
+        attempt: u64,
+        now_ms: u64,
+        step: &str,
+        actions: &mut Vec<KernelAction>,
+    ) {
         let order = self.next_release_order;
         self.next_release_order += 1;
-        let release_deadline_ms = now_ms.saturating_add(DEADLINE_SANDBOX_RELEASE_MS);
         if let Some(obj) = self.objects.get_mut(id) {
-            obj.phase = ObjectPhaseState::Releasing {
-                attempt,
-                step: step.to_string(),
-                started_at_ms: now_ms,
-                state: ReleasingState::StopQueued {
-                    order,
-                    release_deadline_ms,
-                },
-            };
+            // H-P1 / Delta 1 D5: preserve the release deadline anchored at first withdrawal
+            // across T13/T19/T22; never restart a fresh 120s window on late Create exit.
+            let release_deadline_ms = *obj
+                .release_deadline_ms
+                .get_or_insert_with(|| now_ms.saturating_add(DEADLINE_SANDBOX_RELEASE_MS));
+            if now_ms >= release_deadline_ms {
+                obj.phase = ObjectPhaseState::Releasing {
+                    attempt,
+                    step: "release_deadline_exceeded".to_string(),
+                    started_at_ms: now_ms,
+                    state: ReleasingState::StopQueuedExpired {
+                        release_deadline_ms,
+                    },
+                };
+                actions.push(KernelAction::EscalateExpiredQueuedStop {
+                    id: obj.id.clone(),
+                    deadline_ms: release_deadline_ms,
+                });
+            } else {
+                obj.phase = ObjectPhaseState::Releasing {
+                    attempt,
+                    step: step.to_string(),
+                    started_at_ms: now_ms,
+                    state: ReleasingState::StopQueued {
+                        order,
+                        release_deadline_ms,
+                    },
+                };
+            }
             self.dirty = true;
         }
     }
@@ -1240,7 +1381,14 @@ impl HostKernel {
         self.dirty = true;
     }
 
-    fn handle_executor_running(&mut self, id: &str, exec_id: u64, facts: Value, now_ms: u64) {
+    fn handle_executor_running(
+        &mut self,
+        id: &str,
+        exec_id: u64,
+        facts: Value,
+        now_ms: u64,
+        actions: &mut Vec<KernelAction>,
+    ) {
         let matched = self.objects.get(id).and_then(|obj| {
             if obj.kind != HostObjectKind::Sandbox
                 || Self::verify_matching_exec(obj, exec_id) != Some(MatchedExec::Attempt)
@@ -1266,7 +1414,7 @@ impl HostKernel {
         self.release_transient_pools(id);
         if was_cancelling || matches!(want, HostObjectWant::Absent | HostObjectWant::Forget) {
             // T19 / OQ-3 (AS-07): Create reached Running while withdrawn; enqueue Stop immediately.
-            self.enqueue_sandbox_stop(id, wire_attempt, now_ms, "stop_sandbox");
+            self.enqueue_sandbox_stop(id, wire_attempt, now_ms, "stop_sandbox", actions);
         } else if let Some(obj) = self.objects.get_mut(id) {
             obj.phase = ObjectPhaseState::Running {
                 attempt: wire_attempt,
@@ -1343,8 +1491,8 @@ impl HostKernel {
                     // T19 (OQ-3): primary attempt joined under want >= Absent.
                     if kind == HostObjectKind::Sandbox {
                         // I3: ANY Sandbox primary completion (including Failed { residue: None })
-                        // unconditionally enqueues Stop.
-                        self.enqueue_sandbox_stop(id, wire_attempt, now_ms, "stop_sandbox");
+                        // unconditionally enqueues Stop with the anchored withdrawal deadline.
+                        self.enqueue_sandbox_stop(id, wire_attempt, now_ms, "stop_sandbox", actions);
                         return;
                     }
                     // Run-to-completion kinds have no .release executor (OQ-3, OQ-6).
@@ -1529,7 +1677,8 @@ impl HostKernel {
         let _ = self.expire_queued_deadlines(now_ms);
 
         let mut attempt_deadlines = Vec::new();
-        let mut release_deadlines = Vec::new();
+        let mut running_stop_deadlines = Vec::new();
+        let mut queued_stop_deadlines = Vec::new();
         let mut attempt_grace_exceeded = Vec::new();
         let mut release_grace_exceeded = Vec::new();
 
@@ -1561,7 +1710,7 @@ impl HostKernel {
                     ..
                 } if now_ms >= *release_deadline_ms => {
                     // T22 (S9 -> S10a): running Stop passed release_deadline_ms -> cancel + grace.
-                    release_deadlines.push((id.clone(), obj.kind, Some(*exec_id)));
+                    running_stop_deadlines.push((id.clone(), obj.kind, *exec_id));
                 }
                 ObjectPhaseState::Releasing {
                     state:
@@ -1571,8 +1720,8 @@ impl HostKernel {
                         },
                     ..
                 } if now_ms >= *release_deadline_ms => {
-                    // T22 (S8 -> S10b): queued Stop passed release_deadline_ms -> dequeue + grace.
-                    release_deadlines.push((id.clone(), obj.kind, None));
+                    // T22 / O3 / H-P1 (S8 -> StopQueuedExpired): queued Stop has no worker; escalate directly.
+                    queued_stop_deadlines.push((id.clone(), *release_deadline_ms));
                 }
                 ObjectPhaseState::Releasing {
                     state:
@@ -1585,10 +1734,6 @@ impl HostKernel {
                             grace_deadline_ms,
                             unjoined: false,
                             ..
-                        }
-                        | ReleasingState::CancellingStopQueued {
-                            grace_deadline_ms,
-                            unjoined: false,
                         },
                     ..
                 } if now_ms >= *grace_deadline_ms => {
@@ -1616,25 +1761,36 @@ impl HostKernel {
             }
         }
 
-        // T22: cancel running or queued Stop and arm cancelJoinGraceMs.
-        for (id, kind, running_exec_id) in release_deadlines {
+        // T22 (running Stop): cancel running Stop and arm cancelJoinGraceMs.
+        for (id, kind, exec_id) in running_stop_deadlines {
             if let Some(obj) = self.objects.get_mut(&id)
                 && let ObjectPhaseState::Releasing { step, state, .. } = &mut obj.phase
             {
                 let grace_deadline_ms = now_ms.saturating_add(CANCEL_JOIN_GRACE_MS);
                 *step = "release_deadline_exceeded".to_string();
-                *state = match running_exec_id {
-                    Some(exec_id) => ReleasingState::CancellingStopRunning {
-                        exec_id,
-                        grace_deadline_ms,
-                        unjoined: false,
-                    },
-                    None => ReleasingState::CancellingStopQueued {
-                        grace_deadline_ms,
-                        unjoined: false,
-                    },
+                *state = ReleasingState::CancellingStopRunning {
+                    exec_id,
+                    grace_deadline_ms,
+                    unjoined: false,
                 };
                 actions.push(KernelAction::CancelAttempt { id, kind });
+                self.dirty = true;
+            }
+        }
+
+        // T22 / O3 / H-P1 (queued Stop with no worker): keep standing claims pinned and escalate.
+        for (id, release_deadline_ms) in queued_stop_deadlines {
+            if let Some(obj) = self.objects.get_mut(&id)
+                && let ObjectPhaseState::Releasing { step, state, .. } = &mut obj.phase
+            {
+                *step = "release_deadline_exceeded".to_string();
+                *state = ReleasingState::StopQueuedExpired {
+                    release_deadline_ms,
+                };
+                actions.push(KernelAction::EscalateExpiredQueuedStop {
+                    id,
+                    deadline_ms: release_deadline_ms,
+                });
                 self.dirty = true;
             }
         }
@@ -1661,8 +1817,7 @@ impl HostKernel {
                 *step = "cancel_unjoined".to_string();
                 match state {
                     ReleasingState::CancellingAttempt { unjoined, .. }
-                    | ReleasingState::CancellingStopRunning { unjoined, .. }
-                    | ReleasingState::CancellingStopQueued { unjoined, .. } => {
+                    | ReleasingState::CancellingStopRunning { unjoined, .. } => {
                         *unjoined = true;
                     }
                     _ => {}

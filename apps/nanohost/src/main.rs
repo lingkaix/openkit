@@ -1005,11 +1005,24 @@ impl SessionControlLoop {
                     }
                 }
                 ControlAction::EscalateExpiredQueuedStop {
-                    object_id: _,
+                    object_id,
                     deadline_at: _,
                 } => {
-                    // O3: expired queued Stop keeps standing claims pinned and prompts exchange.
-                    should_exchange = true;
+                    // O3 / H-P1: an expired queued Stop has no worker; keep standing claims
+                    // pinned, fence the physical Epoch (non-blocking), and invalidate control.
+                    if let Some((fence_tx, _)) = &self.sandbox_deps.epoch_fence {
+                        let _ = fence_tx.try_send(Some(
+                            epoch_coordinator::EpochFault::DeleteOutcomeUncertain,
+                        ));
+                    }
+                    let reason = format!(
+                        "queued sandbox stop for {object_id} exceeded release deadline without starting"
+                    );
+                    let invalidated = self.control.step(
+                        ControlEvent::InvalidateEpoch { reason },
+                        self.clock.now(),
+                    );
+                    queue.extend(invalidated);
                 }
                 ControlAction::RetireSandboxReceipts {
                     object_id: _,
