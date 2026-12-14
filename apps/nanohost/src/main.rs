@@ -4688,3 +4688,9 @@ mod image_import_tests;
 
 #[cfg(test)]
 mod live_inspection_tests;
+
+#[cfg(test)]
+mod host_acceptance_a_tests;
+
+#[cfg(test)]
+mod host_acceptance_b_tests;
