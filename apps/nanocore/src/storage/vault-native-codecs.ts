@@ -2473,18 +2473,18 @@ export interface ControlVaultResultMap {
   'receipt-create': VaultInjectionReceiptRecord;
 }
 
-/** Replaces the wire clock without collapsing closed authority alternatives. */
-type MainVaultClock<Record> = Record extends unknown
-  ? Omit<Record, 'now'> & { readonly now?: () => string }
+/** Replaces optional clock callbacks with plain ISO strings on the worker-client boundary (W1 ruling 1). */
+type PlainVaultClock<Record> = Record extends unknown
+  ? Omit<Record, 'now'> & { readonly now?: string }
   : never;
 
-/** Existing Main call inputs; their optional clock callbacks are evaluated before private-wire admission. */
+/** Main call inputs admitted to `ControlStoreWorkerClient.vault`; strictly plain data (no clock functions). */
 export interface ControlVaultMainInputMap {
   'thread-login-remove': Extract<ControlVaultInput, { kind: 'thread-login-remove' }>['record'];
-  'reference-login-observe': Omit<
-    Extract<ControlVaultInput, { kind: 'reference-login-observe' }>['record'],
-    'now'
-  > & { readonly now: () => string };
+  'reference-login-observe': Extract<
+    ControlVaultInput,
+    { kind: 'reference-login-observe' }
+  >['record'];
   'mcp-receipts-complete': Extract<ControlVaultInput, { kind: 'mcp-receipts-complete' }>['record'];
   'binding-revoke-withdraw': Extract<
     ControlVaultInput,
@@ -2517,42 +2517,50 @@ export interface ControlVaultMainInputMap {
     { kind: 'server-mcp-grant-narrow' }
   >['record'];
   'audit-insert': VaultAuditEvent;
-  'reference-create': CreateVaultReferenceInput &
-    ServerMcpAuthorityInput &
-    PublicMutationAuthorityInput;
-  'reference-writer': MainVaultClock<
+  'reference-create': PlainVaultClock<
+    CreateVaultReferenceInput & ServerMcpAuthorityInput & PublicMutationAuthorityInput
+  >;
+  'reference-writer': PlainVaultClock<
     Extract<ControlVaultInput, { kind: 'reference-writer' }>['record']
   >;
-  'reference-advance': AdvanceActiveVaultReferenceVersionInput &
-    ServerMcpAuthorityInput &
-    PublicMutationAuthorityInput;
-  'reference-revoke': RevokeVaultReferenceInput &
-    ServerMcpAuthorityInput &
-    PublicMutationAuthorityInput;
-  'reference-login-state': MainVaultClock<
+  'reference-advance': PlainVaultClock<
+    AdvanceActiveVaultReferenceVersionInput & ServerMcpAuthorityInput & PublicMutationAuthorityInput
+  >;
+  'reference-revoke': PlainVaultClock<
+    RevokeVaultReferenceInput & ServerMcpAuthorityInput & PublicMutationAuthorityInput
+  >;
+  'reference-login-state': PlainVaultClock<
     Extract<ControlVaultInput, { kind: 'reference-login-state' }>['record']
   >;
-  'reference-rebind': RebindWorkspaceVaultReferenceInput & PublicMutationAuthorityInput;
-  'grant-create': CreateVaultGrantInput & ServerMcpAuthorityInput & PublicMutationAuthorityInput;
+  'reference-rebind': PlainVaultClock<
+    RebindWorkspaceVaultReferenceInput & PublicMutationAuthorityInput
+  >;
+  'grant-create': PlainVaultClock<
+    CreateVaultGrantInput & ServerMcpAuthorityInput & PublicMutationAuthorityInput
+  >;
   'supply-repair': { readonly excludedWorkspaceIds?: readonly string[] };
-  'grant-revoke': RevokeVaultGrantInput & ServerMcpAuthorityInput & PublicMutationAuthorityInput;
+  'grant-revoke': PlainVaultClock<
+    RevokeVaultGrantInput & ServerMcpAuthorityInput & PublicMutationAuthorityInput
+  >;
   'grant-narrow': {
     readonly grantId: string;
     readonly replacementGrantId: string;
     readonly constraints: NarrowVaultGrantConstraints;
-    readonly now?: () => string;
+    readonly now?: string;
   };
-  'use-create': CreateVaultUseRecordInput;
-  'plan-create': CreateVaultInjectionPlanInput;
-  'receipt-create': CreateVaultInjectionReceiptInput & {
-    readonly expectedVersion?: number;
-    readonly expectedWriterGeneration?: number;
-    readonly workerAuthority?: {
-      readonly materialVersion?: number;
-      readonly consumer: import('../runtime/worker-credential-authority.js').WorkerCredentialConsumer;
-      readonly declarations: readonly import('@openkit/config-schema').AgentEnvironmentCredentialDeclaration[];
-    };
-  };
+  'use-create': PlainVaultClock<CreateVaultUseRecordInput>;
+  'plan-create': PlainVaultClock<CreateVaultInjectionPlanInput>;
+  'receipt-create': PlainVaultClock<
+    CreateVaultInjectionReceiptInput & {
+      readonly expectedVersion?: number;
+      readonly expectedWriterGeneration?: number;
+      readonly workerAuthority?: {
+        readonly materialVersion?: number;
+        readonly consumer: import('../runtime/worker-credential-authority.js').WorkerCredentialConsumer;
+        readonly declarations: readonly import('@openkit/config-schema').AgentEnvironmentCredentialDeclaration[];
+      };
+    }
+  >;
 }
 
 /** Original metadata validation errors only; no SQLite diagnostics or material may enter a domain reply. */

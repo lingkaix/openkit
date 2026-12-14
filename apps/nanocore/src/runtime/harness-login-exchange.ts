@@ -111,7 +111,7 @@ export function createHarnessLoginExchange(input: {
           receiptId: command.receiptId,
           materialGeneration: command.materialGeneration,
           accountId,
-          now: () => observedAt,
+          now: observedAt,
           observations: {
             ...command.observation,
             observedAt,
