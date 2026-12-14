@@ -339,7 +339,12 @@ fn receipt_key(id: &str) -> ReceiptKey {
     ReceiptKey::Create {
         request_id: format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(id.as_bytes())),
         attempt_id: format!("attempt-{id}"),
-        sandbox_id: id.into(),
+        // The real receipt writer requires a canonical incarnation for each fixture.
+        sandbox_id: match id {
+            "a" => "sbxi_00000000-0000-7000-8000-000000000001",
+            "seed" => "sbxi_00000000-0000-7000-8000-000000000002",
+            _ => panic!("unknown receipt fixture"),
+        }.into(),
         storage_ref: format!("storage-{id}"),
         attachment_generation: 1,
     }

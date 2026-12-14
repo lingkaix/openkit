@@ -55,15 +55,6 @@ fn t22(kernel: &mut Scenario) -> Dispatch {
     actions.remove(0)
 }
 
-fn sibling(name: &str) -> HostDesiredObject {
-    HostDesiredObject {
-        id: name.into(),
-        kind: HostObjectKind::Image,
-        want: Run,
-        spec: json!({"operation":"acquire", "imageReference":format!("ghcr.io/openkit/worker@sha256:{}", "c".repeat(64))}),
-    }
-}
-
 #[tokio::test]
 async fn oq_01_read_only_inspection_with_unproved_attachment_has_no_residue() {
     // Same stored attachment, with and without its live admission. A valid

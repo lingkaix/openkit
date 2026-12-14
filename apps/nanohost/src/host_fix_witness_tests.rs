@@ -312,6 +312,7 @@ fn settled_stop_is_read_before_aggregate_scheduling() {
         busy.reached(1).await;
         assert_eq!(s.attempt_runtime.active_attempt_count(), 4);
         let now = s.clock.now();
+        s.drain_receipt_index_updates();
         let actions = fixtures::desired(&mut s, release::sandbox(ID, HostObjectWant::Absent), now);
         assert!(s.apply_control_actions(actions, None, None).is_ok());
         let proof = timeout(Duration::from_secs(1), async {
@@ -600,7 +601,7 @@ async fn docker_first_forward_distinguishes_connection_failure_from_lost_result(
 mod provider {
     use super::*;
     use crate::exec_core::FileStage;
-    use crate::workers::{self, TransferImportFetcher};
+    use crate::workers::TransferImportFetcher;
     use crate::session::RawImportEntry;
 
     use std::io::Write;

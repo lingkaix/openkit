@@ -8,7 +8,6 @@ use crate::contract::{
 };
 use crate::release_recut_tests::{sandbox, transfer};
 use serde_json::{Value, json};
-use std::time::Duration;
 const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
 const ORIGINAL: &str = EpochCoordinator::COLLECTION_FIXTURE_ID;
 const OTHER: &str = "sbxi_00000000-0000-7000-8000-000000000002";
@@ -506,8 +505,6 @@ mod effects {
     #[cfg(target_os = "linux")]
     const STOP_AT: u64 = 100;
     const DEADLINE: u64 = STOP_AT + 120_000;
-    const JOIN_WINDOW: Duration =
-        Duration::from_millis(crate::contract::CANCEL_JOIN_GRACE_MS);
     const GRACE: u64 = DEADLINE + 15_000;
 
     fn health_lost(exec: u64) -> KernelEvent {

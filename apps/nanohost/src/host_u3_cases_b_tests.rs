@@ -223,7 +223,7 @@ fn intent() -> Value {
     })
 }
 
-fn config_response() -> Bytes {
+fn config_response(attached: bool) -> Bytes {
     let base = crate::contract::prepare_static_binding(&intent())
         .unwrap()
         .base_policy;
@@ -237,18 +237,63 @@ fn config_response() -> Bytes {
         paths.extend(field(0x1a, path.as_bytes()));
     }
     let process = [field(0x0a, b"sandbox"), field(0x12, b"sandbox")].concat();
-    let policy = [
+    let mut policy = [
         vec![8, 1],
         field(0x12, &paths),
         field(0x1a, &field(0x0a, b"best_effort")),
         field(0x22, &process),
     ]
     .concat();
-    grpc_frame([field(0x0a, &policy), vec![0x30, 1]].concat())
+    if attached {
+        // The fixture declares one HTTPS endpoint and one binary in intent().
+        let binding =
+            crate::contract::prepare_static_binding(&intent()).unwrap();
+        let name = format!("_provider_{}", binding.provider_name.replace('-', "_"));
+        let ep = &binding.profile.endpoints[0];
+        assert_eq!(ep.port, 443);
+        assert!(ep.rules.is_empty());
+        let endpoint = [
+            field(0x0a, ep.host.as_bytes()),
+            vec![0x10, 0xbb, 0x03],
+            field(0x1a, ep.protocol.as_bytes()),
+            vec![0x28, ep.enforcement as u8, 0x30, ep.access as u8],
+        ]
+        .concat();
+        let binary = field(0x0a, binding.profile.binaries[0].path.as_bytes());
+        let rule = [
+            field(0x0a, name.as_bytes()),
+            field(0x12, &endpoint),
+            field(0x1a, &binary),
+        ]
+        .concat();
+        policy.extend(field(
+            0x2a,
+            &[field(0x0a, name.as_bytes()), field(0x12, &rule)].concat(),
+        ));
+    }
+    grpc_frame(
+        [
+            field(0x0a, &policy),
+            vec![0x30, 1, 0x40, u8::from(attached)],
+        ]
+        .concat(),
+    )
 }
 
-// A real gRPC connection. Keep GetSandbox pending for the timing check,
-// otherwise end the last call without confirming the provider change.
+// The create and inventory responses carry only the fixture identity and type.
+fn provider_response() -> Bytes {
+    let binding = crate::contract::prepare_static_binding(&intent()).unwrap();
+    let metadata = field(0x12, binding.provider_name.as_bytes());
+    let provider = [
+        field(0x0a, &metadata),
+        field(0x12, binding.profile.id.as_bytes()),
+    ]
+    .concat();
+    grpc_frame(field(0x0a, &provider))
+}
+
+// A real gRPC connection. The peer can hold GetSandbox, return an unconfirmed
+// write, or complete the full provider activation and inventory exchange.
 pub(super) async fn gateway(host: &mut EpochCoordinator, hold: bool) -> UnboundedReceiver<String> {
     gateway_mode(host, hold, false).await
 }
@@ -277,6 +322,7 @@ async fn gateway_mode(
     tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut conn = h2::server::handshake(socket).await.unwrap();
+        let mut attached = false;
         while let Some(Ok((request, mut reply))) = conn.accept().await {
             let uri = request.uri().clone();
             let method = uri.path().rsplit('/').next().unwrap();
@@ -305,7 +351,7 @@ async fn gateway_mode(
                     if method == "ImportProviderProfiles" {
                         grpc_frame([field(0x12, first_field(item)), vec![0x18, 1]].concat())
                     } else {
-                        grpc_frame(field(0x0a, item))
+                        provider_response()
                     }
                 }
                 "GetSandbox" => ready_response(),
@@ -313,7 +359,18 @@ async fn gateway_mode(
                     let version = crate::contract::version().unwrap();
                     grpc_frame([vec![8, 1, 18, version.len() as u8], version.into_bytes()].concat())
                 }
-                "GetSandboxConfig" => config_response(),
+                "GetSandboxConfig" => config_response(attached),
+                "AttachSandboxProvider" if confirm => {
+                    attached = true;
+                    grpc_frame(Vec::new())
+                }
+                "ListSandboxProviders" if attached => provider_response(),
+                "ExecSandboxInteractive" if attached => {
+                    let marker = b"openshell:resolve:env:v1_GITHUB_TOKEN\n";
+                    let stdout = grpc_frame(field(0x0a, &field(0x0a, marker)));
+                    let exit = grpc_frame(field(0x1a, &[]));
+                    Bytes::from([stdout, exit].concat())
+                }
                 "ListSandboxProviders" => grpc_frame(Vec::new()),
                 _ => {
                     reply
@@ -801,7 +858,8 @@ async fn stop_metadata_has_release_capacity() {
         return;
     }
     let dir = root("metadata-capacity");
-    let (_host, mut s, _peer, _gate) = crate::host_u3_cases_a_tests::metadata_session(&dir.0).await;
+    let (_host, mut s, _peer, _gate) =
+        crate::host_u3_cases_a_tests::metadata_session(&dir.0, None).await;
     let mut holders = Vec::new();
     for _ in 0..6 {
         let (started, wait) = tokio::sync::oneshot::channel();

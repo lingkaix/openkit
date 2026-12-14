@@ -2206,7 +2206,32 @@ fn rejected_create_replays_the_settled_stop_without_physical_io() {
             );
             assert!(first_docker_reads > 0);
             let mut reconnected = session_with_store(&coordinator, runtime.shared_receipts.clone());
-            let replay = exact_stop(&mut reconnected, &object).await;
+            // A settled Stop can complete directly from the driver index, without a grant.
+            let id = object["id"].as_str().unwrap().to_owned();
+            let (prior, _) = admit(&mut reconnected, HostDesiredObject {
+                id: id.clone(), kind: HostObjectKind::Sandbox,
+                want: HostObjectWant::Run, spec: object["spec"].clone(),
+            });
+            reconnected.control.step(ControlEvent::AttemptExited(
+                crate::exec_core::AttemptExitNotice::for_unit_test(
+                    prior.key, ExecutorOutcome::Failed {
+                        cause: "prior create".into(), residue: FailureResidue::Present, detail: None,
+                    }, AttemptReturns::default(), AttemptResidue::Present, None,
+                ),
+            ), reconnected.clock.now());
+            let now = reconnected.clock.now();
+            reconnected.drain_receipt_index_updates();
+            let actions = desired(&mut reconnected, HostDesiredObject {
+                id: id.clone(), kind: HostObjectKind::Sandbox,
+                want: HostObjectWant::Absent, spec: object["spec"].clone(),
+            }, now);
+            reconnected.apply_control_actions(actions, None, None).unwrap();
+            let inventory = reconnected.control.snapshot_inventory(reconnected.clock.now_ms()).unwrap();
+            let replay = inventory.objects.into_iter().find_map(|status| match status {
+                crate::contract::HostObjectStatus::Absent { id: observed, proof, .. }
+                    if observed == id => Some(serde_json::to_value(proof).unwrap()),
+                _ => None,
+            }).expect("settled Stop must replay without physical work");
             assert_eq!(first, replay);
             assert_eq!(replay["kind"], "exact_stop");
             assert_eq!(replay["sandboxId"], SANDBOX);
