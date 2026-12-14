@@ -163,6 +163,15 @@ function moduleFiles(sources, units) {
         if (groupOf(file) !== 'root' && m[3] !== 'test_points') units.set(target, file);
       } else edges.push(target);
     }
+    // A literal include inherits the reachability of the file that contains it.
+    // A second edge from live code still makes the included file production code.
+    for (const m of masked.matchAll(/\binclude\s*!\s*\(/g)) {
+      const end = closing(masked, m.index + m[0].length - 1);
+      const path = source.slice(m.index, end).match(/"([^"]+\.rs)"/)?.[1];
+      if (!path) continue;
+      const target = posix.join(posix.dirname(file), path);
+      if (sources.has(target)) edges.push(target);
+    }
     children.set(file, edges);
   }
   for (const file of ['main.rs', 'lib.rs']) if (sources.has(file)) live.add(file);

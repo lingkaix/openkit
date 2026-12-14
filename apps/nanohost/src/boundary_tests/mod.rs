@@ -62,3 +62,4 @@ pub(crate) mod host_u3_cases_b_tests;
 mod u3_slot_port_tests;
 mod u3_collect_port_tests;
 mod u3_telemetry_port_tests;
+mod epoch_scenario_tests;
