@@ -262,6 +262,12 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     this.reattachFailedHosts.add(hostIndex);
   }
 
+  /** Lifts live-worker isolation once all withheld/late ACKs on `hostIndex` have arrived and settled cleanly (D1-W8). */
+  clearLiveHostIsolationOnLateAck(hostIndex: number): void {
+    if (this.reattachFailedHosts.has(hostIndex)) return;
+    this.isolatedHosts.delete(hostIndex);
+  }
+
   async readbackByOriginalKey(input: {
     readonly databaseKey: string;
     readonly originalKey: CoreWriteOriginalKey;
@@ -402,6 +408,7 @@ export interface C1WorkerTestSeamDispatch {
   readonly sendPauseArm?: (
     armId: string,
     cutpoint: WorkerPauseCutpoint,
+    gateBuffer: SharedArrayBuffer,
     target?: WorkerSeamTarget
   ) => void;
   readonly sendPauseRelease?: (armId: string) => void;
@@ -428,6 +435,7 @@ interface ArmedReattachFault {
 export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
   private readonly ackListeners = new Set<(ack: CommandFinalAck) => void>();
   private readonly pauseWaiters = new Map<string, PromiseWithResolvers<WorkerPauseObservation>>();
+  private readonly pauseGates = new Map<string, Int32Array<SharedArrayBuffer>>();
   private readonly killWaiters = new Map<string, PromiseWithResolvers<PostCommitKillObservation>>();
   private readonly dropReplyWaiters = new Map<
     string,
@@ -520,21 +528,34 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
     }
     const armId = `pause-${++this.armCounter}`;
     const deferred = Promise.withResolvers<WorkerPauseObservation>();
+    const gateBuffer = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT);
+    const gateView = new Int32Array(gateBuffer);
+    Atomics.store(gateView, 0, 0);
     this.pauseWaiters.set(armId, deferred);
-    this.workerDispatch.sendPauseArm(armId, cutpoint, target);
+    this.pauseGates.set(armId, gateView);
+    this.workerDispatch.sendPauseArm(armId, cutpoint, gateBuffer, target);
     let closed = false;
+    const wakeGate = () => {
+      const view = this.pauseGates.get(armId);
+      if (!view) return;
+      this.pauseGates.delete(armId);
+      Atomics.store(view, 0, 1);
+      Atomics.notify(view, 0);
+    };
     return {
       reached: deferred.promise,
       release: () => {
         if (closed) return;
         closed = true;
         this.pauseWaiters.delete(armId);
+        wakeGate();
         this.workerDispatch.sendPauseRelease?.(armId);
       },
       disarm: () => {
         if (closed) return;
         closed = true;
         this.pauseWaiters.delete(armId);
+        wakeGate();
         this.workerDispatch.sendPauseDisarm?.(armId);
       },
     };
@@ -662,8 +683,13 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
     return this.reconciler.readbackByOriginalKey(request);
   }
 
-  /** Releases all active external SQLite locks and resets test-seam state during client shutdown. */
+  /** Releases all active external SQLite locks, wakes any paused worker gates, and resets test-seam state during client shutdown. */
   dispose(): void {
+    for (const view of this.pauseGates.values()) {
+      Atomics.store(view, 0, 1);
+      Atomics.notify(view, 0);
+    }
+    this.pauseGates.clear();
     for (const lock of [...this.activeSqliteLocks]) lock.release();
     this.ackListeners.clear();
     this.pauseWaiters.clear();

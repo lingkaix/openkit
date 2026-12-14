@@ -298,6 +298,7 @@ import type {
   WorkerBarrierReply,
 } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
+import type { CoreWriteClassifiedOutcome } from './core-write-outcomes.js';
 import {
   type AdmittedNanoHostOwnerV2,
   type BindAdmittedNanoHostOwnerV2Input,
@@ -360,12 +361,17 @@ import {
   type ControlWorkerReply,
   type ControlWorkerRequest,
   ControlWorkspaceQueueInputWireSchema,
+  type CoreWriteOriginalSlotWireMessage,
+  type CoreWriteTestSeamControlMessage,
+  type CoreWriteTestSeamEventMessage,
   controlMaterialTransferSize,
   controlWorkerInputBytes,
   controlWorkObservationTransferSize,
   hashNanoHostRecoveryObservation,
   isControlWorkerReply,
   isControlWorkerRequest,
+  isCoreWriteOriginalSlotWireMessage,
+  isCoreWriteWireReplyEnvelope,
   type NanoHostCaptureGateInput,
   type NanoHostFinalGuard,
   type NanoHostLocalBackendSessionInput,
@@ -751,6 +757,8 @@ interface WriterHost {
     { readonly exited: ReturnType<typeof Promise.withResolvers<void>>; terminated: boolean }
   >;
   terminated: boolean;
+  /** In-flight automatic post-exit host reattach + opening restore promise, if active (W8). */
+  reattachPromise?: Promise<boolean> | undefined;
 }
 
 /** The existing transport gets a fresh capability only when its admitted opening resumes. */
@@ -1200,6 +1208,8 @@ export interface CoreWriteCallOptions {
   readonly decisionCell?: DecisionCellRef | undefined;
   readonly stagePlan?: MultiStageDecisionPlan | null | undefined;
   readonly frozenCommand?: FrozenCoreWriteCommand | undefined;
+  /** Internal flag allowing host-reopen during automatic post-exit reattach while host stays isolated to callers. */
+  readonly internalReattachOpen?: boolean | undefined;
 }
 
 /** One finite in-flight message, not persisted work or an execution attempt. */
@@ -1249,6 +1259,7 @@ interface Pending {
   deadlineTimer?: ReturnType<typeof setTimeout> | undefined;
   /** True when caller settled early on revoke/deadline while physical slot remains held until ACK or real worker exit. */
   callerSettledEarly?: boolean | undefined;
+  readonly internalReattachOpen?: boolean | undefined;
   readonly resolve: (reply: Success) => void;
   readonly reject: (
     error: ControlStoreWorkerError | PendingRequestCommandError | OperationError
@@ -1558,6 +1569,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   private readonly openings = new Map<string, Opening>();
   readonly #nanoHostJournalReceivers = new WeakMap<Opening, NanoHostJournalReceiverBinding>();
   readonly #nanoHostResultPorts = new WeakMap<WriterHost, MessagePort>();
+  private readonly armedWorkerSeamMessages = new Map<string, CoreWriteTestSeamControlMessage>();
   private nextId = 0;
   private readonly backing = new Map<string | undefined, DatabaseBacking>();
   private stopping = false;
@@ -1602,7 +1614,81 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       },
       hostIndexForDatabase: (databaseKey) => this.openings.get(databaseKey)?.host.index,
     });
-    this.testSeamsController = new CoreWriteC1TestSeamController(this.reconciler);
+    this.testSeamsController = new CoreWriteC1TestSeamController(this.reconciler, {
+      sendPauseArm: (handleId, cutpoint, gateBuffer, target) => {
+        const message: CoreWriteTestSeamControlMessage = {
+          kind: 'core-write-test-seam',
+          protocolVersion: CONTROL_WORKER_VERSION,
+          action: 'arm-pause',
+          handleId,
+          cutpoint,
+          ...(target ? { target } : {}),
+          gateBuffer,
+        };
+        this.armedWorkerSeamMessages.set(handleId, message);
+        this.broadcastTestSeamControl(message);
+      },
+      sendPauseRelease: (handleId) => {
+        this.armedWorkerSeamMessages.delete(handleId);
+      },
+      sendPauseDisarm: (handleId) => {
+        this.armedWorkerSeamMessages.delete(handleId);
+        this.broadcastTestSeamControl({
+          kind: 'core-write-test-seam',
+          protocolVersion: CONTROL_WORKER_VERSION,
+          action: 'disarm-pause',
+          handleId,
+        });
+      },
+      sendKillArm: (handleId, target) => {
+        const message: CoreWriteTestSeamControlMessage = {
+          kind: 'core-write-test-seam',
+          protocolVersion: CONTROL_WORKER_VERSION,
+          action: 'arm-kill-after-commit',
+          handleId,
+          target,
+        };
+        this.armedWorkerSeamMessages.set(handleId, message);
+        this.broadcastTestSeamControl(message);
+      },
+      sendKillDisarm: (handleId) => {
+        this.armedWorkerSeamMessages.delete(handleId);
+        this.broadcastTestSeamControl({
+          kind: 'core-write-test-seam',
+          protocolVersion: CONTROL_WORKER_VERSION,
+          action: 'disarm-kill-after-commit',
+          handleId,
+        });
+      },
+      sendDropReplyArm: (handleId, target) => {
+        const message: CoreWriteTestSeamControlMessage = {
+          kind: 'core-write-test-seam',
+          protocolVersion: CONTROL_WORKER_VERSION,
+          action: 'arm-drop-reply',
+          handleId,
+          target,
+        };
+        this.armedWorkerSeamMessages.set(handleId, message);
+        this.broadcastTestSeamControl(message);
+      },
+      sendDropReplyDeliver: (handleId) => {
+        this.broadcastTestSeamControl({
+          kind: 'core-write-test-seam',
+          protocolVersion: CONTROL_WORKER_VERSION,
+          action: 'deliver-late-reply',
+          handleId,
+        });
+      },
+      sendDropReplyDisarm: (handleId) => {
+        this.armedWorkerSeamMessages.delete(handleId);
+        this.broadcastTestSeamControl({
+          kind: 'core-write-test-seam',
+          protocolVersion: CONTROL_WORKER_VERSION,
+          action: 'disarm-drop-reply',
+          handleId,
+        });
+      },
+    });
     this.unbindTestSeams = bindCoreWriteTestSeams(this.testSeamsController);
     this.reader = {
       readSnapshot: <QueryName extends CoreWriteReadQueryName>(
@@ -1705,6 +1791,92 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   /** Synchronously revokes every undecided command registered under `connectionId` (A1, D1-W5, D1-W7). */
   public revokeConnectionCommands(connectionId: string): number {
     return this.connectionRegistry.revoke(connectionId);
+  }
+
+  /** Broadcasts a private v101 worker test-seam control frame to every live non-failed host worker. */
+  private broadcastTestSeamControl(message: CoreWriteTestSeamControlMessage): void {
+    for (const host of this.hosts) {
+      if (!host.worker || host.failed || host.terminated) continue;
+      try {
+        this.postToWorkerHost(host, 'ordinary', message);
+      } catch {
+        // Worker exited concurrently; ignore test-seam broadcast failure.
+      }
+    }
+  }
+
+  /**
+   * Reattaches an isolated worker host strictly AFTER observing its real `'exit'` event (W8, D1-W8),
+   * reopening all previously acknowledged openings on the replacement worker before lifting isolation.
+   * If `armFailNextReattach` is armed (or reopen fails), marks `reattach-failed` for Boot recovery (F200).
+   */
+  private reattachHostAndReopen(
+    host: WriterHost,
+    failedIncarnation: string,
+    openingsOnHost: readonly [string, Opening][]
+  ): Promise<boolean> {
+    if (host.reattachPromise) return host.reattachPromise;
+    const primaryDatabaseKey =
+      openingsOnHost.find(([key]) => key.startsWith('core:'))?.[0] ?? openingsOnHost[0]?.[0] ?? '';
+    let task!: Promise<boolean>;
+    task = (async (): Promise<boolean> => {
+      try {
+        await this.reconciler.awaitWorkerExit(failedIncarnation);
+        if (this.stopping || this.closed) return false;
+        const injectedFailure = this.testSeamsController.consumeReattachFailure({
+          hostIndex: host.index,
+          failedHostIncarnation: failedIncarnation,
+          databaseKey: primaryDatabaseKey,
+        });
+        if (injectedFailure !== null) {
+          this.reconciler.markHostReattachFailed(host.index);
+          return false;
+        }
+        host.incarnationSeq += 1;
+        const nextIncarnation = `host-${host.index}#${host.incarnationSeq}`;
+        const nextExited = Promise.withResolvers<void>();
+        host.incarnation = nextIncarnation;
+        host.failed = false;
+        host.worker = undefined;
+        host.terminated = false;
+        host.exited = nextExited;
+        host.exitedByIncarnation.set(nextIncarnation, { exited: nextExited, terminated: false });
+        this.startWorker(host);
+        for (const [, opening] of openingsOnHost) {
+          if (this.stopping || this.closed || host.failed) {
+            this.reconciler.markHostReattachFailed(host.index);
+            return false;
+          }
+          const reply = await this.request(
+            {
+              ...opening.command,
+              create: false,
+              operation: 'open',
+            },
+            undefined,
+            host,
+            undefined,
+            [],
+            undefined,
+            undefined,
+            undefined,
+            { internalReattachOpen: true }
+          );
+          opening.identity = readPhysicalDatabaseIdentity(opening.path).identity;
+          opening.openingRequestId = reply.id;
+        }
+        this.reconciler.markHostReattached(host.index, failedIncarnation);
+        return true;
+      } catch {
+        this.fail(host);
+        this.reconciler.markHostReattachFailed(host.index);
+        return false;
+      } finally {
+        if (host.reattachPromise === task) host.reattachPromise = undefined;
+      }
+    })();
+    host.reattachPromise = task;
+    return task;
   }
 
   /**
@@ -3092,12 +3264,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       resultChannel.port1.unref();
       this.#nanoHostResultPorts.set(host, resultChannel.port1);
     }
-    const resultOptions = resultChannel
-      ? {
-          workerData: { nanoHostResultPort: resultChannel.port2 },
-          transferList: [resultChannel.port2],
-        }
-      : {};
+    const resultOptions = {
+      workerData: {
+        hostIndex: host.index,
+        hostIncarnation: host.incarnation,
+        ...(resultChannel ? { nanoHostResultPort: resultChannel.port2 } : {}),
+      },
+      ...(resultChannel ? { transferList: [resultChannel.port2] } : {}),
+    };
     if (import.meta.url.endsWith('.ts') && process.env.VITEST === 'true') {
       // Vitest global setup compiles this same entry once in its owned private directory; missing setup fails closed.
       host.worker = new Worker(
@@ -3142,8 +3316,23 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         tracker.terminated = true;
         tracker.exited.resolve();
       }
+      if (!this.stopping && !this.closed) {
+        const openingsOnHost = [...this.openings.entries()].filter(
+          ([, opening]) => opening.host === host && opening.acknowledged && !opening.retirement
+        );
+        if (openingsOnHost.length > 0) {
+          void this.reattachHostAndReopen(host, hostIncarnation, openingsOnHost);
+        }
+      }
     });
     host.worker.unref();
+    for (const seamMessage of this.armedWorkerSeamMessages.values()) {
+      try {
+        this.postToWorkerHost(host, 'ordinary', seamMessage);
+      } catch {
+        // Ignore if worker exited immediately.
+      }
+    }
     return host.worker;
   }
 
@@ -4400,7 +4589,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           (this.stopping && !owedClose?.()) ||
           opening.host.failed ||
           this.openings.get(database) !== opening ||
-          opening.openingRequestId !== openingRequestId
+          opening.openingRequestId === undefined
         )
           throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
         this.assertScopeProducerAdmission(database);
@@ -4531,10 +4720,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           throw new ControlStoreWorkerError('precondition', 'not-committed');
         }
         try {
+          const currentOpeningRequestId = opening.openingRequestId ?? openingRequestId;
           const reply = (await this.request({
             operation: 'nanohost-owner',
             database,
-            openingRequestId,
+            openingRequestId: currentOpeningRequestId,
             mutation,
           })) as Extract<Success, { operation: 'nanohost-owner' }>;
           return reply.result as Extract<NanoHostOwnerMutationResult, { kind: Kind }>;
@@ -10471,6 +10661,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const opening = this.openings.get(database);
       if (!opening?.command.dataRoot || opening.command.productOwner?.kind !== 'server')
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      if (opening.host.reattachPromise) {
+        await opening.host.reattachPromise;
+      }
       let workspaceId: string | undefined;
       if (input.kind === 'containment-intent') workspaceId = input.lineage.workspaceId;
       else if (input.kind === 'idle-intent') workspaceId = input.package.workspaceId;
@@ -12262,6 +12455,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           for (const reservation of host.capacity) reservation.release();
           host.capacity.clear();
         }
+        this.armedWorkerSeamMessages.clear();
         this.testSeamsController.dispose();
         this.unbindTestSeams();
         this.connectionRegistry.clear();
@@ -12385,7 +12579,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           ))
           ? opening.promise
           : undefined;
-      if (!host || host.failed || this.reconciler.isHostIsolated(host.index))
+      if (
+        !host ||
+        host.failed ||
+        (!callOptions?.internalReattachOpen && this.reconciler.isHostIsolated(host.index))
+      )
         return Promise.reject(
           new ControlStoreWorkerError(host ? 'unavailable' : 'not-open', 'not-committed')
         );
@@ -12680,6 +12878,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           deadline,
           originalKey,
           ...(callOptions?.frozenCommand ? { frozenCommand: callOptions.frozenCommand } : {}),
+          ...(callOptions?.internalReattachOpen ? { internalReattachOpen: true } : {}),
           resolve,
           reject,
         };
@@ -12929,7 +13128,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       );
       return;
     }
-    if (this.reconciler.isHostIsolated(entry.host.index)) {
+    if (!entry.internalReattachOpen && this.reconciler.isHostIsolated(entry.host.index)) {
       this.complete(
         entry.request.id,
         undefined,
@@ -12958,10 +13157,40 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const transferList =
         'content' in request && request.content !== undefined ? [request.content] : [];
       const portKind: CoreWritePortKind = isNanoHostResult ? 'nanohost-result' : 'ordinary';
-      const innerCommand: ControlWorkerCommand =
-        'content' in entry.command && entry.command.content !== undefined
-          ? ({ ...entry.command, content: new ArrayBuffer(0) } as ControlWorkerCommand)
-          : entry.command;
+      const {
+        version: _v,
+        id: _id,
+        ...innerCommandWithoutHeader
+      } = request as ControlWorkerRequest & {
+        version: number;
+        id: number;
+      };
+      const innerCommand = innerCommandWithoutHeader as ControlWorkerCommand;
+      let predecessorCommandId: number | undefined;
+      if (portKind === 'nanohost-result' && 'database' in request) {
+        for (const [otherId, otherEntry] of this.pending) {
+          if (
+            otherId === request.id ||
+            otherEntry.host !== entry.host ||
+            !otherEntry.posted ||
+            !('database' in otherEntry.command) ||
+            otherEntry.command.database !== request.database
+          )
+            continue;
+          const otherIsNanoHostResult =
+            otherEntry.command.operation === 'core-journal' &&
+            (otherEntry.command.input.kind === 'idle-delete-result' ||
+              otherEntry.command.input.kind === 'idle-delete-scope' ||
+              otherEntry.command.input.kind === 'retirement-inspection-result' ||
+              otherEntry.command.input.kind === 'retirement-inspection-scope' ||
+              otherEntry.command.input.kind === 'retirement-inspection-intent');
+          if (!otherIsNanoHostResult) {
+            if (predecessorCommandId === undefined || otherId > predecessorCommandId) {
+              predecessorCommandId = otherId;
+            }
+          }
+        }
+      }
       const envelope: CoreWriteWireCommandEnvelope = {
         kind: 'core-write-command',
         protocolVersion: CONTROL_WORKER_VERSION,
@@ -12973,6 +13202,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           causalLaneKey:
             'database' in entry.command ? entry.command.database : `host:${entry.host.index}`,
           barrierEpoch: entry.host.barrierEpoch,
+          ...(predecessorCommandId !== undefined ? { predecessorCommandId } : {}),
         },
         originalKey: entry.originalKey,
         inputDigest: entry.frozenCommand?.inputDigest ?? commandInputHash(innerCommand),
@@ -12982,12 +13212,19 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         stagePlan: entry.stagePlan,
         command: innerCommand,
       };
+      // CORE-WRITE-DELETE-AT-MERGE: unmerged C3 callers without options/expectedTenure route via C2a's legacy path until C3 migrates.
+      const isLegacyUnmigratedC3HostAuthority =
+        !entry.frozenCommand &&
+        request.operation === 'core-journal' &&
+        (request.input.kind === 'host-desired-objects' || request.input.kind === 'idle-intent');
       const wireMessage: ControlWorkerRequest | CoreWriteWireCommandEnvelope =
-        request.operation === 'shutdown' || request.operation === 'shutdown-readers'
+        request.operation === 'shutdown' ||
+        request.operation === 'shutdown-readers' ||
+        isLegacyUnmigratedC3HostAuthority
           ? request
           : ({
-              // CORE-WRITE-DELETE-AT-MERGE: flattened legacy ControlWorkerRequest fields kept until C2a unwraps `envelope.command`.
-              ...request,
+              // CORE-WRITE-DELETE-AT-MERGE: keep top-level `database` for existing postMessage observers while `command` carries the sole content ArrayBuffer.
+              ...('database' in request ? { database: request.database } : {}),
               ...envelope,
             } as CoreWriteWireCommandEnvelope);
       this.postToWorkerHost(entry.host, portKind, wireMessage, transferList);
@@ -13098,7 +13335,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   }
 
   /** Reserves the exact post-predecessor copy before the owner publishes any of it. */
-  private async receivePhysicalForecast(value: unknown, host: WriterHost): Promise<void> {
+  private async receivePhysicalForecast(
+    value: unknown,
+    host: WriterHost,
+    v101OriginalSlot = false
+  ): Promise<void> {
     const parsed = ControlPhysicalForecastSchema.safeParse(value);
     if (!parsed.success) {
       this.fail(host);
@@ -13206,34 +13447,92 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             : 'unavailable';
     }
     try {
-      this.postToWorkerHost(
-        host,
-        'ordinary',
-        ControlPhysicalForecastDecisionSchema.parse({
-          version: CONTROL_WORKER_VERSION,
-          id: forecast.id,
-          database: forecast.database,
-          operation: 'physical-forecast',
-          decision,
-        })
-      );
+      if (v101OriginalSlot) {
+        const slotReply: CoreWriteOriginalSlotWireMessage = {
+          kind: 'core-write-original-slot',
+          protocolVersion: CONTROL_WORKER_VERSION,
+          hostIncarnation: host.incarnation,
+          message: {
+            slotKind: 'forecast-decision',
+            id: forecast.id,
+            database: forecast.database,
+            decision,
+          },
+        };
+        this.postToWorkerHost(host, 'ordinary', slotReply);
+      } else {
+        this.postToWorkerHost(
+          host,
+          'ordinary',
+          ControlPhysicalForecastDecisionSchema.parse({
+            version: CONTROL_WORKER_VERSION,
+            id: forecast.id,
+            database: forecast.database,
+            operation: 'physical-forecast',
+            decision,
+          })
+        );
+      }
     } catch {
       this.fail(host);
     }
   }
 
   /** Rejects unknown/miscorrelated wire meanings without falsely reporting rollback. */
-  private receive(value: unknown, host: WriterHost): void {
+  private receive(rawValue: unknown, host: WriterHost): void {
     if (
-      value !== null &&
-      typeof value === 'object' &&
-      'status' in value &&
-      value.status === 'physical-forecast'
+      rawValue !== null &&
+      typeof rawValue === 'object' &&
+      'kind' in rawValue &&
+      (rawValue as { kind?: unknown }).kind === 'core-write-test-seam-event'
     ) {
-      void this.receivePhysicalForecast(value, host);
+      const seamEvent = rawValue as CoreWriteTestSeamEventMessage;
+      if (seamEvent.event === 'pause-reached') {
+        this.testSeamsController.notifyWorkerPaused(seamEvent.handleId, seamEvent.observation);
+      } else if (seamEvent.event === 'kill-fired') {
+        this.testSeamsController.notifyWorkerKilled(seamEvent.handleId, seamEvent.observation);
+      } else if (seamEvent.event === 'reply-dropped') {
+        this.testSeamsController.notifyReplyDropped(seamEvent.handleId, seamEvent.observation);
+      }
       return;
     }
-    if (!isControlWorkerReply(value)) {
+    if (isCoreWriteOriginalSlotWireMessage(rawValue)) {
+      if (rawValue.message.slotKind === 'forecast') {
+        void this.receivePhysicalForecast(
+          {
+            version: CONTROL_WORKER_VERSION,
+            id: rawValue.message.id,
+            database: rawValue.message.database,
+            status: 'physical-forecast',
+            files: rawValue.message.files,
+          },
+          host,
+          true
+        );
+      }
+      return;
+    }
+    if (
+      rawValue !== null &&
+      typeof rawValue === 'object' &&
+      'status' in rawValue &&
+      rawValue.status === 'physical-forecast'
+    ) {
+      void this.receivePhysicalForecast(rawValue, host, false);
+      return;
+    }
+    let value: ControlWorkerReply;
+    let wireAck: CommandFinalAck | undefined;
+    let wireOutcome: CoreWriteClassifiedOutcome | undefined;
+    let wireHostIncarnation: string | undefined;
+    if (isCoreWriteWireReplyEnvelope(rawValue)) {
+      value = rawValue.reply;
+      wireAck = rawValue.ack;
+      wireOutcome = rawValue.outcome;
+      wireHostIncarnation = rawValue.hostIncarnation;
+    } else if (isControlWorkerReply(rawValue)) {
+      value = rawValue;
+    } else {
       this.fail(host);
       return;
     }
@@ -13242,6 +13541,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       entry === undefined ||
       entry.host !== host ||
       !entry.posted ||
+      (wireHostIncarnation !== undefined && wireHostIncarnation !== entry.hostIncarnation) ||
       (value.status === 'ok' && value.operation !== entry.command.operation) ||
       (value.status === 'ok' &&
         value.operation === 'server-work-owner' &&
@@ -13263,7 +13563,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       return;
     }
     entry.productPublication?.receipt.resolve();
-    const ack: CommandFinalAck = {
+    const ack: CommandFinalAck = wireAck ?? {
       hostIncarnation: entry.hostIncarnation,
       commandId: value.id,
       operation: entry.command.operation,
@@ -13297,6 +13597,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         this.testSeamsController.emitAck(ack);
       }
       this.complete(value.id);
+      const stillHasEarlySettledOnHost = [...this.pending.values()].some(
+        (other) => other.host === host && other.callerSettledEarly
+      );
+      if (!stillHasEarlySettledOnHost && !host.failed) {
+        this.reconciler.clearLiveHostIsolationOnLateAck(host.index);
+      }
       return;
     }
     this.testSeamsController.emitAck(ack);
@@ -13335,9 +13641,16 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 value.domain.code,
                 value.domain.message,
                 value.domain.status,
-                { cause: new ControlStoreWorkerError(value.code, value.commit, value.domain) }
+                {
+                  cause: new ControlStoreWorkerError(
+                    value.code,
+                    value.commit,
+                    value.domain,
+                    wireOutcome
+                  ),
+                }
               )
-            : new ControlStoreWorkerError(value.code, value.commit, value.domain)
+            : new ControlStoreWorkerError(value.code, value.commit, value.domain, wireOutcome)
       );
     else this.complete(value.id, value);
   }

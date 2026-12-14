@@ -90,17 +90,11 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
       }
     }
 
-    // C2-owned worker seams fail fast with typed CoreWriteTestSeamNotBoundError(ownerLane='C2') before C2 merges.
-    expect(() => seams.pauseWorkerAt('before-deciding-cas')).toThrowError(
-      CoreWriteTestSeamNotBoundError
-    );
-    try {
-      seams.pauseWorkerAt('before-deciding-cas');
-    } catch (error) {
-      expect(error).toBeInstanceOf(CoreWriteTestSeamNotBoundError);
-      expect((error as CoreWriteTestSeamNotBoundError).ownerLane).toBe('C2');
-      expect((error as CoreWriteTestSeamNotBoundError).seamName).toBe('pauseWorkerAt');
-    }
+    // C2a worker seams are bound live in INT1 and return a controllable handle that disarms cleanly.
+    const pauseHandle = seams.pauseWorkerAt('before-deciding-cas');
+    expect(typeof pauseHandle.release).toBe('function');
+    expect(typeof pauseHandle.disarm).toBe('function');
+    pauseHandle.disarm();
 
     // Real SQLite external lock seam blocks a competing writer and releases cleanly.
     const dir = makeTempDir('c1-lock-');
