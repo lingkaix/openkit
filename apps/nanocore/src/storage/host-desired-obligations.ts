@@ -1,10 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import {
-  canonicalJsonText,
-  isEntityId,
-  SandboxPhysicalStopResultSchema,
-  SandboxStoppedWriterObservationSchema,
-} from '@openkit/protocol';
+import { canonicalJsonText, isEntityId, SandboxPhysicalStopResultSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { HostSandboxObjectSpecSchema } from '@openkit/worker-protocol';
 import { and, eq } from 'drizzle-orm';
@@ -50,6 +45,7 @@ import {
 import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
 import {
   applyNanoHostDesiredObjectsMutation,
+  doesRetainedExactStopCoverSandboxRequest,
   type HostDesiredSyncObligationHooks,
   type HostDesiredSyncObserver,
   NanoHostDesiredObjectsRefusal,
@@ -193,6 +189,7 @@ export interface CoreHostJournalWriters {
     sqlite: CoreDb['sqlite'],
     workspaceId: string
   ) => { readonly state: string } | null | undefined;
+  readonly readAuthoritativeTargetEpoch?: (targetId: string) => string | null | undefined;
 }
 
 /** Settles one open retirement-inspection step and its linked consumption inside the Core tx. */
@@ -270,19 +267,60 @@ export function isImageDesiredObjectAlreadyObservable(db: CoreDb, ref: Execution
   );
 }
 
+/** Helper reading the Core `image.acquire` step and root from `settlementMeta.originalExecutionRef`. */
+function readImageAcquireStepFromMeta(
+  db: CoreDb,
+  meta: Record<string, unknown> | null
+): {
+  readonly root: ReturnType<typeof readExecutionJournalRoot>;
+  readonly step: ReturnType<typeof readExecutionJournalInvocation>;
+} | null {
+  if (!meta) return null;
+  const rawRef = meta.originalExecutionRef as
+    | { readonly executionId?: unknown; readonly stepId?: unknown }
+    | undefined;
+  if (
+    !rawRef ||
+    typeof rawRef.executionId !== 'string' ||
+    rawRef.executionId.length === 0 ||
+    typeof rawRef.stepId !== 'string' ||
+    rawRef.stepId.length === 0
+  ) {
+    return null;
+  }
+  if (!hasControlExecution(db, rawRef.executionId)) return null;
+  const execution = { owner: { kind: 'server' as const }, executionId: rawRef.executionId };
+  const root = readExecutionJournalRoot(db, execution);
+  const step = readExecutionJournalInvocation(db, { execution, stepId: rawRef.stepId });
+  return { root, step };
+}
+
 /** Withdraws an image desired object atomically when its Core intent is cancelled or abandoned. */
 export function withdrawCancelledImageDesiredObject(db: CoreDb, ref: ExecutionStepRef): void {
   const invocation = readExecutionJournalInvocation(db, ref);
   const targetId = invocation.control.target?.targetId;
   const requestId = invocation.carriage.requestId;
   if (!targetId || !requestId) return;
-  applyNanoHostDesiredObjectsMutation(db.sqlite, {
-    kind: 'advance-want',
-    targetId,
-    objectId: requestId,
-    want: 'absent',
-    observedAt: new Date().toISOString(),
-  });
+  applyNanoHostDesiredObjectsMutation(
+    db.sqlite,
+    {
+      kind: 'advance-want',
+      targetId,
+      objectId: requestId,
+      want: 'absent',
+      observedAt: new Date().toISOString(),
+    },
+    {
+      hasOpenIdleDeleteObligation: () => false,
+      prepareIdleDeleteSettlement: () => null,
+      hasOpenRetirementInspectionObligation: () => false,
+      prepareRetirementInspectionSettlement: () => null,
+      isCancelledImageAcquireStep(meta) {
+        const entry = readImageAcquireStepFromMeta(db, meta);
+        return Boolean(entry && entry.step.state === 'cancelled');
+      },
+    }
+  );
 }
 
 /** Creates synchronous in-transaction Core obligation re-read and receipt settlement hooks for `apply-sync`. */
@@ -678,6 +716,57 @@ export function createCoreHostObligationHooks(
     withdrawCoreSandboxAllocation({ createRequestId, observedAt }) {
       return withdrawCoreOnlySandboxAllocationInDb(db, { createRequestId, observedAt });
     },
+    ...(writers.readAuthoritativeTargetEpoch
+      ? {
+          readAuthoritativeTargetEpoch(targetId: string) {
+            return writers.readAuthoritativeTargetEpoch!(targetId);
+          },
+        }
+      : {}),
+    hasOpenImageAcquireObligation(meta) {
+      const entry = readImageAcquireStepFromMeta(db, meta);
+      return Boolean(entry && entry.root.phase !== 'closed' && entry.step.state === 'intent');
+    },
+    isCancelledImageAcquireStep(meta) {
+      const entry = readImageAcquireStepFromMeta(db, meta);
+      return Boolean(entry && entry.step.state === 'cancelled');
+    },
+    hasOpenCoreSandboxAllocation(createRequestId) {
+      const record = readCoreSandboxAllocationByCreateKey(db, createRequestId);
+      return Boolean(record && record.rootPhase !== 'closed' && record.stepState === 'intent');
+    },
+    cancelOrSettleCoreSandboxAllocation({ createRequestId, state }) {
+      const record = readCoreSandboxAllocationByCreateKey(db, createRequestId);
+      if (!record || record.rootPhase === 'closed' || record.stepState !== 'intent') {
+        return false;
+      }
+      const root = readExecutionJournalRoot(db, {
+        owner: { kind: 'server' },
+        executionId: record.executionId,
+      });
+      const stepRef: ExecutionStepRef = {
+        execution: { owner: { kind: 'server' }, executionId: record.executionId },
+        stepId: record.stepId,
+      };
+      const retained = readRetainedExecutionJournalIntent(db, stepRef);
+      const nowNs = BigInt(Date.now()) * 1_000_000n;
+      const endedAt = maxBigInt(nowNs, retained.span.startTimeUnixNano);
+      settleExecutionJournalStep(db, {
+        ref: stepRef,
+        expectedExecutionRevision: root.revision,
+        state,
+        outputRefs: [],
+        span: {
+          ...retained.span,
+          endTimeUnixNano: endedAt,
+          status: { code: state === 'cancelled' ? 'UNSET' : 'ERROR' },
+        },
+        nextPhase: 'closed',
+        terminalCause: state === 'cancelled' ? 'cancelled' : 'aborted',
+        exclusionRefs: [],
+      });
+      return true;
+    },
   };
 }
 
@@ -700,34 +789,20 @@ export function evaluateRetainedExactStopForIdleDelete(
     readonly observer: Omit<HostDesiredSyncObserver, 'receiptStoreId'>;
   }
 ): CoreIdleDeleteReceipt | null {
-  if (existing.kind !== 'sandbox') return null;
+  if (
+    !doesRetainedExactStopCoverSandboxRequest(existing, {
+      incarnationId: input.sandboxId,
+      sandboxId: input.sandboxId,
+      originPhysicalEpoch: input.originPhysicalEpoch,
+      observingPhysicalEpoch: input.observer.physicalEpoch,
+    })
+  ) {
+    return null;
+  }
   const status = existing.lastStatus;
   if (!status || status.kind !== 'sandbox' || status.phase !== 'absent') return null;
   if (status.proof.kind !== 'exact_stop') return null;
-  const spec = HostSandboxObjectSpecSchema.safeParse(existing.spec);
-  if (!spec.success) return null;
-  if (
-    status.proof.incarnationId !== existing.objectId ||
-    status.proof.incarnationId !== input.sandboxId ||
-    status.proof.incarnationId !== spec.data.incarnationId ||
-    status.proof.sandboxId !== input.sandboxId ||
-    status.proof.sandboxId !== spec.data.sandboxId ||
-    status.proof.originPhysicalEpoch !== input.originPhysicalEpoch ||
-    status.proof.originPhysicalEpoch !== spec.data.originPhysicalEpoch ||
-    (existing.originEpochId !== null &&
-      status.proof.originPhysicalEpoch !== existing.originEpochId) ||
-    status.proof.observingPhysicalEpoch !== input.observer.physicalEpoch ||
-    status.proof.originPhysicalEpoch !== input.observer.physicalEpoch
-  ) {
-    return null;
-  }
   const hasWriterObservation = Object.keys(status.proof.writerObservation).length > 0;
-  if (
-    hasWriterObservation &&
-    !SandboxStoppedWriterObservationSchema.safeParse(status.proof.writerObservation).success
-  ) {
-    return null;
-  }
   const parsedResult = RetainedIdleDeleteExactStopResultSchema.safeParse({
     requestId: input.deleteRequestId,
     state: 'deleted',

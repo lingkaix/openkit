@@ -50,6 +50,7 @@ import { workspaceDbPath } from './fs-layout.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import {
   readbackHostDesiredObjectByOriginalKey,
+  readbackHostDesiredSyncByOriginalKey,
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
 } from './nanohost-desired-objects-native.js';
@@ -831,6 +832,15 @@ export function executeProductReadback(
         }
 
         case 'revision': {
+          // W8 / B11: Host Sync writes use `kind: 'revision'` with `key: 'sync:<epoch>:<gen>:<seq>'`
+          // stored in `host_desired_revisions` (NOT App `app_metadata`).
+          if (originalKey.key.startsWith('sync:') && hasTable('host_desired_revisions')) {
+            return readbackHostDesiredSyncByOriginalKey(sqlite, originalKey, {
+              inputDigest,
+              frozenCommand: input.frozenCommand,
+              writerRealEndObserved,
+            });
+          }
           if (!hasTable('app_metadata')) {
             return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
           }
