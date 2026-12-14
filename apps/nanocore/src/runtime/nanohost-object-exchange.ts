@@ -1744,6 +1744,30 @@ export function createNanoHostObjectExchange(
         'Host connection tenure was revoked before object exchange.'
       );
     }
+    const v2 = readiness.nativeStorage?.v2;
+    if (v2) {
+      const liveTarget = await v2.readNanoHostSnapshot(
+        'nanohost.runtime-target',
+        { targetId: readiness.targetId },
+        exchangeDeadline
+      );
+      if (
+        liveTarget.state === 'value' &&
+        liveTarget.value !== null &&
+        (!liveTarget.value.ready ||
+          liveTarget.value.identityId !== readiness.identityId ||
+          liveTarget.value.deploymentId !== readiness.deploymentId ||
+          liveTarget.value.connectionGeneration !== readiness.connectionGeneration ||
+          liveTarget.value.physicalEpoch !== readiness.physicalEpoch ||
+          liveTarget.value.receiptStoreId !== readiness.receiptStoreId)
+      ) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_session_mismatch',
+          'Host inventory session does not match the current authoritative readiness.'
+        );
+      }
+    }
 
     const syncResult = await (async () => {
       const reply = await mutateHostDesiredObjects(
@@ -2764,7 +2788,12 @@ export function createNanoHostObjectExchange(
         status: committedStatusOf(record),
       };
     } catch (error) {
-      if (error instanceof NanoHostObjectExchangeError && error.status === 503) {
+      if (
+        error instanceof NanoHostObjectExchangeError &&
+        (error.status === 503 ||
+          error.code === 'sandbox_allocation_authority_closed' ||
+          error.message.includes('Sandbox allocation authority'))
+      ) {
         throw deps.createNotEnqueuedError('sandbox.create', spec.createRequestId, error.message);
       }
       throw error;

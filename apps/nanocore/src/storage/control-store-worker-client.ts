@@ -7565,10 +7565,17 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 db.dataRoot,
                 (nanoHostPeers) =>
                   frozenCommand
-                    ? this.requestFrozen(frozenCommand, {
-                        signal: options?.signal,
-                        nanoHostPeers,
-                      })
+                    ? this.request(
+                        { kind: 'frozen', frozenCommand, nanoHostPeers },
+                        undefined,
+                        undefined,
+                        undefined,
+                        [],
+                        undefined,
+                        undefined,
+                        undefined,
+                        { signal: options?.signal }
+                      )
                     : this.request(
                         { operation: 'vault', database, input, nanoHostPeers },
                         undefined,
@@ -7583,7 +7590,17 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 peerScope === 'core'
               )
             : frozenCommand
-              ? await this.requestFrozen(frozenCommand, { signal: options?.signal })
+              ? await this.request(
+                  { kind: 'frozen', frozenCommand },
+                  undefined,
+                  undefined,
+                  undefined,
+                  [],
+                  undefined,
+                  undefined,
+                  undefined,
+                  { signal: options?.signal }
+                )
               : await this.request(
                   { operation: 'vault', database, input },
                   undefined,
@@ -7757,33 +7774,34 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 ])
               : null);
           const ownerRef = this.getOpeningRef(database);
-          const frozenCommand =
-            options && ownerRef
-              ? freezeCoreWriteCommand({
-                  family: 'app-kernel',
-                  operation: 'app-kernel',
-                  commandId: this.c1.allocateCommandId(),
-                  owner: ownerRef,
-                  originalKey: options.originalKey ?? {
-                    kind: 'revision',
-                    scope: database,
-                    key: `${owned.workspaceId}:${owned.appId}:${owned.change.kind}:${owned.execution?.turnId ?? 'direct'}`,
-                  },
-                  expectedTenure: options.expectedTenure ?? null,
-                  deadline:
-                    options.deadline ?? deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
-                  decisionCell: stagePlan ? stagePlan.stages[0]!.cell : options.decisionCell,
-                  stagePlan,
-                  continuation: options.continuation ?? null,
-                  payload: {
-                    operation: 'app-kernel',
-                    database,
-                    input: wire,
-                    content: new ArrayBuffer(0),
-                  },
-                  liveControl: { signal: options.signal },
-                })
-              : undefined;
+          let frozenCommand: FrozenCoreWriteCommand | undefined;
+          if (options && ownerRef) {
+            const encodedContent = new ArrayBuffer(wire.byteLength);
+            new TextEncoder().encodeInto(json, new Uint8Array(encodedContent));
+            frozenCommand = freezeCoreWriteCommand({
+              family: 'app-kernel',
+              operation: 'app-kernel',
+              commandId: this.c1.allocateCommandId(),
+              owner: ownerRef,
+              originalKey: options.originalKey ?? {
+                kind: 'revision',
+                scope: database,
+                key: `${owned.workspaceId}:${owned.appId}:${owned.change.kind}:${owned.execution?.turnId ?? 'direct'}`,
+              },
+              expectedTenure: options.expectedTenure ?? null,
+              deadline: options.deadline ?? deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
+              decisionCell: stagePlan ? stagePlan.stages[0]!.cell : options.decisionCell,
+              stagePlan,
+              continuation: options.continuation ?? null,
+              payload: {
+                operation: 'app-kernel',
+                database,
+                input: wire,
+                content: encodedContent,
+              },
+              liveControl: { signal: options.signal },
+            });
+          }
           const callOptions: CoreWriteCallOptions | undefined =
             options || stagePlan
               ? {
@@ -7793,11 +7811,17 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               : undefined;
           try {
             const result = frozenCommand
-              ? await this.requestFrozen(frozenCommand, {
-                  materialParts: [json],
-                  preparedCapacity: preparedCapacity ? [preparedCapacity] : [],
-                  signal: options?.signal,
-                })
+              ? await this.request(
+                  { kind: 'frozen', frozenCommand },
+                  undefined,
+                  undefined,
+                  undefined,
+                  preparedCapacity ? [preparedCapacity] : [],
+                  undefined,
+                  undefined,
+                  undefined,
+                  { signal: options?.signal }
+                )
               : await this.request(
                   { operation: 'app-kernel', database, input: wire, content: new ArrayBuffer(0) },
                   [json],
@@ -9877,6 +9901,30 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       if ((input.kind === 'image-result' || input.kind === 'idle-intent') && !nativeRead)
         throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
       const ownerRef = this.getOpeningRef(database);
+      const idleDecisionCell =
+        input.kind === 'idle-intent' && !options?.stagePlan
+          ? (options?.decisionCell ?? createCommandDecisionCell())
+          : undefined;
+      const coreJournalStagePlan =
+        options?.stagePlan ??
+        (idleDecisionCell
+          ? Object.freeze({
+              buffer: idleDecisionCell.buffer,
+              stages: Object.freeze([{ stage: 'outer-core-sql' as const, cell: idleDecisionCell }]),
+            })
+          : null);
+      const coreJournalCallOptions: CoreWriteCallOptions | undefined =
+        options || coreJournalStagePlan
+          ? {
+              ...options,
+              ...(coreJournalStagePlan
+                ? {
+                    decisionCell: coreJournalStagePlan.stages[0]!.cell,
+                    stagePlan: coreJournalStagePlan,
+                  }
+                : {}),
+            }
+          : undefined;
       const frozenCommand =
         options && ownerRef
           ? freezeCoreWriteCommand({
@@ -9892,8 +9940,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               },
               expectedTenure: options.expectedTenure ?? null,
               deadline: options.deadline ?? deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
-              decisionCell: options.decisionCell,
-              stagePlan: options.stagePlan ?? null,
+              decisionCell: coreJournalStagePlan
+                ? coreJournalStagePlan.stages[0]!.cell
+                : options.decisionCell,
+              stagePlan: coreJournalStagePlan,
               continuation: options.continuation ?? null,
               payload: {
                 operation: 'core-journal',
@@ -9907,7 +9957,17 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       return await this.runOperation(
         async () => {
           const reply = frozenCommand
-            ? await this.requestFrozen(frozenCommand, { signal: options?.signal })
+            ? await this.request(
+                { kind: 'frozen', frozenCommand },
+                undefined,
+                undefined,
+                undefined,
+                [],
+                undefined,
+                undefined,
+                undefined,
+                { signal: options?.signal }
+              )
             : await this.request(
                 {
                   operation: 'core-journal',
@@ -9922,7 +9982,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 undefined,
                 undefined,
                 undefined,
-                options
+                coreJournalCallOptions
               );
           return (reply as Extract<Success, { operation: 'core-journal' }>).result;
         },
@@ -11813,77 +11873,17 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     return this.shutdownPromise;
   }
 
-  /** Submits one already-frozen command without accepting a second body (A7). */
-  requestFrozen(
-    frozenCommand: FrozenCoreWriteCommand,
-    options?: {
-      readonly materialParts?: readonly (string | Uint8Array)[];
-      readonly preparedCapacity?: readonly NativeCapacityReservation[];
-      readonly signal?: AbortSignal | undefined;
-      readonly onFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
-      readonly nanoHostPeers?:
-        | Extract<ControlWorkerCommand, { readonly operation: 'vault' }>['nanoHostPeers']
-        | undefined;
-    }
-  ): Promise<Success> {
-    options = freezeEntry(options);
-    return this.send(
-      {
-        kind: 'frozen',
-        frozenCommand,
-        ...(options?.nanoHostPeers ? { nanoHostPeers: options.nanoHostPeers } : {}),
-      },
-      options?.materialParts,
-      undefined,
-      undefined,
-      options?.preparedCapacity ?? [],
-      undefined,
-      undefined,
-      undefined,
-      {
-        signal: options?.signal,
-        onFinalAck: options?.onFinalAck,
-      }
-    );
-  }
-
   /** Bounds all scoped messages BEFORE cloning/posting, including native-thread stalls. */
   private request(
-    command: ControlWorkerCommand,
-    materialParts?: readonly (string | Uint8Array)[],
-    target?: WriterHost,
-    recovery?: ControlFrozenNativeCall,
-    preparedCapacity: readonly NativeCapacityReservation[] = [],
-    schemaApplicationFacts?: Pending['schemaApplicationFacts'],
-    publicationGuard?: ControlStorePublicationGuard,
-    schedulerWorkspaceId?: string,
-    callOptions?: CoreWriteCallOptions
-  ): Promise<Success> {
-    return this.send(
-      { kind: 'raw', command },
-      materialParts,
-      target,
-      recovery,
-      preparedCapacity,
-      schemaApplicationFacts,
-      publicationGuard,
-      schedulerWorkspaceId,
-      callOptions?.stagePermit
-        ? { ...callOptions, stagePermit: callOptions.stagePermit }
-        : callOptions
-    );
-  }
-
-  private send(
-    submission:
+    commandOrFrozen:
+      | ControlWorkerCommand
       | {
           readonly kind: 'frozen';
           readonly frozenCommand: FrozenCoreWriteCommand;
           readonly nanoHostPeers?:
             | Extract<ControlWorkerCommand, { readonly operation: 'vault' }>['nanoHostPeers']
             | undefined;
-        }
-      | { readonly kind: 'raw'; readonly command: ControlWorkerCommand },
+        },
     materialParts?: readonly (string | Uint8Array)[],
     target?: WriterHost,
     recovery?: ControlFrozenNativeCall,
@@ -11893,19 +11893,20 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     schedulerWorkspaceId?: string,
     callOptions?: CoreWriteCallOptions
   ): Promise<Success> {
-    const frozenCommand = submission.kind === 'frozen' ? submission.frozenCommand : undefined;
+    const frozenCommand =
+      'frozenCommand' in commandOrFrozen ? commandOrFrozen.frozenCommand : undefined;
     const command: ControlWorkerCommand =
-      submission.kind === 'frozen'
+      'frozenCommand' in commandOrFrozen
         ? (() => {
             const projected = projectFrozenCommandPayloadCopy(
-              submission.frozenCommand
+              commandOrFrozen.frozenCommand
             ) as ControlWorkerCommand;
-            if (submission.nanoHostPeers && projected.operation === 'vault') {
-              return { ...projected, nanoHostPeers: submission.nanoHostPeers };
+            if (commandOrFrozen.nanoHostPeers && projected.operation === 'vault') {
+              return { ...projected, nanoHostPeers: commandOrFrozen.nanoHostPeers };
             }
             return projected;
           })()
-        : submission.command;
+        : commandOrFrozen;
     if (publicationGuard?.signal.aborted || callOptions?.signal?.aborted)
       return Promise.reject(new ControlStoreWorkerError('precondition', 'not-committed'));
     if (command.operation !== 'shutdown' && command.operation !== 'shutdown-readers') {
@@ -12635,7 +12636,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       );
       return;
     }
-    if (!entry.internalReattachOpen && this.reconciler.isHostIsolated(entry.host.index)) {
+    if (
+      !entry.internalReattachOpen &&
+      entry.command.operation !== 'shutdown' &&
+      entry.command.operation !== 'shutdown-readers' &&
+      this.reconciler.isHostIsolated(entry.host.index)
+    ) {
       this.complete(
         entry.request.id,
         undefined,
@@ -12661,8 +12667,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     entry.posted = true;
     try {
       const request = entry.request;
-      const transferList =
-        'content' in request && request.content !== undefined ? [request.content] : [];
       const portKind: CoreWritePortKind = isNanoHostResult ? 'nanohost-result' : 'ordinary';
       const {
         version: _v,
@@ -12672,9 +12676,20 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         version: number;
         id: number;
       };
-      const innerCommand = entry.frozenCommand
+      const projectedFrozen = entry.frozenCommand
         ? (projectFrozenCommandPayloadCopy(entry.frozenCommand) as ControlWorkerCommand)
+        : undefined;
+      const innerCommand: ControlWorkerCommand = projectedFrozen
+        ? projectedFrozen.operation === 'vault' &&
+          request.operation === 'vault' &&
+          request.nanoHostPeers !== undefined
+          ? { ...projectedFrozen, nanoHostPeers: request.nanoHostPeers }
+          : projectedFrozen
         : (innerCommandWithoutHeader as ControlWorkerCommand);
+      const transferList =
+        'content' in innerCommand && innerCommand.content !== undefined
+          ? [innerCommand.content]
+          : [];
       let predecessorCommandId: number | undefined;
       if (portKind === 'nanohost-result' && 'database' in request) {
         for (const [otherId, otherEntry] of this.pending) {

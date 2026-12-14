@@ -155,7 +155,6 @@ import {
   readNanoHostCreatorForSession,
 } from '../runtime/worker-backend-session-records.js';
 import {
-  readWorkerImageSettlement,
   settleAdmittedWorkerImageInTransaction,
   WorkerImageSettlementConflict,
 } from '../runtime/worker-image-settlements-records.js';
@@ -440,11 +439,13 @@ import {
   ALWAYS_TRUE,
   buildCandidateClassifiedOutcome,
   type CoreWriteV101Context,
+  createCoreJournalHandoffHooks,
   createWorkerSeamRuntime,
   dispatchWorkerOpenBarrier,
   enforceHostTenureInTxHelper,
   finalizeCellPreDecidingNotCommitted,
   HostTenureCheckRefusalError,
+  isCoreCommittedImageHandoffValid,
   makeEarlyResponder,
   makeMaintainReplySender,
   makeMigrationRevokeWindowCloser,
@@ -1931,14 +1932,14 @@ function readActiveWorkspaceFile(core: CoreDb, workspaceId: string) {
 }
 
 /** Keeps one query-only peer connection so a yielding reader can compare its own revisions. */
-function openCurrentPeerRead(path: string, ownerIdentity: string, assertOpening?: () => void) {
+function openCurrentPeerRead(path: string, ownerIdentity?: string, assertOpening?: () => void) {
   const assertCurrent = () => {
     assertOpening?.();
     const file = lstatSync(path, { throwIfNoEntry: false });
     if (
       !file?.isFile() ||
       file.nlink !== 1 ||
-      `${file.dev}:${file.ino}` !== ownerIdentity ||
+      (ownerIdentity !== undefined && `${file.dev}:${file.ino}` !== ownerIdentity) ||
       realpathSync(path) !== path
     )
       throw new ServerOwnerAdmissionError('recovery-required');
@@ -2040,41 +2041,6 @@ function requireNanoHostFinalCommitment(
     throw new WorkspaceCaptureRecoveryRequired(
       'Workspace capture final proof changed before publication.'
     );
-}
-
-function withReadOnlyPeerFile<Value>(
-  peerPath: string,
-  read: (sqlite: Database.Database) => Value
-): { readonly ok: true; readonly value: Value } | { readonly ok: false } {
-  const stat = lstatSync(peerPath, { bigint: true, throwIfNoEntry: false });
-  if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) {
-    return { ok: false };
-  }
-  const ro = new Database(peerPath, { readonly: true, fileMustExist: true });
-  try {
-    return { ok: true, value: read(ro) };
-  } finally {
-    ro.close();
-  }
-}
-
-function matchesNativeImageSettlementReceipt(
-  nativeSqlite: Database.Database,
-  input: {
-    readonly originalKey: string;
-    readonly resultDigest: string;
-    readonly meta: Record<string, unknown>;
-  }
-): boolean {
-  const row = readWorkerImageSettlement({ sqlite: nativeSqlite }, input.originalKey);
-  if (!row) return false;
-  if (typeof input.meta.operation === 'string' && row.operation !== input.meta.operation) {
-    return false;
-  }
-  if (input.resultDigest === 'failure:effect_failed') {
-    return row.outcome.kind === 'failure';
-  }
-  return row.outcome.kind === 'success' && row.outcome.imageDigest === input.resultDigest;
 }
 
 /** Reads the matching Core file without changing the selected Native opening. */
@@ -2684,36 +2650,16 @@ function applyNanoHostOwnerMutation(
       const { settlement, target, acquisitionDecisionDigest } = mutation.input;
       // WB3 / DB14: Native prepared-image receipt requires a matching committed Core handoff
       // when a desired image object exists for `(target.targetId, settlement.requestId)`.
-      const dataRoot = owner.serverOwnerDataRoot;
-      if (dataRoot) {
-        const coreCheck = withReadOnlyPeerFile(coreDbPath(dataRoot), (coreSqlite) =>
-          readNanoHostDesiredObject(coreSqlite, target.targetId, settlement.requestId)
-        );
-        if (coreCheck.ok && coreCheck.value !== null) {
-          const desired = coreCheck.value;
-          const expectedDigest =
-            settlement.outcome.kind === 'success'
-              ? settlement.outcome.imageDigest
-              : 'failure:effect_failed';
-          const meta = desired.settlementMeta ?? {};
-          const matchesHandoff = (candidate: unknown): boolean => {
-            if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
-              return false;
-            }
-            const h = candidate as Record<string, unknown>;
-            return (
-              h.handoffKind === 'image-prepared' &&
-              h.originalKey === settlement.requestId &&
-              h.resultDigest === expectedDigest
-            );
-          };
-          if (
-            !matchesHandoff(meta.pendingNativeHandoff) &&
-            !matchesHandoff(meta.completedNativeHandoff)
-          ) {
-            throw new ControlProductPreconditionError();
-          }
-        }
+      if (
+        owner.serverOwnerDataRoot &&
+        !isCoreCommittedImageHandoffValid(
+          openCurrentPeerRead,
+          owner.serverOwnerDataRoot,
+          target.targetId,
+          settlement
+        )
+      ) {
+        throw new ControlProductPreconditionError();
       }
       settleAdmittedWorkerImageInTransaction(
         { sqlite },
@@ -4631,33 +4577,18 @@ const transactionHandlers: {
                   owner.runtimePolicy,
                   nanoHostReads,
                   sqlite,
-                  {
-                    verifyNativeHandoffReceipt: (_dataRoot, handoffInput) => {
-                      if (handoffInput.handoffKind !== 'image-prepared') return true;
-                      return matchesNativeImageSettlementReceipt(sqlite, handoffInput);
-                    },
-                  }
+                  createCoreJournalHandoffHooks(openCurrentPeerRead, sqlite)
                 );
               }
             )
-          : applyControlCoreJournal(db, journalInput, owner.runtimePolicy, undefined, undefined, {
-              readAuthoritativeTargetEpoch: (dataRoot: string, targetId: string) => {
-                const res = withReadOnlyPeerFile(serverStoragePath(dataRoot, 'nanohost'), (ro) => {
-                  const target = readCurrentHostReadyFactsFromNative(ro, targetId);
-                  return target && target.ready && target.physicalEpoch
-                    ? target.physicalEpoch
-                    : null;
-                });
-                return res.ok ? res.value : null;
-              },
-              verifyNativeHandoffReceipt: (dataRoot, handoffInput) => {
-                if (handoffInput.handoffKind !== 'image-prepared') return true;
-                const res = withReadOnlyPeerFile(serverStoragePath(dataRoot, 'nanohost'), (ro) =>
-                  matchesNativeImageSettlementReceipt(ro, handoffInput)
-                );
-                return res.ok && res.value;
-              },
-            });
+          : applyControlCoreJournal(
+              db,
+              journalInput,
+              owner.runtimePolicy,
+              undefined,
+              undefined,
+              createCoreJournalHandoffHooks(openCurrentPeerRead)
+            );
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,
@@ -6262,26 +6193,35 @@ function maintainDatabase(
       if (request.operation === 'app-kernel') {
         if (owner.poisoned) throw new ControlProductPreconditionError();
         if (v101) {
-          const preWord = readDecisionWord(stageCellFor(v101, 'app-candidate-commit'));
-          if (
-            preWord.generation !== stageCellFor(v101, 'app-candidate-commit').generation ||
-            preWord.state === 'REVOKED'
-          ) {
-            finalizeCellPreDecidingNotCommitted(stageCellFor(v101, 'app-candidate-commit'));
-            finalizeCellPreDecidingNotCommitted(stageCellFor(v101, 'app-final-file-replace'));
+          const isRollback = request.input.kind === 'rollback';
+          const preCell = isRollback
+            ? stageCellFor(v101, 'app-candidate-commit')
+            : v101.decisionCell;
+          const preWord = readDecisionWord(preCell);
+          if (preWord.generation !== preCell.generation || preWord.state === 'REVOKED') {
+            finalizeCellPreDecidingNotCommitted(preCell);
+            if (isRollback) {
+              finalizeCellPreDecidingNotCommitted(stageCellFor(v101, 'app-final-file-replace'));
+            }
             throw new StagePreCommitAbortedError(
-              'app-candidate-commit',
+              isRollback ? 'app-candidate-commit' : 'workspace-sql',
               'revoked',
-              'App rollback revoked before candidate commit.'
+              isRollback
+                ? 'App rollback revoked before candidate commit.'
+                : 'App kernel command revoked before commit.'
             );
           }
           if (!hasRemainingTime(v101.deadline)) {
-            finalizeCellPreDecidingNotCommitted(stageCellFor(v101, 'app-candidate-commit'));
-            finalizeCellPreDecidingNotCommitted(stageCellFor(v101, 'app-final-file-replace'));
+            finalizeCellPreDecidingNotCommitted(preCell);
+            if (isRollback) {
+              finalizeCellPreDecidingNotCommitted(stageCellFor(v101, 'app-final-file-replace'));
+            }
             throw new StagePreCommitAbortedError(
-              'app-candidate-commit',
+              isRollback ? 'app-candidate-commit' : 'workspace-sql',
               'expired',
-              'App rollback expired before candidate commit.'
+              isRollback
+                ? 'App rollback expired before candidate commit.'
+                : 'App kernel command expired before commit.'
             );
           }
         }

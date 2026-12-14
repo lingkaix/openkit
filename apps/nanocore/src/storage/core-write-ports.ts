@@ -526,7 +526,10 @@ export {
   type TargetPublicationToken,
   type TargetPublicationWaitResult,
 } from './core-write-publication.js';
-export { readDecidingReceiptAsEvidence } from './core-write-receipts.js';
+export {
+  readDecidingReceiptAsEvidence,
+  readDecidingReceiptRow,
+} from './core-write-receipts.js';
 export type {
   CurrentHostReadyFacts,
   HostTenureBinding,

@@ -408,6 +408,7 @@
             "projectFrozenCommandPayloadCopy",
             "projectOutcomeForRoute",
             "readDecidingReceiptAsEvidence",
+            "readDecidingReceiptRow",
             "readDecisionWord",
             "remainingTimeMs",
             "resolveCoreWriteClientPort",
@@ -880,6 +881,7 @@
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts",
           "exports": [
             "HOST_TENURE_PREDICATE_REGISTRY",
+            "NanoHostRuntimeTargetTransition",
             "readNanoHostEpochInvalidation",
             "readPendingNanoHostEpochRetirement",
             "readbackNanoHostNativeByOriginalKey"
@@ -1173,6 +1175,7 @@
             "executeBoundedSnapshotRead",
             "executeCaptureGateRead",
             "executeProductReadback",
+            "matchesNativeImageSettlementReceipt",
             "readCurrentHostReadyFactsFromNative"
           ]
         }

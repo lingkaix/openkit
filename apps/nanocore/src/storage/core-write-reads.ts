@@ -27,7 +27,7 @@ import type {
   StoredNanoHostDesiredObject,
 } from './nanohost-desired-objects-native.js';
 import type { NanoHostEpochPlacement } from './nanohost-epoch-invalidation.js';
-import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
+import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-native.js';
 import type { NanoHostEpochInvalidation } from './nanohost-port.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
 

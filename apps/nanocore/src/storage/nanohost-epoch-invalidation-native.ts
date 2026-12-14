@@ -19,7 +19,7 @@ import type {
   HostTenurePredicateRegistry,
   StorageResult,
 } from './core-write-ports.js';
-import { readDecidingReceiptAsEvidence } from './core-write-ports.js';
+import { readDecidingReceiptAsEvidence, readDecidingReceiptRow } from './core-write-ports.js';
 import {
   commitInSingleFileTransaction,
   notifyHostLossInTransaction,
@@ -816,14 +816,35 @@ export function readbackNanoHostNativeByOriginalKey(
       .get(name) !== undefined;
 
   // 1. Check Native's existing receipt owner (`lifecycle_original_commits`) under internal verb scope (A-P5, D6).
-  const receiptEvidence = readDecidingReceiptAsEvidence(
-    nativeSqlite,
-    'nanohost-native-original-owner',
-    originalKey,
-    expectedDigest
-  );
-  if (receiptEvidence !== null) {
-    return receiptEvidence;
+  // When `options` is supplied, enforce non-empty `expectedDigest` via `readDecidingReceiptAsEvidence` (DA22).
+  // When `options` is omitted (2-arg on-disk inspection), return the deciding receipt row with its stored digest (A21, D1, D6).
+  if (options !== undefined) {
+    const receiptEvidence = readDecidingReceiptAsEvidence(
+      nativeSqlite,
+      'nanohost-native-original-owner',
+      originalKey,
+      expectedDigest
+    );
+    if (receiptEvidence !== null) {
+      return receiptEvidence;
+    }
+  } else {
+    const receipt = readDecidingReceiptRow(
+      nativeSqlite,
+      'nanohost-native-original-owner',
+      originalKey
+    );
+    if (receipt !== null) {
+      return {
+        kind: 'committed',
+        originalKey,
+        inputDigest: receipt.inputDigest,
+        historyComplete: true,
+        ...(receipt.revision !== null ? { revision: receipt.revision } : {}),
+        receiptRef: receipt.requestKey,
+        stages: [...receipt.stages],
+      };
+    }
   }
 
   // 2. Check `nanohost_runtime_targets` lastTransition occurrenceId (immutable transition record, A21/D14).

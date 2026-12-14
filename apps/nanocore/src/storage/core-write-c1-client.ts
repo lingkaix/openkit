@@ -219,17 +219,16 @@ export interface CoreWriteC1ClientHost<
   revokeConnectionCommands: CoreWriteClientPort['revokeConnectionCommands'];
   reattachIsolatedHost: (hostIndex: 0 | 1 | 2 | 3 | 4, databaseKey?: string) => Promise<boolean>;
   request(
-    command: ControlWorkerCommand,
+    command:
+      | ControlWorkerCommand
+      | {
+          readonly kind: 'frozen';
+          readonly frozenCommand: FrozenCoreWriteCommand;
+          readonly nanoHostPeers?: unknown;
+        },
     transfer?: readonly string[],
     host?: C1WriterHostLike,
     ...rest: unknown[]
-  ): Promise<Extract<ControlWorkerReply, { status: 'ok' }>>;
-  requestFrozen(
-    frozenCommand: FrozenCoreWriteCommand,
-    options?: {
-      readonly signal?: AbortSignal | undefined;
-      readonly onFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
-    }
   ): Promise<Extract<ControlWorkerReply, { status: 'ok' }>>;
   open(
     input: Omit<Extract<ControlWorkerCommand, { operation: 'open' }>, 'operation'>,
@@ -1017,12 +1016,22 @@ export function bindCoreWriteC1ClientRuntime<
     }
     try {
       let workerAck: CommandFinalAck | undefined;
-      const reply = await client.requestFrozen(command, {
-        signal: liveControl?.signal,
-        onFinalAck: (ack: CommandFinalAck) => {
-          workerAck = ack;
-        },
-      });
+      const reply = await client.request(
+        { kind: 'frozen', frozenCommand: command },
+        undefined,
+        undefined,
+        undefined,
+        [],
+        undefined,
+        undefined,
+        undefined,
+        {
+          signal: liveControl?.signal,
+          onFinalAck: (ack: CommandFinalAck) => {
+            workerAck = ack;
+          },
+        }
+      );
       const typedReply = reply as unknown as CoreWriteOperationOkReply<Op>;
       if (!workerAck) {
         return buildCoreWriteFailureResult({
@@ -1655,6 +1664,34 @@ export function bindCoreWriteC1ClientRuntime<
                     domainCode: wait.state,
                     message: wait.waitReason,
                   },
+          });
+        }
+        const pendingOpening = client.openings.get(nanoHostOpening.databaseKey);
+        if (pendingOpening?.host.failed && !pendingOpening.host.terminated) {
+          const leftMs = Math.max(0, Math.ceil(remainingTimeMs(frozenDeadline, nowMonotonicMs())));
+          let exitTimer: NodeJS.Timeout | undefined;
+          await Promise.race([
+            pendingOpening.host.exited.promise,
+            new Promise<void>((resolve) => {
+              exitTimer = setTimeout(resolve, leftMs);
+              exitTimer.unref?.();
+            }),
+          ]).finally(() => {
+            if (exitTimer) clearTimeout(exitTimer);
+          });
+        }
+        const reattachOpening = client.openings.get(nanoHostOpening.databaseKey);
+        if (reattachOpening?.host.reattachPromise) {
+          const leftMs = Math.max(0, Math.ceil(remainingTimeMs(frozenDeadline, nowMonotonicMs())));
+          let reattachTimer: NodeJS.Timeout | undefined;
+          await Promise.race([
+            reattachOpening.host.reattachPromise.catch(() => false),
+            new Promise<void>((resolve) => {
+              reattachTimer = setTimeout(resolve, leftMs);
+              reattachTimer.unref?.();
+            }),
+          ]).finally(() => {
+            if (reattachTimer) clearTimeout(reattachTimer);
           });
         }
         const liveInitial = resolveLiveNanoHostOpening();

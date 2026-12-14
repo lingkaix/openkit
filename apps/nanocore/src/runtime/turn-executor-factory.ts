@@ -6807,6 +6807,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           scope: target.targetId,
           key: incarnationId,
         };
+        const allocationTenure = this.sessionDispatch?.readCurrentTenure?.() ?? null;
         await publishCoreJournal(
           this.coreDb,
           {
@@ -6818,7 +6819,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               observedAt: new Date().toISOString(),
             },
           },
-          { originalKey: allocationOriginalKey }
+          {
+            originalKey: allocationOriginalKey,
+            ...(allocationTenure ? { expectedTenure: allocationTenure } : {}),
+          }
         );
         storageBinding = selectedChoice
           ? await reserveWorkerStorageAttachment(

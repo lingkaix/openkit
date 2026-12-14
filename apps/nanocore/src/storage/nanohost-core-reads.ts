@@ -974,4 +974,24 @@ export function executeProductReadback(
   }
 }
 
+/** Verifies that Native's committed worker-image settlement matches Core's handoff receipt (WB3 / DB07). */
+export function matchesNativeImageSettlementReceipt(
+  nativeSqlite: Database.Database,
+  input: {
+    readonly originalKey: string;
+    readonly resultDigest: string;
+    readonly meta: Record<string, unknown>;
+  }
+): boolean {
+  const row = readWorkerImageSettlement({ sqlite: nativeSqlite }, input.originalKey);
+  if (!row) return false;
+  if (typeof input.meta.operation === 'string' && row.operation !== input.meta.operation) {
+    return false;
+  }
+  if (input.resultDigest === 'failure:effect_failed') {
+    return row.outcome.kind === 'failure';
+  }
+  return row.outcome.kind === 'success' && row.outcome.imageDigest === input.resultDigest;
+}
+
 export { createNanoHostCoreReads } from './nanohost-core-reads-factory.js';
