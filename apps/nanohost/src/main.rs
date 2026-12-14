@@ -2104,18 +2104,23 @@ async fn run_sessions_fixture(
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use std::collections::BTreeMap;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    pub(super) static OUTER_SESSION_RECONNECT_DELAYS: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static OUTER_SESSION_RECONNECT_DELAYS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
     static READINESS_COMMIT_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
     pub(super) fn note_outer_session_reconnect_delay() {
-        OUTER_SESSION_RECONNECT_DELAYS.fetch_add(1, Ordering::Relaxed);
+        OUTER_SESSION_RECONNECT_DELAYS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    fn outer_session_reconnect_delays() -> u64 {
+        OUTER_SESSION_RECONNECT_DELAYS.with(|c| c.get())
     }
 
     pub(super) fn run_readiness_commit_hook() {
@@ -3450,6 +3455,7 @@ mod tests {
                 accepted.unwrap().unwrap()
             }
         };
+        let armed_at = outer_session_reconnect_delays();
         let (flushed_tx, mut flushed_rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
             let mut connection = h2::server::handshake(socket).await.unwrap();
@@ -3477,7 +3483,7 @@ mod tests {
         });
         tokio::time::pause();
         let mut flushed = false;
-        for _ in 0..2000 {
+        for iter in 0..2000 {
             tokio::select! {
                 biased;
                 result = &mut host => panic!("Host ended on admission rejection: {}", result.unwrap_err()),
@@ -3489,21 +3495,28 @@ mod tests {
                 }
                 () = tokio::task::yield_now() => {}
             }
+            if iter % 50 == 49 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         assert!(flushed, "the admission rejection must reach the host");
-        let armed_at = OUTER_SESSION_RECONNECT_DELAYS.load(std::sync::atomic::Ordering::Relaxed);
-        let mut armed = false;
-        for _ in 0..2000 {
+        let mut armed = outer_session_reconnect_delays() > armed_at;
+        for iter in 0..2000 {
+            if armed {
+                break;
+            }
             tokio::select! {
                 biased;
                 result = &mut host => panic!("Host ended on admission rejection: {}", result.unwrap_err()),
                 accepted = listener.accept() => panic!("reconnected before the delay: {accepted:?}"),
-                () = tokio::time::advance(Duration::ZERO) => {}
+                () = tokio::task::yield_now() => {}
             }
-            if OUTER_SESSION_RECONNECT_DELAYS.load(std::sync::atomic::Ordering::Relaxed) > armed_at
-            {
+            if outer_session_reconnect_delays() > armed_at {
                 armed = true;
                 break;
+            }
+            if iter % 50 == 49 {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
         assert!(armed, "admission rejection must arm the reconnect delay");
@@ -3518,7 +3531,7 @@ mod tests {
         }
         tokio::time::advance(Duration::from_millis(2)).await;
         let mut reconnected = false;
-        for _ in 0..200 {
+        for iter in 0..2000 {
             tokio::select! {
                 biased;
                 result = &mut host => panic!("Host ended at the reconnect delay: {}", result.unwrap_err()),
@@ -3528,6 +3541,9 @@ mod tests {
                     break;
                 }
                 () = tokio::task::yield_now() => {}
+            }
+            if iter % 50 == 49 {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
         assert!(reconnected, "reconnect must follow the 250ms delay");
@@ -3771,7 +3787,7 @@ mod tests {
             .find("EpochCoordinator::start(")
             .expect("Runtime Epoch start");
         let session_activation = run
-            .find("establish_outer_session(")
+            .find("let hs_url = session_inputs.rendezvous_url.clone();")
             .expect("authoritative NanoCore HTTP/2 client activation");
         for (owner, first_effect) in [
             ("recovery observation", recovery),
@@ -3813,7 +3829,7 @@ mod tests {
         assert!(session_call.contains("route_projection.bind("));
         let file_transfer = include_str!("workers/file_transfer.rs");
         let export = file_transfer
-            .split_once("pub(crate) async fn run_transfer_export_attempt(")
+            .split_once("pub async fn run_transfer_export_attempt(")
             .unwrap()
             .1;
         for required in [
@@ -3826,7 +3842,7 @@ mod tests {
         assert!(!production.contains("process_group_absent"));
         let epoch_source = include_str!("epoch_runtime/epoch_coordinator.rs");
         let export_owner = epoch_source
-            .split_once("pub fn export_file(")
+            .split_once("fn export_file_inner(")
             .expect("terminal file export owner")
             .1
             .split_once("/// Waits for the monitor")
@@ -3844,14 +3860,16 @@ mod tests {
             .split_once("async fn issue_sandbox_create(")
             .unwrap()
             .0;
-        assert!(bridge_owner.contains("WorkerBootstrapRequest"));
+        let vault_source = include_str!("epoch_runtime/standing_vault.rs");
+        assert!(bridge_owner.contains("open_and_store_bridge_with_ctx"));
+        assert!(vault_source.contains("WorkerBootstrapRequest"));
         assert!(bridge_owner.contains("sandbox_integration_binding_ref"));
         assert!(!session_call.contains("workerControlToken"));
         assert!(!session_call.contains("workerInferenceToken"));
         assert!(!session_call.contains("spawn_blocking(move ||"));
         assert!(!after_session_call.contains("coordinator.wait()"));
-        assert!(file_transfer.contains("fetch_transfer_import_bytes_with_ctx("));
-        assert!(file_transfer.contains("upload_transfer_export_bytes_with_ctx("));
+        assert!(file_transfer.contains("fetch_transfer_import_bytes("));
+        assert!(file_transfer.contains("upload_transfer_export_bytes("));
         let session = include_str!("session/nanocore_session.rs");
         let upload = session
             .split_once("async fn upload_transfer_export_bytes(")
@@ -4329,10 +4347,10 @@ mod tests {
     fn wp5_r8_orders_verified_image_input_before_build_and_retains_only_results() {
         let image_acq = include_str!("workers/image_acquisition.rs");
         let build = image_acq
-            .split_once("pub(crate) async fn run_image_build_attempt(")
+            .split_once("pub async fn run_image_build_attempt(")
             .unwrap()
             .1
-            .split_once("pub(crate) async fn run_image_inspect_attempt(")
+            .split_once("pub async fn run_image_inspect_attempt(")
             .unwrap()
             .0;
         let fetch = build.find("fetch_build_input(").unwrap();
@@ -4458,7 +4476,7 @@ mod tests {
             )
             .expect("end of rendezvous connect handling")
             .0;
-        assert!(connect.contains("connect_verified_session_transport("));
+        assert!(connect.contains("connect_transport.connect("));
         assert!(
             connect
                 .split_whitespace()
@@ -4471,7 +4489,7 @@ mod tests {
         );
         let retry_timer = connect.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            retry_timer.contains("let retry_deadline = tokio::time::Instant::now() + OUTER_SESSION_RECONNECT_DELAY; let retry_deadline = if initial_startup_deadline.is_some() { retry_deadline.min(startup_deadline) } else { retry_deadline };")
+            retry_timer.contains("let retry_deadline = SystemClock::tokio_now() + OUTER_SESSION_RECONNECT_DELAY; let retry_deadline = if initial_startup_deadline.is_some() { retry_deadline.min(startup_deadline) } else { retry_deadline };")
                 && connect.contains("ExecDeadline::from_std_deadline(retry_deadline.into_std())")
         );
         assert!(connect.contains("Err(reason) =>"));
@@ -4482,17 +4500,19 @@ mod tests {
         assert!(connect.contains(".into()"));
         assert!(!connect.contains(".await?;"));
         let sandbox_worker = include_str!("workers/sandbox_worker.rs");
+        let standing_vault = include_str!("epoch_runtime/standing_vault.rs");
         for owner in [
             "run_sandbox_start_attempt(",
             "run_sandbox_stop_attempt(",
-            "execute_lifecycle_effect_with_ctx(",
+            "open_and_store_bridge_with_ctx(",
         ] {
             assert!(sandbox_worker.contains(owner), "missing special path {owner}");
         }
+        assert!(standing_vault.contains("execute_lifecycle_effect_with_ctx("));
         let file_transfer = include_str!("workers/file_transfer.rs");
         for owner in [
-            "fetch_transfer_import_bytes_with_ctx(",
-            "upload_transfer_export_bytes_with_ctx(",
+            "fetch_transfer_import_bytes(",
+            "upload_transfer_export_bytes(",
         ] {
             assert!(file_transfer.contains(owner), "missing special path {owner}");
         }
@@ -4617,7 +4637,7 @@ mod tests {
         }
 
         let startup = coordinator_source
-            .split("pub fn start")
+            .split("pub fn start(")
             .nth(1)
             .expect("coordinator start path");
         let containerd_ready = startup

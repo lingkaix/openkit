@@ -376,7 +376,7 @@ pub fn build_sandbox_worker_deps(
         mount_namespace: coordinator.mount_namespace(),
         docker_ingress: coordinator.docker_ingress_handle(),
         source_projection: coordinator.source_projection(),
-        route_projection: OuterRouteProjection::new(),
+        route_projection: coordinator.outer_route_projection(),
         receipts,
         owner,
         vault,

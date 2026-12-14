@@ -846,12 +846,12 @@ pub fn clear_credential_slot(
 mod fixtures;
 
 #[cfg(all(test, unix))]
-#[allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    clippy::bool_assert_comparison
-)]
 mod tests {
+    #![allow(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::bool_assert_comparison
+    )]
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::fs::{self, OpenOptions};

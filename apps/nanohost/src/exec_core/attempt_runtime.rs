@@ -1723,8 +1723,8 @@ pub const fn attempt_residue_from_failure(residue: FailureResidue) -> AttemptRes
 mod fixtures;
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use crate::contract::HostObjectKind;
     use serde_json::json;

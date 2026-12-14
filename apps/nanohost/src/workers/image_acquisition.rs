@@ -3668,8 +3668,8 @@ fn json_string(input: &str, key: &str) -> Option<String> {
 mod fixtures;
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, File};
     use std::io::{self, Cursor, Read, Seek, SeekFrom};
@@ -4320,7 +4320,7 @@ mod tests {
         );
         let source = include_str!("image_acquisition.rs");
         let probe_source = source
-            .split_once("pub(crate) fn probe_with_ctx(")
+            .split_once("pub(super) fn probe_with_ctx(")
             .expect("BuildCapabilities probe_with_ctx source")
             .1
             .split_once("/// Direct, fixed Buildx execution plan")
@@ -4335,7 +4335,7 @@ mod tests {
             "both Buildx capability commands must remove inherited builder selection"
         );
         let execute_source = source
-            .split_once("pub(crate) fn execute_with_ctx<F>(")
+            .split_once("pub(super) fn execute_with_ctx<F>(")
             .expect("BuildPlan execute_with_ctx source")
             .1
             .split_once("fn prepare_build_args_with_ctx<F>(")
@@ -5212,7 +5212,7 @@ mod tests {
     #[test]
     fn wp5_r8_validates_exact_dockerfile_bytes_before_build_plan() {
         let production = include_str!("image_acquisition.rs")
-            .split_once("#[cfg(test)]\n/// Byte-slice adapter retained only for compact test fixtures.\npub(crate) fn oci_manifest_digest")
+            .split_once("\n#[cfg(test)]\nmod tests")
             .expect("image acquisition production section")
             .0;
         assert!(
@@ -5323,10 +5323,7 @@ mod tests {
         let layer = vec![0x5a; super::OCI_DOCUMENT_MAX_BYTES + 65_537];
         let archive = super::test_oci_archive(&layer);
         assert!(super::oci_manifest_digest(&archive).is_ok());
-        let production = include_str!("image_acquisition.rs")
-            .split_once("#[cfg(test)]\n/// Byte-slice adapter retained only for compact test fixtures.\npub(crate) fn oci_manifest_digest")
-            .expect("production source")
-            .0;
+        let production = include_str!("../durable_store/oci_archive.rs");
         assert!(production.contains("ARCHIVE_CHUNK_BYTES: usize = 64 * 1024"));
         assert!(!production.contains("vec![0_u8; size as usize]"));
     }
@@ -5374,12 +5371,12 @@ mod tests {
         );
         assert_eq!(manifest.len(), super::OCI_DOCUMENT_MAX_BYTES);
         let production = include_str!("image_acquisition.rs")
-            .split_once("#[cfg(test)]\n/// Byte-slice adapter retained only for compact test fixtures.\npub(crate) fn oci_manifest_digest")
+            .split_once("\n#[cfg(test)]\nmod tests")
             .expect("production source")
             .0;
         assert!(!production.contains("pull_manifest_raw"));
         assert!(production.contains("redirect(reqwest::redirect::Policy::none())"));
-        assert!(production.contains("Vec::with_capacity(OCI_DOCUMENT_MAX_BYTES)"));
+        assert!(production.contains("Vec::with_capacity(OciArchive::DOCUMENT_MAX_BYTES)"));
     }
 
     fn tar_header_offset(archive: &[u8], wanted: &str) -> usize {

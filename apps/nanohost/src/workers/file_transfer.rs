@@ -2190,8 +2190,8 @@ pub async fn run_transfer_export_attempt(
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};

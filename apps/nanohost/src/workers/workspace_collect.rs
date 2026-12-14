@@ -3914,8 +3914,8 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ScanFault> {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use std::ffi::CString;
     use std::fs::{self, File};
     use std::io::Write;

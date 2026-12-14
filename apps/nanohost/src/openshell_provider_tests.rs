@@ -348,7 +348,7 @@ fn provider_admission_keeps_raw_refusal_and_uses_private_reference_carriage() {
     let sandbox_worker = include_str!("workers/sandbox_worker.rs");
     let transfer_worker = include_str!("workers/file_transfer.rs");
     assert!(sandbox_worker.contains("providers: Vec::new(),"));
-    assert!(transfer_worker.contains("nanocore_session::fetch_transfer_import_bytes_with_ctx("));
+    assert!(transfer_worker.contains("EstablishedOuterSession::fetch_transfer_import_bytes("));
     assert!(transfer_worker.contains("if let Some(mut metadata) = raw_provider_binding"));
     let core = include_str!("../../nanocore/src/runtime/turn-executor-factory.ts");
     let materialize = core.split_once("  public async materialize(").unwrap().1;

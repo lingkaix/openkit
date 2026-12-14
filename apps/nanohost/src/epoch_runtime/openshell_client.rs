@@ -2760,8 +2760,8 @@ impl NanoHostOpenShellClient {}
 mod fixtures;
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use std::path::PathBuf;
 
     use openshell_sdk::SandboxPhase;
@@ -3184,7 +3184,7 @@ mod tests {
             .find("filter(|port| *port == 17670)")
             .expect("exact Gateway connector port");
         let dedicated_thread = connector
-            .find("let worker = crate::exec_core::spawn_epoch_thread")
+            .find("let worker = crate::exec_core::ExecCtx::spawn_epoch_thread")
             .expect("dedicated connector thread");
         let namespace_entry = connector
             .find("if unsafe { setns(namespace_descriptor.as_raw_fd(), CLONE_NEWNET) } != 0")
@@ -3424,7 +3424,7 @@ mod tests {
     fn watched_task_logs_returned_ok() {
         assert_task_outcome_log(
             "returned-ok",
-            "openshell_client::tests::watched_task_logs_returned_ok",
+            "epoch_runtime::openshell_client::tests::watched_task_logs_returned_ok",
         );
     }
 
@@ -3432,7 +3432,7 @@ mod tests {
     fn watched_task_logs_returned_err() {
         assert_task_outcome_log(
             "returned-err",
-            "openshell_client::tests::watched_task_logs_returned_err",
+            "epoch_runtime::openshell_client::tests::watched_task_logs_returned_err",
         );
     }
 
@@ -3440,7 +3440,7 @@ mod tests {
     fn watched_task_logs_panicked() {
         assert_task_outcome_log(
             "panicked",
-            "openshell_client::tests::watched_task_logs_panicked",
+            "epoch_runtime::openshell_client::tests::watched_task_logs_panicked",
         );
     }
 
@@ -3448,7 +3448,7 @@ mod tests {
     fn watched_task_logs_cancelled() {
         assert_task_outcome_log(
             "cancelled",
-            "openshell_client::tests::watched_task_logs_cancelled",
+            "epoch_runtime::openshell_client::tests::watched_task_logs_cancelled",
         );
     }
 
@@ -3904,7 +3904,7 @@ mod tests {
         for required in [
             "exec_sandbox_interactive",
             "64 * 1024",
-            "crate::contract::FILE_BYTES",
+            "crate::contract::Contract::FILE_BYTES",
             "exit_status",
             "stderr",
         ] {
@@ -3916,10 +3916,10 @@ mod tests {
         assert!(!production.contains("openshell upload"));
         assert!(!production.contains("openshell download"));
         let interactive = production
-            .split_once("pub async fn exec_sandbox_interactive(")
+            .split_once("async fn exec_sandbox_interactive_inner(")
             .expect("fixed interactive file helper")
             .1
-            .split_once("pub async fn exec_sandbox_worker_bootstrap(")
+            .split_once("async fn exec_sandbox_worker_bootstrap_inner(")
             .expect("end of fixed interactive file helper")
             .0;
         assert!(interactive.contains("ReceiverStream"));
@@ -4032,7 +4032,7 @@ mod tests {
             "exit classification must distinguish exact 124, other nonzero, and missing status"
         );
         let bootstrap = production
-            .split_once("pub async fn exec_sandbox_worker_bootstrap(")
+            .split_once("async fn exec_sandbox_worker_bootstrap_inner(")
             .expect("fixed worker bootstrap owner")
             .1
             .split_once("/// Returns the connected SDK client")

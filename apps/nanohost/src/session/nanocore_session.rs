@@ -4884,8 +4884,8 @@ mod tests {
             source.contains("h2::client::Builder::new()"),
             "NanoHost must own the outer HTTP/2 client runner"
         );
-        assert!(source.contains("initial_connection_window_size(CONNECTION_RECEIVE_WINDOW_BYTES"));
-        assert!(source.contains("initial_window_size(PER_STREAM_RECEIVE_WINDOW_BYTES"));
+        assert!(source.contains("initial_connection_window_size(crate::contract::Contract::CONNECTION_RECEIVE_WINDOW_BYTES"));
+        assert!(source.contains("initial_window_size(crate::contract::Contract::PER_STREAM_RECEIVE_WINDOW_BYTES"));
         assert!(source.contains("/api/nanohost/transport/session/admit"));
         assert!(source.contains("authorization"));
         assert!(source.contains("send_request"));
@@ -4916,6 +4916,8 @@ mod tests {
         }
         assert!(!source.contains("attempt-session.cleanup"));
         assert!(!source.contains("/effects/{operation}"));
+        let route_source = include_str!("../epoch_runtime/route_projection.rs");
+        let client_source = include_str!("../epoch_runtime/openshell_client.rs");
         for bridge_rule in [
             "sandbox_integration_binding_ref",
             "x-openkit-integration-binding",
@@ -4926,7 +4928,9 @@ mod tests {
             "unknown",
         ] {
             assert!(
-                source.contains(bridge_rule),
+                source.contains(bridge_rule)
+                    || route_source.contains(bridge_rule)
+                    || client_source.contains(bridge_rule),
                 "missing static Harness bridge rule {bridge_rule}"
             );
         }
@@ -4965,7 +4969,7 @@ mod tests {
             .find("/api/nanohost/transport/session/readiness")
             .expect("durable readiness request");
         let dispatch = source
-            .find("dispatch(generation, sender)")
+            .find("let _ = startup_ready.send(());")
             .expect("first effect dispatcher boundary");
         assert!(admission < readiness_gate && readiness_gate < readiness && readiness < dispatch);
         let readiness_exchange = &source[readiness..dispatch];
@@ -4994,7 +4998,7 @@ mod tests {
             .find("EpochCoordinator::start(")
             .expect("fresh Runtime Epoch start");
         let session_start = main_source
-            .find("establish_outer_session(")
+            .find("EstablishedOuterSession::establish(")
             .expect("authoritative outer session activation");
         assert!(epoch_start < session_start);
     }

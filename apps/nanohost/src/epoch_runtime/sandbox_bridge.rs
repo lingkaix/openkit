@@ -995,8 +995,8 @@ impl ProducedFactBuffer {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use std::io::ErrorKind;
     use std::path::PathBuf;
     use std::pin::Pin;
@@ -1950,7 +1950,7 @@ mod tests {
         );
 
         let source = include_str!("sandbox_bridge.rs")
-            .split_once("#[cfg(test)]")
+            .split_once("\n#[cfg(test)]\nmod tests")
             .expect("bridge production section")
             .0;
         for required in [

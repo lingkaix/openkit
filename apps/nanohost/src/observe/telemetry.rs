@@ -225,8 +225,8 @@ pub fn shutdown(provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>) {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use std::collections::BTreeMap;
 

@@ -413,7 +413,7 @@ fn index_import_does_not_require_configured_system_temp() {
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "image_import_tests::index_import_does_not_require_configured_system_temp",
+            "boundary_tests::image_import_tests::index_import_does_not_require_configured_system_temp",
             "--test-threads=1",
         ])
         .env(CHILD_ROOT, &fixture.0)

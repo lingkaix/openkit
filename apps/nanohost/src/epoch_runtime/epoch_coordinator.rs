@@ -4088,8 +4088,8 @@ fn terminate_children(children: &mut [Child]) {
 mod fixtures;
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     #[tokio::test]
     async fn unwinding_a_create_keeps_the_other_incarnations_original() {
         use super::{EpochCoordinator, LifecycleEffectKind, LifecycleEffectRequest};
@@ -5826,7 +5826,7 @@ mod tests {
             "probe-diagnostic\n",
             "the probe child must start before the deadline kills it"
         );
-        let probe = include_str!("epoch_coordinator.rs")
+        let probe = include_str!("docker_image.rs")
             .split_once("fn run_bounded_probe(")
             .expect("bounded presence probe")
             .1
@@ -6458,7 +6458,7 @@ mod tests {
         assert!(readiness_future.contains("client.connect().await"));
         assert!(readiness_future.contains("client.health().await"));
         assert!(readiness_future.contains("EpochFault::IdentityMismatch"));
-        assert!(readiness_future.contains("sleep("));
+        assert!(readiness_future.contains("sleep_async_step("));
     }
 
     #[test]
@@ -6722,10 +6722,7 @@ mod tests {
 
     #[test]
     fn image_import_streams_one_verified_file_and_checks_the_exact_digest() {
-        let production = include_str!("epoch_coordinator.rs")
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .expect("coordinator production section");
+        let production = include_str!("docker_image.rs");
         let docker_backend = production
             .split_once("impl ImageBackend for DockerImageBackend")
             .expect("direct Docker backend implementation")
@@ -6922,7 +6919,7 @@ mod tests {
             .split_once("fn execute_lifecycle_effect_inner(")
             .expect("lifecycle effect owner")
             .1
-            .split_once("pub fn acquire_image(")
+            .split_once("fn import_reference(")
             .expect("end of lifecycle effect owner")
             .0;
         let sandbox_deleted = lifecycle
@@ -7122,6 +7119,7 @@ mod tests {
         assert!(!source.contains("Arc<Mutex<NanoHostOpenShellClient"));
         assert!(source.contains("member_failure"));
         assert!(!source.contains("pub fn wait(&mut self)"));
+        let image_acq_source = include_str!("../workers/image_acquisition.rs");
         for owner in [
             "execute_lifecycle_effect",
             "RegistryAcquisition::validate",
@@ -7129,7 +7127,7 @@ mod tests {
             "file.export",
         ] {
             assert!(
-                source.contains(owner),
+                source.contains(owner) || image_acq_source.contains(owner),
                 "missing composed effect owner {owner}"
             );
         }
@@ -7141,7 +7139,7 @@ mod tests {
             .split_once("fn execute_lifecycle_effect_inner(")
             .expect("lifecycle effect owner")
             .1
-            .split_once("pub fn acquire_image(")
+            .split_once("fn import_reference(")
             .expect("end of lifecycle effect owner")
             .0;
         let created = lifecycle
@@ -7207,7 +7205,7 @@ mod tests {
         assert!(request_validation < build_root);
         assert!(build_root < build_plan);
         let import = source
-            .split_once("pub fn import_reference(")
+            .split_once("fn import_reference(")
             .expect("reference import owner")
             .1
             .split_once("/// Exports one regular file")
@@ -7327,7 +7325,7 @@ mod tests {
         assert!(import_cleanup.contains("REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE"));
         assert!(import_cleanup.contains("\"reference.import failed or unknown\""));
         let export = source
-            .split_once("pub fn export_file(")
+            .split_once("fn export_file_inner(")
             .expect("file export owner")
             .1
             .split_once("/// Waits for the monitor")

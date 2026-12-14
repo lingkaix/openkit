@@ -27,7 +27,7 @@ pub const OUTER_SESSION_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 pub const EFFECT_POLL_IDLE_DELAY: Duration = Duration::from_millis(250);
 
 /// Fixed image-private Sandbox Integration listener reached by stock `ForwardTcp`.
-pub const SANDBOX_INTEGRATION_HTTP_AUTHORITY: &str = "127.0.0.1:17891";
+pub const SANDBOX_INTEGRATION_HTTP_AUTHORITY: &str = "sandbox-integration:80";
 pub const SANDBOX_INTEGRATION_TARGET: &str = "127.0.0.1:17891";
 
 /// HTTP/2 connection receive window used by both accepted sessions.

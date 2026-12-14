@@ -2238,6 +2238,14 @@ impl HostKernel {
         // U2: decide settled Stop from the read-only receipt index BEFORE counting exec:aggregate.
         self.resolve_settled_stops_from_index(now_ms, receipt_index, actions);
 
+        // Delta 1 D12 / T24: expire queued Run objects whose admission deadline has elapsed
+        // BEFORE dispatching any new StartObject on this scheduling pass (rejected DesiredReceived
+        // snapshots never call schedule(), preserving A01).
+        if self.expire_queued_deadlines(now_ms) > 0 {
+            self.dirty = true;
+            actions.push(KernelAction::SendExchange);
+        }
+
         let aggregate_limit = self.max_concurrent_executors();
         let mut active_executors = self.active_executor_count();
 
