@@ -66,10 +66,9 @@ import {
   ControlWorkerRejectedEvidenceSchema,
 } from '../runtime/worker-control-rejected-evidence-codecs.js';
 import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
-import {
-  type ControlMaterialCommandResult,
-  type ControlMaterialWireInput,
-  controlMaterialTextSpans,
+import type {
+  ControlMaterialCommandResult,
+  ControlMaterialWireInput,
 } from '../workspace-materials.js';
 import type {
   ControlAccessTokenVerification,
@@ -252,14 +251,16 @@ import type {
 import type { StorageDecision, StorageResult } from './storage-owner.js';
 import type { ControlThreadReadMembershipWire } from './thread-read-membership-codecs.js';
 import type { ControlVaultInput, ControlVaultResult } from './vault-native-codecs.js';
-import { ObservationOmissionResultSchema } from './work-observation-collection.js';
 import {
   ControlWorkObservationChunkInputSchema,
-  type ControlWorkObservationCommandInput,
   ControlWorkObservationInputSchema,
-  type ControlWorkObservationResult,
   parseWorkObservationRecord,
-  type RetainedWorkObservation,
+} from './work-observation-codecs.js';
+import { ObservationOmissionResultSchema } from './work-observation-collection.js';
+import type {
+  ControlWorkObservationCommandInput,
+  ControlWorkObservationResult,
+  RetainedWorkObservation,
 } from './work-observations.js';
 import {
   type ControlBackendSessionInput,
@@ -2454,7 +2455,15 @@ export function controlMaterialTransferSize(
   input: ControlMaterialWireInput
 ): { byteLength: number; replyByteLength: number } | undefined {
   let byteLength = 0;
-  for (const span of controlMaterialTextSpans(input)) {
+  const spans =
+    input.mode === 'save'
+      ? [input.input.content]
+      : input.mode === 'range-correct'
+        ? [input.input.target.originalText, input.input.replacementText]
+        : input.mode === 'range-judgement'
+          ? [input.input.target.originalText]
+          : [];
+  for (const span of spans) {
     if (span.offset !== byteLength || !Number.isSafeInteger(byteLength + span.byteLength))
       return undefined;
     byteLength += span.byteLength;

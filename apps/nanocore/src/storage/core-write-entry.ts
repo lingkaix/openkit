@@ -1,210 +1,3575 @@
-import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import type { ControlWorkerCommand, ControlWorkerReply } from './control-store-worker-protocol.js';
+/**
+ * Sealed Core write entry chassis (Oracle Ruling 2, R1, R2, S1b).
+ *
+ * Sole Main-thread owner of:
+ * - Worker host threads (`hosts`, `startWorker`), private worker posting (sole `.postMessage(` on Main),
+ * - Command freeze, canonical semantic digest, monotonic `attemptId`,
+ * - Single `decisionCell` / internal multi-stage plan creation (never caller-supplied),
+ * - Pending attempt map, deadline & abort revocation, worker supervision, and final ACK decode,
+ * - Connection revocation registry, backup/capture holds, bounded off-Main read bridge, and W8 reconciler.
+ *
+ * Public callers pass ONLY typed business inputs + `CoreWriteCallOptions` (`signal`, `deadline`,
+ * `expectedTenure`, `originalKey`). No `decisionCell`, `stagePlan`, `stagePermit`, `onFinalAck`,
+ * `internalReattachOpen`, `continuation`, or raw `ControlWorkerCommand` crosses the public surface.
+ */
+
+import { randomUUID } from 'node:crypto';
+import { realpath, stat } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { MessageChannel, type MessagePort, Worker } from 'node:worker_threads';
+import { assertScopeAdmitted } from '../bootstrap/readiness.js';
+import type { OperationError } from '../operation-error.js';
+import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
+import type { VerifiedWorkspaceCapture } from '../runtime/workspace-reconciliation-read.js';
+import { commandInputHash } from './control-store-input.js';
 import {
+  ControlStoreWorkerError,
+  classifyControlStoreWorkerFailure,
+} from './control-store-worker-error.js';
+import {
+  CONTROL_WORKER_LIMITS,
+  CONTROL_WORKER_VERSION,
+  ControlPhysicalForecastDecisionSchema,
+  ControlPhysicalForecastSchema,
+  type ControlSchemaApplicationFacts,
+  ControlSchemaApplicationFactsSchema,
+  type ControlWorkerCommand,
+  type ControlWorkerReply,
+  type ControlWorkerRequest,
+  type CoreWriteOriginalSlotWireMessage,
+  type CoreWriteTestSeamControlMessage,
+  type CoreWriteTestSeamEventMessage,
+  controlMaterialTransferSize,
+  controlWorkerInputBytes,
+  controlWorkObservationTransferSize,
+  isControlWorkerReply,
+  isControlWorkerRequest,
+  isCoreWriteOriginalSlotWireMessage,
+  isCoreWriteWireReplyEnvelope,
+  type ServerOwnerDescriptor,
+} from './control-store-worker-protocol.js';
+import { isNanoHostResultCoreJournalKind } from './core-journal-codecs.js';
+import {
+  CoreWriteC1ConnectionRegistry,
+  CoreWriteC1ReadWorkerClient,
+  CoreWriteC1Reconciler,
+  CoreWriteC1TestSeamController,
+} from './core-write-c1-reconciler.js';
+import {
+  CoreWriteEntryError,
+  type CoreWriteLiveControl,
+  type CoreWriteOwnerRef,
   computeCanonicalOperationDigest,
-  type FrozenCoreWriteCommand,
-  isFrozenCoreWriteCommand,
+  freezeCallOptions,
+  freezeEntry,
+  freezePlainEntryValue,
 } from './core-write-command.js';
-import { readDecisionWord } from './core-write-decision-word.js';
+import {
+  attachNonSuppressibleAbortRevoke,
+  type CommandFinalAck,
+  createCommandDecisionCell,
+  createMultiStageDecisionPlan,
+  type DecisionCellRef,
+  type MultiStageDecisionPlan,
+  readDecisionWord,
+  tryMainRevoke,
+  tryMainRevokeStagePlan,
+} from './core-write-decision-word.js';
+import { settleAttemptFromFinalAck } from './core-write-final-ack.js';
+import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
+import type { CoreWriteOriginalKey } from './core-write-original-key.js';
+import type { CoreWriteClassifiedOutcome } from './core-write-outcomes.js';
+import {
+  type AdmittedNanoHostOwnerV2,
+  attachClassifiedWriteInputDigest,
+  type BindAdmittedNanoHostOwnerV2Input,
+  buildCoreWriteFailureResult,
+  type CoreWriteClientPort,
+  type CoreWriteOperationCommand,
+  type CoreWriteOperationOkReply,
+  type CoreWritePortKind,
+  type CoreWriteSubmitResult,
+  type CoreWriteWireCommandEnvelope,
+} from './core-write-ports.js';
+import { registerDefaultRevokeConnectionCommands } from './core-write-publication.js';
+import type {
+  AsyncReadResult,
+  BoundedSnapshotReader,
+  BoundedSnapshotReadRequest,
+  CaptureGateReadRequest,
+  CoreWriteReadQueryMap,
+  CoreWriteReadQueryName,
+} from './core-write-reads.js';
+import {
+  CORE_HOST_PLACEMENT_RULE,
+  type CoreHostPlacementRule,
+  type HostTenureBinding,
+  requiresCurrentReadyTenure,
+  resolveHostAuthorityWriteFamily,
+} from './core-write-tenure.js';
+import { bindCoreWriteTestSeams, emitCoreWriteEntryObservation } from './core-write-test-seams.js';
 import {
   type AbsoluteMonotonicDeadline,
+  deadlineFromTimeoutMs,
   hasRemainingTime,
-  narrowDeadline,
   nowMonotonicMs,
+  remainingTimeMs,
 } from './core-write-time.js';
+import { serverStoragePath } from './db.js';
+import { resolveDataRootPath } from './fs-layout.js';
+import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
+import type { StorageResult } from './storage-owner.js';
+import { takeVaultUserHomes } from './vault-home-readers.js';
+import type {
+  AgentEnvironmentSnapshotPreparationError,
+  nativeProductScope as nativeProductScopeFn,
+} from './workspace-file-records.js';
+
+type NativeCapacityReservation = { readonly release: () => void };
+
+interface CoreWriteFileAdmission {
+  forPath(targetPath: string): {
+    reserve(
+      request: {
+        readonly stagingBytes: bigint;
+        readonly extractionBytes: bigint;
+        readonly derivativeBytes: bigint;
+        readonly publicationBytes: bigint;
+      },
+      tier: 'ordinary'
+    ): NativeCapacityReservation;
+  };
+}
+
+const DEFAULT_CORE_WRITE_TIMEOUT_MS = 30_000;
 
 type SuccessReply = Extract<ControlWorkerReply, { status: 'ok' }>;
+type OpenCommand = Extract<ControlWorkerCommand, { operation: 'open' }>;
 
-export interface SealedEntryDispatchOptions {
-  readonly materialParts?: readonly (string | Uint8Array)[] | undefined;
-  readonly target?: unknown;
-  readonly recovery?: unknown;
-  readonly preparedCapacity?: readonly unknown[] | undefined;
-  readonly schemaApplicationFacts?: unknown;
-  readonly publicationGuard?: unknown;
-  readonly schedulerWorkspaceId?: string | undefined;
-  readonly callOptions?:
+/**
+ * Public per-call options on typed client operations (R1, R2, S1b).
+ * Contains ONLY cancellation, deadline, business tenure, and business originalKey —
+ * zero internal control state (`decisionCell`, `stagePlan`, `stagePermit`, `onFinalAck`, etc.).
+ */
+export interface CoreWriteCallOptions {
+  readonly signal?: AbortSignal | undefined;
+  readonly deadline?: AbsoluteMonotonicDeadline | undefined;
+  readonly expectedTenure?: HostTenureBinding | null | undefined;
+  readonly originalKey?: CoreWriteOriginalKey | undefined;
+}
+
+/** A caller may stop an unposted publication and observe actual settlement after posting. */
+export interface ControlStorePublicationGuard {
+  readonly signal: AbortSignal;
+  readonly deadline: number;
+  postedSettlement?: Promise<void>;
+}
+
+/** Opaque host index identifying one of the 5 fixed writer worker slots. */
+export type CoreWriteHostIndex = 0 | 1 | 2 | 3 | 4;
+
+/** Opening record shape shared with the typed-operations client without exposing Worker handles. */
+export interface CoreWriteEntryOpening {
+  readonly hostIndex: CoreWriteHostIndex;
+  readonly command: Omit<OpenCommand, 'operation'>;
+  readonly path: string;
+  identity: string | undefined;
+  readonly promise: Promise<void>;
+  acknowledged: boolean;
+  closing?: boolean | undefined;
+  retirement?:
     | {
-        readonly signal?: AbortSignal | undefined;
-        readonly deadline?: AbsoluteMonotonicDeadline | undefined;
-        readonly originalKey?:
-          | { readonly kind: string; readonly scope: string; readonly key: string }
-          | undefined;
-        readonly expectedTenure?: unknown;
-        readonly decisionCell?: Parameters<typeof readDecisionWord>[0] | undefined;
-        readonly stagePlan?:
-          | {
-              readonly stages: readonly { readonly cell: Parameters<typeof readDecisionWord>[0] }[];
-            }
-          | null
-          | undefined;
-        readonly stagePermit?:
-          | {
-              readonly deadline?: AbsoluteMonotonicDeadline | undefined;
-              readonly decisionCell?: Parameters<typeof readDecisionWord>[0] | undefined;
-            }
-          | undefined;
-        readonly onFinalAck?: unknown;
-        readonly internalReattachOpen?: boolean | undefined;
+        readonly operation: 'close' | 'seal';
+        readonly promise: Promise<unknown>;
+        settled?: boolean;
       }
     | undefined;
+  openingGeneration: OpeningGeneration;
+  openingRequestId?: number | undefined;
+  readerGeneration?: ReaderGeneration | undefined;
+  activeReaders: number;
+  readonly inFlightReads: Set<Promise<unknown>>;
 }
 
-export type SealedEntryFrozenInput = {
-  readonly kind: 'frozen';
-  readonly frozenCommand: FrozenCoreWriteCommand;
-  readonly nanoHostPeers?:
-    | Extract<ControlWorkerCommand, { readonly operation: 'vault' }>['nanoHostPeers']
+interface DatabaseBacking {
+  inputBytes: number;
+  materialBytes: number;
+}
+
+interface WriterHost {
+  readonly index: CoreWriteHostIndex;
+  incarnationSeq: number;
+  incarnation: string;
+  barrierEpoch: number;
+  worker: Worker | undefined;
+  failed: boolean;
+  readonly backing: Map<string | undefined, DatabaseBacking>;
+  pending: number;
+  readonly capacity: Set<{ release(): void }>;
+  exited: ReturnType<typeof Promise.withResolvers<void>>;
+  readonly exitedByIncarnation: Map<
+    string,
+    { exited: ReturnType<typeof Promise.withResolvers<void>>; terminated: boolean }
+  >;
+  terminated: boolean;
+  reattachPromise?: Promise<boolean> | undefined;
+  supervisionTimer?: ReturnType<typeof setTimeout> | undefined;
+}
+
+export interface CoreWriteDatabaseHold<TRecovery = unknown> {
+  readonly ticketId: string;
+  readonly database: string | undefined;
+  state: 'waiting' | 'draining' | 'held' | 'released' | 'cancelled';
+  readonly released: Promise<void>;
+  readonly resolveReleased: () => void;
+  drain?: (() => void) | undefined;
+  rawCapture?: TRecovery | undefined;
+}
+
+interface CoreWriteProgressCopyCredit {
+  readonly database: string;
+  readonly openingHash: string;
+  readonly turnId: string;
+  readonly itemId: string;
+  readonly category: unknown;
+  remainingBytes: number;
+  openUsed: boolean;
+  itemUsed: boolean;
+  active: boolean;
+  borrowing: boolean;
+}
+
+interface CoreWriteCloseoutCredit {
+  readonly database: string;
+  readonly callId: string;
+  borrowing: boolean;
+  active: boolean;
+}
+
+interface CoreWriteWorkspaceLease {
+  readonly owner: unknown;
+  readonly workspaceId: string;
+  release(): void;
+}
+
+interface CoreWriteSchemaApplicationFactsHook {
+  readonly captured: ControlSchemaApplicationFacts;
+  readonly capture: () => ControlSchemaApplicationFacts;
+}
+
+/** Internal execution options passed from typed client operations into the sealed entry. */
+interface CoreWriteEntryExecuteArgs<TRecovery = unknown> {
+  readonly materialParts?: readonly (string | Uint8Array)[] | undefined;
+  readonly targetHostIndex?: CoreWriteHostIndex | undefined;
+  readonly recovery?: TRecovery | undefined;
+  readonly preparedCapacity?: readonly NativeCapacityReservation[] | undefined;
+  readonly schemaApplicationFacts?: CoreWriteSchemaApplicationFactsHook | undefined;
+  readonly publicationGuard?: ControlStorePublicationGuard | undefined;
+  readonly schedulerWorkspaceId?: string | undefined;
+  readonly callOptions?: CoreWriteCallOptions | undefined;
+}
+
+interface PendingEntry<TRecovery = unknown> {
+  readonly counted: boolean;
+  readonly host: WriterHost;
+  readonly hostIncarnation: string;
+  readonly command: ControlWorkerCommand;
+  readonly request: ControlWorkerRequest;
+  readonly recovery?: TRecovery | undefined;
+  posted: boolean;
+  ready: boolean;
+  checkingPost?: { obsolete: boolean } | undefined;
+  readonly materialBytes: number;
+  readonly inputBytes: number;
+  readonly capacity: NativeCapacityReservation[];
+  readonly workspaceLeases: readonly CoreWriteWorkspaceLease[];
+  physicalForecasted?: boolean | undefined;
+  readonly schemaApplicationFacts?: CoreWriteSchemaApplicationFactsHook | undefined;
+  readonly schedulerWorkspaceId?: string | undefined;
+  readonly closeout?: CoreWriteCloseoutCredit | undefined;
+  readonly progressCopy?:
+    | { readonly credit: CoreWriteProgressCopyCredit; readonly bytes: number }
     | undefined;
-};
-
-export interface SealedCoreWriteEntryHost<
-  Target,
-  Recovery,
-  Reservation,
-  SchemaFacts,
-  PubGuard,
-  CallOpts,
-> {
-  readonly dispatchSealedAttempt: (
-    commandOrFrozen: ControlWorkerCommand | SealedEntryFrozenInput,
-    materialParts?: readonly (string | Uint8Array)[],
-    target?: Target,
-    recovery?: Recovery,
-    preparedCapacity?: readonly Reservation[],
-    schemaApplicationFacts?: SchemaFacts,
-    publicationGuard?: PubGuard,
-    schedulerWorkspaceId?: string,
-    callOptions?: CallOpts
-  ) => Promise<SuccessReply>;
+  readonly productPublication?:
+    | {
+        readonly guard: ControlStorePublicationGuard;
+        readonly receipt: ReturnType<typeof Promise.withResolvers<void>>;
+        readonly detach: () => void;
+      }
+    | undefined;
+  readonly decisionCell: DecisionCellRef;
+  readonly stagePlan: MultiStageDecisionPlan | null;
+  readonly deadline: AbsoluteMonotonicDeadline;
+  readonly originalKey: CoreWriteOriginalKey;
+  readonly inputDigest: string;
+  readonly expectedTenure: HostTenureBinding | null;
+  readonly internalReattachOpen: boolean;
+  postedAsEnvelope?: boolean | undefined;
+  detachAbort?: (() => void) | undefined;
+  detachConnection?: (() => void) | undefined;
+  deadlineTimer?: ReturnType<typeof setTimeout> | undefined;
+  callerSettledEarly?: boolean | undefined;
+  onInternalFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
+  resolve(reply: SuccessReply): void;
+  reject(
+    error:
+      | ControlStoreWorkerError
+      | PendingRequestCommandError
+      | OperationError
+      | AgentEnvironmentSnapshotPreparationError
+      | Error
+  ): void;
 }
 
-export interface SealedCoreWriteEntry<
-  Target,
-  Recovery,
-  Reservation,
-  SchemaFacts,
-  PubGuard,
-  CallOpts,
+/** Scope & lifecycle callbacks supplied once by `ControlStoreWorkerClient` at entry construction. */
+interface CoreWriteEntryDeps<
+  TOpening extends CoreWriteEntryOpening = CoreWriteEntryOpening,
+  TRecovery = unknown,
 > {
-  /** Executes a typed control-store operation through the sole sealed entry (R1). */
+  readonly openings: Map<string, TOpening>;
+  readonly fileAdmissions: Map<string, CoreWriteFileAdmission>;
+  readonly nativeProductScope: typeof nativeProductScopeFn;
+  readonly lightAppDbPath: (dataRoot: string, workspaceId: string, appId: string) => string;
+  readonly controlCapabilityText: (
+    input: Extract<ControlWorkerCommand, { operation: 'capability' }>['input']
+  ) => { readonly byteLength: number } | undefined;
+  readonly createAgentEnvironmentSnapshotPreparationError: (
+    cause: ControlStoreWorkerError
+  ) => AgentEnvironmentSnapshotPreparationError;
+  readonly createItemDeltaProtocolError: (isNotServerWork: boolean) => Error;
+  readonly isFileAdmissionError: (error: unknown) => boolean;
+  readonly readPhysicalDatabaseIdentity: (path: string) => { readonly identity: string };
+  readonly nanoHostStoreDescriptor: ServerOwnerDescriptor;
+  readonly serverOwnerUnavailable: (
+    owner: 'nanohost',
+    error: unknown
+  ) => StorageResult<'nanohost', never>;
+  readonly openServerOwner: (
+    dataRoot: string,
+    descriptor: ServerOwnerDescriptor
+  ) => Promise<StorageResult<'nanohost', unknown>>;
+  readonly openDatabase: (
+    input: Omit<OpenCommand, 'operation'>,
+    recovery?: TRecovery,
+    callOptions?: CoreWriteCallOptions
+  ) => Promise<unknown>;
+  readonly getClientPort: () => CoreWriteClientPort;
+  readonly getOperationContext: () =>
+    | {
+        readonly active: boolean;
+        readonly reservation: string | undefined;
+        readonly progressCopy: CoreWriteProgressCopyCredit | undefined;
+        readonly closeout: CoreWriteCloseoutCredit | undefined;
+        readonly workspaceLeases: readonly CoreWriteWorkspaceLease[];
+      }
+    | undefined;
+  readonly trackOperation: (
+    operation: Promise<unknown>,
+    workspaceLeases: readonly CoreWriteWorkspaceLease[]
+  ) => void;
+  readonly assertAccepting: () => void;
+  readonly assertFrozenCall: (
+    command: ControlWorkerCommand,
+    recovery: TRecovery | undefined,
+    opening: TOpening | undefined,
+    isContinuingPending?: boolean
+  ) => void;
+  readonly assertFrozenWorkspaceWriter: (recovery: TRecovery) => void;
+  readonly retainWorkspaceLease: (
+    dataRoot: string,
+    workspaceId: string,
+    leases: CoreWriteWorkspaceLease[]
+  ) => void;
+  readonly retainParentWorkspaceLeases: (
+    parents: readonly CoreWriteWorkspaceLease[],
+    leases: CoreWriteWorkspaceLease[]
+  ) => void;
+  readonly closeoutCredit: (
+    database: string,
+    input: Extract<ControlWorkerCommand, { operation: 'capability' }>['input']
+  ) => CoreWriteCloseoutCredit | undefined;
+  readonly directNativeTurn: (
+    command: ControlWorkerCommand
+  ) => { readonly turnId: string | null } | undefined;
+  readonly reservedInputBytes: (database: string | undefined) => number;
+  readonly adjustProgressCopyBytes: (database: string, delta: number) => void;
+  readonly reserveCapacity: (
+    command: ControlWorkerCommand,
+    opening: TOpening | undefined,
+    inputBytes: number,
+    materialBytes: number,
+    allowCloseout: boolean
+  ) => readonly NativeCapacityReservation[];
+  readonly fileAdmissionForPath: (path: string) => CoreWriteFileAdmission | undefined;
+  readonly admitUnscopedWriter: (path: string) => Promise<unknown>;
+  readonly checkUnregisteredFrozenWriter: (recovery: TRecovery) => Promise<void>;
+  readonly invalidateSchemaHandoff: (opening: TOpening | undefined) => void;
+  readonly isCaptureReadRecovery: (recovery: TRecovery) => {
+    readonly path: string;
+    readonly identity: string;
+    readonly captureDataRoot: string;
+  } | null;
+  readonly isUnregisteredBindingRecovery: (recovery: TRecovery) => boolean;
+  readonly isWorkspaceCapturePinPost: (
+    command: ControlWorkerCommand,
+    recovery: TRecovery,
+    activeHold: object | undefined
+  ) => boolean;
+  readonly isStoppingOrClosed: () => boolean;
+  readonly holdCommunicationProducers: () => (() => void) | null;
+  readonly awaitCommunicationProducers: () => Promise<void>;
+  readonly hasActiveCommunicationProducers: () => boolean;
+  readonly hasActiveServerWorkProducers: () => boolean;
+  readonly suspendNanoHostJournalReceivers: () => void;
+  readonly resumeNanoHostJournalReceivers: () => void;
+}
+
+/** Sealed Core write entry instance owned exclusively by `ControlStoreWorkerClient`. */
+export interface CoreWriteEntry<
+  TOpening extends CoreWriteEntryOpening = CoreWriteEntryOpening,
+  TRecovery = unknown,
+> {
+  readonly hostPlacement: CoreHostPlacementRule;
+  readonly reconciler: CoreWriteC1Reconciler;
+  readonly reader: BoundedSnapshotReader;
   execute(
-    command: ControlWorkerCommand | SealedEntryFrozenInput,
-    materialParts?: readonly (string | Uint8Array)[],
-    target?: Target,
-    recovery?: Recovery,
-    preparedCapacity?: readonly Reservation[],
-    schemaApplicationFacts?: SchemaFacts,
-    publicationGuard?: PubGuard,
-    schedulerWorkspaceId?: string,
-    callOptions?: CallOpts
+    command: ControlWorkerCommand,
+    args?: CoreWriteEntryExecuteArgs<TRecovery>
   ): Promise<SuccessReply>;
-  /** Executes an entry-frozen command through the same sealed entry (R1). */
-  executeFrozen(frozenInput: SealedEntryFrozenInput, callOptions?: CallOpts): Promise<SuccessReply>;
+  executeClassified<Op extends ControlWorkerCommand['operation']>(
+    command: CoreWriteOperationCommand<Op>,
+    callOptions?: CoreWriteCallOptions
+  ): Promise<{
+    readonly result: CoreWriteSubmitResult<CoreWriteOperationOkReply<Op>>;
+    readonly inputDigest: string;
+  }>;
+  selectHostIndex(command: Omit<OpenCommand, 'operation'>): CoreWriteHostIndex;
+  isHostIndexFailed(hostIndex: CoreWriteHostIndex): boolean;
+  awaitHostIndexExited(hostIndex: CoreWriteHostIndex): Promise<void>;
+  failHostIndex(hostIndex: CoreWriteHostIndex): void;
+  isOpeningHostFailed(opening: TOpening | undefined): boolean;
+  isAnyHostFailed(): boolean;
+  awaitOpeningHostExited(opening: TOpening): Promise<void>;
+  awaitOpeningHostReattach(opening: TOpening): Promise<void>;
+  hasOpeningHostCapacity(opening: TOpening | undefined, reservation: object): boolean;
+  failOpeningHost(opening: TOpening): void;
+  failAndTerminateOpeningHost(opening: TOpening): Promise<void>;
+  materialBytesFor(database: string | undefined): number;
+  inputBytesFor(database: string | undefined): number;
+  adjustBacking(database: string | undefined, inputDelta: number, materialDelta: number): void;
+  outstandingCount(database: string): number;
+  incrementOutstanding(database: string): void;
+  releaseOutstanding(database: string): void;
+  pendingTurnPublications(key: string): number;
+  hasPendingForPath(physicalPath: string): boolean;
+  coreJournalClassified: CoreWriteClientPort['coreJournalClassified'];
+  copyPublicInput<T>(databaseKey: string, value: T): T;
+  getOpeningRef(databaseKey: string): CoreWriteOwnerRef | null;
+  revokeConnectionCommands(connectionId: string): number;
+  reattachIsolatedHost(hostIndex: CoreWriteHostIndex, databaseKey?: string): Promise<boolean>;
+  bindAdmittedNanoHostOwnerV2: CoreWriteClientPort['bindAdmittedNanoHostOwnerV2'];
+  hasRootBackupHold(): boolean;
+  activeDatabaseHold(database: string): CoreWriteDatabaseHold<TRecovery> | undefined;
+  hasDatabaseHold(database: string): boolean;
+  hasConflictingBackupTicket(databases: readonly string[]): boolean;
+  pauseForDataRootBackup(database?: string, rawOptions?: CoreWriteCallOptions): Promise<() => void>;
+  drainAndUnregisterOpeningReads(
+    databaseKey: string,
+    openingGeneration: OpeningGeneration
+  ): Promise<void>;
+  shutdownHosts(input: {
+    readonly drainMainReaders: (paths: readonly string[]) => Promise<void>;
+    readonly closeWorkspaceReaders: () => void;
+    readonly onFailures: (error: unknown) => void;
+  }): Promise<readonly unknown[]>;
 }
 
 /**
- * Sole sealed Main-thread write entry (R1, R2, R5).
- * Enforces single-source revocation precedence (never letting a second stagePlan override a
- * revoked decisionCell), enforces stage-permit deadline narrowing, validates frozen command
- * identity, and routes every typed operation through the single private worker dispatch path.
+ * Creates the single sealed Core write entry chassis for one `ControlStoreWorkerClient` lifetime.
+ * Owns worker threads, the sole Main `.postMessage(` call, pending map, monotonic attempt IDs,
+ * canonical semantic digest, internal decision cells/stage plans, supervision, and final ACK decode.
  */
-export function createSealedCoreWriteEntry<
-  Target,
-  Recovery,
-  Reservation,
-  SchemaFacts,
-  PubGuard,
-  CallOpts extends SealedEntryDispatchOptions['callOptions'],
->(
-  host: SealedCoreWriteEntryHost<Target, Recovery, Reservation, SchemaFacts, PubGuard, CallOpts>
-): SealedCoreWriteEntry<Target, Recovery, Reservation, SchemaFacts, PubGuard, CallOpts> {
-  const validateControlConsistency = (
-    commandOrFrozen: ControlWorkerCommand | SealedEntryFrozenInput,
-    callOptions?: CallOpts
+export function createCoreWriteEntry<
+  TOpening extends CoreWriteEntryOpening = CoreWriteEntryOpening,
+  TRecovery = unknown,
+>(deps: CoreWriteEntryDeps<TOpening, TRecovery>): CoreWriteEntry<TOpening, TRecovery> {
+  const clientIncarnationId = randomUUID().slice(0, 12);
+  let nextId = 0;
+  let nextReaderGeneration = 0;
+  let nextBackupTicketId = 0;
+
+  const hosts: WriterHost[] = Array.from({ length: 5 }, (_, rawIndex): WriterHost => {
+    const index = rawIndex as CoreWriteHostIndex;
+    const incarnation = `host-${index}#1`;
+    const exited = Promise.withResolvers<void>();
+    const exitedByIncarnation = new Map<
+      string,
+      { exited: ReturnType<typeof Promise.withResolvers<void>>; terminated: boolean }
+    >([[incarnation, { exited, terminated: false }]]);
+    return {
+      index,
+      incarnationSeq: 1,
+      incarnation,
+      barrierEpoch: 0,
+      worker: undefined,
+      failed: false,
+      backing: new Map(),
+      pending: 0,
+      capacity: new Set(),
+      exited,
+      exitedByIncarnation,
+      terminated: false,
+    };
+  });
+
+  const pending = new Map<number, PendingEntry<TRecovery>>();
+  const outstanding = new Map<string, number>();
+  const backing = new Map<string | undefined, DatabaseBacking>();
+  const backupTickets = new Map<string, CoreWriteDatabaseHold<TRecovery>>();
+  const nanoHostResultPorts = new WeakMap<WriterHost, MessagePort>();
+  const armedWorkerSeamMessages = new Map<string, CoreWriteTestSeamControlMessage>();
+  const connectionRegistry = new CoreWriteC1ConnectionRegistry();
+  const openingRefBindings = new WeakMap<
+    CoreWriteOwnerRef,
+    {
+      readonly clientIncarnationId: string;
+      readonly hostIncarnation: string;
+      readonly identity: string | undefined;
+    }
+  >();
+
+  // SOLE Main-thread `.postMessage(` site across the entire codebase (R1, Rule c).
+  const postRaw = (
+    target: Worker | MessagePort,
+    message: unknown,
+    transferList?: readonly ArrayBuffer[]
   ): void => {
-    const frozen = 'frozenCommand' in commandOrFrozen ? commandOrFrozen.frozenCommand : undefined;
-    if (frozen && !isFrozenCoreWriteCommand(frozen)) {
-      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+    target.postMessage(message, [...(transferList ?? [])]);
+  };
+
+  const postToWorkerHost = (
+    host: WriterHost,
+    portKind: CoreWritePortKind,
+    message: unknown,
+    transferList: readonly ArrayBuffer[] = []
+  ): void => {
+    const targetPort = portKind === 'nanohost-result' ? nanoHostResultPorts.get(host) : host.worker;
+    if (!targetPort) {
+      throw new ControlStoreWorkerError('unavailable', 'not-committed');
     }
-    // RA13: A revoked primary decisionCell can NEVER be replaced by a second stagePlan.
-    const primaryCell = frozen?.decisionCell ?? callOptions?.decisionCell;
-    if (primaryCell && readDecisionWord(primaryCell).state === 'REVOKED') {
-      throw new ControlStoreWorkerError('precondition', 'not-committed');
-    }
-    // RA18: A stagePermit deadline governs execution; an expired stagePermit must never execute.
-    const permitDeadline = callOptions?.stagePermit?.deadline;
-    if (permitDeadline) {
-      const effective = callOptions?.deadline
-        ? narrowDeadline(callOptions.deadline, permitDeadline)
-        : permitDeadline;
-      if (!hasRemainingTime(effective, nowMonotonicMs())) {
-        throw new ControlStoreWorkerError('busy', 'not-committed');
+    postRaw(targetPort, message, transferList);
+  };
+
+  const broadcastTestSeamControl = (message: CoreWriteTestSeamControlMessage): void => {
+    for (const host of hosts) {
+      if (!host.worker || host.failed || host.terminated) continue;
+      try {
+        postToWorkerHost(host, 'ordinary', message);
+      } catch {
+        // Worker exited concurrently; ignore test-seam broadcast failure.
       }
-    }
-    const permitCell = callOptions?.stagePermit?.decisionCell;
-    if (permitCell && readDecisionWord(permitCell).state === 'REVOKED') {
-      throw new ControlStoreWorkerError('precondition', 'not-committed');
     }
   };
 
-  const execute: SealedCoreWriteEntry<
-    Target,
-    Recovery,
-    Reservation,
-    SchemaFacts,
-    PubGuard,
-    CallOpts
-  >['execute'] = (
-    commandOrFrozen,
-    materialParts,
-    target,
-    recovery,
-    preparedCapacity,
-    schemaApplicationFacts,
-    publicationGuard,
-    schedulerWorkspaceId,
-    callOptions
+  const readWorkerClient = new CoreWriteC1ReadWorkerClient((worker, message) => {
+    postRaw(worker, message);
+  });
+
+  const adjustBacking = (
+    database: string | undefined,
+    inputDelta: number,
+    materialDelta: number,
+    host?: WriterHost
+  ): void => {
+    for (const entries of host ? [backing, host.backing] : [backing]) {
+      const current = entries.get(database) ?? { inputBytes: 0, materialBytes: 0 };
+      const inputBytes = Math.max(0, current.inputBytes + inputDelta);
+      const materialBytes = Math.max(0, current.materialBytes + materialDelta);
+      if (inputBytes === 0 && materialBytes === 0) entries.delete(database);
+      else entries.set(database, { inputBytes, materialBytes });
+    }
+  };
+
+  const releaseOutstanding = (database: string): void => {
+    const remaining = (outstanding.get(database) ?? 1) - 1;
+    if (remaining <= 0) outstanding.delete(database);
+    else outstanding.set(database, remaining);
+  };
+
+  const hasRootBackupHold = (): boolean => {
+    for (const ticket of backupTickets.values()) {
+      if (
+        ticket.database === undefined &&
+        (ticket.state === 'draining' || ticket.state === 'held')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const activeDatabaseHold = (database: string): CoreWriteDatabaseHold<TRecovery> | undefined => {
+    for (const ticket of backupTickets.values()) {
+      if (
+        ticket.database === database &&
+        (ticket.state === 'draining' || ticket.state === 'held')
+      ) {
+        return ticket;
+      }
+    }
+    return undefined;
+  };
+
+  const hasDatabaseHold = (database: string): boolean => activeDatabaseHold(database) !== undefined;
+
+  const hasConflictingBackupTicket = (databases: readonly string[]): boolean => {
+    const dbSet = new Set(databases);
+    for (const ticket of backupTickets.values()) {
+      if (ticket.state !== 'draining' && ticket.state !== 'held') continue;
+      if (ticket.database === undefined || dbSet.has(ticket.database)) return true;
+    }
+    return false;
+  };
+
+  const completeBackupDrain = (): void => {
+    for (const ticket of backupTickets.values()) {
+      if (
+        ticket.state !== 'draining' ||
+        !ticket.drain ||
+        [...pending.values()].some(
+          (entry) =>
+            entry.posted &&
+            (ticket.database === undefined ||
+              ('database' in entry.command && entry.command.database === ticket.database))
+        )
+      )
+        continue;
+      const done = ticket.drain;
+      ticket.drain = undefined;
+      done();
+    }
+  };
+
+  const submitRead = ((
+    input:
+      | {
+          readonly kind: 'snapshot';
+          readonly opening: {
+            readonly databaseKey: string;
+            readonly path: string;
+            readonly identity?: string | undefined;
+            readonly openingGeneration: OpeningGeneration;
+            readonly dataRoot?: string | undefined;
+          };
+          readonly request: BoundedSnapshotReadRequest<CoreWriteReadQueryName>;
+        }
+      | {
+          readonly kind: 'capture-gate';
+          readonly opening: {
+            readonly databaseKey: string;
+            readonly path: string;
+            readonly identity?: string | undefined;
+            readonly openingGeneration: OpeningGeneration;
+            readonly dataRoot?: string | undefined;
+          };
+          readonly request: CaptureGateReadRequest;
+        }
+      | {
+          readonly kind: 'product-readback';
+          readonly opening?:
+            | {
+                readonly databaseKey: string;
+                readonly path: string;
+                readonly identity?: string | undefined;
+                readonly openingGeneration: OpeningGeneration;
+                readonly dataRoot?: string | undefined;
+              }
+            | undefined;
+          readonly databaseKey: string;
+          readonly originalKey: CoreWriteOriginalKey;
+          readonly inputDigest: string;
+          readonly frozenCommand?: unknown;
+          readonly expectedProductDigest?: string | undefined;
+          readonly writerRealEndObserved: boolean;
+          readonly deadline: AbsoluteMonotonicDeadline;
+        },
+    signal?: AbortSignal
   ) => {
+    if (input.kind === 'snapshot') {
+      return readWorkerClient.readSnapshot(input.opening, input.request, signal);
+    }
+    if (input.kind === 'capture-gate') {
+      return readWorkerClient.readCaptureGate(input.opening, input.request, signal);
+    }
+    return readWorkerClient.readProductReadback({
+      opening: input.opening,
+      databaseKey: input.databaseKey,
+      originalKey: input.originalKey,
+      inputDigest: input.inputDigest,
+      frozenCommand: input.frozenCommand,
+      expectedProductDigest: input.expectedProductDigest,
+      writerRealEndObserved: input.writerRealEndObserved,
+      deadline: input.deadline,
+    });
+  }) as {
+    <QueryName extends CoreWriteReadQueryName>(
+      input: {
+        readonly kind: 'snapshot';
+        readonly opening: {
+          readonly databaseKey: string;
+          readonly path: string;
+          readonly identity?: string | undefined;
+          readonly openingGeneration: OpeningGeneration;
+          readonly dataRoot?: string | undefined;
+        };
+        readonly request: BoundedSnapshotReadRequest<QueryName>;
+      },
+      signal?: AbortSignal
+    ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>>;
+    (
+      input: {
+        readonly kind: 'capture-gate';
+        readonly opening: {
+          readonly databaseKey: string;
+          readonly path: string;
+          readonly identity?: string | undefined;
+          readonly openingGeneration: OpeningGeneration;
+          readonly dataRoot?: string | undefined;
+        };
+        readonly request: CaptureGateReadRequest;
+      },
+      signal?: AbortSignal
+    ): Promise<AsyncReadResult<readonly VerifiedWorkspaceCapture[]>>;
+    (input: {
+      readonly kind: 'product-readback';
+      readonly opening?:
+        | {
+            readonly databaseKey: string;
+            readonly path: string;
+            readonly identity?: string | undefined;
+            readonly openingGeneration: OpeningGeneration;
+            readonly dataRoot?: string | undefined;
+          }
+        | undefined;
+      readonly databaseKey: string;
+      readonly originalKey: CoreWriteOriginalKey;
+      readonly inputDigest: string;
+      readonly frozenCommand?: unknown;
+      readonly expectedProductDigest?: string | undefined;
+      readonly writerRealEndObserved: boolean;
+      readonly deadline: AbsoluteMonotonicDeadline;
+    }): ReturnType<CoreWriteC1ReadWorkerClient['readProductReadback']>;
+  };
+
+  const reconciler = new CoreWriteC1Reconciler({
+    listPossiblyDeliveredCommandIds: (hostIndex) => {
+      const ids: string[] = [];
+      for (const [id, entry] of pending) {
+        if (entry.host.index === hostIndex && entry.posted) ids.push(String(id));
+      }
+      return ids;
+    },
+    getHostIncarnation: (hostIndex) => hosts[hostIndex]!.incarnation,
+    isHostExited: (hostIncarnation) => {
+      for (const host of hosts) {
+        const tracker = host.exitedByIncarnation.get(hostIncarnation);
+        if (tracker) return tracker.terminated;
+      }
+      return false;
+    },
+    awaitHostExit: async (hostIncarnation) => {
+      for (const host of hosts) {
+        const tracker = host.exitedByIncarnation.get(hostIncarnation);
+        if (tracker) {
+          await tracker.exited.promise;
+          return;
+        }
+      }
+    },
+    hostIndexForDatabase: (databaseKey) => deps.openings.get(databaseKey)?.hostIndex,
+    hasLiveInFlight: (hostIndex, databaseKey, originalKey) => {
+      for (const entry of pending.values()) {
+        if (entry.host.index !== hostIndex) continue;
+        if ('database' in entry.command && entry.command.database !== databaseKey) continue;
+        if (
+          entry.originalKey.kind === originalKey.kind &&
+          entry.originalKey.scope === originalKey.scope &&
+          entry.originalKey.key === originalKey.key
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    executeProductReadback: ({
+      databaseKey,
+      originalKey,
+      inputDigest,
+      expectedProductDigest,
+      workerRealExitObserved,
+    }) => {
+      const opening = deps.openings.get(databaseKey);
+      const verifiedOpening =
+        opening?.acknowledged && !opening.closing && opening.path
+          ? {
+              databaseKey: opening.command.database,
+              path: opening.path,
+              identity: opening.identity,
+              openingGeneration: opening.openingGeneration,
+              dataRoot: opening.command.dataRoot,
+            }
+          : undefined;
+      return submitRead({
+        kind: 'product-readback',
+        opening: verifiedOpening,
+        databaseKey,
+        originalKey,
+        inputDigest,
+        frozenCommand: undefined,
+        expectedProductDigest,
+        writerRealEndObserved: workerRealExitObserved,
+        deadline: deadlineFromTimeoutMs(5_000),
+      });
+    },
+  });
+
+  const testSeamsController = new CoreWriteC1TestSeamController(reconciler, {
+    postLockRelease: (worker) => {
+      postRaw(worker, 'release');
+    },
+    sendPauseArm: (handleId, cutpoint, gateBuffer, target) => {
+      const message: CoreWriteTestSeamControlMessage = {
+        kind: 'core-write-test-seam',
+        protocolVersion: CONTROL_WORKER_VERSION,
+        action: 'arm-pause',
+        handleId,
+        cutpoint,
+        ...(target ? { target } : {}),
+        gateBuffer,
+      };
+      armedWorkerSeamMessages.set(handleId, message);
+      broadcastTestSeamControl(message);
+    },
+    sendPauseRelease: (handleId) => {
+      armedWorkerSeamMessages.delete(handleId);
+    },
+    sendPauseDisarm: (handleId) => {
+      armedWorkerSeamMessages.delete(handleId);
+      broadcastTestSeamControl({
+        kind: 'core-write-test-seam',
+        protocolVersion: CONTROL_WORKER_VERSION,
+        action: 'disarm-pause',
+        handleId,
+      });
+    },
+    sendKillArm: (handleId, target) => {
+      const message: CoreWriteTestSeamControlMessage = {
+        kind: 'core-write-test-seam',
+        protocolVersion: CONTROL_WORKER_VERSION,
+        action: 'arm-kill-after-commit',
+        handleId,
+        target,
+      };
+      armedWorkerSeamMessages.set(handleId, message);
+      broadcastTestSeamControl(message);
+    },
+    sendKillDisarm: (handleId) => {
+      armedWorkerSeamMessages.delete(handleId);
+      broadcastTestSeamControl({
+        kind: 'core-write-test-seam',
+        protocolVersion: CONTROL_WORKER_VERSION,
+        action: 'disarm-kill-after-commit',
+        handleId,
+      });
+    },
+    sendDropReplyArm: (handleId, target) => {
+      const message: CoreWriteTestSeamControlMessage = {
+        kind: 'core-write-test-seam',
+        protocolVersion: CONTROL_WORKER_VERSION,
+        action: 'arm-drop-reply',
+        handleId,
+        target,
+      };
+      armedWorkerSeamMessages.set(handleId, message);
+      broadcastTestSeamControl(message);
+    },
+    sendDropReplyDeliver: (handleId) => {
+      broadcastTestSeamControl({
+        kind: 'core-write-test-seam',
+        protocolVersion: CONTROL_WORKER_VERSION,
+        action: 'deliver-late-reply',
+        handleId,
+      });
+    },
+    sendDropReplyDisarm: (handleId) => {
+      armedWorkerSeamMessages.delete(handleId);
+      broadcastTestSeamControl({
+        kind: 'core-write-test-seam',
+        protocolVersion: CONTROL_WORKER_VERSION,
+        action: 'disarm-drop-reply',
+        handleId,
+      });
+    },
+  });
+  const unbindTestSeams = bindCoreWriteTestSeams(testSeamsController);
+
+  const allocateCommandId = (): number => {
+    const seeded = testSeamsController.consumeSeededCommandId();
+    if (seeded !== null) {
+      if (seeded >= nextId) {
+        nextId = seeded + 1;
+      }
+      return seeded;
+    }
+    return nextId++;
+  };
+
+  const executeBoundedCaptureGateRead = async (
+    request: CaptureGateReadRequest,
+    signal?: AbortSignal
+  ): Promise<AsyncReadResult<readonly VerifiedWorkspaceCapture[]>> => {
+    if (signal?.aborted) {
+      return { state: 'unavailable', kind: 'closing', reason: 'Capture-gate read signal aborted.' };
+    }
+    if (!hasRemainingTime(request.deadline, nowMonotonicMs())) {
+      return {
+        state: 'unavailable',
+        kind: 'busy-timeout',
+        reason: 'Capture-gate read deadline expired.',
+      };
+    }
+    const opening = deps.openings.get(request.databaseKey);
+    if (!opening?.acknowledged || opening.openingRequestId === undefined) {
+      return { state: 'unavailable', kind: 'not-open', reason: 'NanoHost opening is not ready.' };
+    }
+    if (opening.retirement || opening.closing) {
+      return { state: 'unavailable', kind: 'closing', reason: 'NanoHost opening is retiring.' };
+    }
+    if (opening.openingGeneration !== request.expectedOpeningGeneration) {
+      return {
+        state: 'unavailable',
+        kind: 'opening-mismatch',
+        reason: 'Capture-gate opening generation mismatch.',
+      };
+    }
+    const host = hosts[opening.hostIndex]!;
+    if (host.failed || reconciler.isHostIsolated(host.index)) {
+      return {
+        state: 'unavailable',
+        kind: 'recovery-required',
+        reason: 'Owning host requires recovery.',
+      };
+    }
+    const readerGeneration = ++nextReaderGeneration as ReaderGeneration;
+    opening.readerGeneration = readerGeneration;
+    opening.activeReaders += 1;
+    const readPromise = submitRead(
+      {
+        kind: 'capture-gate',
+        opening: {
+          databaseKey: opening.command.database,
+          path: opening.path,
+          identity: opening.identity,
+          openingGeneration: opening.openingGeneration,
+          dataRoot: opening.command.dataRoot,
+        },
+        request,
+      },
+      signal
+    );
+    opening.inFlightReads.add(readPromise);
     try {
-      validateControlConsistency(commandOrFrozen, callOptions);
+      return await readPromise;
+    } finally {
+      opening.inFlightReads.delete(readPromise);
+      opening.activeReaders = Math.max(0, opening.activeReaders - 1);
+    }
+  };
+
+  const executeBoundedSnapshotRead = async <QueryName extends CoreWriteReadQueryName>(
+    request: BoundedSnapshotReadRequest<QueryName>,
+    signal?: AbortSignal
+  ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>> => {
+    if (signal?.aborted) {
+      return { state: 'unavailable', kind: 'closing', reason: 'Read signal aborted.' };
+    }
+    if (!hasRemainingTime(request.deadline, nowMonotonicMs())) {
+      return { state: 'unavailable', kind: 'busy-timeout', reason: 'Read deadline expired.' };
+    }
+    const opening = deps.openings.get(request.databaseKey);
+    if (!opening?.acknowledged) {
+      return { state: 'unavailable', kind: 'not-open', reason: 'Database is not open.' };
+    }
+    if (opening.retirement || opening.closing) {
+      return { state: 'unavailable', kind: 'closing', reason: 'Database opening is retiring.' };
+    }
+    if (opening.openingGeneration !== request.expectedOpeningGeneration) {
+      return {
+        state: 'unavailable',
+        kind: 'opening-mismatch',
+        reason: 'Opening generation does not match expected generation.',
+      };
+    }
+    const host = hosts[opening.hostIndex]!;
+    if (host.failed || reconciler.isHostIsolated(host.index)) {
+      return {
+        state: 'unavailable',
+        kind: 'recovery-required',
+        reason: 'Owning host requires recovery.',
+      };
+    }
+    const readerGeneration = ++nextReaderGeneration as ReaderGeneration;
+    opening.readerGeneration = readerGeneration;
+    opening.activeReaders += 1;
+    const readPromise = (async (): Promise<
+      AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>
+    > => {
+      if (request.queryName === 'nanohost.capture-gate') {
+        const result = await executeBoundedCaptureGateRead(
+          {
+            commandClass: 'read',
+            databaseKey: request.databaseKey,
+            expectedOpeningGeneration: request.expectedOpeningGeneration,
+            input: request.params as CoreWriteReadQueryMap['nanohost.capture-gate']['params'],
+            deadline: request.deadline,
+          },
+          signal
+        );
+        return result as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+      }
+      return await submitRead(
+        {
+          kind: 'snapshot',
+          opening: {
+            databaseKey: opening.command.database,
+            path: opening.path,
+            identity: opening.identity,
+            openingGeneration: opening.openingGeneration,
+            dataRoot: opening.command.dataRoot,
+          },
+          request,
+        },
+        signal
+      );
+    })();
+    opening.inFlightReads.add(readPromise);
+    try {
+      return await readPromise;
+    } finally {
+      opening.inFlightReads.delete(readPromise);
+      opening.activeReaders = Math.max(0, opening.activeReaders - 1);
+    }
+  };
+
+  const reader: BoundedSnapshotReader = Object.freeze({
+    readSnapshot: <QueryName extends CoreWriteReadQueryName>(
+      rawRequest: BoundedSnapshotReadRequest<QueryName>,
+      signal?: AbortSignal
+    ) => {
+      try {
+        const request = freezePlainEntryValue(rawRequest);
+        return executeBoundedSnapshotRead(request, signal);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    },
+    readCaptureGate: (rawRequest: CaptureGateReadRequest, signal?: AbortSignal) => {
+      try {
+        const request = freezePlainEntryValue(rawRequest);
+        return executeBoundedCaptureGateRead(request, signal);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    },
+  });
+
+  const copyPublicInput = <T>(_databaseKey: string, value: T): T => {
+    try {
+      return freezePlainEntryValue(value);
+    } catch (error) {
+      if (error instanceof CoreWriteEntryError) {
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      }
+      throw error;
+    }
+  };
+
+  const getOpeningRef = (databaseKey: string): CoreWriteOwnerRef | null => {
+    const opening = deps.openings.get(databaseKey);
+    if (!opening?.acknowledged) return null;
+    const ownerKind: CoreWriteOwnerRef['kind'] =
+      opening.command.serverOwner?.owner === 'nanohost'
+        ? 'nanohost'
+        : opening.command.serverOwner?.owner === 'communication'
+          ? 'communication'
+          : opening.command.physicalScope
+            ? 'app'
+            : opening.command.productOwner?.kind === 'workspace'
+              ? 'workspace'
+              : 'server';
+    const ownerId =
+      opening.command.serverOwner?.owner ??
+      opening.command.physicalScope?.appId ??
+      (opening.command.productOwner?.kind === 'workspace'
+        ? opening.command.productOwner.workspaceId
+        : 'core');
+    const ref = Object.freeze({
+      kind: ownerKind,
+      ownerId,
+      databaseKey,
+      openingGeneration: opening.openingGeneration,
+    });
+    const host = hosts[opening.hostIndex]!;
+    openingRefBindings.set(ref, {
+      clientIncarnationId,
+      hostIncarnation: host.incarnation,
+      identity: opening.identity,
+    });
+    return ref;
+  };
+
+  const revokeConnectionCommands = (connectionId: string): number =>
+    connectionRegistry.revoke(connectionId);
+
+  registerDefaultRevokeConnectionCommands((connectionId) => revokeConnectionCommands(connectionId));
+
+  const complete = (
+    id: number,
+    reply?: SuccessReply,
+    error?:
+      | ControlStoreWorkerError
+      | PendingRequestCommandError
+      | OperationError
+      | AgentEnvironmentSnapshotPreparationError
+      | Error,
+    releaseMaterialBytes = true
+  ): void => {
+    const entry = pending.get(id);
+    if (entry === undefined) return;
+    pending.delete(id);
+    entry.productPublication?.detach();
+    entry.detachAbort?.();
+    entry.detachConnection?.();
+    if (entry.deadlineTimer !== undefined) {
+      clearTimeout(entry.deadlineTimer);
+      entry.deadlineTimer = undefined;
+    }
+    if (releaseMaterialBytes) {
+      adjustBacking(
+        'database' in entry.command ? entry.command.database : undefined,
+        -entry.inputBytes,
+        -entry.materialBytes,
+        entry.host
+      );
+      for (const reservation of entry.capacity) {
+        entry.host.capacity.delete(reservation);
+        reservation.release();
+      }
+      for (const lease of entry.workspaceLeases) {
+        entry.host.capacity.delete(lease);
+        lease.release();
+      }
+    }
+    if (entry.progressCopy) {
+      entry.progressCopy.credit.borrowing = false;
+      if (entry.progressCopy.credit.active) {
+        entry.progressCopy.credit.remainingBytes += entry.progressCopy.bytes;
+        deps.adjustProgressCopyBytes(entry.progressCopy.credit.database, entry.progressCopy.bytes);
+      }
+    }
+    if (entry.counted && 'database' in entry.command) {
+      releaseOutstanding(entry.command.database);
+    }
+    if (entry.closeout) entry.closeout.borrowing = false;
+    entry.host.pending -= 1;
+    if (!entry.callerSettledEarly) {
+      if (error !== undefined) {
+        attachClassifiedWriteInputDigest(error, entry.inputDigest);
+        entry.reject(error);
+      } else if (reply !== undefined) {
+        entry.resolve(reply);
+      } else {
+        const err = new ControlStoreWorkerError('unavailable', 'unknown');
+        attachClassifiedWriteInputDigest(err, entry.inputDigest);
+        entry.reject(err);
+      }
+    }
+    if (entry.host.pending === 0) entry.host.worker?.unref();
+    completeBackupDrain();
+  };
+
+  const fail = (host: WriterHost): void => {
+    if (host.supervisionTimer) {
+      clearTimeout(host.supervisionTimer);
+      host.supervisionTimer = undefined;
+    }
+    if (host.failed) return;
+    host.failed = true;
+    reconciler.isolateHost(host.index, 'worker-host-failed');
+    for (const opening of deps.openings.values()) {
+      if (opening.hostIndex === host.index) deps.invalidateSchemaHandoff(opening);
+    }
+    for (const [id, entry] of pending) {
+      if (entry.host !== host) continue;
+      const posted = entry.posted;
+      complete(
+        id,
+        undefined,
+        new ControlStoreWorkerError('unavailable', posted ? 'unknown' : 'not-committed'),
+        !posted
+      );
+    }
+    void host.worker?.terminate();
+  };
+
+  const schemaApplicationFactsCurrent = (entry: PendingEntry<TRecovery>): boolean => {
+    if (entry.command.operation !== 'schema-application') return true;
+    const facts = entry.schemaApplicationFacts;
+    if (!facts) return false;
+    try {
+      return isDeepStrictEqual(
+        facts.captured,
+        ControlSchemaApplicationFactsSchema.parse(facts.capture())
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const receivePhysicalForecast = async (
+    value: unknown,
+    host: WriterHost,
+    v101OriginalSlot = false
+  ): Promise<void> => {
+    const parsed = ControlPhysicalForecastSchema.safeParse(value);
+    if (!parsed.success) {
+      fail(host);
+      return;
+    }
+    const forecast = parsed.data;
+    const entry = pending.get(forecast.id);
+    const opening = deps.openings.get(forecast.database);
+    if (
+      !entry ||
+      entry.host !== host ||
+      !entry.posted ||
+      entry.physicalForecasted ||
+      !('database' in entry.command) ||
+      entry.command.database !== forecast.database ||
+      !opening ||
+      opening.hostIndex !== host.index
+    ) {
+      fail(host);
+      return;
+    }
+    entry.physicalForecasted = true;
+    let decision: 'admitted' | 'no-space' | 'unavailable' | 'precondition' = 'admitted';
+    const reserved: NativeCapacityReservation[] = [];
+    try {
+      if (!schemaApplicationFactsCurrent(entry))
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      if (entry.command.operation === 'open' && opening.command.physicalScope) {
+        const scope = opening.command.physicalScope;
+        const dataRoot = opening.command.dataRoot;
+        if (!dataRoot) throw new ControlStoreWorkerError('precondition', 'not-committed');
+        const [current, currentPath, currentRoot] = await Promise.all([
+          stat(opening.path),
+          realpath(opening.command.path),
+          realpath(dataRoot),
+        ]);
+        if (
+          pending.get(forecast.id) !== entry ||
+          deps.openings.get(forecast.database) !== opening ||
+          host.failed
+        )
+          throw new ControlStoreWorkerError('unavailable', 'not-committed');
+        if (
+          currentPath !== opening.path ||
+          `${current.dev}:${current.ino}` !== opening.identity ||
+          deps.lightAppDbPath(currentRoot, scope.workspaceId, scope.appId) !== opening.path
+        )
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+      const root = opening.command.dataRoot ?? dirname(opening.path);
+      const admission =
+        opening.command.dataRoot === undefined
+          ? deps.fileAdmissionForPath(opening.path)
+          : deps.fileAdmissions.get(resolve(root));
+      if (!admission) throw new Error('Missing native capacity owner.');
+      const physicalRoot = dirname(opening.path);
+      const schemaHistoryRoot =
+        opening.command.initialize === 'workspace' &&
+        opening.command.productOwner?.kind === 'workspace' &&
+        opening.command.dataRoot
+          ? resolveDataRootPath(
+              opening.command.dataRoot,
+              'workspaces',
+              opening.command.productOwner.workspaceId,
+              'knowledge',
+              'schema',
+              'history'
+            )
+          : undefined;
+      for (const file of forecast.files) {
+        const target = resolve(file.path);
+        if (
+          target !== physicalRoot &&
+          !target.startsWith(`${physicalRoot}/`) &&
+          (schemaHistoryRoot === undefined ||
+            (target !== schemaHistoryRoot && !target.startsWith(`${schemaHistoryRoot}/`)))
+        )
+          throw new Error('Physical forecast is outside its admitted scope.');
+        reserved.push(
+          admission.forPath(target).reserve(
+            {
+              stagingBytes: 0n,
+              extractionBytes: 0n,
+              derivativeBytes: 0n,
+              publicationBytes: BigInt(file.publicationBytes),
+            },
+            'ordinary'
+          )
+        );
+      }
+      for (const reservation of reserved) {
+        entry.capacity.push(reservation);
+        host.capacity.add(reservation);
+      }
+    } catch (error) {
+      for (const reservation of reserved) reservation.release();
+      decision =
+        error instanceof ControlStoreWorkerError && error.code === 'precondition'
+          ? 'precondition'
+          : deps.isFileAdmissionError(error)
+            ? 'no-space'
+            : 'unavailable';
+    }
+    try {
+      if (v101OriginalSlot) {
+        const slotReply: CoreWriteOriginalSlotWireMessage = {
+          kind: 'core-write-original-slot',
+          protocolVersion: CONTROL_WORKER_VERSION,
+          hostIncarnation: host.incarnation,
+          message: {
+            slotKind: 'forecast-decision',
+            id: forecast.id,
+            database: forecast.database,
+            decision,
+          },
+        };
+        postToWorkerHost(host, 'ordinary', slotReply);
+      } else {
+        postToWorkerHost(
+          host,
+          'ordinary',
+          ControlPhysicalForecastDecisionSchema.parse({
+            version: CONTROL_WORKER_VERSION,
+            id: forecast.id,
+            database: forecast.database,
+            operation: 'physical-forecast',
+            decision,
+          })
+        );
+      }
+    } catch {
+      fail(host);
+    }
+  };
+
+  const receive = (rawValue: unknown, host: WriterHost): void => {
+    if (
+      rawValue !== null &&
+      typeof rawValue === 'object' &&
+      'kind' in rawValue &&
+      (rawValue as { kind?: unknown }).kind === 'core-write-test-seam-event'
+    ) {
+      const seamEvent = rawValue as CoreWriteTestSeamEventMessage;
+      if (seamEvent.event === 'pause-reached') {
+        testSeamsController.notifyWorkerPaused(seamEvent.handleId, seamEvent.observation);
+      } else if (seamEvent.event === 'kill-fired') {
+        testSeamsController.notifyWorkerKilled(seamEvent.handleId, seamEvent.observation);
+      } else if (seamEvent.event === 'reply-dropped') {
+        testSeamsController.notifyReplyDropped(seamEvent.handleId, seamEvent.observation);
+      }
+      return;
+    }
+    if (isCoreWriteOriginalSlotWireMessage(rawValue)) {
+      const slotMsg = rawValue as CoreWriteOriginalSlotWireMessage;
+      if (slotMsg.message.slotKind === 'forecast') {
+        void receivePhysicalForecast(
+          {
+            version: CONTROL_WORKER_VERSION,
+            id: slotMsg.message.id,
+            database: slotMsg.message.database,
+            status: 'physical-forecast',
+            files: slotMsg.message.files,
+          },
+          host,
+          true
+        );
+      }
+      return;
+    }
+    if (
+      rawValue !== null &&
+      typeof rawValue === 'object' &&
+      'status' in rawValue &&
+      rawValue.status === 'physical-forecast'
+    ) {
+      void receivePhysicalForecast(rawValue, host, false);
+      return;
+    }
+    let value: ControlWorkerReply;
+    let wireAck: CommandFinalAck | undefined;
+    let wireOutcome: CoreWriteClassifiedOutcome | undefined;
+    let wireHostIncarnation: string | undefined;
+    if (isCoreWriteWireReplyEnvelope(rawValue)) {
+      const replyEnv = rawValue as {
+        readonly reply: ControlWorkerReply;
+        readonly ack?: CommandFinalAck | undefined;
+        readonly outcome?: CoreWriteClassifiedOutcome | undefined;
+        readonly hostIncarnation?: string | undefined;
+      };
+      value = replyEnv.reply;
+      wireAck = replyEnv.ack;
+      wireOutcome = replyEnv.outcome;
+      wireHostIncarnation = replyEnv.hostIncarnation;
+    } else if (isControlWorkerReply(rawValue)) {
+      value = rawValue;
+    } else {
+      fail(host);
+      return;
+    }
+    const entry = pending.get(value.id);
+    if (
+      entry === undefined ||
+      entry.host !== host ||
+      !entry.posted ||
+      (wireHostIncarnation !== undefined && wireHostIncarnation !== entry.hostIncarnation) ||
+      (wireAck !== undefined &&
+        (wireAck.hostIncarnation !== entry.hostIncarnation ||
+          wireAck.commandId !== value.id ||
+          wireAck.operation !== entry.command.operation ||
+          wireAck.originalKey.kind !== entry.originalKey.kind ||
+          wireAck.originalKey.scope !== entry.originalKey.scope ||
+          wireAck.originalKey.key !== entry.originalKey.key)) ||
+      (value.status === 'ok' && value.operation !== entry.command.operation) ||
+      (value.status === 'ok' &&
+        value.operation === 'server-work-owner' &&
+        entry.command.operation === 'server-work-owner' &&
+        value.result?.kind !== entry.command.mutation.kind) ||
+      (value.status === 'ok' &&
+        value.operation === 'nanohost-owner' &&
+        entry.command.operation === 'nanohost-owner' &&
+        value.result?.kind !== entry.command.mutation.kind) ||
+      (value.status === 'ok' &&
+        value.operation === 'communication-owner' &&
+        entry.command.operation === 'communication-owner' &&
+        value.result?.stage !== entry.command.stage) ||
+      (value.status === 'error' &&
+        value.domain !== undefined &&
+        value.domain.operation !== entry.command.operation)
+    ) {
+      fail(host);
+      return;
+    }
+    entry.productPublication?.receipt.resolve();
+    if (!entry.postedAsEnvelope) {
+      if (value.status === 'error') {
+        complete(
+          value.id,
+          undefined,
+          new ControlStoreWorkerError(value.code, value.commit, value.domain, wireOutcome)
+        );
+      } else {
+        complete(value.id, value);
+      }
+      return;
+    }
+    if (wireAck === undefined) {
+      complete(value.id, undefined, new ControlStoreWorkerError('unavailable', 'unknown'));
+      fail(host);
+      return;
+    }
+    const ack: CommandFinalAck = wireAck;
+    if (entry.callerSettledEarly) {
+      if (reconciler.settleLateAckOnce(ack, entry.decisionCell)) {
+        testSeamsController.emitAck(ack);
+      }
+      complete(value.id);
+      const stillHasEarlySettledOnHost = [...pending.values()].some(
+        (other) => other.host === host && other.callerSettledEarly
+      );
+      if (!stillHasEarlySettledOnHost && !host.failed) {
+        if (host.supervisionTimer) {
+          clearTimeout(host.supervisionTimer);
+          host.supervisionTimer = undefined;
+        }
+        reconciler.clearLiveHostIsolationOnLateAck(host.index);
+      }
+      return;
+    }
+    testSeamsController.emitAck(ack);
+    if (
+      value.status === 'error' &&
+      entry.command.operation === 'schema-application' &&
+      value.commit === 'not-committed' &&
+      !entry.physicalForecasted &&
+      value.domain?.operation === 'schema-application' &&
+      'details' in value.domain &&
+      value.domain.details !== undefined &&
+      'actualReport' in value.domain.details &&
+      !schemaApplicationFactsCurrent(entry)
+    ) {
+      complete(value.id, undefined, new ControlStoreWorkerError('precondition', 'not-committed'));
+      return;
+    }
+    if (value.status === 'error') {
+      complete(
+        value.id,
+        undefined,
+        entry.command.operation === 'journal' &&
+          entry.command.input.kind === 'aep-snapshot-record' &&
+          value.commit === 'not-committed' &&
+          value.code === 'snapshot-preparation-failed'
+          ? deps.createAgentEnvironmentSnapshotPreparationError(
+              new ControlStoreWorkerError(value.code, value.commit, value.domain, wireOutcome, ack)
+            )
+          : value.commit === 'not-committed' && value.domain?.code === 'core.protocol.invalid_delta'
+            ? deps.createItemDeltaProtocolError(entry.command.operation !== 'server-work-owner')
+            : (entry.command.operation === 'products' ||
+                  entry.command.operation === 'transition') &&
+                value.commit === 'not-committed' &&
+                value.domain &&
+                value.domain.operation !== 'resolved-agent-setup' &&
+                ['request_executing', 'thread_busy', 'conflict'].includes(value.domain.code)
+              ? new PendingRequestCommandError(
+                  value.domain.code,
+                  value.domain.message,
+                  value.domain.status,
+                  {
+                    cause: new ControlStoreWorkerError(
+                      value.code,
+                      value.commit,
+                      value.domain,
+                      wireOutcome,
+                      ack
+                    ),
+                  }
+                )
+              : new ControlStoreWorkerError(
+                  value.code,
+                  value.commit,
+                  value.domain,
+                  wireOutcome,
+                  ack
+                )
+      );
+    } else {
+      entry.onInternalFinalAck?.(ack);
+      complete(value.id, value);
+    }
+  };
+
+  let executeInternalRef!: (
+    command: ControlWorkerCommand,
+    args?: CoreWriteEntryExecuteArgs<TRecovery>,
+    internalFlags?: {
+      readonly internalReattachOpen?: boolean | undefined;
+      readonly onInternalFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
+    }
+  ) => Promise<SuccessReply>;
+
+  const reattachHostAndReopen = (
+    host: WriterHost,
+    failedIncarnation: string,
+    openingsOnHost: readonly [string, TOpening][]
+  ): Promise<boolean> => {
+    if (host.reattachPromise) return host.reattachPromise;
+    let task!: Promise<boolean>;
+    task = (async (): Promise<boolean> => {
+      try {
+        await reconciler.awaitWorkerExit(failedIncarnation);
+        if (deps.isStoppingOrClosed()) return false;
+        const injectedFailure = testSeamsController.consumeReattachFailure({
+          hostIndex: host.index,
+          failedHostIncarnation: failedIncarnation,
+          databaseKey: openingsOnHost[0]?.[0] ?? '',
+        });
+        if (injectedFailure !== null) {
+          reconciler.markHostReattachFailed(host.index);
+          return false;
+        }
+        host.incarnationSeq += 1;
+        const nextIncarnation = `host-${host.index}#${host.incarnationSeq}`;
+        const nextExited = Promise.withResolvers<void>();
+        host.incarnation = nextIncarnation;
+        host.failed = false;
+        host.worker = undefined;
+        host.terminated = false;
+        host.exited = nextExited;
+        host.exitedByIncarnation.set(nextIncarnation, { exited: nextExited, terminated: false });
+        startWorker(host);
+        for (const [, opening] of openingsOnHost) {
+          if (deps.isStoppingOrClosed() || host.failed) {
+            reconciler.markHostReattachFailed(host.index);
+            return false;
+          }
+          const reply = await executeInternalRef(
+            {
+              ...opening.command,
+              create: false,
+              operation: 'open',
+            },
+            {
+              targetHostIndex: host.index,
+            },
+            {
+              internalReattachOpen: true,
+            }
+          );
+          opening.identity = deps.readPhysicalDatabaseIdentity(opening.path).identity;
+          opening.openingGeneration = (opening.openingGeneration + 1) as OpeningGeneration;
+          opening.openingRequestId = reply.id;
+        }
+        reconciler.markHostReattached(host.index, failedIncarnation);
+        return true;
+      } catch {
+        fail(host);
+        reconciler.markHostReattachFailed(host.index);
+        return false;
+      } finally {
+        if (host.reattachPromise === task) host.reattachPromise = undefined;
+      }
+    })();
+    host.reattachPromise = task;
+    return task;
+  };
+
+  const reattachIsolatedHost = async (
+    hostIndex: CoreWriteHostIndex,
+    databaseKey = ''
+  ): Promise<boolean> => {
+    const host = hosts[hostIndex];
+    if (!host) return false;
+    const previousIncarnation = host.incarnation;
+    await reconciler.awaitWorkerExit(previousIncarnation);
+    const injectedFailure = testSeamsController.consumeReattachFailure({
+      hostIndex,
+      failedHostIncarnation: previousIncarnation,
+      databaseKey,
+    });
+    if (injectedFailure !== null) {
+      reconciler.markHostReattachFailed(hostIndex);
+      return false;
+    }
+    host.incarnationSeq += 1;
+    const nextIncarnation = `host-${hostIndex}#${host.incarnationSeq}`;
+    const nextExited = Promise.withResolvers<void>();
+    host.incarnation = nextIncarnation;
+    host.failed = false;
+    host.worker = undefined;
+    host.terminated = false;
+    host.exited = nextExited;
+    host.exitedByIncarnation.set(nextIncarnation, { exited: nextExited, terminated: false });
+    reconciler.markHostReattached(hostIndex, previousIncarnation);
+    return true;
+  };
+
+  const startWorker = (host: WriterHost): Worker => {
+    if (host.worker) return host.worker;
+    const resultChannel = host === hosts[0] ? new MessageChannel() : undefined;
+    if (resultChannel) {
+      resultChannel.port1.unref();
+      nanoHostResultPorts.set(host, resultChannel.port1);
+    }
+    const resultOptions = {
+      workerData: {
+        hostIndex: host.index,
+        hostIncarnation: host.incarnation,
+        ...(resultChannel ? { nanoHostResultPort: resultChannel.port2 } : {}),
+      },
+      ...(resultChannel ? { transferList: [resultChannel.port2] } : {}),
+    };
+    if (import.meta.url.endsWith('.ts') && process.env.VITEST === 'true') {
+      host.worker = new Worker(
+        pathToFileURL(
+          join(tmpdir(), 'nanocore-worker', 'dist', 'storage', 'control-store-worker.mjs')
+        ),
+        resultOptions
+      );
+    } else if (import.meta.url.endsWith('.ts')) {
+      const require = createRequire(import.meta.url);
+      const loader = pathToFileURL(require.resolve('tsx/esm/api')).href;
+      const entryUrl = new URL('./control-store-worker.ts', import.meta.url).href;
+      host.worker = new Worker(
+        `import(${JSON.stringify(loader)}).then(({register}) => { register(); return import(${JSON.stringify(entryUrl)}); });`,
+        { ...resultOptions, eval: true }
+      );
+    } else {
+      host.worker = new Worker(
+        new URL('./control-store-worker.bundle.mjs', import.meta.url),
+        resultOptions
+      );
+    }
+    const hostIncarnation = host.incarnation;
+    host.worker.on('message', (value: unknown) => receive(value, host));
+    host.worker.on('messageerror', () => fail(host));
+    host.worker.on('error', () => fail(host));
+    host.worker.on('exit', () => {
+      nanoHostResultPorts.get(host)?.close();
+      fail(host);
+      for (const [database, bytes] of host.backing) {
+        adjustBacking(database, -bytes.inputBytes, -bytes.materialBytes);
+      }
+      host.backing.clear();
+      for (const reservation of host.capacity) reservation.release();
+      host.capacity.clear();
+      host.terminated = true;
+      host.exited.resolve();
+      const tracker = host.exitedByIncarnation.get(hostIncarnation);
+      if (tracker) {
+        tracker.terminated = true;
+        tracker.exited.resolve();
+      }
+      if (!deps.isStoppingOrClosed()) {
+        const openingsOnHost = [...deps.openings.entries()].filter(
+          ([, opening]) =>
+            opening.hostIndex === host.index && opening.acknowledged && !opening.retirement
+        );
+        if (openingsOnHost.length > 0) {
+          void reattachHostAndReopen(host, hostIncarnation, openingsOnHost);
+        }
+      }
+    });
+    host.worker.unref();
+    for (const seamMessage of armedWorkerSeamMessages.values()) {
+      try {
+        postToWorkerHost(host, 'ordinary', seamMessage);
+      } catch {
+        // Ignore if worker exited immediately.
+      }
+    }
+    return host.worker;
+  };
+
+  const postingAllowed = (entry: PendingEntry<TRecovery>): boolean => {
+    const { posted, ready, command, recovery } = entry;
+    if (posted || !ready || hasRootBackupHold()) return false;
+    if (!('database' in command) || !hasDatabaseHold(command.database)) return true;
+    if (!recovery) return false;
+    if (deps.isCaptureReadRecovery(recovery) !== null) return true;
+    return deps.isWorkspaceCapturePinPost(command, recovery, activeDatabaseHold(command.database));
+  };
+
+  const validateConnectionCurrency = (
+    command: ControlWorkerCommand,
+    expectedTenure: HostTenureBinding | null | undefined,
+    cell: DecisionCellRef | MultiStageDecisionPlan
+  ): ControlStoreWorkerError | null => {
+    const family = resolveHostAuthorityWriteFamily(command);
+    const requiresLiveConn = family === null || requiresCurrentReadyTenure(family);
+    if (
+      requiresLiveConn &&
+      expectedTenure?.connectionId &&
+      connectionRegistry.isRevoked(expectedTenure.connectionId)
+    ) {
+      if ('stages' in cell) tryMainRevokeStagePlan(cell);
+      else tryMainRevoke(cell);
+      return new ControlStoreWorkerError('precondition', 'not-committed');
+    }
+    return null;
+  };
+
+  const postChecked = (entry: PendingEntry<TRecovery>): void => {
+    if (entry.posted || pending.get(entry.request.id) !== entry) return;
+    const publication = entry.productPublication;
+    const opening =
+      'database' in entry.command ? deps.openings.get(entry.command.database) : undefined;
+    try {
+      deps.assertFrozenCall(entry.command, entry.recovery, opening, true);
+      if (entry.command.operation === 'open' && entry.recovery !== undefined) {
+        deps.assertFrozenWorkspaceWriter(entry.recovery);
+      }
+    } catch (error) {
+      complete(entry.request.id, undefined, error as ControlStoreWorkerError | OperationError);
+      return;
+    }
+    if (!postingAllowed(entry)) return;
+    try {
+      if (entry.schedulerWorkspaceId !== undefined) {
+        const dataRoot = opening?.command.dataRoot;
+        if (dataRoot === undefined)
+          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+        assertScopeAdmitted(dataRoot, 'workspace', entry.schedulerWorkspaceId);
+      }
+    } catch (error) {
+      complete(entry.request.id, undefined, error as ControlStoreWorkerError | OperationError);
+      return;
+    }
+    if (!schemaApplicationFactsCurrent(entry)) {
+      complete(
+        entry.request.id,
+        undefined,
+        new ControlStoreWorkerError('precondition', 'not-committed')
+      );
+      return;
+    }
+    const postBindingError = validateConnectionCurrency(
+      entry.command,
+      entry.expectedTenure,
+      entry.stagePlan ?? entry.decisionCell
+    );
+    if (postBindingError) {
+      complete(entry.request.id, undefined, postBindingError);
+      return;
+    }
+    if (
+      readDecisionWord(entry.decisionCell).state === 'REVOKED' ||
+      !hasRemainingTime(entry.deadline, nowMonotonicMs())
+    ) {
+      tryMainRevoke(entry.decisionCell);
+      complete(
+        entry.request.id,
+        undefined,
+        new ControlStoreWorkerError('precondition', 'not-committed')
+      );
+      return;
+    }
+    if (
+      !entry.internalReattachOpen &&
+      entry.command.operation !== 'shutdown' &&
+      entry.command.operation !== 'shutdown-readers' &&
+      reconciler.isHostIsolated(entry.host.index)
+    ) {
+      complete(
+        entry.request.id,
+        undefined,
+        new ControlStoreWorkerError('unavailable', 'not-committed')
+      );
+      return;
+    }
+    const isNanoHostResult =
+      entry.command.operation === 'core-journal' &&
+      isNanoHostResultCoreJournalKind(entry.command.input.kind);
+    if (publication && performance.now() >= publication.guard.deadline) {
+      complete(
+        entry.request.id,
+        undefined,
+        new ControlStoreWorkerError('precondition', 'not-committed')
+      );
+      return;
+    }
+    entry.posted = true;
+    try {
+      const request = entry.request;
+      const portKind: CoreWritePortKind = isNanoHostResult ? 'nanohost-result' : 'ordinary';
+      const {
+        version: _v,
+        id: _id,
+        ...innerCommandWithoutHeader
+      } = request as ControlWorkerRequest & { version: number; id: number };
+      const innerCommand = innerCommandWithoutHeader as ControlWorkerCommand;
+      const transferList =
+        'content' in innerCommand && innerCommand.content !== undefined
+          ? [innerCommand.content]
+          : [];
+      let predecessorCommandId: number | undefined;
+      if (portKind === 'nanohost-result' && 'database' in request) {
+        for (const [otherId, otherEntry] of pending) {
+          if (
+            otherId === request.id ||
+            otherEntry.host !== entry.host ||
+            !otherEntry.posted ||
+            !('database' in otherEntry.command) ||
+            otherEntry.command.database !== request.database
+          )
+            continue;
+          const otherIsNanoHostResult =
+            otherEntry.command.operation === 'core-journal' &&
+            isNanoHostResultCoreJournalKind(otherEntry.command.input.kind);
+          if (!otherIsNanoHostResult) {
+            if (predecessorCommandId === undefined || otherId > predecessorCommandId) {
+              predecessorCommandId = otherId;
+            }
+          }
+        }
+      }
+      const envelope: CoreWriteWireCommandEnvelope = {
+        kind: 'core-write-command',
+        protocolVersion: CONTROL_WORKER_VERSION,
+        hostIncarnation: entry.hostIncarnation,
+        id: request.id,
+        operation: request.operation,
+        portKind,
+        crossPortOrder: {
+          causalLaneKey:
+            'database' in entry.command ? entry.command.database : `host:${entry.host.index}`,
+          barrierEpoch: entry.host.barrierEpoch,
+          ...(predecessorCommandId !== undefined ? { predecessorCommandId } : {}),
+        },
+        originalKey: entry.originalKey,
+        inputDigest: entry.inputDigest,
+        expectedTenure: entry.expectedTenure,
+        deadline: entry.deadline,
+        decisionCell: entry.decisionCell,
+        stagePlan: entry.stagePlan,
+        command: innerCommand,
+      };
+      const isPlainShutdown =
+        request.operation === 'shutdown-readers' ||
+        (request.operation === 'shutdown' && !request.coldUsers?.length);
+      entry.postedAsEnvelope = !isPlainShutdown;
+      const wireMessage: ControlWorkerRequest | CoreWriteWireCommandEnvelope = isPlainShutdown
+        ? request
+        : ({
+            ...('database' in request ? { database: request.database } : {}),
+            ...envelope,
+          } as CoreWriteWireCommandEnvelope);
+      emitCoreWriteEntryObservation({
+        kind: 'post',
+        operation: request.operation,
+        databaseKey: 'database' in entry.command ? entry.command.database : 'control-store',
+        originalKey: entry.originalKey,
+        inputDigest: entry.inputDigest,
+        attemptId: request.id,
+        connectionGeneration: entry.expectedTenure?.connectionGeneration,
+      });
+      postToWorkerHost(entry.host, portKind, wireMessage, transferList);
+      if ('database' in entry.command && typeof entry.command.database === 'string') {
+        reconciler.recordPostedIncarnation(
+          entry.command.database,
+          entry.originalKey,
+          entry.hostIncarnation
+        );
+        reconciler.recordSubmittedInputDigest(
+          entry.command.database,
+          entry.originalKey,
+          entry.inputDigest
+        );
+      }
+    } catch {
+      entry.posted = false;
+      complete(
+        entry.request.id,
+        undefined,
+        new ControlStoreWorkerError('invalid-request', 'not-committed')
+      );
+      return;
+    }
+    if (publication) {
+      publication.guard.postedSettlement = Promise.race([
+        publication.receipt.promise,
+        entry.host.exited.promise,
+      ]);
+    }
+  };
+
+  const post = (entry: PendingEntry<TRecovery>): void => {
+    const { command, recovery } = entry;
+    const captureRead = recovery !== undefined ? deps.isCaptureReadRecovery(recovery) : null;
+    const unscoped = command.operation === 'open' && command.unscopedFile;
+    const unregistered =
+      recovery !== undefined &&
+      deps.isUnregisteredBindingRecovery(recovery) &&
+      (command.operation === 'open' || command.operation === 'recovery-capture-pin');
+    if (!captureRead && !unscoped && !unregistered) {
+      postChecked(entry);
+      return;
+    }
+    if (entry.checkingPost || pending.get(entry.request.id) !== entry || !postingAllowed(entry)) {
+      return;
+    }
+    const check = { obsolete: false };
+    entry.checkingPost = check;
+    const finish = (error?: ControlStoreWorkerError) => {
+      delete entry.checkingPost;
+      if (pending.get(entry.request.id) !== entry) return;
+      if (check.obsolete) post(entry);
+      else if (error) complete(entry.request.id, undefined, error);
+      else postChecked(entry);
+    };
+    void (async () => {
+      if (unscoped && !isDeepStrictEqual(await deps.admitUnscopedWriter(command.path), unscoped))
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      if (unregistered && recovery !== undefined)
+        await deps.checkUnregisteredFrozenWriter(recovery);
+      if (captureRead) {
+        if (command.operation !== 'open' || !command.dataRoot)
+          throw new ControlStoreWorkerError('busy', 'not-committed');
+        const [current, path, root] = await Promise.all([
+          stat(captureRead.path),
+          realpath(command.path),
+          realpath(command.dataRoot),
+        ]);
+        if (
+          path !== captureRead.path ||
+          root !== captureRead.captureDataRoot ||
+          `${current.dev}:${current.ino}` !== captureRead.identity
+        )
+          throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+    })().then(
+      () => finish(),
+      (error: unknown) =>
+        finish(
+          error instanceof ControlStoreWorkerError
+            ? error
+            : new ControlStoreWorkerError('precondition', 'not-committed')
+        )
+    );
+  };
+
+  const deriveInternalDecisionControl = (
+    command: ControlWorkerCommand
+  ): {
+    readonly decisionCell: DecisionCellRef;
+    readonly stagePlan: MultiStageDecisionPlan | null;
+  } => {
+    if (command.operation === 'vault' && command.database.startsWith('core:')) {
+      const plan = createMultiStageDecisionPlan([
+        'vault-tenant-sql',
+        'vault-tenant-sql',
+        'outer-core-sql',
+      ]);
+      return { decisionCell: plan.stages[0]!.cell, stagePlan: plan };
+    }
+    if (command.operation === 'app-kernel' && command.input.kind === 'rollback') {
+      const plan = createMultiStageDecisionPlan([
+        'app-candidate-commit',
+        'app-final-file-replace',
+        'outer-core-sql',
+      ]);
+      return { decisionCell: plan.stages[0]!.cell, stagePlan: plan };
+    }
+    const cell = createCommandDecisionCell();
+    if (command.operation === 'open') {
+      return {
+        decisionCell: cell,
+        stagePlan: Object.freeze({
+          buffer: cell.buffer,
+          stages: Object.freeze([{ stage: 'migration' as const, cell }]),
+        }),
+      };
+    }
+    if (command.operation === 'core-journal' && command.input.kind === 'idle-intent') {
+      return {
+        decisionCell: cell,
+        stagePlan: Object.freeze({
+          buffer: cell.buffer,
+          stages: Object.freeze([{ stage: 'outer-core-sql' as const, cell }]),
+        }),
+      };
+    }
+    return { decisionCell: cell, stagePlan: null };
+  };
+
+  const pendingTurnPublications = (key: string): number => {
+    const [physical, turn] = JSON.parse(key) as [string, string];
+    let count = 0;
+    for (const entry of pending.values()) {
+      const nativeTurn = deps.directNativeTurn(entry.command);
+      if (
+        entry.counted &&
+        nativeTurn &&
+        'database' in entry.command &&
+        deps.openings.get(entry.command.database)?.path === physical &&
+        nativeTurn.turnId === turn
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  };
+
+  const executeInternal = (
+    command: ControlWorkerCommand,
+    args?: CoreWriteEntryExecuteArgs<TRecovery>,
+    internalFlags?: {
+      readonly internalReattachOpen?: boolean | undefined;
+      readonly onInternalFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
+      readonly captureInputDigest?: ((digest: string) => void) | undefined;
+    }
+  ): Promise<SuccessReply> => {
+    let callOptions: CoreWriteCallOptions | undefined;
+    try {
+      callOptions = freezeCallOptions(args?.callOptions);
+    } catch (error) {
+      return Promise.reject(
+        error instanceof CoreWriteEntryError
+          ? new ControlStoreWorkerError('invalid-request', 'not-committed')
+          : error
+      );
+    }
+    const materialParts = args?.materialParts;
+    const recovery = args?.recovery;
+    const preparedCapacity = args?.preparedCapacity ?? [];
+    const schemaApplicationFacts = args?.schemaApplicationFacts;
+    const publicationGuard = args?.publicationGuard;
+    const schedulerWorkspaceId = args?.schedulerWorkspaceId;
+    const internalReattachOpen = internalFlags?.internalReattachOpen === true;
+
+    if (publicationGuard?.signal.aborted || callOptions?.signal?.aborted) {
+      return Promise.reject(new ControlStoreWorkerError('precondition', 'not-committed'));
+    }
+    if (command.operation !== 'shutdown' && command.operation !== 'shutdown-readers') {
+      try {
+        deps.assertAccepting();
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
+    const deadline: AbsoluteMonotonicDeadline = callOptions?.deadline
+      ? {
+          deadlineMs: callOptions.deadline.deadlineMs,
+          originBudgetMs: callOptions.deadline.originBudgetMs,
+        }
+      : deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS);
+    if (!hasRemainingTime(deadline, nowMonotonicMs())) {
+      return Promise.reject(new ControlStoreWorkerError('busy', 'not-committed'));
+    }
+    const database = 'database' in command ? command.database : undefined;
+    const context = deps.getOperationContext();
+    const opening = database === undefined ? undefined : deps.openings.get(database);
+    const { decisionCell, stagePlan } = deriveInternalDecisionControl(command);
+    const expectedTenure = callOptions?.expectedTenure ?? null;
+    const bindingError = validateConnectionCurrency(
+      command,
+      expectedTenure,
+      stagePlan ?? decisionCell
+    );
+    if (bindingError) {
+      return Promise.reject(bindingError);
+    }
+    try {
+      deps.assertFrozenCall(command, recovery, opening, false);
     } catch (error) {
       return Promise.reject(error);
     }
-    return host.dispatchSealedAttempt(
-      commandOrFrozen,
-      materialParts,
-      target,
-      recovery,
-      preparedCapacity,
-      schemaApplicationFacts,
-      publicationGuard,
-      schedulerWorkspaceId,
-      callOptions
-    );
+    const parentLeases = context?.active ? context.workspaceLeases : [];
+    const scoped = command.operation === 'open' ? command : opening?.command;
+    const physical = scoped?.physicalScope ?? scoped?.productOwner;
+    const workspaceLeases: CoreWriteWorkspaceLease[] = [];
+    let handedToPending = false;
+    try {
+      if (parentLeases.length > 0) {
+        deps.retainParentWorkspaceLeases(parentLeases, workspaceLeases);
+      }
+      if (
+        !recovery &&
+        scoped?.dataRoot &&
+        (physical?.kind === 'workspace' || physical?.kind === 'app')
+      ) {
+        deps.retainWorkspaceLease(scoped.dataRoot, physical.workspaceId, workspaceLeases);
+      }
+      const progressCopy =
+        context?.active && context.reservation === database ? context.progressCopy : undefined;
+      const fundsProgress =
+        progressCopy?.active &&
+        !progressCopy.borrowing &&
+        ((command.operation === 'open' &&
+          !progressCopy.openUsed &&
+          commandInputHash({ ...command, operation: undefined }) === progressCopy.openingHash) ||
+          (command.operation === 'item' &&
+            !progressCopy.itemUsed &&
+            command.input.item.type === 'status' &&
+            command.input.item.id === progressCopy.itemId &&
+            command.input.item.turnId === progressCopy.turnId &&
+            command.input.category === progressCopy.category))
+          ? progressCopy
+          : undefined;
+      if (progressCopy && !fundsProgress) {
+        return Promise.reject(new ControlStoreWorkerError('precondition', 'not-committed'));
+      }
+      const closeout =
+        command.operation === 'capability'
+          ? deps.closeoutCredit(command.database, command.input)
+          : undefined;
+      const borrowed =
+        closeout !== undefined ||
+        (database !== undefined && context?.active && context.reservation === database);
+      const creditedPublication =
+        !progressCopy &&
+        context?.active &&
+        context.reservation === database &&
+        context.closeout?.borrowing &&
+        context.closeout.database === database &&
+        (command.operation === 'products' ||
+          command.operation === 'publication' ||
+          command.operation === 'item');
+      const targetHost =
+        args?.targetHostIndex !== undefined
+          ? hosts[args.targetHostIndex]
+          : opening !== undefined
+            ? hosts[opening.hostIndex]
+            : undefined;
+      const ready =
+        command.operation !== 'open' &&
+        opening &&
+        (!opening.acknowledged ||
+          [...pending.values()].some(
+            (item) =>
+              !item.ready && 'database' in item.command && item.command.database === database
+          ))
+          ? opening.promise
+          : undefined;
+      if (
+        !targetHost ||
+        targetHost.failed ||
+        (!internalReattachOpen &&
+          command.operation !== 'shutdown' &&
+          command.operation !== 'shutdown-readers' &&
+          reconciler.isHostIsolated(targetHost.index))
+      ) {
+        return Promise.reject(
+          new ControlStoreWorkerError(targetHost ? 'unavailable' : 'not-open', 'not-committed')
+        );
+      }
+      const nativeTurn = deps.directNativeTurn(command);
+      if (
+        (database !== undefined &&
+          (outstanding.get(database) ?? 0) - (borrowed ? 1 : 0) >=
+            CONTROL_WORKER_LIMITS.pendingTransitions) ||
+        (nativeTurn &&
+          opening &&
+          !borrowed &&
+          pendingTurnPublications(JSON.stringify([opening.path, nativeTurn.turnId])) >=
+            CONTROL_WORKER_LIMITS.pendingTurnTransitions)
+      ) {
+        return Promise.reject(new ControlStoreWorkerError('busy', 'not-committed'));
+      }
+      if (!Number.isSafeInteger(nextId)) {
+        return Promise.reject(new ControlStoreWorkerError('unavailable', 'not-committed'));
+      }
+      let inputBytes: number;
+      try {
+        inputBytes =
+          controlWorkerInputBytes({
+            ...command,
+            version: CONTROL_WORKER_VERSION,
+            id: nextId,
+          }) + 64;
+      } catch {
+        return Promise.reject(new ControlStoreWorkerError('invalid-request', 'not-committed'));
+      }
+      if (
+        command.operation !== 'shutdown' &&
+        command.operation !== 'shutdown-readers' &&
+        !closeout &&
+        !creditedPublication &&
+        (fundsProgress
+          ? inputBytes > fundsProgress.remainingBytes
+          : deps.reservedInputBytes(database) + inputBytes > CONTROL_WORKER_LIMITS.pendingBytes)
+      ) {
+        return Promise.reject(new ControlStoreWorkerError('busy', 'not-committed'));
+      }
+      let materialBytes = 0;
+      let posted = command;
+      if (
+        command.operation === 'material' ||
+        command.operation === 'capability' ||
+        command.operation === 'observation' ||
+        command.operation === 'generative-presentation' ||
+        command.operation === 'app-kernel' ||
+        command.operation === 'schema-application' ||
+        command.operation === 'communication-owner' ||
+        (command.operation === 'server-work-owner' &&
+          command.mutation.kind === 'append-observation') ||
+        (command.operation === 'transition' &&
+          'kind' in command.transition &&
+          (command.transition.kind === 'command-receipt' ||
+            command.transition.kind === 'scheduler-work')) ||
+        command.operation === 'standalone-audit' ||
+        command.operation === 'workspace-queue-input' ||
+        command.operation === 'thread-read-membership' ||
+        command.operation === 'worker-control-final-status' ||
+        command.operation === 'worker-control-heartbeat' ||
+        command.operation === 'worker-control-record' ||
+        (command.operation === 'execution-attempt' && command.input.kind === 'create')
+      ) {
+        const size =
+          command.operation === 'transition' &&
+          'kind' in command.transition &&
+          (command.transition.kind === 'command-receipt' ||
+            command.transition.kind === 'scheduler-work')
+            ? { byteLength: command.transition.input.byteLength, replyByteLength: 0 }
+            : command.operation === 'execution-attempt'
+              ? {
+                  byteLength: command.input.kind === 'create' ? command.input.byteLength : 0,
+                  replyByteLength: 0,
+                }
+              : command.operation === 'material'
+                ? controlMaterialTransferSize(command.input)
+                : command.operation === 'generative-presentation' ||
+                    command.operation === 'app-kernel' ||
+                    command.operation === 'schema-application' ||
+                    command.operation === 'communication-owner' ||
+                    command.operation === 'standalone-audit' ||
+                    command.operation === 'workspace-queue-input' ||
+                    command.operation === 'thread-read-membership' ||
+                    command.operation === 'worker-control-final-status' ||
+                    command.operation === 'worker-control-heartbeat' ||
+                    command.operation === 'worker-control-record'
+                  ? { byteLength: command.input.byteLength, replyByteLength: 0 }
+                  : command.operation === 'observation'
+                    ? {
+                        byteLength: controlWorkObservationTransferSize(command.input),
+                        replyByteLength: 0,
+                      }
+                    : command.operation === 'server-work-owner' &&
+                        command.mutation.kind === 'append-observation'
+                      ? {
+                          byteLength: command.mutation.input.bodies.reduce(
+                            (total, body) => total + body.byteLength,
+                            0
+                          ),
+                          replyByteLength: 0,
+                        }
+                      : command.operation === 'capability'
+                        ? {
+                            byteLength: deps.controlCapabilityText(command.input)?.byteLength ?? 0,
+                            replyByteLength: 0,
+                          }
+                        : undefined;
+        if (!size || size.byteLength === undefined) {
+          return Promise.reject(new ControlStoreWorkerError('invalid-request', 'not-committed'));
+        }
+        materialBytes = size.byteLength + size.replyByteLength;
+        if (
+          !Number.isSafeInteger(materialBytes) ||
+          materialBytes > CONTROL_WORKER_LIMITS.materialPendingBytes ||
+          (!closeout &&
+            materialBytes >
+              CONTROL_WORKER_LIMITS.materialPendingBytes -
+                (backing.get(database)?.materialBytes ?? 0))
+        ) {
+          return Promise.reject(new ControlStoreWorkerError('busy', 'not-committed'));
+        }
+        if (materialParts?.length) {
+          const content = new ArrayBuffer(size.byteLength);
+          let offset = 0;
+          for (const text of materialParts) {
+            if (text instanceof Uint8Array) {
+              if (text.byteLength > size.byteLength - offset) {
+                return Promise.reject(
+                  new ControlStoreWorkerError('invalid-request', 'not-committed')
+                );
+              }
+              new Uint8Array(content, offset, text.byteLength).set(text);
+              offset += text.byteLength;
+              continue;
+            }
+            const encoded = new TextEncoder().encodeInto(text, new Uint8Array(content, offset));
+            if (encoded.read !== text.length) {
+              return Promise.reject(
+                new ControlStoreWorkerError('invalid-request', 'not-committed')
+              );
+            }
+            offset += encoded.written;
+          }
+          if (offset !== size.byteLength) {
+            return Promise.reject(new ControlStoreWorkerError('invalid-request', 'not-committed'));
+          }
+          posted = { ...command, content };
+        }
+      } else if (materialParts !== undefined) {
+        return Promise.reject(new ControlStoreWorkerError('invalid-request', 'not-committed'));
+      }
+      const isNanoHostResultOp =
+        posted.operation === 'core-journal' && isNanoHostResultCoreJournalKind(posted.input.kind);
+      let id = allocateCommandId();
+      while (pending.has(id)) {
+        id = allocateCommandId();
+      }
+      const request: ControlWorkerRequest = {
+        ...posted,
+        version: CONTROL_WORKER_VERSION,
+        id,
+      };
+      if (!isControlWorkerRequest(request, isNanoHostResultOp)) {
+        return Promise.reject(new ControlStoreWorkerError('invalid-request', 'not-committed'));
+      }
+      let admittedRequest = request;
+      if (
+        hasRootBackupHold() ||
+        (database !== undefined && hasDatabaseHold(database)) ||
+        ready !== undefined
+      ) {
+        try {
+          admittedRequest = structuredClone(request, {
+            transfer: 'content' in request && request.content ? [request.content] : [],
+          });
+        } catch {
+          return Promise.reject(new ControlStoreWorkerError('invalid-request', 'not-committed'));
+        }
+      }
+      if (!recovery && scoped?.dataRoot && command.operation === 'private-workspace') {
+        if ('workspaceId' in command.input) {
+          deps.retainWorkspaceLease(scoped.dataRoot, command.input.workspaceId, workspaceLeases);
+        }
+        if ('expectedWorkspaceId' in command.input) {
+          deps.retainWorkspaceLease(
+            scoped.dataRoot,
+            command.input.expectedWorkspaceId,
+            workspaceLeases
+          );
+        }
+      }
+      let capacity: readonly NativeCapacityReservation[];
+      try {
+        capacity = [
+          ...preparedCapacity,
+          ...deps.reserveCapacity(
+            command,
+            opening,
+            inputBytes,
+            materialBytes,
+            closeout !== undefined || !!creditedPublication
+          ),
+        ];
+      } catch (error) {
+        if (command.operation === 'private-workspace' && command.input.action === 'register-move') {
+          return Promise.reject(error);
+        }
+        return Promise.reject(
+          deps.isFileAdmissionError(error)
+            ? new ControlStoreWorkerError('no-space', 'not-committed')
+            : error
+        );
+      }
+      let worker: Worker;
+      try {
+        worker = startWorker(targetHost);
+      } catch {
+        for (const reservation of capacity) reservation.release();
+        fail(targetHost);
+        return Promise.reject(new ControlStoreWorkerError('unavailable', 'not-committed'));
+      }
+      const originalKey: CoreWriteOriginalKey = callOptions?.originalKey
+        ? {
+            kind: callOptions.originalKey.kind,
+            scope: callOptions.originalKey.scope,
+            key: callOptions.originalKey.key,
+          }
+        : {
+            kind: 'receipt',
+            scope: database ?? 'control-store',
+            key: `${posted.operation}:${clientIncarnationId}:${id}`,
+          };
+      const inputDigest = computeCanonicalOperationDigest({
+        operation: posted.operation,
+        databaseKey: database ?? 'control-store',
+        originalKey,
+        payload: posted,
+      });
+      internalFlags?.captureInputDigest?.(inputDigest);
+
+      const result = new Promise<SuccessReply>((resolvePromise, rejectPromise) => {
+        if (fundsProgress) {
+          fundsProgress.borrowing = true;
+          fundsProgress.remainingBytes -= inputBytes;
+          deps.adjustProgressCopyBytes(fundsProgress.database, -inputBytes);
+          if (command.operation === 'open') fundsProgress.openUsed = true;
+          else fundsProgress.itemUsed = true;
+        }
+        adjustBacking(database, inputBytes, materialBytes, targetHost);
+        targetHost.pending += 1;
+        for (const reservation of capacity) targetHost.capacity.add(reservation);
+        for (const lease of workspaceLeases) targetHost.capacity.add(lease);
+        if (closeout) closeout.borrowing = true;
+        const cancelUnposted = publicationGuard
+          ? () => {
+              if (!pending.get(id)?.posted) {
+                complete(
+                  id,
+                  undefined,
+                  new ControlStoreWorkerError('precondition', 'not-committed')
+                );
+              }
+            }
+          : undefined;
+        const entry: PendingEntry<TRecovery> = {
+          counted: !borrowed,
+          host: targetHost,
+          hostIncarnation: targetHost.incarnation,
+          command: admittedRequest,
+          request: admittedRequest,
+          ...(recovery !== undefined ? { recovery } : {}),
+          posted: false,
+          ready: ready === undefined,
+          materialBytes,
+          inputBytes,
+          capacity: [...capacity],
+          workspaceLeases,
+          ...(closeout ? { closeout } : {}),
+          ...(fundsProgress ? { progressCopy: { credit: fundsProgress, bytes: inputBytes } } : {}),
+          ...(schemaApplicationFacts ? { schemaApplicationFacts } : {}),
+          ...(schedulerWorkspaceId === undefined ? {} : { schedulerWorkspaceId }),
+          ...(publicationGuard && cancelUnposted
+            ? {
+                productPublication: {
+                  guard: publicationGuard,
+                  receipt: Promise.withResolvers<void>(),
+                  detach: () =>
+                    publicationGuard.signal.removeEventListener('abort', cancelUnposted),
+                },
+              }
+            : {}),
+          decisionCell,
+          stagePlan,
+          deadline,
+          originalKey,
+          inputDigest,
+          expectedTenure,
+          internalReattachOpen,
+          ...(internalFlags?.onInternalFinalAck
+            ? { onInternalFinalAck: internalFlags.onInternalFinalAck }
+            : {}),
+          resolve: resolvePromise,
+          reject: rejectPromise,
+        };
+        const armHostSupervision = () => {
+          if (!targetHost.supervisionTimer && !targetHost.failed && !targetHost.terminated) {
+            const targetIncarnation = entry.hostIncarnation;
+            targetHost.supervisionTimer = setTimeout(() => {
+              targetHost.supervisionTimer = undefined;
+              if (
+                targetHost.incarnation !== targetIncarnation ||
+                targetHost.failed ||
+                targetHost.terminated
+              ) {
+                return;
+              }
+              const stillWaitingOnHost = [...pending.values()].some(
+                (other) => other.host === targetHost && other.callerSettledEarly
+              );
+              if (stillWaitingOnHost) {
+                fail(targetHost);
+              }
+            }, 1000);
+            targetHost.supervisionTimer.unref?.();
+          }
+        };
+        const settleCallerOnRevokeOrExpiry = (reason: 'aborted' | 'expired') => {
+          if (pending.get(id) !== entry || entry.callerSettledEarly) return;
+          if (!entry.posted) {
+            if (entry.stagePlan) tryMainRevokeStagePlan(entry.stagePlan);
+            else tryMainRevoke(entry.decisionCell);
+            complete(
+              id,
+              undefined,
+              new ControlStoreWorkerError(
+                reason === 'aborted' ? 'precondition' : 'busy',
+                'not-committed'
+              )
+            );
+            return;
+          }
+          let provedNotCommitted = false;
+          if (entry.stagePlan) {
+            tryMainRevokeStagePlan(entry.stagePlan);
+            provedNotCommitted = entry.stagePlan.stages.every((stage) => {
+              const state = readDecisionWord(stage.cell).state;
+              return state === 'REVOKED' || state === 'NOT_COMMITTED';
+            });
+          } else {
+            tryMainRevoke(entry.decisionCell);
+            const state = readDecisionWord(entry.decisionCell).state;
+            provedNotCommitted = state === 'REVOKED' || state === 'NOT_COMMITTED';
+          }
+          entry.callerSettledEarly = true;
+          if (reason === 'expired') {
+            // R5 / RA16: Physical worker supervision MUST continue even when caller expired before DECIDING.
+            armHostSupervision();
+          }
+          if (provedNotCommitted) {
+            const err = new ControlStoreWorkerError(
+              reason === 'aborted' ? 'precondition' : 'busy',
+              'not-committed',
+              undefined,
+              {
+                outcomeClass: 'refused',
+                provedNotCommitted: true,
+                productWritten: false,
+                auditWritten: false,
+                domainCode: reason,
+                message: `Command settled as ${reason} via decision word before DECIDING.`,
+              }
+            );
+            attachClassifiedWriteInputDigest(err, entry.inputDigest);
+            entry.reject(err);
+            return;
+          }
+          if (reason === 'expired') {
+            reconciler.isolateHost(entry.host.index, 'deadline-expired-after-deciding');
+          }
+          const unknownErr = new ControlStoreWorkerError('unavailable', 'unknown');
+          attachClassifiedWriteInputDigest(unknownErr, entry.inputDigest);
+          entry.reject(unknownErr);
+        };
+        if (callOptions?.signal) {
+          entry.detachAbort = attachNonSuppressibleAbortRevoke(
+            callOptions.signal,
+            stagePlan ?? decisionCell,
+            () => settleCallerOnRevokeOrExpiry('aborted')
+          );
+        }
+        const commandFamily = resolveHostAuthorityWriteFamily(command);
+        if (
+          expectedTenure?.connectionId &&
+          (commandFamily === null || requiresCurrentReadyTenure(commandFamily))
+        ) {
+          entry.detachConnection = connectionRegistry.register(
+            expectedTenure.connectionId,
+            stagePlan ?? decisionCell
+          );
+        }
+        if (command.operation !== 'shutdown' && command.operation !== 'shutdown-readers') {
+          const waitMs = Math.max(0, Math.ceil(remainingTimeMs(deadline, nowMonotonicMs())));
+          const timer = setTimeout(() => settleCallerOnRevokeOrExpiry('expired'), waitMs);
+          timer.unref?.();
+          entry.deadlineTimer = timer;
+        }
+        pending.set(id, entry);
+        handedToPending = true;
+        emitCoreWriteEntryObservation({
+          kind: 'enqueue',
+          operation: entry.request.operation,
+          databaseKey: database ?? 'control-store',
+          originalKey: entry.originalKey,
+          inputDigest: entry.inputDigest,
+          attemptId: id,
+          connectionGeneration: expectedTenure?.connectionGeneration,
+        });
+        if (database !== undefined && !borrowed) {
+          outstanding.set(database, (outstanding.get(database) ?? 0) + 1);
+        }
+        if (publicationGuard && cancelUnposted) {
+          publicationGuard.signal.addEventListener('abort', cancelUnposted, { once: true });
+        }
+        worker.ref();
+        if (ready !== undefined) {
+          void ready.then(
+            () => {
+              if (pending.get(id) !== entry) return;
+              entry.ready = true;
+              post(entry);
+            },
+            (error: unknown) => {
+              complete(
+                id,
+                undefined,
+                new ControlStoreWorkerError(
+                  error instanceof ControlStoreWorkerError ? error.code : 'unavailable',
+                  'not-committed'
+                )
+              );
+            }
+          );
+        } else {
+          post(entry);
+        }
+      });
+
+      const operation =
+        ready === undefined
+          ? result.then(
+              () => undefined,
+              () => undefined
+            )
+          : result;
+      deps.trackOperation(operation, workspaceLeases);
+      return result;
+    } catch (error) {
+      return Promise.reject(error);
+    } finally {
+      if (!handedToPending) {
+        for (const lease of workspaceLeases) lease.release();
+      }
+    }
+  };
+  executeInternalRef = executeInternal;
+
+  const executeClassified = async <Op extends ControlWorkerCommand['operation']>(
+    command: CoreWriteOperationCommand<Op>,
+    callOptions?: CoreWriteCallOptions
+  ): Promise<{
+    readonly result: CoreWriteSubmitResult<CoreWriteOperationOkReply<Op>>;
+    readonly inputDigest: string;
+  }> => {
+    const originalKey: CoreWriteOriginalKey = callOptions?.originalKey ?? {
+      kind: 'receipt',
+      scope: 'database' in command ? String(command.database) : 'control-store',
+      key: `${command.operation}:${clientIncarnationId}:classified`,
+    };
+    let capturedDigest = '';
+    try {
+      let workerAck: CommandFinalAck | undefined;
+      const reply = await executeInternal(
+        command as ControlWorkerCommand,
+        { callOptions },
+        {
+          onInternalFinalAck: (ack) => {
+            workerAck = ack;
+          },
+          captureInputDigest: (digest) => {
+            capturedDigest = digest;
+          },
+        }
+      );
+      const typedReply = reply as unknown as CoreWriteOperationOkReply<Op>;
+      if (!workerAck) {
+        return {
+          inputDigest: capturedDigest,
+          result: buildCoreWriteFailureResult({
+            originalKey,
+            ack: null,
+            candidate: {
+              outcomeClass: 'unknown',
+              reason: 'post-deciding-error',
+              originalKey,
+              stages: [],
+              productWritten: 'unknown',
+              auditWritten: 'unknown',
+            },
+          }),
+        };
+      }
+      const successResult = settleAttemptFromFinalAck(
+        { kind: 'command-final-ack', ack: workerAck },
+        typedReply
+      );
+      if (!successResult) {
+        return {
+          inputDigest: capturedDigest,
+          result: buildCoreWriteFailureResult({
+            originalKey,
+            ack: workerAck,
+            candidate: {
+              outcomeClass: 'unknown',
+              reason: 'partial-stage-unknown',
+              originalKey,
+              stages: [...workerAck.stages],
+              productWritten: 'unknown',
+              auditWritten: workerAck.auditWritten,
+            },
+          }),
+        };
+      }
+      return {
+        inputDigest: capturedDigest,
+        result: successResult,
+      };
+    } catch (error) {
+      const workerErr =
+        error instanceof ControlStoreWorkerError
+          ? error
+          : new ControlStoreWorkerError('unavailable', 'unknown');
+      const workerAck = workerErr.ack ?? null;
+      const baseClassified = classifyControlStoreWorkerFailure({
+        originalKey,
+        ack: workerAck,
+        error: workerErr,
+      });
+      const classified =
+        baseClassified.outcomeClass === 'refused' &&
+        workerErr.domain &&
+        'reasonCode' in workerErr.domain &&
+        typeof workerErr.domain.reasonCode === 'string'
+          ? {
+              ...baseClassified,
+              domainCode: workerErr.domain.reasonCode,
+            }
+          : baseClassified;
+      return {
+        inputDigest: capturedDigest,
+        result: buildCoreWriteFailureResult({
+          originalKey,
+          ack: workerAck,
+          candidate: classified,
+        }),
+      };
+    }
   };
 
-  const executeFrozen: SealedCoreWriteEntry<
-    Target,
-    Recovery,
-    Reservation,
-    SchemaFacts,
-    PubGuard,
-    CallOpts
-  >['executeFrozen'] = (frozenInput, callOptions) =>
-    execute(
-      frozenInput,
-      undefined,
-      undefined,
-      undefined,
-      [],
-      undefined,
-      undefined,
-      undefined,
-      callOptions
+  const bindAdmittedNanoHostOwnerV2: CoreWriteClientPort['bindAdmittedNanoHostOwnerV2'] = async (
+    rawInput: BindAdmittedNanoHostOwnerV2Input
+  ): Promise<StorageResult<'nanohost', AdmittedNanoHostOwnerV2>> => {
+    const input = freezeEntry(rawInput);
+    const owner = 'nanohost' as const;
+    try {
+      const root = await realpath(input.dataRoot);
+      const status = await deps.openServerOwner(root, deps.nanoHostStoreDescriptor);
+      if (status.state !== 'ready') return status;
+      const coreScope = deps.nativeProductScope(root, { kind: 'server' });
+      const coreDatabase = `core:${coreScope.path}`;
+      await deps.openDatabase({
+        database: coreDatabase,
+        path: coreScope.path,
+        dataRoot: root,
+        create: false,
+        initialize: 'core',
+        productOwner: coreScope.owner,
+        contentMount: coreScope.contentMount,
+      });
+      const nanoHostDatabase = `server-owner:${serverStoragePath(root, owner)}`;
+      const coreOpening = getOpeningRef(coreDatabase);
+      const nanoHostOpening = getOpeningRef(nanoHostDatabase);
+      const boundNanoHostIdentity = deps.openings.get(nanoHostDatabase)?.identity;
+      if (!coreOpening || !nanoHostOpening) {
+        return { state: 'unavailable', owner, reason: 'recovery-required' };
+      }
+      const resolveLiveNanoHostOpening = () => {
+        const opening = deps.openings.get(nanoHostOpening.databaseKey);
+        if (
+          !opening?.acknowledged ||
+          opening.retirement ||
+          opening.openingRequestId === undefined ||
+          (boundNanoHostIdentity !== undefined && opening.identity !== boundNanoHostIdentity)
+        ) {
+          return null;
+        }
+        const ownerRef = getOpeningRef(nanoHostOpening.databaseKey);
+        if (!ownerRef) return null;
+        return { opening, ownerRef };
+      };
+      const publicationBarrier = input.publicationBarrier;
+      const submitTargetClose: AdmittedNanoHostOwnerV2['submitTargetClose'] = async (
+        closeRawInput
+      ) => {
+        let frozenTargetId: string;
+        let frozenCloseIdentity: {
+          readonly entry: 'session-close' | 'close-disconnected';
+          readonly originalOccurrenceKey: string;
+          readonly closedGeneration: number;
+          readonly observedAuthorityGeneration: number | null;
+        };
+        let frozenExpectedTenure: HostTenureBinding | null;
+        let frozenDeadline: AbsoluteMonotonicDeadline;
+        let liveControl: CoreWriteLiveControl | undefined;
+        try {
+          if (closeRawInput === null || typeof closeRawInput !== 'object') {
+            throw new CoreWriteEntryError(
+              'forbidden_value',
+              'submitTargetClose input must be a plain object.'
+            );
+          }
+          const frozenCloseInput = freezeEntry(closeRawInput) as {
+            readonly targetId?: unknown;
+            readonly closeIdentity?: unknown;
+            readonly expectedTenure?: unknown;
+            readonly deadline?: unknown;
+            readonly liveControl?: CoreWriteLiveControl | undefined;
+          };
+          const rawTargetId = frozenCloseInput.targetId;
+          const rawCloseIdentity = frozenCloseInput.closeIdentity;
+          const rawExpectedTenure = frozenCloseInput.expectedTenure;
+          const rawDeadline = frozenCloseInput.deadline;
+          liveControl = frozenCloseInput.liveControl;
+          if (typeof rawTargetId !== 'string' || rawTargetId.length === 0) {
+            throw new CoreWriteEntryError(
+              'forbidden_value',
+              'targetId must be a non-empty string.'
+            );
+          }
+          frozenTargetId = rawTargetId;
+          const copiedClose = freezePlainEntryValue(rawCloseIdentity) as Record<string, unknown>;
+          if (
+            copiedClose === null ||
+            typeof copiedClose !== 'object' ||
+            (copiedClose.entry !== 'session-close' && copiedClose.entry !== 'close-disconnected') ||
+            typeof copiedClose.originalOccurrenceKey !== 'string' ||
+            copiedClose.originalOccurrenceKey.length === 0 ||
+            typeof copiedClose.closedGeneration !== 'number' ||
+            (copiedClose.observedAuthorityGeneration !== null &&
+              typeof copiedClose.observedAuthorityGeneration !== 'number')
+          ) {
+            throw new CoreWriteEntryError('forbidden_value', 'Invalid closeIdentity payload.');
+          }
+          frozenCloseIdentity = Object.freeze({
+            entry: copiedClose.entry,
+            originalOccurrenceKey: copiedClose.originalOccurrenceKey,
+            closedGeneration: copiedClose.closedGeneration,
+            observedAuthorityGeneration: copiedClose.observedAuthorityGeneration,
+          });
+          frozenExpectedTenure =
+            rawExpectedTenure === null || rawExpectedTenure === undefined
+              ? null
+              : (freezePlainEntryValue(rawExpectedTenure) as HostTenureBinding);
+          const copiedDeadline = freezePlainEntryValue(rawDeadline) as Record<string, unknown>;
+          if (
+            copiedDeadline === null ||
+            typeof copiedDeadline !== 'object' ||
+            typeof copiedDeadline.deadlineMs !== 'number' ||
+            !Number.isFinite(copiedDeadline.deadlineMs) ||
+            typeof copiedDeadline.originBudgetMs !== 'number' ||
+            !Number.isFinite(copiedDeadline.originBudgetMs) ||
+            copiedDeadline.originBudgetMs < 0
+          ) {
+            throw new CoreWriteEntryError('forbidden_value', 'Invalid deadline payload.');
+          }
+          frozenDeadline = copiedDeadline as unknown as AbsoluteMonotonicDeadline;
+        } catch (error) {
+          const fallbackKey: CoreWriteOriginalKey = Object.freeze({
+            kind: 'transport-occurrence',
+            scope: 'invalid',
+            key: 'invalid-close-identity',
+          });
+          return buildCoreWriteFailureResult({
+            originalKey: fallbackKey,
+            ack: null,
+            candidate: {
+              outcomeClass: 'refused',
+              provedNotCommitted: true,
+              productWritten: false,
+              auditWritten: false,
+              domainCode: 'invalid_request',
+              message:
+                error instanceof Error
+                  ? error.message
+                  : 'Invalid closeIdentity payload refused at entry.',
+            },
+          });
+        }
+        const frozenOriginalKey: CoreWriteOriginalKey = Object.freeze({
+          kind: 'transport-occurrence',
+          scope: frozenTargetId,
+          key: frozenCloseIdentity.originalOccurrenceKey,
+        });
+        if (
+          frozenExpectedTenure &&
+          frozenExpectedTenure.connectionGeneration !== frozenCloseIdentity.closedGeneration
+        ) {
+          return buildCoreWriteFailureResult({
+            originalKey: frozenOriginalKey,
+            ack: null,
+            candidate: {
+              outcomeClass: 'refused',
+              provedNotCommitted: true,
+              productWritten: false,
+              auditWritten: false,
+              domainCode: 'tenure_mismatch',
+              message: `Close session generation (${frozenExpectedTenure.connectionGeneration}) does not match closedGeneration (${frozenCloseIdentity.closedGeneration}).`,
+            },
+          });
+        }
+        if (frozenExpectedTenure) {
+          publicationBarrier.revokeSessionSynchronously(
+            {
+              targetId: frozenTargetId,
+              connectionId: frozenExpectedTenure.connectionId,
+              connectionGeneration: frozenExpectedTenure.connectionGeneration,
+            },
+            frozenCloseIdentity
+          );
+          revokeConnectionCommands(frozenExpectedTenure.connectionId);
+        }
+        const wait = await publicationBarrier.awaitPublished(
+          frozenTargetId,
+          frozenDeadline,
+          liveControl?.signal
+        );
+        if (wait.state !== 'published') {
+          return buildCoreWriteFailureResult({
+            originalKey: frozenOriginalKey,
+            ack: null,
+            candidate:
+              wait.state === 'recovery-required'
+                ? {
+                    outcomeClass: 'unknown',
+                    reason: 'partial-stage-unknown',
+                    originalKey: frozenOriginalKey,
+                    stages: [],
+                    productWritten: 'unknown',
+                    auditWritten: 'unknown',
+                  }
+                : {
+                    outcomeClass: 'refused',
+                    provedNotCommitted: true,
+                    productWritten: false,
+                    auditWritten: false,
+                    domainCode: wait.state,
+                    message: wait.waitReason,
+                  },
+          });
+        }
+        const pendingOpening = deps.openings.get(nanoHostOpening.databaseKey);
+        const pendingHost = pendingOpening ? hosts[pendingOpening.hostIndex] : undefined;
+        if (pendingHost?.failed && !pendingHost.terminated) {
+          const leftMs = Math.max(0, Math.ceil(remainingTimeMs(frozenDeadline, nowMonotonicMs())));
+          let exitTimer: NodeJS.Timeout | undefined;
+          await Promise.race([
+            pendingHost.exited.promise,
+            new Promise<void>((resolveWait) => {
+              exitTimer = setTimeout(resolveWait, leftMs);
+              exitTimer.unref?.();
+            }),
+          ]).finally(() => {
+            if (exitTimer) clearTimeout(exitTimer);
+          });
+        }
+        const reattachOpening = deps.openings.get(nanoHostOpening.databaseKey);
+        const reattachHost = reattachOpening ? hosts[reattachOpening.hostIndex] : undefined;
+        if (reattachHost?.reattachPromise) {
+          const leftMs = Math.max(0, Math.ceil(remainingTimeMs(frozenDeadline, nowMonotonicMs())));
+          let reattachTimer: NodeJS.Timeout | undefined;
+          await Promise.race([
+            reattachHost.reattachPromise.catch(() => false),
+            new Promise<void>((resolveWait) => {
+              reattachTimer = setTimeout(resolveWait, leftMs);
+              reattachTimer.unref?.();
+            }),
+          ]).finally(() => {
+            if (reattachTimer) clearTimeout(reattachTimer);
+          });
+        }
+        const liveInitial = resolveLiveNanoHostOpening();
+        if (!liveInitial) {
+          return buildCoreWriteFailureResult({
+            originalKey: frozenOriginalKey,
+            ack: null,
+            candidate: {
+              outcomeClass: 'refused',
+              provedNotCommitted: true,
+              productWritten: false,
+              auditWritten: false,
+              domainCode: 'owner_recovery_required',
+              message: 'NanoHost opening is not acknowledged for close.',
+            },
+          });
+        }
+        const opening = liveInitial.opening;
+        const openingRequestId = opening.openingRequestId!;
+        const closeToken = publicationBarrier.beginPublication(
+          frozenTargetId,
+          frozenCloseIdentity.originalOccurrenceKey,
+          'closing'
+        );
+        try {
+          const closeInput: ControlRuntimeTargetInput = {
+            kind: 'close',
+            targetId: frozenTargetId,
+            closedGeneration: frozenCloseIdentity.closedGeneration,
+            authoritativeGeneration: frozenCloseIdentity.observedAuthorityGeneration,
+            observedAt: new Date().toISOString(),
+          };
+          const preparedRead = await reader.readSnapshot(
+            {
+              commandClass: 'read',
+              databaseKey: nanoHostOpening.databaseKey,
+              expectedOpeningGeneration: opening.openingGeneration as OpeningGeneration,
+              queryName: 'nanohost.prepare-runtime-target-transition',
+              params: {
+                input: closeInput,
+                occurrenceKey: frozenCloseIdentity.originalOccurrenceKey,
+              },
+              deadline: frozenDeadline,
+            },
+            liveControl?.signal
+          );
+          if (preparedRead.state !== 'value') {
+            publicationBarrier.markPublicationLost(
+              closeToken,
+              `close_prepare_unavailable:${preparedRead.state}`
+            );
+            return buildCoreWriteFailureResult({
+              originalKey: frozenOriginalKey,
+              ack: null,
+              candidate: {
+                outcomeClass: 'refused',
+                provedNotCommitted: true,
+                productWritten: false,
+                auditWritten: false,
+                domainCode: 'owner_recovery_required',
+                message: `NanoHost target close preparation unavailable (${preparedRead.state}).`,
+              },
+            });
+          }
+          const liveOpening = deps.openings.get(nanoHostOpening.databaseKey);
+          const liveHost = liveOpening ? hosts[liveOpening.hostIndex] : undefined;
+          if (liveHost?.reattachPromise) {
+            const leftMs = Math.max(
+              0,
+              Math.ceil(remainingTimeMs(frozenDeadline, nowMonotonicMs()))
+            );
+            let timer: NodeJS.Timeout | undefined;
+            await Promise.race([
+              liveHost.reattachPromise.catch(() => false),
+              new Promise<void>((resolveWait) => {
+                timer = setTimeout(resolveWait, leftMs);
+                timer.unref?.();
+              }),
+            ]).finally(() => {
+              if (timer) clearTimeout(timer);
+            });
+          }
+          const liveAfterPrep = resolveLiveNanoHostOpening();
+          const activeOpeningRequestId =
+            liveAfterPrep?.opening.openingRequestId ?? openingRequestId;
+          const closePayload: CoreWriteOperationCommand<'nanohost-owner'> = {
+            operation: 'nanohost-owner',
+            database: nanoHostOpening.databaseKey,
+            openingRequestId: activeOpeningRequestId,
+            mutation: {
+              kind: 'runtime-target',
+              input: preparedRead.value,
+            },
+          };
+          const { result: submitted } = await executeClassified(closePayload, {
+            originalKey: frozenOriginalKey,
+            expectedTenure: frozenExpectedTenure,
+            deadline: frozenDeadline,
+            ...(liveControl?.signal ? { signal: liveControl.signal } : {}),
+          });
+          if (submitted.ok) {
+            publicationBarrier.completePublication(
+              closeToken,
+              frozenCloseIdentity.closedGeneration
+            );
+          } else {
+            publicationBarrier.markPublicationLost(
+              closeToken,
+              `close_submit_${submitted.outcome.outcomeClass}`
+            );
+          }
+          return submitted;
+        } catch (error) {
+          publicationBarrier.markPublicationLost(
+            closeToken,
+            error instanceof Error ? error.message : 'close_submit_failed'
+          );
+          throw error;
+        }
+      };
+      const ownerV2: AdmittedNanoHostOwnerV2 = Object.freeze({
+        coreOpening,
+        nanoHostOpening,
+        client: deps.getClientPort(),
+        publicationBarrier,
+        readNanoHostSnapshot: <QueryName extends CoreWriteReadQueryName>(
+          queryName: QueryName,
+          params: Readonly<CoreWriteReadQueryMap[QueryName]['params']>,
+          deadline: AbsoluteMonotonicDeadline,
+          signal?: AbortSignal
+        ) => {
+          params = freezeEntry(params);
+          const liveSnapshotOpening = resolveLiveNanoHostOpening();
+          return reader.readSnapshot(
+            {
+              commandClass: 'read',
+              databaseKey: nanoHostOpening.databaseKey,
+              expectedOpeningGeneration: (liveSnapshotOpening?.opening.openingGeneration ??
+                nanoHostOpening.openingGeneration) as OpeningGeneration,
+              queryName,
+              params,
+              deadline,
+            },
+            signal
+          );
+        },
+        submitTargetClose,
+      });
+      return { state: 'ready', value: ownerV2 };
+    } catch (error) {
+      return deps.serverOwnerUnavailable(owner, error);
+    }
+  };
+
+  const pauseForDataRootBackup = async (
+    database?: string,
+    rawOptions?: CoreWriteCallOptions
+  ): Promise<() => void> => {
+    let options: CoreWriteCallOptions | undefined;
+    try {
+      options = freezeCallOptions(rawOptions);
+    } catch (error) {
+      if (error instanceof CoreWriteEntryError) {
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      }
+      throw error;
+    }
+    if (options?.signal?.aborted) {
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    }
+    if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs())) {
+      throw new ControlStoreWorkerError('busy', 'not-committed');
+    }
+    deps.assertAccepting();
+    const failed = () => {
+      if (database === undefined) return hosts.some((host) => host.failed);
+      const opening = deps.openings.get(database);
+      return opening !== undefined && hosts[opening.hostIndex]!.failed;
+    };
+    if (failed()) throw new ControlStoreWorkerError('unavailable', 'not-committed');
+    if (database === undefined && hasRootBackupHold()) {
+      throw new ControlStoreWorkerError('busy', 'not-committed');
+    }
+    let resumeCommunication: (() => void) | null = null;
+    const awaitWithinBudget = async <T>(work: Promise<T>): Promise<T> => {
+      if (options?.signal?.aborted) {
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+      if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs())) {
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+      if (!options?.signal && !options?.deadline) return work;
+      return await new Promise<T>((resolvePromise, rejectPromise) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let onAbort: (() => void) | undefined;
+        const cleanup = () => {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          if (onAbort && options?.signal) {
+            options.signal.removeEventListener('abort', onAbort);
+            onAbort = undefined;
+          }
+        };
+        const finishResolve = (value: T) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolvePromise(value);
+        };
+        const finishReject = (error: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          rejectPromise(error);
+        };
+        if (options?.signal) {
+          onAbort = () =>
+            finishReject(new ControlStoreWorkerError('precondition', 'not-committed'));
+          options.signal.addEventListener('abort', onAbort, { once: true });
+        }
+        if (options?.deadline) {
+          const waitMs = Math.max(
+            0,
+            Math.ceil(remainingTimeMs(options.deadline, nowMonotonicMs()))
+          );
+          timer = setTimeout(
+            () => finishReject(new ControlStoreWorkerError('busy', 'not-committed')),
+            waitMs
+          );
+          timer.unref?.();
+        }
+        work.then(finishResolve, finishReject);
+      });
+    };
+    const dependencies: Promise<void>[] = [];
+    for (const existing of backupTickets.values()) {
+      if (existing.state === 'released' || existing.state === 'cancelled') continue;
+      if (
+        database === undefined ||
+        existing.database === undefined ||
+        existing.database === database
+      ) {
+        dependencies.push(existing.released);
+      }
+    }
+    let resolveReleased!: () => void;
+    const released = new Promise<void>((resolveWait) => {
+      resolveReleased = resolveWait;
+    });
+    const ticket: CoreWriteDatabaseHold<TRecovery> = {
+      ticketId: `pause-${++nextBackupTicketId}`,
+      database,
+      state: 'waiting',
+      released,
+      resolveReleased,
+      drain: undefined,
+    };
+    backupTickets.set(ticket.ticketId, ticket);
+
+    const finishTicket = (finalState: 'released' | 'cancelled'): void => {
+      if (ticket.state === 'released' || ticket.state === 'cancelled') return;
+      const wasActive = ticket.state === 'draining' || ticket.state === 'held';
+      ticket.state = finalState;
+      ticket.drain = undefined;
+      backupTickets.delete(ticket.ticketId);
+      if (wasActive && database === undefined) {
+        deps.resumeNanoHostJournalReceivers();
+      }
+      resolveReleased();
+      if (wasActive) {
+        for (const entry of pending.values()) if (!entry.posted) post(entry);
+      }
+      resumeCommunication?.();
+    };
+
+    try {
+      if (dependencies.length > 0) {
+        await awaitWithinBudget(Promise.all(dependencies));
+      }
+      if (options?.signal?.aborted) {
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+      if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs())) {
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+      deps.assertAccepting();
+      if (failed()) throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      if (database === undefined && hasRootBackupHold()) {
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+      if (database === undefined) {
+        resumeCommunication = deps.holdCommunicationProducers();
+        if (!resumeCommunication) {
+          throw new ControlStoreWorkerError('busy', 'not-committed');
+        }
+        if (deps.hasActiveCommunicationProducers()) {
+          await awaitWithinBudget(deps.awaitCommunicationProducers());
+          if (failed()) {
+            throw new ControlStoreWorkerError('unavailable', 'not-committed');
+          }
+        }
+        if (deps.hasActiveServerWorkProducers()) {
+          throw new ControlStoreWorkerError('busy', 'not-committed');
+        }
+      }
+      ticket.state = 'draining';
+      if (database === undefined) {
+        deps.suspendNanoHostJournalReceivers();
+      }
+      for (const entry of pending.values()) {
+        if (
+          entry.checkingPost &&
+          (database === undefined ||
+            ('database' in entry.command && entry.command.database === database))
+        ) {
+          entry.checkingPost.obsolete = true;
+        }
+      }
+      await awaitWithinBudget(
+        new Promise<void>((resolveDrain) => {
+          ticket.drain = resolveDrain;
+          completeBackupDrain();
+        })
+      );
+      if (options?.signal?.aborted) {
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+      if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs())) {
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+      deps.assertAccepting();
+      if (failed()) throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      ticket.state = 'held';
+    } catch (error) {
+      finishTicket('cancelled');
+      throw error;
+    }
+    return () => finishTicket('released');
+  };
+
+  const selectHostIndex = (command: Omit<OpenCommand, 'operation'>): CoreWriteHostIndex => {
+    const candidates =
+      command.productOwner?.kind === 'server' ||
+      command.initialize === 'core' ||
+      command.serverOwner?.owner === 'nanohost'
+        ? hosts.slice(0, 1)
+        : hosts.slice(1);
+    const counts = new Map(candidates.map((host) => [host.index, 0]));
+    for (const opening of deps.openings.values()) {
+      if (counts.has(opening.hostIndex)) {
+        counts.set(opening.hostIndex, counts.get(opening.hostIndex)! + 1);
+      }
+    }
+    const chosen = candidates
+      .filter((candidate) => !candidate.failed && !reconciler.isHostIsolated(candidate.index))
+      .reduce<WriterHost | undefined>(
+        (least, candidate) =>
+          least === undefined || counts.get(candidate.index)! < counts.get(least.index)!
+            ? candidate
+            : least,
+        undefined
+      );
+    if (!chosen) throw new ControlStoreWorkerError('unavailable', 'not-committed');
+    return chosen.index;
+  };
+
+  const shutdownHosts = async (input: {
+    readonly drainMainReaders: (paths: readonly string[]) => Promise<void>;
+    readonly closeWorkspaceReaders: () => void;
+    readonly onFailures: (error: unknown) => void;
+  }): Promise<readonly unknown[]> => {
+    const readerFailures: unknown[] = [];
+    const shutdownFailures: unknown[] = [];
+    try {
+      await readWorkerClient.shutdown();
+      await input.drainMainReaders([...deps.openings.values()].map((opening) => opening.path));
+      input.closeWorkspaceReaders();
+      await Promise.allSettled(
+        hosts
+          .map((host) => host.reattachPromise)
+          .filter((item): item is Promise<boolean> => item !== undefined)
+      );
+      const liveHosts = hosts.filter((host) => host.worker && !host.failed);
+      const releases = await Promise.allSettled(
+        liveHosts.map((host) =>
+          executeInternal({ operation: 'shutdown-readers' }, { targetHostIndex: host.index })
+        )
+      );
+      const drained: Array<readonly [string, string][]> = [];
+      for (const release of releases) {
+        if (release.status === 'rejected') readerFailures.push(release.reason);
+        else if (release.value.operation !== 'shutdown-readers')
+          readerFailures.push(new Error('Reader drain failed.'));
+        else drained.push([...release.value.vaultUsers]);
+      }
+      if (readerFailures.length > 0) {
+        return readerFailures;
+      }
+      const coldUsers = new Map<string, string>(takeVaultUserHomes());
+      for (const homes of drained) {
+        for (const [identity, path] of homes) coldUsers.set(identity, path);
+      }
+      const openingPaths = new Set<string>();
+      for (const opening of deps.openings.values()) {
+        openingPaths.add(opening.path);
+        if (opening.identity) coldUsers.delete(opening.identity);
+      }
+      for (const [identity, path] of coldUsers) {
+        if (openingPaths.has(path)) coldUsers.delete(identity);
+      }
+      if (coldUsers.size > 0) await input.drainMainReaders([...coldUsers.values()]);
+      const coldUserPairs: readonly [string, string][] = [...coldUsers.entries()];
+      const shutdowns = await Promise.allSettled(
+        liveHosts.map((host) =>
+          executeInternal(
+            {
+              operation: 'shutdown',
+              ...(host === hosts[0] && coldUserPairs.length > 0
+                ? { coldUsers: coldUserPairs }
+                : {}),
+            },
+            { targetHostIndex: host.index }
+          )
+        )
+      );
+      for (const outcome of shutdowns) {
+        if (outcome.status === 'rejected') {
+          shutdownFailures.push(outcome.reason);
+          input.onFailures(outcome.reason);
+        }
+      }
+      return shutdownFailures;
+    } finally {
+      try {
+        await readWorkerClient.shutdown();
+        await Promise.all(hosts.map((host) => host.worker?.terminate()));
+      } finally {
+        input.closeWorkspaceReaders();
+      }
+      for (const host of hosts) {
+        fail(host);
+        for (const reservation of host.capacity) reservation.release();
+        host.capacity.clear();
+      }
+      armedWorkerSeamMessages.clear();
+      testSeamsController.dispose();
+      unbindTestSeams();
+      connectionRegistry.clear();
+      reconciler.clear();
+      for (const ticket of backupTickets.values()) {
+        ticket.state = 'cancelled';
+        ticket.drain = undefined;
+        ticket.resolveReleased();
+      }
+      backupTickets.clear();
+      backing.clear();
+    }
+  };
+
+  const coreJournalClassified: CoreWriteClientPort['coreJournalClassified'] = (
+    database,
+    input,
+    options
+  ) =>
+    executeClassified<'core-journal'>(
+      {
+        operation: 'core-journal',
+        database,
+        input,
+      },
+      options
     );
 
-  return Object.freeze({ execute, executeFrozen });
+  return {
+    hostPlacement: CORE_HOST_PLACEMENT_RULE,
+    reconciler,
+    reader,
+    execute: (command, args) => executeInternal(command, args),
+    executeClassified,
+    coreJournalClassified,
+    selectHostIndex,
+    isHostIndexFailed: (hostIndex) => hosts[hostIndex]!.failed === true,
+    awaitHostIndexExited: async (hostIndex) => {
+      await hosts[hostIndex]!.exited.promise;
+    },
+    failHostIndex: (hostIndex) => {
+      fail(hosts[hostIndex]!);
+    },
+    isOpeningHostFailed: (opening) =>
+      opening !== undefined && hosts[opening.hostIndex]!.failed === true,
+    isAnyHostFailed: () => hosts.some((host) => host.failed),
+    awaitOpeningHostExited: async (opening) => {
+      await hosts[opening.hostIndex]!.exited.promise;
+    },
+    awaitOpeningHostReattach: async (opening) => {
+      const promise = hosts[opening.hostIndex]!.reattachPromise;
+      if (promise) await promise;
+    },
+    hasOpeningHostCapacity: (opening, reservation) =>
+      opening !== undefined && hosts[opening.hostIndex]!.capacity.has(reservation as never),
+    failOpeningHost: (opening) => {
+      fail(hosts[opening.hostIndex]!);
+    },
+    failAndTerminateOpeningHost: async (opening) => {
+      const host = hosts[opening.hostIndex]!;
+      fail(host);
+      await host.worker?.terminate();
+    },
+    materialBytesFor: (database) => backing.get(database)?.materialBytes ?? 0,
+    inputBytesFor: (database) => backing.get(database)?.inputBytes ?? 0,
+    adjustBacking: (database, inputDelta, materialDelta) => {
+      adjustBacking(database, inputDelta, materialDelta);
+    },
+    outstandingCount: (database) => outstanding.get(database) ?? 0,
+    incrementOutstanding: (database) => {
+      outstanding.set(database, (outstanding.get(database) ?? 0) + 1);
+    },
+    releaseOutstanding,
+    pendingTurnPublications,
+    hasPendingForPath: (physicalPath) => {
+      for (const entry of pending.values()) {
+        if (
+          'database' in entry.command &&
+          deps.openings.get(entry.command.database)?.path === physicalPath
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    copyPublicInput,
+    getOpeningRef,
+    revokeConnectionCommands,
+    reattachIsolatedHost,
+    bindAdmittedNanoHostOwnerV2,
+    hasRootBackupHold,
+    activeDatabaseHold,
+    hasDatabaseHold,
+    hasConflictingBackupTicket,
+    pauseForDataRootBackup,
+    drainAndUnregisterOpeningReads: (databaseKey, openingGeneration) =>
+      readWorkerClient.drainAndUnregisterOpening(databaseKey, openingGeneration),
+    shutdownHosts,
+  };
 }
-
-export { computeCanonicalOperationDigest };

@@ -29,10 +29,8 @@ import {
   type AbsoluteMonotonicDeadline,
   attachClassifiedWriteInputDigest,
   deadlineFromTimeoutMs,
-  freezeCoreWriteCommand,
   freezeEntry,
   freezePlainEntryValue,
-  projectFrozenCommandPayloadCopy,
   readClassifiedWriteInputDigest,
   remainingTimeMs,
 } from '../storage/core-write-ports.js';
@@ -1079,24 +1077,15 @@ export function createNanoHostObjectExchange(
             'Host connection tenure was revoked before desired-object write.'
           );
         }
-        const command = freezeCoreWriteCommand({
-          family: 'host-desired-objects',
-          operation: 'core-journal',
-          commandId: 0,
-          owner: v2.coreOpening,
-          originalKey,
-          expectedTenure: tenure,
-          deadline,
-          payload: {
-            database: v2.coreOpening.databaseKey,
-            operation: 'core-journal' as const,
-            input: { kind: 'host-desired-objects' as const, mutation },
-          },
-          ...(options?.signal ? { liveControl: { signal: options.signal } } : {}),
-        });
-        const submitted = await v2.client.submitWrite(
-          command,
-          options?.signal ? { signal: options.signal } : undefined
+        const { result: submitted, inputDigest } = await v2.client.coreJournalClassified(
+          v2.coreOpening.databaseKey,
+          { kind: 'host-desired-objects' as const, mutation },
+          {
+            originalKey,
+            expectedTenure: tenure,
+            deadline,
+            ...(options?.signal ? { signal: options.signal } : {}),
+          }
         );
         if (submitted.ok) {
           const rawValue = submitted.value.result;
@@ -1134,11 +1123,11 @@ export function createNanoHostObjectExchange(
             submitted.outcome.domainCode === 'revoked')
         ) {
           const classified = new NanoHostClassifiedWriteError(lastTemporaryOutcome);
-          attachClassifiedWriteInputDigest(classified, command.inputDigest);
+          attachClassifiedWriteInputDigest(classified, inputDigest);
           throw classified;
         }
         const classified = new NanoHostClassifiedWriteError(submitted.outcome);
-        attachClassifiedWriteInputDigest(classified, command.inputDigest);
+        attachClassifiedWriteInputDigest(classified, inputDigest);
         throw classified;
       }
     }
@@ -2395,36 +2384,22 @@ export function createNanoHostObjectExchange(
     rawRequest = freezeEntry(rawRequest);
     // X1 / D1-W1 (B04): Freeze and copy all plain data fields (including imageExecution actor + workId)
     // and byte slices synchronously at entry before any `await`.
-    const frozenEntry = freezeCoreWriteCommand({
-      family: 'host-desired-objects',
-      operation: 'core-journal',
-      commandId: 0,
-      owner: {
-        kind: 'server',
-        ownerId: 'server',
-        databaseKey: 'core:image-admit',
-        openingGeneration: 0,
-      },
-      originalKey: { kind: 'host-desired-object', scope: 'image-admit', key: 'entry' },
-      deadline: deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS),
-      payload: {
-        objectId: rawRequest.objectId,
-        targetId: rawRequest.targetId,
-        operation: rawRequest.operation,
-        spec: rawRequest.spec,
-        dockerfileBody: rawRequest.dockerfileBody,
-        settlementMeta: rawRequest.settlementMeta,
-        ...(rawRequest.imageExecution !== undefined
-          ? {
-              imageExecutionIdentity: {
-                actor: rawRequest.imageExecution.actor,
-                workId: rawRequest.imageExecution.workId,
-              },
-            }
-          : {}),
-      },
-    });
-    const owned = projectFrozenCommandPayloadCopy(frozenEntry) as {
+    const owned = freezePlainEntryValue({
+      objectId: rawRequest.objectId,
+      targetId: rawRequest.targetId,
+      operation: rawRequest.operation,
+      spec: rawRequest.spec,
+      dockerfileBody: rawRequest.dockerfileBody,
+      settlementMeta: rawRequest.settlementMeta,
+      ...(rawRequest.imageExecution !== undefined
+        ? {
+            imageExecutionIdentity: {
+              actor: rawRequest.imageExecution.actor,
+              workId: rawRequest.imageExecution.workId,
+            },
+          }
+        : {}),
+    }) as {
       readonly objectId: string;
       readonly targetId?: string | undefined;
       readonly operation: HostImageAdmitRequest['operation'];

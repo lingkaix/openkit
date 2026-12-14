@@ -3,7 +3,13 @@ import { WorkerObservationDataSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import { OperationError } from '../operation-error-core.js';
 import type { ControlProductOwner } from './control-store-product-records.js';
+import {
+  type ObservationTruncation,
+  ObservationTruncationSchema,
+} from './work-observation-codecs.js';
 import type { WorkObservationDraft, WorkObservationRecord } from './work-observations.js';
+
+export { type ObservationTruncation, ObservationTruncationSchema };
 
 export const WORK_OBSERVATION_TRUNCATION_FEATURE = 'openkit.work-observations.truncation.v1';
 export const NATIVE_OBSERVATION_BYTES = 65_536;
@@ -11,21 +17,6 @@ export const REAP_CALL_BYTES = 61_440;
 // At most 512 escaped identity characters, a digest, summary, counter and two feature IDs.
 export const TURN_OBSERVATION_CONTROL_BYTES = 4096;
 const reapEnvelopeBytes = NATIVE_OBSERVATION_BYTES - REAP_CALL_BYTES;
-
-export const ObservationTruncationSchema = z
-  .strictObject({
-    reason: z.enum(['unresolved-call-bytes', 'row-count', 'metadata-bytes', 'body-bytes']),
-    omittedCount: z.int().positive(),
-    firstOmittedSequence: z.int().positive(),
-    lastOmittedSequence: z.int().positive(),
-    tail: z.literal('unknown'),
-  })
-  .refine(
-    (value) => value.lastOmittedSequence - value.firstOmittedSequence + 1 === value.omittedCount,
-    { message: 'Observation omission count does not match its intake range' }
-  );
-
-export type ObservationTruncation = z.infer<typeof ObservationTruncationSchema>;
 
 export const ObservationOmissionResultSchema = z.discriminatedUnion('disposition', [
   z.strictObject({ disposition: z.literal('truncated'), truncation: ObservationTruncationSchema }),
