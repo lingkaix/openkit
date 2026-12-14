@@ -979,12 +979,21 @@ pub(super) async fn queued_publication(end_epoch: bool) {
     let dir = root("publication");
     let (_host, mut s, mut calls) = gateway_session(&dir.0, false, true).await;
     points::clear_material_unit_observations();
-    let (_guard, pause) = points::arm_material_queued_publication();
     start_import(&mut s, true, false).await;
-    timeout(LIMIT, pause.wait_arrived())
+    // Dequeue a real proposal, but delay its control decision until after withdrawal.
+    let message = timeout(LIMIT, s.owner_rx.recv())
         .await
-        .expect("queued publication");
-    record_hits(23, "material_queued_publication", pause.arrived_count());
+        .expect("publication did not reach the owner queue")
+        .expect("owner queue ended");
+    let crate::workers::ControlPublicationMsg::Publish {
+        proposal: crate::exec_core::PublicationProposal::NewProviderMaterial { material, .. },
+        ..
+    } = &message else {
+        panic!("expected a provider publication");
+    };
+    let observed = material.wipe_observer();
+    assert!(!observed.is_read_denied() && !observed.is_wiped());
+    record_hits(23, "owner_queue_publication", 1);
     let units = points::observe_material_units();
     let live = units
         .iter()
@@ -1011,7 +1020,12 @@ pub(super) async fn queued_publication(end_epoch: bool) {
     let revoked = points::observe_material_units()
         .iter()
         .any(|u| u.id == live.id && u.revoked && u.read_denied);
-    pause.release();
+    assert!(observed.is_read_denied(), "queued material remained readable");
+    assert!(!observed.is_wiped());
+    s.handle_owner_msg(message, None, None).unwrap();
+    // No worker can run during this synchronous decision on the current-thread runtime.
+    let wiped_in_handler = observed.is_wiped();
+
     let exit = timeout(LIMIT, fixture::next_exit(&mut s))
         .await
         .expect("publication joined");
@@ -1030,6 +1044,8 @@ pub(super) async fn queued_publication(end_epoch: bool) {
         assert_eq!(exit.residue(), crate::exec_core::AttemptResidue::Unknown);
     }
     assert!(revoked);
+    assert!(observed.is_wiped());
+    assert!(!wiped_in_handler, "owner wiped the queued proposal inline");
     assert!(
         points::observe_material_units()
             .iter()
