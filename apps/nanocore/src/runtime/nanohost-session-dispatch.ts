@@ -1087,7 +1087,7 @@ export function createNanoHostSessionDispatch(
           );
         }
       } else {
-        requireCurrentReadiness(physicalReadiness);
+        await requireCurrentReadinessAsync(physicalReadiness);
       }
       const writerHold =
         operation === 'storage.inspect'
@@ -1390,10 +1390,10 @@ export function createNanoHostSessionDispatch(
         receiptStoreId,
         runtimeTarget,
       };
-      requireCurrentReadiness(acceptedReadiness);
+      await requireCurrentReadinessAsync(acceptedReadiness);
       await native.owner.releaseRefusal?.reconcile();
       requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
-      requireCurrentReadiness(acceptedReadiness);
+      await requireCurrentReadinessAsync(acceptedReadiness);
       const tenureBinding = input.sessionAuthority.bindSessionTargetTenure?.(physicalConnection, {
         targetId: runtimeTarget.targetId,
         deploymentId: runtimeTarget.deploymentId,
@@ -1536,6 +1536,27 @@ async function resolveCapturedWriterHold(
     outcome: available ? 'available' : 'lost',
     timestamp: new Date().toISOString(),
   });
+}
+
+/** Off-Main readiness verification via V2 bounded snapshot reader (RB27, RB28, Ruling 8). */
+async function requireCurrentReadinessAsync(readiness: NanoHostPhysicalReadiness): Promise<string> {
+  const { runtimeTarget } = readiness;
+  const v2 = runtimeTarget.nativeStorage?.v2;
+  if (v2) {
+    const observed = await v2.readNanoHostSnapshot(
+      'nanohost.runtime-target',
+      { targetId: runtimeTarget.targetId },
+      deadlineFromTimeoutMs(10_000)
+    );
+    if (observed.state === 'proved-absent') {
+      return assertCurrentReadiness(readiness, null);
+    }
+    if (observed.state !== 'value') {
+      throw effectTransportError(503, 'NanoHost RuntimeTarget storage is unavailable.');
+    }
+    return assertCurrentReadiness(readiness, observed.value);
+  }
+  return requireCurrentReadiness(readiness);
 }
 
 /** Rechecks one process-local readiness observation against its durable current owner. */

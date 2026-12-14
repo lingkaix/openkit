@@ -9528,36 +9528,42 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         input.kind !== 'sandbox-release-refusal' &&
         opening?.command.dataRoot
       ) {
-        // These references address immutable originals, not caller-selected effect scopes.
-        // Resolve the posted snapshot synchronously before enrolling its original Workspace.
-        const reader = openCoreReadDb(opening.command.dataRoot);
-        try {
-          if (reader.sqlite.name !== opening.command.path)
-            throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-          if (input.kind === 'idle-settle') {
-            const intent = decodeExecutionJournalIntent(input.intentJson);
-            const original = readExecutionJournalInvocation(reader, {
-              execution: intent.execution.ref,
-              stepId: intent.stepId,
-            });
-            if (!original.control.attemptId)
-              throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-            workspaceId = requireSchedulerExecutionAttempt(
-              reader,
-              original.control.attemptId
-            ).workspaceId;
-          } else {
-            const ref = { ...input.ref, stepId: 'quarantine' };
-            // Absent originals retain the native owner's existing null/refusal behavior.
-            if (hasCoreExecutionStep(reader, ref.execution.executionId, ref.stepId)) {
-              workspaceId = readCoreJournalLineage(
-                readExecutionJournalInvocation(reader, ref).control.inputRefs
-              ).workspaceId;
-            }
-          }
-        } finally {
-          reader.sqlite.close();
+        // RA11 / Ruling 8: Resolve original Workspace scope completely off Main via the bounded read worker.
+        let scopeParams:
+          | { readonly mode: 'idle-settle'; readonly executionId: string; readonly stepId: string }
+          | { readonly mode: 'containment'; readonly executionId: string; readonly stepId: string };
+        if (input.kind === 'idle-settle') {
+          const intent = decodeExecutionJournalIntent(input.intentJson);
+          scopeParams = {
+            mode: 'idle-settle',
+            executionId: intent.execution.ref.executionId,
+            stepId: intent.stepId,
+          };
+        } else {
+          scopeParams = {
+            mode: 'containment',
+            executionId: input.ref.execution.executionId,
+            stepId: 'quarantine',
+          };
         }
+        const resolved = await this.reader.readSnapshot({
+          commandClass: 'read',
+          databaseKey: database,
+          expectedOpeningGeneration: opening.openingGeneration,
+          queryName: 'core.journal-workspace-scope',
+          params: scopeParams,
+          deadline: deadlineFromTimeoutMs(10_000),
+        });
+        if (resolved.state === 'failed-verification') {
+          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+        }
+        if (resolved.state !== 'value') {
+          throw new ControlStoreWorkerError('unavailable', 'not-committed');
+        }
+        if (input.kind === 'idle-settle' && !resolved.value.workspaceId) {
+          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+        }
+        workspaceId = resolved.value.workspaceId ?? undefined;
       }
       const owner =
         opening?.command.dataRoot && workspaceId
