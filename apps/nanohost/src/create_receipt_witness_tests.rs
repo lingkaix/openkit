@@ -2800,3 +2800,53 @@ fn r1_h01_stop_ack_keeps_other_incarnation_create() {
         })
     });
 }
+
+#[test]
+fn r1_h04_prior_epoch_does_not_report_unpublished_commit_absent() {
+    if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() {
+        return;
+    }
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+    use crate::exec_core::test_points as p;
+    witness(|| {
+        Box::pin(async {
+            let root = WitnessRoot::new("h04-absent");
+            let run = root.run(1);
+            let receipts = receipt_root(&root.0);
+            let host = witness_coordinator(&receipts, &run);
+            let mut s = open_session(&run, &receipts, &host);
+            let (q, body) = retained_command(129, 129);
+            let first: crate::contract::HostDesiredObject =
+                serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+            let (_guard, pause) = p::arm_writer_before_index_publish();
+            h::send(&mut s, 1, vec![first.clone()]).await;
+            tokio::time::timeout(h::LIMIT, pause.wait_arrived())
+                .await
+                .unwrap();
+            let on_disk = receipts.join(format!("{q}.json")).is_file();
+            let store = &s.shared_receipts;
+            let ahead = p::observe_writer_commit_version(store) > store.snapshot().version();
+            let observed = store.lookup_receipt(&q).0;
+            let mut other: crate::contract::HostDesiredObject =
+                serde_json::from_value(sandbox_object(
+                    retained_command(130, 130).1,
+                    "hepoch_019af583-ffff-7abc-8123-456789abcdef",
+                ))
+                .unwrap();
+            other.spec["createRequestId"] = json!(q);
+            h::send(&mut s, 2, vec![first, other.clone()]).await;
+            h::join(&mut s).await;
+            let before = h::status(&mut s, &other.id);
+            pause.release();
+            h::join(&mut s).await;
+            assert!(on_disk && ahead);
+            assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
+            assert_eq!(before["cause"], "prior_epoch_receipt");
+            assert_eq!(
+                (observed, before["detail"]["receiptStatus"].as_str()),
+                ("unknown", Some("unknown")),
+                "prior report during commit"
+            );
+        })
+    });
+}

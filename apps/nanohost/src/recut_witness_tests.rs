@@ -875,9 +875,19 @@ async fn w6_admission_boundary_and_dispatch_uncertainty_use_the_original_key() {
             d.h.backend().reached(1).await;
         }
         let original = receipt_key("a");
-        let at_cancel = GuardedMutation::readback(&d.h.receipt_io().store, &original).unwrap();
-        if matches!(point, "before" | "sync") { assert_eq!(at_cancel, ReadbackEvidence::Absent); }
-        else { assert_eq!(at_cancel, ReadbackEvidence::PendingAdmitted); }
+        let store = &d.h.receipt_io().store;
+        let at_cancel = GuardedMutation::readback(store, &original);
+        match point {
+            "before" => assert_eq!(at_cancel.unwrap(), ReadbackEvidence::Absent),
+            "sync" => {
+                // U8/U9. The disk commit is ahead of the published receipt index.
+                assert!(points::observe_writer_commit_version(store) > store.snapshot().version());
+                let ReceiptKey::Create { request_id, .. } = &original else { unreachable!() };
+                assert_eq!(store.lookup_receipt(request_id).0, "unknown");
+                assert!(at_cancel.is_err(), "unconfirmed readback: {at_cancel:?}");
+            }
+            _ => assert_eq!(at_cancel.unwrap(), ReadbackEvidence::PendingAdmitted),
+        }
         // T12 cancellation; hold the post-dispatch syscall past grace so the owner must publish Unknown.
         d.advance(300_000);
         if point == "issued" {
