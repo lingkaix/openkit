@@ -60,7 +60,11 @@ import {
   getControlStoreWorkerClient,
   type WorkspaceFrozenAdmission,
 } from '../storage/control-store-worker-client.js';
+import { createCommandDecisionCell } from '../storage/core-write-decision-word.js';
+import type { OpeningGeneration } from '../storage/core-write-lifecycle.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import type { CoreDb } from '../storage/db.js';
+import { resolveCoreWriteClientPort } from '../storage/nanohost-transport-owner.js';
 import {
   type RuntimePolicyPublicationResult,
   runtimePolicyIdentityForSnapshot,
@@ -737,8 +741,37 @@ export function createRuntimeConfigManager(
     const { db, publisherId } = publicationBinding;
     const client = getControlStoreWorkerClient();
     const identity = runtimePolicyIdentityForSnapshot(next);
+    let policyBarrierSeq = 1;
+    const submitPolicyPublication = async (
+      input: Parameters<typeof client.runtimePolicyPublication>[1]
+    ): Promise<RuntimePolicyPublicationResult> => {
+      const port = resolveCoreWriteClientPort();
+      if (port) {
+        const databaseKey = `core:${join(db.dataRoot, 'server', 'db', 'core.sqlite')}`;
+        const barrierSeq = policyBarrierSeq++;
+        const submitted = await port.submitBarrier({
+          commandClass: 'lifecycle-barrier',
+          barrierKind: 'policy-publication',
+          barrierId: `policy-publication:${publisherId}:${barrierSeq}`,
+          databaseKey,
+          openingGeneration: 0 as OpeningGeneration,
+          crossPortOrder: { barrierEpoch: barrierSeq },
+          deadline: deadlineFromTimeoutMs(10_000),
+          decisionCell: createCommandDecisionCell(BigInt(barrierSeq)),
+          input,
+        });
+        if (!submitted.ok) {
+          throw new ControlStoreWorkerError(
+            submitted.code === 'busy' ? 'busy' : 'unavailable',
+            submitted.code === 'unavailable' ? 'unknown' : 'not-committed'
+          );
+        }
+        return submitted.result;
+      }
+      return client.runtimePolicyPublication(db, input);
+    };
     const handoff = (async () => {
-      const observed = await client.runtimePolicyPublication(db, { kind: 'inspect' });
+      const observed = await submitPolicyPublication({ kind: 'inspect' });
       if (observed.publisherId !== null && observed.publisherId !== publisherId)
         throw new Error('Native Policy publisher is unavailable.');
       assertCurrent();
@@ -753,7 +786,7 @@ export function createRuntimeConfigManager(
       }
       const transitionId = randomUUID();
       const target = { openingId: observed.openingId, publisherId, transitionId };
-      await client.runtimePolicyPublication(db, {
+      await submitPolicyPublication({
         kind: 'close',
         ...target,
         expectedTransitionId: observed.transitionId,
@@ -766,18 +799,17 @@ export function createRuntimeConfigManager(
         result.transitionId === target.transitionId &&
         result.identity !== null &&
         sameRuntimePolicyIdentity(result.identity, identity);
-      const activated = await client
-        .runtimePolicyPublication(db, { kind: 'activate', ...target, identity })
-        .catch(async (error: unknown) => {
-          if (!(error instanceof ControlStoreWorkerError) || error.commit !== 'unknown')
-            throw error;
-          // Inspect the exact handoff before changing Main after a lost reply. Never replay activate.
-          const inspected = await client
-            .runtimePolicyPublication(db, { kind: 'inspect' })
-            .catch(() => null);
-          if (!confirmsActivation(inspected)) throw error;
-          return inspected;
-        });
+      const activated = await submitPolicyPublication({
+        kind: 'activate',
+        ...target,
+        identity,
+      }).catch(async (error: unknown) => {
+        if (!(error instanceof ControlStoreWorkerError) || error.commit !== 'unknown') throw error;
+        // Inspect the exact handoff before changing Main after a lost reply. Never replay activate.
+        const inspected = await submitPolicyPublication({ kind: 'inspect' }).catch(() => null);
+        if (!confirmsActivation(inspected)) throw error;
+        return inspected;
+      });
       if (!confirmsActivation(activated))
         throw new Error('Native Policy activation could not be confirmed.');
       // Old-snapshot effects with a changed Policy identity remain refused until Main publishes.

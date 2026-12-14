@@ -296,7 +296,10 @@ export interface WorkerControlGatewayOptions {
   readObservationOmission?: (input: WorkerControlSequenceRecorderInput) => boolean;
   /** Optional durable sandbox binding resolver for live lease enforcement. */
   resolveTokenBinding?: WorkerControlTokenBindingResolver;
-  /** Waits within the request's existing budget before running its exact synchronous read. */
+  /**
+   * Legacy bounded ACK wait option (no-op passthrough in C3; reads use independent snapshots).
+   * // CORE-WRITE-DELETE-AT-MERGE
+   */
   afterWorkerControlAcknowledgement?: <Value>(
     read: () => Value,
     signal?: AbortSignal
@@ -590,7 +593,6 @@ export class WorkerControlGateway {
   private readonly onHeartbeatAccepted: WorkerControlHeartbeatAcceptedHook | null;
   private readonly resolveFinalStatusTokenBinding: WorkerControlFinalStatusTokenBindingResolver | null;
   private readonly resolveTokenBinding: WorkerControlTokenBindingResolver | null;
-  private readonly waitForWorkerAcknowledgement: WorkerControlGatewayOptions['afterWorkerControlAcknowledgement'];
   private readonly runFinalStatusTransaction: (<T>(operation: () => T) => T) | null;
   private readonly runHeartbeatTransaction: (<T>(operation: () => T) => T) | null;
   private readonly sequenceRecorder: WorkerControlSequenceRecorder | null;
@@ -622,7 +624,6 @@ export class WorkerControlGateway {
     this.onHeartbeatAccepted = options.onHeartbeatAccepted ?? null;
     this.resolveFinalStatusTokenBinding = options.resolveFinalStatusTokenBinding ?? null;
     this.resolveTokenBinding = options.resolveTokenBinding ?? null;
-    this.waitForWorkerAcknowledgement = options.afterWorkerControlAcknowledgement;
     this.runFinalStatusTransaction = options.runFinalStatusTransaction ?? null;
     this.runHeartbeatTransaction = options.runHeartbeatTransaction ?? null;
     this.sequenceRecorder = options.sequenceRecorder ?? null;
@@ -932,9 +933,8 @@ export class WorkerControlGateway {
           });
         });
       };
-      return this.waitForWorkerAcknowledgement
-        ? this.afterWorkerControlAcknowledgement(authorize, input.signal).then(publish)
-        : publish(authorize());
+      input.signal?.throwIfAborted();
+      return publish(authorize());
     }
     let acceptedState: WorkerControlSessionState | undefined;
     let previousHeartbeat: WorkerControlHeartbeat | null = null;
@@ -1428,9 +1428,8 @@ export class WorkerControlGateway {
     };
     const accept = (live: WorkerControlSessionState | WorkerControlGatewayError) =>
       this.acceptEventAppend(input, live);
-    return this.waitForWorkerAcknowledgement
-      ? this.afterWorkerControlAcknowledgement(read, input.signal).then(accept)
-      : accept(read());
+    input.signal?.throwIfAborted();
+    return accept(read());
   }
 
   private acceptEventAppend(
@@ -1700,9 +1699,8 @@ export class WorkerControlGateway {
           );
         authorizeFinal(announce);
       };
-      if (this.waitForWorkerAcknowledgement)
-        await this.afterWorkerControlAcknowledgement(() => checkCurrent(true), input.signal);
-      else authorizeFinal();
+      input.signal?.throwIfAborted();
+      checkCurrent(true);
       const sandboxBindingRef = this.requireSandboxBindingRef(state);
       const result = await this.publishFinalStatus({
         lineage: input.lineage,
@@ -1715,8 +1713,8 @@ export class WorkerControlGateway {
           eventAcceptedAt: this.now(),
         },
       });
-      if (this.waitForWorkerAcknowledgement)
-        await this.afterWorkerControlAcknowledgement(() => checkCurrent(false), input.signal);
+      input.signal?.throwIfAborted();
+      checkCurrent(false);
       // Native refusal or a lost ACK leaves the live projection untouched. Concurrent exact
       // replays can complete during the await, so install against the current projection.
       const currentEvent = state.eventFingerprintsBySequence.get(input.sequence);
@@ -1836,12 +1834,15 @@ export class WorkerControlGateway {
     });
   }
 
-  /** Runs the original authority read after the admitted owner's bounded ACK wait. */
+  /**
+   * Direct read passthrough retained only for non-C3 test callers until merge.
+   * // CORE-WRITE-DELETE-AT-MERGE
+   */
   public async afterWorkerControlAcknowledgement<Value>(
     read: () => Value,
     signal?: AbortSignal
   ): Promise<Value> {
-    if (this.waitForWorkerAcknowledgement) return this.waitForWorkerAcknowledgement(read, signal);
+    signal?.throwIfAborted();
     return read();
   }
 
@@ -1850,10 +1851,8 @@ export class WorkerControlGateway {
     input: AuthenticatedWorkerControlInput,
     accept: (state: WorkerControlSessionState) => Result | Promise<Result>
   ): Result | Promise<Result> {
-    const read = () => this.requireSession(input);
-    return this.waitForWorkerAcknowledgement
-      ? this.afterWorkerControlAcknowledgement(read, input.signal).then(accept)
-      : accept(read());
+    input.signal?.throwIfAborted();
+    return accept(this.requireSession(input));
   }
 
   /** Lists only live credential coordinates; event bodies and hashes remain in this owner. */

@@ -131,6 +131,7 @@ export async function dispatchOpenkitWorkTool(
     readonly fileAdmission?: FileStorageAdmission;
     readonly signal?: AbortSignal;
     readonly requireAdmission?: () => void;
+    /** // CORE-WRITE-DELETE-AT-MERGE */
     readonly afterWorkerControlAcknowledgement?: WorkerControlGateway['afterWorkerControlAcknowledgement'];
     readonly knowledgeAgent?: OperationInvocationDependencies['knowledgeAgent'];
     readonly automationStore?: OperationInvocationDependencies['automationStore'];
@@ -315,9 +316,8 @@ export async function dispatchOpenkitWorkTool(
             runtime: string;
           }>
       );
-    const peers = input.afterWorkerControlAcknowledgement
-      ? await input.afterWorkerControlAcknowledgement(readPeers, input.signal)
-      : readPeers();
+    input.signal?.throwIfAborted();
+    const peers = readPeers();
     const handleFor = (bindingId: string) =>
       createHmac('sha256', peerHandleKey)
         .update(JSON.stringify([scope.turnId, scope.launchId, bindingId]))
@@ -810,11 +810,8 @@ async function submitArtifact(
         409
       );
   };
-  const afterAcknowledgement = <Value>(read: () => Value) =>
-    input.afterWorkerControlAcknowledgement
-      ? input.afterWorkerControlAcknowledgement(read, input.signal)
-      : read();
-  await afterAcknowledgement(requireLive);
+  input.signal?.throwIfAborted();
+  requireLive();
   const fileAdmission = input.fileAdmission;
   if (!input.captureArtifact || !fileAdmission)
     throw new OperationError('recovery_required', 'Artifact capture is unavailable.', 503);
@@ -841,7 +838,8 @@ async function submitArtifact(
       maxByteLength: MAX_ARTIFACT_FILE_BYTES + 1,
       ...(input.signal ? { signal: input.signal } : {}),
     });
-    await afterAcknowledgement(requireLive);
+    input.signal?.throwIfAborted();
+    requireLive();
     if (captured.byteLength > MAX_ARTIFACT_FILE_BYTES)
       throw new FileAdmissionError('file_too_large');
     reservation.reduceTo(BigInt(captured.byteLength) + 65_536n);
@@ -870,9 +868,11 @@ async function submitArtifact(
         turnId: scope.turnId,
         workspaceRoot: resolveDataRootPath(workspaceDb.dataRoot, 'workspaces', scope.workspaceId),
       });
-    const contextPackageTrace = metadata.materialProposal
-      ? await afterAcknowledgement(readContextTrace)
-      : undefined;
+    let contextPackageTrace: ReturnType<typeof readContextTrace> | undefined;
+    if (metadata.materialProposal) {
+      input.signal?.throwIfAborted();
+      contextPackageTrace = readContextTrace();
+    }
     const prepared = prepareWorkerArtifact({
       store,
       workspaceDb,
@@ -891,23 +891,22 @@ async function submitArtifact(
     else {
       const payload = staged;
       // Private bytes precede the native Item, Review and receipt commit. Files publication precedes notification.
-      await afterAcknowledgement(() => {
-        requireLive();
-        reservation.assertAvailable();
-        return store.createArtifact(prepared.artifact, payload, {
-          review: prepared.reviewInput,
-          fileAdmission,
-          receipt: {
-            key,
-            command: 'artifact.submit',
-            requestId: metadata.requestId,
-            scope: commandScope,
-            inputHash,
-            responseKind: 'artifact',
-            createdAt: recordedAt,
-            expiresAt: commandRequestExpiresAt(recordedAt),
-          },
-        });
+      input.signal?.throwIfAborted();
+      requireLive();
+      reservation.assertAvailable();
+      await store.createArtifact(prepared.artifact, payload, {
+        review: prepared.reviewInput,
+        fileAdmission,
+        receipt: {
+          key,
+          command: 'artifact.submit',
+          requestId: metadata.requestId,
+          scope: commandScope,
+          inputHash,
+          responseKind: 'artifact',
+          createdAt: recordedAt,
+          expiresAt: commandRequestExpiresAt(recordedAt),
+        },
       });
       response = artifactResult(artifactId);
     }

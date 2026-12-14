@@ -1,11 +1,46 @@
 import { readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import type { NanoHostCaptureGateInput } from '../storage/control-store-worker-protocol.js';
+import type { OpeningGeneration } from '../storage/core-write-lifecycle.js';
+import type { AdmittedNanoHostOwnerV2 } from '../storage/core-write-ports.js';
+import type { AsyncReadResult } from '../storage/core-write-reads.js';
+import {
+  type AbsoluteMonotonicDeadline,
+  deadlineFromTimeoutMs,
+} from '../storage/core-write-time.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import { requireStoredNanoHostPhysicalEpoch } from './nanohost-runtime-target.js';
 import {
   readNanoHostOriginalPlacementForSandbox,
   type WorkerBackendSessionRecord,
 } from './worker-backend-session-records.js';
+import type { VerifiedWorkspaceCapture } from './workspace-reconciliation-read.js';
+
+const DEFAULT_CAPTURE_GATE_TIMEOUT_MS = 10_000;
+
+/**
+ * Off-Main bounded WAL snapshot read for the destructive capture gate (A4, W6).
+ * Preserves the `!resident && !hint => { state: 'value', value: [] }` invariant without waiting behind writes.
+ */
+export async function readNanoHostCaptureGateAsync(
+  v2: AdmittedNanoHostOwnerV2,
+  input: NanoHostCaptureGateInput,
+  options?: {
+    readonly deadline?: AbsoluteMonotonicDeadline;
+    readonly signal?: AbortSignal;
+  }
+): Promise<AsyncReadResult<readonly VerifiedWorkspaceCapture[]>> {
+  return v2.client.reader.readCaptureGate(
+    {
+      commandClass: 'read',
+      databaseKey: v2.nanoHostOpening.databaseKey,
+      expectedOpeningGeneration: v2.nanoHostOpening.openingGeneration as OpeningGeneration,
+      input,
+      deadline: options?.deadline ?? deadlineFromTimeoutMs(DEFAULT_CAPTURE_GATE_TIMEOUT_MS),
+    },
+    options?.signal
+  );
+}
 
 /** Native identity projection; optional historical backend metadata is read after capture presence. */
 type NanoHostCaptureAnchorHint = Pick<

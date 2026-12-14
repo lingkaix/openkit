@@ -3,6 +3,7 @@ import { observeAppUpdatePreflight } from '../app-update/preflight.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import { OperationError } from '../operation-error.js';
 import { readConfiguredNanoHostRuntimeTargetStatus } from '../runtime/nanohost-runtime-target.js';
+import { readConfiguredNanoHostRuntimeTargetStatusAsync } from '../runtime/nanohost-runtime-target-records.js';
 
 /** Projects independent readiness dimensions without claiming helper eligibility or a live host probe. */
 export async function observeOperationalReadiness(
@@ -15,6 +16,7 @@ export async function observeOperationalReadiness(
     | 'mode'
     | 'appUpdateServices'
     | 'readNanoHostTarget'
+    | 'readNanoHostTargetAsync'
     | 'afterNanoHostTransportAcknowledgement'
   >,
   boot: BootReadinessSnapshot,
@@ -36,19 +38,23 @@ export async function observeOperationalReadiness(
   };
   const config = dependencies.nanoHostConfig;
   if (config) {
-    const readTarget = () =>
-      readConfiguredNanoHostRuntimeTargetStatus({
-        coreDb: dependencies.coreDb,
-        mode: dependencies.mode ?? 'local',
-        nanoHostConfig: config,
-        ...(dependencies.readNanoHostTarget
-          ? { readNanoHostTarget: dependencies.readNanoHostTarget }
-          : {}),
-      });
     try {
-      const result = dependencies.afterNanoHostTransportAcknowledgement
-        ? await dependencies.afterNanoHostTransportAcknowledgement(readTarget, signal)
-        : readTarget();
+      signal?.throwIfAborted();
+      // W6: Readiness reads use independent snapshots and never wait behind an ACK barrier.
+      const result = dependencies.readNanoHostTargetAsync
+        ? await readConfiguredNanoHostRuntimeTargetStatusAsync({
+            mode: dependencies.mode ?? 'local',
+            nanoHostConfig: config,
+            readSnapshot: (targetId) => dependencies.readNanoHostTargetAsync!(targetId, signal),
+          })
+        : readConfiguredNanoHostRuntimeTargetStatus({
+            coreDb: dependencies.coreDb,
+            mode: dependencies.mode ?? 'local',
+            nanoHostConfig: config,
+            ...(dependencies.readNanoHostTarget
+              ? { readNanoHostTarget: dependencies.readNanoHostTarget }
+              : {}),
+          });
       if (result.ok) {
         const age = now() - Date.parse(result.status.observedAt);
         const knownAge = Number.isFinite(age) && age >= 0;

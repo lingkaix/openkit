@@ -322,6 +322,7 @@ import {
   readContainmentEvidenceHandoff,
   readCoreImageAcquisitionRef,
 } from './storage/core-journal-native.js';
+import { deadlineFromTimeoutMs } from './storage/core-write-time.js';
 import {
   type CoreDb,
   openAdmittedWorkspaceReadDb,
@@ -338,8 +339,13 @@ import {
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './storage/nanohost-epoch-invalidation-native.js';
+import { bindNanoHostSnapshotReader } from './storage/nanohost-observation-reader.js';
 import { readNanoHostTerminalPhysicalCleanup } from './storage/nanohost-recovery-native.js';
-import type { AdmittedNanoHostTransportStorage } from './storage/nanohost-transport-owner.js';
+import {
+  type AdmittedNanoHostTransportStorage,
+  createTargetPublicationBarrier,
+  resolveCoreWriteClientPort,
+} from './storage/nanohost-transport-owner.js';
 import {
   resolveAdmittedNanoHostFinalBinding,
   resolveAdmittedNanoHostWorkerBinding,
@@ -732,8 +738,6 @@ export function createDefaultWorkerControlGateway(
     }
   };
   const gateway = new WorkerControlGateway({
-    afterWorkerControlAcknowledgement: (read, signal) =>
-      withWorkerControlAcknowledgement(owner, read, signal),
     ...(onFinalStatusCommitted ? { onFinalStatusCommitted } : {}),
     ...(onObservationStop ? { onObservationStop } : {}),
     readObservationOmission(input) {
@@ -751,10 +755,7 @@ export function createDefaultWorkerControlGateway(
       return binding.value;
     },
     publishHeartbeat: (input) => publishObservation(() => owner.workerControlHeartbeat(input)),
-    prepareObservation: (record) =>
-      withWorkerControlAcknowledgement(owner, () =>
-        prepareWorkerControlObservation(coreDb, record, owner.read)
-      ),
+    prepareObservation: (record) => prepareWorkerControlObservation(coreDb, record, owner.read),
     publishControlOperation: ({ payload, fingerprint, omitObservation, ...coordinates }) =>
       publishObservation(async () => {
         if (
@@ -786,15 +787,8 @@ export function createDefaultWorkerControlGateway(
           (payload.operation === 'artifact_notice' || payload.operation === 'supply_refresh_ack')
         ) {
           const { operation, recordKey } = payload;
-          const receipt = await withWorkerControlAcknowledgement(owner, () =>
-            owner.read((sqlite) =>
-              readWorkerControlDuplicateReceipt(
-                { sqlite },
-                coordinates.lineage,
-                operation,
-                recordKey
-              )
-            )
+          const receipt = owner.read((sqlite) =>
+            readWorkerControlDuplicateReceipt({ sqlite }, coordinates.lineage, operation, recordKey)
           );
           if (receipt.state !== 'ready') return requireWorkerControlStorage();
           if (receipt.value) return { duplicate, nextExpectedSequence, record: receipt.value };
@@ -887,20 +881,6 @@ function requireWorkerControlStorage(): never {
   );
 }
 
-/** Maps a bounded owner wait to the same closed Worker storage refusal as an unreadable owner. */
-async function withWorkerControlAcknowledgement<Value>(
-  owner: NanoHostOwnerBinding,
-  read: () => Value | Promise<Value>,
-  signal?: AbortSignal
-): Promise<Value> {
-  try {
-    return await owner.afterWorkerControlAcknowledgement(read, signal);
-  } catch (error) {
-    if (error instanceof ControlStoreWorkerError) return requireWorkerControlStorage();
-    throw error;
-  }
-}
-
 /** Joins the acknowledged Native owner to the existing Core decision worker. */
 export async function prepareNanoHostOwner(
   coreDb: CoreDb,
@@ -970,24 +950,50 @@ export async function prepareNanoHostOwner(
       ...gate,
     }
   );
-  return owner.state === 'ready'
-    ? {
-        state: 'ready',
-        value: {
-          dataRoot: resolve(coreDb.dataRoot),
-          owner: owner.value,
-          enrollTransport: owner.value.enrollTransport,
-          kernel: writer.nanoHostEpochKernel(coreDb),
-        },
-      }
-    : owner;
+  if (owner.state !== 'ready') return owner;
+  const dataRoot = resolve(coreDb.dataRoot);
+  const coreWritePort = resolveCoreWriteClientPort();
+  const publicationBarrier = createTargetPublicationBarrier({
+    owner: 'nanohost-app-owner',
+    ...(coreWritePort
+      ? {
+          revokeConnectionCommands: (connectionId) =>
+            coreWritePort.revokeConnectionCommands(connectionId),
+        }
+      : {}),
+  });
+  let v2: AdmittedNanoHostTransportStorage['v2'];
+  if (coreWritePort) {
+    const bound = await coreWritePort.bindAdmittedNanoHostOwnerV2({
+      dataRoot,
+      publicationBarrier,
+    });
+    if (bound.state === 'ready') {
+      const boundV2 = bound.value;
+      v2 = boundV2;
+      bindNanoHostSnapshotReader(coreWritePort.reader, (requestedRoot) =>
+        resolve(requestedRoot) === dataRoot ? boundV2.nanoHostOpening : null
+      );
+    }
+  }
+  return {
+    state: 'ready',
+    value: {
+      dataRoot,
+      owner: owner.value,
+      publicationBarrier,
+      ...(v2 ? { v2 } : {}),
+      enrollTransport: owner.value.enrollTransport,
+      kernel: writer.nanoHostEpochKernel(coreDb),
+    },
+  };
 }
 
-/** Publishes the original image result only after its exact Core acquisition decision. */
+/** Publishes the original image result only after its exact Core acquisition decision (S3/S8). */
 export async function settlePreparedNanoHostImage(
   coreDb: CoreDb | undefined,
   storage: NanoHostAppStorage,
-  { settlement, target, originalExecution }: Parameters<SettleNanoHostPreparedImage>[0]
+  { settlement, target, originalExecution, coreSettled }: Parameters<SettleNanoHostPreparedImage>[0]
 ): Promise<void> {
   if (!coreDb || storage.state !== 'ready' || storage.value.dataRoot !== resolve(coreDb.dataRoot))
     throw new WorkerImageSettlementDeferred();
@@ -997,17 +1003,31 @@ export async function settlePreparedNanoHostImage(
     if (settlement.operation === 'image.acquire') {
       const ref = originalExecution ?? readCoreImageAcquisitionRef(coreDb, settlement.requestId);
       if (!ref || ref.execution.owner.kind !== 'server') throw new WorkerImageSettlementDeferred();
-      const decision = await publishCoreJournal(coreDb, {
-        kind: 'image-result',
-        ref: {
-          execution: { owner: { kind: 'server' }, executionId: ref.execution.executionId },
-          stepId: ref.stepId,
-        },
-        settlement: { ...settlement, operation: 'image.acquire' },
-        target,
-      });
-      if (!decision) throw new WorkerImageSettlementDeferred();
-      acquisitionDecisionDigest = decision;
+      if (coreSettled) {
+        // S3/S8: Core `image-result` already committed inside `apply-sync`; read its committed decision digest without re-writing Core.
+        const committed = coreDb.sqlite
+          .prepare(
+            `SELECT outcome_digest AS digest FROM control_execution_steps
+             WHERE execution_id = ? AND step_id = ? AND state IN ('completed', 'failed')`
+          )
+          .get(ref.execution.executionId, ref.stepId) as { digest?: string | null } | undefined;
+        if (committed?.digest) {
+          acquisitionDecisionDigest = committed.digest;
+        }
+      }
+      if (!acquisitionDecisionDigest) {
+        const decision = await publishCoreJournal(coreDb, {
+          kind: 'image-result',
+          ref: {
+            execution: { owner: { kind: 'server' }, executionId: ref.execution.executionId },
+            stepId: ref.stepId,
+          },
+          settlement: { ...settlement, operation: 'image.acquire' },
+          target,
+        });
+        if (!decision) throw new WorkerImageSettlementDeferred();
+        acquisitionDecisionDigest = decision;
+      }
     }
     await owner.settlePreparedImage({
       settlement,
@@ -1464,6 +1484,13 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   app.use(createHttpTelemetryMiddleware());
   const nanohostTransportSessionAuthority =
     options.nanohostTransportSessionAuthority ?? createNanoHostTransportSessionAuthority();
+  if (nanoHostStorage.state === 'ready') {
+    const barrier =
+      nanoHostStorage.value.v2?.publicationBarrier ?? nanoHostStorage.value.publicationBarrier;
+    if (barrier) {
+      nanohostTransportSessionAuthority.bindPublicationBarrier?.(barrier);
+    }
+  }
   const nanoHostRestartRequired = runtimeConfigManager.bindNanoHostTransportFence(async () => {
     const identityId = startupOpenKitConfig.nanohost?.identityId;
     if (!identityId) return;
@@ -1966,6 +1993,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
                     writeIdleHarnessDrain: nanoHostStorage.value.owner.writeIdleHarnessDrain,
                     releaseStorage: nanoHostStorage.value.owner.releaseIdleSandboxStorage,
                   },
+                  // CORE-WRITE-DELETE-AT-MERGE
                   readWorkerCompletion: nanoHostStorage.value.owner.readWorkerCompletion,
                   releaseTerminalScopes: nanoHostStorage.value.owner.releaseTerminalScopes,
                   writeStorageAttachment: nanoHostStorage.value.owner.writeStorageAttachment,
@@ -2851,26 +2879,15 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     nanoHostStorage.state === 'ready'
       ? nanoHostStorage.value.owner.readRuntimeTarget
       : () => nanoHostStorage;
-  const afterNanoHostTransportAcknowledgement:
-    | NanoHostOwnerBinding['afterNanoHostTransportAcknowledgement']
-    | undefined =
-    nanoHostStorage.state === 'ready'
-      ? async (read, signal) => {
-          try {
-            return await nanoHostStorage.value.owner.afterNanoHostTransportAcknowledgement(
-              read,
-              signal
-            );
-          } catch (error) {
-            if (error instanceof ControlStoreWorkerError)
-              throw new OperationError(
-                'nanohost_transport_storage_unavailable',
-                'NanoHost transport token storage is unavailable.',
-                503
-              );
-            throw error;
-          }
-        }
+  const readNanoHostTargetAsync =
+    nanoHostStorage.state === 'ready' && nanoHostStorage.value.v2
+      ? (targetId: string, signal?: AbortSignal) =>
+          nanoHostStorage.value.v2!.readNanoHostSnapshot(
+            'nanohost.runtime-target',
+            { targetId },
+            deadlineFromTimeoutMs(10_000),
+            signal
+          )
       : undefined;
   const enrollmentWriter =
     nanoHostStorage.state === 'ready' ? nanoHostStorage.value.enrollTransport : undefined;
@@ -3795,7 +3812,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     dataRoot,
     nanoHostSessionAuthority: nanohostTransportSessionAuthority,
     readNanoHostTarget,
-    ...(afterNanoHostTransportAcknowledgement ? { afterNanoHostTransportAcknowledgement } : {}),
+    ...(readNanoHostTargetAsync ? { readNanoHostTargetAsync } : {}),
     ...(nanoHostEnrollment ? { nanoHostEnrollment } : {}),
     ...(nanoHostAdministratorTransport ? { nanoHostAdministratorTransport } : {}),
     nanoHostCleanupOwner,
@@ -3864,7 +3881,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     dataRoot,
     nanoHostSessionAuthority: nanohostTransportSessionAuthority,
     readNanoHostTarget,
-    ...(afterNanoHostTransportAcknowledgement ? { afterNanoHostTransportAcknowledgement } : {}),
+    ...(readNanoHostTargetAsync ? { readNanoHostTargetAsync } : {}),
     ...(nanoHostEnrollment ? { nanoHostEnrollment } : {}),
     ...(nanoHostAdministratorTransport ? { nanoHostAdministratorTransport } : {}),
     nanoHostCleanupOwner,
