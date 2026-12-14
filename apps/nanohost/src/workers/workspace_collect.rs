@@ -548,6 +548,23 @@ pub async fn run_transfer_collect_attempt(
         .await
     {
         Ok(delivery) => delivery,
+        Err(err)
+            if err.contains("revoked before start") || err.contains("aborted before queue") =>
+        {
+            if let Err(abort) = grant.ctx.check() {
+                return collect_abort_result(abort, returns);
+            }
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Unknown {
+                    what: "transfer.collect worker task panicked".to_string(),
+                    inspection: "retry_collect".to_string(),
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::Unknown,
+                proof: None,
+            };
+        }
         Err(_) => {
             return AttemptWorkResult {
                 outcome: ExecutorOutcome::Unknown {

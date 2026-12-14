@@ -653,9 +653,14 @@ impl AttemptHandle {
             .cleanup_for_entry(&self.key, Arc::clone(&self.entry), stage)
     }
 
-    /// Runs blocking work on Tokio's blocking pool as a registered `ChildResource::Thread` child
-    /// of this attempt (D3 + Delta 1). Guarantees the blocking child joins before `AttemptExited`;
-    /// a panic inside `f` drops the ticket without proving exit and signals the off-loop reaper.
+    /// Runs blocking work on Tokio's blocking pool (or dedicated release pool for Stop) as a
+    /// registered `ChildResource::Thread` child of this attempt (U5 / H7).
+    ///
+    /// Queue claim and revoke race atomically over the same `JoinTicket`:
+    /// - if the attempt context aborts while the job is still unclaimed (`QUEUED`), the ticket is
+    ///   released immediately, `f` never runs, and `Err(...)` returns without waiting behind a
+    ///   saturated blocking pool;
+    /// - once a worker thread claims the job (`STARTED`), the join barrier holds until `f` ends.
     // Owner of attempt runtime task/blocking/cleanup spawning.
     #[allow(clippy::disallowed_methods)]
     pub async fn run_blocking<T, F>(
@@ -667,90 +672,30 @@ impl AttemptHandle {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
+        const QUEUED: u8 = 0;
+        const STARTED: u8 = 1;
+        const REVOKED: u8 = 2;
+
+        let ctx = &self.entry.ctx;
+        let abort_on_epoch = !self.is_release;
+        if let Err(abort) = ctx.check()
+            && (abort_on_epoch
+                || !matches!(abort, super::exec_ctx::ExecAbortReason::EpochFailed))
+        {
+            return Err(format!("attempt blocking child aborted before queue: {abort}"));
+        }
+
         let label = label.into();
         let ticket = self
             .register_child(ChildResource::Thread {
                 label: label.clone(),
             })
             .ok_or_else(|| format!("attempt {:?} is not active", self.key.attempt_id))?;
-        let job = move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-            (outcome, ticket)
-        };
-        #[cfg(test)]
-        if !self.is_release {
-            super::test_points::record_blocking_job_queued();
-        }
-        let joined = if self.is_release {
-            // R10 / B9: approved Stop runs on its own release worker pool independent of Tokio's
-            // ordinary blocking pool so busy ordinary work never stalls ingress close or teardown.
-            self.runtime
-                .dispatch_release_blocking(job)
-                .await
-                .map_err(|_| format!("attempt blocking child '{label}' release worker closed"))
-        } else {
-            tokio::task::spawn_blocking(job)
-                .await
-                .map_err(|join_err| format!("attempt blocking child '{label}' join failed: {join_err}"))
-        };
-        match joined {
-            Ok((Ok(value), ticket)) => {
-                let _ = ticket.mark_joined(true, None);
-                Ok(value)
-            }
-            Ok((Err(_panic), ticket)) => {
-                // Drop ticket without `mark_joined`: transfers child to unreaped bucket and
-                // signals the off-loop reaper (never proves exit on panic).
-                drop(ticket);
-                Err(format!("attempt blocking child '{label}' panicked"))
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    /// Runs blocking work on Tokio's blocking pool with pre-start cancellation awareness (D3 / Class E).
-    ///
-    /// A job that is queued behind a saturated blocking pool and has not yet started is not a
-    /// started child: if `ctx` cancels before execution begins, the job is atomically marked
-    /// cancelled, its ticket is released, and `Err(BlockingError::Aborted)` returns immediately.
-    /// Once execution begins, the child MUST finish and join before `AttemptExited` fires (D3).
-    // Owner of attempt runtime task/blocking/cleanup spawning.
-    #[allow(clippy::disallowed_methods)]
-    pub(super) async fn run_blocking_cancellable<T, F>(
-        &self,
-        ctx: &super::exec_ctx::ExecCtx,
-        label: impl Into<String>,
-        abort_on_epoch: bool,
-        f: F,
-    ) -> Result<T, BlockingError>
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        const QUEUED: u8 = 0;
-        const STARTED: u8 = 1;
-        const CANCELLED: u8 = 2;
-
-        if let Err(abort) = ctx.check()
-            && (abort_on_epoch
-                || !matches!(abort, super::exec_ctx::ExecAbortReason::EpochFailed))
-        {
-            return Err(BlockingError::Aborted(abort));
-        }
-
-        let label = label.into();
-        let ticket = self
-            .register_child(ChildResource::Thread {
-                label: label.clone(),
-            })
-            .ok_or_else(|| {
-                BlockingError::Failed(format!("attempt {:?} is not active", self.key.attempt_id))
-            })?;
         let ticket_slot = Arc::new(Mutex::new(Some(ticket)));
         let ticket_slot_worker = Arc::clone(&ticket_slot);
         let state = Arc::new(AtomicU8::new(QUEUED));
         let state_worker = Arc::clone(&state);
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<T, ()>>();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<Result<T, ()>>();
 
         let job = move || {
             if state_worker
@@ -772,28 +717,32 @@ impl AttemptHandle {
                     let _ = done_tx.send(Ok(value));
                 }
                 Err(_panic) => {
-                    // Drop ticket without `mark_joined`: signals off-loop reaper (D3).
+                    // Drop ticket without `mark_joined`: transfers child to unreaped bucket and
+                    // signals the off-loop reaper (never proves exit on panic).
                     drop(ticket);
                     let _ = done_tx.send(Err(()));
                 }
             }
         };
+
         if self.is_release {
+            // R10 / B9: approved Stop runs on its own release worker pool independent of Tokio's
+            // ordinary blocking pool so busy ordinary work never stalls ingress close or teardown.
             drop(self.runtime.dispatch_release_blocking(job));
         } else {
             drop(tokio::task::spawn_blocking(job));
+            #[cfg(test)]
+            super::test_points::record_blocking_job_queued();
         }
 
         let wait_started = |rx: tokio::sync::oneshot::Receiver<Result<T, ()>>,
                             label: String| async move {
             match rx.await {
                 Ok(Ok(value)) => Ok(value),
-                Ok(Err(())) => Err(BlockingError::Failed(format!(
-                    "attempt blocking child '{label}' panicked"
-                ))),
-                Err(_) => Err(BlockingError::Failed(format!(
+                Ok(Err(())) => Err(format!("attempt blocking child '{label}' panicked")),
+                Err(_) => Err(format!(
                     "attempt blocking child '{label}' channel dropped"
-                ))),
+                )),
             }
         };
 
@@ -803,18 +752,13 @@ impl AttemptHandle {
             return wait_started(done_rx, label).await;
         }
 
-        let mut done_rx = done_rx;
         let aborted = tokio::select! {
             biased;
             res = &mut done_rx => {
                 return match res {
                     Ok(Ok(value)) => Ok(value),
-                    Ok(Err(())) => Err(BlockingError::Failed(format!(
-                        "attempt blocking child '{label}' panicked"
-                    ))),
-                    Err(_) => Err(BlockingError::Failed(format!(
-                        "attempt blocking child '{label}' channel dropped"
-                    ))),
+                    Ok(Err(())) => Err(format!("attempt blocking child '{label}' panicked")),
+                    Err(_) => Err(format!("attempt blocking child '{label}' channel dropped")),
                 };
             }
             reason = ctx.wait_until_aborted() => reason,
@@ -827,11 +771,11 @@ impl AttemptHandle {
         }
 
         if state
-            .compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(QUEUED, REVOKED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            // Proved never started: release ticket immediately so AttemptExited does not wait
-            // behind a saturated blocking pool (Class E / D3).
+            // U5 / H7: proved never started; release ticket immediately so AttemptExited does not
+            // wait behind a saturated blocking pool.
             if let Some(ticket) = ticket_slot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -839,11 +783,57 @@ impl AttemptHandle {
             {
                 let _ = ticket.mark_joined(true, None);
             }
-            return Err(BlockingError::Aborted(aborted));
+            return Err(format!(
+                "attempt blocking child '{label}' revoked before start: {aborted}"
+            ));
         }
 
-        // Already started on a blocking thread: D3 requires waiting for the child to join.
+        // Already claimed by a blocking worker thread: U5/D3 keeps the join barrier until done.
         wait_started(done_rx, label).await
+    }
+
+    /// Runs post-cancel cleanup or pre-dispatch failure-inspection blocking work as a registered
+    /// `ChildResource::Thread` child that must run even after attempt cancellation (D3 / H13).
+    pub async fn run_blocking_cleanup<T, F>(
+        &self,
+        label: impl Into<String>,
+        f: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let label = label.into();
+        let ticket = self
+            .register_child(ChildResource::Thread {
+                label: label.clone(),
+            })
+            .ok_or_else(|| format!("attempt {:?} is not active", self.key.attempt_id))?;
+        let job = move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            (outcome, ticket)
+        };
+        let joined = if self.is_release {
+            self.runtime
+                .dispatch_release_blocking(job)
+                .await
+                .map_err(|_| format!("attempt blocking child '{label}' release worker closed"))
+        } else {
+            spawn_epoch_blocking("attempt.blocking.cleanup", job)
+                .await
+                .map_err(|_| format!("attempt blocking child '{label}' cleanup worker closed"))
+        };
+        match joined {
+            Ok((Ok(value), ticket)) => {
+                let _ = ticket.mark_joined(true, None);
+                Ok(value)
+            }
+            Ok((Err(_panic), ticket)) => {
+                drop(ticket);
+                Err(format!("attempt blocking child '{label}' panicked"))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Returns true iff this attempt runs on the reserved release lane (U5).

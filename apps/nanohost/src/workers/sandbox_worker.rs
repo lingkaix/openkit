@@ -1992,7 +1992,7 @@ async fn classify_pre_dispatch_storage_failure<T>(
     let volumes = deps.persistent_volumes.clone();
     let storage_clone = storage.clone();
     match handle
-        .run_blocking("sandbox-create-failure-inspect", move || {
+        .run_blocking_cleanup("sandbox-create-failure-inspect", move || {
             inspect_create_failure(&volumes, has_no_live, &storage_clone)
         })
         .await
@@ -2028,7 +2028,7 @@ async fn unwind_pre_gateway_create(
         let name_c = name.to_owned();
         if !matches!(
             handle
-                .run_blocking("sandbox-unwind-ingress", move || ingress.close(&name_c))
+                .run_blocking_cleanup("sandbox-unwind-ingress", move || ingress.close(&name_c))
                 .await,
             Ok(Ok(Some(admitted))) if admitted.is_empty()
         ) {
@@ -2041,7 +2041,7 @@ async fn unwind_pre_gateway_create(
         let name_c = name.to_owned();
         if !matches!(
             handle
-                .run_blocking("sandbox-unwind-projection", move || {
+                .run_blocking_cleanup("sandbox-unwind-projection", move || {
                     sources.withdraw(&name_c)?;
                     sources.require_absent(&name_c)
                 })
@@ -2053,7 +2053,7 @@ async fn unwind_pre_gateway_create(
     }
     if let Some(mut taken_carrier) = carrier.take() {
         let res = handle
-            .run_blocking("sandbox-unwind-carrier", move || {
+            .run_blocking_cleanup("sandbox-unwind-carrier", move || {
                 let res = taken_carrier
                     .withdraw_sources()
                     .and_then(|()| taken_carrier.remove_after_absence());
@@ -2077,7 +2077,7 @@ async fn unwind_pre_gateway_create(
         let storage_c = storage.clone();
         if !matches!(
             handle
-                .run_blocking("sandbox-unwind-storage", move || {
+                .run_blocking_cleanup("sandbox-unwind-storage", move || {
                     volumes.release_unsubmitted_writer(
                         &WriterAbsenceProof::for_sandbox(&name_c),
                         &storage_c,

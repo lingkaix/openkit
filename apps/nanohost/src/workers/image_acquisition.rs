@@ -2589,13 +2589,14 @@ pub async fn run_image_acquire_attempt(
         |_ctx| async { ValidateDecision::Proceed(()) },
         move |ctx, ()| {
             let ctx = ctx.clone();
+            let ctx_for_import = ctx.clone();
             async move {
                 match handle_for_import
                     .run_blocking("image.acquire.import", move || {
                         match backend.import_attempt_image_with_ctx(
                             &store,
                             &digest_for_import,
-                            &ctx,
+                            &ctx_for_import,
                             &contacted_for_issue,
                         ) {
                             Ok(_) => IssueResult::Proved {
@@ -2645,6 +2646,22 @@ pub async fn run_image_acquire_attempt(
                     .await
                 {
                     Ok(res) => res,
+                    Err(err)
+                        if err.contains("revoked before start")
+                            || err.contains("aborted before queue") =>
+                    {
+                        if let Err(reason) = ctx.check() {
+                            IssueResult::Proved {
+                                value: Err(Err(reason)),
+                                settlement: None,
+                            }
+                        } else {
+                            IssueResult::Uncertain {
+                                what: "image.acquire import task panicked".to_string(),
+                                inspection: "inspect_local_image_store".to_string(),
+                            }
+                        }
+                    }
                     Err(_) => IssueResult::Uncertain {
                         what: "image.acquire import task panicked".to_string(),
                         inspection: "inspect_local_image_store".to_string(),
@@ -3024,11 +3041,12 @@ pub async fn run_image_build_attempt(
         |_ctx| async { ValidateDecision::Proceed(()) },
         move |ctx, ()| {
             let ctx = ctx.clone();
+            let ctx_for_build = ctx.clone();
             async move {
                 match handle_for_build
                     .run_blocking("image.build.execute", move || {
                         let built = plan.execute_and_admit_with_ctx(
-                            &ctx,
+                            &ctx_for_build,
                             &store,
                             acquired_at,
                             &mutated_for_issue,
@@ -3042,7 +3060,7 @@ pub async fn run_image_build_attempt(
                             Ok(digest) => digest,
                             Err(_) => {
                                 let did_mutate = mutated_for_issue.load(Ordering::SeqCst);
-                                if let Err(abort) = ctx.check() {
+                                if let Err(abort) = ctx_for_build.check() {
                                     if did_mutate {
                                         return IssueResult::Uncertain {
                                             what: match abort {
@@ -3078,7 +3096,12 @@ pub async fn run_image_build_attempt(
                             }
                         };
                         if backend
-                            .import_attempt_image_with_ctx(&store, &digest, &ctx, &mutated_for_issue)
+                            .import_attempt_image_with_ctx(
+                                &store,
+                                &digest,
+                                &ctx_for_build,
+                                &mutated_for_issue,
+                            )
                             .is_err()
                         {
                             let did_mutate = mutated_for_issue.load(Ordering::SeqCst);
@@ -3111,6 +3134,22 @@ pub async fn run_image_build_attempt(
                     .await
                 {
                     Ok(res) => res,
+                    Err(err)
+                        if err.contains("revoked before start")
+                            || err.contains("aborted before queue") =>
+                    {
+                        if let Err(reason) = ctx.check() {
+                            IssueResult::Proved {
+                                value: Err(Err(reason)),
+                                settlement: None,
+                            }
+                        } else {
+                            IssueResult::Uncertain {
+                                what: "image build worker task panicked".to_string(),
+                                inspection: "inspect_local_image_store".to_string(),
+                            }
+                        }
+                    }
                     Err(_) => IssueResult::Uncertain {
                         what: "image build worker task panicked".to_string(),
                         inspection: "inspect_local_image_store".to_string(),
@@ -3294,6 +3333,9 @@ pub async fn run_image_inspect_attempt(
     {
         Ok(inspected) => inspected,
         Err(_) => {
+            if let Err(reason) = grant.ctx.check() {
+                return image_abort_result("image.inspect", false, reason, returns);
+            }
             return AttemptWorkResult {
                 outcome: ExecutorOutcome::Failed {
                     cause: "image inspect worker task panicked".to_string(),

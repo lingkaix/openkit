@@ -1634,6 +1634,9 @@ pub async fn run_storage_inspect_attempt(
         Ok(Ok(inspection)) => inspection,
         Ok(Err(reason)) => return storage_abort_result(false, false, reason, returns),
         Err(_) => {
+            if let Err(reason) = grant.ctx.check() {
+                return storage_abort_result(false, false, reason, returns);
+            }
             return AttemptWorkResult {
                 outcome: ExecutorOutcome::Failed {
                     cause: "storage inspect worker task panicked".to_string(),
@@ -1726,10 +1729,11 @@ pub async fn run_storage_purge_attempt(
         |_ctx| async { ValidateDecision::Proceed(()) },
         move |ctx, ()| {
             let ctx = ctx.clone();
+            let ctx_for_purge = ctx.clone();
             async move {
                 match handle_for_purge
                     .run_blocking("storage.purge", move || {
-                        match store.purge_with_ctx(&storage_ref, attachment_generation, &ctx) {
+                        match store.purge_with_ctx(&storage_ref, attachment_generation, &ctx_for_purge) {
                             Ok(result) => IssueResult::Proved {
                                 value: Ok(result),
                                 settlement: None,
@@ -1756,6 +1760,22 @@ pub async fn run_storage_purge_attempt(
                     .await
                 {
                     Ok(res) => res,
+                    Err(err)
+                        if err.contains("revoked before start")
+                            || err.contains("aborted before queue") =>
+                    {
+                        if let Err(reason) = ctx.check() {
+                            IssueResult::Proved {
+                                value: Err(reason),
+                                settlement: None,
+                            }
+                        } else {
+                            IssueResult::Uncertain {
+                                what: "storage worker task panicked".to_string(),
+                                inspection: "inspect_host_state".to_string(),
+                            }
+                        }
+                    }
                     Err(_) => IssueResult::Uncertain {
                         what: "storage worker task panicked".to_string(),
                         inspection: "inspect_host_state".to_string(),
