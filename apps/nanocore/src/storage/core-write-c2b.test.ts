@@ -393,15 +393,16 @@ describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, a
     const coreDb = openCoreDb(dir);
     applyScopedMigrations(coreDb);
     const now = '2026-12-14T00:00:00.000Z';
+    const emptySpecDigest = sha256CanonicalJson({});
     const insert = coreDb.sqlite.prepare(
       `INSERT INTO host_desired_objects
        (target_id, object_id, kind, want, spec_json, spec_digest, desired_revision, ever_contacted, created_at, updated_at, schema_version)
        VALUES ('t1', ?, 'image', 'run', '{}', ?, 1, ?, ?, ?, 1)`
     );
-    insert.run('obj-0', TEST_DIGEST, 0, now, now);
-    insert.run('obj-1', TEST_DIGEST, 1, now, now);
-    insert.run('obj-2', TEST_DIGEST, 2, now, now);
-    expect(() => insert.run('obj-3', TEST_DIGEST, 3, now, now)).toThrow();
+    insert.run('obj-0', emptySpecDigest, 0, now, now);
+    insert.run('obj-1', emptySpecDigest, 1, now, now);
+    insert.run('obj-2', emptySpecDigest, 2, now, now);
+    expect(() => insert.run('obj-3', emptySpecDigest, 3, now, now)).toThrow();
     expect(readNanoHostDesiredObject(coreDb.sqlite, 't1', 'obj-0')).toMatchObject({
       everContacted: false,
       contactLevel: 0,
@@ -988,5 +989,141 @@ describe('Lane C2b — S10 Native allocation resume & W8/X6 unified product read
     expect(readDecisionWord(cell).state).toBe('NOT_COMMITTED');
     expect(sqlite.prepare('SELECT COUNT(*) AS n FROM items').get()).toEqual({ n: 0 });
     sqlite.close();
+  });
+
+  it('recovers committed Host Sync by exact revision sync: key and rejects aborted advance-want readback (W8 B10/B11)', () => {
+    const dir = makeTempDir('c2b-b10-b11-readback-');
+    ensureLayout(dir);
+    const coreDb = openCoreDb(dir);
+    applyScopedMigrations(coreDb);
+    const now = '2026-12-14T00:00:00.000Z';
+    const objId = '1'.repeat(64);
+    const spec = { operation: 'acquire' as const, imageReference: TEST_DIGEST };
+    const inventory = {
+      schemaVersion: 1 as const,
+      session: {
+        physicalEpoch: TEST_EPOCH,
+        connectionGeneration: 1,
+        receiptStoreId: TEST_STORE,
+      },
+      seq: 1,
+      appliedRevision: 0,
+      health: { status: 'healthy' as const, ownerReviewLagMs: 0 },
+      objects: [],
+    };
+    const corePath = coreDb.sqlite.name;
+    const specDigest = sha256CanonicalJson(spec);
+    const syncDigest = sha256CanonicalJson(inventory);
+    coreDb.sqlite
+      .prepare(
+        `INSERT INTO host_desired_revisions
+         (target_id, revision, last_sync_epoch, last_sync_generation, last_sync_seq, last_sync_digest, updated_at, schema_version)
+         VALUES ('host-1', 1, ?, 1, 1, ?, ?, 1)`
+      )
+      .run(TEST_EPOCH, syncDigest, now);
+    coreDb.sqlite
+      .prepare(
+        `INSERT INTO host_desired_objects
+         (target_id, object_id, kind, want, spec_json, spec_digest, desired_revision, ever_contacted, created_at, updated_at, schema_version)
+         VALUES ('host-1', ?, 'image', 'run', ?, ?, 1, 1, ?, ?, 1)`
+      )
+      .run(objId, JSON.stringify(spec), specDigest, now, now);
+    const stat = statSync(corePath);
+    const opening: VerifiedReadOpening = {
+      databaseKey: `core:${corePath}`,
+      path: corePath,
+      dataRoot: dir,
+      identity: `${stat.dev}:${stat.ino}`,
+      openingGeneration: 1 as OpeningGeneration,
+    };
+
+    // B10: aborted advance-want key MUST NOT read back as committed merely because Run exists.
+    const advanceKey: CoreWriteOriginalKey = {
+      kind: 'host-desired-object',
+      scope: 'host-1',
+      key: `advance-want:${objId}:absent:999`,
+    };
+    const abortedWhileAlive = executeProductReadback(opening, {
+      originalKey: advanceKey,
+      inputDigest: 'sha256:transport-advance',
+      frozenCommand: {
+        input: {
+          kind: 'host-desired-objects',
+          mutation: {
+            kind: 'advance-want',
+            targetId: 'host-1',
+            objectId: objId,
+            want: 'absent',
+            advanceRequestId: advanceKey.key,
+          },
+        },
+      },
+      writerRealEndObserved: false,
+    });
+    expect(abortedWhileAlive.kind).toBe('still-unknown');
+    const abortedAfterExit = executeProductReadback(opening, {
+      originalKey: advanceKey,
+      inputDigest: 'sha256:transport-advance',
+      frozenCommand: {
+        input: {
+          kind: 'host-desired-objects',
+          mutation: {
+            kind: 'advance-want',
+            targetId: 'host-1',
+            objectId: objId,
+            want: 'absent',
+            advanceRequestId: advanceKey.key,
+          },
+        },
+      },
+      writerRealEndObserved: true,
+    });
+    expect(abortedAfterExit.kind).toBe('proved-not-committed');
+
+    // B11: committed first Sync is recoverable via executeProductReadback by its exact revision sync: key.
+    const syncKey: CoreWriteOriginalKey = {
+      kind: 'revision',
+      scope: 'host-1',
+      key: `sync:${TEST_EPOCH}:1:1`,
+    };
+    const recoveredSync = executeProductReadback(opening, {
+      originalKey: syncKey,
+      inputDigest: 'sha256:transport-sync',
+      frozenCommand: {
+        payload: {
+          input: {
+            kind: 'host-desired-objects',
+            mutation: { kind: 'apply-sync', targetId: 'host-1', inventory },
+          },
+        },
+      },
+      writerRealEndObserved: true,
+    });
+    expect(recoveredSync).toMatchObject({
+      kind: 'committed',
+      originalKey: syncKey,
+      historyComplete: true,
+    });
+
+    // B11 conflict check: different inventory digest for the same sync coordinates -> input-conflict.
+    const conflictedSync = executeProductReadback(opening, {
+      originalKey: syncKey,
+      inputDigest: 'sha256:transport-sync-other',
+      frozenCommand: {
+        payload: {
+          input: {
+            kind: 'host-desired-objects',
+            mutation: {
+              kind: 'apply-sync',
+              targetId: 'host-1',
+              inventory: { ...inventory, appliedRevision: 1 },
+            },
+          },
+        },
+      },
+      writerRealEndObserved: true,
+    });
+    expect(conflictedSync.kind).toBe('input-conflict');
+    coreDb.sqlite.close();
   });
 });

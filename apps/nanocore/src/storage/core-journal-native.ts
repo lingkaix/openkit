@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import {
   type ServerEvidenceBundleRecord,
@@ -216,6 +217,7 @@ import {
   type CoreDb,
   openAdmittedWorkspaceReadDb,
   readWorkspaceLifecycle,
+  serverStoragePath,
   type WorkspaceDb,
 } from './db.js';
 import { ExecutionAttemptRefusal } from './execution-attempt-codecs.js';
@@ -5201,6 +5203,29 @@ export function applyControlCoreJournal(
           settleInspectionResult: settleRetirementInspectionResult,
           writeAllocationStep: writeExecutionJournalIntent,
           readWorkspaceLifecycle,
+          readAuthoritativeTargetEpoch: (targetId: string) => {
+            if (nanoHost) {
+              const res = nanoHost.readTarget(targetId);
+              if (res.state === 'ready') {
+                return res.value && res.value.ready && res.value.physicalEpoch
+                  ? res.value.physicalEpoch
+                  : null;
+              }
+              return null;
+            }
+            const nativePath = serverStoragePath(db.dataRoot, 'nanohost');
+            const stat = lstatSync(nativePath, { bigint: true, throwIfNoEntry: false });
+            if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) {
+              return undefined;
+            }
+            const ro = new Database(nativePath, { readonly: true, fileMustExist: true });
+            try {
+              const target = getNanoHostRuntimeTarget({ sqlite: ro }, targetId);
+              return target && target.ready && target.physicalEpoch ? target.physicalEpoch : null;
+            } finally {
+              ro.close();
+            }
+          },
         })
       )
     );

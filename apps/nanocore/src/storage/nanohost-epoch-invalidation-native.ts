@@ -859,8 +859,10 @@ export const HOST_TENURE_PREDICATE_REGISTRY: HostTenurePredicateRegistry =
       evaluateOriginalRecordHostTenure(expected, current),
     'nanohost-owner.harness-lifecycle': ({ expected, current }) =>
       evaluateCurrentReadyHostTenure(expected, current),
-    'nanohost-owner.harness-turn-lifecycle': ({ expected, current }) =>
-      evaluateCurrentReadyHostTenure(expected, current),
+    'nanohost-owner.harness-turn-lifecycle': ({ discipline, expected, current }) =>
+      discipline === 'current-ready-and-connection'
+        ? evaluateCurrentReadyHostTenure(expected, current)
+        : evaluateOriginalRecordHostTenure(expected, current),
     'nanohost-owner.harness-idle-sandbox': ({ expected, current }) =>
       evaluateOriginalRecordHostTenure(expected, current),
     'nanohost-owner.worker-storage-binding': ({ expected, current }) =>

@@ -95,6 +95,7 @@ import {
   type NanoHostObjectExchange,
   NanoHostObjectExchangeError,
   type NanoHostObjectTransferImportStream,
+  readClassifiedWriteInputDigest,
   validateImageSettlementRequestId,
   validatePreparedImageAdmission,
 } from './nanohost-object-exchange.js';
@@ -352,6 +353,8 @@ export type NanoHostHarnessLoginHandler = (
 export interface NanoHostSessionDispatch {
   /** Durable desired-object exchange engine (transport revision 5). */
   readonly objectExchange: NanoHostObjectExchange;
+  /** Returns the current admitted Native transport storage for classified route reconciliation (B11). */
+  readNativeStorage?(): AdmittedNanoHostTransportStorage | null | undefined;
   /** Arms the monotonic lease_ttl timer after Core boot without treating restart as Host loss (H1). */
   armBootLeaseTimer?(runtimeTarget: NanoHostReadinessRuntimeTarget, bootObservedAt: string): void;
   /** Installs the one Core lifecycle dependency after construction; never an ambient service registry. */
@@ -1168,6 +1171,7 @@ export function createNanoHostSessionDispatch(
 
   return {
     objectExchange,
+    readNativeStorage: readNativeStorageForObjects,
     ...(input.orderReleaseRefusalRecycle
       ? {
           async recordSandboxReleaseRefusal(
@@ -2256,7 +2260,12 @@ export function registerNanoHostSessionEffectRoutes(
         'content-type': 'application/json',
       });
     } catch (error) {
-      return await projectClassifiedRouteError('objects-exchange', error, outgoing);
+      return await projectClassifiedRouteError(
+        'objects-exchange',
+        error,
+        outgoing,
+        input.dispatch.readNativeStorage?.() ?? undefined
+      );
     }
   });
 
@@ -2500,7 +2509,7 @@ export async function projectClassifiedRouteError(
             await storage.v2.client.reconciler.readbackByOriginalKey({
               databaseKey: storage.v2.coreOpening.databaseKey,
               originalKey: error.outcome.originalKey,
-              inputDigest: '',
+              inputDigest: readClassifiedWriteInputDigest(error),
             });
           } catch {
             // Readback failure remains fail-closed without inventing a new public status.

@@ -2080,7 +2080,8 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       expect(stepAfter.state).toBe('cancelled');
       const desiredAfter = readNanoHostDesiredSet(coreDb.sqlite, targetId);
       expect(desiredAfter.revision).toBe(2);
-      expect(desiredAfter.objects.find((entry) => entry.id === requestId)?.want).toBe('absent');
+      // S2: a mark-0 withdrawal in its own transaction goes straight to forget.
+      expect(desiredAfter.objects.find((entry) => entry.id === requestId)?.want).toBe('forget');
 
       // A4 second cut: once the Host has observed/contacted a published Run, `image-abandon(accepted:false)`
       // must NEVER mark the step `cancelled` (definitely unsent) — it records `unknown` and still withdraws.
