@@ -12,7 +12,10 @@ import {
   retireNanoHostRuntimeTargetEpoch,
   writeNanoHostRuntimeTargetEpochState,
 } from '../runtime/nanohost-runtime-target-records.js';
-import { assertControlProductWriter } from './control-product-writer.js';
+import {
+  assertControlProductWriter,
+  type ControlReceiptWriters,
+} from './control-product-writer.js';
 import type { HostTenurePredicateRegistry, StorageResult } from './core-write-ports.js';
 import { notifyHostLossInTransaction, runSingleFileTransaction } from './lifecycle-commit-p03.js';
 import {
@@ -571,6 +574,7 @@ function assertNanoHostEpochTransition(
 export function applyNanoHostRuntimeTargetMutation(
   sqlite: Database.Database,
   input: NanoHostRuntimeTargetTransition,
+  receiptWriters: Pick<ControlReceiptWriters, 'commitInSingleFileTransaction'>,
   onHostLoss?: (sqlite: Database.Database, loss: NanoHostLossEvent) => void
 ): StorageResult<'nanohost', ControlRuntimeTargetResult> {
   assertControlProductWriter(sqlite);
@@ -645,7 +649,7 @@ export function applyNanoHostRuntimeTargetMutation(
     if (onHostLoss) onHostLoss(sqlite, loss);
     else notifyHostLossInTransaction({ db: sqlite, ...loss });
   };
-  const value = mutateNanoHostRuntimeTarget({ sqlite }, facts, emitLoss);
+  const value = mutateNanoHostRuntimeTarget({ sqlite }, facts, receiptWriters, emitLoss);
   if (value && preRetiredEpoch !== null && !lossFired) {
     emitLoss({
       targetId: value.targetId,

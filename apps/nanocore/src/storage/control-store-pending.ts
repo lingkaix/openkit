@@ -16,8 +16,11 @@ import {
   readPendingRequest,
 } from '../runtime/pending-requests.js';
 import { commandRequestKey, getCommandRequestRecordFromDb } from './command-request-records.js';
-import { ControlProductPreconditionError } from './control-product-writer.js';
-import { applyControlAdmission } from './control-store-admission.js';
+import {
+  type ControlAdmissionApplier,
+  ControlProductPreconditionError,
+  type ControlReceiptWriters,
+} from './control-product-writer.js';
 import { commandInputHash } from './control-store-input.js';
 import {
   type ControlProductContentMount,
@@ -41,7 +44,6 @@ import {
   ControlPendingTransitionSchema,
 } from './control-store-publication-codecs.js';
 import type { WorkspaceDb } from './db.js';
-import { recordControlCommandRequestRecordInDb } from './receipt-table-writes.js';
 import { prepareWorkspaceQueueInputBatch } from './workspace-queue-inputs.js';
 
 export type { ControlPendingTransition } from './control-store-publication-codecs.js';
@@ -367,6 +369,8 @@ export function applyControlPendingTransition(
   db: WorkspaceDb,
   value: ControlPendingTransition,
   prepared: PreparedControlPendingCommand,
+  receiptWriters: ControlReceiptWriters,
+  applyAdmission: ControlAdmissionApplier,
   terminal?: PreparedControlTerminal,
   workOwner?: import('./work-lifecycle-native.js').WorkLifecycleOwner
 ): ControlPendingCommandResult {
@@ -407,7 +411,7 @@ export function applyControlPendingTransition(
       if (archive) assertArchiveMutation(db, archive, input.now);
       if (transition.admission) assertArchiveAdmission(input, transition.admission);
     }
-    applyControlTerminal(db, transition.terminal, terminal, false, workOwner);
+    applyControlTerminal(db, transition.terminal, terminal, receiptWriters, false, workOwner);
     result = {
       requestIds: transition.input.expected?.map((source) => source.requestId) ?? [],
       applied: null,
@@ -434,7 +438,7 @@ export function applyControlPendingTransition(
         'Pending archive receipt conflicts.',
         400
       );
-    applyControlAdmission(
+    applyAdmission(
       db.sqlite,
       { kind: 'workspace', workspaceId: db.workspaceId },
       transition.admission,
@@ -465,7 +469,7 @@ export function applyControlPendingTransition(
         409
       );
     const { responseKind, ...original } = receipt.original;
-    recordControlCommandRequestRecordInDb(db, {
+    receiptWriters.recordControlCommandRequestRecordInDb(db, {
       ...original,
       response: { kind: responseKind, id: receipt.responseId },
     });

@@ -34,7 +34,11 @@ import {
   renderPendingInvalidationItem,
   renderPendingOutcomeItems,
 } from '../runtime/pending-requests.js';
-import { ControlProductPreconditionError } from './control-product-writer.js';
+import {
+  type ControlAdmissionApplier,
+  ControlProductPreconditionError,
+  type ControlReceiptWriters,
+} from './control-product-writer.js';
 import { commandInputHash } from './control-store-input.js';
 import {
   applyControlPendingTransition,
@@ -1013,7 +1017,9 @@ async function preparePendingPlanGroups(
 export function applyControlPendingPlan(
   db: WorkspaceDb,
   owner: ControlProductOwner,
-  prepared: PreparedControlPendingPlan
+  prepared: PreparedControlPendingPlan,
+  receiptWriters: ControlReceiptWriters,
+  applyAdmission: ControlAdmissionApplier
 ): ControlPendingCommandResult {
   if (!db.sqlite.inTransaction || prepared.workspaceId !== db.workspaceId)
     throw new ControlProductPreconditionError();
@@ -1024,7 +1030,7 @@ export function applyControlPendingPlan(
   if (prepared.operation === 'pending-boot' && !unchanged)
     throw new ControlProductPreconditionError();
   if (prepared.boot) assertBootCensus(db, prepared.boot);
-  return decideControlPendingPlan(db, owner, prepared, unchanged);
+  return decideControlPendingPlan(db, owner, prepared, unchanged, receiptWriters, applyAdmission);
 }
 
 /** Each owner's own decision in order, the closeout recheck, then the deferred names. */
@@ -1032,7 +1038,9 @@ function decideControlPendingPlan(
   db: WorkspaceDb,
   owner: ControlProductOwner,
   prepared: PreparedControlPendingPlan,
-  unchanged: boolean
+  unchanged: boolean,
+  receiptWriters: ControlReceiptWriters,
+  applyAdmission: ControlAdmissionApplier
 ): ControlPendingCommandResult {
   const requestIds: string[] = [];
   const laterItems = new Set<string>();
@@ -1065,6 +1073,8 @@ function decideControlPendingPlan(
         db,
         group.input,
         withWorkerInputs(db, [group.input.input], pending),
+        receiptWriters,
+        applyAdmission,
         group.terminal,
         createWorkLifecycleOwner()
       );
@@ -1094,7 +1104,14 @@ function decideControlPendingPlan(
         group.input.pending![0]!,
         true
       );
-      applyControlTerminal(db, group.input, group.terminal, true, createWorkLifecycleOwner());
+      applyControlTerminal(
+        db,
+        group.input,
+        group.terminal,
+        receiptWriters,
+        true,
+        createWorkLifecycleOwner()
+      );
     } else {
       assertPendingBootItem(
         db,

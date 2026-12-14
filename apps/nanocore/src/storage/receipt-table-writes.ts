@@ -32,6 +32,7 @@ import {
 import {
   assertControlProductWriter,
   ControlProductPreconditionError,
+  type ControlReceiptWriters,
   type ControlWriteReceiptAction,
 } from './control-product-writer.js';
 import { commandInputHash } from './control-store-input.js';
@@ -883,3 +884,11 @@ export function commitInSingleFileTransaction<TEvidence, TResult>(
   }
   return sqlite.transaction(run)();
 }
+
+/** Frozen worker-only receipt writer capability passed into domain apply handlers (W1 Rule b2). */
+export const CONTROL_RECEIPT_WRITERS: ControlReceiptWriters = Object.freeze({
+  recordControlCommandRequestRecordInDb,
+  writeCommandRequestRecordInDb,
+  recordDurableOriginalCommitInTransaction,
+  commitInSingleFileTransaction,
+});

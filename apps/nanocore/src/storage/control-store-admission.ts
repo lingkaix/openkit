@@ -31,7 +31,6 @@ import {
   StoredGoalPlanVersionV1Schema,
   StoredGoalV1Schema,
 } from '../runtime/goal-retained-v1.js';
-import { TurnStartValidationError } from '../runtime/orchestrator.js';
 import { readFrozenSchedulerInput } from '../runtime/scheduler-dispatch-frozen-input.js';
 import {
   cancelSchedulerAdmissionEntry,
@@ -80,7 +79,6 @@ import {
   type ControlKnowledgeAdmissionInput,
   ControlKnowledgeAdmissionInputSchema,
   type ControlKnowledgeAdmissionResult,
-  type CoreSchedulerDraft,
   type CoreSchedulerInput,
   CoreSchedulerInputSchema,
   type CoreSchedulerResult,
@@ -108,10 +106,6 @@ import {
   type PreparedControlEntry,
   readPreparedControlEntry,
 } from './control-store-products.js';
-import {
-  type ControlStorePublicationGuard,
-  getControlStoreWorkerClient,
-} from './control-store-worker-client.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import { isActiveWorkspaceGeneration, readDataRootLayoutMarker } from './fs-layout.js';
 import {
@@ -128,7 +122,6 @@ import {
 import { StoredItemV1Schema } from './retained-work-items-v1.js';
 import type { ServerWorkIntent, ServerWorkReceipt } from './server-work-port.js';
 import { type StorageDecision, storageReceipt, storageRequestId } from './storage-owner.js';
-import { nativeProductScope } from './workspace-file-records.js';
 import { hasCommittedWorkspaceQueueInput } from './workspace-queue-inputs.js';
 
 /** Appends the original pairing event and receipt in the same native transaction. */
@@ -1185,49 +1178,4 @@ function admitCoreSchedulerWork(db: CoreDb, raw: CoreSchedulerInput): CoreSchedu
         ? retryDeniedSchedulerAdmissionEntry(db, input)
         : cancelSchedulerAdmissionEntry(db, input);
   return { kind: 'queue', entry };
-}
-
-/** Original complete Core scheduler business admission; preparation still follows native open. */
-export async function admitCoreScheduler<I extends CoreSchedulerDraft>(
-  db: CoreDb,
-  input: I,
-  prepare?: (input: I) => I | CoreSchedulerInput | Promise<I | CoreSchedulerInput>,
-  publicationGuard?: ControlStorePublicationGuard
-): Promise<CoreSchedulerResult> {
-  const snapshot = structuredClone(input);
-  const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
-  const database = `core:${scope.path}`;
-  const client = getControlStoreWorkerClient();
-  await client.open({
-    database,
-    path: scope.path,
-    dataRoot: db.dataRoot,
-    create: false,
-    initialize: 'core',
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
-  });
-  const prepared = prepare ? await prepare(snapshot) : snapshot;
-  const ready = CoreSchedulerInputSchema.parse(
-    prepared.mode === 'create'
-      ? {
-          ...prepared,
-          entry: {
-            ...prepared.entry,
-            timestamp: prepared.entry.timestamp ?? new Date().toISOString(),
-          },
-        }
-      : prepared
-  );
-  try {
-    return await client.transition(
-      database,
-      { kind: 'scheduler-work', input: ready },
-      ...(publicationGuard ? ([publicationGuard] as const) : [])
-    );
-  } catch (error) {
-    if (input.mode === 'create' && error instanceof OperationError)
-      throw new TurnStartValidationError(error.code, error.message, error.status);
-    throw error;
-  }
 }

@@ -281,8 +281,8 @@ export function buildCoreHostObligationHooksForJournal(
       typeof createCoreHostObligationHooks
     >[1]['settleInspectionResult'];
   },
-  nanoHost?: NanoHostCoreReads,
-  hooks?: CoreJournalWorkerHooks
+  hooks: CoreJournalWorkerHooks,
+  nanoHost?: NanoHostCoreReads
 ) {
   return createCoreHostObligationHooks(db, {
     settleIdleDelete: callbacks.settleIdleDelete,
@@ -300,24 +300,9 @@ export function buildCoreHostObligationHooksForJournal(
     settleInspectionResult: callbacks.settleInspectionResult,
     writeAllocationStep: writeExecutionJournalIntent,
     readWorkspaceLifecycle,
-    readAuthoritativeTargetEpoch: (targetId: string) => {
-      if (nanoHost) {
-        const res = nanoHost.readTarget(targetId);
-        if (res.state === 'ready') {
-          return res.value && res.value.ready && res.value.physicalEpoch
-            ? res.value.physicalEpoch
-            : null;
-        }
-        return null;
-      }
-      return hooks?.readAuthoritativeTargetEpoch?.(db.dataRoot, targetId);
-    },
-    ...(hooks?.verifyNativeHandoffReceipt
-      ? {
-          verifyNativeHandoffReceipt: (input) =>
-            hooks.verifyNativeHandoffReceipt!(db.dataRoot, input),
-        }
-      : {}),
+    readAuthoritativeTargetEpoch: (targetId: string) =>
+      hooks.readAuthoritativeTargetEpoch(db.dataRoot, targetId),
+    verifyNativeHandoffReceipt: (input) => hooks.verifyNativeHandoffReceipt(db.dataRoot, input),
   });
 }
 
@@ -338,9 +323,7 @@ export function verifyFreshNativeIdleResident(params: {
   readonly attemptId: string;
   readonly warmClose: string | null;
 }): boolean {
-  const withFresh = params.hooks.withFreshReadOnlyNative;
-  if (!withFresh) return true;
-  return withFresh(params.nativePath, (freshNative) => {
+  return params.hooks.withFreshReadOnlyNative(params.nativePath, (freshNative) => {
     const freshNanoHost = { sqlite: freshNative };
     const freshResident = drizzle(freshNative).get<{ id: string; drain: string }>(sql`
       SELECT sandbox_runtime_id AS id, drain_state AS drain FROM sandbox_runtime_records

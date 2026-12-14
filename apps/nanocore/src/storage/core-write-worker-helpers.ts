@@ -1330,7 +1330,7 @@ export function createCoreJournalHandoffHooks(
   openPeerRead: OpenReadOnlyPeerFn,
   boundNativeSqlite?: Database.Database | undefined
 ): {
-  readonly readAuthoritativeTargetEpoch?: (dataRoot: string, targetId: string) => string | null;
+  readonly readAuthoritativeTargetEpoch: (dataRoot: string, targetId: string) => string | null;
   readonly verifyNativeHandoffReceipt: (
     dataRoot: string,
     handoffInput: {
@@ -1364,6 +1364,10 @@ export function createCoreJournalHandoffHooks(
   };
   if (boundNativeSqlite) {
     return {
+      readAuthoritativeTargetEpoch: (_dataRoot, targetId) => {
+        const target = readCurrentHostReadyFactsFromNative(boundNativeSqlite, targetId);
+        return target && target.ready && target.physicalEpoch ? target.physicalEpoch : null;
+      },
       verifyNativeHandoffReceipt: (_dataRoot, handoffInput) =>
         verifyOnSqlite(boundNativeSqlite, handoffInput),
     };

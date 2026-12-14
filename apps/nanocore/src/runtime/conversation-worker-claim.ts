@@ -2,10 +2,10 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Turn } from '@openkit/protocol';
 import type { FsStore } from '../lib/store.js';
 import { listSchedulerAdmissionEntriesForTurn } from '../scheduler-records.js';
-import { admitCoreScheduler } from '../storage/control-store-admission.js';
 import type { CoreDb } from '../storage/db.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempts.js';
 import { TurnStartValidationError } from './orchestrator.js';
+import { admitCoreScheduler } from './scheduler-admission-operations.js';
 
 /**
  * Projects the selected-Worker conversation status Item from the durable Turn outcome.

@@ -948,7 +948,9 @@ export async function prepareControlRecoveryHistory(
 export function applyControlRecoveryHistory(
   db: WorkspaceDb,
   prepared: PreparedControlRecoveryHistory,
-  workOwner?: Parameters<typeof applyControlTerminal>[4]
+  receiptWriters: import('./control-product-writer.js').ControlReceiptWriters,
+  applyAdmission: import('./control-product-writer.js').ControlAdmissionApplier,
+  workOwner?: Parameters<typeof applyControlTerminal>[5]
 ): boolean {
   if (!db.sqlite.inTransaction) throw new ControlProductPreconditionError();
   if (prepared.kind === 'done') {
@@ -957,7 +959,7 @@ export function applyControlRecoveryHistory(
     return true;
   }
   if (prepared.kind === 'terminal') {
-    applyControlTerminal(db, prepared.input, prepared.prepared, false, workOwner);
+    applyControlTerminal(db, prepared.input, prepared.prepared, receiptWriters, false, workOwner);
     const request = prepared.input.pending?.[0];
     if (request?.action === 'closeout') {
       const after = readPendingRequest(db.sqlite, request.expected![0]!.requestId);
@@ -969,6 +971,8 @@ export function applyControlRecoveryHistory(
       db,
       prepared.input,
       prepared.prepared,
+      receiptWriters,
+      applyAdmission,
       undefined,
       workOwner
     );

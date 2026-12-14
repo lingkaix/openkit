@@ -33,13 +33,15 @@ import {
   hasTurnIdempotencyReceiptEffect,
   readTaskStartTurnReceipts,
 } from './command-request-records.js';
-import { ControlProductPreconditionError } from './control-product-writer.js';
-import { applyControlAdmission } from './control-store-admission.js';
+import {
+  type ControlAdmissionApplier,
+  ControlProductPreconditionError,
+  type ControlReceiptWriters,
+} from './control-product-writer.js';
 import { GoalTaskCitationSchema } from './control-store-admission-codecs.js';
 import { commandInputHash, presentControlFacts } from './control-store-input.js';
 import { readProduct } from './control-store-product-records.js';
 import type { WorkspaceDb } from './db.js';
-import { recordControlCommandRequestRecordInDb } from './receipt-table-writes.js';
 import { StoredTurnV1Schema } from './retained-work-metadata-v1.js';
 import { readTurnSandboxRun } from './turn-launch-records.js';
 import { listExportableAgentEnvironmentPackageSnapshots } from './workspace-file-records.js';
@@ -130,7 +132,9 @@ export type ControlCheckpointCommandResult = z.infer<typeof ControlCheckpointCom
 /** Applies the existing checkpoint owners inside the native command's active savepoint. */
 export function applyControlCheckpointCommand(
   db: WorkspaceDb,
-  input: ControlCheckpointCommandInput
+  input: ControlCheckpointCommandInput,
+  receiptWriters: ControlReceiptWriters,
+  applyAdmission: ControlAdmissionApplier
 ): ControlCheckpointCommandResult {
   if (db.scope !== 'workspace' || db.workspaceId !== input.workspaceId || !db.sqlite.inTransaction)
     throw new ControlProductPreconditionError();
@@ -202,7 +206,7 @@ export function applyControlCheckpointCommand(
             createdAt: input.now,
             expiresAt: commandRequestExpiresAt(input.now),
           };
-          recordControlCommandRequestRecordInDb(db, receipt);
+          receiptWriters.recordControlCommandRequestRecordInDb(db, receipt);
           return receipt;
         },
       },
@@ -226,7 +230,7 @@ export function applyControlCheckpointCommand(
       if (!row) throw new ControlProductPreconditionError();
       return ThreadSchema.parse(row.record);
     };
-    applyControlAdmission(
+    applyAdmission(
       db,
       { goalTaskCitation: input.goalTaskCitation, threadId: input.threadId },
       {
@@ -369,7 +373,7 @@ export function runInterruptedWorkerRetryWorkspaceCommand(input: {
     ): ReturnType<typeof getCommandRequestRecordFromDb>;
     recordCommandRequest(
       record: Omit<
-        Parameters<typeof recordControlCommandRequestRecordInDb>[1],
+        Parameters<ControlReceiptWriters['recordControlCommandRequestRecordInDb']>[1],
         'key' | 'createdAt' | 'expiresAt'
       >,
       db: WorkspaceDb

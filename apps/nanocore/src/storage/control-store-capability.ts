@@ -865,11 +865,23 @@ function readControlMcpContext(
 export function applyControlCapabilityCommand(
   db: WorkspaceDb,
   input: ControlCapabilityCommandInput,
-  advanceGoalRevision: (goalId: string) => void
+  advanceGoalRevision: (goalId: string) => void,
+  workerWriters?: {
+    readonly receiptWriters: import('./control-product-writer.js').ControlReceiptWriters;
+    readonly applyControlAdmission: import('./control-product-writer.js').ControlAdmissionApplier;
+  }
 ): ControlCapabilityCommandResult {
   if (isServerCapabilityCommand(input) || isUserPolicyCommand(input))
     throw new WorkerRawOutputAuthorityError();
-  if (input.kind === 'checkpoint') return applyControlCheckpointCommand(db, input.input);
+  if (input.kind === 'checkpoint') {
+    if (!workerWriters) throw new WorkerRawOutputAuthorityError();
+    return applyControlCheckpointCommand(
+      db,
+      input.input,
+      workerWriters.receiptWriters,
+      workerWriters.applyControlAdmission
+    );
+  }
   if (db.scope !== 'workspace' || db.workspaceId !== input.workspaceId || !db.sqlite.inTransaction)
     throw new WorkerRawOutputAuthorityError();
   if (input.kind === 'mcp-schema') {

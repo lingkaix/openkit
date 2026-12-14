@@ -6,10 +6,16 @@ import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
 import { isEntityId, verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import type { CoreMode } from '../config/mode.js';
+import {
+  assertControlProductWriter,
+  type ControlReceiptWriters,
+} from '../storage/control-product-writer.js';
 import type { NanoHostCoreReads } from '../storage/core-write-ports.js';
 import type { AsyncReadResult } from '../storage/core-write-reads.js';
-import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
-import { commitInSingleFileTransaction } from '../storage/receipt-table-writes.js';
+import {
+  readDurableOriginalCommitByKey,
+  runSingleFileTransaction,
+} from '../storage/lifecycle-commit-p03.js';
 import {
   type ControlRuntimeTargetInput,
   RuntimeTargetRefusal,
@@ -175,13 +181,14 @@ export interface NanoHostLossEvent {
 export function mutateNanoHostRuntimeTarget(
   owner: NanoHostRuntimeTargetDb,
   input: ControlRuntimeTargetInput,
+  receiptWriters: Pick<ControlReceiptWriters, 'commitInSingleFileTransaction'>,
   onHostLoss?: (loss: NanoHostLossEvent) => void
 ): NanoHostRuntimeTargetRecord | null {
   switch (input.kind) {
     case 'allocate':
       return allocateNanoHostRuntimeTargetConnectionGeneration(owner, input);
     case 'ready':
-      return upsertNanoHostRuntimeTarget(owner, input, onHostLoss);
+      return upsertNanoHostRuntimeTarget(owner, input, receiptWriters, onHostLoss);
     case 'close':
       return recordNanoHostRuntimeTargetConnectionClose(owner, input, onHostLoss);
     case 'restart':
@@ -210,7 +217,8 @@ export function allocateNanoHostRuntimeTargetConnectionGeneration(
   owner: NanoHostRuntimeTargetDb,
   input: AllocateNanoHostRuntimeTargetConnectionGenerationInput
 ): NanoHostRuntimeTargetRecord {
-  return commitInSingleFileTransaction<
+  assertControlProductWriter(owner.sqlite);
+  return runSingleFileTransaction<
     { readonly existing: NanoHostRuntimeTargetRow | undefined },
     NanoHostRuntimeTargetRecord
   >(
@@ -363,7 +371,8 @@ export function recordNanoHostRuntimeTargetConnectionClose(
   input: RecordNanoHostRuntimeTargetConnectionCloseInput,
   _onHostLoss?: (loss: NanoHostLossEvent) => void
 ): NanoHostRuntimeTargetRecord {
-  return commitInSingleFileTransaction(
+  assertControlProductWriter(owner.sqlite);
+  return runSingleFileTransaction(
     owner.sqlite,
     () => {
       const current = selectNanoHostRuntimeTarget(owner, input.targetId);
@@ -441,7 +450,8 @@ export function fenceNanoHostRuntimeTargetAfterRestart(
   owner: NanoHostRuntimeTargetDb,
   observedAt: string
 ): NanoHostRuntimeTargetRecord | null {
-  return commitInSingleFileTransaction(
+  assertControlProductWriter(owner.sqlite);
+  return runSingleFileTransaction(
     owner.sqlite,
     () => {
       const targets = owner.sqlite
@@ -529,7 +539,8 @@ export function expireNanoHostRuntimeTargetLease(
   },
   onHostLoss?: (loss: NanoHostLossEvent) => void
 ): NanoHostRuntimeTargetRecord {
-  return commitInSingleFileTransaction(
+  assertControlProductWriter(owner.sqlite);
+  return runSingleFileTransaction(
     owner.sqlite,
     () => {
       const current = selectNanoHostRuntimeTarget(owner, input.targetId);
@@ -604,7 +615,8 @@ export function fenceNanoHostRuntimeTargetOperator(
   if (!input.physicalIsolationAttested || !input.credentialRotationAttested) {
     throw new RuntimeTargetRefusal('Operator FenceHost requires physical and credential proof.');
   }
-  return commitInSingleFileTransaction(
+  assertControlProductWriter(owner.sqlite);
+  return runSingleFileTransaction(
     owner.sqlite,
     () => {
       const current = selectNanoHostRuntimeTarget(owner, input.targetId);
@@ -670,10 +682,11 @@ export function fenceNanoHostRuntimeTargetOperator(
 export function upsertNanoHostRuntimeTarget(
   owner: NanoHostRuntimeTargetDb,
   input: UpsertNanoHostRuntimeTargetInput,
+  receiptWriters: Pick<ControlReceiptWriters, 'commitInSingleFileTransaction'>,
   onHostLoss?: (loss: NanoHostLossEvent) => void
 ): NanoHostRuntimeTargetRecord {
   const sequenceKey = `host-seq:${input.targetId}:${input.physicalEpoch}:`;
-  return commitInSingleFileTransaction(
+  return receiptWriters.commitInSingleFileTransaction(
     owner.sqlite,
     () => {
       const existing = selectNanoHostRuntimeTarget(owner, input.targetId);

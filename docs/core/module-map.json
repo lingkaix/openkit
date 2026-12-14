@@ -330,6 +330,8 @@
           "exports": [
             "assertControlProductWriter",
             "ControlProductPreconditionError",
+            "ControlReceiptWriters",
+            "ControlAdmissionApplier",
             "ControlWriteReceiptAction"
           ]
         },
@@ -1357,6 +1359,11 @@
           "id": "P102",
           "path": "apps/nanocore/src/storage/core-journal-obligations.ts",
           "exports": ["createCoreJournalDesiredBridge"]
+        },
+        {
+          "id": "P103",
+          "path": "apps/nanocore/src/runtime/scheduler-admission-operations.ts",
+          "exports": ["admitCoreScheduler"]
         }
       ]
     },
