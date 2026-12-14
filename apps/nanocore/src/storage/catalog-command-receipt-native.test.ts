@@ -33,8 +33,8 @@ import {
 } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
-import { recordCommandRequestRecordInDb } from './legacy-receipt-writes.js';
 import { applyMigrations } from './migrate.js';
+import { recordCommandRequestRecordInDb } from './receipt-table-writes.js';
 
 // L2: Core Storage's ordered multi-commit rule, not a native product atomic tuple.
 // Core Protocol owns the original receipt, scope, TTL and current-authority replay.

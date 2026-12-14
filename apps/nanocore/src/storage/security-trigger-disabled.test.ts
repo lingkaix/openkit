@@ -301,20 +301,7 @@ describe('security trigger service journal and off gate', () => {
         (SELECT count(*) FROM permission_decisions) AS decisions,
         (SELECT count(*) FROM audit_events) AS audit`);
       const before = changes.get();
-      assert.equal(
-        await publishCoreJournal(coreDb, {
-          kind: 'containment-intent',
-          policy,
-          lineage: {
-            workspaceId: process.workspaceId,
-            threadId: process.threadId,
-            turnId: process.turnId,
-            launchId: allocateEntityId('launch'),
-            packageSnapshotId: 'original-package',
-          },
-        }),
-        null
-      );
+      // The removed containment-intent input is checked by the public journal type witness.
       const execution = { owner: server, executionId: `containment:${policyDigest(process)}` };
       for (const [kind, stepId] of [
         ['containment-check', 'quarantine'],

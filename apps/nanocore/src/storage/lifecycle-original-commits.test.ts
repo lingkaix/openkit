@@ -3,12 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { openWorkspaceDb } from './db.js';
-import { recordDurableOriginalCommitInTransaction } from './legacy-receipt-writes.js';
 import {
   readDurableOriginalCommitByKey,
   readDurableOriginalCommitByRequestId,
 } from './lifecycle-commit-p03.js';
 import { applyScopedMigrations } from './migrate.js';
+import { recordDurableOriginalCommitInTransaction } from './receipt-table-writes.js';
 
 it('installs the P03 ledger before first use and replays its original key without runtime DDL', () => {
   const root = mkdtempSync(join(tmpdir(), 'workspace-ledger-'));

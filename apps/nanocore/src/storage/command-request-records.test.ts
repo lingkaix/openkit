@@ -36,8 +36,8 @@ import {
   type WorkspaceDb,
 } from './db.js';
 import { coreDbPath, workspaceDbPath } from './fs-layout.js';
-import { recordCommandRequestRecordInDb } from './legacy-receipt-writes.js';
 import { applyScopedMigrations } from './migrate.js';
+import { recordCommandRequestRecordInDb } from './receipt-table-writes.js';
 import { controlThreads } from './schema/index.js';
 
 /** Installs retained bytes with the native writer stopped; this fixture proves reading, not command acceptance. */

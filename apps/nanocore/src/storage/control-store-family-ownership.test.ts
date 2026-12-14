@@ -17,8 +17,8 @@ import {
 } from './control-store-product-records.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
-import { pruneControlAdmissionReceipts } from './legacy-receipt-writes.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import { pruneControlAdmissionReceipts } from './receipt-table-writes.js';
 import { StoredThreadSnapshotV1Schema } from './retained-work-events-v1.js';
 import { StoredTurnV1Schema, StoredWorkspaceV1Schema } from './retained-work-metadata-v1.js';
 

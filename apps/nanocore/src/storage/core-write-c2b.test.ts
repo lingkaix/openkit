@@ -138,11 +138,10 @@ const OTHER_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000088';
 const TEST_STORE = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
 const TEST_DIGEST = `sha256:${'a'.repeat(64)}`;
 
-describe('Lane C2b — W5 / A11 / D1-W11-5 exhaustive 44-op HOST_TENURE_PREDICATE_REGISTRY', () => {
+describe('Lane C2b — W5 / A11 / D1-W11-5 exhaustive 43-op HOST_TENURE_PREDICATE_REGISTRY', () => {
   it('registers every HostAuthorityWriteFamily explicitly and enforces current-ready vs original-record disciplines', () => {
-    // SUP-W1-FAMILIES-1214: 39 families at a6bb5c530 plus the five approved write paths.
+    // SUP-W1-FAMILIES-1214: 39 original + 5 approved - the removed containment-intent.
     const approved = [
-      'core-journal.containment-intent',
       'core-journal.containment-stop-outcome',
       'core-journal.host-desired-objects.admit-sandbox-allocation',
       'core-journal.host-desired-objects.advance-want',

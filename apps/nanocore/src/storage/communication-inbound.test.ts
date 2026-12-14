@@ -9,8 +9,8 @@ import { discordInteractionEnvelope, inspectPendingDecision } from './communicat
 import type { ChannelInboundOrigin } from './communication-port.js';
 import { commandInputHash } from './control-store-input.js';
 import { bindWorkspaceSqlite } from './db.js';
-import { writeCommandRequestRecordInDb } from './legacy-receipt-writes.js';
 import { applyNativeScopeMigrations } from './migrate.js';
+import { writeCommandRequestRecordInDb } from './receipt-table-writes.js';
 
 it('proves only the original committed Workspace response with its exact input, actor and raising Turn', () => {
   const sqlite = new Database(':memory:');
