@@ -4459,17 +4459,21 @@ export function reserveCoreIdleCleanupInDb(
 
   const written = writeExecutionJournalIntent(db, intent, input.processWitness);
   if (cleanup) {
-    const withdrawn = applyNanoHostDesiredObjectsMutation(db.sqlite, {
-      kind: 'advance-want',
-      targetId: target.targetId,
-      objectId: sandboxId,
-      want: 'absent',
-      settlementMetaPatch:
-        expectedKind === 'release'
-          ? { stopMode: 'idle', idleDeleteReceiptRequired: true }
-          : { stopMode: 'idle' },
-      observedAt: new Date().toISOString(),
-    });
+    const withdrawn = applyNanoHostDesiredObjectsMutation(
+      db.sqlite,
+      {
+        kind: 'advance-want',
+        targetId: target.targetId,
+        objectId: sandboxId,
+        want: 'absent',
+        settlementMetaPatch:
+          expectedKind === 'release'
+            ? { stopMode: 'idle', idleDeleteReceiptRequired: true }
+            : { stopMode: 'idle' },
+        observedAt: new Date().toISOString(),
+      },
+      buildCoreHostObligationHooks(db)
+    );
     if (withdrawn.kind === 'advance-want' && withdrawn.record === null) {
       throw new CoreJournalRefusal(
         'Core idle cleanup has no durable Host desired Sandbox object to withdraw.'
@@ -5149,6 +5153,44 @@ function requireNanoHostJournalResultReplay(
     throw new CoreJournalRefusal('NanoHost effect receipt replay conflicts.');
 }
 
+/** Single Core obligation hook factory used by every internal Core journal desired-object write (B-P1). */
+function buildCoreHostObligationHooks(db: CoreDb, nanoHost?: NanoHostCoreReads) {
+  return createCoreHostObligationHooks(db, {
+    settleIdleDelete: settleCoreIdleDeleteReceipt,
+    settleImageResult: (coreDb, imageResultInput) =>
+      applyCoreImageResultInDb(coreDb, imageResultInput, nanoHost, {
+        skipNanoHostPeerCheck: true,
+      }),
+    writeInspectionStep: writeRetirementInspectionStep,
+    settleInspectionResult: settleRetirementInspectionResult,
+    writeAllocationStep: writeExecutionJournalIntent,
+    readWorkspaceLifecycle,
+    readAuthoritativeTargetEpoch: (targetId: string) => {
+      if (nanoHost) {
+        const res = nanoHost.readTarget(targetId);
+        if (res.state === 'ready') {
+          return res.value && res.value.ready && res.value.physicalEpoch
+            ? res.value.physicalEpoch
+            : null;
+        }
+        return null;
+      }
+      const nativePath = serverStoragePath(db.dataRoot, 'nanohost');
+      const stat = lstatSync(nativePath, { bigint: true, throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) {
+        return undefined;
+      }
+      const ro = new Database(nativePath, { readonly: true, fileMustExist: true });
+      try {
+        const target = getNanoHostRuntimeTarget({ sqlite: ro }, targetId);
+        return target && target.ready && target.physicalEpoch ? target.physicalEpoch : null;
+      } finally {
+        ro.close();
+      }
+    },
+  });
+}
+
 /** Decides one original Core journal tuple against current rows inside its savepoint and FULL commit. */
 export function applyControlCoreJournal(
   db: CoreDb,
@@ -5193,40 +5235,7 @@ export function applyControlCoreJournal(
       applyNanoHostDesiredObjectsMutation(
         db.sqlite,
         input.mutation,
-        createCoreHostObligationHooks(db, {
-          settleIdleDelete: settleCoreIdleDeleteReceipt,
-          settleImageResult: (coreDb, imageResultInput) =>
-            applyCoreImageResultInDb(coreDb, imageResultInput, nanoHost, {
-              skipNanoHostPeerCheck: true,
-            }),
-          writeInspectionStep: writeRetirementInspectionStep,
-          settleInspectionResult: settleRetirementInspectionResult,
-          writeAllocationStep: writeExecutionJournalIntent,
-          readWorkspaceLifecycle,
-          readAuthoritativeTargetEpoch: (targetId: string) => {
-            if (nanoHost) {
-              const res = nanoHost.readTarget(targetId);
-              if (res.state === 'ready') {
-                return res.value && res.value.ready && res.value.physicalEpoch
-                  ? res.value.physicalEpoch
-                  : null;
-              }
-              return null;
-            }
-            const nativePath = serverStoragePath(db.dataRoot, 'nanohost');
-            const stat = lstatSync(nativePath, { bigint: true, throwIfNoEntry: false });
-            if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) {
-              return undefined;
-            }
-            const ro = new Database(nativePath, { readonly: true, fileMustExist: true });
-            try {
-              const target = getNanoHostRuntimeTarget({ sqlite: ro }, targetId);
-              return target && target.ready && target.physicalEpoch ? target.physicalEpoch : null;
-            } finally {
-              ro.close();
-            }
-          },
-        })
+        buildCoreHostObligationHooks(db, nanoHost)
       )
     );
   }
@@ -5235,7 +5244,11 @@ export function applyControlCoreJournal(
       !input.accepted && isImageDesiredObjectAlreadyObservable(db, input.ref);
     abandonCoreImageJournal(db, input.ref, input.accepted || alreadyObservable);
     if (!input.accepted) {
-      withdrawCancelledImageDesiredObject(db, input.ref);
+      withdrawCancelledImageDesiredObject(
+        db,
+        input.ref,
+        buildCoreHostObligationHooks(db, nanoHost)
+      );
     }
     return null;
   }
@@ -5280,10 +5293,26 @@ export function applyControlCoreJournal(
       intent.control.authorityRefs.some((value) => value.startsWith(imageTargetAuthorityPrefix))
     )
       throw new CoreJournalRefusal('Image execution provenance is unavailable.');
-    if (readCoreImageAcquisitionRef(db, intent.carriage.requestId))
-      throw new CoreJournalRefusal(
-        'Image intent already exists; only result reconciliation is permitted.'
-      );
+    const existingRef = readCoreImageAcquisitionRef(db, intent.carriage.requestId);
+    if (existingRef) {
+      // B-P3: Idempotent compatible replay inside the Core tx eliminates Main-thread SQLite reads.
+      const existingInvocation = readExecutionJournalInvocation(db, existingRef);
+      const compatible =
+        existingInvocation.control.definitionVersion === CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION &&
+        existingInvocation.control.kind === 'resolve-setup' &&
+        existingInvocation.carriage.operation === 'image.acquire' &&
+        existingInvocation.carriage.requestId === intent.carriage.requestId &&
+        existingInvocation.carriage.imageReference === intent.carriage.imageReference &&
+        existingInvocation.carriage.bindingRef === intent.carriage.bindingRef &&
+        existingInvocation.control.target?.targetId === input.target.targetId &&
+        isDeepStrictEqual(existingInvocation.control.inputRefs, intent.control.inputRefs);
+      if (!compatible) {
+        throw new CoreJournalRefusal(
+          'Image intent already exists; only result reconciliation is permitted.'
+        );
+      }
+      return encodeExecutionJournalValue(existingInvocation);
+    }
     const written = writeExecutionJournalIntent(
       db,
       {
@@ -5299,24 +5328,28 @@ export function applyControlCoreJournal(
       executionId: written.ref.execution.executionId,
       stepId: written.ref.stepId,
     };
-    applyNanoHostDesiredObjectsMutation(db.sqlite, {
-      kind: 'upsert',
-      targetId: input.target.targetId,
-      originEpochId: input.target.physicalEpoch,
-      object: {
-        id: intent.carriage.requestId,
-        kind: 'image',
-        want: 'run',
-        spec: {
-          operation: 'acquire',
-          imageReference: intent.carriage.imageReference,
+    applyNanoHostDesiredObjectsMutation(
+      db.sqlite,
+      {
+        kind: 'upsert',
+        targetId: input.target.targetId,
+        originEpochId: input.target.physicalEpoch,
+        object: {
+          id: intent.carriage.requestId,
+          kind: 'image',
+          want: 'run',
+          spec: {
+            operation: 'acquire',
+            imageReference: intent.carriage.imageReference,
+          },
         },
+        settlementMeta: input.settlementMeta
+          ? { ...input.settlementMeta, originalExecutionRef }
+          : { originalExecutionRef },
+        observedAt: new Date().toISOString(),
       },
-      settlementMeta: input.settlementMeta
-        ? { ...input.settlementMeta, originalExecutionRef }
-        : { originalExecutionRef },
-      observedAt: new Date().toISOString(),
-    });
+      buildCoreHostObligationHooks(db, nanoHost)
+    );
     return encodeExecutionJournalValue(written);
   }
   if (input.kind === 'idle-intent')
@@ -6779,23 +6812,27 @@ export function admitRetirementInspectionInDb(
       timestamp: input.timestamp,
     })
   );
-  applyNanoHostDesiredObjectsMutation(core.sqlite, {
-    kind: 'upsert',
-    targetId: intent.target.targetId,
-    originEpochId: intent.target.physicalEpoch,
-    object: {
-      id: intent.requestId,
-      kind: 'storage',
-      want: 'run',
-      spec: {
-        operation: 'inspect',
-        storageRef: intent.storageRef,
-        attachmentGeneration: intent.attachmentGeneration,
+  applyNanoHostDesiredObjectsMutation(
+    core.sqlite,
+    {
+      kind: 'upsert',
+      targetId: intent.target.targetId,
+      originEpochId: intent.target.physicalEpoch,
+      object: {
+        id: intent.requestId,
+        kind: 'storage',
+        want: 'run',
+        spec: {
+          operation: 'inspect',
+          storageRef: intent.storageRef,
+          attachmentGeneration: intent.attachmentGeneration,
+        },
       },
+      settlementMeta: { retirementInspection: true },
+      observedAt: input.timestamp,
     },
-    settlementMeta: { retirementInspection: true },
-    observedAt: input.timestamp,
-  });
+    buildCoreHostObligationHooks(core)
+  );
   return canonicalJsonText(intent);
 }
 

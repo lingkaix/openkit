@@ -1224,7 +1224,6 @@ export function createNanoHostObjectExchange(
             : {}),
           settlementMeta,
           ...(blob ? { blob } : {}),
-          ...(deps.settleSandboxStopReceipt ? { hasStopReceiptReceiver: true } : {}),
           observedAt: now(),
         },
         {
@@ -1732,8 +1731,7 @@ export function createNanoHostObjectExchange(
             deploymentId: readiness.deploymentId,
             receiptStoreId: readiness.receiptStoreId,
           },
-          hasStopReceiptReceiver: Boolean(deps.settleSandboxStopReceipt),
-          hasPreparedImageHandoff: true,
+          hasPreparedImageHandoff: Boolean(deps.settlePreparedImage),
           observedAt,
         },
         { readiness, readinessFrozen: true, deadline: exchangeDeadline }

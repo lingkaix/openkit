@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { canonicalJsonText, isEntityId, SandboxPhysicalStopResultSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { HostSandboxObjectSpecSchema } from '@openkit/worker-protocol';
-import { and, eq } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import {
@@ -52,7 +52,6 @@ import {
   readNanoHostDesiredObject,
   type StoredNanoHostDesiredObject,
 } from './nanohost-desired-objects-native.js';
-import { hostDesiredObjects } from './nanohost-desired-objects-schema.js';
 import { controlExecutions } from './schema/execution-journal.js';
 import type { CoreDb } from './vault-homes.js';
 
@@ -296,7 +295,11 @@ function readImageAcquireStepFromMeta(
 }
 
 /** Withdraws an image desired object atomically when its Core intent is cancelled or abandoned. */
-export function withdrawCancelledImageDesiredObject(db: CoreDb, ref: ExecutionStepRef): void {
+export function withdrawCancelledImageDesiredObject(
+  db: CoreDb,
+  ref: ExecutionStepRef,
+  obligationHooks: HostDesiredSyncObligationHooks
+): void {
   const invocation = readExecutionJournalInvocation(db, ref);
   const targetId = invocation.control.target?.targetId;
   const requestId = invocation.carriage.requestId;
@@ -310,16 +313,7 @@ export function withdrawCancelledImageDesiredObject(db: CoreDb, ref: ExecutionSt
       want: 'absent',
       observedAt: new Date().toISOString(),
     },
-    {
-      hasOpenIdleDeleteObligation: () => false,
-      prepareIdleDeleteSettlement: () => null,
-      hasOpenRetirementInspectionObligation: () => false,
-      prepareRetirementInspectionSettlement: () => null,
-      isCancelledImageAcquireStep(meta) {
-        const entry = readImageAcquireStepFromMeta(db, meta);
-        return Boolean(entry && entry.step.state === 'cancelled');
-      },
-    }
+    obligationHooks
   );
 }
 
@@ -328,7 +322,7 @@ export function createCoreHostObligationHooks(
   db: CoreDb,
   writers: CoreHostJournalWriters
 ): HostDesiredSyncObligationHooks {
-  return {
+  const hooks: HostDesiredSyncObligationHooks = {
     hasOpenIdleDeleteObligation(deleteRequestId) {
       try {
         const occurrence = readCoreIdleDeleteOccurrenceForSync(db, deleteRequestId);
@@ -388,10 +382,10 @@ export function createCoreHostObligationHooks(
       }
       if (!occurrence) return null;
       if (!observer) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          'Core idle Delete receipt requires an authenticated observer.'
-        );
+        return {
+          refused: true,
+          reason: 'Core idle Delete receipt requires an authenticated observer.',
+        };
       }
       const parsedReceipt = CoreIdleDeleteReceiptSchema.safeParse({
         result: receiptResult,
@@ -404,17 +398,17 @@ export function createCoreHostObligationHooks(
         },
       });
       if (!parsedReceipt.success) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          'Core idle Delete receipt failed schema validation.'
-        );
+        return {
+          refused: true,
+          reason: 'Core idle Delete receipt failed schema validation.',
+        };
       }
       const receipt = parsedReceipt.data;
       if (!isIdleDeleteReceiptFor(occurrence.original, receipt)) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          'Core idle Delete result does not match its admitted occurrence.'
-        );
+        return {
+          refused: true,
+          reason: 'Core idle Delete result does not match its admitted occurrence.',
+        };
       }
       const previous = readCoreIdleDeleteReceipt(db, occurrence.original);
       if (previous) {
@@ -422,10 +416,10 @@ export function createCoreHostObligationHooks(
           assertCompatibleJournalReplay(previous, receipt);
         } catch (error) {
           if (error instanceof CoreJournalRefusal) {
-            throw new NanoHostDesiredObjectsRefusal(
-              'nanohost_object_protocol_fault',
-              error.message
-            );
+            return {
+              refused: true,
+              reason: error.message,
+            };
           }
           throw error;
         }
@@ -467,10 +461,10 @@ export function createCoreHostObligationHooks(
       }
       if (!original) return null;
       if (!observer) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          'NanoHost retirement inspection requires an authenticated observer.'
-        );
+        return {
+          refused: true,
+          reason: 'NanoHost retirement inspection requires an authenticated observer.',
+        };
       }
       const parsedReceipt = RetirementInspectionReceiptSchema.safeParse({
         requestId,
@@ -478,10 +472,10 @@ export function createCoreHostObligationHooks(
         result,
       });
       if (!parsedReceipt.success) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          'NanoHost retirement inspection receipt failed schema validation.'
-        );
+        return {
+          refused: true,
+          reason: 'NanoHost retirement inspection receipt failed schema validation.',
+        };
       }
       const receipt = parsedReceipt.data;
       const { intent, root, step } = original;
@@ -494,10 +488,10 @@ export function createCoreHostObligationHooks(
         observer.connectionGeneration < intent.target.connectionGeneration ||
         ('storageRef' in receipt.result && receipt.result.storageRef !== intent.storageRef)
       ) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          'NanoHost retirement inspection has no current original observer.'
-        );
+        return {
+          refused: true,
+          reason: 'NanoHost retirement inspection has no current original observer.',
+        };
       }
       let prior: ReturnType<typeof readRetirementInspectionReceiptForSync>;
       try {
@@ -508,15 +502,18 @@ export function createCoreHostObligationHooks(
         }
       } catch (error) {
         if (error instanceof CoreJournalRefusal) {
-          throw new NanoHostDesiredObjectsRefusal('nanohost_object_protocol_fault', error.message);
+          return {
+            refused: true,
+            reason: error.message,
+          };
         }
         throw error;
       }
       if (step.state !== 'intent' || root.phase === 'closed') {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          'NanoHost retirement inspection is no longer open.'
-        );
+        return {
+          refused: true,
+          reason: 'NanoHost retirement inspection is no longer open.',
+        };
       }
       return () => {
         commitRetirementInspectionSettlementInDb(db, original, receipt, writers);
@@ -629,9 +626,13 @@ export function createCoreHostObligationHooks(
           physicalEpoch: observer.physicalEpoch,
         },
       };
-      return () => {
-        writers.settleImageResult!(db, imageResultInput);
-        return true;
+      const acquisitionDecisionDigest = commandInputHash(imageResultInput.settlement);
+      return {
+        acquisitionDecisionDigest,
+        commit: () => {
+          writers.settleImageResult!(db, imageResultInput);
+          return true;
+        },
       };
     },
     admitSandboxAllocation({ targetId, spec, observedAt }) {
@@ -700,6 +701,7 @@ export function createCoreHostObligationHooks(
           spec.originPhysicalEpoch,
           spec.storage.storageRef,
           String(spec.storage.attachmentGeneration),
+          targetId,
         ],
         authorityRefs: [spec.attemptId, spec.sandboxBindingRef, spec.originPhysicalEpoch],
         carriage: {
@@ -713,8 +715,12 @@ export function createCoreHostObligationHooks(
       writers.writeAllocationStep(db, intent, executionJournalProcessWitness());
       return { executionId, stepId };
     },
-    withdrawCoreSandboxAllocation({ createRequestId, observedAt }) {
-      return withdrawCoreOnlySandboxAllocationInDb(db, { createRequestId, observedAt });
+    withdrawCoreSandboxAllocation({ targetId, createRequestId, observedAt }) {
+      return withdrawCoreOnlySandboxAllocationInDb(
+        db,
+        { targetId, createRequestId, observedAt },
+        hooks
+      );
     },
     ...(writers.readAuthoritativeTargetEpoch
       ? {
@@ -727,17 +733,57 @@ export function createCoreHostObligationHooks(
       const entry = readImageAcquireStepFromMeta(db, meta);
       return Boolean(entry && entry.root.phase !== 'closed' && entry.step.state === 'intent');
     },
+    cancelOpenImageAcquireObligation(meta) {
+      const entry = readImageAcquireStepFromMeta(db, meta);
+      if (!entry || entry.root.phase === 'closed' || entry.step.state !== 'intent') {
+        return false;
+      }
+      const retained = readRetainedExecutionJournalIntent(db, entry.step.ref);
+      const nowNs = BigInt(Date.now()) * 1_000_000n;
+      const endedAt = maxBigInt(nowNs, retained.span.startTimeUnixNano);
+      settleExecutionJournalStep(db, {
+        ref: entry.step.ref,
+        expectedExecutionRevision: entry.root.revision,
+        state: 'cancelled',
+        outputRefs: [],
+        span: {
+          ...retained.span,
+          endTimeUnixNano: endedAt,
+          status: { code: 'UNSET' },
+        },
+        nextPhase: 'closed',
+        terminalCause: 'cancelled',
+        exclusionRefs: [],
+      });
+      return true;
+    },
     isCancelledImageAcquireStep(meta) {
       const entry = readImageAcquireStepFromMeta(db, meta);
       return Boolean(entry && entry.step.state === 'cancelled');
     },
-    hasOpenCoreSandboxAllocation(createRequestId) {
-      const record = readCoreSandboxAllocationByCreateKey(db, createRequestId);
-      return Boolean(record && record.rootPhase !== 'closed' && record.stepState === 'intent');
-    },
-    cancelOrSettleCoreSandboxAllocation({ createRequestId, state }) {
-      const record = readCoreSandboxAllocationByCreateKey(db, createRequestId);
+    hasOpenCoreSandboxAllocation(createRequestId, occurrence) {
+      const record = readCoreSandboxAllocationByCreateKey(
+        db,
+        createRequestId,
+        occurrence?.targetId
+      );
       if (!record || record.rootPhase === 'closed' || record.stepState !== 'intent') {
+        return false;
+      }
+      if (occurrence && record.incarnationId !== occurrence.incarnationId) {
+        return false;
+      }
+      return true;
+    },
+    cancelOrSettleCoreSandboxAllocation({ createRequestId, targetId, incarnationId, state }) {
+      const record = readCoreSandboxAllocationByCreateKey(db, createRequestId, targetId);
+      if (!record || record.rootPhase === 'closed' || record.stepState !== 'intent') {
+        return false;
+      }
+      if (incarnationId !== undefined && record.incarnationId !== incarnationId) {
+        return false;
+      }
+      if (targetId !== undefined && record.targetId !== targetId) {
         return false;
       }
       const root = readExecutionJournalRoot(db, {
@@ -768,6 +814,7 @@ export function createCoreHostObligationHooks(
       return true;
     },
   };
+  return hooks;
 }
 
 const RetainedIdleDeleteExactStopResultSchema = SandboxPhysicalStopResultSchema.options[1].extend({
@@ -850,7 +897,8 @@ export interface CoreSandboxAllocationRecord {
  */
 export function readCoreSandboxAllocationByCreateKey(
   db: CoreDb,
-  createRequestId: string
+  createRequestId: string,
+  expectedTargetId?: string
 ): CoreSandboxAllocationRecord | null {
   const executionId = `sandbox-allocation:${createRequestId}`;
   if (!hasControlExecution(db, executionId)) return null;
@@ -864,18 +912,17 @@ export function readCoreSandboxAllocationByCreateKey(
     execution: { owner: { kind: 'server' }, executionId },
     stepId: stepRow.step_id,
   });
-  const incarnationId = step.control.inputRefs[1];
   const attemptId = step.control.inputRefs[0];
+  const incarnationId = step.control.inputRefs[1];
   const sandboxBindingRef = step.control.inputRefs[2];
   const originPhysicalEpoch = step.control.inputRefs[3];
+  const storedTargetId = step.control.inputRefs[6];
   if (!incarnationId || !attemptId || !sandboxBindingRef || !originPhysicalEpoch) return null;
-  const desiredRow = db.sqlite
-    .prepare(
-      `SELECT target_id FROM host_desired_objects WHERE object_id = ? AND kind = 'sandbox' LIMIT 1`
-    )
-    .get(incarnationId) as { target_id: string } | undefined;
-  if (!desiredRow) return null;
-  const desired = readNanoHostDesiredObject(db.sqlite, desiredRow.target_id, incarnationId);
+  // B-P3 / D17 / D21: Never guess target_id via a cross-target LIMIT 1 scan.
+  const targetId = storedTargetId ?? expectedTargetId;
+  if (!targetId) return null;
+  if (expectedTargetId !== undefined && targetId !== expectedTargetId) return null;
+  const desired = readNanoHostDesiredObject(db.sqlite, targetId, incarnationId);
   if (!desired) return null;
   const parsedSpec = HostSandboxObjectSpecSchema.safeParse(desired.spec);
   if (!parsedSpec.success) return null;
@@ -883,7 +930,7 @@ export function readCoreSandboxAllocationByCreateKey(
     executionId,
     stepId: stepRow.step_id,
     createRequestId,
-    targetId: desiredRow.target_id,
+    targetId,
     incarnationId,
     attemptId,
     sandboxBindingRef,
@@ -897,85 +944,105 @@ export function readCoreSandboxAllocationByCreateKey(
 }
 
 /**
- * S10 / R1: Atomically withdraws a Core-only Sandbox allocation (when Native reservation was never
- * committed) from durable Core authority: cancels/settles the allocation step and moves the desired
- * Sandbox out of `run` (`forget` if mark-0 never emitted; `absent` if already emitted/observed).
+ * S10 / R1 / B-P1 / D18 / D19 / D21: Atomically withdraws a Core-only Sandbox allocation
+ * (when Native reservation was never committed) strictly through the single desired-object
+ * withdrawal transition owner with full obligation hooks:
+ * - Target mismatch refuses fail-closed without mutating another target's allocation (D21).
+ * - Mark-0 (`contactLevel === 0`): cancels allocation step + bumps revision + moves to `forget` (D19).
+ * - Exposed (`contactLevel >= 1`): leaves allocation open until absence proof + bumps revision + moves to `absent` (D18).
  */
 export function withdrawCoreOnlySandboxAllocationInDb(
   db: CoreDb,
   input: {
+    readonly targetId?: string | undefined;
     readonly createRequestId: string;
     readonly observedAt: string;
-  }
+  },
+  obligationHooks?: HostDesiredSyncObligationHooks
 ): { readonly withdrawn: boolean; readonly want: 'run' | 'absent' | 'forget' | null } {
-  const record = readCoreSandboxAllocationByCreateKey(db, input.createRequestId);
-  if (!record || !record.desired) {
+  const existingAny = readCoreSandboxAllocationByCreateKey(db, input.createRequestId);
+  if (!existingAny || !existingAny.desired) {
     return { withdrawn: false, want: null };
   }
-  const root = readExecutionJournalRoot(db, {
-    owner: { kind: 'server' },
-    executionId: record.executionId,
-  });
-  const stepRef: ExecutionStepRef = {
-    execution: { owner: { kind: 'server' }, executionId: record.executionId },
-    stepId: record.stepId,
-  };
-  if (root.phase !== 'closed' && record.stepState === 'intent') {
-    const retained = readRetainedExecutionJournalIntent(db, stepRef);
-    const nowNs = BigInt(Date.now()) * 1_000_000n;
-    const endedAt = maxBigInt(nowNs, retained.span.startTimeUnixNano);
-    const neverEmitted =
-      (record.desired.contactLevel ?? (record.desired.everContacted ? 1 : 0)) === 0;
-    settleExecutionJournalStep(db, {
-      ref: stepRef,
-      expectedExecutionRevision: root.revision,
-      state: neverEmitted ? 'cancelled' : 'failed',
-      outputRefs: [],
-      span: {
-        ...retained.span,
-        endTimeUnixNano: endedAt,
-        status: { code: neverEmitted ? 'UNSET' : 'ERROR' },
-      },
-      nextPhase: 'closed',
-      terminalCause: neverEmitted ? 'cancelled' : 'aborted',
-      exclusionRefs: [],
-    });
+  const desired = existingAny.desired;
+  if (input.targetId !== undefined && existingAny.targetId !== input.targetId) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_spec_conflict',
+      `Sandbox allocation ${input.createRequestId} belongs to target ${existingAny.targetId}, not ${input.targetId}.`
+    );
   }
-  if (record.desired.want === 'run') {
-    const neverEmitted =
-      (record.desired.contactLevel ?? (record.desired.everContacted ? 1 : 0)) === 0;
-    if (neverEmitted) {
-      // S2(a) + S10: Never emitted to Host -> move directly to forget so Host never runs an unreserved Sandbox.
-      const orm = drizzle(db.sqlite);
-      orm
-        .update(hostDesiredObjects)
-        .set({
-          want: 'forget',
-          settledAt: input.observedAt,
-          updatedAt: input.observedAt,
-        })
-        .where(
-          and(
-            eq(hostDesiredObjects.targetId, record.targetId),
-            eq(hostDesiredObjects.objectId, record.incarnationId)
-          )
-        )
-        .run();
-      return { withdrawn: true, want: 'forget' };
-    }
-    const advanced = applyNanoHostDesiredObjectsMutation(db.sqlite, {
+  const record = existingAny;
+  if (desired.want !== 'run') {
+    return { withdrawn: true, want: desired.want };
+  }
+  const effectiveHooks: HostDesiredSyncObligationHooks = obligationHooks ?? {
+    hasOpenIdleDeleteObligation: () => false,
+    prepareIdleDeleteSettlement: () => null,
+    hasOpenRetirementInspectionObligation: () => false,
+    prepareRetirementInspectionSettlement: () => null,
+    hasOpenCoreSandboxAllocation(createRequestId, occurrence) {
+      const found = readCoreSandboxAllocationByCreateKey(db, createRequestId, occurrence?.targetId);
+      return Boolean(
+        found &&
+          found.rootPhase !== 'closed' &&
+          found.stepState === 'intent' &&
+          (!occurrence || found.incarnationId === occurrence.incarnationId)
+      );
+    },
+    cancelOrSettleCoreSandboxAllocation({ createRequestId, targetId, incarnationId, state }) {
+      const found = readCoreSandboxAllocationByCreateKey(db, createRequestId, targetId);
+      if (
+        !found ||
+        found.rootPhase === 'closed' ||
+        found.stepState !== 'intent' ||
+        (incarnationId !== undefined && found.incarnationId !== incarnationId) ||
+        (targetId !== undefined && found.targetId !== targetId)
+      ) {
+        return false;
+      }
+      const root = readExecutionJournalRoot(db, {
+        owner: { kind: 'server' },
+        executionId: found.executionId,
+      });
+      const stepRef: ExecutionStepRef = {
+        execution: { owner: { kind: 'server' }, executionId: found.executionId },
+        stepId: found.stepId,
+      };
+      const retained = readRetainedExecutionJournalIntent(db, stepRef);
+      const nowNs = BigInt(Date.now()) * 1_000_000n;
+      const endedAt = maxBigInt(nowNs, retained.span.startTimeUnixNano);
+      settleExecutionJournalStep(db, {
+        ref: stepRef,
+        expectedExecutionRevision: root.revision,
+        state,
+        outputRefs: [],
+        span: {
+          ...retained.span,
+          endTimeUnixNano: endedAt,
+          status: { code: state === 'cancelled' ? 'UNSET' : 'ERROR' },
+        },
+        nextPhase: 'closed',
+        terminalCause: state === 'cancelled' ? 'cancelled' : 'aborted',
+        exclusionRefs: [],
+      });
+      return true;
+    },
+  };
+  const advanced = applyNanoHostDesiredObjectsMutation(
+    db.sqlite,
+    {
       kind: 'advance-want',
       targetId: record.targetId,
       objectId: record.incarnationId,
       want: 'absent',
       observedAt: input.observedAt,
-    });
-    return {
-      withdrawn: true,
-      want: advanced.kind === 'advance-want' ? (advanced.record?.want ?? 'absent') : 'absent',
-    };
-  }
-  return { withdrawn: true, want: record.desired.want };
+    },
+    effectiveHooks
+  );
+  return {
+    withdrawn: true,
+    want: advanced.kind === 'advance-want' ? (advanced.record?.want ?? desired.want) : 'absent',
+  };
 }
 
 /** W8 / S10 product readback for a Core Sandbox allocation by `sandbox-allocation:<createRequestId>` key. */

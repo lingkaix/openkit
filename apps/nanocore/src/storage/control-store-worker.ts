@@ -6597,7 +6597,11 @@ function flush(owner: OwnedDatabase): void {
           request.input.mutation.kind === 'advance-want' &&
           request.input.mutation.advanceRequestId === undefined &&
           v101.originalKey.key === request.input.mutation.objectId;
-        if (receiptOwnerKind !== null && !isLaterDesiredAdvanceSharingAdmissionKey) {
+        if (
+          receiptOwnerKind !== null &&
+          !isLaterDesiredAdvanceSharingAdmissionKey &&
+          !isApplySync
+        ) {
           const existingReceipt = lookupDecidingReceiptInTx(
             sqlite,
             receiptOwnerKind,
@@ -6627,7 +6631,16 @@ function flush(owner: OwnedDatabase): void {
           const changesAfter = isApplySync
             ? (sqlite.prepare('SELECT total_changes()').pluck().get() as number)
             : 1;
-          if (!isApplySync || changesAfter > changesBefore) {
+          const shouldRecord =
+            !isApplySync ||
+            (changesAfter > changesBefore &&
+              lookupDecidingReceiptInTx(
+                sqlite,
+                receiptOwnerKind,
+                v101.originalKey,
+                v101.inputDigest
+              ).status === 'absent');
+          if (shouldRecord) {
             recordDecidingReceiptInTx(sqlite, {
               ownerKind: receiptOwnerKind,
               originalKey: v101.originalKey,
