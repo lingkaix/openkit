@@ -1061,3 +1061,59 @@ async fn epoch_end_revokes_queued_publication() {
         queued_publication(true).await;
     }
 }
+
+#[tokio::test]
+async fn r2_05_settled_stop_waits_for_provider_cleanup() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("stop-cleanup");
+    let (_host, mut s, _calls) = gateway_session(&dir.0, false, true).await;
+    seed_stop(&s.shared_receipts, ID);
+    start_import(&mut s, true, false).await;
+    join(&mut s).await;
+    assert_eq!(s.control.provider_material_count(ID), 1);
+    let view = s.control.provider_secret_views(ID).pop().unwrap();
+    let observer = view.wipe_observer();
+    assert!(view.byte_len().unwrap() > 0);
+    let (_guard, pause) = points::arm_material_controlled_read();
+    let reader = std::thread::spawn(move || view.byte_len());
+    timeout(LIMIT, pause.wait_arrived()).await.unwrap();
+
+    // Keep the physical cleanup pending while the driver processes a tick.
+    send(&mut s, 3, vec![sandbox(ID, Absent), import(Run, true)]).await;
+    let initial = status(&mut s, ID);
+    assert!(observer.is_read_denied());
+    tokio::task::yield_now().await;
+    crate::drain_object_events(&mut s, None, None).unwrap();
+    s.handle_tick(None, None).unwrap();
+    let during = status(&mut s, ID);
+    assert!(!observer.is_wiped());
+    pause.release();
+    assert_eq!(
+        reader.join().unwrap(),
+        Err(crate::exec_core::SecretBufError::Zeroed)
+    );
+    assert_eq!(
+        initial["phase"], "releasing",
+        "Stop reported absence before cleanup"
+    );
+    assert_eq!(during["phase"], "releasing");
+    timeout(LIMIT, async {
+        loop {
+            let report = status(&mut s, ID);
+            if report["phase"] == "absent" {
+                assert!(
+                    observer.is_wiped(),
+                    "Stop reported absence before provider cleanup"
+                );
+                break;
+            }
+            tokio::task::yield_now().await;
+            crate::drain_object_events(&mut s, None, None).unwrap();
+            s.handle_tick(None, None).unwrap();
+        }
+    })
+    .await
+    .expect("settled Stop did not release after cleanup");
+}
