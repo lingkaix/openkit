@@ -24,6 +24,7 @@ import {
   arm,
   journal,
   observe,
+  watchDecision,
   within,
 } from './core-write-witness-journal.fixture.js';
 import { openCoreDb } from './db.js';
@@ -645,7 +646,7 @@ it('DA19 one writer exit is not proof that its replacement has ended', async () 
   }
 });
 
-it('DA20 the receipt owner prunes acknowledged SQL writes after the replay window', async () => {
+async function pruneAcknowledgedSqlWrite() {
   const { client, f, h } = await setup();
   const probe = await client.write(
     f.database,
@@ -682,7 +683,50 @@ it('DA20 the receipt owner prunes acknowledged SQL writes after the replay windo
     referenceTime: new Date().toISOString(),
   });
   expect(read()).toBeUndefined();
+  return { f, h };
+}
+
+it('DA20 the receipt owner prunes acknowledged SQL writes after the replay window', async () => {
+  await pruneAcknowledgedSqlWrite();
 });
+
+it('an older prune horizon does not hide an OPEN attempt or its later rollback', async () => {
+  const { f, h } = await pruneAcknowledgedSqlWrite();
+  const horizon = h.core.sqlite
+    .prepare('SELECT pruned_through_ms FROM receipt_prune_horizon WHERE prune_generation>0')
+    .pluck()
+    .get();
+  expect(horizon).toBeGreaterThan(0);
+  await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(Number(horizon)));
+  const id = 'after-pruning';
+  const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(id)));
+  const verify = watchDecision(f.database, 'core-journal');
+  const wire = f.observePosts();
+  const caller = new AbortController();
+  const pending = f.submit(id, caller.signal, 12000);
+  try {
+    const reached = await within(pause.reached);
+    expect(reached.decisionWord.state).toBe('OPEN');
+    expect(wire.posted(id)).toHaveLength(1);
+    expect
+      .soft(await wire.readback(id))
+      .toMatchObject({ kind: 'still-unknown', reason: 'attempt-running' });
+    caller.abort();
+    pause.release();
+    expect((await within(pending)).ok).toBe(false);
+    await verify(reached.commandId);
+    expect(f.object(id)).toBeNull();
+    expect(await wire.readback(id)).toMatchObject({
+      kind: 'proved-not-committed',
+      historyComplete: true,
+    });
+  } finally {
+    caller.abort();
+    pause.release();
+    pause.disarm();
+    await pending;
+  }
+}, 15000);
 
 it('DA21 Vault admission cannot invoke caller code after entry', async () => {
   const { client, h } = await setup();
