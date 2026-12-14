@@ -13,13 +13,17 @@ use crate::object_contract::{
     HostObjectWant::{self, Absent, Forget, Run},
     HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string,
 };
-use crate::object_executors::ObjectExecutorRuntime;
+use crate::SessionControlLoop;
+use crate::create_receipt_witness_tests::{
+    admit, completion, resident, start, start_stop, test_session, withdraw as cancel_attempt,
+};
+use crate::exec_ctx::Clock;
+use crate::host_control::{AttemptGrant, ControlEvent};
 use crate::receipt_store::ReceiptStore;
 use crate::session_test_peer::FixtureRoot;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
 
 const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
 const ORIGINAL: &str = EpochCoordinator::COLLECTION_FIXTURE_ID;
@@ -76,7 +80,7 @@ fn status(kernel: &mut HostKernel, at: u64, id: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn sandbox(id: &str, want: HostObjectWant) -> HostDesiredObject {
+pub(crate) fn sandbox(id: &str, want: HostObjectWant) -> HostDesiredObject {
     let first = id == ORIGINAL;
     HostDesiredObject {
         id: id.into(),
@@ -102,7 +106,7 @@ fn sandbox(id: &str, want: HostObjectWant) -> HostDesiredObject {
     }
 }
 
-fn transfer(id: &str, sandbox_id: &str) -> HostDesiredObject {
+pub(crate) fn transfer(id: &str, sandbox_id: &str) -> HostDesiredObject {
     HostDesiredObject {
         id: id.into(),
         kind: HostObjectKind::Transfer,
@@ -549,7 +553,7 @@ fn root(suffix: &str) -> FixtureRoot {
     root
 }
 
-fn runtime(root: &FixtureRoot, host: EpochCoordinator) -> ObjectExecutorRuntime {
+fn runtime(root: &FixtureRoot, host: &EpochCoordinator) -> SessionControlLoop {
     assert_eq!(host.physical_epoch(), EPOCH);
     let store = ReceiptStore::open(
         &root.0.join("receipts"),
@@ -562,14 +566,34 @@ fn runtime(root: &FixtureRoot, host: EpochCoordinator) -> ObjectExecutorRuntime 
         EPOCH,
     )
     .unwrap();
-    let staging = host.file_staging_root().to_owned();
-    ObjectExecutorRuntime::new(
-        host.image_executor_handle(),
-        Arc::new(Mutex::new(host)),
-        Arc::new(Mutex::new(store)),
-        EPOCH.into(),
-        staging,
-    )
+    test_session(host, store)
+}
+
+// Waiting for an external effect must also service the worker's owner messages.
+async fn peer_while_serving<T>(
+    session: &mut SessionControlLoop, peer: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::pin!(peer);
+    loop {
+        tokio::select! {
+            result = &mut peer => return result,
+            Some(msg) = session.owner_rx.recv() => {
+                let _ = session.handle_owner_msg(msg, None, None);
+            }
+            Some(exit) = session.attempt_done_rx.recv() => {
+                panic!("worker completed before peer contact: {:?}", exit.outcome)
+            }
+        }
+    }
+}
+
+fn expire(session: &mut SessionControlLoop, grant: &AttemptGrant, cancel: KernelAction) {
+    assert!(matches!(cancel, KernelAction::CancelAttempt { id, .. } if id == grant.key.object_id));
+    // The owner and kernel sample wall time separately. Inject T12/T22 after both
+    // deadlines, without changing the worker's real remaining I/O allowance.
+    let tick = session.clock.now() + Duration::from_millis(grant.budget.effective_budget_ms() + 1);
+    session.control.step(ControlEvent::Tick, tick);
+    assert!(grant.ctx.check().is_err(), "cancel did not reach {:?}", grant.key);
 }
 
 // One schedule point per side. Neither side supplies the verdict: the peer
@@ -711,7 +735,7 @@ async fn review_r3_a7_withdrawal_drops_partial_private_import_before_byte_two() 
 
     let root = root("partial");
     let (host, _) = EpochCoordinator::collection_fixture(&root.0);
-    let mut runtime = runtime(&root, host);
+    let mut runtime = runtime(&root, &host);
     let mut kernel = connected();
     let id = "8".repeat(64);
     let digest = format!("sha256:{:x}", Sha256::digest(b"xy"));
@@ -736,7 +760,7 @@ async fn review_r3_a7_withdrawal_drops_partial_private_import_before_byte_two() 
     let driver = tokio::spawn(connection);
     let mut launch = sync(&mut kernel, 0, vec![object(Run)]);
     let exec = dispatched(&launch, &id);
-    runtime.dispatch_action(launch.remove(0), Some("http://core:80"), Some(&sender));
+    let grant = start(&mut runtime, launch.remove(0), Some("http://core:80"), Some(&sender));
     let mut server = h2::server::handshake(server).await.unwrap();
     let (request, mut respond) = timeout(Duration::from_secs(2), server.accept())
         .await
@@ -782,17 +806,17 @@ async fn review_r3_a7_withdrawal_drops_partial_private_import_before_byte_two() 
     assert!(
         matches!(withdrawal.as_slice(), [KernelAction::CancelAttempt { id: key, .. }] if key == &id)
     );
-    runtime.dispatch_action(withdrawal.remove(0), None, None);
+    cancel_attempt(&mut runtime, &grant, withdrawal.remove(0));
 
     // The private stage belongs to the receiving future. Require its actual
     // join AND peer-visible stream closure while the connection stays up.
     let result = timeout(Duration::from_secs(2), async {
-        tokio::join!(runtime.recv(), poll_fn(|cx| body.poll_reset(cx)))
+        tokio::join!(completion(&mut runtime), poll_fn(|cx| body.poll_reset(cx)))
     })
     .await;
     if result.is_err() {
         let sent = body.send_data(Bytes::from_static(b"y"), true).is_ok();
-        let late = timeout(Duration::from_secs(2), runtime.recv()).await;
+        let late = timeout(Duration::from_secs(2), completion(&mut runtime)).await;
         panic!(
             "T13: import still live before byte two; second accepted={sent}, join after send={late:?}"
         );
@@ -803,7 +827,6 @@ async fn review_r3_a7_withdrawal_drops_partial_private_import_before_byte_two() 
         !driver.is_finished() && !peer.is_finished(),
         "cancelled the connection, not just the import"
     );
-    let event = event.unwrap();
     assert!(
         matches!(&event, KernelEvent::ExecutorFinished { id: key, attempt, .. } if key == &id && *attempt == exec)
     );
@@ -827,7 +850,7 @@ async fn review_r3_a8_cancel_after_image_load_is_not_a_proved_clean_failure() {
     let digest = oci_manifest_digest(&bytes).unwrap();
     let archive = root.0.join("image.tar");
     std::fs::write(&archive, bytes).unwrap();
-    host.image_executor_handle()
+    host.worker_env()
         .image_store
         .admit_oci_file(
             &digest,
@@ -857,7 +880,7 @@ sys.exit(1)
     .unwrap();
     std::fs::set_permissions(&backend, std::fs::Permissions::from_mode(0o700)).unwrap();
     host.fixture_image_probe(backend);
-    let mut runtime = runtime(&root, host);
+    let mut runtime = runtime(&root, &host);
     let mut kernel = connected();
     let image = HostDesiredObject {
         id: "acquire".into(),
@@ -867,7 +890,7 @@ sys.exit(1)
     };
     let mut launch = sync(&mut kernel, 0, vec![image]);
     let attempt = dispatched(&launch, "acquire");
-    runtime.dispatch_action(launch.remove(0), None, None);
+    let grant = start(&mut runtime, launch.remove(0), None, None);
     let (mut load, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
         .await
         .expect("backend did not enter image load")
@@ -877,11 +900,10 @@ sys.exit(1)
     assert!(
         matches!(actions.as_slice(), [KernelAction::CancelAttempt { id, .. }] if id == "acquire")
     );
-    runtime.dispatch_action(actions.remove(0), None, None);
+    expire(&mut runtime, &grant, actions.remove(0));
     load.write_all(b"x").await.unwrap();
-    let joined = tokio::time::timeout(Duration::from_secs(3), runtime.recv())
+    let joined = tokio::time::timeout(Duration::from_secs(3), completion(&mut runtime))
         .await
-        .unwrap()
         .unwrap();
     assert!(
         matches!(&joined, KernelEvent::ExecutorFinished { id, attempt: got, .. } if id == "acquire" && *got == attempt)
@@ -898,20 +920,19 @@ sys.exit(1)
 async fn t12_pre_contact_transfer_join_with_run_wanted_is_failed_not_absent() {
     let root = root("transfer");
     let (host, _) = EpochCoordinator::collection_fixture(&root.0);
-    let mut runtime = runtime(&root, host);
+    let mut runtime = runtime(&root, &host);
     let mut kernel = connected();
     let mut launch = sync(&mut kernel, 0, vec![transfer("xf", ORIGINAL)]);
     let attempt = dispatched(&launch, "xf");
     // No yield on this thread between spawn and T12. The real executor sees
     // cancellation before first contact; its own completion drives the reducer.
-    runtime.dispatch_action(launch.remove(0), None, None);
+    let grant = start(&mut runtime, launch.remove(0), None, None);
     review_until(&mut kernel, 0, 300_000);
     let mut deadline = work(&mut kernel, KernelEvent::Tick, 300_000);
     assert!(matches!(deadline.as_slice(), [KernelAction::CancelAttempt {id, ..}] if id == "xf"));
-    runtime.dispatch_action(deadline.remove(0), None, None);
-    let join = tokio::time::timeout(Duration::from_secs(2), runtime.recv())
+    expire(&mut runtime, &grant, deadline.remove(0));
+    let join = tokio::time::timeout(Duration::from_secs(2), completion(&mut runtime))
         .await
-        .unwrap()
         .unwrap();
     assert!(
         matches!(&join, KernelEvent::ExecutorFinished {id, attempt: got, ..} if id == "xf" && *got == attempt)
@@ -939,33 +960,34 @@ async fn as14_cancel_reaches_the_running_stop_retry_loop() {
     // Native deletion finished, but the receipt was not settled. A retry must
     // re-prove absence. Interrupt just that observation, not the Epoch.
     let native = EpochCoordinator::COLLECTION_FIXTURE_NAME;
+    let native_id = host.fixture_native_id(ORIGINAL);
     let deleted = host.stop_incarnation(ORIGINAL, EPOCH, native).unwrap();
     assert_eq!(deleted.state, "deleted");
     let socket = root.0.join("d.sock");
     std::fs::remove_file(&socket).unwrap();
     let unavailable = UnixListener::bind(socket).unwrap();
-    let mut runtime = runtime(&root, host);
+    let mut runtime = runtime(&root, &host);
+    resident(&mut runtime, native_id);
     let mut kernel = running();
     let mut actions = sync(&mut kernel, 2, vec![sandbox(ORIGINAL, Absent)]);
     let stop = stop_attempt(&actions, 120_002);
-    runtime.dispatch_action(actions.remove(0), None, None);
+    let grant = start_stop(&mut runtime, actions.remove(0));
     // Repeated contact shows the live Stop retrying. Closing the connection
     // without a response leaves it pending, never a positive absence proof.
     for _ in 0..2 {
-        let (stream, _) = timeout(Duration::from_secs(5), unavailable.accept())
+        let (stream, _) = timeout(Duration::from_secs(5), peer_while_serving(&mut runtime, unavailable.accept()))
             .await
             .unwrap()
             .unwrap();
         drop(stream);
     }
     drop(unavailable);
-    assert!(runtime.try_recv().is_none());
+    assert!(runtime.attempt_done_rx.try_recv().is_err());
     // Inject the T22 command independently of the reducer's escalation bug.
-    runtime.dispatch_action(cancel(), None, None);
-    let completion = timeout(Duration::from_secs(2), runtime.recv())
+    expire(&mut runtime, &grant, cancel());
+    let completion = timeout(Duration::from_secs(2), completion(&mut runtime))
         .await
-        .expect("AS14: cancelled Stop did not join within 2 s of provider refusal")
-        .expect("executor event channel closed");
+        .expect("AS14: cancelled Stop did not join within 2 s of provider refusal");
     assert!(
         matches!(&completion, KernelEvent::ExecutorFinished {
         id, attempt, outcome: ExecutorOutcome::Unknown { .. }

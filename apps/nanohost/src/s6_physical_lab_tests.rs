@@ -34,7 +34,7 @@ use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use super::{S6Root, SECOND_SBXI, VECTOR_NH_NAME, VECTOR_SBXI, create_command_for, v1_address_for};
 use crate::epoch_coordinator::EpochCoordinator;
-use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
+use crate::host_kernel::ExecutorOutcome;
 use crate::openshell_client::{
     LifecycleEffectKind, LifecycleEffectRequest, NanoHostOpenShellClient,
 };
@@ -1418,7 +1418,8 @@ fn handle_proxy_conn(
 // arrives. A fresh kernel would truthfully report no local start; drive
 // the production Stop executor against the actual owner and its receipts.
 struct LabStop {
-    runtime: crate::object_executors::ObjectExecutorRuntime,
+    host: EpochCoordinator,
+    receipts: crate::receipt_store::SharedReceiptStore,
     object: Value,
     _root: S6Root,
 }
@@ -1427,44 +1428,62 @@ impl LabStop {
     fn new(label: &str, coordinator: EpochCoordinator, create: Value) -> Self {
         let root = S6Root::new(label);
         let object = super::absent(super::standing(create, coordinator.physical_epoch()));
-        let runtime = crate::create_receipt_witness_tests::executors(
+        let runtime = crate::create_receipt_witness_tests::open_session(
             &root.0,
             &root.0.join("receipts"),
-            coordinator,
+            &coordinator,
         );
         Self {
-            runtime,
+            host: coordinator,
+            receipts: runtime.shared_receipts,
             object,
             _root: root,
         }
     }
 
     async fn stop(&mut self, seconds: u64) -> ExecutorOutcome {
-        self.runtime.dispatch_action(
-            KernelAction::StopObject {
-                id: self.object["id"].as_str().unwrap().to_owned(),
-                kind: crate::object_contract::HostObjectKind::Sandbox,
-                spec: self.object["spec"].clone(),
-                attempt: 1,
-                deadline_ms: 120_000,
-            },
-            None,
-            None,
+        let mut session = crate::create_receipt_witness_tests::session_with_store(
+            &self.host, self.receipts.clone(),
         );
-        let event = tokio::time::timeout(Duration::from_secs(seconds), self.runtime.recv())
-            .await
-            .expect("physical Stop deadline")
-            .unwrap();
-        let KernelEvent::ExecutorFinished {
-            id,
-            attempt: 1,
-            outcome,
-        } = event
-        else {
-            panic!("unexpected physical event {event:?}");
+        // The stock Create may still be pending. Publish its exact physical identity for
+        // recovery without claiming a Running bridge or using the provider name as an id.
+        use crate::exec_ctx::Clock;
+        use crate::host_control::{
+            AttemptResidue, AttemptReturns, PublicationProposal, SandboxFacts, SandboxStorageTuple,
         };
-        assert_eq!(id, self.object["id"]);
-        outcome
+        use crate::object_contract::{HostDesiredObject, HostObjectKind, HostObjectWant};
+        let spec = crate::object_contract::parse_sandbox_spec(&self.object["spec"]).unwrap();
+        let (create, _) = crate::create_receipt_witness_tests::admit(&mut session, HostDesiredObject {
+            id: self.object["id"].as_str().unwrap().into(), kind: HostObjectKind::Sandbox,
+            want: HostObjectWant::Run, spec: self.object["spec"].clone(),
+        });
+        let native = self.host.fixture_native_id(&spec.incarnation_id);
+        let facts = SandboxFacts {
+            incarnation_id: spec.incarnation_id, sandbox_id: spec.sandbox_id.clone(),
+            sandbox_binding_ref: spec.sandbox_binding_ref,
+            sandbox_integration_binding_ref: spec.sandbox_integration_binding_ref,
+            origin_physical_epoch: spec.origin_physical_epoch, native_id: Some(native.clone()),
+            storage: SandboxStorageTuple {
+                storage_ref: spec.storage.storage_ref, scope_digest: spec.storage.scope_digest,
+                attachment_generation: spec.storage.attachment_generation,
+                layout_digest: spec.storage.layout_digest,
+            },
+            credential_view: None, bridge_open: false, static_provider_names: Vec::new(),
+            standing_services: Vec::new(), cleanup_facts: None,
+        };
+        session.control.publish(create.key.clone(), PublicationProposal::NewSandboxFacts {
+            sandbox_id: spec.sandbox_id.clone(), facts, carrier: None,
+        }, session.clock.now());
+        assert_eq!(session.control.sandbox_facts(&spec.sandbox_id).unwrap().native_id, Some(native));
+        session.control.exited(
+            create.key, ExecutorOutcome::Unknown {
+                what: "historical Create".into(), inspection: "required".into(), detail: None,
+            }, AttemptReturns::default(), AttemptResidue::Present, None, session.clock.now(),
+        );
+        tokio::time::timeout(
+            Duration::from_secs(seconds),
+            crate::create_receipt_witness_tests::historical_stop(&mut session, &self.object),
+        ).await.expect("physical Stop deadline")
     }
 }
 

@@ -325,18 +325,23 @@ mod tests {
             let (coordinator, _) =
                 crate::epoch_coordinator::EpochCoordinator::admitted_collection_fixture(&root)
                     .await;
-            crate::create_receipt_witness_tests::executors(
+            let mut session = crate::create_receipt_witness_tests::open_session(
                 &root,
                 &root.join("receipts"),
-                coordinator,
-            )
+                &coordinator,
+            );
+            crate::create_receipt_witness_tests::resident(
+                &mut session, coordinator.fixture_native_id(crate::epoch_coordinator::EpochCoordinator::COLLECTION_FIXTURE_ID),
+            );
+            session
         });
         async fn inspect(
-            owner: &mut crate::object_executors::ObjectExecutorRuntime,
+            owner: &mut crate::SessionControlLoop,
             id: String,
         ) -> serde_json::Value {
             use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
-            owner.dispatch_action(
+            crate::create_receipt_witness_tests::start(
+                owner,
                 KernelAction::StartObject {
                     id: id.clone(),
                     kind: crate::object_contract::HostObjectKind::Storage,
@@ -349,7 +354,7 @@ mod tests {
                 None,
                 None,
             );
-            let event = owner.recv().await.unwrap();
+            let event = crate::create_receipt_witness_tests::completion(owner).await;
             let KernelEvent::ExecutorFinished {
                 id: observed,
                 attempt: 1,

@@ -13,6 +13,18 @@ pub(super) fn single_worker(f: impl std::future::Future<Output = ()>) {
         .block_on(f)
 }
 
+// The physical deletion fixture uses block_in_place. Keep its Tokio worker pool
+// independent of the single FIFO lane used to delay subsequent blocking jobs.
+pub(super) fn stop_worker(f: impl std::future::Future<Output = ()>) {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
 // A FIFO barrier in the blocking pool. No elapsed-time guess decides whether
 // the worker was occupied. Dropping the sender also releases it on panic.
 pub(super) struct Pause {
@@ -82,15 +94,15 @@ async fn queued_purge(fence: bool) {
     assert_eq!(volumes.inspect("storage-one", 1)["state"], "available");
     let file = tree.join("kept");
     fs::write(&file, b"original").unwrap();
-    let mut runtime = runtime(&root, host);
+    let mut runtime = runtime(&root, &host);
     let mut kernel = connected();
     let mut object = storage("purge", "storage-one");
     let mut launch = sync(&mut kernel, 0, vec![object.clone()]);
     let exec = dispatched(&launch, &object.id);
     let pause = Pause::held().await;
-    runtime.dispatch_action(launch.remove(0), None, None);
+    let grant = start(&mut runtime, launch.remove(0), None, None);
     tokio::task::yield_now().await;
-    assert!(runtime.try_recv().is_none());
+    assert!(runtime.attempt_done_rx.try_recv().is_err());
     if fence {
         requester
             .send(Some(crate::epoch_coordinator::EpochFault::MemberExited(
@@ -101,11 +113,14 @@ async fn queued_purge(fence: bool) {
             .await
             .unwrap();
         assert!(failure.is_failed());
+        runtime.control.step(ControlEvent::InvalidateEpoch {
+            reason: "Epoch member exited".into(),
+        }, runtime.clock.now());
     } else {
         object.want = Absent;
         let mut cancel = sync(&mut kernel, 1, vec![object.clone()]);
         assert!(matches!(&cancel[..],[KernelAction::CancelAttempt{id,..}] if id==&object.id));
-        runtime.dispatch_action(cancel.remove(0), None, None);
+        cancel_attempt(&mut runtime, &grant, cancel.remove(0));
     }
     assert_eq!(fs::read(&file).unwrap(), b"original");
     pause.resume().await;
@@ -187,14 +202,14 @@ fn r5_purge_cannot_rename_during_inspect() {
 }
 
 async fn input_reply(
-    runtime: &mut ObjectExecutorRuntime,
+    runtime: &mut SessionControlLoop,
     action: KernelAction,
     route: &str,
-) -> h2::server::SendResponse<bytes::Bytes> {
+) -> (h2::server::SendResponse<bytes::Bytes>, AttemptGrant) {
     let (client, server) = tokio::io::duplex(8192);
     let (sender, connection) = h2::client::handshake(client).await.unwrap();
     tokio::spawn(connection);
-    runtime.dispatch_action(action, Some("http://core:80"), Some(&sender));
+    let grant = start(runtime, action, Some("http://core:80"), Some(&sender));
     let mut server = h2::server::handshake(server).await.unwrap();
     let (request, respond) = timeout(Duration::from_secs(3), server.accept())
         .await
@@ -212,7 +227,7 @@ async fn input_reply(
     while let Some(chunk) = request.data().await {
         chunk.unwrap();
     }
-    respond
+    (respond, grant)
 }
 
 #[tokio::test]
@@ -223,7 +238,7 @@ async fn r5_build_local_failure_has_no_residue() {
         &root.0,
         EpochCoordinator::COLLECTION_FIXTURE_NAME,
     );
-    let mut runtime = runtime(&root, host);
+    let mut runtime = runtime(&root, &host);
     let id = "b".repeat(64);
     let dir = root.0.join("epoch/acquisitions");
     fs::create_dir_all(&dir).unwrap();
@@ -245,7 +260,7 @@ async fn r5_build_local_failure_has_no_residue() {
     let mut kernel = connected();
     let mut actions = sync(&mut kernel, 0, vec![obj]);
     let exec = dispatched(&actions, &id);
-    let mut respond = input_reply(&mut runtime, actions.remove(0), "build-input").await;
+    let (mut respond, _) = input_reply(&mut runtime, actions.remove(0), "build-input").await;
     let headers = http::Response::builder()
         .header("content-type", "application/octet-stream")
         .header("x-openkit-object-id", &id)
@@ -293,8 +308,9 @@ async fn collect_reference(withdraw: bool) -> bool {
     )
     .join("git");
     let published = git.join("refs/openkit/protection");
-    let mut runtime = runtime(&root, host);
+    let mut runtime = runtime(&root, &host);
     let mut kernel = connected();
+    resident(&mut runtime, host.fixture_native_id(ORIGINAL));
     let id = "ac".repeat(32);
     let mut object = HostDesiredObject {
         id: id.clone(),
@@ -309,7 +325,7 @@ async fn collect_reference(withdraw: bool) -> bool {
     };
     let mut actions = sync(&mut kernel, 0, vec![object.clone()]);
     dispatched(&actions, &id);
-    let mut respond = input_reply(&mut runtime, actions.remove(0), "collect-checks").await;
+    let (mut respond, grant) = input_reply(&mut runtime, actions.remove(0), "collect-checks").await;
     let headers = http::Response::builder()
         .header("x-openkit-object-id", &id)
         .body(())
@@ -323,8 +339,8 @@ async fn collect_reference(withdraw: bool) -> bool {
     if withdraw {
         timeout(Duration::from_secs(3), async {
             while !git.join("HEAD").is_file() {
-                if let Some(e) = runtime.try_recv() {
-                    panic!("ended before Git init: {e:?}");
+                if let Ok(e) = runtime.attempt_done_rx.try_recv() {
+                    panic!("ended before Git init: {:?}", e.outcome);
                 }
                 sleep(Duration::from_millis(1)).await;
             }
@@ -335,11 +351,10 @@ async fn collect_reference(withdraw: bool) -> bool {
         object.want = Absent;
         let mut actions = sync(&mut kernel, 1, vec![object]);
         assert!(matches!(&actions[..],[KernelAction::CancelAttempt{id:target,..}] if target==&id));
-        runtime.dispatch_action(actions.remove(0), None, None);
+        cancel_attempt(&mut runtime, &grant, actions.remove(0));
     }
-    let event = timeout(Duration::from_secs(10), runtime.recv())
+    let event = timeout(Duration::from_secs(10), completion(&mut runtime))
         .await
-        .unwrap()
         .unwrap();
     assert!(
         matches!(&event,KernelEvent::ExecutorFinished{id:target,..} if target==&id),
@@ -402,7 +417,7 @@ fn r5_docker_inspect_must_reap_before_join_grace() {
     single_worker(async {
         let root = root("r5-docker-run");
         let (host, _) = EpochCoordinator::collection_fixture(&root.0);
-        let mut runtime = runtime(&root, host);
+        let mut runtime = runtime(&root, &host);
         let mut kernel = connected();
         let mut object = HostDesiredObject {
             id: "inspect-cancel".into(),
@@ -412,7 +427,7 @@ fn r5_docker_inspect_must_reap_before_join_grace() {
         };
         let mut launch = sync(&mut kernel, 0, vec![object.clone()]);
         dispatched(&launch, &object.id);
-        runtime.dispatch_action(launch.remove(0), None, None);
+        let grant = start(&mut runtime, launch.remove(0), None, None);
         let writer = || {
             fs::OpenOptions::new()
                 .write(true)
@@ -424,8 +439,8 @@ fn r5_docker_inspect_must_reap_before_join_grace() {
                 if let Ok(file) = writer() {
                     break file;
                 }
-                if let Some(event) = runtime.try_recv() {
-                    panic!("Docker never reached its private config: {event:?}");
+                if let Ok(event) = runtime.attempt_done_rx.try_recv() {
+                    panic!("Docker never reached its private config: {:?}", event.outcome);
                 }
                 sleep(Duration::from_millis(5)).await;
             }
@@ -451,14 +466,14 @@ fn r5_docker_inspect_must_reap_before_join_grace() {
         object.want = Absent;
         let mut actions = sync(&mut kernel, 1, vec![object]);
         assert!(matches!(&actions[..], [KernelAction::CancelAttempt { .. }]));
-        runtime.dispatch_action(actions.remove(0), None, None);
-        let joined_in_time = timeout(JOIN_WINDOW, runtime.recv()).await;
+        cancel_attempt(&mut runtime, &grant, actions.remove(0));
+        let joined_in_time = timeout(JOIN_WINDOW, completion(&mut runtime)).await;
         let reader_alive = writer().is_ok();
         let reaped = !children().contains(&started[0]);
         drop(held);
         let timely = joined_in_time.is_ok();
         let event = match joined_in_time {
-            Ok(e) => e.unwrap(),
+            Ok(e) => e,
             Err(_) => joined(&mut runtime).await,
         };
         assert_eq!(

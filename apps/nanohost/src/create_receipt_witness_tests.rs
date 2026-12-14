@@ -280,6 +280,17 @@ fn policy_refused_storage(storage_ref: &str, generation: u64) -> Value {
     })
 }
 
+/// Pass policy and admission, then refuse a mismatched layout before storage mutation.
+fn layout_refused_storage(storage_ref: &str) -> Value {
+    json!({
+        "storageRef": storage_ref,
+        "scopeDigest": format!("sha256:{}", "b".repeat(64)),
+        "attachmentGeneration": 1,
+        "layoutDigest": format!("sha256:{}", "d".repeat(64)),
+        "targets": [{"target": "/workspace", "volumeRef": format!("{storage_ref}-volume")}],
+    })
+}
+
 /// Valid secret-free `credentialBindings` intent that passes `parse_bindings` before
 /// `prepare_storage` and then fails `prepare_credentials` in the unprivileged fixture.
 fn valid_credential_bindings() -> Value {
@@ -1157,10 +1168,10 @@ fn lost_create_desired_response_reconnects_before_any_effect() {
     });
 }
 
-/// W5 and closure item 4: every definite Create failure at a Rust producer site settles
-/// `effect_failed` with the `storageEvidence` that physical Volume inspection supports,
-/// and the Epoch stays up. Design Section 1 row 18 fixes `not_touched` for a pure
-/// pre-`prepare_storage` policy refusal; row 19 rules (a) to (d) decide every
+/// W5 and closure item 4: an admitted definite Create failure settles with the
+/// storage evidence that physical Volume inspection supports. The Epoch stays up.
+/// D6/B10: a pre-admission policy refusal reports not_touched without a receipt.
+/// Design Section 1 row 19 rules (a) to (d) decide every
 /// `prepare_storage` refusal and `CreateCleanupProved` by inspection. A lookup error other
 /// than ENOENT (EACCES here, for the whole "every other error" class) never reads as
 /// `missing` and keeps all bytes, while a genuinely absent G=1 association through the
@@ -1216,16 +1227,9 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                             command(&create_input(1, policy_refused_storage("storage-fresh", 1)))
                         }
                         // A pre-mutation `prepare_storage` refusal (layout digest) for an absent G=1.
-                        "absent-control" => command(&create_input(
-                            1,
-                            json!({
-                                "storageRef": "storage-fresh",
-                                "scopeDigest": format!("sha256:{}", "b".repeat(64)),
-                                "attachmentGeneration": 1,
-                                "layoutDigest": format!("sha256:{}", "d".repeat(64)),
-                                "targets": [{"target": "/workspace", "volumeRef": "storage-fresh-volume"}],
-                            }),
-                        )),
+                        "absent-control" => {
+                            command(&create_input(1, layout_refused_storage("storage-fresh")))
+                        }
                         // Valid first attachments whose purge-marker or association lookups fail or find an incomplete association.
                         "lookup-error" | "missing-metadata-in-association" => {
                             command(&create_input(
@@ -1429,10 +1433,18 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                         expected_creates,
                         "{case}: provider Create count"
                     );
-                    assert!(
-                        receipts.join(format!("{q}.json")).is_file(),
-                        "{case}: settled receipt retained until ACK"
-                    );
+                    let record = receipts.join(format!("{q}.json"));
+                    if case == "policy-refusal-fresh" {
+                        // D6 / Delta 1 D10: admission never committed, so there is no key to settle.
+                        let failed = seen.iter().find_map(|s| settled(s, INCARNATION)).unwrap();
+                        assert_eq!(failed["phase"], "failed");
+                        assert_eq!(failed["residue"], "none");
+                        assert_eq!(failed["detail"]["createRequestId"], q);
+                        assert!(!record.try_exists().unwrap(), "gate refusal wrote a receipt");
+                        assert!(!receipts.join(format!(".{q}.tmp")).try_exists().unwrap());
+                    } else {
+                        assert!(record.is_file(), "{case}: settled receipt retained until ACK");
+                    }
                     let store = test_store(&volumes);
                     match case {
                         "policy-refusal-fresh" | "absent-control" => {
@@ -1790,78 +1802,220 @@ fn assert_epoch_fenced(waited: &Waited, run: &Path) {
     assert!(run.join("fence-started").is_file());
 }
 
-// The kernel does not ask for another Stop after a definite residue-free
-// rejection. Drive the public executor action boundary for historical re-proof
-// and replay. Unlike a fabricated receipt, this runs both owners on real files.
+// A residue-free rejection leaves no automatic Stop. For historical re-proof and replay,
+// drive a fresh control owner over the same real receipts, not a fabricated settlement.
+use crate::SessionControlLoop;
+use crate::attempt_runtime::AttemptExitNotice;
+use crate::exec_ctx::{Clock, SystemClock};
+use crate::host_control::{
+    AttemptGrant, AttemptLoans, AttemptOp, AttemptResidue, AttemptReturns, ControlAction,
+    ControlEvent, SandboxFacts, SandboxStorageTuple,
+};
 use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
-use crate::object_contract::HostObjectKind;
-use crate::object_executors::ObjectExecutorRuntime;
+use crate::object_contract::{
+    FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
+};
+use crate::receipt_store::{ReceiptStore, SharedReceiptStore};
+use crate::sandbox_worker::OwnerControlBridge;
 
-pub(crate) fn executors(
-    root: &Path,
-    receipts: &Path,
-    coordinator: EpochCoordinator,
-) -> ObjectExecutorRuntime {
-    let inputs = crate::tests::loopback_session_inputs(root, "http://127.0.0.1:1");
-    let epoch = coordinator.physical_epoch().to_owned();
-    let store = crate::receipt_store::ReceiptStore::open(
-        receipts,
-        &root.join("unused-receipt-volume-root"),
-        &inputs.rebuild_marker,
-        &inputs.selection_context,
-        &epoch,
-    )
-    .unwrap();
-    let staging = coordinator.file_staging_root().to_owned();
-    ObjectExecutorRuntime::new(
-        coordinator.image_executor_handle(),
-        Arc::new(tokio::sync::Mutex::new(coordinator)),
-        Arc::new(tokio::sync::Mutex::new(store)),
-        epoch,
-        staging,
-    )
+pub(crate) fn test_session(host: &EpochCoordinator, store: ReceiptStore) -> SessionControlLoop {
+    let receipts = SharedReceiptStore::new(store);
+    session_with_store(host, receipts)
 }
 
-async fn execute(
-    runtime: &mut ObjectExecutorRuntime,
-    object: &Value,
-    stop: bool,
-) -> ExecutorOutcome {
-    let id = object["id"].as_str().unwrap().to_owned();
-    let spec = object["spec"].clone();
-    let kind = HostObjectKind::Sandbox;
-    let action = if stop {
-        KernelAction::StopObject {
-            id: id.clone(),
-            kind,
-            spec,
-            attempt: 1,
-            deadline_ms: 120_000,
-        }
+pub(crate) fn session_with_store(host: &EpochCoordinator, receipts: SharedReceiptStore) -> SessionControlLoop {
+    let (bridge, rx) = OwnerControlBridge::channel();
+    let deps = host.sandbox_worker_deps(receipts.clone(), bridge.clone());
+    let mut session = SessionControlLoop::new(
+        2, bridge, rx, deps, host.worker_env(), receipts, Arc::new(SystemClock::new()),
+    );
+    session.control.step(ControlEvent::SessionConnected {
+        physical_epoch: host.physical_epoch().to_owned(),
+        connection_generation: 1,
+        receipt_store_id: session.shared_receipts.instance_id().unwrap(),
+    }, session.clock.now());
+    session.control.step(ControlEvent::ReadinessUpdated { ready: true }, session.clock.now());
+    session
+}
+
+pub(crate) fn open_session(
+    root: &Path, receipts: &Path, host: &EpochCoordinator,
+) -> SessionControlLoop {
+    let inputs = crate::tests::loopback_session_inputs(root, "http://127.0.0.1:1");
+    let store = ReceiptStore::open(
+        receipts, &root.join("unused-receipt-volume-root"), &inputs.rebuild_marker,
+        &inputs.selection_context, host.physical_epoch(),
+    ).unwrap();
+    test_session(host, store)
+}
+
+// Use the production scheduler to mint identities. The reducer witnesses also run a
+// separate HostKernel with their own review times; no worker receives a forged key.
+pub(crate) fn desired(
+    session: &mut SessionControlLoop, object: HostDesiredObject, now: std::time::Instant,
+) -> Vec<ControlAction> {
+    let revision = session.control.snapshot_inventory(session.clock.now_ms()).unwrap().applied_revision + 1;
+    let desired = HostDesiredSet {
+        schema_version: 1,
+        session: HostSessionRef {
+            physical_epoch: session.worker_env.physical_epoch.clone(), connection_generation: 1,
+        },
+        revision,
+        objects: vec![object],
+    };
+    let canonical_bytes = crate::object_contract::canonical_json_string(&json!(desired));
+    session.control.step(ControlEvent::DesiredReceived {
+        desired, canonical_bytes, core_remaining_ms: BTreeMap::new(),
+    }, now)
+}
+
+pub(crate) fn admit(
+    session: &mut SessionControlLoop, object: HostDesiredObject,
+) -> (AttemptGrant, AttemptLoans) {
+    let id = object.id.clone();
+    let now = session.clock.now();
+    let actions = desired(session, object, now);
+    actions.into_iter().find_map(|a| match a {
+        ControlAction::SpawnAttempt { grant, loans } if grant.key.object_id == id => Some((grant, loans)),
+        _ => None,
+    }).unwrap_or_else(|| panic!("no admission for {id}"))
+}
+
+pub(crate) fn collection_facts(native_id: String) -> SandboxFacts {
+    SandboxFacts {
+        incarnation_id: INCARNATION.into(), sandbox_id: SANDBOX.into(),
+        sandbox_binding_ref: format!("binding-{SANDBOX}"),
+        sandbox_integration_binding_ref: INCARNATION.into(),
+        origin_physical_epoch: EPOCH.into(), native_id: Some(native_id),
+        storage: SandboxStorageTuple {
+            storage_ref: "storage-one".into(), attachment_generation: 1,
+            scope_digest: format!("sha256:{}", "b".repeat(64)),
+            layout_digest: stored_layout().layout_digest(),
+        },
+        credential_view: None, bridge_open: false, static_provider_names: Vec::new(),
+        standing_services: Vec::new(), cleanup_facts: None,
+    }
+}
+
+// Publish only the fixture's already admitted writer, never a production Create result.
+pub(crate) fn resident(session: &mut SessionControlLoop, native_id: String) {
+    let (grant, _) = admit(session, crate::release_recut_tests::sandbox(INCARNATION, HostObjectWant::Run));
+    session.control.step(ControlEvent::AttemptRunning {
+        key: grant.key, facts: json!({"state":"created"}),
+        sandbox_facts: Some(collection_facts(native_id)), carrier: None,
+    }, session.clock.now());
+    assert!(session.control.has_live_sandbox_named(LOCATOR));
+}
+
+pub(crate) fn start(
+    session: &mut SessionControlLoop, action: KernelAction, authority: Option<&str>,
+    sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
+) -> AttemptGrant {
+    let KernelAction::StartObject { id, kind, spec, attempt, .. } = action else {
+        panic!("expected a start");
+    };
+    let (grant, loans) = admit(session, HostDesiredObject { id, kind, spec, want: HostObjectWant::Run });
+    assert_eq!(session.control.kernel_exec_id_for(&grant.key), Some(attempt));
+    let spawn = ControlAction::SpawnAttempt { grant: grant.clone(), loans };
+    assert!(session.apply_control_actions(vec![spawn], authority, sender).is_ok());
+    grant
+}
+
+// Standalone Stop witnesses start after an earlier physical Create. Recover through T17,
+// retaining the original release deadline even when the reducer has already spent part of it.
+pub(crate) fn start_stop(session: &mut SessionControlLoop, action: KernelAction) -> AttemptGrant {
+    let KernelAction::StopObject { id, kind, spec, attempt, deadline_ms } = action else {
+        panic!("expected a Stop");
+    };
+    let mut object = HostDesiredObject { id: id.clone(), kind, spec, want: HostObjectWant::Run };
+    let status = session.control.snapshot_inventory(session.clock.now_ms()).unwrap();
+    if !status.objects.iter().any(|s| json!(s)["id"] == id) {
+        let (create, _) = admit(session, object.clone());
+        session.control.exited(
+            create.key,
+            ExecutorOutcome::Failed { cause: "prior create".into(), residue: FailureResidue::Present, detail: None },
+            AttemptReturns::default(), AttemptResidue::Present, None, session.clock.now(),
+        );
+    }
+    object.want = HostObjectWant::Absent;
+    let spent = Duration::from_millis(120_000u64.saturating_sub(deadline_ms));
+    let now = session.clock.now() - spent;
+    let actions = desired(session, object, now);
+    let (grant, loans) = actions.into_iter().find_map(|action| match action {
+        ControlAction::SpawnAttempt { grant, loans } if grant.key.object_id == id => Some((grant, loans)),
+        _ => None,
+    }).unwrap_or_else(|| panic!("no Stop grant for {id}: {:?}", status.objects));
+    assert_eq!(grant.op, AttemptOp::StopObject);
+    assert_eq!(session.control.kernel_exec_id_for(&grant.key), Some(attempt));
+    let spawn = ControlAction::SpawnAttempt { grant: grant.clone(), loans };
+    assert!(session.apply_control_actions(vec![spawn], None, None).is_ok());
+    grant
+}
+
+pub(crate) fn withdraw(session: &mut SessionControlLoop, grant: &AttemptGrant, action: KernelAction) {
+    assert!(matches!(action, KernelAction::CancelAttempt { ref id, kind } if id == &grant.key.object_id && kind == grant.kind));
+    if grant.op == AttemptOp::StopObject {
+        session.control.step(ControlEvent::Tick, grant.deadline_at);
     } else {
-        KernelAction::StartObject {
-            id: id.clone(),
-            kind,
-            spec,
-            attempt: 1,
-            deadline_ms: 300_000,
+        let now = session.clock.now();
+        desired(session, HostDesiredObject {
+            id: grant.key.object_id.clone(), kind: grant.kind, want: HostObjectWant::Absent, spec: grant.spec.clone(),
+        }, now);
+    }
+    assert!(grant.ctx.check().is_err(), "cancellation missed the active attempt");
+}
+
+// Drive owner replies while awaiting real worker exit. Observe the worker outcome even
+// when the Epoch fence suppresses its submission to Core.
+pub(crate) async fn next_exit(session: &mut SessionControlLoop) -> AttemptExitNotice {
+    loop {
+        tokio::select! {
+            biased;
+            Some(msg) = session.owner_rx.recv() => {
+                let _ = session.handle_owner_msg(msg, None, None);
+            }
+            exit = session.attempt_done_rx.recv() => return exit.expect("attempt exit channel closed"),
         }
+    }
+}
+
+// Feed the independent reducer only a completion that matches a real owner grant.
+pub(crate) async fn completion(session: &mut SessionControlLoop) -> KernelEvent {
+    let exit = next_exit(session).await;
+    let attempt = session.control.kernel_exec_id_for(&exit.key).expect("stale worker exit");
+    let event = KernelEvent::ExecutorFinished {
+        id: exit.key.object_id.clone(), attempt, outcome: exit.outcome.clone(),
     };
-    runtime.dispatch_action(action, None, None);
-    let event = tokio::time::timeout(Duration::from_secs(20), runtime.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let KernelEvent::ExecutorFinished {
-        id: returned,
-        attempt: 1,
-        outcome,
-    } = event
-    else {
-        panic!("unexpected executor event {event:?}");
-    };
-    assert_eq!(returned, id);
+    let _ = session.handle_attempt_exit(exit, None, None);
+    event
+}
+
+pub(crate) async fn historical_stop(session: &mut SessionControlLoop, object: &Value) -> ExecutorOutcome {
+    let id = object["id"].as_str().unwrap().to_owned();
+    let grant = start_stop(session, KernelAction::StopObject {
+        id: id.clone(), kind: HostObjectKind::Sandbox, spec: object["spec"].clone(), attempt: 2,
+        deadline_ms: 120_000,
+    });
+    let exit = next_exit(session).await;
+    assert_eq!(exit.key, grant.key);
+    let outcome = exit.outcome.clone();
+    let _ = session.handle_attempt_exit(exit, None, None);
     outcome
+}
+
+async fn execute(session: &mut SessionControlLoop, object: &Value, stop: bool) -> ExecutorOutcome {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        if stop { return historical_stop(session, object).await; }
+        let id = object["id"].as_str().unwrap().to_owned();
+        let grant = start(session, KernelAction::StartObject {
+            id, kind: HostObjectKind::Sandbox, spec: object["spec"].clone(), attempt: 1, deadline_ms: 300_000,
+        }, None, None);
+        let exit = next_exit(session).await;
+        assert_eq!(exit.key, grant.key);
+        let outcome = exit.outcome.clone();
+        let _ = session.handle_attempt_exit(exit, None, None);
+        outcome
+    }).await.expect("worker did not join")
 }
 
 /// B6 R7/T12: after cancellation exec:image stays occupied until Docker has
@@ -1883,7 +2037,7 @@ fn b6_r7_cancelled_acquire_joins_blocking_import_before_executor_finished() {
             let tar = run.join("image.tar");
             fs::write(&tar, archive).unwrap();
             coordinator
-                .image_executor_handle()
+                .worker_env()
                 .image_store
                 .admit_local_archive(&digest, fs::File::open(tar).unwrap(), 1)
                 .unwrap();
@@ -1909,10 +2063,10 @@ else:
             .unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
             coordinator.fixture_image_probe(program);
-            let mut runtime = executors(&run, &receipts, coordinator);
+            let mut runtime = open_session(&run, &receipts, &coordinator);
             let id = "b6".repeat(32);
             let kind = HostObjectKind::Image;
-            runtime.dispatch_action(
+            let grant = start(&mut runtime,
                 KernelAction::StartObject {
                     id: id.clone(),
                     kind,
@@ -1925,7 +2079,7 @@ else:
             );
 
             let (mut gate, _) = tokio::select! {
-                event = runtime.recv() => panic!("import never started: {event:?}"),
+                event = completion(&mut runtime) => panic!("import never started: {event:?}"),
                 accepted = timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
             };
             assert_eq!(gate.read_u8().await.unwrap(), b'L');
@@ -1934,30 +2088,27 @@ else:
             assert!(child.try_exists().unwrap());
             let grace = Duration::from_millis(crate::object_contract::CANCEL_JOIN_GRACE_MS);
             let deadline = tokio::time::Instant::now() + grace;
-            runtime.dispatch_action(
+            withdraw(&mut runtime, &grant,
                 KernelAction::CancelAttempt {
                     id: id.clone(),
                     kind,
                 },
-                None,
-                None,
             );
             // G8: keep the peer open. An exited but uncollected child still has a proc entry.
-            let event = tokio::time::timeout_at(deadline, runtime.recv())
+            let event = tokio::time::timeout_at(deadline, completion(&mut runtime))
                 .await
                 .unwrap_or_else(|_| {
                     panic!(
                         "B6: load did not join within cancelJoinGraceMs; child still present: {}",
                         child.try_exists().unwrap()
                     )
-                })
-                .unwrap();
+                });
             assert!(
                 !child.try_exists().unwrap(),
                 "B6: final event before child collection"
             );
             assert!(tokio::time::Instant::now() <= deadline);
-            assert!(runtime.try_recv().is_none(), "B6: duplicate final event");
+            assert!(runtime.attempt_done_rx.try_recv().is_err(), "B6: duplicate final event");
             // Stopping the child does not prove that the backend made no change.
             assert!(matches!(
                 event,
@@ -1971,7 +2122,7 @@ else:
     });
 }
 
-async fn rejected(runtime: &mut ObjectExecutorRuntime, object: &Value) {
+async fn rejected(runtime: &mut SessionControlLoop, object: &Value) {
     let outcome = execute(runtime, object, false).await;
     let ExecutorOutcome::Failed {
         detail: Some(detail),
@@ -1984,7 +2135,7 @@ async fn rejected(runtime: &mut ObjectExecutorRuntime, object: &Value) {
     assert_eq!(detail["storageEvidence"]["kind"], "detached_available");
 }
 
-async fn exact_stop(runtime: &mut ObjectExecutorRuntime, object: &Value) -> Value {
+async fn exact_stop(runtime: &mut SessionControlLoop, object: &Value) -> Value {
     let outcome = execute(runtime, object, true).await;
     let ExecutorOutcome::Absent { proof } = outcome else {
         panic!("no exact Stop proof: {outcome:?}");
@@ -2009,7 +2160,7 @@ fn rejected_create_replays_the_settled_stop_without_physical_io() {
             coordinator.fixture_gateway(client);
             let input = create_input(1, fixture_storage(&coordinator, 1));
             let object = sandbox_object(command(&input).1, EPOCH);
-            let mut runtime = executors(&run, &receipts, coordinator);
+            let mut runtime = open_session(&run, &receipts, &coordinator);
             rejected(&mut runtime, &object).await;
             let first = exact_stop(&mut runtime, &object).await;
             let first_calls = gateway.calls.lock().unwrap().clone();
@@ -2020,7 +2171,8 @@ fn rejected_create_replays_the_settled_stop_without_physical_io() {
                     .any(|(method, _)| method == "ListSandboxes")
             );
             assert!(first_docker_reads > 0);
-            let replay = exact_stop(&mut runtime, &object).await;
+            let mut reconnected = session_with_store(&coordinator, runtime.shared_receipts.clone());
+            let replay = exact_stop(&mut reconnected, &object).await;
             assert_eq!(first, replay);
             assert_eq!(replay["kind"], "exact_stop");
             assert_eq!(replay["sandboxId"], SANDBOX);
@@ -2055,7 +2207,7 @@ fn terminal_rejected_create_stop_requires_epoch_replacement() {
             coordinator.fixture_gateway(client);
             let input = create_input(1, fixture_storage(&coordinator, 1));
             let object = sandbox_object(command(&input).1, EPOCH);
-            let mut runtime = executors(&run, &receipts, coordinator);
+            let mut runtime = open_session(&run, &receipts, &coordinator);
             rejected(&mut runtime, &object).await;
             let outcome = execute(&mut runtime, &object, true).await;
             let ExecutorOutcome::Unknown {
@@ -2119,8 +2271,14 @@ fn acked_q_is_retired_and_a_late_copy_never_reaches_the_provider() {
             })
             .await;
             let blocked = settled(&late, INCARNATION).unwrap();
-            assert_eq!(blocked["phase"], "unknown");
-            assert_eq!(blocked["what"], "sandbox Create admission refused");
+            // D6/B10: the retired key is refused before another admission or provider call.
+            assert_eq!(blocked["phase"], "failed");
+            assert_eq!(blocked["residue"], "none");
+            assert_eq!(blocked["detail"]["storageEvidence"]["kind"], "not_touched");
+            assert!(
+                blocked["detail"]["cause"].as_str().is_some_and(|cause| cause.contains("admission")),
+                "late copy did not fail at admission: {blocked}"
+            );
             let identity: Value = serde_json::from_slice(
                 &std::fs::read(receipts.join(".store-identity.json")).unwrap(),
             )
@@ -2300,13 +2458,16 @@ fn exact_recovery_and_forget_reach_only_the_129th_retained_receipt() {
             let root = WitnessRoot::new("retained");
             let receipts = receipt_root(&root.0);
             let run = root.run(1);
-            let mut runtime = executors(&run, &receipts, witness_coordinator(&receipts, &run));
+            let coordinator = witness_coordinator(&receipts, &run);
+            // Retain one store across the 129 requests, not 129 concurrent Sandbox claims.
+            let store = open_session(&run, &receipts, &coordinator).shared_receipts;
             let mut qs = Vec::new();
             let mut object = Value::Null;
             for attempt in 1..=129 {
                 let mut input = create_input(
                     attempt,
-                    policy_refused_storage(&format!("storage-bulk-{attempt}"), 1),
+                    // D6: a retained record needs an admitted request, not a policy refusal.
+                    layout_refused_storage(&format!("storage-bulk-{attempt}")),
                 );
                 let id = format!("sbxi_00000000-0000-7000-8000-{attempt:012}");
                 for field in ["incarnationId", "sandboxId", "backendSessionId"] {
@@ -2314,15 +2475,21 @@ fn exact_recovery_and_forget_reach_only_the_129th_retained_receipt() {
                 }
                 let (q, body) = command(&input);
                 object = sandbox_object(body, EPOCH);
+                let mut runtime = session_with_store(&coordinator, store.clone());
                 let outcome = execute(&mut runtime, &object, false).await;
                 assert!(
                     matches!(outcome, ExecutorOutcome::Failed { .. }),
                     "{outcome:?}"
                 );
                 assert!(receipts.join(format!("{q}.json")).is_file());
+                let (status, record) = store.lookup_receipt(&q);
+                assert_eq!(status, "settled", "seed {attempt}");
+                let settled = json!(record.unwrap());
+                assert_eq!(settled["outcome"]["kind"], "effect_failed");
+                assert_eq!(settled["outcome"]["storageEvidence"]["kind"], "not_touched");
                 qs.push(q);
             }
-            drop(runtime);
+            drop(store);
             let last = qs.last().unwrap();
             let id = object["id"].as_str().unwrap().to_owned();
             let second = root.run(2);

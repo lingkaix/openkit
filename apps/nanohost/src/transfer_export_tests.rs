@@ -5,7 +5,7 @@ use super::EpochCoordinator;
 use crate::credential_slots::CredentialSelectionContext;
 use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
 use crate::object_contract::HostObjectKind;
-use crate::object_executors::ObjectExecutorRuntime;
+use crate::create_receipt_witness_tests::{completion, resident, start, test_session};
 use crate::openshell_address::sandbox_name;
 use crate::openshell_client::tests::create_gateway_fixture_for;
 use crate::receipt_store::ReceiptStore;
@@ -13,8 +13,6 @@ use crate::sandbox_bridge::FILE_EFFECT_MAX_BYTES;
 use crate::session_test_peer::FixtureRoot;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
-use tokio::sync::Mutex;
 
 const DATA: &[u8] = b"proof\n";
 const PATH: &str = "report.txt";
@@ -40,10 +38,8 @@ async fn export(purpose: &str) {
     let epoch = host.physical_epoch().to_owned();
     let (client, gateway) =
         create_gateway_fixture_for("ready-export", &name, Some((id, &epoch))).await;
+    let native = client.workspace("default").get_sandbox(&name).await.unwrap();
     host.fixture_gateway(client);
-    // Move the fixture's admitted Sandbox into the production per-incarnation slot.
-    host.live_sandboxes.get_mut(id).unwrap().sandbox = host.current_sandbox.take();
-    assert_eq!(host.prove_incarnation(id, None).unwrap().name, name);
     assert_ne!(name, id);
     let receipts = ReceiptStore::open(
         &root.0.join("receipts"),
@@ -56,14 +52,12 @@ async fn export(purpose: &str) {
         &epoch,
     )
     .unwrap();
-    let staging = host.file_staging_root().to_owned();
-    let mut runtime = ObjectExecutorRuntime::new(
-        host.image_executor_handle(),
-        Arc::new(Mutex::new(host)),
-        Arc::new(Mutex::new(receipts)),
-        epoch,
-        staging,
-    );
+    let mut runtime = test_session(&host, receipts);
+    assert_eq!(native.name, name);
+    let original = host.fixture_native_id(id);
+    assert_eq!(native.id, original);
+    resident(&mut runtime, original);
+    assert_eq!(runtime.control.incarnation_by_sandbox_name().get(&name).map(String::as_str), Some(id));
 
     let mut spec = json!({
         "operation":"export", "purpose":purpose, "incarnationId":id, "sandboxId":id,
@@ -85,7 +79,7 @@ async fn export(purpose: &str) {
     let (sender, connection) = h2::client::handshake(client).await.unwrap();
     tokio::spawn(connection);
     let upload = tokio::spawn(receive_upload(server));
-    runtime.dispatch_action(
+    start(&mut runtime,
         KernelAction::StartObject {
             id: object_id.clone(),
             kind: HostObjectKind::Transfer,
@@ -96,7 +90,7 @@ async fn export(purpose: &str) {
         Some("http://core"),
         Some(&sender),
     );
-    let event = runtime.recv().await.unwrap();
+    let event = completion(&mut runtime).await;
     let KernelEvent::ExecutorFinished {
         id,
         attempt: 1,

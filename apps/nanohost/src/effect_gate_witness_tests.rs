@@ -258,7 +258,10 @@ async fn oq_01_read_only_inspection_with_unproved_attachment_has_no_residue() {
             host.inspect_storage("storage-one", 1)["attachment"]["sandboxId"],
             name
         );
-        let mut runtime = runtime(&root, host);
+        let mut runtime = runtime(&root, &host);
+        if admitted {
+            resident(&mut runtime, host.fixture_native_id(ORIGINAL));
+        }
         let mut kernel = connected();
         let mut inspect = HostDesiredObject {
             id: "inspection".into(),
@@ -268,7 +271,7 @@ async fn oq_01_read_only_inspection_with_unproved_attachment_has_no_residue() {
         };
         let mut actions = sync(&mut kernel, 0, vec![inspect.clone()]);
         let exec = dispatched(&actions, &inspect.id);
-        runtime.dispatch_action(actions.remove(0), None, None);
+        start(&mut runtime, actions.remove(0), None, None);
         let event = joined(&mut runtime).await;
         assert!(
             matches!(&event, KernelEvent::ExecutorFinished {id, attempt, ..} if id == &inspect.id && *attempt == exec)
@@ -324,47 +327,34 @@ use std::time::Instant;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::{sleep, timeout};
 
-fn shared_runtime(
-    root: &FixtureRoot,
-    host: EpochCoordinator,
-) -> (ObjectExecutorRuntime, Arc<Mutex<EpochCoordinator>>) {
-    let store = ReceiptStore::open(
-        &root.0.join("receipts"),
-        &root.0.join("unused-volumes"),
-        &root.0.join("fence"),
-        &CredentialSelectionContext {
-            identity_id: "identity".into(),
-            deployment_id: "deployment".into(),
-        },
-        EPOCH,
-    )
-    .unwrap();
-    let staging = host.file_staging_root().to_owned();
-    let image = host.image_executor_handle();
-    let coordinator = Arc::new(Mutex::new(host));
-    let runtime = ObjectExecutorRuntime::new(
-        image,
-        coordinator.clone(),
-        Arc::new(Mutex::new(store)),
-        EPOCH.into(),
-        staging,
-    );
-    (runtime, coordinator)
+// Retain the fixture's admitted native identity until Stop proves physical absence.
+fn stop_session(root: &FixtureRoot, host: &EpochCoordinator, native: String) -> SessionControlLoop {
+    let mut session = runtime(root, host);
+    resident(&mut session, native);
+    session
 }
 
-async fn stop_peer(root: &FixtureRoot) -> (EpochCoordinator, UnixListener) {
+// Delay the worker's first owner reply without taking a product lock.
+async fn hold_owner_reply(session: &mut SessionControlLoop) -> crate::sandbox_worker::OwnerControlMsg {
+    let msg = timeout(Duration::from_secs(3), session.owner_rx.recv()).await.unwrap().unwrap();
+    assert!(matches!(msg, crate::sandbox_worker::OwnerControlMsg::StaticProviderBindings { .. }));
+    msg
+}
+
+async fn stop_peer(root: &FixtureRoot) -> (EpochCoordinator, UnixListener, String) {
     // As in AS14, recovery has the original writer and no settled Stop receipt.
     // The first missing proof must be obtained from this private daemon.
     let (mut host, _) = EpochCoordinator::admitted_collection_fixture(&root.0).await;
     host.fixture_sibling_stop(&root.0);
     host.fixture_invalidation_reports(&root.0);
+    let native = host.fixture_native_id(ORIGINAL);
     let deleted = host
         .stop_incarnation(ORIGINAL, EPOCH, EpochCoordinator::COLLECTION_FIXTURE_NAME)
         .unwrap();
     assert_eq!(deleted.state, "deleted");
     let socket = root.0.join("d.sock");
     std::fs::remove_file(&socket).unwrap();
-    (host, UnixListener::bind(socket).unwrap())
+    (host, UnixListener::bind(socket).unwrap(), native)
 }
 
 // The runtime's clock starts at construction. Translate the reducer's original
@@ -385,11 +375,10 @@ async fn contact(peer: &UnixListener) -> UnixStream {
         .0
 }
 
-async fn joined(runtime: &mut ObjectExecutorRuntime) -> KernelEvent {
-    timeout(Duration::from_secs(3), runtime.recv())
+async fn joined(runtime: &mut SessionControlLoop) -> KernelEvent {
+    timeout(Duration::from_secs(3), completion(runtime))
         .await
         .expect("executor did not join")
-        .unwrap()
 }
 
 fn unproved(kernel: &mut HostKernel, event: KernelEvent, exec: u64, at: u64) {
@@ -408,26 +397,26 @@ async fn wait_until(start: Instant, ms: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gs_01_cancel_joins_while_a_sibling_still_owns_the_coordinator() {
     let root = root("gs01");
-    let (host, peer) = stop_peer(&root).await;
+    let (host, peer, native) = stop_peer(&root).await;
     let (mut kernel, _, stop) = release(false);
     let exec = stop_attempt(std::slice::from_ref(&stop), DEADLINE);
-    let (mut runtime, coordinator) = shared_runtime(&root, host);
-    let lock = coordinator.lock().await;
-    runtime.dispatch_action(stop, None, None);
+    let mut runtime = stop_session(&root, &host, native);
+    let grant = start_stop(&mut runtime, stop);
+    let pending = hold_owner_reply(&mut runtime).await;
     assert!(
-        timeout(Duration::from_millis(100), runtime.recv())
+        timeout(Duration::from_millis(100), completion(&mut runtime))
             .await
             .is_err()
     );
-    runtime.dispatch_action(t22(&mut kernel), None, None);
-    let early = timeout(Duration::from_millis(100), runtime.recv()).await;
+    expire(&mut runtime, &grant, t22(&mut kernel));
+    let early = timeout(Duration::from_millis(100), completion(&mut runtime)).await;
     let contact_while_held = timeout(Duration::from_millis(100), peer.accept())
         .await
         .is_ok();
-    drop(lock);
+    let _ = runtime.handle_owner_msg(pending, None, None);
     let timely = early.is_ok();
     let event = match early {
-        Ok(event) => event.unwrap(),
+        Ok(event) => event,
         Err(_) => joined(&mut runtime).await,
     };
     unproved(&mut kernel, event, exec, DEADLINE + 200);
@@ -448,7 +437,7 @@ async fn gs_01_cancel_joins_while_a_sibling_still_owns_the_coordinator() {
     );
     assert!(
         timely,
-        "G1: Stop joined only after the sibling released its lock"
+        "G1: Stop joined only after the delayed owner reply"
     );
 }
 
@@ -457,32 +446,32 @@ async fn gs_01_cancel_joins_while_a_sibling_still_owns_the_coordinator() {
 // deadline without giving the reducer a Tick.
 async fn first_grant(cancel: bool) {
     let root = root(if cancel { "gs02c" } else { "gs02d" });
-    let (host, peer) = stop_peer(&root).await;
+    let (host, peer, native) = stop_peer(&root).await;
     let (mut kernel, _, stop) = release(false);
     let exec = stop_attempt(std::slice::from_ref(&stop), DEADLINE);
-    let (mut runtime, coordinator) = shared_runtime(&root, host);
-    let lock = coordinator.lock().await;
+    let mut runtime = stop_session(&root, &host, native);
     let start = Instant::now();
     let budget = if cancel { DEADLINE } else { 250 };
-    runtime.dispatch_action(remaining(stop, budget), None, None);
+    let grant = start_stop(&mut runtime, remaining(stop, budget));
+    let pending = hold_owner_reply(&mut runtime).await;
     assert!(
-        timeout(Duration::from_millis(100), runtime.recv())
+        timeout(Duration::from_millis(100), completion(&mut runtime))
             .await
             .is_err()
     );
     if cancel {
-        runtime.dispatch_action(t22(&mut kernel), None, None);
+        expire(&mut runtime, &grant, t22(&mut kernel));
     } else {
         wait_until(start, budget + 1).await;
     }
-    drop(lock);
+    let _ = runtime.handle_owner_msg(pending, None, None);
     let event = tokio::select! {
         biased;
         contact = peer.accept() => panic!("G2: first Stop after grant: {contact:?}"),
         event = joined(&mut runtime) => event,
     };
     unproved(&mut kernel, event, exec, DEADLINE + 10);
-    assert!(runtime.try_recv().is_none());
+    assert!(runtime.attempt_done_rx.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -495,8 +484,8 @@ async fn gs_02d_no_tick_expiry_on_first_grant_prevents_first_contact() {
     first_grant(false).await;
 }
 
-// Hold the same coordinator across the retry. This separates waiting for a
-// lock from a provider RPC that is already in flight. The daemon counts new
+// Hold the blocking lane across retry. This separates queued work from a
+// provider RPC that is already in flight. The daemon counts new
 // calls, not the time at which a previous call returned.
 #[derive(Clone, Copy)]
 enum RetryCut {
@@ -507,35 +496,39 @@ enum RetryCut {
 
 async fn retry_at_gate(suffix: &str, cut: RetryCut) {
     let root = root(suffix);
-    let (host, peer) = stop_peer(&root).await;
+    let (host, peer, native) = stop_peer(&root).await;
     let (mut kernel, _, stop) = release(false);
     let exec = stop_attempt(std::slice::from_ref(&stop), DEADLINE);
-    let (mut runtime, coordinator) = shared_runtime(&root, host);
+    let mut runtime = stop_session(&root, &host, native);
     let start = Instant::now();
     let budget = if matches!(cut, RetryCut::CancelAtGrant) {
         DEADLINE
     } else {
         1000
     };
-    runtime.dispatch_action(remaining(stop, budget), None, None);
-    let first = contact(&peer).await;
+    let grant = start_stop(&mut runtime, remaining(stop, budget));
+    let first = peer_while_serving(&mut runtime, contact(&peer)).await;
     if matches!(cut, RetryCut::LastPoll) {
         assert!(start.elapsed() < Duration::from_millis(700));
         wait_until(start, 700).await;
     }
+    // Hold the next blocking ingress job across the retry, not the daemon response.
+    let blocked = r5::Pause::held().await;
     drop(first);
-    let lock = coordinator.lock().await;
     let cancel_at_grant = matches!(cut, RetryCut::CancelAtGrant);
     let release_at = if cancel_at_grant { 500 } else { budget + 5 };
     let early = tokio::select! {
-        event = runtime.recv() => Some(event.unwrap()),
+        event = completion(&mut runtime) => Some(event),
         () = wait_until(start, release_at) => None,
     };
+    if let Some(KernelEvent::ExecutorFinished { outcome: ExecutorOutcome::Unknown { what, .. }, .. }) = &early {
+        assert_ne!(what, "sandbox_stop_epoch_fault", "Stop fenced the Epoch instead of retrying");
+    }
     if cancel_at_grant {
         assert!(early.is_none(), "Stop ended before cancellation");
-        runtime.dispatch_action(t22(&mut kernel), None, None);
+        expire(&mut runtime, &grant, t22(&mut kernel));
     }
-    drop(lock);
+    blocked.resume().await;
     let mut contacts = 1;
     let event = if let Some(event) = early {
         event
@@ -548,7 +541,7 @@ async fn retry_at_gate(suffix: &str, cut: RetryCut) {
                         drop(connection.unwrap());
                         contacts += 1;
                     }
-                    event = runtime.recv() => break event.unwrap(),
+                    event = completion(&mut runtime) => break event,
                 }
             }
         })
@@ -565,42 +558,41 @@ async fn retry_at_gate(suffix: &str, cut: RetryCut) {
         elapsed <= Duration::from_millis(release_at + 100),
         "G4: {elapsed:?}"
     );
-    assert!(runtime.try_recv().is_none());
+    assert!(runtime.attempt_done_rx.try_recv().is_err());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gs_02a_cancel_at_grant_prevents_a_second_stop() {
-    retry_at_gate("gs02a", RetryCut::CancelAtGrant).await;
+#[test]
+fn gs_02a_cancel_at_grant_prevents_a_second_stop() {
+    r5::stop_worker(retry_at_gate("gs02a", RetryCut::CancelAtGrant));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gs_02b_deadline_alone_fences_the_late_grant_before_tick() {
-    retry_at_gate("gs02b", RetryCut::ExpiredAtGrant).await;
+#[test]
+fn gs_02b_deadline_alone_fences_the_late_grant_before_tick() {
+    r5::stop_worker(retry_at_gate("gs02b", RetryCut::ExpiredAtGrant));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gs_16_last_poll_with_300ms_remaining_cannot_restart_after_expiry() {
-    retry_at_gate("gs16", RetryCut::LastPoll).await;
+#[test]
+fn gs_16_last_poll_with_300ms_remaining_cannot_restart_after_expiry() {
+    r5::stop_worker(retry_at_gate("gs16", RetryCut::LastPoll));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gs_03_cancel_during_backoff_joins_without_a_second_contact() {
     let root = root("gs03");
-    let (host, peer) = stop_peer(&root).await;
+    let (host, peer, native) = stop_peer(&root).await;
     let (mut kernel, _, stop) = release(false);
     let exec = stop_attempt(std::slice::from_ref(&stop), DEADLINE);
-    let (mut runtime, coordinator) = shared_runtime(&root, host);
-    runtime.dispatch_action(stop, None, None);
-    drop(contact(&peer).await);
-    drop(coordinator.lock().await);
+    let mut runtime = stop_session(&root, &host, native);
+    let grant = start_stop(&mut runtime, stop);
+    drop(peer_while_serving(&mut runtime, contact(&peer)).await);
+    tokio::task::yield_now().await;
     sleep(Duration::from_millis(50)).await;
-    assert!(runtime.try_recv().is_none());
+    assert!(runtime.attempt_done_rx.try_recv().is_err());
     let cancellation = t22(&mut kernel);
-    runtime.dispatch_action(cancellation, None, None);
-    let event = timeout(Duration::from_millis(50), runtime.recv())
+    expire(&mut runtime, &grant, cancellation);
+    let event = timeout(Duration::from_millis(50), completion(&mut runtime))
         .await
-        .expect("G8: backoff not interrupted")
-        .unwrap();
+        .expect("G8: backoff not interrupted");
     unproved(&mut kernel, event, exec, DEADLINE + 50);
     assert!(
         timeout(Duration::from_millis(260), peer.accept())
@@ -613,38 +605,38 @@ async fn gs_03_cancel_during_backoff_joins_without_a_second_contact() {
 async fn gs_04_promoted_stop_interrupts_active_daemon_io_at_its_original_deadline() {
     use tokio::io::AsyncReadExt;
     let root = root("gs04");
-    let (host, peer) = stop_peer(&root).await;
+    let (host, peer, native) = stop_peer(&root).await;
     let (mut kernel, free) = saturated();
     let mut actions = work(&mut kernel, free, 120_000);
     let exec = stop_attempt(&actions, 121_000);
     assert!(work(&mut kernel, KernelEvent::Tick, 120_999).is_empty());
-    let (mut runtime, _) = shared_runtime(&root, host);
+    let mut runtime = stop_session(&root, &host, native);
     let start = Instant::now();
-    runtime.dispatch_action(remaining(actions.remove(0), 990), None, None);
-    let mut stream = contact(&peer).await;
+    let grant = start_stop(&mut runtime, remaining(actions.remove(0), 990));
+    let mut stream = peer_while_serving(&mut runtime, contact(&peer)).await;
     let mut first = [0; 1];
     stream.read_exact(&mut first).await.unwrap();
     assert!(start.elapsed() < Duration::from_millis(990));
     wait_until(start, 990).await;
     let mut expired = work(&mut kernel, KernelEvent::Tick, 121_000);
     assert_eq!(expired, [cancel()]);
-    runtime.dispatch_action(expired.remove(0), None, None);
+    expire(&mut runtime, &grant, expired.remove(0));
     let closed = timeout(Duration::from_millis(100), async {
         let mut request = Vec::new();
-        tokio::join!(stream.read_to_end(&mut request), runtime.recv())
+        tokio::join!(stream.read_to_end(&mut request), completion(&mut runtime))
     })
     .await;
     // Never strand a real blocking worker on a failing test.
     drop(stream);
     let event = match closed {
-        Ok((_, event)) => event.unwrap(),
+        Ok((_, event)) => event,
         Err(_) => {
             let late = joined(&mut runtime).await;
             panic!("G4/G8: original 990 ms expired but I/O needed peer release: {late:?}");
         }
     };
     unproved(&mut kernel, event, exec, 121_100);
-    assert!(runtime.try_recv().is_none());
+    assert!(runtime.attempt_done_rx.try_recv().is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -657,7 +649,8 @@ mod image {
 
     struct Load {
         root: FixtureRoot,
-        runtime: ObjectExecutorRuntime,
+        runtime: SessionControlLoop,
+        grant: AttemptGrant,
         peer: UnixListener,
         kernel: HostKernel,
         request: HostDesiredObject,
@@ -672,7 +665,7 @@ mod image {
             let digest = oci_manifest_digest(&bytes).unwrap();
             let archive = root.0.join("image.tar");
             std::fs::write(&archive, bytes).unwrap();
-            host.image_executor_handle()
+            host.worker_env()
                 .image_store
                 .admit_oci_file(
                     &digest,
@@ -699,7 +692,7 @@ sys.exit(1)
             .unwrap();
             std::fs::set_permissions(&backend, std::fs::Permissions::from_mode(0o700)).unwrap();
             host.fixture_image_probe(backend);
-            let mut runtime = runtime(&root, host);
+            let mut runtime = runtime(&root, &host);
             let mut kernel = connected();
             let request = HostDesiredObject {
                 id: "acquire".into(),
@@ -709,10 +702,11 @@ sys.exit(1)
             };
             let mut launch = sync(&mut kernel, 0, vec![request.clone()]);
             let exec = dispatched(&launch, &request.id);
-            runtime.dispatch_action(launch.remove(0), None, None);
+            let grant = super::start(&mut runtime, launch.remove(0), None, None);
             Self {
                 root,
                 runtime,
+                grant,
                 kernel,
                 request,
                 exec,
@@ -745,7 +739,11 @@ sys.exit(1)
             assert!(
                 matches!(actions.as_slice(), [KernelAction::CancelAttempt {id, ..}] if id == "acquire")
             );
-            self.runtime.dispatch_action(actions.remove(0), None, None);
+            if deadline {
+                expire(&mut self.runtime, &self.grant, actions.remove(0));
+            } else {
+                cancel_attempt(&mut self.runtime, &self.grant, actions.remove(0));
+            }
         }
 
         fn settle(&mut self, event: KernelEvent, at: u64) -> Value {
@@ -753,7 +751,7 @@ sys.exit(1)
                 matches!(&event, KernelEvent::ExecutorFinished {id, attempt, ..} if id == "acquire" && *attempt == self.exec)
             );
             assert!(work(&mut self.kernel, event, at).is_empty());
-            assert!(self.runtime.try_recv().is_none());
+            assert!(self.runtime.attempt_done_rx.try_recv().is_err());
             status(&mut self.kernel, at, "acquire")
         }
 
@@ -829,9 +827,9 @@ sys.exit(1)
         let mut timely = true;
         let done = if withdraw {
             f.cancel(false);
-            let early = timeout(JOIN_WINDOW, f.runtime.recv()).await;
+            let early = timeout(JOIN_WINDOW, completion(&mut f.runtime)).await;
             match early {
-                Ok(event) => event.unwrap(),
+                Ok(event) => event,
                 Err(_) => {
                     timely = false;
                     drop(stream);
@@ -973,8 +971,39 @@ mod transfer_gate {
         (calls, rx)
     }
 
+    // Pause after the real H2 body is fully verified. On cancellation still hand
+    // the successful fetch to the worker; only the production proof gate can refuse it.
+    struct HeldImport {
+        fetcher: crate::file_transfer::H2TransferImportFetcher,
+        release: Arc<tokio::sync::Notify>,
+        staged: Arc<tokio::sync::Notify>,
+    }
+
+    impl crate::file_transfer::TransferImportFetcher for HeldImport {
+        fn fetch_import<'a>(
+            &'a self,
+            ctx: &'a crate::exec_ctx::ExecCtx,
+            id: &'a str,
+            root: &'a std::path::Path,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<
+            (crate::nanocore_session::RawImportEntry, Option<Value>), &'static str,
+        >> + Send + 'a>> {
+            Box::pin(async move {
+                let body = self.fetcher.fetch_import(ctx, id, root).await?;
+                self.staged.notify_one();
+                tokio::select! {
+                    _ = self.release.notified() => {}
+                    _ = ctx.wait_until_aborted() => {}
+                }
+                Ok(body)
+            })
+        }
+    }
+
     struct Import {
-        runtime: ObjectExecutorRuntime,
+        runtime: SessionControlLoop,
+        grant: AttemptGrant,
+        release: Arc<tokio::sync::Notify>,
         kernel: HostKernel,
         object: HostDesiredObject,
         exec: u64,
@@ -982,7 +1011,7 @@ mod transfer_gate {
 
     impl Import {
         async fn start(
-            mut runtime: ObjectExecutorRuntime,
+            mut runtime: SessionControlLoop,
             data: &'static [u8],
             private: bool,
         ) -> Self {
@@ -1009,7 +1038,38 @@ mod transfer_gate {
             let (client, server) = tokio::io::duplex(8192);
             let (sender, connection) = h2::client::handshake(client).await.unwrap();
             tokio::spawn(connection);
-            runtime.dispatch_action(launch.remove(0), Some("http://core:80"), Some(&sender));
+            resident(&mut runtime, "native-id".into());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let staged = Arc::new(tokio::sync::Notify::new());
+            let grant = if private {
+                use crate::file_transfer::{
+                    H2TransferImportFetcher, OpenShellTransferClient, TransferImportWorkerDeps,
+                    run_transfer_import_attempt,
+                };
+                let (grant, loans) = admit(&mut runtime, object.clone());
+                assert_eq!(runtime.control.kernel_exec_id_for(&grant.key), Some(exec));
+                let env = &runtime.worker_env;
+                let deps = TransferImportWorkerDeps {
+                    sandbox_client: Arc::new(OpenShellTransferClient {
+                        client: env.client.clone(), physical_epoch: env.physical_epoch.clone(),
+                        docker_socket: env.docker_socket.clone(),
+                    }),
+                    fetcher: Some(Arc::new(HeldImport {
+                        fetcher: H2TransferImportFetcher { authority: "http://core:80".into(), sender },
+                        release: release.clone(), staged: staged.clone(),
+                    })),
+                    provider_publisher: Some(Arc::new(runtime.owner_bridge.clone())),
+                    secret_registrar: Some(Arc::new(runtime.owner_bridge.clone())),
+                    prior_static_providers: runtime.control.static_provider_bindings(ORIGINAL),
+                    file_staging_root: env.file_staging_root.clone(),
+                };
+                let spawn = runtime.attempt_runtime.spawn(grant.clone(), loans,
+                    move |g, l, h| run_transfer_import_attempt(deps, g, l, h));
+                assert!(matches!(spawn, crate::attempt_runtime::SpawnOutcome::Registered { .. }));
+                grant
+            } else {
+                super::start(&mut runtime, launch.remove(0), Some("http://core:80"), Some(&sender))
+            };
             let mut server = h2::server::handshake(server).await.unwrap();
             let (request, mut respond) = timeout(Duration::from_secs(3), server.accept())
                 .await
@@ -1044,8 +1104,13 @@ mod transfer_gate {
                 .unwrap();
             let mut body = respond.send_response(headers, false).unwrap();
             body.send_data(Bytes::from_static(data), true).unwrap();
+            if private {
+                timeout(Duration::from_secs(3), staged.notified()).await.expect("private import not staged");
+            }
             Self {
                 runtime,
+                grant,
+                release,
                 kernel,
                 object,
                 exec,
@@ -1053,13 +1118,13 @@ mod transfer_gate {
         }
 
         fn withdraw(&mut self) {
-            assert!(self.runtime.try_recv().is_none());
+            assert!(self.runtime.attempt_done_rx.try_recv().is_err());
             self.object.want = Absent;
             let mut actions = sync(&mut self.kernel, 1000, vec![self.object.clone()]);
             assert!(
                 matches!(actions.as_slice(), [KernelAction::CancelAttempt {id, ..}] if id == &self.object.id)
             );
-            self.runtime.dispatch_action(actions.remove(0), None, None);
+            cancel_attempt(&mut self.runtime, &self.grant, actions.remove(0));
         }
 
         fn settle(&mut self, event: KernelEvent) -> Value {
@@ -1067,7 +1132,7 @@ mod transfer_gate {
                 matches!(&event, KernelEvent::ExecutorFinished { id, attempt, .. } if id == &self.object.id && *attempt == self.exec)
             );
             assert!(work(&mut self.kernel, event, 1050).is_empty());
-            assert!(self.runtime.try_recv().is_none());
+            assert!(self.runtime.attempt_done_rx.try_recv().is_err());
             status(&mut self.kernel, 1050, &self.object.id)
         }
     }
@@ -1108,8 +1173,7 @@ mod transfer_gate {
         let root = root(if tie { "gs07" } else { "gs06" });
         let (mut host, _) = EpochCoordinator::admitted_collection_fixture(&root.0).await;
         let (calls, _writes) = gateway(&mut host, false).await;
-        let (runtime, coordinator) = shared_runtime(&root, host);
-        let lock = coordinator.lock().await;
+        let runtime = runtime(&root, &host);
         let data: &[u8] = if tie {
             b"synthetic-stage-for-gs07-tie"
         } else {
@@ -1125,7 +1189,7 @@ mod transfer_gate {
                     break file;
                 }
                 assert!(
-                    f.runtime.try_recv().is_none(),
+                    f.runtime.attempt_done_rx.try_recv().is_err(),
                     "import ended before staging"
                 );
                 tokio::task::yield_now().await;
@@ -1136,16 +1200,16 @@ mod transfer_gate {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         f.withdraw();
         let (event, timely, scrubbed) = if tie {
-            drop(lock);
+            f.release.notify_one();
             let event = joined(&mut f.runtime).await;
             (event, true, released(&file))
         } else {
-            let result = timeout(Duration::from_millis(50), f.runtime.recv()).await;
+            let result = timeout(Duration::from_millis(50), completion(&mut f.runtime)).await;
             let timely = result.is_ok();
             let scrubbed = released(&file);
-            drop(lock);
+            f.release.notify_one();
             let event = match result {
-                Ok(event) => event.unwrap(),
+                Ok(event) => event,
                 Err(_) => joined(&mut f.runtime).await,
             };
             (event, timely, scrubbed)
@@ -1191,18 +1255,18 @@ mod transfer_gate {
         staged_withdrawal(true).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn gs_08_withdraw_after_sandbox_write_aborts_stream_and_preserves_unknown() {
         let root = root("gs08");
         let (mut host, _) = EpochCoordinator::admitted_collection_fixture(&root.0).await;
         let (calls, mut writes) = gateway(&mut host, true).await;
-        let staging = host.file_staging_root().to_owned();
+        let staging = host.worker_env().file_staging_root;
         let data = b"gs08-synthetic-file-content";
-        let mut f = Import::start(runtime(&root, host), data, false).await;
+        let mut f = Import::start(runtime(&root, &host), data, false).await;
         let (mut input, mut response) = timeout(Duration::from_secs(4), async {
             tokio::select! {
                 call = writes.recv() => call.expect("gateway closed before write"),
-                event = f.runtime.recv() => panic!("missed write: {event:?}"),
+                event = completion(&mut f.runtime) => panic!("missed write: {event:?}"),
             }
         })
         .await
@@ -1225,10 +1289,9 @@ mod transfer_gate {
             Ok(Ok(_))
         );
         let event = if reset {
-            tokio::time::timeout_at(deadline, f.runtime.recv())
+            tokio::time::timeout_at(deadline, completion(&mut f.runtime))
                 .await
                 .expect("write did not join in grace")
-                .unwrap()
         } else {
             response.send_reset(h2::Reason::CANCEL);
             joined(&mut f.runtime).await
@@ -1294,8 +1357,8 @@ mod sibling_progress {
         crate::create_receipt_witness_tests::sandbox_object(input, EPOCH)["spec"].clone()
     }
 
-    async fn create(runtime: &mut ObjectExecutorRuntime, spec: &Value) {
-        runtime.dispatch_action(
+    async fn create(runtime: &mut SessionControlLoop, spec: &Value) {
+        let grant = start(runtime,
             KernelAction::StartObject {
                 id: OTHER.into(),
                 kind: HostObjectKind::Sandbox,
@@ -1306,23 +1369,37 @@ mod sibling_progress {
             None,
             None,
         );
-        let progress = joined(runtime).await;
-        assert!(
-            matches!(&progress, KernelEvent::ExecutorProgress {id, facts:Some(facts), ..}
-            if id == OTHER && facts["state"] == "created" && facts["incarnationId"] == OTHER),
-            "B did not reach a settled Create: {progress:?}"
-        );
+        // Process the real owner queue; a final exit cannot substitute for settled Create progress.
+        let (progress, exit) = timeout(Duration::from_secs(5), async {
+            let mut created = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(msg) = runtime.owner_rx.recv() => {
+                        if let crate::sandbox_worker::OwnerControlMsg::AttemptProgress {
+                            key, facts: Some(facts), ..
+                        } = &msg {
+                            created |= key == &grant.key && facts["state"] == "created"
+                                && facts["incarnationId"] == OTHER;
+                        }
+                        let _ = runtime.handle_owner_msg(msg, None, None);
+                    }
+                    Some(exit) = runtime.attempt_done_rx.recv() => break (created, exit),
+                }
+            }
+        }).await.expect("B Create did not join");
+        assert_eq!(exit.key, grant.key);
+        assert!(progress, "B did not reach a settled Create: {:?}", exit.outcome);
         // This Gateway supplies a native Sandbox, not a Worker Shim.
-        let event = joined(runtime).await;
         assert!(
-            matches!(&event, KernelEvent::ExecutorRunning {id,..} |
-            KernelEvent::ExecutorFinished {id, outcome:ExecutorOutcome::Failed {residue:FailureResidue::Present,..},..}
-            if id == OTHER),
-            "B bridge result: {event:?}"
+            runtime.control.running_attempt_key(OTHER).is_some()
+                || matches!(exit.outcome, ExecutorOutcome::Failed { residue: FailureResidue::Present, .. }),
+            "B bridge result: {:?}", exit.outcome
         );
+        let _ = runtime.handle_attempt_exit(exit, None, None);
     }
 
-    async fn transfer_file(runtime: &mut ObjectExecutorRuntime, spec: &Value) {
+    async fn transfer_file(runtime: &mut SessionControlLoop, spec: &Value) {
         let (client, server) = tokio::io::duplex(65536);
         let (sender, connection) = h2::client::handshake(client).await.unwrap();
         tokio::spawn(connection);
@@ -1359,7 +1436,7 @@ mod sibling_progress {
             assert!(peer.accept().await.is_none());
             bytes
         });
-        runtime.dispatch_action(KernelAction::StartObject {
+        start(runtime, KernelAction::StartObject {
             id: id.clone(), kind: HostObjectKind::Transfer, attempt: 1, deadline_ms: 300_000,
             spec: json!({
                 "operation":"export","purpose":"terminal","incarnationId":OTHER,"sandboxId":OTHER,
@@ -1379,8 +1456,8 @@ mod sibling_progress {
         assert_eq!(upload.await.unwrap(), b"proof\n");
     }
 
-    async fn stop(runtime: &mut ObjectExecutorRuntime, spec: &Value) {
-        runtime.dispatch_action(
+    async fn stop(runtime: &mut SessionControlLoop, spec: &Value) {
+        start_stop(runtime,
             KernelAction::StopObject {
                 id: OTHER.into(),
                 kind: HostObjectKind::Sandbox,
@@ -1388,8 +1465,6 @@ mod sibling_progress {
                 attempt: 2,
                 deadline_ms: 120_000,
             },
-            None,
-            None,
         );
         let event = joined(runtime).await;
         assert!(
@@ -1436,7 +1511,7 @@ mod sibling_progress {
             Operation::Transfer => "x2t",
             Operation::Stop => "x2s",
         });
-        let (mut host, peer) = stop_peer(&root).await;
+        let (mut host, peer, native) = stop_peer(&root).await;
         let spec = second_sandbox(&root);
         let name = crate::openshell_address::sandbox_name(OTHER).unwrap();
         // The Create peer returns Ready, then declines the Worker Shim RPC.
@@ -1451,7 +1526,7 @@ mod sibling_progress {
         host.fixture_gateway(client);
         host.fixture_storage_layout = Some(stored_layout());
         host.fixture_image_probe("/usr/bin/true".into());
-        let (mut runtime, coordinator) = shared_runtime(&root, host);
+        let mut runtime = stop_session(&root, &host, native);
         if op != Operation::Create {
             create(&mut runtime, &spec).await;
             let (client, next) = crate::openshell_client::tests::create_gateway_fixture_for(
@@ -1460,16 +1535,19 @@ mod sibling_progress {
                 Some((OTHER, EPOCH)),
             )
             .await;
-            let mut host = coordinator.lock().await;
             assert_eq!(host.inspect_storage("storage-two", 1)["state"], "attached");
             host.fixture_gateway(client);
+            runtime.worker_env = host.worker_env();
+            runtime.sandbox_deps = host.sandbox_worker_deps(
+                runtime.shared_receipts.clone(), runtime.owner_bridge.clone(),
+            );
             gateway.peer.abort();
             gateway = next;
         }
 
         let (_, _, a) = release(false);
-        runtime.dispatch_action(a, None, None);
-        let mut held = contact(&peer).await;
+        let grant = start_stop(&mut runtime, a);
+        let mut held = peer_while_serving(&mut runtime, contact(&peer)).await;
         held.read_u8().await.unwrap();
         let daemon = tokio::spawn(answer_others(peer));
         let mut operation = Box::pin(async {
@@ -1501,7 +1579,7 @@ mod sibling_progress {
                 "missing B {method}"
             );
         }
-        runtime.dispatch_action(cancel(), None, None);
+        expire(&mut runtime, &grant, cancel());
         let done = joined(&mut runtime).await;
         assert!(
             matches!(&done, KernelEvent::ExecutorFinished { id, .. } if id == ORIGINAL),
@@ -1509,7 +1587,6 @@ mod sibling_progress {
         );
         if op == Operation::Stop {
             // The exact Stop proof must match actual release of B's writer.
-            let host = coordinator.lock().await;
             assert_eq!(host.inspect_storage("storage-two", 1)["state"], "available");
         }
         daemon.abort();

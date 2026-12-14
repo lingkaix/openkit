@@ -9,13 +9,13 @@ fn r5_withdraw_scrubs_before_proof_worker_is_available() {
         let pause = r5::Pause::held().await;
         let data = b"r5-synthetic-private-stage-awaiting-proof-worker";
         assert!(stage(data.len()).is_none());
-        let mut f = Import::start(runtime(&root, host), data, true).await;
+        let mut f = Import::start(runtime(&root, &host), data, true).await;
         let file = timeout(Duration::from_secs(3), async {
             loop {
                 if let Some(file) = stage(data.len()) {
                     break file;
                 }
-                assert!(f.runtime.try_recv().is_none());
+                assert!(f.runtime.attempt_done_rx.try_recv().is_err());
                 tokio::task::yield_now().await;
             }
         })
@@ -24,11 +24,11 @@ fn r5_withdraw_scrubs_before_proof_worker_is_available() {
         tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         f.withdraw();
-        let result = timeout(Duration::from_millis(500), f.runtime.recv()).await;
+        let result = timeout(Duration::from_millis(500), completion(&mut f.runtime)).await;
         let before = (result.is_ok(), released(&file));
         pause.resume().await;
         let event = match result {
-            Ok(e) => e.unwrap(),
+            Ok(e) => e,
             Err(_) => joined(&mut f.runtime).await,
         };
         assert!(
@@ -61,7 +61,6 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
     r5::single_worker(async {
         let root = root("r5-bridge");
         let (mut host, _) = EpochCoordinator::admitted_collection_fixture(&root.0).await;
-        host.r5_install_bridge();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (held, proved) = tokio::sync::oneshot::channel();
@@ -93,15 +92,18 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
             channel,
             openshell_sdk::EdgeAuthInterceptor::noop(),
         ));
-        let (mut runtime, coordinator) = shared_runtime(&root, host);
-        let (mut kernel, _, stop) = release(false);
-        runtime.dispatch_action(stop, None, None);
-        let mut reply = timeout(Duration::from_secs(3), proved)
-            .await
-            .unwrap()
-            .unwrap();
-        let guard = coordinator.lock().await;
-        assert!(guard.has_live_incarnation_bridge(ORIGINAL));
+        let mut session = runtime(&root, &host);
+        let (create, _) = admit(&mut session, sandbox(ORIGINAL, Run));
+        let facts = crate::create_receipt_witness_tests::collection_facts("native-id".into());
+        let env = session.worker_env.clone();
+        let proof_ctx = create.ctx.clone();
+        let proof_facts = facts.clone();
+        let proof = tokio::spawn(async move {
+            crate::file_transfer::prove_sandbox_with_ctx(
+                &env.client, &env.physical_epoch, &proof_facts, &proof_ctx,
+            ).await
+        });
+        let mut reply = timeout(Duration::from_secs(3), proved).await.unwrap().unwrap();
         let headers = http::Response::builder()
             .header("content-type", "application/grpc")
             .body(())
@@ -111,23 +113,49 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         let mut trailers = http::HeaderMap::new();
         trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
         body.send_trailers(trailers).unwrap();
-        // GetSandbox runs on the sole blocking worker. Passing this marker
-        // proves its reply has drained before cancellation and the next grant.
+        let observed = timeout(Duration::from_secs(3), proof).await.unwrap().unwrap().unwrap();
+        assert_eq!(observed.id, "native-id");
+        let bridge = crate::sandbox_bridge::OpenSandboxBridge::new(
+            tokio::spawn(std::future::pending()), "fixture-only".into(), "binding".into(), true,
+        );
+        let bootstrap = crate::openshell_client::WorkerBootstrapMonitor::from_test_task(
+            tokio::spawn(std::future::pending()), bridge.task_handle(),
+        );
+        use crate::host_control::{PublicationProposal, StandingServiceKind, StandingServiceRecord};
+        session.control.publish(create.key.clone(), PublicationProposal::NewSandboxFacts {
+            sandbox_id: ORIGINAL.into(), facts, carrier: None,
+        }, session.clock.now());
+        session.control.publish(create.key.clone(), PublicationProposal::AdoptStandingService {
+            sandbox_id: ORIGINAL.into(), bridge: Some(bridge),
+            service: StandingServiceRecord {
+                kind: StandingServiceKind::Bridge, incarnation_id: ORIGINAL.into(), service_id: "bridge".into(),
+            },
+        }, session.clock.now());
+        session.control.attach_standing_bootstrap(&create.key, ORIGINAL, bootstrap, session.clock.now());
+        session.control.step(ControlEvent::AttemptRunning {
+            key: create.key, facts: json!({"bridgeOpen":true}), sandbox_facts: None, carrier: None,
+        }, session.clock.now());
+        assert!(session.control.sandbox_facts(ORIGINAL).unwrap().bridge_open);
+        assert!(session.control.poll_standing_health_losses().is_empty());
+
+        // Bridge custody now moves in the Stop grant. Hold its first receipt readback
+        // across T22: it must return the live loan without contacting the gateway.
         let marker = r5::Pause::held().await;
+        let (mut kernel, _, stop) = release(false);
+        let grant = start_stop(&mut session, stop);
+        tokio::task::yield_now().await;
         assert!(requests.try_recv().is_err());
-        runtime.dispatch_action(t22(&mut kernel), None, None);
-        drop(guard);
+        expire(&mut session, &grant, t22(&mut kernel));
         marker.resume().await;
-        let event = joined(&mut runtime).await;
+        let exit = timeout(Duration::from_secs(3), crate::create_receipt_witness_tests::next_exit(&mut session))
+            .await.unwrap();
         let extra = requests.try_recv().ok();
         peer.abort();
+        assert_eq!(exit.key, grant.key);
         assert!(extra.is_none(), "new bridge contact after T22: {extra:?}");
-        assert!(
-            coordinator
-                .lock()
-                .await
-                .has_live_incarnation_bridge(ORIGINAL)
-        );
+        assert!(exit.returns.bridge.as_ref().is_some_and(|b| b.harness_ready()));
+        let event = finished(ORIGINAL, session.control.kernel_exec_id_for(&exit.key).unwrap(), exit.outcome.clone());
+        let _ = session.handle_attempt_exit(exit, None, None);
         assert!(matches!(
             event,
             KernelEvent::ExecutorFinished {

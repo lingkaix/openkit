@@ -7945,13 +7945,14 @@ mod tests {
         );
     }
     async fn collect_object(
-        runtime: &mut crate::object_executors::ObjectExecutorRuntime,
+        runtime: &mut crate::SessionControlLoop,
         id: &str,
         spec: serde_json::Value,
         sender: Option<&h2::client::SendRequest<Bytes>>,
     ) -> crate::host_kernel::ExecutorOutcome {
         use crate::host_kernel::{KernelAction, KernelEvent};
-        runtime.dispatch_action(
+        crate::create_receipt_witness_tests::start(
+            runtime,
             KernelAction::StartObject {
                 id: id.to_string(),
                 kind: crate::object_contract::HostObjectKind::Transfer,
@@ -7962,10 +7963,10 @@ mod tests {
             Some("http://nanocore.test"),
             sender,
         );
-        let event = tokio::time::timeout(std::time::Duration::from_secs(8), runtime.recv())
-            .await
-            .expect("collection stalled")
-            .unwrap();
+        let event = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            crate::create_receipt_witness_tests::completion(runtime),
+        ).await.expect("collection stalled");
         let KernelEvent::ExecutorFinished {
             id: actual,
             attempt: 1,
@@ -7986,10 +7987,13 @@ mod tests {
         let root = std::env::temp_dir().join(format!("openkit-h1-dispatch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (coordinator, worktree) = EpochCoordinator::admitted_collection_fixture(&root).await;
-        let mut runtime = crate::create_receipt_witness_tests::executors(
+        let mut runtime = crate::create_receipt_witness_tests::open_session(
             &root,
             &root.join("receipts"),
-            coordinator,
+            &coordinator,
+        );
+        crate::create_receipt_witness_tests::resident(
+            &mut runtime, coordinator.fixture_native_id(EpochCoordinator::COLLECTION_FIXTURE_ID),
         );
         std::fs::write(worktree.join("a"), b"base").unwrap();
         let sandbox = EpochCoordinator::COLLECTION_FIXTURE_ID;

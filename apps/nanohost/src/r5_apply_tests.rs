@@ -1,193 +1,134 @@
-//! C7.2. Inject mismatched completions at the last identity-bearing seam.
-//! Check what the *next* operation can observe, never the return code of
-//! the injected apply. Only the fixture touches the live resource map.
-use super::super::{
-    CreatePlan, EpochCoordinator, LifecycleEffectKind, LifecycleEffectRequest, StopPlan,
+//! C7.2 / D4 / D7. Inject mismatches at the owner and observe the next operation.
+use super::super::EpochCoordinator;
+use crate::SessionControlLoop;
+use crate::create_receipt_witness_tests::{admit, collection_facts, desired, open_session};
+use crate::exec_ctx::Clock;
+use crate::host_control::{
+    AttemptGrant, AttemptKey, AttemptResidue, AttemptReturns, ControlAction, ControlEvent,
+    PublicationProposal, StandingServiceKind, StandingServiceRecord,
 };
-use crate::openshell_client::tests::{CreateGatewayFixture, create_gateway_fixture_for};
+use crate::host_kernel::ExecutorOutcome;
+use crate::object_contract::HostObjectWant::{Absent, Run};
+use crate::release_recut_tests::{sandbox, transfer};
 use crate::session_test_peer::FixtureRoot;
-use std::time::{Duration, Instant};
+use crate::staging::SecretBuf;
+use serde_json::json;
 
 const ID: &str = EpochCoordinator::COLLECTION_FIXTURE_ID;
 const NAME: &str = EpochCoordinator::COLLECTION_FIXTURE_NAME;
 
 impl EpochCoordinator {
-    // Retain the real daemon task outside the coordinator to exercise the production readiness path.
+    // Read physical identity from the fixture's original reservation, not from a provider name.
+    pub(crate) fn fixture_native_id(&self, id: &str) -> String {
+        self.incarnation_bindings()
+            .and_then(|bindings| bindings.admitted_slots.get(id))
+            .and_then(|entry| entry.native_id.clone())
+            .expect("fixture has no admitted native Sandbox")
+    }
+
+    // Keep the daemon alive independently of readiness's mount-owner check.
     pub(crate) fn r5_keep_census_peer(&mut self) -> tokio::task::JoinHandle<()> {
         self.fixture_stop_daemon.take().unwrap()
     }
-    pub(crate) fn r5_install_bridge(&mut self) {
-        let route = tokio::spawn(std::future::pending());
-        let bridge = crate::sandbox_bridge::OpenSandboxBridge::new(
-            route,
-            "fixture-only".into(),
-            "binding".into(),
-            true,
-        );
-        let response = tokio::spawn(std::future::pending());
-        let bootstrap = crate::openshell_client::WorkerBootstrapMonitor::from_test_task(
-            response,
-            bridge.task_handle(),
-        );
-        let live = self.live_sandboxes.get_mut(ID).unwrap();
-        live.bridge = Some(bridge);
-        live.bootstrap = Some(bootstrap);
-        assert!(self.has_live_incarnation_bridge(ID));
-    }
 }
 
-struct Ready {
-    host: EpochCoordinator,
-    plan: CreatePlan,
-    sandbox: openshell_sdk::SandboxRef,
-    peer: CreateGatewayFixture,
-    _root: FixtureRoot,
-}
-impl Drop for Ready {
-    fn drop(&mut self) {
-        self.peer.peer.abort();
-    }
+fn prepare(label: &str) -> (FixtureRoot, SessionControlLoop, AttemptGrant) {
+    let root = FixtureRoot(std::env::temp_dir().join(format!("r5-{label}-{}", std::process::id())));
+    std::fs::create_dir(&root.0).unwrap();
+    let (host, _) = EpochCoordinator::collection_fixture_for(&root.0, NAME);
+    let mut owner = open_session(&root.0, &root.0.join("receipts"), &host);
+    let (create, _) = admit(&mut owner, sandbox(ID, Run));
+    (root, owner, create)
 }
 
-impl Ready {
-    async fn prepare(label: &str) -> Self {
-        let root =
-            FixtureRoot(std::env::temp_dir().join(format!("r5-{label}-{}", std::process::id())));
-        std::fs::create_dir(&root.0).unwrap();
-        let (mut host, _) = EpochCoordinator::collection_fixture_for(&root.0, NAME);
-        host.fixture_invalidation_reports(&root.0);
-        let epoch = host.physical_epoch().to_owned();
-        let storage = crate::persistent_volume::StorageAttachmentRequest {
-            storage_ref: "storage-one".into(),
-            scope_digest: format!("sha256:{}", "b".repeat(64)),
-            layout_digest: crate::persistent_volume::tests::stored_layout().layout_digest(),
-            attachment_generation: 1,
-            targets: vec![crate::persistent_volume::StorageTargetBinding {
-                target: "/workspace".into(),
-                volume_ref: "storage-one-volume".into(),
-            }],
-        };
-        let request = LifecycleEffectRequest::new(
-            &"ab".repeat(32),
-            "attempt_00000000-0000-7000-8000-000000000001",
-            NAME,
-            LifecycleEffectKind::CreateSandbox,
-        );
-        let (client, peer) =
-            create_gateway_fixture_for("ready-collection", NAME, Some((ID, &epoch))).await;
-        let sandbox = client.workspace("default").get_sandbox(NAME).await.unwrap();
-        host.fixture_gateway(client);
-        let plan = host
-            .begin_create_plan(ID, &epoch, &request, &storage, 10)
-            .unwrap();
-        Self {
-            host,
-            plan,
-            sandbox,
-            peer,
-            _root: root,
-        }
-    }
-    fn publish(&mut self) {
-        let _ = self
-            .host
-            .commit_create_ready(&self.plan.cas, self.sandbox.clone(), None);
-    }
-    fn capture_evidence_count(&self) -> usize {
-        self.host
-            .plan_transfer_collect(NAME, "storage-one", &self.plan.storage.scope_digest, 1, 11)
-            .unwrap()
-            .native_provider_values
-            .len()
+fn ready(owner: &mut SessionControlLoop, key: AttemptKey) {
+    owner.control.step(ControlEvent::AttemptRunning {
+        key, facts: json!({"state":"created"}), carrier: None,
+        sandbox_facts: Some(collection_facts("native-id".into())),
+    }, owner.clock.now());
+    assert!(owner.control.has_live_sandbox_named(NAME));
+}
+
+fn evidence() -> PublicationProposal {
+    PublicationProposal::NewProviderMaterial {
+        sandbox_id: ID.into(),
+        binding: crate::openshell_provider_delivery::StaticProviderBinding {
+            metadata: json!({}), profile: Default::default(), provider_name: "test".into(),
+            deployment: "d".into(), workspace: "ws".into(), grant: "g".into(),
+            base_policy: Default::default(), expires_at_ms: None, comparison_values: vec![],
+        },
+        material: SecretBuf::from_string("synthetic".into()),
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r5_wrong_transfer_exec_cannot_change_later_collection() {
-    let mut f = Ready::prepare("transfer-owner").await;
-    f.publish();
-    let mut proof = f
-        .host
-        .plan_prove_incarnation(ID, Some(1), 11, true)
-        .unwrap()
-        .cas;
-    assert_eq!(f.capture_evidence_count(), 0);
-    let mut provider = crate::openshell_provider_delivery::StaticProviderBinding {
-        metadata: serde_json::json!({}),
-        profile: Default::default(),
-        provider_name: "test".into(),
-        deployment: "d".into(),
-        workspace: "ws".into(),
-        grant: "g".into(),
-        base_policy: Default::default(),
-        expires_at_ms: None,
-        comparison_values: vec![],
-    };
-    proof.exec_id = 999;
-    let _ = f
-        .host
-        .commit_static_provider_evidence(&proof, &mut provider, "synthetic");
-    assert_eq!(
-        f.capture_evidence_count(),
-        0,
-        "foreign execution changed collection inputs"
-    );
-    proof.exec_id = 11;
-    let _ = f
-        .host
-        .commit_static_provider_evidence(&proof, &mut provider, "synthetic");
-    assert_eq!(
-        f.capture_evidence_count(),
-        1,
-        "the matching execution must still work"
-    );
+    let (_root, mut owner, create) = prepare("transfer-owner");
+    ready(&mut owner, create.key.clone());
+    let mut object = transfer("import", ID);
+    object.spec = json!({"operation":"import","incarnationId":ID,"sandboxId":ID,
+        "attachmentGeneration":1,"slot":"runtime-credential","relativePath":"private/input",
+        "entryKind":"file","credentialSlot":true,"hasProviderBinding":true});
+    let (grant, _) = admit(&mut owner, object);
+    let target = &grant.sandbox_facts.as_ref().unwrap().sandbox_id;
+    let stale = AttemptKey::new("import", create.key.attempt_id);
+    assert_ne!(stale, grant.key);
+    // The production collect worker receives exactly these views, not the publication result.
+    assert!(owner.control.provider_secret_views(target).is_empty());
+    owner.control.publish(stale, evidence(), owner.clock.now());
+    assert!(owner.control.provider_secret_views(target).is_empty(), "foreign execution changed collection inputs");
+    owner.control.publish(grant.key, evidence(), owner.clock.now());
+    assert_eq!(owner.control.provider_secret_views(target).len(), 1, "matching execution must still work");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r5_wrong_native_pending_cannot_republish_sandbox_or_release_stop() {
-    let mut f = Ready::prepare("stop-native").await;
-    f.publish();
-    assert!(f.host.can_start_incarnation_bridge(ID));
-    let epoch = f.host.physical_epoch().to_owned();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let StopPlan::Original(stop) = f.host.begin_stop_plan(ID, &epoch, NAME, deadline, 12) else {
-        panic!("original stop required")
-    };
-    assert!(!f.host.can_start_incarnation_bridge(ID));
-    let mut identity = stop.cas;
-    assert_eq!(
-        identity.expected_native_id.as_deref(),
-        Some(f.sandbox.id.as_str())
+    let (_root, mut owner, create) = prepare("stop-native");
+    ready(&mut owner, create.key);
+    let (stop, loans) = admit(&mut owner, sandbox(ID, Absent));
+    assert_eq!(stop.sandbox_facts.unwrap().native_id.as_deref(), Some("native-id"));
+    assert!(!owner.control.has_live_sandbox_named(NAME));
+    let actions = owner.control.exited(
+        stop.key,
+        ExecutorOutcome::Unknown { what: "pending".into(), inspection: "required".into(), detail: None },
+        AttemptReturns {
+            sandbox_id: loans.sandbox_id, carrier: loans.carrier, bridge: loans.bridge,
+            late_native_id: Some("other-native".into()), cleanup_facts: None,
+        },
+        AttemptResidue::Unknown, None, owner.clock.now(),
     );
-    identity.expected_native_id = Some("other-native".into());
-    let _ = f
-        .host
-        .commit_stop_original_pending(&identity, stop.resources, false);
-    let can_open = f.host.can_start_incarnation_bridge(ID);
-    let displaced = matches!(
-        f.host.begin_stop_plan(ID, &epoch, NAME, deadline, 13),
-        StopPlan::Original(_)
-    );
-    assert_eq!(
-        (can_open, displaced),
-        (false, false),
-        "wrong native completion restored resources or displaced Stop 12"
-    );
+    let now = owner.clock.now();
+    let retry = desired(&mut owner, sandbox(ID, Absent), now);
+    assert!(!actions.iter().chain(&retry).any(|a| matches!(a, ControlAction::SpawnAttempt { .. })));
+    assert!(!owner.control.has_live_sandbox_named(NAME));
+    let retained = owner.control.readiness_known_sandboxes();
+    assert_eq!(retained.len(), 1);
+    assert!(retained[0].stop_in_progress);
+    assert_eq!(retained[0].native_id.as_deref(), Some("native-id"), "wrong native completion displaced Stop identity");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r5_incomplete_ready_leaves_create_recoverable() {
-    let mut f = Ready::prepare("atomic").await;
-    let row = f.host.live_sandboxes.remove(ID).unwrap();
-    f.publish();
-    let exposed = f.host.plan_transfer_export(ID, 11).is_ok();
-    // Restore only the missing prerequisite. The original completion must
-    // still be applicable, without a new admission or owner.
-    assert!(f.host.live_sandboxes.insert(ID.to_owned(), row).is_none());
-    f.publish();
-    assert_eq!(
-        (exposed, f.host.can_start_incarnation_bridge(ID)),
-        (false, true),
-        "rejected Ready published a native identity or consumed the original claim"
-    );
+    let (_root, mut owner, create) = prepare("atomic");
+    let publish_bridge = |owner: &mut SessionControlLoop| {
+        owner.control.publish(create.key.clone(), PublicationProposal::AdoptStandingService {
+            sandbox_id: ID.into(),
+            service: StandingServiceRecord {
+                kind: StandingServiceKind::Bridge, incarnation_id: ID.into(), service_id: "bridge".into(),
+            },
+            bridge: None,
+        }, owner.clock.now());
+    };
+    publish_bridge(&mut owner);
+    assert!(owner.control.sandbox_facts(ID).is_none());
+    assert!(!owner.control.has_live_sandbox_named(NAME));
+    // Restore just the missing facts and retry the identical standing handoff with the same key.
+    owner.control.publish(create.key.clone(), PublicationProposal::NewSandboxFacts {
+        sandbox_id: ID.into(), facts: collection_facts("native-id".into()), carrier: None,
+    }, owner.clock.now());
+    publish_bridge(&mut owner);
+    let facts = owner.control.sandbox_facts(ID).unwrap();
+    assert_eq!(facts.native_id.as_deref(), Some("native-id"));
+    assert!(facts.bridge_open && owner.control.has_live_sandbox_named(NAME));
+    assert_eq!(facts.standing_services.len(), 1);
 }
