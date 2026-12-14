@@ -3198,6 +3198,56 @@ function applyNanoHostOwnerMutation(
                 throw new ControlProductPreconditionError();
               }
             }
+            if (pre.expectedContributors) {
+              if (
+                mutation.input.kind !== 'activate' &&
+                'authorizedContributorRefs' in mutation.input &&
+                mutation.input.authorizedContributorRefs.length !== pre.expectedContributors.length
+              ) {
+                throw new WorkerStorageBindingError(
+                  'authorization_denied',
+                  'Worker storage contributor is not currently authorized.'
+                );
+              }
+              if (pre.expectedContributors.length > 0) {
+                if (workspace?.state !== 'active') {
+                  throw new WorkerStorageBindingError(
+                    'authorization_denied',
+                    'Worker storage contributor is not currently authorized.'
+                  );
+                }
+                let wsRead: ReturnType<typeof openAdmittedWorkspaceReadDb> | undefined;
+                try {
+                  wsRead = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
+                  for (const contributor of pre.expectedContributors) {
+                    if (
+                      contributor.workspaceId !== attempt.workspaceId ||
+                      !isCanonicalUserActive(coreDb, contributor.responsibleUserId)
+                    ) {
+                      throw new WorkerStorageBindingError(
+                        'authorization_denied',
+                        'Worker storage contributor is not currently authorized.'
+                      );
+                    }
+                    const memberRow = wsRead.sqlite
+                      .prepare(
+                        'SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?'
+                      )
+                      .get(attempt.workspaceId, contributor.responsibleUserId) as
+                      | { readonly status: string }
+                      | undefined;
+                    if (memberRow?.status !== 'active') {
+                      throw new WorkerStorageBindingError(
+                        'authorization_denied',
+                        'Worker storage contributor is not currently authorized.'
+                      );
+                    }
+                  }
+                } finally {
+                  wsRead?.sqlite.close();
+                }
+              }
+            }
           }
           const admitted = {
             coreDb,

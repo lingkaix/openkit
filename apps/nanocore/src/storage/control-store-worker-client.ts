@@ -376,6 +376,7 @@ import {
   type ControlNanoHostTerminalReleaseInput,
   ControlNanoHostTerminalReleaseInputSchema,
   ControlNanoHostUnusedPreparationReleaseInputSchema,
+  CoreJournalRefusal,
   type RetirementInspectionIntent,
   RetirementInspectionIntentSchema,
   readCoreJournalLineage,
@@ -7051,7 +7052,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         error.commit === 'not-committed' &&
         error.domain?.operation === 'item'
       )
-        throw new Error(error.domain.message);
+        throw new OperationError('conflict', error.domain.message, 409);
       throw error;
     }
   }
@@ -7077,7 +7078,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             error.commit === 'not-committed' &&
             error.domain?.operation === 'event'
           )
-            throw new Error(error.domain.message);
+            throw new OperationError('conflict', error.domain.message, 409);
           throw error;
         }
       },
@@ -9632,10 +9633,13 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         }
         if (input.kind === 'image-result' && error.domain.reasonCode === 'image_result_conflict')
           throw new WorkerImageSettlementConflict();
-        const failure = new Error(error.domain.message);
+        if (input.kind === 'image-intent') throw error;
+        const failure = new CoreJournalRefusal(
+          error.domain.message,
+          error.domain.reasonCode as ConstructorParameters<typeof CoreJournalRefusal>[1]
+        );
         if (error.domain.reasonCode && input.kind === 'idle-intent')
           Object.assign(failure, {
-            reasonCode: error.domain.reasonCode,
             executionRef: {
               owner: { kind: 'server' },
               executionId: `idle-cleanup:${JSON.parse(input.intentJson).carriage.requestId}`,

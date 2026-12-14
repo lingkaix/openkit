@@ -1299,6 +1299,7 @@
             "ControlCoreImageResult",
             "ControlCoreJournalInput",
             "ControlCoreNanoHostResultInput",
+            "CoreJournalRefusal",
             "isNanoHostResultCoreJournalKind"
           ]
         },
