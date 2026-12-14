@@ -24,7 +24,9 @@ pub(crate) use image_acquisition::{
     ImageEffectRequest,
 };
 
-pub(crate) use sandbox_worker::{ControlPublicationMsg, OwnerControlBridge, SandboxWorkerDeps};
+pub(crate) use sandbox_worker::{
+    ControlPublicationMsg, OwnerControlBridge, SandboxStopWorkerDeps, SandboxWorkerDeps,
+};
 #[cfg(test)]
 pub(crate) use sandbox_worker::{
     parse_sandbox_environment, parse_storage_attachment, stopped_writer_projection,

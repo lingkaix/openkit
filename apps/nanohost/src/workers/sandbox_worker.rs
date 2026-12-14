@@ -307,7 +307,7 @@ impl super::file_transfer::ProviderPublisher for OwnerControlBridge {
     }
 }
 
-/// Immutable per-Epoch backend handles cloned into Sandbox Start/Stop workers (zero mutexes, zero `EpochCoordinator`).
+/// Immutable per-Epoch backend handles cloned into Sandbox Start workers (zero mutexes, zero `EpochCoordinator`).
 #[derive(Clone)]
 #[allow(dead_code)]
 pub struct SandboxWorkerDeps {
@@ -332,6 +332,43 @@ pub struct SandboxWorkerDeps {
     pub fixture_storage_failure: Option<&'static str>,
     #[cfg(test)]
     pub has_s0_docker: bool,
+}
+
+/// Narrow per-Epoch backend handles cloned into Sandbox Stop workers ONLY (U10 Ruling 7 / H10 / R2-8).
+///
+/// Intentionally omits Run-only ports (`route_projection`, `mount_namespace`, Run-only storage
+/// fixtures) and implements NO conversion from `SandboxWorkerDeps`.
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct SandboxStopWorkerDeps {
+    pub physical_epoch: String,
+    pub client: NanoHostOpenShellClient,
+    pub persistent_volumes: PersistentVolumeStore,
+    pub docker_socket: PathBuf,
+    pub run_root: PathBuf,
+    pub docker_ingress: Option<DockerIngressHandle>,
+    pub source_projection: Option<SourceProjection>,
+    pub receipts: SharedReceiptStore,
+    pub owner: OwnerControlBridge,
+    pub vault: StandingResourceVault,
+    pub startup_context: SpanContext,
+    #[cfg(test)]
+    pub fixture_stop_cgroup_root: Option<PathBuf>,
+}
+
+impl SandboxStopWorkerDeps {
+    async fn trigger_epoch_fence(&self, fault: crate::epoch_runtime::EpochFault) {
+        self.vault.trigger_epoch_fence(fault).await;
+    }
+
+    pub async fn run_stop_attempt(
+        self,
+        grant: AttemptGrant,
+        loans: AttemptLoans,
+        handle: AttemptHandle,
+    ) -> AttemptWorkResult {
+        run_sandbox_stop_attempt(self, grant, loans, handle).await
+    }
 }
 
 impl SandboxWorkerDeps {
@@ -372,15 +409,6 @@ impl SandboxWorkerDeps {
         handle: AttemptHandle,
     ) -> AttemptWorkResult {
         run_sandbox_start_attempt(self, grant, loans, handle).await
-    }
-
-    pub async fn run_stop_attempt(
-        self,
-        grant: AttemptGrant,
-        loans: AttemptLoans,
-        handle: AttemptHandle,
-    ) -> AttemptWorkResult {
-        run_sandbox_stop_attempt(self, grant, loans, handle).await
     }
 }
 
@@ -1931,7 +1959,16 @@ async fn issue_sandbox_create(
             let absent = resident.is_none();
             let resident_id = resident.map(|s| s.id);
             let stopped = execute_physical_stop_once(
-                deps,
+                PhysicalStopPorts {
+                    client: &deps.client,
+                    persistent_volumes: &deps.persistent_volumes,
+                    docker_socket: &deps.docker_socket,
+                    run_root: &deps.run_root,
+                    docker_ingress: &deps.docker_ingress,
+                    source_projection: &deps.source_projection,
+                    #[cfg(test)]
+                    fixture_stop_cgroup_root: &deps.fixture_stop_cgroup_root,
+                },
                 handle,
                 &name,
                 resident_id.as_deref(),
@@ -2094,9 +2131,20 @@ enum PhysicalStopStep {
     },
 }
 
+struct PhysicalStopPorts<'a> {
+    client: &'a NanoHostOpenShellClient,
+    persistent_volumes: &'a PersistentVolumeStore,
+    docker_socket: &'a PathBuf,
+    run_root: &'a PathBuf,
+    docker_ingress: &'a Option<DockerIngressHandle>,
+    source_projection: &'a Option<SourceProjection>,
+    #[cfg(test)]
+    fixture_stop_cgroup_root: &'a Option<PathBuf>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_physical_stop_once(
-    deps: &SandboxWorkerDeps,
+    deps: PhysicalStopPorts<'_>,
     handle: &AttemptHandle,
     name: &str,
     native: Option<&str>,
@@ -2151,7 +2199,7 @@ async fn execute_physical_stop_once(
         // Step B: Observe private Docker containers + cgroup membership natively async.
         let containers = ctx
             .run_cancellable(StopContainers::observe(
-                &deps.docker_socket,
+                deps.docker_socket,
                 name,
                 native,
                 admitted,
@@ -2177,7 +2225,7 @@ async fn execute_physical_stop_once(
                         crate::observe::Observation::before_delete(
                             handle,
                             ctx,
-                            &deps.docker_socket,
+                            deps.docker_socket,
                             native_id,
                             name,
                         ),
@@ -2334,8 +2382,8 @@ async fn execute_physical_stop_once(
 /// Executes one `sandbox.release` (Stop) attempt via `GuardedMutation`, `&ExecCtx`, `SharedReceiptStore`,
 /// lent `carrier` + `bridge`, and `OwnerControlBridge` (D1–D8, O3, W8).
 #[allow(dead_code)]
-pub async fn run_sandbox_stop_attempt(
-    deps: SandboxWorkerDeps,
+async fn run_sandbox_stop_attempt(
+    deps: SandboxStopWorkerDeps,
     grant: AttemptGrant,
     mut loans: AttemptLoans,
     handle: AttemptHandle,
@@ -2347,7 +2395,7 @@ pub async fn run_sandbox_stop_attempt(
 }
 
 async fn run_sandbox_stop_inner(
-    deps: &SandboxWorkerDeps,
+    deps: &SandboxStopWorkerDeps,
     grant: &AttemptGrant,
     loans: &mut AttemptLoans,
     handle: &AttemptHandle,
@@ -2765,7 +2813,7 @@ async fn run_sandbox_stop_inner(
 
 #[allow(clippy::too_many_arguments)]
 async fn issue_sandbox_stop(
-    deps: &SandboxWorkerDeps,
+    deps: &SandboxStopWorkerDeps,
     handle: &AttemptHandle,
     spec: &HostSandboxObjectSpec,
     locator: &str,
@@ -2963,7 +3011,16 @@ async fn issue_sandbox_stop(
             };
         }
         let step = execute_physical_stop_once(
-            deps,
+            PhysicalStopPorts {
+                client: &deps.client,
+                persistent_volumes: &deps.persistent_volumes,
+                docker_socket: &deps.docker_socket,
+                run_root: &deps.run_root,
+                docker_ingress: &deps.docker_ingress,
+                source_projection: &deps.source_projection,
+                #[cfg(test)]
+                fixture_stop_cgroup_root: &deps.fixture_stop_cgroup_root,
+            },
             handle,
             locator,
             native_id,
@@ -3025,7 +3082,7 @@ async fn issue_sandbox_stop(
 }
 
 fn build_exact_stop_issue_result(
-    deps: &SandboxWorkerDeps,
+    deps: &SandboxStopWorkerDeps,
     spec: &HostSandboxObjectSpec,
     storage_ref: &str,
     scope_digest: &str,
@@ -3291,10 +3348,24 @@ mod tests {
             ),
             None,
         );
+        let stop_deps = SandboxStopWorkerDeps {
+            physical_epoch: deps.physical_epoch,
+            client: deps.client,
+            persistent_volumes: deps.persistent_volumes,
+            docker_socket: deps.docker_socket,
+            run_root: deps.run_root,
+            docker_ingress: deps.docker_ingress,
+            source_projection: deps.source_projection,
+            receipts: deps.receipts,
+            owner: deps.owner,
+            vault: deps.vault,
+            startup_context: deps.startup_context,
+            fixture_stop_cgroup_root: deps.fixture_stop_cgroup_root,
+        };
         let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
             runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                run_sandbox_stop_attempt(deps, g, l, h)
+                stop_deps.run_stop_attempt(g, l, h)
             }),
             SpawnOutcome::Registered { .. }
         ));

@@ -757,23 +757,48 @@ impl SessionControlLoop {
                     let operation_tag = contract::Contract::spec_operation_tag(kind, &grant.spec);
                     let startup_context = self.worker_env.startup_context.clone();
                     let outcome = match kind {
-                        HostObjectKind::Sandbox => {
-                            let deps = self.sandbox_deps.clone();
-                            self.attempt_runtime.spawn(
-                                grant,
-                                loans,
-                                move |g, l, h| async move {
-                                    match op {
-                                        AttemptOp::StartObject => {
-                                            deps.run_start_attempt(g, l, h).await
-                                        }
-                                        AttemptOp::StopObject => {
-                                            deps.run_stop_attempt(g, l, h).await
-                                        }
-                                    }
-                                },
-                            )
-                        }
+                        HostObjectKind::Sandbox => match op {
+                            AttemptOp::StartObject => {
+                                let deps = self.sandbox_deps.clone();
+                                self.attempt_runtime.spawn(
+                                    grant,
+                                    loans,
+                                    move |g, l, h| async move {
+                                        deps.run_start_attempt(g, l, h).await
+                                    },
+                                )
+                            }
+                            AttemptOp::StopObject => {
+                                let deps = workers::SandboxStopWorkerDeps {
+                                    physical_epoch: self.sandbox_deps.physical_epoch.clone(),
+                                    client: self.sandbox_deps.client.clone(),
+                                    persistent_volumes: self
+                                        .sandbox_deps
+                                        .persistent_volumes
+                                        .clone(),
+                                    docker_socket: self.sandbox_deps.docker_socket.clone(),
+                                    run_root: self.sandbox_deps.run_root.clone(),
+                                    docker_ingress: self.sandbox_deps.docker_ingress.clone(),
+                                    source_projection: self.sandbox_deps.source_projection.clone(),
+                                    receipts: self.sandbox_deps.receipts.clone(),
+                                    owner: self.sandbox_deps.owner.clone(),
+                                    vault: self.sandbox_deps.vault.clone(),
+                                    startup_context: self.sandbox_deps.startup_context.clone(),
+                                    #[cfg(test)]
+                                    fixture_stop_cgroup_root: self
+                                        .sandbox_deps
+                                        .fixture_stop_cgroup_root
+                                        .clone(),
+                                };
+                                self.attempt_runtime.spawn(
+                                    grant,
+                                    loans,
+                                    move |g, l, h| async move {
+                                        deps.run_stop_attempt(g, l, h).await
+                                    },
+                                )
+                            }
+                        },
                         HostObjectKind::Image => {
                             let deps = workers::ImageWorkerDeps::for_session(
                                 self.worker_env.image_store.clone(),
