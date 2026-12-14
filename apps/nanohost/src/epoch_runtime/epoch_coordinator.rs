@@ -1394,6 +1394,24 @@ impl EpochCoordinator {
 
 }
 
+/// Narrow off-loop probe checking watched Harness tasks without borrowing `EpochCoordinator` (H10/U8).
+pub struct HarnessLivenessProbe {
+    harness_tasks: Arc<Mutex<Option<HarnessTaskHandles>>>,
+    fence_tx: mpsc::SyncSender<Option<EpochFault>>,
+}
+
+impl HarnessLivenessProbe {
+    /// Checks watched Harness tasks off-loop and signals the Epoch monitor fence on failure.
+    pub fn check_watched_tasks(self) -> Result<(), EpochFault> {
+        if let Some(failure) = EpochMemberMonitor::watched_task_failure(&self.harness_tasks) {
+            let fault = EpochFault::MemberExited(Some(failure));
+            let _ = self.fence_tx.try_send(Some(fault.clone()));
+            return Err(fault);
+        }
+        Ok(())
+    }
+}
+
 /// Snapshot inputs captured purely in memory before off-loop readiness observation (O1, D11).
 pub struct ReadinessCheckInput {
     docker_socket: PathBuf,
@@ -1729,10 +1747,18 @@ impl EpochCoordinator {
     /// Live Sandboxes are already authenticated against `HostControl`'s admitted target records,
     /// active mounts, volume ledger, and confirmed Create receipts during `execute_readiness_check_shared`;
     /// no secondary `admitted_slots` filter is applied.
-    pub fn commit_readiness_check(
+    /// Validates readiness output and advances monotonic `host_sequence` purely in memory (U8),
+    /// returning the narrow `(InspectionState, ReadinessInventory)` pair for off-loop recording.
+    pub fn prepare_readiness_inventory_commit(
         &mut self,
         output: ReadinessCheckOutput,
-    ) -> Result<(), &'static str> {
+    ) -> Result<
+        (
+            Arc<crate::observe::InspectionState>,
+            crate::observe::ReadinessInventory,
+        ),
+        &'static str,
+    > {
         let live_sandboxes: Vec<String> = output.confirmed_ids;
         if live_sandboxes.is_empty()
             && output.live_mounts.is_empty()
@@ -1746,14 +1772,26 @@ impl EpochCoordinator {
             .filter(|sequence| *sequence <= 9_007_199_254_740_991)
             .ok_or("Sandbox readiness sequence exhausted")?;
         let host_sequence = self.host_sequence;
-        self.inspection_state()
-            .ok_or("Sandbox readiness observation unavailable")?
-            .record_readiness_inventory(crate::observe::ReadinessInventory {
+        let state = self
+            .inspection_state()
+            .ok_or("Sandbox readiness observation unavailable")?;
+        Ok((
+            state,
+            crate::observe::ReadinessInventory {
                 host_sequence,
                 slot_count: output.slot_count,
                 live_sandboxes,
                 live_mounts: output.live_mounts.into_iter().collect(),
-            })
+            },
+        ))
+    }
+
+    pub fn commit_readiness_check(
+        &mut self,
+        output: ReadinessCheckOutput,
+    ) -> Result<(), &'static str> {
+        let (state, inventory) = self.prepare_readiness_inventory_commit(output)?;
+        state.record_readiness_inventory(inventory)
     }
 
     /// Returns only the ended startup context for one optional later-effect link.
@@ -1785,18 +1823,41 @@ impl EpochCoordinator {
         Ok(())
     }
 
-    /// Takes the pending renewed writer proof and volume store so readiness commit can run
-    /// off the control driver without holding the coordinator lock across blocking I/O (H-P6).
-    pub fn take_renewed_writer_commit(
+    /// Takes narrow off-loop ports for readiness commit (H10 / U8) without sharing or locking
+    /// `EpochCoordinator` with any worker task. Performs only lock-free atomic/non-blocking checks
+    /// on the loop; watched-task lock inspection runs off-loop via the returned `HarnessLivenessProbe`.
+    pub fn take_readiness_commit_ports(
         &mut self,
-    ) -> (
-        Option<WriterAbsenceProof<'static>>,
-        crate::durable_store::PersistentVolumeStore,
-    ) {
+    ) -> Result<
         (
+            Option<WriterAbsenceProof<'static>>,
+            crate::durable_store::PersistentVolumeStore,
+            HarnessLivenessProbe,
+        ),
+        Option<EpochFault>,
+    > {
+        if self.monitor.member_failure_signal.is_failed() {
+            return Err(self.monitor.member_failure.try_recv().ok());
+        }
+        match self.monitor.member_failure.try_recv() {
+            Ok(fault) => return Err(Some(fault)),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(Some(EpochFault::MemberExited(Some(MemberFailure::new(
+                    MemberFailureSubject::Unknown,
+                    MemberObservation::ProofUnavailable(MemberProofKind::MonitorDisconnected),
+                )))));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let liveness_probe = HarnessLivenessProbe {
+            harness_tasks: Arc::clone(&self.monitor.harness_tasks),
+            fence_tx: self.monitor.fence.clone(),
+        };
+        Ok((
             self.renewed_writer_proof.take(),
             self.persistent_volumes.clone(),
-        )
+            liveness_probe,
+        ))
     }
 
     /// Restores an unconsumed renewed writer proof if readiness commit did not complete.
@@ -4060,20 +4121,6 @@ fn wait_for_child_success(child: &mut Child, deadline: Instant) -> bool {
     let _ = child.kill();
     let _ = child.wait();
     false
-}
-
-/// Shared async lock owner for `EpochCoordinator` held by the root runtime driver.
-#[derive(Clone)]
-pub struct SharedEpochCoordinator(Arc<tokio::sync::Mutex<EpochCoordinator>>);
-
-impl SharedEpochCoordinator {
-    pub fn new(coordinator: EpochCoordinator) -> Self {
-        Self(Arc::new(tokio::sync::Mutex::new(coordinator)))
-    }
-
-    pub async fn lock(&self) -> tokio::sync::MutexGuard<'_, EpochCoordinator> {
-        self.0.lock().await
-    }
 }
 
 fn terminate_children(children: &mut [Child]) {

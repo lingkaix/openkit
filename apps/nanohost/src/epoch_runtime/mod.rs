@@ -41,7 +41,7 @@ pub(crate) use fixtures::{
     tests,
 };
 
-pub(crate) use epoch_coordinator::{EpochCoordinator, EpochPlan, SharedEpochCoordinator};
+pub(crate) use epoch_coordinator::{EpochCoordinator, EpochPlan};
 #[cfg(test)]
 pub(crate) use epoch_coordinator::{RuntimeBackend, configured_backend};
 
