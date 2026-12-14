@@ -94,6 +94,9 @@ mod target_table {
         pub(super) op: AttemptOp,
         pub(super) target_sandbox_id: String,
         pub(super) expected_incarnation_id: String,
+        pub(super) expected_origin_physical_epoch: Option<String>,
+        pub(super) expected_lease_id: Option<String>,
+        pub(super) expected_create_request_id: Option<String>,
         pub(super) expected_attachment_generation: Option<u64>,
         pub(super) expected_storage_ref: Option<String>,
         pub(super) expected_scope_digest: Option<String>,
@@ -208,8 +211,8 @@ mod target_table {
                             OwnedSandboxState {
                                 object_id: key.object_id.clone(),
                                 sandbox_name,
-                                original_request: parsed.create_request_id,
-                                lease_id: parsed.lease_id,
+                                original_request: parsed.create_request_id.clone(),
+                                lease_id: parsed.lease_id.clone(),
                                 storage_targets,
                                 published: false,
                                 facts,
@@ -227,6 +230,9 @@ mod target_table {
                             op,
                             target_sandbox_id: parsed.sandbox_id,
                             expected_incarnation_id: parsed.incarnation_id,
+                            expected_origin_physical_epoch: Some(parsed.origin_physical_epoch),
+                            expected_lease_id: Some(parsed.lease_id),
+                            expected_create_request_id: Some(parsed.create_request_id),
                             expected_attachment_generation: Some(
                                 parsed.storage.attachment_generation,
                             ),
@@ -254,6 +260,9 @@ mod target_table {
                             op,
                             target_sandbox_id: sandbox_id,
                             expected_incarnation_id: incarnation_id,
+                            expected_origin_physical_epoch: None,
+                            expected_lease_id: None,
+                            expected_create_request_id: None,
                             expected_attachment_generation: Some(attachment_generation),
                             expected_storage_ref: None,
                             expected_scope_digest: None,
@@ -270,6 +279,9 @@ mod target_table {
                             op,
                             target_sandbox_id: sandbox_id,
                             expected_incarnation_id: incarnation_id,
+                            expected_origin_physical_epoch: None,
+                            expected_lease_id: None,
+                            expected_create_request_id: None,
                             expected_attachment_generation: None,
                             expected_storage_ref: None,
                             expected_scope_digest: None,
@@ -289,6 +301,9 @@ mod target_table {
                             op,
                             target_sandbox_id: sandbox_id,
                             expected_incarnation_id: incarnation_id,
+                            expected_origin_physical_epoch: None,
+                            expected_lease_id: None,
+                            expected_create_request_id: None,
                             expected_attachment_generation: Some(attachment_generation),
                             expected_storage_ref: Some(storage_ref),
                             expected_scope_digest: Some(scope_digest),
@@ -408,9 +423,33 @@ mod target_table {
             let Some(owned) = self.sandbox_state.get_mut(&binding.target_sandbox_id) else {
                 return (None, AttemptLoans::empty());
             };
-            if owned.facts.sandbox_id != binding.target_sandbox_id
-                || owned.facts.incarnation_id != binding.expected_incarnation_id
-            {
+            let identity_matches = owned.object_id == binding.object_id
+                && owned.facts.sandbox_id == binding.target_sandbox_id
+                && owned.facts.incarnation_id == binding.expected_incarnation_id
+                && binding
+                    .expected_origin_physical_epoch
+                    .as_deref()
+                    .is_none_or(|e| owned.facts.origin_physical_epoch == e)
+                && binding
+                    .expected_lease_id
+                    .as_deref()
+                    .is_none_or(|l| owned.lease_id == l)
+                && binding
+                    .expected_create_request_id
+                    .as_deref()
+                    .is_none_or(|r| owned.original_request == r)
+                && binding
+                    .expected_attachment_generation
+                    .is_none_or(|g| owned.facts.storage.attachment_generation == g)
+                && binding
+                    .expected_storage_ref
+                    .as_deref()
+                    .is_none_or(|s| owned.facts.storage.storage_ref == s)
+                && binding
+                    .expected_scope_digest
+                    .as_deref()
+                    .is_none_or(|s| owned.facts.storage.scope_digest == s);
+            if !identity_matches {
                 return (None, AttemptLoans::empty());
             }
             owned.stop_in_progress = true;
@@ -1579,7 +1618,9 @@ impl HostControl {
                     self.targets.finish_proved_stop_for_object(&id);
                 }
                 KernelAction::PriorEpochReconciledOmitted { id } => {
-                    self.targets.finish_proved_stop_for_object(&id);
+                    // U4 / T26 / H5: retire the target record independently of receipt retention
+                    // so prior-Epoch facts can never reach a subsequent grant for the same IDs.
+                    self.targets.retire_owned_by_object(&id);
                     self.objects.remove(&id);
                     self.object_revoked.remove(&id);
                 }
