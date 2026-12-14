@@ -51,7 +51,7 @@ export const HOST_AUTHORITY_OPERATION_DISCIPLINE = Object.freeze({
   'core-journal.image-intent': 'current-ready-and-connection',
   'core-journal.image-result': 'original-record-or-allocation',
   'core-journal.image-abandon': 'original-record-or-allocation',
-  'core-journal.idle-intent': 'current-ready-and-connection',
+  'core-journal.idle-intent': 'original-record-or-allocation',
   'core-journal.idle-delete-scope': 'original-record-or-allocation',
   'core-journal.idle-delete-result': 'original-record-or-allocation',
   'core-journal.idle-settle': 'original-record-or-allocation',

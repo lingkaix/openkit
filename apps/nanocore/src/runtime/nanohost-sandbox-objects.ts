@@ -99,7 +99,7 @@ export function buildTurnSandboxObjectSpec(input: {
     ...(input.carriage.environment && typeof input.carriage.environment === 'object'
       ? { environment: input.carriage.environment as Record<string, string> }
       : {}),
-    createInput: { ...input.carriage },
+    createInput: structuredClone(input.carriage),
   });
 }
 

@@ -17,7 +17,8 @@ export class ControlStoreWorkerError extends Error {
     readonly code: ControlWorkerFailureCode,
     readonly commit: 'not-committed' | 'unknown',
     readonly domain?: ControlWorkerDomainRefusal,
-    readonly classified?: CoreWriteClassifiedOutcome
+    readonly classified?: CoreWriteClassifiedOutcome,
+    readonly ack?: CommandFinalAck | null
   ) {
     super('Control database writer operation failed.');
     this.name = 'ControlStoreWorkerError';
@@ -41,7 +42,8 @@ export function classifyControlStoreWorkerFailure(input: {
   readonly error: ControlStoreWorkerError;
   readonly provedNotStartedTemporaryCause?: ProvedTemporaryCause | undefined;
 }): CoreWriteClassifiedOutcome {
-  const { originalKey, ack, error, provedNotStartedTemporaryCause } = input;
+  const { originalKey, error, provedNotStartedTemporaryCause } = input;
+  const ack = input.ack ?? error.ack ?? null;
   const domainMsg = domainRefusalMessage(error.domain);
   if (error.classified) {
     return classifyOutcomeFromAckEvidence({

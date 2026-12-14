@@ -1,5 +1,15 @@
+import { lstatSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
+import type {
+  CoreWriteReadWorkerReply,
+  CoreWriteReadWorkerRequest,
+} from './core-write-c2a-read-worker.js';
 import type { FrozenCoreWriteCommand } from './core-write-command.js';
 import {
   type CommandFinalAck,
@@ -8,12 +18,19 @@ import {
   tryMainRevoke,
   tryMainRevokeStagePlan,
 } from './core-write-decision-word.js';
+import type { OpeningGeneration } from './core-write-lifecycle.js';
 import type {
   CoreWriteLostAckReconciler,
   CoreWriteOriginalKey,
   CoreWriteReadbackEvidence,
   IsolatedHostRecord,
 } from './core-write-original-key.js';
+import type {
+  AsyncReadResult,
+  BoundedSnapshotReadRequest,
+  CoreWriteReadQueryMap,
+  CoreWriteReadQueryName,
+} from './core-write-reads.js';
 import {
   CoreWriteTestSeamNotBoundError,
   type CoreWriteTestSeams,
@@ -32,7 +49,11 @@ import {
   type WorkerPauseObservation,
   type WorkerSeamTarget,
 } from './core-write-test-seams.js';
-import { nowMonotonicMs } from './core-write-time.js';
+import {
+  type AbsoluteMonotonicDeadline,
+  hasRemainingTime,
+  nowMonotonicMs,
+} from './core-write-time.js';
 
 /** Product readback delegate invoked by C1 after a host's real worker exit + reattach (W8, 01:15Z SUP-ANSWER). */
 export type ProductReadbackRouteExecutor = (input: {
@@ -697,5 +718,238 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
     this.dropReplyWaiters.clear();
     this.armedReattachFaults = [];
     this.seededCommandId = null;
+  }
+}
+
+/**
+ * Dedicated off-Main bounded WAL snapshot read worker bridge (W6).
+ * Kept outside `control-store-worker-client.ts` so the writer client maintains its single `.postMessage(` site (D1-W11-2).
+ */
+export class CoreWriteC1ReadWorkerClient {
+  private worker: Worker | null = null;
+  private nextId = 0;
+  private readonly pending = new Map<
+    number,
+    {
+      resolve: (reply: CoreWriteReadWorkerReply) => void;
+      reject: (error: Error) => void;
+    }
+  >();
+  private readonly registered = new Map<string, OpeningGeneration>();
+
+  private ensureWorker(): Worker {
+    if (this.worker) return this.worker;
+    let worker: Worker;
+    if (import.meta.url.endsWith('.ts') && process.env.VITEST === 'true') {
+      worker = new Worker(
+        pathToFileURL(
+          join(tmpdir(), 'nanocore-worker', 'dist', 'storage', 'core-write-c2a-read-worker.js')
+        )
+      );
+    } else if (import.meta.url.endsWith('.ts')) {
+      const require = createRequire(import.meta.url);
+      const loader = pathToFileURL(require.resolve('tsx/esm/api')).href;
+      const entry = new URL('./core-write-c2a-read-worker.ts', import.meta.url).href;
+      worker = new Worker(
+        `import(${JSON.stringify(loader)}).then(({register}) => { register(); return import(${JSON.stringify(entry)}); });`,
+        { eval: true }
+      );
+    } else {
+      worker = new Worker(new URL('./core-write-c2a-read-worker.js', import.meta.url));
+    }
+    const failAll = (reason: string) => {
+      if (this.worker === worker) {
+        this.worker = null;
+      }
+      this.registered.clear();
+      const entries = [...this.pending.values()];
+      this.pending.clear();
+      for (const entry of entries) {
+        entry.reject(new Error(reason));
+      }
+    };
+    worker.on('message', (reply: CoreWriteReadWorkerReply) => {
+      const entry = this.pending.get(reply.id);
+      if (!entry) return;
+      this.pending.delete(reply.id);
+      entry.resolve(reply);
+    });
+    worker.on('messageerror', () => failAll('Bounded read worker messageerror.'));
+    worker.on('error', (error) =>
+      failAll(error instanceof Error ? error.message : 'Bounded read worker error.')
+    );
+    worker.on('exit', () => failAll('Bounded read worker exited.'));
+    this.worker = worker;
+    return worker;
+  }
+
+  private sendRequest(
+    build: (id: number) => CoreWriteReadWorkerRequest,
+    deadline?: AbsoluteMonotonicDeadline,
+    signal?: AbortSignal
+  ): Promise<CoreWriteReadWorkerReply> {
+    if (signal?.aborted) {
+      return Promise.reject(new Error('Read signal aborted.'));
+    }
+    const worker = this.ensureWorker();
+    const id = ++this.nextId;
+    return new Promise<CoreWriteReadWorkerReply>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (onAbort && signal) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
+      };
+      const finishResolve = (reply: CoreWriteReadWorkerReply) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(reply);
+      };
+      const finishReject = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+      if (deadline !== undefined) {
+        const remaining = Math.max(0, Math.ceil(deadline.deadlineMs - nowMonotonicMs()));
+        if (remaining <= 0) {
+          finishReject(new Error('Read deadline expired.'));
+          return;
+        }
+        timer = setTimeout(() => {
+          this.pending.delete(id);
+          finishReject(new Error('Read deadline expired.'));
+        }, remaining);
+        timer.unref?.();
+      }
+      if (signal) {
+        onAbort = () => {
+          this.pending.delete(id);
+          finishReject(new Error('Read signal aborted.'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      this.pending.set(id, { resolve: finishResolve, reject: finishReject });
+      try {
+        worker.postMessage(build(id));
+      } catch (error) {
+        this.pending.delete(id);
+        finishReject(error instanceof Error ? error : new Error('Failed to post to read worker.'));
+      }
+    });
+  }
+
+  async readSnapshot<QueryName extends CoreWriteReadQueryName>(
+    opening: {
+      readonly databaseKey: string;
+      readonly path: string;
+      readonly identity?: string | undefined;
+      readonly openingGeneration: OpeningGeneration;
+      readonly dataRoot?: string | undefined;
+    },
+    request: BoundedSnapshotReadRequest<QueryName>,
+    signal?: AbortSignal
+  ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>> {
+    try {
+      if (this.registered.get(opening.databaseKey) !== opening.openingGeneration) {
+        let identity = opening.identity;
+        if (!identity) {
+          const stat = lstatSync(opening.path, { bigint: true, throwIfNoEntry: false });
+          if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) {
+            return {
+              state: 'unavailable',
+              kind: 'recovery-required',
+              reason: `Unable to verify physical file identity for ${opening.path}.`,
+            };
+          }
+          identity = `${stat.dev}:${stat.ino}`;
+        }
+        await this.sendRequest(
+          (id) => ({
+            kind: 'read-register-opening',
+            id,
+            opening: {
+              databaseKey: opening.databaseKey,
+              path: opening.path,
+              identity,
+              openingGeneration: opening.openingGeneration,
+              ...(opening.dataRoot ? { dataRoot: opening.dataRoot } : {}),
+            },
+          }),
+          request.deadline,
+          signal
+        );
+        this.registered.set(opening.databaseKey, opening.openingGeneration);
+      }
+      const reply = await this.sendRequest(
+        (id) => ({
+          kind: 'read-snapshot',
+          id,
+          request,
+        }),
+        request.deadline,
+        signal
+      );
+      if (reply.kind !== 'read-snapshot-reply') {
+        return {
+          state: 'unavailable',
+          kind: 'reader-pool-exhausted',
+          reason: `Unexpected bounded read worker reply kind: ${reply.kind}.`,
+        };
+      }
+      return reply.result as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+    } catch (error) {
+      if (signal?.aborted) {
+        return { state: 'unavailable', kind: 'closing', reason: 'Read signal aborted.' };
+      }
+      if (!hasRemainingTime(request.deadline, nowMonotonicMs())) {
+        return { state: 'unavailable', kind: 'busy-timeout', reason: 'Read deadline expired.' };
+      }
+      return {
+        state: 'unavailable',
+        kind: 'recovery-required',
+        reason: error instanceof Error ? error.message : 'Bounded read worker failed.',
+      };
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    const worker = this.worker;
+    if (!worker) return;
+    this.worker = null;
+    this.registered.clear();
+    try {
+      const id = ++this.nextId;
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          this.pending.set(id, {
+            resolve: () => resolve(),
+            reject: () => resolve(),
+          });
+          try {
+            worker.postMessage({ kind: 'read-shutdown', id } satisfies CoreWriteReadWorkerRequest);
+          } catch {
+            this.pending.delete(id);
+            resolve();
+          }
+        }),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 1_000);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      this.pending.clear();
+      await worker.terminate().catch(() => undefined);
+    }
   }
 }

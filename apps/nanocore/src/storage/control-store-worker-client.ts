@@ -263,6 +263,7 @@ import {
 } from './control-store-worker-error.js';
 import {
   CoreWriteC1ConnectionRegistry,
+  CoreWriteC1ReadWorkerClient,
   CoreWriteC1Reconciler,
   CoreWriteC1TestSeamController,
 } from './core-write-c1-reconciler.js';
@@ -454,12 +455,12 @@ import {
   transitionNanoHostRuntimeTarget,
 } from './nanohost-epoch-invalidation.js';
 import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
-import type {
-  inspectNanoHostRuntimeTargetTransition,
+import {
+  type inspectNanoHostRuntimeTargetTransition,
   prepareNanoHostRuntimeTargetTransition,
-  readClosedNanoHostEpochCoverage,
-  readNanoHostEpochInvalidation,
-  readPendingNanoHostEpochRetirement,
+  type readClosedNanoHostEpochCoverage,
+  type readNanoHostEpochInvalidation,
+  type readPendingNanoHostEpochRetirement,
 } from './nanohost-epoch-invalidation-native.js';
 import type {
   NanoHostEpochKernelInput,
@@ -1570,6 +1571,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   readonly #nanoHostJournalReceivers = new WeakMap<Opening, NanoHostJournalReceiverBinding>();
   readonly #nanoHostResultPorts = new WeakMap<WriterHost, MessagePort>();
   private readonly armedWorkerSeamMessages = new Map<string, CoreWriteTestSeamControlMessage>();
+  private readonly readWorkerClient = new CoreWriteC1ReadWorkerClient();
   private nextId = 0;
   private readonly backing = new Map<string | undefined, DatabaseBacking>();
   private stopping = false;
@@ -2023,17 +2025,28 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         error instanceof ControlStoreWorkerError
           ? error
           : new ControlStoreWorkerError('unavailable', 'unknown');
-      const classified = classifyControlStoreWorkerFailure({
+      const workerAck = workerErr.ack ?? null;
+      const baseClassified = classifyControlStoreWorkerFailure({
         originalKey: command.originalKey,
-        ack: null,
+        ack: workerAck,
         error: workerErr,
       });
+      const classified =
+        baseClassified.outcomeClass === 'refused' &&
+        workerErr.domain &&
+        'reasonCode' in workerErr.domain &&
+        typeof workerErr.domain.reasonCode === 'string'
+          ? {
+              ...baseClassified,
+              domainCode: workerErr.domain.reasonCode,
+            }
+          : baseClassified;
       if (classified.outcomeClass !== 'unknown') {
         this.reconciler.releaseRetainedCommand(command.databaseKey, command.originalKey);
       }
       return buildCoreWriteFailureResult({
         originalKey: command.originalKey,
-        ack: null,
+        ack: workerAck,
         candidate: classified,
       });
     }
@@ -2374,38 +2387,92 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             },
           });
         }
-        const closePayload: CoreWriteOperationCommand<'nanohost-owner'> = {
-          operation: 'nanohost-owner',
-          database: nanoHostOpening.databaseKey,
-          openingRequestId,
-          mutation: {
-            kind: 'runtime-target',
-            input: {
-              occurrenceId: closeIdentity.originalOccurrenceKey,
-              targetId,
-              closeIdentity,
-            } as unknown as Extract<
-              NanoHostOwnerMutation,
-              { readonly kind: 'runtime-target' }
-            >['input'],
-          },
-        };
-        const frozenClose = freezeCoreWriteCommand({
-          family: 'runtime-target',
-          operation: 'nanohost-owner',
-          commandId: this.allocateCommandId(),
-          owner: nanoHostOpening,
-          originalKey: {
-            kind: 'transport-occurrence',
-            scope: targetId,
-            key: closeIdentity.originalOccurrenceKey,
-          },
-          expectedTenure,
-          deadline,
-          payload: closePayload,
-          liveControl,
-        });
-        return this.submitWrite<'nanohost-owner', 'runtime-target'>(frozenClose, liveControl);
+        const closeToken = publicationBarrier.beginPublication(
+          targetId,
+          closeIdentity.originalOccurrenceKey,
+          'closing'
+        );
+        try {
+          const closeInput: ControlRuntimeTargetInput = {
+            kind: 'close',
+            targetId,
+            closedGeneration: closeIdentity.closedGeneration,
+            authoritativeGeneration: closeIdentity.observedAuthorityGeneration,
+            observedAt: new Date().toISOString(),
+          };
+          const prepared = this.readAdmittedNanoHost(root, (sqlite) =>
+            prepareNanoHostRuntimeTargetTransition(
+              sqlite,
+              closeInput,
+              closeIdentity.originalOccurrenceKey
+            )
+          );
+          if (prepared.state !== 'ready') {
+            publicationBarrier.markPublicationLost(
+              closeToken,
+              `close_prepare_unavailable:${prepared.reason}`
+            );
+            return buildCoreWriteFailureResult({
+              originalKey: {
+                kind: 'transport-occurrence',
+                scope: targetId,
+                key: closeIdentity.originalOccurrenceKey,
+              },
+              ack: null,
+              candidate: {
+                outcomeClass: 'refused',
+                provedNotCommitted: true,
+                productWritten: false,
+                auditWritten: false,
+                domainCode: 'owner_recovery_required',
+                message: `NanoHost target close preparation unavailable (${prepared.reason}).`,
+              },
+            });
+          }
+          const closePayload: CoreWriteOperationCommand<'nanohost-owner'> = {
+            operation: 'nanohost-owner',
+            database: nanoHostOpening.databaseKey,
+            openingRequestId,
+            mutation: {
+              kind: 'runtime-target',
+              input: prepared.value,
+            },
+          };
+          const frozenClose = freezeCoreWriteCommand({
+            family: 'runtime-target',
+            operation: 'nanohost-owner',
+            commandId: this.allocateCommandId(),
+            owner: nanoHostOpening,
+            originalKey: {
+              kind: 'transport-occurrence',
+              scope: targetId,
+              key: closeIdentity.originalOccurrenceKey,
+            },
+            expectedTenure,
+            deadline,
+            payload: closePayload,
+            liveControl,
+          });
+          const submitted = await this.submitWrite<'nanohost-owner', 'runtime-target'>(
+            frozenClose,
+            liveControl
+          );
+          if (submitted.ok) {
+            publicationBarrier.completePublication(closeToken, closeIdentity.closedGeneration);
+          } else {
+            publicationBarrier.markPublicationLost(
+              closeToken,
+              `close_submit_${submitted.outcome.outcomeClass}`
+            );
+          }
+          return submitted;
+        } catch (error) {
+          publicationBarrier.markPublicationLost(
+            closeToken,
+            error instanceof Error ? error.message : 'close_submit_failed'
+          );
+          throw error;
+        }
       };
       const ownerV2: AdmittedNanoHostOwnerV2 = Object.freeze({
         coreOpening,
@@ -2486,12 +2553,17 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         );
         return result as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
       }
-      // C2a implements the off-Main bounded reader worker for all 11 query families at integration merge.
-      return {
-        state: 'unavailable',
-        kind: 'reader-pool-exhausted',
-        reason: `Off-Main bounded reader execution for "${request.queryName}" awaits C2a reader worker binding at merge.`,
-      };
+      return await this.readWorkerClient.readSnapshot(
+        {
+          databaseKey: opening.command.database,
+          path: opening.path,
+          identity: opening.identity,
+          openingGeneration: opening.openingGeneration,
+          dataRoot: opening.command.dataRoot,
+        },
+        request,
+        signal
+      );
     } finally {
       opening.activeReaders = Math.max(0, opening.activeReaders - 1);
     }
@@ -12391,6 +12463,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         );
         for (const result of localReaders)
           if (result.status === 'rejected') readerFailures.push(result.reason);
+        await this.readWorkerClient.shutdown();
         await drainMainScopeReadHandles([...this.openings.values()].map((opening) => opening.path));
         closeWorkspaceProductReadHandles();
         // A Worker can hold a Vault reader for a database owned by another Worker.
@@ -12446,6 +12519,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           );
       } finally {
         try {
+          await this.readWorkerClient.shutdown();
           await Promise.all(this.hosts.map((host) => host.worker?.terminate()));
         } finally {
           closeWorkspaceProductReadHandles();
@@ -12741,7 +12815,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           posted.input.kind === 'retirement-inspection-result' ||
           posted.input.kind === 'retirement-inspection-scope' ||
           posted.input.kind === 'retirement-inspection-intent');
-      const id = callOptions?.frozenCommand?.commandId ?? this.allocateCommandId();
+      const frozenId = callOptions?.frozenCommand?.commandId;
+      const id =
+        frozenId !== undefined && !this.pending.has(frozenId) ? frozenId : this.allocateCommandId();
       const request: ControlWorkerRequest = {
         ...posted,
         version: CONTROL_WORKER_VERSION,
@@ -12912,10 +12988,31 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           }
           entry.callerSettledEarly = true;
           if (provedNotCommitted) {
+            const localRevokedAck: CommandFinalAck = {
+              hostIncarnation: entry.hostIncarnation,
+              commandId: id,
+              operation: entry.command.operation,
+              originalKey: entry.originalKey,
+              decisionState: 'NOT_COMMITTED',
+              stages: [],
+              productWritten: false,
+              auditWritten: false,
+              observedAtMs: nowMonotonicMs(),
+            };
             entry.reject(
               new ControlStoreWorkerError(
                 reason === 'aborted' ? 'precondition' : 'busy',
-                'not-committed'
+                'not-committed',
+                undefined,
+                {
+                  outcomeClass: 'refused',
+                  provedNotCommitted: true,
+                  productWritten: false,
+                  auditWritten: false,
+                  domainCode: reason,
+                  message: `Command settled as ${reason} via decision word before DECIDING.`,
+                },
+                localRevokedAck
               )
             );
             return;
@@ -13212,11 +13309,18 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         stagePlan: entry.stagePlan,
         command: innerCommand,
       };
-      // CORE-WRITE-DELETE-AT-MERGE: unmerged C3 callers without options/expectedTenure route via C2a's legacy path until C3 migrates.
+      // CORE-WRITE-DELETE-AT-MERGE: unmerged/legacy host-authority callers without frozenCommand/expectedTenure route via C2a's legacy path until all callers pass v2/options.
       const isLegacyUnmigratedC3HostAuthority =
         !entry.frozenCommand &&
-        request.operation === 'core-journal' &&
-        (request.input.kind === 'host-desired-objects' || request.input.kind === 'idle-intent');
+        ((request.operation === 'core-journal' &&
+          (request.input.kind === 'host-desired-objects' ||
+            request.input.kind === 'image-intent')) ||
+          (request.operation === 'nanohost-owner' &&
+            (request.mutation.kind === 'harness-lifecycle' ||
+              request.mutation.kind === 'harness-turn-lifecycle')) ||
+          request.operation === 'worker-control-heartbeat' ||
+          request.operation === 'worker-control-record' ||
+          request.operation === 'worker-control-final-status');
       const wireMessage: ControlWorkerRequest | CoreWriteWireCommandEnvelope =
         request.operation === 'shutdown' ||
         request.operation === 'shutdown-readers' ||
@@ -13646,11 +13750,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                     value.code,
                     value.commit,
                     value.domain,
-                    wireOutcome
+                    wireOutcome,
+                    ack
                   ),
                 }
               )
-            : new ControlStoreWorkerError(value.code, value.commit, value.domain, wireOutcome)
+            : new ControlStoreWorkerError(value.code, value.commit, value.domain, wireOutcome, ack)
       );
     else this.complete(value.id, value);
   }

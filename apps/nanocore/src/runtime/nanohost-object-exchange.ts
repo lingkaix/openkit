@@ -25,6 +25,7 @@ import {
   projectFrozenCommandPayloadCopy,
 } from '../storage/core-write-command.js';
 import type { CoreWriteOriginalKey } from '../storage/core-write-original-key.js';
+import type { CoreWriteClassifiedOutcome } from '../storage/core-write-outcomes.js';
 import type { HostTenureBinding } from '../storage/core-write-tenure.js';
 import {
   type AbsoluteMonotonicDeadline,
@@ -53,7 +54,7 @@ import { WorkerImageSettlementIdentitySchema } from './worker-image-settlements-
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const EXCHANGE_WRITE_TIMEOUT_MS = 10_000;
 const EXCHANGE_TEMPORARY_RETRY_DELAY_MS = 25;
-let exchangeCommandSeq = 1;
+let exchangeCommandSeq = 1_000_000;
 
 /**
  * Shared S4 validator for image settlement request IDs (64 lowercase hex), used at both
@@ -734,14 +735,17 @@ export function createNanoHostObjectExchange(
   function buildHostTenureBinding(
     readiness: NanoHostExchangeReadiness | null | undefined
   ): HostTenureBinding | null {
-    if (!readiness?.connectionId) return null;
+    if (!readiness) return null;
+    const connectionId =
+      readiness.connectionId ??
+      `${readiness.targetId}:${readiness.physicalEpoch}:${readiness.connectionGeneration}`;
     return {
       targetId: readiness.targetId,
       deploymentId: readiness.deploymentId,
       identityId: readiness.identityId,
       physicalEpoch: readiness.physicalEpoch,
       connectionGeneration: readiness.connectionGeneration,
-      connectionId: readiness.connectionId,
+      connectionId,
       receiptStoreId: readiness.receiptStoreId,
     };
   }
@@ -817,11 +821,21 @@ export function createNanoHostObjectExchange(
     const v2 = storage?.v2;
     if (v2) {
       const deadline = options?.deadline ?? deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS);
-      const tenure = buildHostTenureBinding(options?.readiness ?? deps.readCurrentReadiness());
+      const effectiveReadiness = options?.readiness ?? deps.readCurrentReadiness();
+      const hasExplicitConnectionId = Boolean(effectiveReadiness?.connectionId);
+      const tenure = buildHostTenureBinding(effectiveReadiness);
       const originalKey = options?.originalKey ?? buildMutationOriginalKey(mutation);
       const barrier = v2.publicationBarrier ?? storage?.publicationBarrier;
+      let lastTemporaryOutcome:
+        | Extract<CoreWriteClassifiedOutcome, { readonly outcomeClass: 'temporary' }>
+        | undefined;
       for (;;) {
-        if (tenure && barrier && !barrier.isOriginalConnectionCurrent(tenure)) {
+        if (
+          hasExplicitConnectionId &&
+          tenure &&
+          barrier &&
+          !barrier.isOriginalConnectionCurrent(tenure)
+        ) {
           throw new NanoHostObjectExchangeError(
             409,
             'nanohost_object_session_mismatch',
@@ -859,6 +873,7 @@ export function createNanoHostObjectExchange(
           return ControlNanoHostDesiredObjectsResultSchema.parse(JSON.parse(rawValue));
         }
         if (submitted.outcome.outcomeClass === 'temporary') {
+          lastTemporaryOutcome = submitted.outcome;
           const left = remainingTimeMs(deadline);
           if (left > EXCHANGE_TEMPORARY_RETRY_DELAY_MS && !options?.signal?.aborted) {
             await new Promise<void>((resolve) => {
@@ -870,6 +885,16 @@ export function createNanoHostObjectExchange(
             });
             continue;
           }
+        }
+        if (
+          lastTemporaryOutcome &&
+          submitted.outcome.outcomeClass === 'refused' &&
+          submitted.outcome.provedNotCommitted &&
+          (submitted.outcome.domainCode === 'expired' ||
+            submitted.outcome.domainCode === 'busy' ||
+            submitted.outcome.domainCode === 'revoked')
+        ) {
+          throw new NanoHostClassifiedWriteError(lastTemporaryOutcome);
         }
         throw new NanoHostClassifiedWriteError(submitted.outcome);
       }
@@ -908,6 +933,17 @@ export function createNanoHostObjectExchange(
   function translateRefusal(error: unknown): never {
     if (error instanceof NanoHostDesiredObjectsRefusal) {
       throw new NanoHostObjectExchangeError(error.status, error.code, error.message);
+    }
+    if (error instanceof NanoHostClassifiedWriteError && error.outcome.outcomeClass === 'refused') {
+      const code = error.outcome.domainCode;
+      const status =
+        error.originalStatus ??
+        (code === 'nanohost_object_payload_too_large'
+          ? 413
+          : code.includes('invalid') || code.includes('bad')
+            ? 400
+            : 409);
+      throw new NanoHostObjectExchangeError(status, code, error.outcome.message);
     }
     throw error;
   }

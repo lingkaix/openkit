@@ -2490,13 +2490,11 @@ export async function projectClassifiedRouteError(
             // Readback failure remains fail-closed without inventing a new public status.
           }
         }
-        if (!projection.canSendStatus) {
+        if (responseState.headersSent || responseState.streamClosed || responseState.destroyed) {
           if (outgoing && !outgoing.stream.closed && !outgoing.stream.destroyed) {
             outgoing.stream.close(http2Constants.NGHTTP2_INTERNAL_ERROR);
           }
-          if (responseState.headersSent || responseState.streamClosed || responseState.destroyed) {
-            return RESPONSE_ALREADY_SENT;
-          }
+          return RESPONSE_ALREADY_SENT;
         }
         return asApiError(
           'NanoHost storage write outcome is unknown; reconciliation required.',
