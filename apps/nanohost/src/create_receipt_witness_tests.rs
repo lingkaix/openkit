@@ -2512,8 +2512,18 @@ fn bounded_outcome_handles_32_max_escaped_targets_across_created_and_detached_fa
 /// An exact forget must not remove any of the other 128 unacknowledged receipts.
 #[test]
 fn exact_recovery_and_forget_reach_only_the_129th_retained_receipt() {
-    witness(|| {
-        Box::pin(async {
+    check_retained_receipts(false);
+}
+
+/// A successor can read the retained result, but cannot infer local absence from it.
+#[test]
+fn successor_epoch_forget_keeps_all_129_retained_receipts() {
+    check_retained_receipts(true);
+}
+
+fn check_retained_receipts(successor_epoch: bool) {
+    witness(move || {
+        Box::pin(async move {
             let root = WitnessRoot::new("retained");
             let receipts = receipt_root(&root.0);
             let run = root.run(1);
@@ -2553,7 +2563,18 @@ fn exact_recovery_and_forget_reach_only_the_129th_retained_receipt() {
             let id = object["id"].as_str().unwrap().to_owned();
             let second = root.run(2);
             let mut coordinator = witness_coordinator(&receipts, &second);
-            coordinator.fixture_successor_epoch();
+            let _gateway = if successor_epoch {
+                coordinator.fixture_successor_epoch();
+                None
+            } else {
+                // Same-Epoch Forget must obtain a real Stop observation before retirement.
+                let name = crate::contract::sandbox_name(&id).unwrap();
+                let (client, gateway) =
+                    create_gateway_fixture_for("invalid-argument", &name, Some((&id, EPOCH))).await;
+                coordinator.fixture_gateway(client);
+                coordinator.fixture_empty_stop_daemon(&second);
+                Some(gateway)
+            };
             let mut peer = CorePeer::start({
                 let id = id.clone();
                 let mut revision = 1;
@@ -2568,19 +2589,35 @@ fn exact_recovery_and_forget_reach_only_the_129th_retained_receipt() {
             .await;
             let mut host = witness_host(&receipts, &second, &peer.url, coordinator);
             let readback = drive(&mut host, &mut peer, |s| settled(s, &id).is_some()).await;
-            let detail = &settled(&readback, &id).unwrap()["detail"];
-            assert_eq!(detail["receiptStatus"], "settled");
-            assert_eq!(detail["receiptRecord"]["requestId"], last.as_str());
-            drive(&mut host, &mut peer, |s| {
-                s.body["appliedRevision"] == 2
-                    && status(s, &id).is_none()
-                    && !receipts.join(format!("{last}.json")).exists()
-            })
-            .await;
-            assert!(
-                !receipts.join(format!("{last}.json")).exists(),
-                "the ACK must unlink receipt 129"
-            );
+            let recovered = settled(&readback, &id).unwrap();
+            let detail = &recovered["detail"];
+            if successor_epoch {
+                assert_eq!(detail["receiptStatus"], "settled");
+                assert_eq!(detail["receiptRecord"]["requestId"], last.as_str());
+                let held = drive(&mut host, &mut peer, |s| {
+                    s.body["appliedRevision"] == 2
+                        && status(s, &id).is_some_and(|entry| entry["phase"] == "unknown")
+                })
+                .await;
+                let entry = status(&held, &id).expect("prior object retired without a proof");
+                assert_eq!(entry["phase"], "unknown");
+                assert_eq!(entry["inspection"], "epoch_replacement_required");
+                assert!(receipts.join(format!("{last}.json")).is_file(), "receipt 129 lost");
+            } else {
+                assert_eq!(recovered["phase"], "failed", "{recovered}");
+                assert_eq!(detail["createRequestId"], last.as_str(), "{recovered}");
+                assert_eq!(detail["storageEvidence"]["kind"], "not_touched");
+                drive(&mut host, &mut peer, |s| {
+                    s.body["appliedRevision"] == 2
+                        && status(s, &id).is_none()
+                        && !receipts.join(format!("{last}.json")).exists()
+                })
+                .await;
+                assert!(
+                    !receipts.join(format!("{last}.json")).exists(),
+                    "the ACK must unlink receipt 129"
+                );
+            }
             for q in &qs[..qs.len() - 1] {
                 assert!(
                     receipts.join(format!("{q}.json")).is_file(),
