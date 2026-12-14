@@ -215,7 +215,7 @@ with socket.socket(socket.AF_UNIX) as channel:
 "#)).unwrap();
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
     host.fixture_image_probe(tool);
-    let backend = host.worker_env().image_backend;
+    let backend = host.image_backend_handle();
     let mut d = Driver::new(1);
     d.add(object("probe", HostObjectKind::Image, json!({"operation":"inspect","imageDigest":DIGEST})));
     let (grant, loans) = d.take("probe");
@@ -406,7 +406,7 @@ fn reconnect_cut(commit: bool) {
         let digest = crate::durable_store::oci_manifest_digest(&image).unwrap();
         let archive = dir.0.join("archive");
         fs::write(&archive, image).unwrap();
-        host.worker_env().image_store.admit_local_archive(
+        host.image_store_handle().admit_local_archive(
             &digest, fs::File::open(archive).unwrap(), 1).unwrap();
         let load = tokio::net::UnixListener::bind(dir.0.join("load")).unwrap();
         let tool = dir.0.join("image");
@@ -831,7 +831,7 @@ async fn staged_temp_dir_cleaned_off_loop_via_attempt_runtime_before_attempt_exi
 
     let root_clone = root.clone();
     let (obs_tx, obs_rx) = tokio::sync::oneshot::channel();
-    let outcome = runtime.spawn(grant, Default::default(), move |_grant, _loans, handle| async move {
+    let outcome = runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |_grant, _loans, handle| async move {
         let stage = StagedTempDir::create(&root_clone, "offloop").expect("create staged dir");
         let stage_path = stage.path().to_path_buf();
         stage

@@ -128,7 +128,7 @@ async fn image_exit_waits_for_the_load_process_group() {
     let digest = crate::durable_store::oci_manifest_digest(&archive).unwrap();
     let tar = dir.0.join("image.tar");
     fs::write(&tar, archive).unwrap();
-    host.worker_env().image_store.admit_local_archive(&digest, fs::File::open(tar).unwrap(), 1).unwrap();
+    host.image_store_handle().admit_local_archive(&digest, fs::File::open(tar).unwrap(), 1).unwrap();
     let gate = tokio::net::UnixListener::bind(dir.0.join("gate")).unwrap();
     let program = dir.0.join("backend");
     fs::write(&program, r#"#!/usr/bin/python3
@@ -348,7 +348,7 @@ async fn provider_policy_refusal_keeps_no_material() {
 #[tokio::test]
 async fn stop_receives_native_id_when_withdrawal_wins_publication() {
     use crate::exec_core::PublicationProposal;
-    use crate::workers::OwnerControlMsg;
+    use crate::workers::ControlPublicationMsg;
     let (dir, mut session, object) = create_case("late", true);
     let name = crate::contract::sandbox_name(ID).unwrap();
     crate::durable_store::tests::stored_association(
@@ -361,7 +361,7 @@ async fn stop_receives_native_id_when_withdrawal_wins_publication() {
     let q = object.spec["createRequestId"].as_str().unwrap().to_owned();
     let grant = launch(&mut session, object);
     let msg = timeout(LIMIT, session.owner_rx.recv()).await.unwrap().unwrap();
-    assert!(matches!(&msg, OwnerControlMsg::Publish {
+    assert!(matches!(&msg, ControlPublicationMsg::Publish {
         proposal: PublicationProposal::NewSandboxFacts { facts, .. }, ..
     } if facts.native_id.as_deref() == Some("native-id")));
     let record: Value = serde_json::from_slice(&fs::read(dir.0.join(format!("receipts/{q}.json"))).unwrap()).unwrap();

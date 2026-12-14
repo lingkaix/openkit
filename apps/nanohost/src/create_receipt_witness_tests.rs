@@ -1809,7 +1809,7 @@ use crate::exec_core::AttemptExitNotice;
 use crate::exec_core::{Clock, SystemClock};
 use crate::exec_core::{
     AttemptGrant, AttemptLoans, AttemptOp, AttemptResidue, AttemptReturns, ControlAction,
-    ControlEvent, SandboxFacts, SandboxStorageTuple,
+    ControlEvent, PublicationDecision, PublicationProposal, SandboxFacts, SandboxStorageTuple,
 };
 use crate::exec_core::ExecutorOutcome;
 use crate::release_recut_tests::{Dispatch, Observation};
@@ -1828,7 +1828,7 @@ pub(crate) fn session_with_store(host: &EpochCoordinator, receipts: SharedReceip
     let (bridge, rx) = OwnerControlBridge::channel();
     let deps = crate::workers::build_sandbox_worker_deps(&host, receipts.clone(), bridge.clone(), crate::epoch_runtime::StandingResourceVault::new());
     let mut session = SessionControlLoop::new(
-        2, bridge, rx, deps, host.worker_env(), receipts, Arc::new(SystemClock::new()),
+        2, bridge, rx, deps, crate::RootWorkerPorts::from_coordinator(host), receipts, Arc::new(SystemClock::new()),
     );
     session.control.step(ControlEvent::SessionConnected {
         physical_epoch: host.physical_epoch().to_owned(),
@@ -1911,10 +1911,16 @@ pub(crate) fn join_fixture_create(
     facts: Value, sandbox_facts: Option<SandboxFacts>,
 ) {
     let exec = session.control.kernel_exec_id_for(&key).unwrap();
-    let attached = session.control.step(ControlEvent::AttemptRunning {
-        key: key.clone(), facts, sandbox_facts, carrier: None,
-    }, session.clock.now());
-    assert!(attached.is_empty(), "facts must not schedule work");
+    if let Some(facts) = sandbox_facts {
+        let proposal = PublicationProposal::NewSandboxFacts {
+            sandbox_id: facts.sandbox_id.clone(), facts, carrier: None,
+        };
+        assert_eq!(session.control.publish(key.clone(), proposal, session.clock.now()),
+            PublicationDecision::Accepted);
+    }
+    let attached = session.control.publish(key.clone(),
+        PublicationProposal::TransitionRunning { facts }, session.clock.now());
+    assert_eq!(attached, PublicationDecision::Accepted, "facts must not schedule work");
     assert_eq!(session.control.kernel_exec_id_for(&key), Some(exec));
     assert_eq!(session.control.running_attempt_key(&key.object_id), None);
     session.control.step(crate::exec_core::ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(key.clone(), ExecutorOutcome::Succeeded { result: Value::Null },
@@ -2070,9 +2076,7 @@ fn b6_r7_cancelled_acquire_joins_blocking_import_before_executor_finished() {
             let digest = crate::durable_store::oci_manifest_digest(&archive).unwrap();
             let tar = run.join("image.tar");
             fs::write(&tar, archive).unwrap();
-            coordinator
-                .worker_env()
-                .image_store
+            coordinator.image_store_handle()
                 .admit_local_archive(&digest, fs::File::open(tar).unwrap(), 1)
                 .unwrap();
 
@@ -2512,8 +2516,45 @@ fn bounded_outcome_handles_32_max_escaped_targets_across_created_and_detached_fa
 /// An exact forget must not remove any of the other 128 unacknowledged receipts.
 #[test]
 fn exact_recovery_and_forget_reach_only_the_129th_retained_receipt() {
-    witness(|| {
-        Box::pin(async {
+    check_retained_receipts(Recovery::SameEpoch);
+}
+
+/// A successor can read the retained result, but cannot infer local absence from it.
+#[test]
+fn successor_epoch_forget_keeps_all_129_retained_receipts() {
+    check_retained_receipts(Recovery::Successor);
+}
+
+/// After Core reconciles the old object, the next full snapshot needs both slots.
+#[test]
+fn successor_omission_returns_the_prior_slot_and_volume() {
+    check_retained_receipts(Recovery::Reconciled);
+}
+
+enum Recovery {
+    SameEpoch,
+    Successor,
+    Reconciled,
+}
+
+fn retained_command(attempt: u64, volume: u64) -> (String, Value) {
+    // D6 requires an admitted request, so let the layout check refuse the operation.
+    let mut input = create_input(
+        attempt,
+        layout_refused_storage(&format!("storage-bulk-{volume}")),
+    );
+    let id = format!("sbxi_00000000-0000-7000-8000-{attempt:012}");
+    for field in ["incarnationId", "sandboxId", "backendSessionId"] {
+        input[field] = json!(id);
+    }
+    command(&input)
+}
+
+fn check_retained_receipts(recovery: Recovery) {
+    let successor_epoch = !matches!(recovery, Recovery::SameEpoch);
+    let reconcile = matches!(recovery, Recovery::Reconciled);
+    witness(move || {
+        Box::pin(async move {
             let root = WitnessRoot::new("retained");
             let receipts = receipt_root(&root.0);
             let run = root.run(1);
@@ -2523,16 +2564,7 @@ fn exact_recovery_and_forget_reach_only_the_129th_retained_receipt() {
             let mut qs = Vec::new();
             let mut object = Value::Null;
             for attempt in 1..=129 {
-                let mut input = create_input(
-                    attempt,
-                    // D6: a retained record needs an admitted request, not a policy refusal.
-                    layout_refused_storage(&format!("storage-bulk-{attempt}")),
-                );
-                let id = format!("sbxi_00000000-0000-7000-8000-{attempt:012}");
-                for field in ["incarnationId", "sandboxId", "backendSessionId"] {
-                    input[field] = json!(id);
-                }
-                let (q, body) = command(&input);
+                let (q, body) = retained_command(attempt, attempt);
                 object = sandbox_object(body, EPOCH);
                 let mut runtime = session_with_store(&coordinator, store.clone());
                 let outcome = execute(&mut runtime, &object, false).await;
@@ -2553,11 +2585,32 @@ fn exact_recovery_and_forget_reach_only_the_129th_retained_receipt() {
             let id = object["id"].as_str().unwrap().to_owned();
             let second = root.run(2);
             let mut coordinator = witness_coordinator(&receipts, &second);
-            coordinator.fixture_successor_epoch();
+            let _gateway = if successor_epoch {
+                coordinator.fixture_successor_epoch();
+                None
+            } else {
+                // Same-Epoch Forget must obtain a real Stop observation before retirement.
+                let name = crate::contract::sandbox_name(&id).unwrap();
+                let (client, gateway) =
+                    create_gateway_fixture_for("invalid-argument", &name, Some((&id, EPOCH))).await;
+                coordinator.fixture_gateway(client);
+                coordinator.fixture_empty_stop_daemon(&second);
+                Some(gateway)
+            };
+            // One replacement reuses the exact storage reference held by object 129.
+            let replacements = [(130, 130), (131, 129)].map(|(attempt, volume)| {
+                sandbox_object(retained_command(attempt, volume).1, coordinator.physical_epoch())
+            });
+            let send_replacements = shared(false);
             let mut peer = CorePeer::start({
+                let send_replacements = send_replacements.clone();
                 let id = id.clone();
+                let replacements = replacements.clone();
                 let mut revision = 1;
                 move |s, _| {
+                    if *send_replacements.lock().unwrap() {
+                        return exchange(s, 3, &replacements);
+                    }
                     if settled(s, &id).is_some() {
                         object["want"] = json!("forget");
                         revision = 2;
@@ -2568,24 +2621,61 @@ fn exact_recovery_and_forget_reach_only_the_129th_retained_receipt() {
             .await;
             let mut host = witness_host(&receipts, &second, &peer.url, coordinator);
             let readback = drive(&mut host, &mut peer, |s| settled(s, &id).is_some()).await;
-            let detail = &settled(&readback, &id).unwrap()["detail"];
-            assert_eq!(detail["receiptStatus"], "settled");
-            assert_eq!(detail["receiptRecord"]["requestId"], last.as_str());
-            drive(&mut host, &mut peer, |s| {
-                s.body["appliedRevision"] == 2
-                    && status(s, &id).is_none()
-                    && !receipts.join(format!("{last}.json")).exists()
-            })
-            .await;
-            assert!(
-                !receipts.join(format!("{last}.json")).exists(),
-                "the ACK must unlink receipt 129"
-            );
+            let recovered = settled(&readback, &id).unwrap();
+            let detail = &recovered["detail"];
+            if successor_epoch {
+                assert_eq!(detail["receiptStatus"], "settled");
+                assert_eq!(detail["receiptRecord"]["requestId"], last.as_str());
+                let held = drive(&mut host, &mut peer, |s| {
+                    s.body["appliedRevision"] == 2
+                        && status(s, &id).is_some_and(|entry| entry["phase"] == "unknown")
+                })
+                .await;
+                let entry = status(&held, &id).expect("prior object retired without a proof");
+                assert_eq!(entry["phase"], "unknown");
+                assert_eq!(entry["inspection"], "epoch_replacement_required");
+                assert!(receipts.join(format!("{last}.json")).is_file(), "receipt 129 lost");
+            } else {
+                assert_eq!(recovered["phase"], "failed", "{recovered}");
+                assert_eq!(detail["createRequestId"], last.as_str(), "{recovered}");
+                assert_eq!(detail["storageEvidence"]["kind"], "not_touched");
+                drive(&mut host, &mut peer, |s| {
+                    s.body["appliedRevision"] == 2
+                        && status(s, &id).is_none()
+                        && !receipts.join(format!("{last}.json")).exists()
+                })
+                .await;
+                assert!(
+                    !receipts.join(format!("{last}.json")).exists(),
+                    "the ACK must unlink receipt 129"
+                );
+            }
             for q in &qs[..qs.len() - 1] {
                 assert!(
                     receipts.join(format!("{q}.json")).is_file(),
                     "an un-ACKed receipt was deleted"
                 );
+            }
+            if reconcile || !successor_epoch {
+                *send_replacements.lock().unwrap() = true;
+                // Each layout refusal occurs after admission and produces a distinct receipt.
+                let inventory = drive(&mut host, &mut peer, |s| {
+                    s.body["appliedRevision"] == 3
+                        && replacements.iter().all(|next| {
+                            settled(s, next["id"].as_str().unwrap()).is_some()
+                        })
+                })
+                .await;
+                assert!(status(&inventory, &id).is_none(), "prior object still held");
+                for next in &replacements {
+                    let entry = status(&inventory, next["id"].as_str().unwrap()).unwrap();
+                    let q = next["spec"]["createRequestId"].as_str().unwrap();
+                    assert_eq!(entry["phase"], "failed");
+                    assert_eq!(entry["cause"], "effect_failed");
+                    assert_eq!(entry["detail"]["createRequestId"], q);
+                    assert_eq!(entry["detail"]["storageEvidence"]["kind"], "not_touched");
+                    assert!(receipts.join(format!("{q}.json")).is_file());
+                }
             }
             host.kill();
         })

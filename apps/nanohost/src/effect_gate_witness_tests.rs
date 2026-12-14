@@ -443,8 +443,7 @@ mod image {
             let digest = oci_manifest_digest(&bytes).unwrap();
             let archive = root.0.join("image.tar");
             std::fs::write(&archive, bytes).unwrap();
-            host.worker_env()
-                .image_store
+            host.image_store_handle()
                 .admit_oci_file(
                     &digest,
                     std::fs::File::open(archive).unwrap(),
@@ -1040,7 +1039,7 @@ mod transfer_gate {
         let root = root("gs08");
         let (mut host, _) = EpochCoordinator::admitted_collection_fixture(&root.0).await;
         let (calls, mut writes) = gateway(&mut host, true).await;
-        let staging = host.worker_env().file_staging_root;
+        let staging = host.file_staging_root().to_path_buf();
         let data = b"gs08-synthetic-file-content";
         let mut f = Import::start(runtime(&root, &host), data, false).await;
         let (mut input, mut response) = timeout(Duration::from_secs(4), async {
@@ -1156,7 +1155,7 @@ mod sibling_progress {
                 tokio::select! {
                     biased;
                     Some(msg) = runtime.owner_rx.recv() => {
-                        if let crate::workers::OwnerControlMsg::AttemptProgress {
+                        if let crate::workers::ControlPublicationMsg::AttemptProgress {
                             key, facts: Some(facts), ..
                         } = &msg {
                             created |= key == &grant.key && facts["state"] == "created"
@@ -1249,10 +1248,11 @@ mod sibling_progress {
         let event = joined(runtime).await;
         assert!(
             matches!(&event, Observation::ExecutorFinished {
-                id, attempt: 2, outcome: ExecutorOutcome::Absent {
-                    proof: HostObjectAbsenceProof::ExactStop { incarnation_id, .. }
-                }
-            } if id == OTHER && incarnation_id == OTHER),
+                id, attempt: 2, outcome: ExecutorOutcome::Absent { proof }
+            } if id == OTHER && matches!(
+                proof.as_wire_proof(),
+                HostObjectAbsenceProof::ExactStop { incarnation_id, .. } if incarnation_id == OTHER
+            )),
             "B Stop: {event:?}"
         );
     }
@@ -1317,7 +1317,7 @@ mod sibling_progress {
             .await;
             assert_eq!(host.inspect_storage("storage-two", 1)["state"], "attached");
             host.fixture_gateway(client);
-            runtime.worker_env = host.worker_env();
+            runtime.worker_env = crate::RootWorkerPorts::from_coordinator(&host);
             runtime.sandbox_deps = crate::workers::build_sandbox_worker_deps(&host, 
                 runtime.shared_receipts.clone(), runtime.owner_bridge.clone(), crate::epoch_runtime::StandingResourceVault::new(),
             );

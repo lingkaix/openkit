@@ -18,7 +18,7 @@ use crate::create_receipt_witness_tests::{
     admit, completion, resident, start, start_stop, test_session, withdraw as cancel_attempt,
 };
 use crate::exec_core::Clock;
-use crate::exec_core::{AttemptGrant, ControlEvent};
+use crate::exec_core::{AttemptGrant, ControlEvent, PublicationDecision, PublicationProposal};
 use crate::create_receipt_witness_tests::DispatchedAttempt;
 use crate::exec_core::ReceiptStore;
 use crate::session_test_peer::FixtureRoot;
@@ -91,10 +91,10 @@ fn work(s: &mut Scenario, event: Observation, at: u64) -> Vec<Dispatch> {
         }
         Observation::ExecutorRunning { id, attempt, facts } => {
             let key = key(&id, attempt);
-            let attached = s.control.step(ControlEvent::AttemptRunning {
-                key: key.clone(), facts, sandbox_facts: None, carrier: None,
-            }, s.clock.now());
-            assert!(attached.is_empty());
+            let attached = s.control.publish(key.clone(),
+                PublicationProposal::TransitionRunning { facts }, s.clock.now());
+            assert_eq!(attached, PublicationDecision::Accepted);
+            assert!(s.control.running_attempt_key(&key.object_id).is_none());
             assert_eq!(s.control.kernel_exec_id_for(&key), Some(attempt));
             ControlEvent::AttemptExited(AttemptExitNotice::for_unit_test(
                 key, ExecutorOutcome::Succeeded { result: Value::Null },
@@ -652,8 +652,7 @@ async fn review_r3_a8_cancel_after_image_load_is_not_a_proved_clean_failure() {
     let digest = oci_manifest_digest(&bytes).unwrap();
     let archive = root.0.join("image.tar");
     std::fs::write(&archive, bytes).unwrap();
-    host.worker_env()
-        .image_store
+    host.image_store_handle()
         .admit_oci_file(
             &digest,
             std::fs::File::open(archive).unwrap(),
