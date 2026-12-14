@@ -487,21 +487,41 @@ it('RA14 generated and explicit SQL keys share a digest for the same key and bod
   const { f, client, h } = await setup();
   const { events } = observeEntries();
   const statements = [
-    { mode: 'run' as const, sql: 'CREATE TABLE cross_entry (n INTEGER)', parameters: [] },
+    {
+      mode: 'run' as const,
+      sql: 'CREATE TABLE IF NOT EXISTS cross_entry (n INTEGER)',
+      parameters: [],
+    },
   ];
   await client.write(f.database, statements);
   const first = events.find(
     (e) => e.kind === 'post' && e.operation === 'write' && e.databaseKey === f.database
   );
   if (!first) throw new Error('Missing first SQL post');
-  const result = await client.write(f.database, statements, undefined, {
-    originalKey: first.originalKey,
-  });
+  // Ruling 4: a generated attempt key leaves no receipt. Its first explicit use
+  // becomes replayable, and all three submissions must digest the same SQL.
+  const receipts = () =>
+    h.core.sqlite
+      .prepare(
+        "SELECT input_hash FROM idempotency_requests WHERE command_name='core-write.receipt' AND request_id=?"
+      )
+      .pluck()
+      .all(first.originalKey.key);
+  expect(receipts()).toEqual([]);
+  const keyed = () =>
+    client.write(f.database, statements, undefined, { originalKey: first.originalKey });
+  expect((await keyed()).disposition).toBe('committed');
+  expect(receipts()).toEqual([first.inputDigest]);
+  const result = await keyed();
+  expect(receipts()).toEqual([first.inputDigest]);
   const attempts = events.filter(
     (e) => e.kind === 'post' && e.operation === 'write' && e.databaseKey === f.database
   );
-  expect(attempts).toHaveLength(2);
-  expect(attempts[1]!.originalKey).toEqual(first.originalKey);
+  expect(attempts).toHaveLength(3);
+  for (const event of attempts.slice(1)) {
+    expect(event.originalKey).toEqual(first.originalKey);
+    expect(event.inputDigest).toBe(first.inputDigest);
+  }
   expect(
     h.core.sqlite
       .prepare("SELECT count(*) FROM sqlite_schema WHERE name='cross_entry'")
@@ -509,7 +529,6 @@ it('RA14 generated and explicit SQL keys share a digest for the same key and bod
       .get()
   ).toBe(1);
   expect(result.disposition).toBe('exact-replay');
-  expect(attempts[1]!.inputDigest).toBe(first.inputDigest);
 });
 
 const imageDigest = `sha256:${'d'.repeat(64)}`;

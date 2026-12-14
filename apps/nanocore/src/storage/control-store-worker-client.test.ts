@@ -31,12 +31,8 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  prepareCommunicationOwner,
-  prepareNanoHostOwner,
-  readNanoHostRestartCensus,
-} from '../app.js';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { prepareCommunicationOwner, prepareNanoHostOwner } from '../app.js';
 import { observeAppUpdatePreflight } from '../app-update/preflight.js';
 import { auditEventFromRow, listSqliteAuditEvents, prepareAuditEvent } from '../audit-events.js';
 import type { ControlNanoHostTransportInput } from '../auth/nanohost-transport-codecs.js';
@@ -44,7 +40,6 @@ import { listNanoHostTransportTokenRecords } from '../auth/nanohost-transport-to
 import { isCurrentDeploymentAdministrator } from '../auth/operation-authorizer.js';
 import { openCommunicationDiscordChannel } from '../channels/discord-owner.js';
 import { initializeDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import {
   createLightApp,
   createRecord,
@@ -119,9 +114,7 @@ import {
   type ControlWorkerCommand,
 } from './control-store-worker-protocol.js';
 import { isCoreWriteWireCommandEnvelope } from './core-write-ports.js';
-import { observeCoreWriteEntry } from './core-write-test-points.js';
-import { host as admittedHost } from './core-write-witness-host.fixture.js';
-import { journal } from './core-write-witness-journal.fixture.js';
+import { type CoreWriteEntryObservation, observeCoreWriteEntry } from './core-write-test-points.js';
 import { createDataRootAdminOperationImplementations } from './data-root-admin-operations.js';
 import * as dataRootBackup from './data-root-backup.js';
 import {
@@ -283,7 +276,31 @@ const roots: string[] = [];
 let client: ReturnType<typeof getControlStoreWorkerClient> | undefined;
 const nativeHandles: (ReturnType<typeof openCoreDb> | ReturnType<typeof openWorkspaceDb>)[] = [];
 
-/** Uses the real worker and current User journal in a private database, never a product fixture default. */
+/** Read the original attempt after real worker exit, before posting any successor. */
+function observeLostWrite(databaseKey: string) {
+  const posts: CoreWriteEntryObservation[] = [];
+  onTestFinished(
+    observeCoreWriteEntry((event) => {
+      if (event.kind === 'post' && event.databaseKey === databaseKey && event.operation === 'write')
+        posts.push(event);
+    })
+  );
+  return async (writer: ReturnType<typeof getControlStoreWorkerClient>, committed: boolean) => {
+    expect(posts).toHaveLength(1);
+    const { originalKey, inputDigest } = posts[0]!;
+    const evidence = await writer.reconciler.readbackByOriginalKey({
+      databaseKey,
+      originalKey,
+      inputDigest,
+    });
+    expect(evidence).toMatchObject(
+      committed
+        ? { kind: 'committed', originalKey, inputDigest }
+        : { kind: 'still-unknown', originalKey, reason: 'decided-without-receipt' }
+    );
+  };
+}
+
 async function fixture(point?: 'before' | 'after', layout: 'private' | 'data-root' = 'private') {
   const root = mkdtempSync(join(tmpdir(), 'control-client-'));
   roots.push(root);
@@ -371,7 +388,7 @@ async function productPoolFixture() {
     knowledgeBaseId: allocateEntityId('kb'),
   });
   const store = new FsStore({ dataRoot: root });
-  const workspaces = [];
+  const workspaces: Awaited<ReturnType<typeof store.createWorkspace>>[] = [];
   client = getControlStoreWorkerClient();
   for (let index = 0; index < 4; index += 1) {
     const workspace = await store.createWorkspace(`Pool ${index}`);
@@ -1406,12 +1423,20 @@ async function nanoHostWorkerFixture(
   const writer = getControlStoreWorkerClient();
   client = writer;
   const coreKey = `core:${corePath}`;
+  const scope = nativeProductScope(root, { kind: 'server' });
+  const initial = openCoreDb(root);
+  try {
+    applyMigrations(initial);
+  } finally {
+    initial.sqlite.close();
+  }
   await writer.open({
     database: coreKey,
     path: corePath,
-    create: true,
+    create: false,
     initialize: 'core',
-    productOwner: { kind: 'server' },
+    productOwner: scope.owner,
+    contentMount: scope.contentMount,
     dataRoot: root,
   });
   await expect(
@@ -1485,8 +1510,12 @@ const nanoHostReady = {
 } as const;
 
 // TARGET-FREEZE-1211 D1/H1: Core restart detaches the transport without retiring an Online Host.
-function seedRestartSandbox(path: string, epoch: string) {
-  const id = allocateEntityId('sbxi');
+function seedReadySandbox(
+  path: string,
+  epoch: string,
+  fixture?: { id: string; binding: string; integration: string }
+) {
+  const id = fixture?.id ?? allocateEntityId('sbxi');
   const native = new Database(path, { fileMustExist: true });
   try {
     expect(
@@ -1496,14 +1525,16 @@ function seedRestartSandbox(path: string, epoch: string) {
     sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
     max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state,
     drain_state, cleanup_state, created_at, updated_at, idle_expires_at
-  ) VALUES (?, ?, ?, ?, ?, 'compat', 'image', 'shared-worker',
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, 'shared-worker',
     2, 2, 1, 'open', 'ready', 'accepting', 'clean', ?, ?, ?)`)
         .run(
           id,
           nanoHostTarget.targetId,
           epoch,
-          'binding-' + id,
-          'integration-' + id,
+          fixture?.binding ?? 'binding-' + id,
+          fixture?.integration ?? 'integration-' + id,
+          'd'.repeat(64),
+          'sha256:' + 'c'.repeat(64),
           nanoHostReady.observedAt,
           nanoHostReady.observedAt,
           '2026-11-21T00:05:00.000Z'
@@ -1705,7 +1736,7 @@ describe('admitted NanoHost owner worker', () => {
           materialGeneration: 1,
         },
       })
-    ).rejects.toMatchObject({ code: 'owner-recovery-required', commit: 'not-committed' });
+    ).rejects.toMatchObject({ code: 'invalid-request', commit: 'not-committed' });
   });
 
   it('places rejected Worker evidence only on the admitted Native owner and holds retired openings', async () => {
@@ -1887,7 +1918,11 @@ describe('admitted NanoHost owner worker', () => {
               state: 'ready',
               value: { connectionGeneration: 1, ready: true, deploymentId },
             });
-            expect(f.owner.read(() => true)).toMatchObject({ state: 'unavailable' });
+            expect(
+              f.owner.read((sqlite) =>
+                sqlite.prepare('SELECT attempt_id FROM worker_backend_sessions').all()
+              )
+            ).toEqual({ state: 'ready', value: [{ attempt_id: attempt.attemptId }] });
           }
         } finally {
           release(f.gate);
@@ -1939,7 +1974,7 @@ describe('admitted NanoHost owner worker', () => {
           };
           const contributor = prepareWorkerStorageContributor(
             { storageRef: attachment.storageRef, workspaceId, contributors: [] },
-            attachment,
+            { ...attachment, authorizeContributor: () => true },
             when,
             1
           );
@@ -1951,12 +1986,17 @@ describe('admitted NanoHost owner worker', () => {
             { attemptId: attempt.attemptId, verifyBeforePost: guard }
           );
           try {
-            await waitForHold(f.gate);
+            await Promise.race([waitForHold(f.gate), reserving]);
+            expect(Atomics.load(f.gate, 0)).toBe(1);
             expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toMatchObject({
               state: 'ready',
               value: { connectionGeneration: 1, ready: true, deploymentId },
             });
-            expect(f.owner.read(() => true)).toMatchObject({ state: 'unavailable' });
+            expect(
+              f.owner.read((sqlite) =>
+                sqlite.prepare('SELECT attempt_id FROM worker_backend_sessions').all()
+              )
+            ).toEqual({ state: 'ready', value: [{ attempt_id: attempt.attemptId }] });
           } finally {
             release(f.gate);
           }
@@ -2031,7 +2071,7 @@ describe('admitted NanoHost owner worker', () => {
             () => {}
           );
           try {
-            await waitForHold(f.gate);
+            await Promise.race([waitForHold(f.gate), submission]);
             expect(Atomics.load(f.gate, f.gate.length - 1)).toBe(2);
             expect(acknowledged).toBe(false);
             expect(requireSchedulerExecutionAttempt(core, attempt.attemptId).operationId).toBe(
@@ -2041,14 +2081,20 @@ describe('admitted NanoHost owner worker', () => {
                 operation: 'submit',
               })
             );
-            await expect(f.writer.pauseForDataRootBackup()).rejects.toMatchObject({
-              code: 'busy',
-              commit: 'not-committed',
-            });
-            await expect(f.owner.firstSubmission(backend)).rejects.toMatchObject({
-              code: 'busy',
-              commit: 'not-committed',
-            });
+            const controller = new AbortController();
+            const pause = f.writer.pauseForDataRootBackup(undefined, { signal: controller.signal });
+            const blocked = expect(pause).rejects.toMatchObject({ commit: 'not-committed' });
+            try {
+              await nextTurn();
+              await expect(f.owner.firstSubmission(backend)).rejects.toMatchObject({
+                code: 'busy',
+                commit: 'not-committed',
+              });
+            } finally {
+              controller.abort();
+              await blocked;
+            }
+            expect(acknowledged).toBe(false);
           } finally {
             release(f.gate);
           }
@@ -2118,7 +2164,7 @@ describe('admitted NanoHost owner worker', () => {
     }
   );
 
-  it('joins the restart window and preflight hold to the original Core grant and current Native opening', async () => {
+  it('joins the preflight hold to the original Core grant and current Native opening', async () => {
     const workspaceId = allocateEntityId('ws');
     const threadId = allocateEntityId('th');
     const turnId = allocateEntityId('tu');
@@ -2196,7 +2242,7 @@ describe('admitted NanoHost owner worker', () => {
           workspace_handoff_state, state, created_at, updated_at, runtime_target_id,
           origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, worker_route_binding_json,
           worker_recovery_json
-        ) VALUES (?, ?, ?, ?, ?, ?, 'openshell', ?, 'joined-backend', 'joined-staging',
+        ) VALUES (?, ?, ?, ?, ?, ?, 'openshell', ?, ?, 'joined-staging',
                   'complete', 'launching', ?, ?, ?, ?, ?, ?, ?, ?)`)
           .run(
             attemptId,
@@ -2206,6 +2252,7 @@ describe('admitted NanoHost owner worker', () => {
             launchId,
             inputRef,
             readDataRootLayoutMarker(f.root).deploymentId,
+            allocateEntityId('sbxi'),
             started,
             started,
             nanoHostTarget.targetId,
@@ -2234,7 +2281,11 @@ describe('admitted NanoHost owner worker', () => {
     seed();
     const selected = await prepareNanoHostOwner(core, f.serving);
     if (selected.state !== 'ready') throw new Error('Expected the acknowledged NanoHost owner.');
-    expect(readNanoHostRestartCensus(core, selected, started)).toEqual(nanoHostHeld);
+    const readCurrent = (owner: typeof selected.value.owner) =>
+      owner.read((sqlite) =>
+        readAdmittedNanoHostAttempt(core, sqlite, requireSchedulerExecutionAttempt(core, attemptId))
+      );
+    expect(readCurrent(selected.value.owner)).toEqual(nanoHostHeld);
 
     const rootSpan = {
       traceId: '1'.repeat(32),
@@ -2294,46 +2345,9 @@ describe('admitted NanoHost owner worker', () => {
         admitKernelSchedulerGrantInDb(core, proposal, grant, () => true, true)
       )()
     ).toMatchObject({ state: 'settled', receipt: grant });
-    expect(readNanoHostRestartCensus(core, selected, started)).toEqual({
-      state: 'ready',
-      value: [],
-    });
-    const readCurrent = (owner: typeof selected.value.owner) =>
-      owner.read((sqlite) =>
-        readAdmittedNanoHostAttempt(core, sqlite, requireSchedulerExecutionAttempt(core, attemptId))
-      );
-    const initial = readCurrent(selected.value.owner);
-    if (initial.state !== 'ready') throw new Error('Expected the exact Native observation.');
-    const arm = {
-      lease: initial.value.lease,
-      expectedSession: initial.value.session,
-      expectedRecovery: initial.value.proof,
-      kind: 'arm-reconnect',
-      classifiedAt: started,
-      observedAt: started,
-    } as const;
-    await expect(
-      selected.value.owner.classifyRecovery({
-        ...arm,
-        lease: { ...arm.lease, grant: { ...arm.lease.grant, generation: '2' } },
-      })
-    ).resolves.toMatchObject({ state: 'unavailable', reason: 'recovery-required' });
-    expect(readCurrent(selected.value.owner)).toEqual(initial);
-    await expect(selected.value.owner.classifyRecovery(arm)).resolves.toMatchObject({
-      state: 'ready',
-      value: { attemptId, state: 'launching' },
-    });
-    expect(readNanoHostRestartCensus(core, selected, started)).toEqual({
-      state: 'ready',
-      value: [expect.objectContaining({ grant })],
-    });
-    expect(readNanoHostRestartCensus(core, selected, recoveryDeadline)).toEqual({
-      state: 'ready',
-      value: [],
-    });
-
     const observed = readCurrent(selected.value.owner);
     if (observed.state !== 'ready') throw new Error('Expected the exact Native observation.');
+    expect(observed.value.lease.grant).toEqual(grant);
     const { lease, session, proof } = observed.value;
     const close = { lease, session, proof, cause: 'native-cleanup', observedAt: started };
     await expect(
@@ -2363,18 +2377,28 @@ describe('admitted NanoHost owner worker', () => {
     expect(preflight()).toMatchObject({ state: 'busy', counts: { closingAttempts: 1 } });
     const reopened = await prepareNanoHostOwner(core, f.serving);
     if (reopened.state !== 'ready') throw new Error('Expected the original NanoHost owner.');
-    expect(readNanoHostRestartCensus(core, selected, started)).toEqual(nanoHostHeld);
+    expect(readCurrent(selected.value.owner)).toEqual(nanoHostHeld);
     const pending = readCurrent(reopened.value.owner);
     if (pending.state !== 'ready') throw new Error('Expected the original recovery observation.');
-    await expect(
-      reopened.value.owner.classifyRecovery({
-        lease: pending.value.lease,
-        expectedSession: pending.value.session,
-        expectedRecovery: pending.value.proof,
-        kind: 'needs-evidence',
-        observedAt: started,
-      })
-    ).resolves.toMatchObject({ state: 'ready', value: { attemptId } });
+    expect(pending.value.lease.grant).toEqual(grant);
+    expect(preflight()).toMatchObject({ state: 'busy', counts: { closingAttempts: 1 } });
+    // The old arm-reconnect and needs-evidence commands were removed. Supply the retained row that preflight reads.
+    const native = new Database(f.path, { fileMustExist: true });
+    try {
+      expect(
+        native
+          .prepare(
+            "UPDATE worker_backend_sessions SET worker_recovery_json=json_set(worker_recovery_json,'$.recoveryState','needs-evidence') WHERE attempt_id=?"
+          )
+          .run(attemptId).changes
+      ).toBe(1);
+    } finally {
+      native.close();
+    }
+    expect(readCurrent(reopened.value.owner)).toMatchObject({
+      state: 'ready',
+      value: { proof: { recoveryState: 'needs-evidence' } },
+    });
     expect(preflight()).toMatchObject({ state: 'idle', counts: { closingAttempts: 0 } });
   });
 
@@ -2398,7 +2422,7 @@ describe('admitted NanoHost owner worker', () => {
       const placement = { ...nanoHostPlacement, deploymentId };
       await expect(kernel.reserveHolderIntent(placement)).resolves.toEqual(nanoHostKernelHeld);
 
-      const id = seedRestartSandbox(f.path, nanoHostReady.physicalEpoch);
+      const id = seedReadySandbox(f.path, nanoHostReady.physicalEpoch);
       const assertUnchanged = observeRestart(f.path, nanoHostReady.physicalEpoch, id);
       const restart = await prepareNanoHostTarget(f.owner, {
         kind: 'restart',
@@ -2518,7 +2542,7 @@ describe('admitted NanoHost owner worker', () => {
           state: 'ready',
           value: { ready: true },
         });
-        const originalId = seedRestartSandbox(f.path, first.physicalEpoch);
+        const originalId = seedReadySandbox(f.path, first.physicalEpoch);
         await expect(
           restart(first.physicalEpoch, originalId, first.observedAt)
         ).resolves.toMatchObject({ state: 'ready', value: { ready: false } });
@@ -2609,7 +2633,7 @@ describe('admitted NanoHost owner worker', () => {
         const beforeClose = snapshots();
         expect(beforeClose).toHaveLength(cut === 'new Epoch' || cut === 'overlap' ? 1 : 0);
         const currentId =
-          cut === 'new Epoch' ? seedRestartSandbox(f.path, second.physicalEpoch) : originalId;
+          cut === 'new Epoch' ? seedReadySandbox(f.path, second.physicalEpoch) : originalId;
         const closed = await restart(second.physicalEpoch, currentId, second.observedAt);
         expect(closed).toMatchObject({
           state: 'ready',
@@ -2676,19 +2700,25 @@ describe('admitted NanoHost owner worker', () => {
         await waitForHold(f.gate);
         expect(Atomics.load(f.gate, f.gate.length - 1)).toBe(2);
         expect(acknowledged).toBe(false);
-        await expect(f.owner.listTransportTokens()).resolves.toEqual(nanoHostHeld);
+        await expect(f.owner.listTransportTokens()).resolves.toMatchObject({
+          state: 'ready',
+          value: [{ tokenId: input.record.tokenId, status: 'active' }],
+        });
         let drained = false;
         const captured = f.writer.pauseForDataRootBackup(f.database).then((resume) => {
           drained = true;
           return resume;
         });
-        await expect(f.writer.checkpoint(f.coreKey)).resolves.toBeDefined();
+        const checkpoint = f.writer.checkpoint(f.coreKey);
+        await nextTurn();
         expect(drained).toBe(false);
-        return { captured };
+        expect(acknowledged).toBe(false);
+        return { captured, checkpoint };
       } finally {
         release(f.gate);
       }
     })();
+    await expect(drain.checkpoint).resolves.toBeDefined();
     const resume = await drain.captured;
     resume();
     const enrolled = await enrollment;
@@ -2766,13 +2796,26 @@ describe('admitted NanoHost owner worker', () => {
     let checkpoint: ReturnType<typeof f.writer.checkpoint> | undefined;
     try {
       await waitForHold(f.gate);
-      const posted = vi.spyOn(interception.workers[0]!, 'postMessage');
-      checkpoint = f.writer.checkpoint(f.coreKey);
-      await expect(f.writer.pauseForDataRootBackup()).rejects.toMatchObject({
-        code: 'busy',
-        commit: 'not-committed',
+      let checkpointAcked = false;
+      checkpoint = f.writer.checkpoint(f.coreKey).then((result) => {
+        checkpointAcked = true;
+        return result;
       });
-      expect(posted).not.toHaveBeenCalled();
+      const controller = new AbortController();
+      const blocked = expect(
+        f.writer.pauseForDataRootBackup(undefined, { signal: controller.signal })
+      ).rejects.toMatchObject({ commit: 'not-committed' });
+      try {
+        await nextTurn();
+        await expect(f.writer.pauseForDataRootBackup()).rejects.toMatchObject({
+          code: 'busy',
+          commit: 'not-committed',
+        });
+        expect(checkpointAcked).toBe(false);
+      } finally {
+        controller.abort();
+        await blocked;
+      }
     } finally {
       release(f.gate);
     }
@@ -2920,11 +2963,6 @@ describe('admitted NanoHost owner worker', () => {
     await expect(
       Reflect.apply(f.owner.harnessLifecycle, undefined, [
         { kind: 'sandbox.restore-admission', sandboxRuntimeId: 'sandbox-original' },
-      ])
-    ).rejects.toMatchObject(precondition);
-    await expect(
-      Reflect.apply(f.owner.backendSession, undefined, [
-        { kind: 'launching', attemptId: 'attempt-original' },
       ])
     ).rejects.toMatchObject(precondition);
     await expect(
@@ -3090,7 +3128,7 @@ describe('admitted NanoHost owner worker', () => {
     ).rejects.toMatchObject({ code: 'authorization_denied' });
     const contributor = prepareWorkerStorageContributor(
       { storageRef: storage.storageRef, workspaceId, contributors: [] },
-      storage,
+      { ...storage, authorizeContributor: () => true },
       storage.now,
       1
     );
@@ -3321,11 +3359,12 @@ describe('admitted NanoHost owner worker', () => {
       f.owner.harnessTurnLifecycle.dispatch({
         sandboxIntegrationBindingRef: 'sandbox-integration',
       });
-    const completion = vi.fn(() => true);
-    const authority = vi.fn(() => f.owner.read(() => 'admitted'));
-    let joined:
-      | ReturnType<typeof f.owner.afterWorkerControlAcknowledgement<ReturnType<typeof authority>>>
-      | undefined;
+    seedReadySandbox(f.path, nanoHostReady.physicalEpoch, {
+      id: 'sandbox-original',
+      binding: 'sandbox-binding',
+      integration: 'sandbox-integration',
+    });
+    const completed = vi.fn();
     Atomics.store(f.gate, 0, 0);
     const writing = f.owner.harnessLifecycle({
       kind: 'runtime.create',
@@ -3343,41 +3382,27 @@ describe('admitted NanoHost owner worker', () => {
       sandboxRuntimeId: 'sandbox-original',
       timestamp: nanoHostTarget.observedAt,
     });
+    const observed = writing.then(completed);
     try {
-      await waitForHold(f.gate);
+      await Promise.race([waitForHold(f.gate), observed]);
+      expect(completed).not.toHaveBeenCalled();
       expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toMatchObject({
         state: 'ready',
         value: { connectionGeneration: 1, ready: true },
       });
-      expect(f.owner.read(() => true)).toMatchObject({ state: 'unavailable' });
-      expect(f.owner.readWorkerCompletion(completion)).toEqual({ state: 'pending' });
-      expect(completion).not.toHaveBeenCalled();
+      expect(
+        f.owner.read((sqlite) =>
+          sqlite.prepare('SELECT harness_instance_id FROM harness_instance_records').pluck().all()
+        )
+      ).toEqual({ state: 'ready', value: ['harness-original'] });
       await expect(poll()).resolves.toBeNull();
-
-      const cancelled = new AbortController();
-      const stopped = f.owner.afterWorkerControlAcknowledgement(authority, cancelled.signal);
-      const reason = new Error('Worker request disconnected.');
-      cancelled.abort(reason);
-      await expect(stopped).rejects.toBe(reason);
-      expect(authority).not.toHaveBeenCalled();
-
-      // If the owner loses its bound, break the test's wait before releasing the real writer.
-      const watchdog = AbortSignal.timeout(6500);
-      await expect(
-        f.owner.afterWorkerControlAcknowledgement(authority, watchdog)
-      ).rejects.toMatchObject({ code: 'busy', commit: 'not-committed', status: 503 });
-      expect(authority).not.toHaveBeenCalled();
-      joined = f.owner.afterWorkerControlAcknowledgement(authority);
-      expect(authority).not.toHaveBeenCalled();
+      expect(completed).not.toHaveBeenCalled();
     } finally {
       release(f.gate);
     }
     await expect(writing).resolves.toBeUndefined();
-    await expect(joined).resolves.toEqual({ state: 'ready', value: 'admitted' });
-    expect(authority).toHaveBeenCalledTimes(1);
-    expect(f.owner.readWorkerCompletion(completion)).toEqual({ state: 'ready', value: true });
-    expect(completion).toHaveBeenCalledTimes(1);
-
+    await observed;
+    expect(completed).toHaveBeenCalledTimes(1);
     await expect(poll()).resolves.toBeNull();
     expect(posted.mock.calls.map(([frame]) => postedCommand(frame))).not.toContainEqual(
       expect.objectContaining({
@@ -3394,6 +3419,7 @@ describe('admitted NanoHost owner worker', () => {
     const f = await nanoHostWorkerFixture();
     const core = openCoreReadDb(f.root);
     try {
+      await f.writer.closeServerOwner(f.root, 'nanohost');
       const selected = await prepareNanoHostOwner(core, f.serving);
       if (selected.state !== 'ready') throw new Error('Expected the admitted NanoHost owner.');
       const { owner } = selected.value;
@@ -3409,6 +3435,11 @@ describe('admitted NanoHost owner worker', () => {
       const harnessBindingRef = 'idle-close-harness-binding';
       const harnessInstanceId = 'idle-close-harness';
       const sandboxIntegrationBindingRef = 'idle-close-integration';
+      seedReadySandbox(f.path, nanoHostReady.physicalEpoch, {
+        id: 'idle-close-sandbox',
+        binding: 'idle-close-sandbox-binding',
+        integration: sandboxIntegrationBindingRef,
+      });
       await owner.harnessLifecycle({
         kind: 'runtime.create',
         adapterId: 'codex',
@@ -3516,14 +3547,9 @@ describe('admitted NanoHost owner worker', () => {
     try {
       await waitForHold(f.gate);
       expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toMatchObject({
-        state: 'unavailable',
+        state: 'ready',
+        value: { ready: false, connectionGeneration: 1 },
       });
-      const completion = vi.fn(() => true);
-      expect(f.owner.readWorkerCompletion(completion)).toMatchObject({ state: 'unavailable' });
-      expect(completion).not.toHaveBeenCalled();
-      await expect(
-        f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, successor)
-      ).resolves.toEqual(nanoHostHeld);
       const read = new Database(f.path, { readonly: true, fileMustExist: true });
       try {
         const row = read
@@ -3541,16 +3567,19 @@ describe('admitted NanoHost owner worker', () => {
       release(f.gate);
     }
     await expect(settlement).resolves.toEqual(nanoHostHeld);
-    await expect(f.owner.readEpochInvalidation(nanoHostIntent.requestId)).resolves.toEqual(
-      nanoHostHeld
-    );
+    await expect(f.owner.readEpochInvalidation(nanoHostIntent.requestId)).resolves.toEqual({
+      state: 'ready',
+      value: nanoHostIntent,
+    });
     await expect(
       f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, successor)
     ).resolves.toEqual(nanoHostHeld);
-    await expect(f.writer.bindNanoHostOwner(f.root, nanoHostReaders, f.serving)).resolves.toEqual(
-      nanoHostHeld
-    );
-    await expect(f.writer.checkpoint(f.coreKey)).resolves.toBeDefined();
+    await expect(
+      f.writer.bindNanoHostOwner(f.root, nanoHostReaders, f.serving)
+    ).resolves.toMatchObject({ state: 'ready' });
+    await vi.waitFor(async () => expect(await f.writer.checkpoint(f.coreKey)).toBeDefined(), {
+      timeout: 5000,
+    });
   });
 });
 
@@ -3682,85 +3711,6 @@ describe('control writer parent admission', () => {
     }
   });
 
-  it('derives the Core journal target from the same single snapshot it posts', async () => {
-    const h = await admittedHost();
-    const f = { root: h.core.dataRoot, client: getControlStoreWorkerClient() };
-    const { expectedTenure } = journal(h, h.readiness.connectionId).admission('probe').options;
-    const manager = createRuntimeConfigManager({ dataRoot: f.root });
-    await manager.bindNativePolicyPublication(h.core);
-    const original = allocateEntityId('ws');
-    const alternate = allocateEntityId('ws');
-    const database = `core:${h.core.sqlite.name}`;
-    let reads = 0;
-    let postedWorkspace: string | undefined;
-    let postedStatus: string | undefined;
-    const post = Worker.prototype.postMessage;
-    const observed = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
-      this: Worker,
-      ...args: Parameters<Worker['postMessage']>
-    ) {
-      const message = postedCommand(args[0]);
-      if (message?.operation === 'core-journal' && message.input.kind === 'containment-intent') {
-        postedWorkspace = message.input.lineage.workspaceId;
-        const cut = f.client.tryFreezeWorkspace(
-          f.root,
-          message.input.lineage.workspaceId,
-          () => []
-        );
-        postedStatus = cut.status;
-        if (cut.status === 'frozen') cut.release();
-      }
-      return Reflect.apply(post, this, args);
-    });
-    try {
-      await expect(
-        f.client.coreJournal(database, {
-          kind: 'containment-intent',
-          policy: { schemaVersion: 1, statements: [] },
-          get lineage() {
-            reads++;
-            return {
-              workspaceId: reads === 1 ? original : alternate,
-              threadId: allocateEntityId('th'),
-              turnId: allocateEntityId('tu'),
-              launchId: allocateEntityId('launch'),
-              packageSnapshotId: 'journal-snapshot',
-            };
-          },
-        })
-      ).rejects.toMatchObject({ code: 'accessor_or_proxy' });
-      expect(reads).toBe(0);
-      expect(postedWorkspace).toBeUndefined();
-      await expect(
-        f.client.coreJournal(
-          database,
-          {
-            kind: 'containment-intent',
-            policy: { schemaVersion: 1, statements: [] },
-            lineage: {
-              workspaceId: original,
-              threadId: allocateEntityId('th'),
-              turnId: allocateEntityId('tu'),
-              launchId: allocateEntityId('launch'),
-              packageSnapshotId: 'journal-snapshot',
-            },
-          },
-          { expectedTenure }
-        )
-      ).rejects.toMatchObject({
-        commit: 'not-committed',
-        classified: { domainCode: 'tenure_mismatch' },
-      });
-      expect(postedWorkspace).toBe(original);
-      expect(postedStatus).toBe('busy');
-      const cut = f.client.tryFreezeWorkspace(f.root, original, () => []);
-      if (cut.status === 'frozen') cut.release();
-      expect(cut.status).toBe('frozen');
-    } finally {
-      observed.mockRestore();
-    }
-  });
-
   it('retains a native child ACK after its original closeout lease parent returns', async () => {
     const f = await poolFixture(1, 'before');
     const scope = f.scope(0);
@@ -3822,6 +3772,7 @@ describe('control writer parent admission', () => {
     const emit = Worker.prototype.emit;
     let resume: (() => void) | undefined;
     const replies = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (
+      this: Worker,
       event,
       ...args
     ) {
@@ -4219,8 +4170,11 @@ describe('control writer parent admission', () => {
       const original = f.scope(0);
       const healthy = f.scope(1);
       Atomics.store(f.gate!, 0, 0);
+      const checkOriginal = observeLostWrite(original.database);
       const write = f.client
-        .write(original.database, nativeRequest('original'))
+        .write(original.database, nativeRequest('original'), undefined, {
+          originalKey: { kind: 'receipt', scope: original.database, key: 'original' },
+        })
         .catch((error: unknown) => error);
       try {
         await waitForHold(f.gate!);
@@ -4239,24 +4193,26 @@ describe('control writer parent admission', () => {
         const failedHost = posted.mock.contexts[call] as NativeWorker;
         await failedHost.terminate();
         expect(await write).toMatchObject({ code: 'unavailable', commit: 'unknown' });
+        await checkOriginal(f.client, point === 'after');
         await expect(
-          f.client.write(original.database, nativeRequest('no-retry'))
-        ).rejects.toMatchObject({
-          code: 'unavailable',
-          commit: 'not-committed',
-        });
+          f.client.write(original.database, nativeRequest('new-write'))
+        ).resolves.toMatchObject({ disposition: 'committed' });
         await expect(
           f.client
             .write(healthy.database, nativeRequest('later'))
             .then((outcome) => outcome.results)
         ).resolves.toHaveLength(1);
-        expect(nativeRequests(original.path)).toEqual(point === 'after' ? ['original'] : []);
+        expect(nativeRequests(original.path)).toEqual(
+          point === 'after' ? ['new-write', 'original'] : ['new-write']
+        );
         expect(nativeRequests(healthy.path)).toEqual(['healthy', 'later']);
-        expect(
-          posted.mock.calls.filter(
-            ([request]) => request.database === original.database && request.operation === 'write'
-          )
-        ).toHaveLength(1);
+        const writes = posted.mock.calls.flatMap(([request], index) =>
+          request.database === original.database && request.operation === 'write'
+            ? [posted.mock.contexts[index]]
+            : []
+        );
+        expect(writes).toHaveLength(2);
+        expect(writes[1]).not.toBe(failedHost);
       } finally {
         release(f.gate);
       }
@@ -4477,14 +4433,17 @@ describe('control writer parent admission', () => {
     }
   });
 
-  it('refuses a scoped hold on a failed channel without replaying posted or deferred writes', async () => {
+  it('refuses the interrupted hold and admits a new hold after exit without replaying posted or deferred writes', async () => {
     const f = await poolFixture(2, 'after');
     const target = f.scope(0);
     const sibling = f.scope(1);
     const posted = vi.spyOn(Worker.prototype, 'postMessage');
     Atomics.store(f.gate!, 0, 0);
+    const checkOriginal = observeLostWrite(target.database);
     const original = f.client
-      .write(target.database, nativeRequest('committed-before-loss'))
+      .write(target.database, nativeRequest('committed-before-loss'), undefined, {
+        originalKey: { kind: 'receipt', scope: target.database, key: 'committed-before-loss' },
+      })
       .catch((error: unknown) => error);
     let pause: Promise<unknown> | undefined;
     let deferred: Promise<unknown> | undefined;
@@ -4501,9 +4460,10 @@ describe('control writer parent admission', () => {
       expect(await original).toMatchObject({ code: 'unavailable', commit: 'unknown' });
       expect(await pause).toMatchObject({ code: 'unavailable' });
       expect(await deferred).toMatchObject({ code: 'unavailable', commit: 'not-committed' });
-      await expect(f.client.pauseForDataRootBackup(target.database)).rejects.toMatchObject({
-        code: 'unavailable',
-      });
+      await checkOriginal(f.client, true);
+      const resumed = await f.client.pauseForDataRootBackup(target.database);
+      resumed();
+      expect(interception.workers).toHaveLength(3);
       await expect(
         f.client
           .write(sibling.database, nativeRequest('healthy-after-loss'))
@@ -4524,7 +4484,7 @@ describe('control writer parent admission', () => {
     }
   });
 
-  it('orders same-database holds FIFO and excludes later holds behind the global backup', async () => {
+  it('orders same-database holds FIFO and excludes other work only when the global backup drains or holds', async () => {
     const f = await poolFixture(3);
     const target = f.scope(0);
     const sibling = f.scope(1);
@@ -4537,8 +4497,11 @@ describe('control writer parent admission', () => {
     let secondAcquired = false;
     let globalAcquired = false;
     let laterTargetAcquired = false;
-    let laterSiblingAcquired = false;
     const posted = vi.spyOn(Worker.prototype, 'postMessage');
+    const writes = (database: string) =>
+      posted.mock.calls.filter(
+        ([frame]) => frame.database === database && frame.operation === 'write'
+      );
     try {
       const second = f.client.pauseForDataRootBackup(target.database).then((resume) => {
         secondAcquired = true;
@@ -4554,57 +4517,49 @@ describe('control writer parent admission', () => {
         return resume;
       });
       holds.push(global);
+      // RA21: a waiting global ticket holds nothing. The unrelated database remains writable.
+      const otherWrite = f.client.write(other.database, nativeRequest('during-wait'));
+      queued.push(otherWrite);
+      await expect(otherWrite.then((outcome) => outcome.results)).resolves.toHaveLength(1);
+      expect(writes(other.database)).toHaveLength(1);
+      expect(globalAcquired).toBe(false);
+      expect(secondAcquired).toBe(false);
+      releaseFirst();
+      const releaseSecond = await second;
+      releaseFirst();
+      releaseIndependent();
+      await nextTurn();
+      expect(globalAcquired).toBe(false);
+      releaseSecond();
+      const resumeGlobal = await global;
       const laterTarget = f.client.pauseForDataRootBackup(target.database).then((resume) => {
         laterTargetAcquired = true;
         return resume;
       });
       holds.push(laterTarget);
-      const laterSibling = f.client.pauseForDataRootBackup(sibling.database).then((resume) => {
-        laterSiblingAcquired = true;
-        return resume;
-      });
+      const laterSibling = f.client.pauseForDataRootBackup(sibling.database);
       holds.push(laterSibling);
-      const otherWrite = f.client.write(other.database, nativeRequest('after-global'));
-      queued.push(otherWrite);
-      void otherWrite.catch(() => {});
-      releaseFirst();
-      const releaseSecond = await second;
-      expect(globalAcquired).toBe(false);
-      // Calling the old release twice must not release its current same-database successor.
-      releaseFirst();
-      const targetWrite = f.client.write(target.database, nativeRequest('after-local'));
-      queued.push(targetWrite);
-      void targetWrite.catch(() => {});
+      const afterGlobal = f.client.write(other.database, nativeRequest('after-global'));
+      queued.push(afterGlobal);
       await nextTurn();
-      expect(posted.mock.calls.filter(([request]) => request.operation === 'write')).toHaveLength(
-        0
-      );
-      releaseSecond();
-      await nextTurn();
-      expect(globalAcquired).toBe(false);
-      releaseIndependent();
-      const resumeGlobal = await global;
       expect(laterTargetAcquired).toBe(false);
-      expect(laterSiblingAcquired).toBe(false);
-      expect(posted.mock.calls.filter(([request]) => request.operation === 'write')).toHaveLength(
-        0
-      );
+      expect(writes(other.database)).toHaveLength(1);
       resumeGlobal();
       await Promise.all([laterTarget, laterSibling]);
-      await expect(otherWrite.then((outcome) => outcome.results)).resolves.toHaveLength(1);
-      expect(
-        posted.mock.calls.filter(
-          ([request]) => request.database === target.database && request.operation === 'write'
-        )
-      ).toHaveLength(0);
+      await expect(afterGlobal.then((outcome) => outcome.results)).resolves.toHaveLength(1);
+      expect(writes(other.database)).toHaveLength(2);
+      const targetWrite = f.client.write(target.database, nativeRequest('after-local'));
+      queued.push(targetWrite);
+      await nextTurn();
+      expect(writes(target.database)).toHaveLength(0);
     } finally {
       // Creation order is safe on assertion failure: each release lets its queued successor settle.
       for (const hold of holds) (await hold)();
       await Promise.allSettled(queued);
     }
-    await expect(Promise.all(queued)).resolves.toHaveLength(2);
+    await expect(Promise.all(queued)).resolves.toHaveLength(3);
     expect(nativeRequests(target.path)).toEqual(['after-local']);
-    expect(nativeRequests(other.path)).toEqual(['after-global']);
+    expect(nativeRequests(other.path)).toEqual(['after-global', 'during-wait']);
   });
 
   it('pauses every routed Workspace and server host during a global backup capture', async () => {
@@ -4661,7 +4616,7 @@ describe('control writer parent admission', () => {
     Atomics.store(gate, 0, 1); // Setup remains outside the real COMMIT holds.
     Atomics.store(gate, 3, -1); // Select the actual target host only after its scope is open.
     const f = await productPoolFixture();
-    const materials = [];
+    const materials: { workspaceId: string; materialId: string }[] = [];
     for (let index = 0; index < 5; index += 1) {
       const workspaceId = f.workspaces[0]!.id;
       const { materialId } = await f.call(workspaceId, 'material.create', {
@@ -4693,11 +4648,14 @@ describe('control writer parent admission', () => {
     });
     if (!knowledgeCall || typeof knowledgeCall !== 'object' || !('context' in knowledgeCall))
       throw new Error('Native Knowledge admission did not return its original Call.');
+    const context = knowledgeCall.context;
+    if (!('workspaceId' in context) || context.workspaceId !== knowledgeWorkspaceId)
+      throw new Error('Wrong Knowledge Call owner.');
     const finishKnowledge = () =>
       f.client.capability(knowledgeDatabase, {
         kind: 'usage-finish',
         workspaceId: knowledgeWorkspaceId,
-        call: knowledgeCall,
+        call: { ...knowledgeCall, context },
         finish: {
           status: 'succeeded',
           deliveredKnowledgeAnswer: 'x',
@@ -4974,6 +4932,7 @@ describe('control writer parent admission', () => {
 
   it('reports a lost reply as unknown even when the original receipt committed', async () => {
     const f = await fixture('after');
+    const checkOriginal = observeLostWrite('user');
     const write = f.client
       .write('user', [
         {
@@ -4999,10 +4958,13 @@ describe('control writer parent admission', () => {
     await interception.workers[0]!.terminate();
     expect(await write).toMatchObject({ code: 'unavailable', commit: 'unknown' });
     expect(getControlStoreWorkerClient()).toBe(f.client);
-    await expect(f.client.write('user', metadata('not-replayed'))).rejects.toMatchObject({
-      commit: 'not-committed',
+    await checkOriginal(f.client, false);
+    await expect(f.client.write('user', metadata('new-write'))).resolves.toMatchObject({
+      disposition: 'committed',
     });
-    expect(interception.workers).toHaveLength(1);
+    expect(interception.workers).toHaveLength(2);
+    expect(count(f.path)).toBe(1);
+    expect(nativeRequests(f.path)).toEqual(['original-request']);
   });
 
   it('reopens and exactly replays an execution-attempt transition after its FULL reply is lost', async () => {
@@ -5270,6 +5232,7 @@ describe('control writer parent admission', () => {
     const f = await fixture('after', 'data-root');
     roots.push(`${f.root}.backups`);
     const posted = vi.spyOn(interception.workers[0]!, 'postMessage');
+    const checkOriginal = observeLostWrite('user');
     const original = f.client
       .write('user', metadata('committed-before-lost-ack'))
       .catch((error: unknown) => error);
@@ -5302,11 +5265,12 @@ describe('control writer parent admission', () => {
     expect(posted.mock.calls.filter(([request]) => request.operation === 'write')).toHaveLength(1);
     expect(count(f.path)).toBe(1);
     expect(getControlStoreWorkerClient()).toBe(f.client);
-    await expect(f.client.write('user', metadata('no-retry'))).rejects.toMatchObject({
-      code: 'unavailable',
-      commit: 'not-committed',
+    await checkOriginal(f.client, false);
+    await expect(f.client.write('user', metadata('new-write'))).resolves.toMatchObject({
+      disposition: 'committed',
     });
-    expect(interception.workers).toHaveLength(1);
+    expect(interception.workers).toHaveLength(2);
+    expect(count(f.path)).toBe(2);
   });
 
   it('retains closed initialization errors without exposing native diagnostic data', async () => {
@@ -5766,7 +5730,7 @@ describe('typed global capture cut across native physical owners', () => {
     );
     const backup = operations['backup.create']();
     void backup.catch(() => {});
-    let firstUser: Promise<string[]> | undefined;
+    let firstUser: Promise<void | string[]> | undefined;
     let backupRoot: string | undefined;
     let acknowledged = false;
     try {
@@ -6273,6 +6237,9 @@ describe('User Policy covering FULL acknowledgement', () => {
           },
           now: new Date('2026-10-18T00:00:01Z'),
         });
+        const { action, workspaceId } = event;
+        if (action !== 'policy.participant' || workspaceId !== null)
+          throw new Error('Expected User participant Audit.');
         for (const kind of ['decision', 'participant'] as const) {
           Atomics.store(gate, 1, 0);
           Atomics.store(gate, 0, 0);
@@ -6299,7 +6266,11 @@ describe('User Policy covering FULL acknowledgement', () => {
                     enforcementPoint: 'vault.binding-replace@decide',
                     auditActor: actor,
                   })
-                : client!.userCapability(userDb, { kind: 'user-participant-audit', userId, event })
+                : client!.userCapability(userDb, {
+                    kind: 'user-participant-audit',
+                    userId,
+                    event: { ...event, action, workspaceId },
+                  })
             )
             .then((value) => {
               returned = true;

@@ -25,7 +25,6 @@ import { createThread } from '../thread-routes.js';
 import {
   getCommandRequestRecordFromDb,
   readCommandRequestRecordsFromSqlite,
-  recordCommandRequestRecordInDb,
 } from './command-request-records.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import {
@@ -35,6 +34,7 @@ import {
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
+import { recordCommandRequestRecordInDb } from './receipt-table-writes.js';
 
 // L2: Core Storage's ordered multi-commit rule, not a native product atomic tuple.
 // Core Protocol owns the original receipt, scope, TTL and current-authority replay.

@@ -4,12 +4,13 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
 import { denyPendingRequest, raisePendingRequest } from '../runtime/pending-requests.js';
-import { commandRequestKey, writeCommandRequestRecordInDb } from './command-request-records.js';
+import { commandRequestKey } from './command-request-records.js';
 import { discordInteractionEnvelope, inspectPendingDecision } from './communication-inbound.js';
 import type { ChannelInboundOrigin } from './communication-port.js';
 import { commandInputHash } from './control-store-input.js';
 import { bindWorkspaceSqlite } from './db.js';
 import { applyNativeScopeMigrations } from './migrate.js';
+import { writeCommandRequestRecordInDb } from './receipt-table-writes.js';
 
 it('proves only the original committed Workspace response with its exact input, actor and raising Turn', () => {
   const sqlite = new Database(':memory:');

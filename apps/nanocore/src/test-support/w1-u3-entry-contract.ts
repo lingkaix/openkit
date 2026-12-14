@@ -68,3 +68,15 @@ export type IdleGrant = Field<'settleCoreIdleDelete'>;
 export type ImageSwitch = Sync['hasPreparedImageHandoff'];
 // @ts-expect-error RB19 an external stop consumer does not authorize a handoff.
 export type StopSwitch = Sync['hasExternalStopReceiptHandoff'];
+
+type BoundOwner = Extract<
+  Awaited<ReturnType<Client['bindNanoHostOwner']>>,
+  { state: 'ready' }
+>['value'];
+type LocalBackendSession = Parameters<BoundOwner['backendSession']>[0];
+type LocalBackendKind<T extends LocalBackendSession['kind']> = T;
+// @ts-expect-error The local NanoHost binding cannot perform a launch on its own.
+export type LocalLaunch = LocalBackendKind<'launching'>;
+
+// @ts-expect-error The orphan containment-intent input cannot carry caller-supplied lineage.
+export type RemovedContainmentIntent = Kind<'containment-intent'>;

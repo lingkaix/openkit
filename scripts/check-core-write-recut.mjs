@@ -19,6 +19,7 @@ const entry = 'storage/core-write-entry.ts';
 const worker = 'storage/control-store-worker.ts';
 const reader = 'storage/core-write-c2a-read-worker.ts';
 const receipt = 'storage/core-write-receipts.ts';
+const receiptWrites = 'storage/receipt-table-writes.ts';
 const decide = 'storage/desired-object-decide.ts';
 const desired = 'storage/nanohost-desired-objects-native.ts';
 const main = 'index.ts';
@@ -121,13 +122,19 @@ const unrelatedPosts = new Set([
   'knowledge/notebook-agent-editing-worker.ts',
 ]);
 const sqlOwners = new Map([
-  ['idempotency_requests', [receipt, 'storage/command-request-records.ts']],
-  ['lifecycle_original_commits', [receipt, 'storage/lifecycle-commit-p03.ts']],
+  ['idempotency_requests', [receipt, receiptWrites, 'storage/command-request-records.ts']],
+  ['lifecycle_original_commits', [receipt, receiptWrites, 'storage/lifecycle-commit-p03.ts']],
   ['host_desired_objects', [desired]],
   ['host_desired_revisions', [desired]],
   ['host_object_blobs', [desired]],
   ['host_native_handoff_outbox', [desired]],
   ['receipt_prune_horizon', [receipt]],
+]);
+// SUP-W1-RULEB-SCOPE-1214 rev3. These existing display/replay reads are
+// tracked by main-sync-io-1213. Never allow a write or an additional site.
+const receiptReaders = new Map([
+  ['storage/command-request-records.ts', { table: 'idempotency_requests', limit: 21 }],
+  ['storage/lifecycle-commit-p03.ts', { table: 'lifecycle_original_commits', limit: 10 }],
 ]);
 const writeOwners = new Map([
   ['control_execution_steps', ['runtime/execution-journal.ts']],
@@ -581,13 +588,23 @@ function check(input, mainModules = []) {
   for (const { path, line, spec } of imports) {
     if (w1Owners.has(path)) add('b', path, line, `b1 imports driver ${spec}`);
   }
-  // b2 counts modules. Pure worker modules may own SQL. The two sealed
+  // b2 counts modules. Pure worker modules may own SQL. The sealed
   // owners must never become runtime dependencies of Main.
   const blocked = new Map();
-  for (const path of [receipt, desired]) {
+  for (const path of [receipt, receiptWrites, desired]) {
     if (files.has(path) && !workerOnly(path)) blocked.set(path, 1);
   }
+  const reads = new Map();
   for (const [path, position, table, writes] of accesses) {
+    const baseline = receiptReaders.get(path);
+    if (baseline) {
+      const n = (reads.get(path) ?? 0) + 1;
+      reads.set(path, n);
+      if (writes || table !== baseline.table)
+        add('b', path, position, `b2 ${table} outside read-only allowance`);
+      else if (n > baseline.limit) add('b', path, position, `b3 ${table} SELECT baseline exceeded`);
+      continue;
+    }
     if (workerOnly(path)) continue;
     if (writes || w1Owners.has(path) || (fromMain.has(path) && fromWorker.has(path))) {
       if (!blocked.has(path)) blocked.set(path, position);
@@ -641,7 +658,7 @@ function examples() {
     ],
     [
       worker,
-      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import '../runtime/mixed.js'; import '../runtime/step-reader.js'; import '../workspace-materials.js';",
+      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import './receipt-table-writes.js'; import '../runtime/mixed.js'; import '../runtime/step-reader.js'; import '../workspace-materials.js';",
     ],
     [
       receipt,
@@ -651,6 +668,10 @@ function examples() {
     [
       desired,
       "import * as transitions from './desired-object-decide.js'; export function applyNanoHostDesiredObjectsMutation(){ transitions.decideDesiredObjectTransition(); db.exec('DELETE FROM host_desired_objects'); }",
+    ],
+    [
+      receiptWrites,
+      "db.exec('INSERT INTO idempotency_requests VALUES (?)'); db.exec('DELETE FROM lifecycle_original_commits');",
     ],
     ['runtime/worker-storage-bindings.ts', ''],
     ['runtime/mixed.ts', 'db.select().from(schema.hostDesiredObjects);'],
@@ -760,6 +781,24 @@ function examples() {
       'const statement="recordDurableOriginalCommitInTransaction()";',
     ],
     ['b', 'workspace-materials.ts', 'recordControlCommandRequestRecordInDb();', 'const other=1;'],
+    [
+      'b',
+      'storage/command-request-records.ts',
+      "db.exec('UPDATE idempotency_requests SET expires_at = NULL');",
+      "db.prepare('SELECT * FROM idempotency_requests');",
+    ],
+    [
+      'b',
+      'storage/lifecycle-commit-p03.ts',
+      "db.prepare('SELECT * FROM lifecycle_original_commits');".repeat(11),
+      "db.prepare('SELECT * FROM lifecycle_original_commits');".repeat(10),
+    ],
+    [
+      'b',
+      main,
+      "export * from './storage/receipt-table-writes.js';",
+      "import type {Record} from './storage/receipt-table-writes.js';",
+    ],
     ['b', client, "import {open} from './db.js';", "import type {open} from './db.js';"],
     ['b', main, "import './runtime/mixed.js';", "import './runtime/step-reader.js';"],
     ['b', main, "import './runtime/mixed.js';", "import type {X} from './runtime/mixed.js';"],
