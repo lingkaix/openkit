@@ -103,6 +103,7 @@ import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-pee
 import { createTestWorkspaceDb, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { commandInputHash } from './control-store-input.js';
+import { ControlProductPreconditionError } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   type NanoHostOwnerBinding,
@@ -117,7 +118,8 @@ import {
   observeAcceptedNanoHostFinalInDb,
   releaseCoreNanoHostTerminalInDb,
 } from './core-journal-native.js';
-import { openCoreDb, openCoreReadDb, openWorkspaceReadDb } from './db.js';
+import { arm, observe, within } from './core-write-witness-journal.fixture.js';
+import { openCoreDb, openCoreReadDb, openWorkspaceReadDb, serverStoragePath } from './db.js';
 import { applyMigrations } from './migrate.js';
 import type { NanoHostWorkerRecoveryState } from './nanohost-recovery-codecs.js';
 import {
@@ -965,11 +967,7 @@ function _cleanupFixtureBoot(
     }),
     restoreClaimedCleanupResult: vi.fn(),
     inspectIdleCleanup: vi.fn(),
-    commitPhysicalTransition: async (input, authorize) => {
-      if (authorize && !authorize())
-        return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
-      return { state: 'ready', value: await write(input) };
-    },
+    commitPhysicalTransition: async (input) => ({ state: 'ready', value: await write(input) }),
     commitOrphanAudit: vi.fn(),
     commitOrphanRetirement: vi.fn(),
     ...ports,
@@ -1018,7 +1016,6 @@ function _cleanupRequest({ core, f }: Awaited<ReturnType<typeof admitOriginal>>)
     firstOperation: 'sandbox.delete' as const,
     finalDecision: null,
     now: () => deadline,
-    authorize: () => true,
   };
 }
 
@@ -2019,6 +2016,28 @@ it.each([
       )
       .run(attemptId)
   );
+  f.owner.setup((sqlite) => {
+    const target = getNanoHostRuntimeTarget({ sqlite }, targetId)!;
+    const placement = {
+      schemaVersion: 1,
+      dbGeneration: 1,
+      sandboxId: sandboxIncarnation,
+      incarnationId: sandboxIncarnation,
+      attachment: { kind: 'compute-only' },
+      hostId: target.identityId,
+      hostStoreId: target.receiptStoreId,
+      deploymentId,
+      targetId,
+      originalEpoch: physicalEpoch,
+    };
+    expect(
+      sqlite
+        .prepare(
+          'UPDATE worker_backend_sessions SET original_placement_json = ? WHERE attempt_id = ?'
+        )
+        .run(JSON.stringify(placement), attemptId).changes
+    ).toBe(1);
+  });
   const root = mkdtempSync(join(tmpdir(), 'openkit-unused-preparation-'));
   const core = openCoreDb(root);
   onTestFinished(() => disposeTestStore(root, core));
@@ -2143,20 +2162,21 @@ it.each([
       return { kind: 'deleted', requestId: deleteRequestId };
     }
   );
-  const cleanup = (authorize = () => true) =>
+  const cleanup = () =>
     cleanupNanoHostPreparation(
       core,
-      owner,
+      {
+        read: owner.read,
+        commitCleanupOnly: owner.commitCleanupOnly,
+        writeStorageTransition: owner.workerStorageBinding,
+      },
       closed,
       () => 'sandbox.delete',
       dispatch,
-      authorize,
       now
     );
   expect(readRetainedNanoHostSubmission(core, attemptId)).toBeNull();
-  await expect(cleanup(() => false)).rejects.toThrow();
-  expect(dispatch).not.toHaveBeenCalled();
-  const createSibling = async () => {
+  const prepareSibling = async () => {
     await store.completeTurn(
       turnId,
       { status: 'failed', completedAt: classifiedAt },
@@ -2166,31 +2186,62 @@ it.each([
     await store.createTurn(workspaceId, threadId, 'Later attempt', actor, null, {
       turnId: siblingTurnId,
     });
-    const siblingEntry = createSchedulerAdmissionEntry(core, {
-      queueEntryId: 'competing-preparation-queue',
-      backendId: 'nanohost',
-      triggerActor: actor,
-      workspaceId,
-      threadId,
-      turnId: siblingTurnId,
-      inputRef: schedulerFixtureInput(workspaceId, siblingTurnId, 'Later attempt'),
-      requestedAgentId: environmentPackage.agent.agentId,
-    });
-    const sibling = createSchedulerExecutionAttempt(core, {
-      entry: siblingEntry,
-      preparationInput: {},
-      now,
-    });
-    return bindSchedulerExecutionAttemptSession(core, {
-      attemptId: sibling.attemptId,
-      launchId,
-      now,
-    });
+    return () => {
+      const siblingEntry = createSchedulerAdmissionEntry(core, {
+        queueEntryId: 'competing-preparation-queue',
+        backendId: 'nanohost',
+        triggerActor: actor,
+        workspaceId,
+        threadId,
+        turnId: siblingTurnId,
+        inputRef: schedulerFixtureInput(workspaceId, siblingTurnId, 'Later attempt'),
+        requestedAgentId: environmentPackage.agent.agentId,
+      });
+      const sibling = createSchedulerExecutionAttempt(core, {
+        entry: siblingEntry,
+        preparationInput: {},
+        now,
+      });
+      return bindSchedulerExecutionAttemptSession(core, {
+        attemptId: sibling.attemptId,
+        launchId,
+        now,
+      });
+    };
   };
   if (cut === 'sibling-first') {
-    const bound = await createSibling();
+    const bindSibling = await prepareSibling();
     const original = before();
-    await expect(cleanup()).rejects.toThrow();
+    const pause = arm((s) =>
+      s.pauseWorkerAt('before-dequeue', {
+        databaseKey: `server-owner:${serverStoragePath(root, 'nanohost')}`,
+        operation: 'nanohost-owner',
+      })
+    );
+    const pending = observe(cleanup());
+    let bound: ReturnType<typeof bindSibling>;
+    try {
+      await within(
+        Promise.race([
+          pause.reached,
+          pending.then((outcome) => {
+            if (!outcome.ok) throw outcome.error;
+            throw new Error('Cleanup completed before the pause.');
+          }),
+        ])
+      );
+      bound = bindSibling();
+    } finally {
+      pause.release();
+      pause.disarm();
+    }
+    expect(await within(pending)).toMatchObject({
+      ok: false,
+      error: expect.any(ControlProductPreconditionError),
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(before()).toEqual(original);
+    await expect(cleanup()).rejects.toThrow(ControlProductPreconditionError);
     expect(dispatch).not.toHaveBeenCalled();
     expect(before()).toEqual(original);
     expect(original).toMatchObject({
@@ -2220,7 +2271,7 @@ it.each([
       expect(frames).toEqual([]);
     }
     if (cut === 'sibling') {
-      const bound = await createSibling();
+      const bound = (await prepareSibling())();
       first.resolve();
       await expect(winner).rejects.toThrow();
       expect(frames).toEqual([]);

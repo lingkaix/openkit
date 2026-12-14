@@ -1086,8 +1086,7 @@ async function faultFixture({
               restoreClaimedCleanupResult: runtime.restoreClaimedCleanupResult,
               inspectIdleCleanup: (identity) =>
                 runtime.executionReconciler.inspectIdleCleanup(identity),
-              commitPhysicalTransition: (transition) =>
-                nanoHostStorage.value.owner.classifyRecovery(transition),
+              commitPhysicalTransition: nanoHostStorage.value.owner.classifyRecovery,
               commitOrphanAudit: nanoHostStorage.value.owner.commitOrphanAudit,
               commitOrphanRetirement: (retirement, audit) =>
                 nanoHostStorage.value.owner.classifyRecovery({ ...retirement, audit }),

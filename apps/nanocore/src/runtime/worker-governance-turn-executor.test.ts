@@ -624,7 +624,11 @@ function modeledPreparationCleanup(
     if (!owner) throw new Error('The original preparation owner is unavailable.');
     return cleanupNanoHostPreparation(
       coreDb,
-      owner,
+      {
+        read: owner.read,
+        commitCleanupOnly: owner.commitCleanupOnly,
+        writeStorageTransition: owner.workerStorageBinding,
+      },
       attempt,
       () => 'sandbox.delete',
       async (_identity, carriage) => {

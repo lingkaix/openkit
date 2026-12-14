@@ -359,7 +359,7 @@ function bootRecovery(fixture: Fixture, ports: ReturnType<typeof recoveryPorts>)
       cleanupClaimedBackendSession: physical,
       restoreClaimedCleanupResult: runtime.restoreClaimedCleanupResult,
       inspectIdleCleanup: async () => null,
-      commitPhysicalTransition: (mutation) => owner.classifyRecovery(mutation),
+      commitPhysicalTransition: owner.classifyRecovery,
       commitOrphanAudit: owner.commitOrphanAudit,
       commitOrphanRetirement: (mutation, audit) => owner.classifyRecovery({ ...mutation, audit }),
     }
