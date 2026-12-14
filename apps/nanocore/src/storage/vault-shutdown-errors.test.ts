@@ -30,6 +30,8 @@ const probe = vi.hoisted(() => ({
   cold: [] as string[],
   coldId: -1,
   coldAcks: [] as string[],
+  closing: [] as { operation: string; id: number; host: string | undefined }[],
+  acknowledged: [] as { operation: string; id: number; host: string }[],
 }));
 
 // Keep real SQLite handles and the shipped Worker. Inject the writer fault only
@@ -77,10 +79,20 @@ vi.mock('node:worker_threads', async (load) => {
         const request = isCoreWriteWireCommandEnvelope(frame)
           ? { ...frame.command, version: frame.protocolVersion, id: frame.id }
           : frame;
-        if (isControlWorkerRequest(request) && request.operation === 'shutdown') {
-          probe.writes++;
-          if (request.coldUsers?.length) probe.coldId = request.id;
-          for (const [, path] of request.coldUsers ?? []) probe.cold.push(path);
+        if (
+          isControlWorkerRequest(request) &&
+          (request.operation === 'shutdown' || request.operation === 'shutdown-readers')
+        ) {
+          probe.closing.push({
+            operation: request.operation,
+            id: request.id,
+            host: isCoreWriteWireCommandEnvelope(frame) ? frame.hostIncarnation : undefined,
+          });
+          if (request.operation === 'shutdown') {
+            probe.writes++;
+            if (request.coldUsers?.length) probe.coldId = request.id;
+            for (const [, path] of request.coldUsers ?? []) probe.cold.push(path);
+          }
         }
         super.postMessage(...args);
       }
@@ -88,6 +100,22 @@ vi.mock('node:worker_threads', async (load) => {
         const frame: unknown = args[0];
         const envelope = isCoreWriteWireReplyEnvelope(frame) ? frame : undefined;
         const reply = envelope?.reply ?? frame;
+        if (
+          event === 'message' &&
+          envelope &&
+          (envelope.operation === 'shutdown-readers' || envelope.operation === 'shutdown') &&
+          isControlWorkerReply(reply) &&
+          reply.status === 'ok' &&
+          reply.id === envelope.id &&
+          reply.operation === envelope.operation &&
+          envelope.ack.decisionState === 'COMMITTED'
+        ) {
+          probe.acknowledged.push({
+            id: envelope.ack.commandId,
+            operation: envelope.ack.operation,
+            host: envelope.ack.hostIncarnation,
+          });
+        }
         if (
           event === 'message' &&
           envelope?.operation === 'shutdown' &&
@@ -151,6 +179,8 @@ async function fixture() {
   probe.cold = [];
   probe.coldId = -1;
   probe.coldAcks = [];
+  probe.closing = [];
+  probe.acknowledged = [];
   await writer.open({
     database: `core:${probe.core}`,
     path: probe.core,
@@ -185,6 +215,20 @@ it('acknowledges the exact shutdown that closes a cold Vault User', async () => 
   expect(probe.coldAcks).toEqual(['ok']);
   expect(existsSync(`${path}-wal`)).toBe(false);
   expect(existsSync(`${path}-shm`)).toBe(false);
+});
+
+it('uses one acknowledged envelope for every reader and writer shutdown without cold Users', async () => {
+  const { writer } = await fixture();
+  await writer.shutdown();
+  expect(probe.cold).toEqual([]);
+  const readers = probe.closing.filter(({ operation }) => operation === 'shutdown-readers');
+  expect(readers.length).toBeGreaterThan(0);
+  expect(probe.writes).toBe(readers.length);
+  for (const request of probe.closing) {
+    expect(request.host).toEqual(expect.any(String));
+    expect(probe.acknowledged.filter(({ id }) => id === request.id)).toEqual([request]);
+  }
+  expect(probe.acknowledged).toHaveLength(probe.closing.length);
 });
 
 it('reports both failed reader drains without beginning writer shutdown', async () => {
