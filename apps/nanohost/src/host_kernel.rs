@@ -185,10 +185,12 @@ impl ReleasingState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ObjectPhaseState {
-    /// S1: never started (`start_allowed` latches false irreversibly on T06 omission, I10).
+    /// S1: never started (`start_allowed` latches false irreversibly on T06 omission, I10;
+    /// `deadline_ms` bounds queue + run from admission under T04/T24, Delta 1 D5/D12).
     Queued {
         waits_for: Vec<String>,
         start_allowed: bool,
+        deadline_ms: u64,
     },
     /// S2 (`cancelling_grace_ms = None`) and S3 (`T12`: `cancelling_grace_ms = Some(grace)`,
     /// wire phase stays `"attempting"`, I6/I7).
@@ -704,6 +706,77 @@ impl HostKernel {
         *counter
     }
 
+    /// Pure admission budget in milliseconds: `min(class_cap, spec_user_limit)` (Delta 1 D5).
+    fn admission_budget_ms(kind: HostObjectKind, spec: &Value) -> u64 {
+        let class_cap = class_deadline_ms(kind, spec);
+        if kind == HostObjectKind::Image
+            && let Ok(crate::object_contract::HostImageObjectSpec::Build {
+                time_limit_seconds, ..
+            }) = parse_image_spec(spec)
+        {
+            return class_cap.min(time_limit_seconds.saturating_mul(1_000));
+        }
+        class_cap
+    }
+
+    /// Tightens a `Queued` object's admission deadline (for example when Core supplies a tighter
+    /// remaining budget); never extends an existing bound (Delta 1 D5).
+    pub(crate) fn tighten_queued_deadline(&mut self, id: &str, deadline_ms: u64) {
+        if let Some(obj) = self.objects.get_mut(id)
+            && let ObjectPhaseState::Queued {
+                deadline_ms: stored,
+                ..
+            } = &mut obj.phase
+            && deadline_ms < *stored
+        {
+            *stored = deadline_ms;
+        }
+    }
+
+    /// Expires any `Queued` object (`want == Run`, `start_allowed`) whose admission deadline has
+    /// elapsed (`T24`, Delta 1 D12), acquiring zero resource pools and emitting no `StartObject`.
+    pub(crate) fn expire_queued_deadlines(&mut self, now_ms: u64) -> usize {
+        let expired_ids: Vec<String> = self
+            .objects
+            .iter()
+            .filter_map(|(id, obj)| match obj.phase {
+                ObjectPhaseState::Queued {
+                    start_allowed: true,
+                    deadline_ms,
+                    ..
+                } if obj.want == HostObjectWant::Run && now_ms >= deadline_ms => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let count = expired_ids.len();
+        for id in expired_ids {
+            let exec_id = self.allocate_exec_id(&id);
+            if let Some(obj) = self.objects.get_mut(&id) {
+                obj.phase = ObjectPhaseState::Failed {
+                    attempt: exec_id,
+                    cause: crate::host_control::T24_DEADLINE_BEFORE_START_CAUSE.to_owned(),
+                    residue: FailureResidue::None,
+                    detail: Some(serde_json::json!({ "neverStarted": true })),
+                };
+                self.dirty = true;
+            }
+        }
+        count
+    }
+
+    /// Returns true iff `obj` failed before ever starting (`T24`), holding zero standing pools.
+    fn is_t24_never_started_failure(obj: &ManagedObject) -> bool {
+        obj.standing_pools.is_empty()
+            && matches!(
+                &obj.phase,
+                ObjectPhaseState::Failed {
+                    residue: FailureResidue::None,
+                    detail: Some(detail),
+                    ..
+                } if detail.get("neverStarted").and_then(Value::as_bool) == Some(true)
+            )
+    }
+
     /// Single enforcement point for I1: constructs `ObjectPhaseState::Absent` only with a
     /// `HostObjectAbsenceProof` whose kind matches the transition's provenance.
     fn transition_to_absent(
@@ -712,6 +785,11 @@ impl HostKernel {
     ) -> Result<(), &'static str> {
         let valid = match (&obj.phase, &proof) {
             (ObjectPhaseState::Queued { .. }, HostObjectAbsenceProof::NeverStarted) => true,
+            (ObjectPhaseState::Failed { .. }, HostObjectAbsenceProof::NeverStarted)
+                if Self::is_t24_never_started_failure(obj) =>
+            {
+                true
+            }
             (
                 ObjectPhaseState::Succeeded { .. }
                 | ObjectPhaseState::Failed { .. }
@@ -861,9 +939,11 @@ impl HostKernel {
             match self.objects.get_mut(&entry.id) {
                 None => match entry.want {
                     HostObjectWant::Run => {
-                        // T01: admit new object into Queued.
+                        // T01: admit new object into Queued with admission deadline bound (D5, T24).
                         let order = self.next_admitted_order;
                         self.next_admitted_order += 1;
+                        let deadline_ms =
+                            now_ms.saturating_add(Self::admission_budget_ms(entry.kind, &entry.spec));
                         self.objects.insert(
                             entry.id.clone(),
                             ManagedObject {
@@ -876,6 +956,7 @@ impl HostKernel {
                                 phase: ObjectPhaseState::Queued {
                                     waits_for: Vec::new(),
                                     start_allowed: true,
+                                    deadline_ms,
                                 },
                                 standing_pools: Vec::new(),
                                 transient_pools: Vec::new(),
@@ -1025,6 +1106,13 @@ impl HostKernel {
                     emit_cancel: false,
                     unjoined: true,
                 },
+                // Delta 1 D12: T24-failed Sandbox never started and holds zero standing claims;
+                // T17 consumes the retained never-started proof directly without queueing Stop.
+                (HostObjectKind::Sandbox, ObjectPhaseState::Failed { .. })
+                    if Self::is_t24_never_started_failure(obj) =>
+                {
+                    WithdrawalPlan::QueuedToAbsent
+                }
                 // I3: Every Sandbox that left Queued (Running, Failed with ANY residue including
                 // FailureResidue::None, or UnknownPreRelease) unconditionally enqueues Stop.
                 (
@@ -1437,6 +1525,9 @@ impl HostKernel {
 
     /// Single enforcement point for I6 (two-phase deadline escalation) and I7 (non-extensible bounds).
     fn check_deadlines(&mut self, now_ms: u64, actions: &mut Vec<KernelAction>) {
+        // T24 (Delta 1 D12): expire queued objects past their admission deadline on Tick.
+        let _ = self.expire_queued_deadlines(now_ms);
+
         let mut attempt_deadlines = Vec::new();
         let mut release_deadlines = Vec::new();
         let mut attempt_grace_exceeded = Vec::new();
@@ -1655,8 +1746,13 @@ impl HostKernel {
             }
         }
 
-        // T04 (synced_and_want_run_and_all_resources_available) + R2/R6: do not start new queued
-        // work while offline, before the first full Desired snapshot after connect, or while ending.
+        // T24 / T04 (Delta 1 D12): expire queued objects past their admission deadline on every
+        // scheduling pass before promoting any queued object into Attempting.
+        let _ = self.expire_queued_deadlines(now_ms);
+
+        // T04 (synced_and_want_run_and_not_deadline_exceeded_and_all_resources_available) + R2/R6:
+        // do not start new queued work while offline, before the first full Desired snapshot after
+        // connect, or while ending.
         if !self.connected || self.awaiting_first_desired || self.ending_cause.is_some() {
             return;
         }
@@ -1680,9 +1776,13 @@ impl HostKernel {
         queued.sort_by_key(|(order, _)| *order);
 
         for (_, id) in queued {
-            let (kind, spec) = {
+            let (kind, spec, queued_deadline_ms) = {
                 let obj = &self.objects[&id];
-                (obj.kind, obj.spec.clone())
+                let queued_deadline_ms = match obj.phase {
+                    ObjectPhaseState::Queued { deadline_ms, .. } => deadline_ms,
+                    _ => continue,
+                };
+                (obj.kind, obj.spec.clone(), queued_deadline_ms)
             };
             let pools = required_pools_for_object(&id, kind, &spec);
             let mut busy: Vec<String> = Vec::new();
@@ -1732,7 +1832,9 @@ impl HostKernel {
             } else {
                 (Vec::new(), pools)
             };
-            let deadline_ms = now_ms.saturating_add(class_deadline_ms(kind, &spec));
+            let deadline_ms = now_ms
+                .saturating_add(Self::admission_budget_ms(kind, &spec))
+                .min(queued_deadline_ms);
             let step = spec_operation_tag(kind, &spec).to_string();
             let exec_id = self.allocate_exec_id(&id);
             if let Some(obj) = self.objects.get_mut(&id) {
@@ -3646,5 +3748,198 @@ mod tests {
         assert!(after_b
             .iter()
             .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1")));
+    }
+
+    #[test]
+    fn l1_t24_queued_object_expires_on_tick_and_on_schedule_pass() {
+        let mut kernel = connected_kernel(1);
+        let build_spec = |secs: u64| {
+            serde_json::json!({
+                "operation": "build",
+                "contextRef": "empty",
+                "contextDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "dockerfileDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "dockerfileByteLength": 16,
+                "arguments": {},
+                "argumentsDigest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                "egress": [],
+                "layerLimit": 16,
+                "outputLimitBytes": 1024,
+                "timeLimitSeconds": secs,
+            })
+        };
+        let obj_a = HostDesiredObject {
+            id: "img-a".to_string(),
+            kind: HostObjectKind::Image,
+            want: HostObjectWant::Run,
+            spec: build_spec(30),
+        };
+        let obj_b = HostDesiredObject {
+            id: "img-b".to_string(),
+            kind: HostObjectKind::Image,
+            want: HostObjectWant::Run,
+            spec: build_spec(2),
+        };
+        let obj_c = HostDesiredObject {
+            id: "img-c".to_string(),
+            kind: HostObjectKind::Image,
+            want: HostObjectWant::Run,
+            spec: build_spec(4),
+        };
+        // Admit at t=100: img-a starts (occupies exec:image), img-b (deadline 2100) and img-c (deadline 4100) queue.
+        let actions = kernel.decide(desired_event(1, vec![obj_a, obj_b, obj_c]), 100);
+        let exec_a = actions
+            .iter()
+            .find_map(|a| match a {
+                KernelAction::StartObject { id, attempt, .. } if id == "img-a" => Some(*attempt),
+                _ => None,
+            })
+            .expect("img-a started");
+        fn status_id(s: &HostObjectStatus) -> &str {
+            match s {
+                HostObjectStatus::Queued { id, .. }
+                | HostObjectStatus::Attempting { id, .. }
+                | HostObjectStatus::Running { id, .. }
+                | HostObjectStatus::Releasing { id, .. }
+                | HostObjectStatus::Succeeded { id, .. }
+                | HostObjectStatus::Failed { id, .. }
+                | HostObjectStatus::Absent { id, .. }
+                | HostObjectStatus::Unknown { id, .. } => id.as_str(),
+            }
+        }
+        // Tick at t=2100 expires img-b via T24 without ever starting it; img-c stays Queued.
+        let tick_actions = kernel.decide(KernelEvent::Tick, 2_100);
+        assert!(tick_actions.iter().any(|a| matches!(a, KernelAction::SendExchange)));
+        let inv = kernel.snapshot_inventory(2_100).unwrap();
+        let status_b = inv.objects.iter().find(|s| status_id(s) == "img-b").unwrap();
+        assert!(matches!(
+            status_b,
+            HostObjectStatus::Failed {
+                attempt,
+                cause,
+                residue: FailureResidue::None,
+                detail: Some(detail),
+                ..
+            } if *attempt >= 1
+                && cause == crate::host_control::T24_DEADLINE_BEFORE_START_CAUSE
+                && detail.get("neverStarted").and_then(Value::as_bool) == Some(true)
+        ));
+        // Now img-a finishes at t=5000 (past img-c's 4100 deadline, WITHOUT an intervening Tick).
+        // Delta 1 D12: scheduling pass checks expiry before T04 so img-c MUST NOT start!
+        let finish_actions = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "img-a".to_string(),
+                attempt: exec_a,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({ "digest": "sha256:1111" }),
+                },
+            },
+            5_000,
+        );
+        assert!(
+            !finish_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "img-c")),
+            "expired queued img-c must never start when slot frees"
+        );
+        let inv2 = kernel.snapshot_inventory(5_000).unwrap();
+        let status_c = inv2.objects.iter().find(|s| status_id(s) == "img-c").unwrap();
+        assert!(matches!(
+            status_c,
+            HostObjectStatus::Failed {
+                attempt,
+                cause,
+                residue: FailureResidue::None,
+                detail: Some(detail),
+                ..
+            } if *attempt >= 1
+                && cause == crate::host_control::T24_DEADLINE_BEFORE_START_CAUSE
+                && detail.get("neverStarted").and_then(Value::as_bool) == Some(true)
+        ));
+    }
+
+    #[test]
+    fn l1_t24_failed_sandbox_t17_consumes_never_started_without_stop() {
+        fn status_id(s: &HostObjectStatus) -> &str {
+            match s {
+                HostObjectStatus::Queued { id, .. }
+                | HostObjectStatus::Attempting { id, .. }
+                | HostObjectStatus::Running { id, .. }
+                | HostObjectStatus::Releasing { id, .. }
+                | HostObjectStatus::Succeeded { id, .. }
+                | HostObjectStatus::Failed { id, .. }
+                | HostObjectStatus::Absent { id, .. }
+                | HostObjectStatus::Unknown { id, .. } => id.as_str(),
+            }
+        }
+        let mut kernel = HostKernel::new(1, 0);
+        let _ = kernel.decide(
+            KernelEvent::SessionConnected {
+                physical_epoch: TEST_EPOCH.to_string(),
+                connection_generation: 1,
+                receipt_store_id: TEST_STORE.to_string(),
+            },
+            0,
+        );
+        kernel.note_exchange_sent(0);
+        let sbx_1 = sandbox_obj("sbx-1", "vol-1", HostObjectWant::Run);
+        let sbx_2 = sandbox_obj("sbx-2", "vol-2", HostObjectWant::Run);
+        let actions = kernel.decide(desired_event(1, vec![sbx_1.clone(), sbx_2]), 0);
+        let exec_1 = actions
+            .iter()
+            .find_map(|a| match a {
+                KernelAction::StartObject { id, attempt, .. } if id == "sbx-1" => Some(*attempt),
+                _ => None,
+            })
+            .expect("sbx-1 started");
+        // Move sbx-1 to Running so it holds slot:sandbox indefinitely while sbx-2 queues.
+        let _ = kernel.decide(
+            KernelEvent::ExecutorRunning {
+                id: "sbx-1".to_string(),
+                attempt: exec_1,
+                facts: serde_json::json!({}),
+            },
+            10,
+        );
+        // Still Queued 1ms before Sandbox admission deadline (300_000ms).
+        let _ = kernel.decide(KernelEvent::Tick, 299_999);
+        let inv_before = kernel.snapshot_inventory(299_999).unwrap();
+        assert!(matches!(
+            inv_before.objects.iter().find(|s| status_id(s) == "sbx-2"),
+            Some(HostObjectStatus::Queued { .. })
+        ));
+        // Advance to Sandbox admission deadline (300_000ms) -> sbx-2 expires via T24 with zero claims.
+        let _ = kernel.decide(KernelEvent::Tick, 300_000);
+        let inv = kernel.snapshot_inventory(300_000).unwrap();
+        assert!(matches!(
+            inv.objects.iter().find(|s| status_id(s) == "sbx-2"),
+            Some(HostObjectStatus::Failed { cause, residue: FailureResidue::None, .. })
+                if cause == crate::host_control::T24_DEADLINE_BEFORE_START_CAUSE
+        ));
+        // Now withdraw sbx-2 (want: Absent): T17 consumes the never-started proof directly -> Absent with ZERO Stop!
+        let withdraw_actions = kernel.decide(
+            desired_event(
+                2,
+                vec![
+                    sbx_1,
+                    sandbox_obj("sbx-2", "vol-2", HostObjectWant::Absent),
+                ],
+            ),
+            300_100,
+        );
+        assert!(
+            !withdraw_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbx-2")),
+            "T24-failed never-started Sandbox must not queue Stop on T17"
+        );
+        let inv2 = kernel.snapshot_inventory(300_100).unwrap();
+        assert!(matches!(
+            inv2.objects.iter().find(|s| status_id(s) == "sbx-2"),
+            Some(HostObjectStatus::Absent {
+                proof: HostObjectAbsenceProof::NeverStarted,
+                ..
+            })
+        ));
     }
 }

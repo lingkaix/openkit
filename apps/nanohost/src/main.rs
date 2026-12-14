@@ -68,6 +68,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use attempt_runtime::{
+    AttemptExitNotice, AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome,
+    attempt_residue_from_failure,
+};
 use credential_slots::{CredentialSelectionContext, SlotPairPaths};
 #[cfg(test)]
 use epoch_coordinator::RuntimeEffectKind;
@@ -77,7 +81,12 @@ use epoch_coordinator::{
     configured_backend, resolve_epoch_nameservers,
 };
 use epoch_evidence::{REBUILD_HARD_LIMIT, measure_fence_to_ready};
-use host_kernel::{HostKernel, KernelAction, KernelEvent};
+use exec_ctx::{Clock, EpochCancelToken, SystemClock};
+use host_control::{
+    AttemptKey, AttemptOp, AttemptProof, AttemptResidue, AttemptReturns, ControlAction,
+    ControlEvent, HostControl,
+};
+use host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
 use image_store::ImageStore;
 #[cfg(test)]
 use nanocore_session::PolledEffectCommand;
@@ -85,6 +94,7 @@ use nanocore_session::{
     OuterSessionDisposition, OuterSessionFailure, OuterSessionOperation, OuterSessionStage,
     TlsTrustMaterial, VerifiedSessionTransport,
 };
+use object_contract::HostObjectKind;
 use object_executors::ObjectExecutorRuntime;
 #[cfg(test)]
 use object_executors::{
@@ -652,45 +662,357 @@ fn commit_acknowledged_readiness(
     }
 }
 
-/// Applies pure kernel actions to the off-loop executor runtime and reports whether an exchange
-/// should be sent immediately (or returns a terminal failure on `EndGeneration`).
-fn apply_kernel_actions(
-    actions: Vec<KernelAction>,
-    object_runtime: &mut ObjectExecutorRuntime,
-    authority: Option<&str>,
-    sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
-) -> Result<bool, OuterSessionFailure> {
-    let mut should_exchange = false;
-    for action in actions {
-        match action {
-            KernelAction::SendExchange => should_exchange = true,
-            KernelAction::EndGeneration { reason } => {
-                return Err(OuterSessionFailure::terminal(
-                    OuterSessionStage::Execute,
-                    OuterSessionOperation::None,
-                    None,
-                    reason,
-                ));
-            }
-            other => object_runtime.dispatch_action(other, authority, sender),
-        }
-    }
-    Ok(should_exchange)
+// L4-DELETE: relay message bridging legacy ObjectExecutorRuntime completions into AttemptRuntime::spawn.
+enum LegacyRelayMsg {
+    Running { facts: serde_json::Value },
+    Finished(ExecutorOutcome),
 }
 
-/// Non-blockingly drains completed/progress events from off-loop workers into `HostKernel`.
+/// Owner-loop state uniting the pure `HostControl` owner, `AttemptRuntime`, and the persistent
+/// O1 review tick timer so connect, readiness, exchange, and reconnect waits never suspend ticks or exits.
+struct SessionControlLoop {
+    clock: Arc<SystemClock>,
+    clock_origin: std::time::Instant,
+    control: HostControl,
+    attempt_runtime: AttemptRuntime,
+    attempt_done_rx: mpsc::UnboundedReceiver<AttemptExitNotice>,
+    // L4-DELETE: legacy executor runtime until L4 ports object_executors.rs onto ExecCtx/GuardedMutation.
+    object_runtime: ObjectExecutorRuntime,
+    receipt_writer: ReceiptWriterHandle,
+    // L4-DELETE: maps (object_id, kernel_exec_id) to the spawned AttemptRuntime bridge worker.
+    legacy_relays: BTreeMap<(String, u64), mpsc::UnboundedSender<LegacyRelayMsg>>,
+    // L4-DELETE: distinguishes Sandbox Running completions from generic AttemptExited completions.
+    pending_legacy_running: BTreeMap<AttemptKey, serde_json::Value>,
+    // L4-DELETE: delivers ExecCtx aborts from AttemptRuntime bridge workers to legacy ObjectExecutorRuntime.
+    legacy_cancel_tx: mpsc::UnboundedSender<(String, HostObjectKind)>,
+    legacy_cancel_rx: mpsc::UnboundedReceiver<(String, HostObjectKind)>,
+    review_tick: tokio::time::Interval,
+}
+
+impl SessionControlLoop {
+    fn new(
+        configured_slots: usize,
+        object_runtime: ObjectExecutorRuntime,
+        receipt_writer: ReceiptWriterHandle,
+        clock: Arc<SystemClock>,
+        clock_origin: std::time::Instant,
+    ) -> Self {
+        let epoch_cancel = EpochCancelToken::new();
+        let control = HostControl::new(
+            configured_slots,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            epoch_cancel,
+        );
+        let (attempt_runtime, attempt_done_rx, reaper_rx) =
+            AttemptRuntime::new(LaneConfig::new(configured_slots, 1));
+        attempt_runtime.spawn_reaper(reaper_rx);
+        let (legacy_cancel_tx, legacy_cancel_rx) = mpsc::unbounded_channel();
+        let mut review_tick = tokio::time::interval(OBJECT_EXCHANGE_TICK_INTERVAL);
+        review_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            clock,
+            clock_origin,
+            control,
+            attempt_runtime,
+            attempt_done_rx,
+            object_runtime,
+            receipt_writer,
+            legacy_relays: BTreeMap::new(),
+            pending_legacy_running: BTreeMap::new(),
+            legacy_cancel_tx,
+            legacy_cancel_rx,
+            review_tick,
+        }
+    }
+
+    fn apply_control_actions(
+        &mut self,
+        actions: Vec<ControlAction>,
+        authority: Option<&str>,
+        sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
+    ) -> Result<bool, OuterSessionFailure> {
+        let mut should_exchange = false;
+        let mut queue = std::collections::VecDeque::from(actions);
+        while let Some(action) = queue.pop_front() {
+            match action {
+                ControlAction::SendExchange => should_exchange = true,
+                ControlAction::SpawnAttempt { grant, loans } => {
+                    let Some(kernel_exec_id) = self.control.kernel_exec_id_for(&grant.key) else {
+                        continue;
+                    };
+                    let deadline_ms = grant
+                        .deadline_at
+                        .saturating_duration_since(self.clock_origin)
+                        .as_millis() as u64;
+                    let legacy_action = match grant.op {
+                        AttemptOp::StartObject => KernelAction::StartObject {
+                            id: grant.key.object_id.clone(),
+                            kind: grant.kind,
+                            spec: grant.spec.clone(),
+                            attempt: kernel_exec_id,
+                            deadline_ms,
+                        },
+                        AttemptOp::StopObject => KernelAction::StopObject {
+                            id: grant.key.object_id.clone(),
+                            kind: grant.kind,
+                            spec: grant.spec.clone(),
+                            attempt: kernel_exec_id,
+                            deadline_ms,
+                        },
+                    };
+                    let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<LegacyRelayMsg>();
+                    let cancel_tx = self.legacy_cancel_tx.clone();
+                    let spawn_key = grant.key.clone();
+                    let outcome = self.attempt_runtime.spawn(
+                        grant,
+                        loans,
+                        move |grant, _loans, _handle| async move {
+                            // L4-DELETE: bridge ExecCtx abort to legacy executor while waiting for real join.
+                            let msg = tokio::select! {
+                                biased;
+                                _ = grant.ctx.wait_until_aborted() => {
+                                    let _ = cancel_tx.send((grant.key.object_id.clone(), grant.kind));
+                                    relay_rx.recv().await
+                                }
+                                msg = relay_rx.recv() => msg,
+                            };
+                            match msg {
+                                Some(LegacyRelayMsg::Running { facts }) => {
+                                    AttemptWorkResult::simple(
+                                        ExecutorOutcome::Succeeded { result: facts },
+                                        AttemptResidue::None,
+                                    )
+                                }
+                                Some(LegacyRelayMsg::Finished(outcome)) => {
+                                    let residue = match &outcome {
+                                        ExecutorOutcome::Failed { residue, .. } => {
+                                            attempt_residue_from_failure(*residue)
+                                        }
+                                        ExecutorOutcome::Unknown { .. } => AttemptResidue::Unknown,
+                                        _ => AttemptResidue::None,
+                                    };
+                                    let proof = match &outcome {
+                                        ExecutorOutcome::Absent { proof } => {
+                                            Some(AttemptProof::PhysicalAbsence(proof.clone()))
+                                        }
+                                        _ => None,
+                                    };
+                                    AttemptWorkResult {
+                                        outcome,
+                                        returns: AttemptReturns::default(),
+                                        residue,
+                                        proof,
+                                    }
+                                }
+                                None => AttemptWorkResult::simple(
+                                    ExecutorOutcome::Unknown {
+                                        what: "legacy_relay_closed".to_owned(),
+                                        inspection: "required".to_owned(),
+                                        detail: None,
+                                    },
+                                    AttemptResidue::Unknown,
+                                ),
+                            }
+                        },
+                    );
+                    match outcome {
+                        SpawnOutcome::Registered { key } => {
+                            self.legacy_relays
+                                .insert((key.object_id, kernel_exec_id), relay_tx);
+                            self.object_runtime
+                                .dispatch_action(legacy_action, authority, sender);
+                        }
+                        SpawnOutcome::Failed { loans, reason } => {
+                            let failed_actions = self.control.step(
+                                ControlEvent::SpawnFailed {
+                                    key: spawn_key,
+                                    loans,
+                                    cause: reason,
+                                },
+                                self.clock.now(),
+                            );
+                            queue.extend(failed_actions);
+                        }
+                    }
+                }
+                ControlAction::EscalateExpiredQueuedStop {
+                    object_id: _,
+                    deadline_at: _,
+                } => {
+                    // O3: expired queued Stop keeps standing claims pinned and prompts exchange.
+                    should_exchange = true;
+                }
+                ControlAction::RetireSandboxReceipts {
+                    object_id: _,
+                    create_request_id,
+                    delete_request_id,
+                } => {
+                    self.receipt_writer.ack(create_request_id, delete_request_id);
+                }
+                ControlAction::EpochInvalidated { reason: _ } => {
+                    return Err(OuterSessionFailure::terminal(
+                        OuterSessionStage::Execute,
+                        OuterSessionOperation::None,
+                        None,
+                        "nanohost epoch invalidated",
+                    ));
+                }
+            }
+        }
+        Ok(should_exchange)
+    }
+
+    fn handle_legacy_event(
+        &mut self,
+        event: KernelEvent,
+        authority: Option<&str>,
+        sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
+    ) -> Result<bool, OuterSessionFailure> {
+        match event {
+            KernelEvent::ExecutorProgress {
+                id,
+                attempt,
+                step,
+                progress,
+                facts,
+            } => {
+                if let Some(key) = self.control.attempt_key_for_kernel_exec(&id, attempt) {
+                    let actions = self.control.step(
+                        ControlEvent::AttemptProgress {
+                            key,
+                            step,
+                            progress,
+                            facts,
+                        },
+                        self.clock.now(),
+                    );
+                    return self.apply_control_actions(actions, authority, sender);
+                }
+                Ok(false)
+            }
+            KernelEvent::ExecutorRunning { id, attempt, facts } => {
+                if let Some(key) = self.control.attempt_key_for_kernel_exec(&id, attempt) {
+                    self.pending_legacy_running.insert(key, facts.clone());
+                }
+                if let Some(tx) = self.legacy_relays.remove(&(id, attempt)) {
+                    let _ = tx.send(LegacyRelayMsg::Running { facts });
+                }
+                Ok(false)
+            }
+            KernelEvent::ExecutorFinished {
+                id,
+                attempt,
+                outcome,
+            } => {
+                if let Some(tx) = self.legacy_relays.remove(&(id, attempt)) {
+                    let _ = tx.send(LegacyRelayMsg::Finished(outcome));
+                }
+                Ok(false)
+            }
+            KernelEvent::StandingHealthLost {
+                id,
+                attempt,
+                what,
+                inspection,
+                detail,
+            } => {
+                if let Some(key) = self.control.attempt_key_for_kernel_exec(&id, attempt) {
+                    let actions = self.control.step(
+                        ControlEvent::StandingHealthLost {
+                            key,
+                            what,
+                            inspection,
+                            detail,
+                        },
+                        self.clock.now(),
+                    );
+                    return self.apply_control_actions(actions, authority, sender);
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn handle_attempt_exit(
+        &mut self,
+        notice: AttemptExitNotice,
+        authority: Option<&str>,
+        sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
+    ) -> Result<bool, OuterSessionFailure> {
+        let actions = if let Some(facts) = self.pending_legacy_running.remove(&notice.key) {
+            self.control.step(
+                ControlEvent::AttemptRunning {
+                    key: notice.key,
+                    facts,
+                    sandbox_facts: None,
+                    carrier: None,
+                },
+                self.clock.now(),
+            )
+        } else {
+            self.control.exited(
+                notice.key,
+                notice.outcome,
+                notice.returns,
+                notice.residue,
+                notice.proof,
+                self.clock.now(),
+            )
+        };
+        self.apply_control_actions(actions, authority, sender)
+    }
+
+    fn handle_tick(
+        &mut self,
+        standing_losses: Vec<(String, String)>,
+        authority: Option<&str>,
+        sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
+    ) -> Result<bool, OuterSessionFailure> {
+        let mut should_exchange = false;
+        for (object_id, incarnation_id) in standing_losses {
+            if let Some(key) = self.control.running_attempt_key(&object_id) {
+                let actions = self.control.step(
+                    ControlEvent::StandingHealthLost {
+                        key,
+                        what: "standing_bridge_lost".to_owned(),
+                        inspection: "inspect_sandbox_health".to_owned(),
+                        detail: Some(serde_json::json!({ "incarnationId": incarnation_id })),
+                    },
+                    self.clock.now(),
+                );
+                if self.apply_control_actions(actions, authority, sender)? {
+                    should_exchange = true;
+                }
+            }
+        }
+        let tick_actions = self.control.step(ControlEvent::Tick, self.clock.now());
+        if self.apply_control_actions(tick_actions, authority, sender)? {
+            should_exchange = true;
+        }
+        Ok(should_exchange)
+    }
+}
+
+/// Non-blockingly drains completed/progress/cancel events from off-loop workers into `HostControl`.
 fn drain_object_events(
-    kernel: &mut HostKernel,
-    object_runtime: &mut ObjectExecutorRuntime,
-    kernel_origin: tokio::time::Instant,
+    session_loop: &mut SessionControlLoop,
     authority: Option<&str>,
     sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
 ) -> Result<bool, OuterSessionFailure> {
     let mut should_exchange = false;
-    while let Some(event) = object_runtime.try_recv() {
-        let now_ms = kernel_origin.elapsed().as_millis() as u64;
-        let actions = kernel.decide(event, now_ms);
-        if apply_kernel_actions(actions, object_runtime, authority, sender)? {
+    while let Ok((id, kind)) = session_loop.legacy_cancel_rx.try_recv() {
+        session_loop
+            .object_runtime
+            .dispatch_action(KernelAction::CancelAttempt { id, kind }, authority, sender);
+    }
+    while let Some(event) = session_loop.object_runtime.try_recv() {
+        if session_loop.handle_legacy_event(event, authority, sender)? {
+            should_exchange = true;
+        }
+    }
+    while let Ok(notice) = session_loop.attempt_done_rx.try_recv() {
+        if session_loop.handle_attempt_exit(notice, authority, sender)? {
             should_exchange = true;
         }
     }
@@ -698,12 +1020,11 @@ fn drain_object_events(
 }
 
 /// Runs one `POST /api/nanohost/transport/objects/exchange` round-trip and feeds the resulting
-/// `HostDesiredSet` back into `HostKernel`, while serving pure in-memory `HostStateRequest`s on the owner loop.
+/// `HostDesiredSet` back into `HostControl`, while continuing to serve ticks, attempt exits,
+/// cancellations, and `HostStateRequest`s on the owner loop (O1).
 #[allow(clippy::too_many_arguments)]
 async fn run_object_exchange(
-    kernel: &mut HostKernel,
-    object_runtime: &mut ObjectExecutorRuntime,
-    kernel_origin: tokio::time::Instant,
+    session_loop: &mut SessionControlLoop,
     coordinator: &Arc<Mutex<EpochCoordinator>>,
     state_rx: &mut mpsc::UnboundedReceiver<HostStateRequest>,
     member_failure: &MemberFailureSignal,
@@ -711,17 +1032,55 @@ async fn run_object_exchange(
     sender: &mut h2::client::SendRequest<bytes::Bytes>,
     generation: u64,
 ) -> Result<bool, OuterSessionFailure> {
-    let now_ms = kernel_origin.elapsed().as_millis() as u64;
-    let Some(inventory) = kernel.snapshot_inventory(now_ms) else {
+    let now_ms = session_loop.clock.now_ms();
+    let Some(inventory) = session_loop.control.snapshot_inventory(now_ms) else {
         return Ok(false);
     };
-    kernel.note_exchange_sent(now_ms);
-    let serve_state = async {
+    session_loop.control.note_exchange_sent(now_ms);
+    let worker_sender = sender.clone();
+    let serve_control = async {
         loop {
-            if let Some(req) = state_rx.recv().await {
-                coordinator.lock().await.handle_state_request(req);
-            } else {
-                tokio::time::sleep(Duration::from_secs(3600)).await;
+            tokio::select! {
+                biased;
+                Some(req) = state_rx.recv() => {
+                    coordinator
+                        .lock()
+                        .await
+                        .handle_state_request_with_control(
+                            req,
+                            &mut session_loop.control,
+                            session_loop.clock.now(),
+                        );
+                }
+                Some((id, kind)) = session_loop.legacy_cancel_rx.recv() => {
+                    session_loop.object_runtime.dispatch_action(
+                        KernelAction::CancelAttempt { id, kind },
+                        Some(authority),
+                        Some(&worker_sender),
+                    );
+                }
+                Some(event) = session_loop.object_runtime.recv() => {
+                    let _ = session_loop.handle_legacy_event(
+                        event,
+                        Some(authority),
+                        Some(&worker_sender),
+                    );
+                }
+                Some(notice) = session_loop.attempt_done_rx.recv() => {
+                    let _ = session_loop.handle_attempt_exit(
+                        notice,
+                        Some(authority),
+                        Some(&worker_sender),
+                    );
+                }
+                _ = session_loop.review_tick.tick() => {
+                    let losses = coordinator.lock().await.poll_standing_health_losses();
+                    let _ = session_loop.handle_tick(
+                        losses,
+                        Some(authority),
+                        Some(&worker_sender),
+                    );
+                }
             }
         }
     };
@@ -729,6 +1088,12 @@ async fn run_object_exchange(
         biased;
         () = member_failure.cancelled() => {
             let fault = coordinator.lock().await.wait().await;
+            let _ = session_loop.control.step(
+                ControlEvent::InvalidateEpoch {
+                    reason: "nanohost epoch member failed".to_owned(),
+                },
+                session_loop.clock.now(),
+            );
             return Err(attach_member_failure(
                 OuterSessionFailure::terminal(
                     OuterSessionStage::Poll,
@@ -739,25 +1104,27 @@ async fn run_object_exchange(
                 fault,
             ));
         }
-        () = serve_state => unreachable!(),
+        () = serve_control => unreachable!(),
         res = nanocore_session::exchange_objects(authority, sender, &inventory) => res,
     };
     match exchanged {
         Ok((desired, canonical_bytes)) => {
-            let recv_ms = kernel_origin.elapsed().as_millis() as u64;
-            let actions = kernel.decide(
-                KernelEvent::DesiredReceived {
+            let actions = session_loop.control.step(
+                ControlEvent::DesiredReceived {
                     desired,
                     canonical_bytes,
+                    core_remaining_ms: BTreeMap::new(),
                 },
-                recv_ms,
+                session_loop.clock.now(),
             );
-            apply_kernel_actions(actions, object_runtime, Some(authority), Some(sender))
+            session_loop
+                .apply_control_actions(actions, Some(authority), Some(sender))
                 .map_err(|failure| failure.with_reconnect_after(Some(generation)))
         }
         Err(failure) => {
-            let err_ms = kernel_origin.elapsed().as_millis() as u64;
-            let _ = kernel.decide(KernelEvent::ExchangeFailed, err_ms);
+            let _ = session_loop
+                .control
+                .step(ControlEvent::ExchangeFailed, session_loop.clock.now());
             Err(failure.with_reconnect_after(Some(generation)))
         }
     }
@@ -792,9 +1159,9 @@ async fn run_sessions(
     let reconnect_gate = receipt_store.reconnect_gate.clone();
     // Dedicated single-writer receipt actor thread off the control loop (zero `Mutex<ReceiptStore>`, C7).
     let receipt_writer = ReceiptWriterHandle::spawn(receipt_store);
-    let kernel_origin = tokio::time::Instant::now();
-    let mut kernel = HostKernel::new(2, 0);
-    let mut object_runtime = ObjectExecutorRuntime::with_handles(
+    let clock = Arc::new(SystemClock::new());
+    let clock_origin = clock.now();
+    let object_runtime = ObjectExecutorRuntime::with_handles(
         image_handle,
         state_handle,
         receipt_writer.clone(),
@@ -802,7 +1169,14 @@ async fn run_sessions(
         startup_context,
         physical_epoch.clone(),
         file_staging_root,
-        kernel_origin.into_std(),
+        clock_origin,
+    );
+    let mut session_loop = SessionControlLoop::new(
+        2,
+        object_runtime,
+        receipt_writer.clone(),
+        Arc::clone(&clock),
+        clock_origin,
     );
     let selection_context = session_inputs.selection_context.clone();
     let mut reconnect_after = None;
@@ -841,6 +1215,12 @@ async fn run_sessions(
                     biased;
                     () = member_failure.cancelled() => {
                         let fault = coordinator.lock().await.wait().await;
+                        let _ = session_loop.control.step(
+                            ControlEvent::InvalidateEpoch {
+                                reason: "nanohost epoch member failed".to_owned(),
+                            },
+                            session_loop.clock.now(),
+                        );
                         return Err(attach_member_failure(
                             terminal_connect("nanohost epoch member failed"),
                             fault,
@@ -848,7 +1228,28 @@ async fn run_sessions(
                         .into());
                     }
                     Some(req) = state_rx.recv() => {
-                        coordinator.lock().await.handle_state_request(req);
+                        coordinator.lock().await.handle_state_request_with_control(
+                            req,
+                            &mut session_loop.control,
+                            session_loop.clock.now(),
+                        );
+                    }
+                    Some((id, kind)) = session_loop.legacy_cancel_rx.recv() => {
+                        session_loop.object_runtime.dispatch_action(
+                            KernelAction::CancelAttempt { id, kind },
+                            None,
+                            None,
+                        );
+                    }
+                    Some(event) = session_loop.object_runtime.recv() => {
+                        let _ = session_loop.handle_legacy_event(event, None, None);
+                    }
+                    Some(notice) = session_loop.attempt_done_rx.recv() => {
+                        let _ = session_loop.handle_attempt_exit(notice, None, None);
+                    }
+                    _ = session_loop.review_tick.tick() => {
+                        let losses = coordinator.lock().await.poll_standing_health_losses();
+                        let _ = session_loop.handle_tick(losses, None, None);
                     }
                     connected = &mut connect_fut => break connected,
                 }
@@ -888,6 +1289,12 @@ async fn run_sessions(
                             biased;
                             () = member_failure.cancelled() => {
                                 let fault = coordinator.lock().await.wait().await;
+                                let _ = session_loop.control.step(
+                                    ControlEvent::InvalidateEpoch {
+                                        reason: "nanohost epoch member failed".to_owned(),
+                                    },
+                                    session_loop.clock.now(),
+                                );
                                 return Err(attach_member_failure(
                                     terminal_connect("nanohost epoch member failed"),
                                     fault,
@@ -895,7 +1302,28 @@ async fn run_sessions(
                                 .into());
                             }
                             Some(req) = state_rx.recv() => {
-                                coordinator.lock().await.handle_state_request(req);
+                                coordinator.lock().await.handle_state_request_with_control(
+                                    req,
+                                    &mut session_loop.control,
+                                    session_loop.clock.now(),
+                                );
+                            }
+                            Some((id, kind)) = session_loop.legacy_cancel_rx.recv() => {
+                                session_loop.object_runtime.dispatch_action(
+                                    KernelAction::CancelAttempt { id, kind },
+                                    None,
+                                    None,
+                                );
+                            }
+                            Some(event) = session_loop.object_runtime.recv() => {
+                                let _ = session_loop.handle_legacy_event(event, None, None);
+                            }
+                            Some(notice) = session_loop.attempt_done_rx.recv() => {
+                                let _ = session_loop.handle_attempt_exit(notice, None, None);
+                            }
+                            _ = session_loop.review_tick.tick() => {
+                                let losses = coordinator.lock().await.poll_standing_health_losses();
+                                let _ = session_loop.handle_tick(losses, None, None);
                             }
                             () = &mut retry_sleep => break,
                         }
@@ -915,13 +1343,71 @@ async fn run_sessions(
             if reconnect_after.is_some() && let Some(gate) = &reconnect_gate {
                 gate.successor();
             }
-            if let Err(reason) = EpochCoordinator::capture_readiness_inventory_with_handles(
-                &coordinator,
-                &mut state_rx,
-                &receipt_writer,
-            )
-            .await
-            {
+            // O1: run readiness census off-loop while continuing to serve ticks, exits, and state_rx.
+            let readiness_input = coordinator.lock().await.prepare_readiness_check();
+            let readiness_result: Result<(), &'static str> = match readiness_input {
+                Err(reason) => Err(reason),
+                Ok(None) => Ok(()),
+                Ok(Some(input)) => {
+                    let readiness_fut = EpochCoordinator::execute_readiness_check_off_loop(
+                        input,
+                        receipt_writer.clone(),
+                    );
+                    tokio::pin!(readiness_fut);
+                    let checked = loop {
+                        tokio::select! {
+                            biased;
+                            Some(req) = state_rx.recv() => {
+                                coordinator.lock().await.handle_state_request_with_control(
+                                    req,
+                                    &mut session_loop.control,
+                                    session_loop.clock.now(),
+                                );
+                            }
+                            Some((id, kind)) = session_loop.legacy_cancel_rx.recv() => {
+                                session_loop.object_runtime.dispatch_action(
+                                    KernelAction::CancelAttempt { id, kind },
+                                    None,
+                                    None,
+                                );
+                            }
+                            Some(event) = session_loop.object_runtime.recv() => {
+                                let _ = session_loop.handle_legacy_event(event, None, None);
+                            }
+                            Some(notice) = session_loop.attempt_done_rx.recv() => {
+                                let _ = session_loop.handle_attempt_exit(notice, None, None);
+                            }
+                            _ = session_loop.review_tick.tick() => {
+                                let losses = coordinator.lock().await.poll_standing_health_losses();
+                                let _ = session_loop.handle_tick(losses, None, None);
+                            }
+                            res = &mut readiness_fut => break res,
+                        }
+                    };
+                    match checked {
+                        Ok(output) => coordinator.lock().await.commit_readiness_check(output),
+                        Err((reason, untracked)) => {
+                            // D11 T25: surface untracked labeled physical containers via HostControl.
+                            for (name, native_id) in untracked {
+                                let _ = session_loop.control.step(
+                                    ControlEvent::CensusUntracked {
+                                        object_id: name,
+                                        kind: HostObjectKind::Sandbox,
+                                        detail: serde_json::json!({ "nativeId": native_id }),
+                                    },
+                                    session_loop.clock.now(),
+                                );
+                            }
+                            Err(reason)
+                        }
+                    }
+                }
+            };
+            if let Err(reason) = readiness_result {
+                let _ = session_loop.control.step(
+                    ControlEvent::ReadinessUpdated { ready: false },
+                    session_loop.clock.now(),
+                );
                 // Do not advertise placement for an unreadable or unassigned footprint.
                 // On a live Epoch the existing reconnect wait preserves its original claims.
                 return Err(if initial_startup_deadline.is_some() {
@@ -942,6 +1428,10 @@ async fn run_sessions(
                     )
                 });
             }
+            let _ = session_loop.control.step(
+                ControlEvent::ReadinessUpdated { ready: true },
+                session_loop.clock.now(),
+            );
             nanocore_session::run_outer_session(
             io,
             &session_inputs.rendezvous_url,
@@ -979,8 +1469,7 @@ async fn run_sessions(
                 let receipt_writer = receipt_writer.clone();
                 let state_rx = &mut state_rx;
                 let member_failure = member_failure.clone();
-                let kernel = &mut kernel;
-                let object_runtime = &mut object_runtime;
+                let session_loop = &mut session_loop;
                 let fence_started = &mut fence_started;
                 let initial_startup_deadline = &mut initial_startup_deadline;
                 let rebuild_marker = session_inputs.rebuild_marker.clone();
@@ -1010,28 +1499,21 @@ async fn run_sessions(
                             |started| epoch_evidence::record_fence_started_at(&rebuild_marker, started),
                         )?;
                     }
-                    let connect_ms = kernel_origin.elapsed().as_millis() as u64;
-                    let connect_actions = kernel.decide(
-                        KernelEvent::SessionConnected {
+                    let connect_actions = session_loop.control.step(
+                        ControlEvent::SessionConnected {
                             physical_epoch: connected_physical_epoch,
                             connection_generation: generation,
                             receipt_store_id: connected_store_id,
                         },
-                        connect_ms,
+                        session_loop.clock.now(),
                     );
-                    let mut exchange_due = apply_kernel_actions(
-                        connect_actions,
-                        object_runtime,
-                        Some(authority),
-                        Some(&sender),
-                    )
-                    .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
+                    let mut exchange_due = session_loop
+                        .apply_control_actions(connect_actions, Some(authority), Some(&sender))
+                        .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
                     let mut last_exchange_at = tokio::time::Instant::now();
                     if exchange_due {
                         exchange_due = run_object_exchange(
-                            kernel,
-                            object_runtime,
-                            kernel_origin,
+                            session_loop,
                             &coordinator,
                             state_rx,
                             &member_failure,
@@ -1045,31 +1527,25 @@ async fn run_sessions(
                     // Bind resident Harness and capability route projection after the initial
                     // reconnect object exchange reconciles this connection generation (R2).
                     route_projection.bind(authority, sender.clone()).await;
-                    let mut review_tick = tokio::time::interval(OBJECT_EXCHANGE_TICK_INTERVAL);
-                    review_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         while let Ok(req) = state_rx.try_recv() {
-                            coordinator.lock().await.handle_state_request(req);
+                            coordinator.lock().await.handle_state_request_with_control(
+                                req,
+                                &mut session_loop.control,
+                                session_loop.clock.now(),
+                            );
                         }
-                        if drain_object_events(
-                            kernel,
-                            object_runtime,
-                            kernel_origin,
-                            Some(authority),
-                            Some(&sender),
-                        )
-                        .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
+                        if drain_object_events(session_loop, Some(authority), Some(&sender))
+                            .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
                         {
                             exchange_due = true;
                         }
                         if exchange_due
-                            || kernel.is_dirty()
+                            || session_loop.control.is_dirty()
                             || last_exchange_at.elapsed() >= OBJECT_EXCHANGE_IDLE_INTERVAL
                         {
                             exchange_due = run_object_exchange(
-                                kernel,
-                                object_runtime,
-                                kernel_origin,
+                                session_loop,
                                 &coordinator,
                                 state_rx,
                                 &member_failure,
@@ -1079,11 +1555,9 @@ async fn run_sessions(
                             )
                             .await?;
                             last_exchange_at = tokio::time::Instant::now();
-                            if exchange_due || kernel.is_dirty() {
+                            if exchange_due || session_loop.control.is_dirty() {
                                 exchange_due = run_object_exchange(
-                                    kernel,
-                                    object_runtime,
-                                    kernel_origin,
+                                    session_loop,
                                     &coordinator,
                                     state_rx,
                                     &member_failure,
@@ -1099,6 +1573,12 @@ async fn run_sessions(
                             biased;
                             () = member_failure.cancelled() => {
                                 let fault = coordinator.lock().await.wait().await;
+                                let _ = session_loop.control.step(
+                                    ControlEvent::InvalidateEpoch {
+                                        reason: "nanohost epoch member failed".to_owned(),
+                                    },
+                                    session_loop.clock.now(),
+                                );
                                 return Err(attach_member_failure(
                                     OuterSessionFailure::terminal(
                                         OuterSessionStage::Poll,
@@ -1110,32 +1590,46 @@ async fn run_sessions(
                                 ));
                             }
                             Some(req) = state_rx.recv() => {
-                                coordinator.lock().await.handle_state_request(req);
+                                coordinator.lock().await.handle_state_request_with_control(
+                                    req,
+                                    &mut session_loop.control,
+                                    session_loop.clock.now(),
+                                );
                             }
-                            Some(event) = object_runtime.recv() => {
-                                let event_ms = kernel_origin.elapsed().as_millis() as u64;
-                                let actions = kernel.decide(event, event_ms);
-                                if apply_kernel_actions(
-                                    actions,
-                                    object_runtime,
+                            Some((id, kind)) = session_loop.legacy_cancel_rx.recv() => {
+                                session_loop.object_runtime.dispatch_action(
+                                    KernelAction::CancelAttempt { id, kind },
                                     Some(authority),
                                     Some(&sender),
-                                )
-                                .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
+                                );
+                            }
+                            Some(event) = session_loop.object_runtime.recv() => {
+                                if session_loop
+                                    .handle_legacy_event(event, Some(authority), Some(&sender))
+                                    .map_err(|failure| {
+                                        failure.with_reconnect_after(Some(generation))
+                                    })?
                                 {
                                     exchange_due = true;
                                 }
                             }
-                            _ = review_tick.tick() => {
-                                let tick_ms = kernel_origin.elapsed().as_millis() as u64;
-                                let tick_actions = kernel.decide(KernelEvent::Tick, tick_ms);
-                                if apply_kernel_actions(
-                                    tick_actions,
-                                    object_runtime,
-                                    Some(authority),
-                                    Some(&sender),
-                                )
-                                .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
+                            Some(notice) = session_loop.attempt_done_rx.recv() => {
+                                if session_loop
+                                    .handle_attempt_exit(notice, Some(authority), Some(&sender))
+                                    .map_err(|failure| {
+                                        failure.with_reconnect_after(Some(generation))
+                                    })?
+                                {
+                                    exchange_due = true;
+                                }
+                            }
+                            _ = session_loop.review_tick.tick() => {
+                                let losses = coordinator.lock().await.poll_standing_health_losses();
+                                if session_loop
+                                    .handle_tick(losses, Some(authority), Some(&sender))
+                                    .map_err(|failure| {
+                                        failure.with_reconnect_after(Some(generation))
+                                    })?
                                 {
                                     exchange_due = true;
                                 }
@@ -1150,21 +1644,19 @@ async fn run_sessions(
         .await;
         match session_result {
             Ok(generation) => {
-                let dc_ms = kernel_origin.elapsed().as_millis() as u64;
-                let _ = kernel.decide(KernelEvent::SessionDisconnected, dc_ms);
+                // Delegates to KernelEvent::SessionDisconnected inside HostControl::step.
+                let _ = session_loop
+                    .control
+                    .step(ControlEvent::SessionDisconnected, session_loop.clock.now());
                 reconnect_after = Some(generation);
             }
             Err(failure) => match failure.disposition() {
                 OuterSessionDisposition::Reconnect => {
-                    let dc_ms = kernel_origin.elapsed().as_millis() as u64;
-                    let _ = kernel.decide(KernelEvent::SessionDisconnected, dc_ms);
-                    let _ = drain_object_events(
-                        &mut kernel,
-                        &mut object_runtime,
-                        kernel_origin,
-                        None,
-                        None,
-                    );
+                    // Delegates to KernelEvent::SessionDisconnected inside HostControl::step.
+                    let _ = session_loop
+                        .control
+                        .step(ControlEvent::SessionDisconnected, session_loop.clock.now());
+                    let _ = drain_object_events(&mut session_loop, None, None);
                     let _ = writeln!(std::io::stderr().lock(), "{failure}");
                     reconnect_after = failure.reconnect_after();
                     note_outer_session_reconnect_delay();
@@ -1174,6 +1666,12 @@ async fn run_sessions(
                         tokio::select! {
                             biased;
                             () = member_failure.cancelled() => {
+                                let _ = session_loop.control.step(
+                                    ControlEvent::InvalidateEpoch {
+                                        reason: "nanohost epoch member failed".to_owned(),
+                                    },
+                                    session_loop.clock.now(),
+                                );
                                 return Err(OuterSessionFailure::terminal(
                                     OuterSessionStage::Connect,
                                     OuterSessionOperation::None,
@@ -1184,13 +1682,40 @@ async fn run_sessions(
                                 .into());
                             }
                             Some(req) = state_rx.recv() => {
-                                coordinator.lock().await.handle_state_request(req);
+                                coordinator.lock().await.handle_state_request_with_control(
+                                    req,
+                                    &mut session_loop.control,
+                                    session_loop.clock.now(),
+                                );
+                            }
+                            Some((id, kind)) = session_loop.legacy_cancel_rx.recv() => {
+                                session_loop.object_runtime.dispatch_action(
+                                    KernelAction::CancelAttempt { id, kind },
+                                    None,
+                                    None,
+                                );
+                            }
+                            Some(event) = session_loop.object_runtime.recv() => {
+                                let _ = session_loop.handle_legacy_event(event, None, None);
+                            }
+                            Some(notice) = session_loop.attempt_done_rx.recv() => {
+                                let _ = session_loop.handle_attempt_exit(notice, None, None);
+                            }
+                            _ = session_loop.review_tick.tick() => {
+                                let losses = coordinator.lock().await.poll_standing_health_losses();
+                                let _ = session_loop.handle_tick(losses, None, None);
                             }
                             () = &mut reconnect_sleep => break,
                         }
                     }
                 }
                 OuterSessionDisposition::Terminal => {
+                    let _ = session_loop.control.step(
+                        ControlEvent::InvalidateEpoch {
+                            reason: "outer_session_terminal".to_owned(),
+                        },
+                        session_loop.clock.now(),
+                    );
                     if initial_startup_deadline.is_some() {
                         coordinator.lock().await.invalidate_startup();
                     } else {

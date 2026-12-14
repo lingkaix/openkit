@@ -217,6 +217,7 @@ pub(crate) struct JoinTicket {
     child: ChildResource,
     entry: Arc<SharedAttemptEntry>,
     joined: AtomicBool,
+    auto_reaped: bool,
 }
 
 impl JoinTicket {
@@ -261,6 +262,21 @@ impl JoinTicket {
 impl Drop for JoinTicket {
     fn drop(&mut self) {
         if self.joined.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.auto_reaped {
+            // Observer ticket for a runtime-managed cleanup stage: remove only the observer
+            // entry without emitting a spurious panic signal; the cleanup task's own ticket
+            // still gates AttemptExited until staging removal completes.
+            {
+                let mut guard = self
+                    .entry
+                    .slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.pending_children.remove(&self.ticket_id);
+            }
+            self.entry.maybe_emit_exit();
             return;
         }
         // Delta 1 D3: a guard/ticket dropped without proving exit (e.g. panic) NEVER proves exit;
@@ -395,6 +411,8 @@ struct AttemptRuntimeInner {
     cleanup_lanes: Arc<Semaphore>,
     closed: AtomicBool,
     active: Mutex<BTreeMap<AttemptKey, Arc<SharedAttemptEntry>>>,
+    /// Standing services adopted under an incarnation (survive `AttemptExited`, Delta 1 D3).
+    standing_services: Mutex<BTreeMap<String, Vec<StandingServiceRecord>>>,
 }
 
 /// Single production spawner owning execution lanes, isolated cleanup lane, and exit guards (D3 / EP2).
@@ -423,9 +441,51 @@ impl AttemptRuntime {
                 reaper_tx,
                 closed: AtomicBool::new(false),
                 active: Mutex::new(BTreeMap::new()),
+                standing_services: Mutex::new(BTreeMap::new()),
             }),
         };
         (runtime, done_rx, reaper_rx)
+    }
+
+    /// Spawns the off-loop reaper that kills/reaps orphaned child processes on panic/unwind
+    /// signals and confirms exit strictly after child termination (Delta 1 D3).
+    pub(crate) fn spawn_reaper(&self, mut reaper_rx: mpsc::UnboundedReceiver<ReapSignal>) {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            while let Some(signal) = reaper_rx.recv().await {
+                if let Some(ChildResource::Process { pid, pgid }) = signal.child {
+                    let _ = tokio::task::spawn_blocking(move || kill_and_wait_pid(pid, pgid)).await;
+                }
+                runtime.confirm_reaped_after_panic(&signal.key, signal.ticket_id);
+            }
+        });
+    }
+
+    /// Returns standing services currently adopted under `incarnation_id` (Delta 1 D3).
+    pub(crate) fn standing_services_for_incarnation(
+        &self,
+        incarnation_id: &str,
+    ) -> Vec<StandingServiceRecord> {
+        self.inner
+            .standing_services
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(incarnation_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Retires and returns all standing services bound to `incarnation_id` when the incarnation stops.
+    pub(crate) fn retire_standing_incarnation(
+        &self,
+        incarnation_id: &str,
+    ) -> Vec<StandingServiceRecord> {
+        self.inner
+            .standing_services
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(incarnation_id)
+            .unwrap_or_default()
     }
 
     /// Returns the lane sizing configuration.
@@ -491,8 +551,10 @@ impl AttemptRuntime {
         let runtime_cleanup = self.clone();
         let key_cleanup = key.clone();
         tokio::spawn(async move {
-            let _lane_permit = permit;
             let result = work(grant, loans, handle).await;
+            // Release the exec:aggregate lane permit strictly BEFORE emitting AttemptExited so
+            // the owner loop can immediately dispatch queued work on the freed lane without racing.
+            drop(permit);
             guard.finish(result);
             runtime_cleanup.prune_if_emitted(&key_cleanup);
         });
@@ -502,6 +564,15 @@ impl AttemptRuntime {
 
     /// Registers an attempt child (`register_child(Key, Child) -> JoinTicket`).
     pub(crate) fn register_child(&self, key: &AttemptKey, child: ChildResource) -> Option<JoinTicket> {
+        self.register_child_internal(key, child, false)
+    }
+
+    fn register_child_internal(
+        &self,
+        key: &AttemptKey,
+        child: ChildResource,
+        auto_reaped: bool,
+    ) -> Option<JoinTicket> {
         let entry = {
             let active = self
                 .inner
@@ -527,6 +598,7 @@ impl AttemptRuntime {
             child,
             entry,
             joined: AtomicBool::new(false),
+            auto_reaped,
         })
     }
 
@@ -548,11 +620,22 @@ impl AttemptRuntime {
                     .ok_or_else(|| format!("attempt {:?} is not active", key.attempt_id))?,
             )
         };
-        let mut guard = entry
-            .slot
+        {
+            let mut guard = entry
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.adopted_standing.push(service.clone());
+        }
+        let mut standing = self
+            .inner
+            .standing_services
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.adopted_standing.push(service);
+        standing
+            .entry(service.incarnation_id.clone())
+            .or_default()
+            .push(service);
         Ok(())
     }
 
@@ -560,24 +643,7 @@ impl AttemptRuntime {
     /// (`reap(Ticket) -> ExitEvidence`).
     pub(crate) fn reap(&self, ticket: JoinTicket) -> ExitEvidence {
         let (clean, code) = match ticket.child {
-            ChildResource::Process { pid, pgid } => {
-                if let Some(g) = pgid
-                    && g > 1
-                {
-                    // SAFETY: killing recorded child process group owned by this attempt.
-                    let _ = unsafe { libc::kill(-g, libc::SIGKILL) };
-                }
-                if pid > 1 {
-                    // SAFETY: killing recorded child PID owned by this attempt.
-                    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
-                    let mut status: libc::c_int = 0;
-                    // SAFETY: nonblocking waitpid check for recorded child PID.
-                    let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-                    (waited >= 0, Some(status))
-                } else {
-                    (true, None)
-                }
-            }
+            ChildResource::Process { pid, pgid } => kill_and_wait_pid(pid, pgid),
             _ => (true, None),
         };
         let key = ticket.key.clone();
@@ -620,34 +686,36 @@ impl AttemptRuntime {
     /// so `AttemptExited` cannot fire before staging removal finishes (`cleanup(Stage) -> JoinTicket`).
     pub(crate) fn cleanup(&self, key: &AttemptKey, stage: StagedTempDir) -> Option<JoinTicket> {
         let label = stage.path().display().to_string();
-        let ticket = self.register_child(key, ChildResource::CleanupStage { label: label.clone() })?;
-        let lane = Arc::clone(&self.inner.cleanup_lanes);
-        let runtime = self.clone();
-        let key_clone = key.clone();
-        // Also return a linked observer ticket by registering the cleanup stage synchronously,
-        // executing removal on the isolated cleanup semaphore, and marking the stage joined on completion.
-        let stage_ticket_id = ticket.ticket_id();
-        let entry = Arc::clone(&ticket.entry);
-        // Transfer ownership of `ticket` into the cleanup task while returning a sibling join handle
-        // only when caller tracks manually; here we register the cleanup task directly and return
-        // a dedicated watcher ticket that completes when the cleanup task finishes.
-        let caller_ticket = self.register_child(
+        // Real (non-auto-reaped) ticket held by the isolated cleanup task: guarantees AttemptExited
+        // cannot fire until `stage.remove_now()` completes (and signals reaper if the task panics).
+        let task_ticket = self.register_child_internal(
+            key,
+            ChildResource::CleanupStage {
+                label: label.clone(),
+            },
+            false,
+        )?;
+        // Auto-reaped observer ticket returned to caller so dropping or reaping it never leaks a
+        // panic signal and never releases `task_ticket` before removal finishes.
+        let caller_ticket = self.register_child_internal(
             key,
             ChildResource::CleanupStage {
                 label: format!("{label}:join"),
             },
+            true,
         )?;
+        let lane = Arc::clone(&self.inner.cleanup_lanes);
+        let runtime = self.clone();
+        let key_clone = key.clone();
         tokio::spawn(async move {
             let Ok(_permit) = lane.acquire_owned().await else {
-                let _ = runtime.reap(ticket);
+                let _ = runtime.reap(task_ticket);
                 return;
             };
             let removed = tokio::task::spawn_blocking(move || stage.remove_now().is_ok())
                 .await
                 .unwrap_or(false);
-            let _ = ticket.mark_joined(removed, None);
-            let _ = stage_ticket_id;
-            let _ = entry;
+            let _ = task_ticket.mark_joined(removed, None);
             runtime.prune_if_emitted(&key_clone);
         });
         Some(caller_ticket)
@@ -686,6 +754,36 @@ impl AttemptRuntime {
             active.remove(key);
         }
     }
+}
+
+/// Kills a registered child process (and its process group when set) with SIGKILL and reaps it
+/// via `waitpid`, retrying on `EINTR` so exit evidence is proved strictly after OS termination.
+fn kill_and_wait_pid(pid: libc::pid_t, pgid: Option<libc::pid_t>) -> (bool, Option<i32>) {
+    if let Some(g) = pgid
+        && g > 1
+    {
+        // SAFETY: killing recorded child process group owned by this attempt.
+        let _ = unsafe { libc::kill(-g, libc::SIGKILL) };
+    }
+    if pid > 1 {
+        // SAFETY: killing recorded child PID owned by this attempt.
+        let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+        let mut status: libc::c_int = 0;
+        loop {
+            // SAFETY: reaping recorded child PID after SIGKILL.
+            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if waited >= 0 {
+                return (true, Some(status));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            // ECHILD means already reaped by another owner (child is gone).
+            return (err.raw_os_error() == Some(libc::ECHILD), None);
+        }
+    }
+    (true, None)
 }
 
 /// Helper mapping a `FailureResidue` into `AttemptResidue`.
@@ -834,5 +932,195 @@ mod tests {
             }
             SpawnOutcome::Registered { .. } => panic!("closed runtime must refuse spawn"),
         }
+    }
+
+    #[tokio::test]
+    async fn l1_cleanup_stage_runs_when_exec_lanes_full_and_does_not_leak_reaper_signal() {
+        // 1 slot -> exec:aggregate = 3 lanes; occupy all 3 exec lanes.
+        let (runtime, mut done_rx, mut reaper_rx) = AttemptRuntime::new(LaneConfig::new(1, 1));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+        let parent = std::env::temp_dir().join(format!(
+            "nanohost-l1-cleanup-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&parent).expect("create parent");
+        let stage = StagedTempDir::create(&parent, "cleanup-test").expect("create staged dir");
+        stage.stage_file("data.bin", b"non-secret").expect("stage file");
+        let stage_path = stage.path().to_path_buf();
+
+        // Spawn 2 blocking attempts on exec lanes.
+        for idx in 1..=2 {
+            let mut rx = release_rx.clone();
+            let outcome = runtime.spawn(
+                test_grant(idx, &format!("blocker-{idx}")),
+                AttemptLoans::default(),
+                move |_g, _l, _h| async move {
+                    let _ = rx.wait_for(|v| *v).await;
+                    AttemptWorkResult::simple(
+                        ExecutorOutcome::Succeeded { result: json!({}) },
+                        AttemptResidue::None,
+                    )
+                },
+            );
+            assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
+        }
+
+        // 3rd attempt occupies the last exec lane, schedules cleanup on isolated lane, and drops its returned ticket.
+        let outcome = runtime.spawn(
+            test_grant(3, "cleaner"),
+            AttemptLoans::default(),
+            move |_g, _l, handle| async move {
+                let ticket = handle.cleanup(stage).expect("schedule cleanup stage");
+                // Dropping the returned observer ticket must NOT wedge exit or fire a panic ReapSignal!
+                drop(ticket);
+                AttemptWorkResult::simple(
+                    ExecutorOutcome::Succeeded { result: json!({}) },
+                    AttemptResidue::None,
+                )
+            },
+        );
+        assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
+
+        // Attempt 3 MUST complete even while the other 2 exec lanes are busy, and stage_path must be gone before exit!
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(3), done_rx.recv())
+            .await
+            .expect("cleanup attempt did not wedge")
+            .expect("exit notice");
+        assert_eq!(notice.key.object_id, "cleaner");
+        assert!(!stage_path.exists(), "staged temp dir must be removed before AttemptExited");
+        assert!(
+            reaper_rx.try_recv().is_err(),
+            "clean observer ticket drop must not trigger spurious panic ReapSignal"
+        );
+        let _ = release_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn l1_exec_lane_permit_is_released_before_exit_notice_is_sent() {
+        // 0 slots -> exec:aggregate = 2 lanes.
+        let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(0, 1));
+        let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+        let (_tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+        assert!(matches!(
+            runtime.spawn(test_grant(10, "a1"), AttemptLoans::default(), move |_g, _l, _h| async move {
+                let _ = rx1.await;
+                AttemptWorkResult::simple(
+                    ExecutorOutcome::Succeeded { result: json!({}) },
+                    AttemptResidue::None,
+                )
+            }),
+            SpawnOutcome::Registered { .. }
+        ));
+        assert!(matches!(
+            runtime.spawn(test_grant(11, "a2"), AttemptLoans::default(), move |_g, _l, _h| async move {
+                let _ = rx2.await;
+                AttemptWorkResult::simple(
+                    ExecutorOutcome::Succeeded { result: json!({}) },
+                    AttemptResidue::None,
+                )
+            }),
+            SpawnOutcome::Registered { .. }
+        ));
+        // Both lanes are occupied now.
+        assert!(matches!(
+            runtime.spawn(test_grant(12, "a3"), AttemptLoans::default(), |_g, _l, _h| async {
+                AttemptWorkResult::simple(
+                    ExecutorOutcome::Succeeded { result: json!({}) },
+                    AttemptResidue::None,
+                )
+            }),
+            SpawnOutcome::Failed { .. }
+        ));
+        // Complete a1 and immediately respawn upon receiving AttemptExitNotice: must succeed without racing!
+        let _ = tx1.send(());
+        let notice = done_rx.recv().await.expect("a1 exit notice");
+        assert_eq!(notice.key.object_id, "a1");
+        let respawn = runtime.spawn(test_grant(13, "a4"), AttemptLoans::default(), |_g, _l, _h| async {
+            AttemptWorkResult::simple(
+                ExecutorOutcome::Succeeded { result: json!({}) },
+                AttemptResidue::None,
+            )
+        });
+        assert!(
+            matches!(respawn, SpawnOutcome::Registered { .. }),
+            "lane permit must already be released when AttemptExitNotice is received"
+        );
+    }
+
+    #[tokio::test]
+    async fn l1_spawn_reaper_kills_and_reaps_child_process_before_emitting_exit_after_panic() {
+        let (runtime, mut done_rx, reaper_rx) = AttemptRuntime::new(LaneConfig::new(1, 1));
+        runtime.spawn_reaper(reaper_rx);
+
+        let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<libc::pid_t>();
+        let outcome = runtime.spawn(
+            test_grant(20, "panic-with-child"),
+            AttemptLoans::default(),
+            move |_g, _l, handle| async move {
+                let child = std::process::Command::new("/bin/sleep")
+                    .arg("30")
+                    .spawn()
+                    .expect("spawn sleep child");
+                let pid = child.id() as libc::pid_t;
+                // Keep std::process::Child alive without reaping (simulating panic before wait).
+                std::mem::forget(child);
+                let _ticket = handle
+                    .register_child(ChildResource::Process { pid, pgid: None })
+                    .expect("register child process");
+                let _ = pid_tx.send(pid);
+                panic!("simulated worker panic with live OS child");
+            },
+        );
+        assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
+
+        let pid = pid_rx.await.expect("child pid");
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx.recv())
+            .await
+            .expect("reaper completes panic exit")
+            .expect("exit notice");
+        assert_eq!(notice.key.object_id, "panic-with-child");
+        assert!(matches!(notice.outcome, ExecutorOutcome::Unknown { .. }));
+        // Verify child process is genuinely dead and reaped (kill(pid, 0) returns ESRCH).
+        // SAFETY: signal 0 only checks process existence.
+        let alive = unsafe { libc::kill(pid, 0) };
+        assert_ne!(alive, 0, "reaped child pid {pid} must no longer exist");
+    }
+
+    #[tokio::test]
+    async fn l1_adopted_standing_services_survive_attempt_exit_until_incarnation_retires() {
+        let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(1, 1));
+        let outcome = runtime.spawn(
+            test_grant(21, "sbx-standing"),
+            AttemptLoans::default(),
+            |_g, _l, handle| async move {
+                handle
+                    .adopt_standing(StandingServiceRecord {
+                        kind: StandingServiceKind::Bridge,
+                        incarnation_id: "inc-standing".to_owned(),
+                        service_id: "bridge-21".to_owned(),
+                    })
+                    .expect("adopt bridge");
+                handle
+                    .adopt_standing(StandingServiceRecord {
+                        kind: StandingServiceKind::BootstrapMonitor,
+                        incarnation_id: "inc-standing".to_owned(),
+                        service_id: "monitor-21".to_owned(),
+                    })
+                    .expect("adopt monitor");
+                AttemptWorkResult::simple(
+                    ExecutorOutcome::Succeeded { result: json!({}) },
+                    AttemptResidue::None,
+                )
+            },
+        );
+        assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
+        let _notice = done_rx.recv().await.expect("attempt exited");
+        assert_eq!(runtime.active_attempt_count(), 0);
+        let standing = runtime.standing_services_for_incarnation("inc-standing");
+        assert_eq!(standing.len(), 2);
+        let retired = runtime.retire_standing_incarnation("inc-standing");
+        assert_eq!(retired.len(), 2);
+        assert!(runtime.standing_services_for_incarnation("inc-standing").is_empty());
     }
 }

@@ -2112,6 +2112,7 @@ pub struct EpochCoordinator {
     #[cfg(test)]
     current_sandbox: Option<SandboxRef>,
     /// Native resources owned by each exact admitted incarnation (r15, A2).
+    // L4-DELETE: authoritative Sandbox facts moved to HostControl::sandbox_state (D1).
     live_sandboxes: BTreeMap<String, IncarnationResources>,
     /// Monotonic per-Epoch Host readiness sequence reported to Core on each connect/reconnect (H2).
     host_sequence: u64,
@@ -2297,6 +2298,7 @@ impl MemberFailureSignal {
 }
 
 /// Secret-bearing string scrubbed in-place on drop (C7, A7).
+// L4-DELETE: replaced by SecretBuf in staging.rs (D8).
 pub(crate) struct ZeroizingString(String);
 
 impl ZeroizingString {
@@ -3153,248 +3155,260 @@ impl EpochCoordinator {
         }
         Err("Sandbox readiness mount owner unavailable")
     }
+}
 
-    /// Reads ledger, daemon and kernel facts before allowing an H2 readiness publication.
-    /// Zero filesystem, Docker, carrier-mutex, or receipt I/O runs while holding `coordinator` (C7, A11).
-    pub(crate) async fn capture_readiness_inventory_with_handles(
-        coordinator: &tokio::sync::Mutex<Self>,
-        state_rx: &mut tokio::sync::mpsc::UnboundedReceiver<HostStateRequest>,
-        receipt_writer: &crate::receipt_store::ReceiptWriterHandle,
-    ) -> Result<(), &'static str> {
-        async fn run_serving_state<F, T>(
-            coordinator: &tokio::sync::Mutex<EpochCoordinator>,
-            state_rx: &mut tokio::sync::mpsc::UnboundedReceiver<HostStateRequest>,
-            fut: F,
-        ) -> T
-        where
-            F: std::future::Future<Output = T>,
-        {
-            tokio::pin!(fut);
-            loop {
-                tokio::select! {
-                    biased;
-                    Some(req) = state_rx.recv() => {
-                        coordinator.lock().await.handle_state_request(req);
-                    }
-                    value = &mut fut => return value,
-                }
-            }
+/// Snapshot inputs captured purely in memory before off-loop readiness observation (O1, D11).
+pub(crate) struct ReadinessCheckInput {
+    docker_socket: PathBuf,
+    slot_count: usize,
+    known: BTreeMap<String, (SandboxIncarnation, Option<crate::credential_carrier::CredentialMountView>)>,
+    projection: crate::sandbox_stop::SourceProjection,
+    persistent_volumes: PersistentVolumeStore,
+}
+
+/// Verified off-loop readiness result ready for pure in-memory commit on the owner loop (O1).
+pub(crate) struct ReadinessCheckOutput {
+    slot_count: usize,
+    live_mounts: BTreeSet<String>,
+    confirmed_ids: Vec<String>,
+    has_containers_or_mounts: bool,
+}
+
+impl EpochCoordinator {
+    /// Captures pure in-memory inputs for readiness census; returns `Ok(None)` for test fixtures
+    /// without a real Docker ingress mount owner (O1).
+    pub(crate) fn prepare_readiness_check(&self) -> Result<Option<ReadinessCheckInput>, &'static str> {
+        #[cfg(test)]
+        if self.docker_ingress.is_none() || self.fixture_stop_daemon.is_some() {
+            return Ok(None);
         }
+        let docker_socket = self.image_backend.docker_socket().to_path_buf();
+        let bindings = self
+            .incarnation_bindings()
+            .ok_or("Sandbox readiness ledger unavailable")?;
+        let slot_count = bindings.max_slots.max(1);
+        let known: BTreeMap<
+            String,
+            (
+                SandboxIncarnation,
+                Option<crate::credential_carrier::CredentialMountView>,
+            ),
+        > = bindings
+            .admitted_slots
+            .values()
+            .map(|entry| {
+                let credential_view = self
+                    .live_sandboxes
+                    .get(&entry.id)
+                    .and_then(|resources| resources.credential_view.clone());
+                crate::openshell_address::sandbox_name(&entry.id)
+                    .map(|name| (name, (entry.clone(), credential_view)))
+                    .map_err(|_| "Sandbox readiness ledger identity invalid")
+            })
+            .collect::<Result<_, _>>()?;
+        let projection = self
+            .source_projection
+            .clone()
+            .ok_or("Sandbox readiness mount owner unavailable")?;
+        let persistent_volumes = self.persistent_volumes.clone();
+        Ok(Some(ReadinessCheckInput {
+            docker_socket,
+            slot_count,
+            known,
+            projection,
+            persistent_volumes,
+        }))
+    }
 
-        let docker_socket = {
-            let coord_guard = coordinator.lock().await;
-            #[cfg(test)]
-            if coord_guard.docker_ingress.is_none() || coord_guard.fixture_stop_daemon.is_some() {
-                // These fixtures test transport and Stop; they have no real mount owner.
-                return Ok(());
-            }
-            coord_guard.image_backend.docker_socket().to_path_buf()
-        };
-        run_serving_state(coordinator, state_rx, receipt_writer.check_identity())
+    /// Runs all readiness receipt, container, and mount checks completely off-lock so the owner
+    /// loop can await this future inside `tokio::select!` without suspending ticks or exits (O1).
+    /// On untracked labeled containers, returns `(reason, untracked)` so `HostControl` emits T25 (D11).
+    pub(crate) async fn execute_readiness_check_off_loop(
+        input: ReadinessCheckInput,
+        receipt_writer: crate::receipt_store::ReceiptWriterHandle,
+    ) -> Result<ReadinessCheckOutput, (&'static str, Vec<(String, String)>)> {
+        receipt_writer
+            .check_identity()
             .await
-            .map_err(|_| "Sandbox readiness receipt store unavailable")?;
-        let containers = run_serving_state(
-            coordinator,
-            state_rx,
-            crate::sandbox_stop::observe_readiness_containers(&docker_socket),
-        )
-        .await?;
-
-        struct KnownSnapshot {
-            entry: SandboxIncarnation,
-            credential_view: Option<crate::credential_carrier::CredentialMountView>,
-        }
-        // Pure in-memory snapshot: zero I/O, zero carrier mutex, zero receipt lock (A11).
-        let (slot_count, known, projection, persistent_volumes) = {
-            let coord_guard = coordinator.lock().await;
-            let bindings = coord_guard
-                .incarnation_bindings()
-                .ok_or("Sandbox readiness ledger unavailable")?;
-            let slot_count = bindings.max_slots.max(1);
-            let known: BTreeMap<String, KnownSnapshot> = bindings
-                .admitted_slots
-                .values()
-                .map(|entry| {
-                    let credential_view = coord_guard
-                        .live_sandboxes
-                        .get(&entry.id)
-                        .and_then(|resources| resources.credential_view.clone());
-                    crate::openshell_address::sandbox_name(&entry.id)
-                        .map(|name| {
-                            (
-                                name,
-                                KnownSnapshot {
-                                    entry: entry.clone(),
-                                    credential_view,
-                                },
-                            )
-                        })
-                        .map_err(|_| "Sandbox readiness ledger identity invalid")
-                })
-                .collect::<Result<_, _>>()?;
-            let projection = coord_guard
-                .source_projection
-                .clone()
-                .ok_or("Sandbox readiness mount owner unavailable")?;
-            let persistent_volumes = coord_guard.persistent_volumes.clone();
-            (slot_count, known, projection, persistent_volumes)
-        };
-
-        // All mount, volume-inspect, and credential-view verification executes completely off-lock.
-        let computed = run_serving_state(
-            coordinator,
-            state_rx,
-            tokio::task::spawn_blocking(move || {
-                let (root, mounted) = projection.readiness_mounts()?;
-                if mounted.iter().any(|path| {
-                    path.strip_prefix(&root)
-                        .ok()
-                        .and_then(|relative| relative.components().next())
-                        .and_then(|name| name.as_os_str().to_str())
-                        .is_none_or(|name| !known.contains_key(name))
+            .map_err(|_| ("Sandbox readiness receipt store unavailable", Vec::new()))?;
+        let containers = crate::sandbox_stop::observe_readiness_containers(&input.docker_socket)
+            .await
+            .map_err(|reason| (reason, Vec::new()))?;
+        let slot_count = input.slot_count;
+        let known = input.known;
+        let projection = input.projection;
+        let persistent_volumes = input.persistent_volumes;
+        let computed = tokio::task::spawn_blocking(move || {
+            let (root, mounted) = projection
+                .readiness_mounts()
+                .map_err(|reason| (reason, Vec::new()))?;
+            if mounted.iter().any(|path| {
+                path.strip_prefix(&root)
+                    .ok()
+                    .and_then(|relative| relative.components().next())
+                    .and_then(|name| name.as_os_str().to_str())
+                    .is_none_or(|name| !known.contains_key(name))
+            }) {
+                return Err(("Sandbox readiness cannot attribute a mounted source", Vec::new()));
+            }
+            let untracked: Vec<(String, String)> = containers
+                .iter()
+                .filter(|item| !known.contains_key(&item.name))
+                .map(|item| (item.name.clone(), item.native_id.clone()))
+                .collect();
+            if !untracked.is_empty() {
+                return Err(("Sandbox readiness cannot attribute a container", untracked));
+            }
+            let mut workloads = BTreeMap::new();
+            let mut suspect = BTreeSet::new();
+            for item in &containers {
+                let (entry, _) = known
+                    .get(&item.name)
+                    .ok_or(("Sandbox readiness cannot attribute a container", Vec::new()))?;
+                if entry.native_id.as_deref() != Some(item.native_id.as_str()) {
+                    suspect.insert(&entry.id);
+                    continue;
+                }
+                let home = root.join(&item.name);
+                let mounts = item
+                    .mounts
+                    .as_array()
+                    .ok_or(("Sandbox readiness mount inventory invalid", Vec::new()))?;
+                if mounts.iter().any(|row| {
+                    row["Source"].as_str().is_none_or(|source| {
+                        let path = Path::new(source);
+                        path.starts_with(&root) && !path.starts_with(&home)
+                    })
                 }) {
-                    return Err("Sandbox readiness cannot attribute a mounted source");
+                    return Err((
+                        "Sandbox readiness mount source has no original owner",
+                        Vec::new(),
+                    ));
                 }
-                let mut workloads = BTreeMap::new();
-                let mut suspect = BTreeSet::new();
-                for item in &containers {
-                    let snapshot = known
-                        .get(&item.name)
-                        .ok_or("Sandbox readiness cannot attribute a container")?;
-                    let entry = &snapshot.entry;
-                    if entry.native_id.as_deref() != Some(item.native_id.as_str()) {
-                        suspect.insert(&entry.id);
-                        continue;
-                    }
-                    let home = root.join(&item.name);
-                    let mounts = item
-                        .mounts
-                        .as_array()
-                        .ok_or("Sandbox readiness mount inventory invalid")?;
-                    if mounts.iter().any(|row| {
-                        row["Source"].as_str().is_none_or(|source| {
-                            let path = Path::new(source);
-                            path.starts_with(&root) && !path.starts_with(&home)
+                if item.workload && workloads.insert(&entry.id, item).is_some() {
+                    suspect.insert(&entry.id);
+                }
+            }
+            let mut candidates = Vec::new();
+            let mut live_mounts = BTreeSet::new();
+            for (name, (entry, credential_view)) in &known {
+                if suspect.contains(&entry.id) {
+                    continue;
+                }
+                let Some(item) = workloads.get(&entry.id) else {
+                    continue;
+                };
+                let home = root.join(name);
+                let rows = item
+                    .mounts
+                    .as_array()
+                    .ok_or(("Sandbox readiness mount inventory invalid", Vec::new()))?;
+                let volume = persistent_volumes.inspect(
+                    &entry.storage.storage_ref,
+                    entry.storage.attachment_generation,
+                );
+                let ledger_matches = volume["state"] == "attached"
+                    && volume["attachment"]["sandboxId"].as_str() == Some(name.as_str())
+                    && volume["scopeDigest"].as_str() == Some(entry.storage.scope_digest.as_str())
+                    && volume["layoutDigest"].as_str() == Some(entry.storage.layout_digest.as_str());
+                let mut volumes = 0;
+                for (index, target) in entry.storage.targets.iter().enumerate() {
+                    let source = home.join(index.to_string());
+                    let retained = volume["targets"].as_array().is_some_and(|targets| {
+                        targets.iter().any(|row| {
+                            row["target"].as_str() == Some(target.target.as_str())
+                                && row["volumeRef"].as_str() == Some(target.volume_ref.as_str())
+                                && row["initialized"] == true
                         })
-                    }) {
-                        return Err("Sandbox readiness mount source has no original owner");
-                    }
-                    if item.workload && workloads.insert(&entry.id, item).is_some() {
-                        suspect.insert(&entry.id);
-                    }
-                }
-                let mut candidates = Vec::new();
-                let mut live_mounts = BTreeSet::new();
-                for (name, snapshot) in &known {
-                    let entry = &snapshot.entry;
-                    if suspect.contains(&entry.id) {
-                        continue;
-                    }
-                    let Some(item) = workloads.get(&entry.id) else {
-                        continue;
-                    };
-                    let home = root.join(name);
-                    let rows = item
-                        .mounts
-                        .as_array()
-                        .ok_or("Sandbox readiness mount inventory invalid")?;
-                    let volume = persistent_volumes.inspect(
-                        &entry.storage.storage_ref,
-                        entry.storage.attachment_generation,
-                    );
-                    let ledger_matches = volume["state"] == "attached"
-                        && volume["attachment"]["sandboxId"].as_str() == Some(name.as_str())
-                        && volume["scopeDigest"].as_str() == Some(entry.storage.scope_digest.as_str())
-                        && volume["layoutDigest"].as_str()
-                            == Some(entry.storage.layout_digest.as_str());
-                    let mut volumes = 0;
-                    for (index, target) in entry.storage.targets.iter().enumerate() {
-                        let source = home.join(index.to_string());
-                        let retained = volume["targets"].as_array().is_some_and(|targets| {
-                            targets.iter().any(|row| {
-                                row["target"].as_str() == Some(target.target.as_str())
-                                    && row["volumeRef"].as_str() == Some(target.volume_ref.as_str())
-                                    && row["initialized"] == true
+                    });
+                    if retained
+                        && mounted.contains(&source)
+                        && rows
+                            .iter()
+                            .filter(|row| {
+                                row["Destination"].as_str() == Some(target.target.as_str())
+                                    && row["Type"] == "bind"
+                                    && row["RW"] == true
+                                    && row["Source"].as_str().map(Path::new)
+                                        == Some(source.as_path())
                             })
-                        });
-                        if retained
-                            && mounted.contains(&source)
-                            && rows
-                                .iter()
-                                .filter(|row| {
-                                    row["Destination"].as_str() == Some(target.target.as_str())
-                                        && row["Type"] == "bind"
-                                        && row["RW"] == true
-                                        && row["Source"].as_str().map(Path::new)
-                                            == Some(source.as_path())
-                                })
-                                .count()
-                                == 1
-                        {
-                            volumes += 1;
-                        }
-                    }
-                    if ledger_matches && volumes > 0 {
-                        live_mounts.insert(entry.storage.storage_ref.clone());
-                    }
-                    let (carrier_mounts_len, carrier_mounts_ok) = match &snapshot.credential_view {
-                        Some(view) => (view.len(), view.verify_mounts(&item.mounts).is_ok()),
-                        None => (0, true),
-                    };
-                    let expected_mounts = entry.storage.targets.len() + carrier_mounts_len;
-                    let reported_mounts = rows
-                        .iter()
-                        .filter_map(|row| row["Source"].as_str())
-                        .map(Path::new)
-                        .filter(|source| source.starts_with(&home))
-                        .collect::<BTreeSet<_>>();
-                    let actual_mounts = mounted
-                        .iter()
-                        .filter(|source| source.starts_with(&home))
-                        .map(PathBuf::as_path)
-                        .collect::<BTreeSet<_>>();
-                    // Omit an unverified survivor, not its reservation. Core quarantines the original.
-                    if item.ready
-                        && ledger_matches
-                        && entry.stop_deadline.is_none()
-                        && volumes == entry.storage.targets.len()
-                        && actual_mounts.len() == expected_mounts
-                        && actual_mounts == reported_mounts
-                        && carrier_mounts_ok
+                            .count()
+                            == 1
                     {
-                        candidates.push(crate::receipt_store::LiveCreateCandidate {
-                            id: entry.id.clone(),
-                            original_request: entry.original_request.clone(),
-                            attempt: entry.attempt.clone(),
-                            storage: entry.storage.clone(),
-                        });
+                        volumes += 1;
                     }
                 }
-                Ok((
-                    live_mounts,
-                    candidates,
-                    !containers.is_empty() || !mounted.is_empty(),
-                ))
-            }),
-        )
+                if ledger_matches && volumes > 0 {
+                    live_mounts.insert(entry.storage.storage_ref.clone());
+                }
+                let (carrier_mounts_len, carrier_mounts_ok) = match credential_view {
+                    Some(view) => (view.len(), view.verify_mounts(&item.mounts).is_ok()),
+                    None => (0, true),
+                };
+                let expected_mounts = entry.storage.targets.len() + carrier_mounts_len;
+                let reported_mounts = rows
+                    .iter()
+                    .filter_map(|row| row["Source"].as_str())
+                    .map(Path::new)
+                    .filter(|source| source.starts_with(&home))
+                    .collect::<BTreeSet<_>>();
+                let actual_mounts = mounted
+                    .iter()
+                    .filter(|source| source.starts_with(&home))
+                    .map(PathBuf::as_path)
+                    .collect::<BTreeSet<_>>();
+                // Omit an unverified survivor, not its reservation. Core quarantines the original.
+                if item.ready
+                    && ledger_matches
+                    && entry.stop_deadline.is_none()
+                    && volumes == entry.storage.targets.len()
+                    && actual_mounts.len() == expected_mounts
+                    && actual_mounts == reported_mounts
+                    && carrier_mounts_ok
+                {
+                    candidates.push(crate::receipt_store::LiveCreateCandidate {
+                        id: entry.id.clone(),
+                        original_request: entry.original_request.clone(),
+                        attempt: entry.attempt.clone(),
+                        storage: entry.storage.clone(),
+                    });
+                }
+            }
+            Ok((
+                live_mounts,
+                candidates,
+                !containers.is_empty() || !mounted.is_empty(),
+            ))
+        })
         .await
-        .map_err(|_| "Sandbox readiness mount owner unavailable")??;
+        .map_err(|_| ("Sandbox readiness mount owner unavailable", Vec::new()))??;
         let (live_mounts, candidates, has_containers_or_mounts) = computed;
         let confirmed_ids: Vec<String> = if candidates.is_empty() {
             Vec::new()
         } else {
-            run_serving_state(
-                coordinator,
-                state_rx,
-                receipt_writer.confirm_live_creates(candidates),
-            )
-            .await?
+            receipt_writer
+                .confirm_live_creates(candidates)
+                .await
+                .map_err(|reason| (reason, Vec::new()))?
         };
-        let mut coord_guard = coordinator.lock().await;
-        let bindings = coord_guard
+        Ok(ReadinessCheckOutput {
+            slot_count,
+            live_mounts,
+            confirmed_ids,
+            has_containers_or_mounts,
+        })
+    }
+
+    /// Commits a verified off-loop readiness snapshot purely in memory on the owner loop (O1).
+    pub(crate) fn commit_readiness_check(
+        &mut self,
+        output: ReadinessCheckOutput,
+    ) -> Result<(), &'static str> {
+        let bindings = self
             .incarnation_bindings()
             .ok_or("Sandbox readiness ledger unavailable")?;
-        let live_sandboxes: Vec<String> = confirmed_ids
+        let live_sandboxes: Vec<String> = output
+            .confirmed_ids
             .into_iter()
             .filter(|id| {
                 bindings
@@ -3403,24 +3417,73 @@ impl EpochCoordinator {
                     .any(|entry| entry.id == *id && entry.stop_deadline.is_none())
             })
             .collect();
-        if live_sandboxes.is_empty() && live_mounts.is_empty() && has_containers_or_mounts {
+        if live_sandboxes.is_empty()
+            && output.live_mounts.is_empty()
+            && output.has_containers_or_mounts
+        {
             return Err("Sandbox readiness cannot prove an empty Epoch");
         }
-        coord_guard.host_sequence = coord_guard
+        self.host_sequence = self
             .host_sequence
             .checked_add(1)
             .filter(|sequence| *sequence <= 9_007_199_254_740_991)
             .ok_or("Sandbox readiness sequence exhausted")?;
-        let host_sequence = coord_guard.host_sequence;
-        coord_guard
-            .inspection_state()
+        let host_sequence = self.host_sequence;
+        self.inspection_state()
             .ok_or("Sandbox readiness observation unavailable")?
             .record_readiness_inventory(crate::live_inspection::ReadinessInventory {
                 host_sequence,
-                slot_count,
+                slot_count: output.slot_count,
                 live_sandboxes,
-                live_mounts: live_mounts.into_iter().collect(),
+                live_mounts: output.live_mounts.into_iter().collect(),
             })
+    }
+
+    /// Pure non-blocking inspection returning `(object_id, incarnation_id)` for any live Sandbox
+    /// whose standing bridge or bootstrap monitor has exited unexpectedly (D11 T16 emitter).
+    pub(crate) fn poll_standing_health_losses(&self) -> Vec<(String, String)> {
+        let Some(bindings) = self.incarnation_bindings() else {
+            return Vec::new();
+        };
+        let mut losses = Vec::new();
+        for (incarnation_id, inc) in &bindings.admitted_slots {
+            if inc.stop_deadline.is_some() {
+                continue;
+            }
+            if let Some(row) = self.live_sandboxes.get(incarnation_id)
+                && (row.bridge.is_some() || row.bootstrap.is_some())
+                && !harness_bridge_is_live(row.bridge.as_ref(), row.bootstrap.as_ref())
+            {
+                losses.push((inc.object_id.clone(), incarnation_id.clone()));
+            }
+        }
+        losses
+    }
+
+    /// Reads ledger, daemon and kernel facts before allowing an H2 readiness publication.
+    /// Zero filesystem, Docker, carrier-mutex, or receipt I/O runs while holding `coordinator` (C7, A11).
+    // L4-DELETE: replaced by O1 non-blocking prepare/execute/commit readiness check on owner loop.
+    #[allow(dead_code)]
+    pub(crate) async fn capture_readiness_inventory_with_handles(
+        coordinator: &tokio::sync::Mutex<Self>,
+        state_rx: &mut tokio::sync::mpsc::UnboundedReceiver<HostStateRequest>,
+        receipt_writer: &crate::receipt_store::ReceiptWriterHandle,
+    ) -> Result<(), &'static str> {
+        let Some(input) = coordinator.lock().await.prepare_readiness_check()? else {
+            return Ok(());
+        };
+        let fut = Self::execute_readiness_check_off_loop(input, receipt_writer.clone());
+        tokio::pin!(fut);
+        let output = loop {
+            tokio::select! {
+                biased;
+                Some(req) = state_rx.recv() => {
+                    coordinator.lock().await.handle_state_request(req);
+                }
+                res = &mut fut => break res.map_err(|(reason, _)| reason)?,
+            }
+        };
+        coordinator.lock().await.commit_readiness_check(output)
     }
 
     /// Returns only the ended startup context for one optional later-effect link.
@@ -5528,6 +5591,7 @@ impl Drop for EpochCoordinator {
 }
 
 /// Full 6-tuple identity witness validated on every `apply_host_mutation` call (C7, Boundary #2, A12).
+// L4-DELETE: replaced by HostControl AttemptKey + PublicationProposal (D1, D4, D7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostIdentity {
     pub(crate) object_id: String,
@@ -5539,6 +5603,7 @@ pub(crate) struct HostIdentity {
 }
 
 /// Failure from `EpochCoordinator::apply_host_mutation` (C7, Boundary #2, A12).
+// L4-DELETE: replaced by HostControl PublicationRefusal + ControlEvent::InvalidateEpoch (D1, D7).
 pub(crate) enum HostApplyError {
     /// Identity witness or precondition did not match; NO state mutated, NO fence, NO ingress close.
     Mismatch(&'static str),
@@ -5547,6 +5612,7 @@ pub(crate) enum HostApplyError {
 }
 
 /// Closed set of Host state mutations applied exclusively through `EpochCoordinator::apply_host_mutation` (C7, Boundary #2).
+// L4-DELETE: replaced by HostControl PublicationProposal + AttemptReturns (D1, D2, D7).
 pub(crate) enum HostMutation {
     CreateRetireUnmaterialized {
         request: LifecycleEffectRequest,
@@ -5596,6 +5662,7 @@ pub(crate) enum HostMutation {
 }
 
 /// By-value outcome returned by `EpochCoordinator::apply_host_mutation` (C7, Boundary #2).
+// L4-DELETE: replaced by HostControl PublicationDecision + AttemptLoans (D1, D2, D7).
 pub(crate) enum HostApplyOutcome {
     Unit,
     StopPlan(Box<StopOriginalPlan>),
@@ -5610,6 +5677,7 @@ pub(crate) enum HostApplyOutcome {
 }
 
 /// Request from an off-loop executor to the sole `EpochCoordinator` owner (C7, Boundary #1).
+// L4-DELETE: replaced by HostControl AttemptGrant + publish/exited (D1, D2).
 pub(crate) enum HostStateRequest {
     PersistentVolumesHandle {
         ctx: ExecutionContext,
@@ -5690,6 +5758,7 @@ pub(crate) enum HostStateRequest {
 }
 
 /// Lock-free channel handle to the sole `EpochCoordinator` state writer (C7, Boundary #1).
+// L4-DELETE: replaced by HostControl pure owner + AttemptRuntime (D1, D2, D3).
 #[derive(Clone)]
 pub(crate) struct HostStateHandle {
     tx: tokio::sync::mpsc::UnboundedSender<HostStateRequest>,
@@ -7273,7 +7342,104 @@ impl EpochCoordinator {
         self.persistent_volumes.clone()
     }
 
+    /// Processes one legacy off-loop executor request on the owner loop while keeping
+    /// `HostControl` authoritative for Sandbox facts, provider material, and Epoch health (D1).
+    // L4-DELETE: deleted once L4 ports object_executors.rs off HostStateRequest.
+    pub(crate) fn handle_state_request_with_control(
+        &mut self,
+        req: HostStateRequest,
+        control: &mut crate::host_control::HostControl,
+        now: Instant,
+    ) {
+        match req {
+            HostStateRequest::ApplyMutation {
+                expected,
+                mutation,
+                reply,
+            } => {
+                // Capture authority metadata before forwarding into legacy apply_host_mutation.
+                let provider_copy = match &mutation {
+                    HostMutation::CommitStaticProviderEvidence { binding, material } => Some((
+                        expected.incarnation_id.clone(),
+                        binding.clone(),
+                        crate::staging::SecretBuf::from_string(material.to_owned_secret()),
+                    )),
+                    _ => None,
+                };
+                let is_create_bind = matches!(mutation, HostMutation::CreateBindReady { .. });
+                let is_stop_deleted = matches!(
+                    mutation,
+                    HostMutation::StopOriginalDeleted { .. } | HostMutation::StopReproveDeleted
+                );
+                let res = self.apply_host_mutation(&expected, mutation);
+                match &res {
+                    Ok(_) => {
+                        if is_create_bind
+                            && let Some(inc) = self
+                                .incarnation_bindings()
+                                .and_then(|b| b.admitted_slots.get(&expected.incarnation_id))
+                        {
+                            let row = self.live_sandboxes.get(&expected.incarnation_id);
+                            let facts = crate::host_control::SandboxFacts {
+                                incarnation_id: inc.id.clone(),
+                                sandbox_id: inc.object_id.clone(),
+                                sandbox_binding_ref: String::new(),
+                                sandbox_integration_binding_ref: String::new(),
+                                origin_physical_epoch: self.physical_epoch.clone(),
+                                native_id: inc.native_id.clone(),
+                                storage: crate::host_control::SandboxStorageTuple {
+                                    storage_ref: inc.storage.storage_ref.clone(),
+                                    attachment_generation: inc.storage.attachment_generation,
+                                    scope_digest: inc.storage.scope_digest.clone(),
+                                    layout_digest: inc.storage.layout_digest.clone(),
+                                },
+                                credential_view: row.and_then(|r| r.credential_view.clone()),
+                                bridge_open: row.is_some_and(|r| r.bridge.is_some()),
+                                static_provider_names: row
+                                    .map(|r| {
+                                        r.providers
+                                            .iter()
+                                            .map(|p| p.provider_name.clone())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                                standing_services: Vec::new(),
+                                cleanup_facts: None,
+                            };
+                            control.record_legacy_sandbox_facts(inc.id.clone(), facts);
+                        }
+                        if let Some((sbx_id, binding, secret)) = provider_copy {
+                            control.record_legacy_provider_material(sbx_id, binding, secret);
+                        }
+                        if is_stop_deleted {
+                            control.retire_legacy_sandbox_facts(&expected.incarnation_id);
+                        }
+                    }
+                    Err(HostApplyError::EpochFault(_)) => {
+                        if let Some((_, _, secret)) = provider_copy {
+                            secret.zero_now();
+                        }
+                        let _ = control.step(
+                            crate::host_control::ControlEvent::InvalidateEpoch {
+                                reason: "coordinator_epoch_fault".to_owned(),
+                            },
+                            now,
+                        );
+                    }
+                    Err(HostApplyError::Mismatch(_)) => {
+                        if let Some((_, _, secret)) = provider_copy {
+                            secret.zero_now();
+                        }
+                    }
+                }
+                let _ = reply.send(res);
+            }
+            other => self.handle_state_request(other),
+        }
+    }
+
     /// Processes one off-loop executor request synchronously in pure memory on the sole owner loop (C7, Boundary #1).
+    // L4-DELETE: replaced by HostControl::step / HostControl::publish on the owner loop (D1).
     pub(crate) fn handle_state_request(&mut self, req: HostStateRequest) {
         match req {
             HostStateRequest::PersistentVolumesHandle { ctx, reply } => {
@@ -7444,6 +7610,7 @@ impl EpochCoordinator {
     /// Validates the full 6-tuple `HostIdentity` `(object_id, incarnation_id, attachment_generation,
     /// exec_id, expected_native_id, expected_transfer_exec_id)` AND all row preconditions BEFORE
     /// changing any state, closing any ingress, or requesting any Epoch fence.
+    // L4-DELETE: replaced by HostControl::publish + HostControl::exited (D1, D7).
     pub(crate) fn apply_host_mutation(
         &mut self,
         expected: &HostIdentity,
@@ -7983,6 +8150,7 @@ impl EpochCoordinator {
     }
 
     /// Test-only adapter forwarding into `apply_host_mutation` for legacy witness fixtures (C7, A12).
+    // L4-DELETE: replaced by HostControl::publish (D7).
     #[cfg(test)]
     pub(crate) fn commit_create_ready(
         &mut self,
@@ -7998,6 +8166,7 @@ impl EpochCoordinator {
     }
 
     /// Test-only adapter forwarding into `apply_host_mutation` for legacy witness fixtures (C7, A12).
+    // L4-DELETE: replaced by HostControl::publish (D7).
     #[cfg(test)]
     pub(crate) fn commit_static_provider_evidence(
         &mut self,
@@ -8025,6 +8194,7 @@ impl EpochCoordinator {
     }
 
     /// Test-only adapter forwarding into `apply_host_mutation` for legacy witness fixtures (C7, A12).
+    // L4-DELETE: replaced by HostControl::exited (D2, D7).
     #[cfg(test)]
     pub(crate) fn commit_stop_original_pending(
         &mut self,
@@ -8131,6 +8301,7 @@ impl EpochCoordinator {
     }
 
     /// Test-only 5-arg wrapper delegating to `begin_create_plan_for_object`.
+    // L4-DELETE: replaced by HostControl AttemptGrant (D1, D2).
     #[cfg(test)]
     pub(crate) fn begin_create_plan(
         &mut self,
@@ -8144,6 +8315,7 @@ impl EpochCoordinator {
     }
 
     /// Pure in-memory reservation and snapshot for off-lock Sandbox Create (C7).
+    // L4-DELETE: replaced by HostControl AttemptGrant (D1, D2).
     pub(crate) fn begin_create_plan_for_object(
         &mut self,
         object_id: &str,
@@ -8198,6 +8370,7 @@ impl EpochCoordinator {
     }
 
     /// Pure in-memory plan for opening a Sandbox Worker Shim bridge off-lock (C7).
+    // L4-DELETE: replaced by HostControl AttemptGrant + adopt_standing (D1, D3).
     pub(crate) fn begin_bridge_open_plan(
         &mut self,
         id: &str,
@@ -8228,6 +8401,7 @@ impl EpochCoordinator {
     }
 
     /// Pure in-memory plan for closing a live Sandbox bridge off-lock (C7).
+    // L4-DELETE: replaced by HostControl AttemptLoans (D1, D2).
     pub(crate) fn begin_bridge_close_plan(
         &mut self,
         id: &str,
@@ -8252,6 +8426,7 @@ impl EpochCoordinator {
 
     /// Pure in-memory plan for one physical Stop iteration off-lock (C7).
     /// Claims `owner_exec_id` on BOTH admitted AND stopped rows so every commit checks the full 6-tuple (A12).
+    // L4-DELETE: replaced by HostControl AttemptGrant + AttemptLoans (D1, D2).
     pub(crate) fn begin_stop_plan(
         &mut self,
         id: &str,
@@ -8367,6 +8542,7 @@ impl EpochCoordinator {
     }
 
     /// Pure in-memory plan for off-lock `transfer.import` claiming `transfer_exec_id` (C7, A12).
+    // L4-DELETE: replaced by HostControl AttemptGrant + AttemptLoans (D1, D2).
     pub(crate) fn plan_transfer_import(
         &mut self,
         id: &str,
@@ -8397,6 +8573,7 @@ impl EpochCoordinator {
     }
 
     /// Pure in-memory plan for off-lock `transfer.export` (C7).
+    // L4-DELETE: replaced by HostControl AttemptGrant (D1, D2).
     pub(crate) fn plan_transfer_export(
         &self,
         id: &str,
@@ -8412,6 +8589,7 @@ impl EpochCoordinator {
     }
 
     /// Pure in-memory plan for off-lock `transfer.collect` (C7).
+    // L4-DELETE: replaced by HostControl AttemptGrant (D1, D2).
     pub(crate) fn plan_transfer_collect(
         &self,
         sandbox_name: &str,
