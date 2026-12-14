@@ -2195,12 +2195,13 @@ impl SharedReceiptStore {
                                         &committed_version_writer,
                                     );
                                 }
+                                let req_id_owned = req_id.to_owned();
                                 let owner_id = next_owner_id;
                                 next_owner_id = next_owner_id.saturating_add(1);
-                                live_owners.insert(req_id.to_owned(), owner_id);
+                                live_owners.insert(req_id_owned.clone(), owner_id);
                                 let mut permit = RecoveryPermit::new(key);
                                 permit.attach_owner(OwnerReleaseGuard::new(
-                                    req_id.to_owned(),
+                                    req_id_owned,
                                     owner_id,
                                     writer_tx_weak.clone(),
                                 ));
