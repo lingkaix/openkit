@@ -11035,12 +11035,17 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   }
 
   /** Attempts native checkpoint progress after prior submitted work. */
-  async checkpoint(database: string): Promise<ControlCheckpoint> {
-    const stagePermit = this.c1.mintLifecycleStagePermit(
-      'checkpoint',
-      database,
-      this.openings.get(database)?.openingGeneration
-    );
+  async checkpoint(
+    database: string,
+    callOptions?: CoreWriteCallOptions
+  ): Promise<ControlCheckpoint> {
+    const stagePermit =
+      callOptions?.stagePermit ??
+      this.c1.mintLifecycleStagePermit(
+        'checkpoint',
+        database,
+        this.openings.get(database)?.openingGeneration
+      );
     const reply = await this.request(
       { operation: 'checkpoint', database },
       undefined,
@@ -11050,14 +11055,24 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       undefined,
       undefined,
       undefined,
-      { stagePermit }
+      { ...callOptions, stagePermit }
     );
     return (reply as Extract<Success, { operation: 'checkpoint' }>).pressure;
   }
 
   /** Requests bounded native reclamation; false preserves the existing blocked result. */
-  async reclaim(database: string): Promise<boolean> {
-    const reply = await this.request({ operation: 'reclaim', database });
+  async reclaim(database: string, callOptions?: CoreWriteCallOptions): Promise<boolean> {
+    const reply = await this.request(
+      { operation: 'reclaim', database },
+      undefined,
+      undefined,
+      undefined,
+      [],
+      undefined,
+      undefined,
+      undefined,
+      callOptions
+    );
     return (reply as Extract<Success, { operation: 'reclaim' }>).complete;
   }
 
@@ -11276,7 +11291,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   async close(
     database: string,
     recovery?: ControlRecoveryNativeCall,
-    retiredWorkspacePath?: string
+    retiredWorkspacePath?: string,
+    callOptions?: CoreWriteCallOptions
   ): Promise<void> {
     this.assertFrozenCall({ operation: 'close', database }, recovery);
     const opening = this.openings.get(database);
@@ -11333,11 +11349,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           // Accepted ACK continuations can create an idle metadata reader before releasing their own.
           closeWorkspaceProductReadHandles(opening.path);
         }
-        const stagePermit = this.c1.mintLifecycleStagePermit(
-          'close',
-          database,
-          opening?.openingGeneration
-        );
+        const stagePermit =
+          callOptions?.stagePermit ??
+          this.c1.mintLifecycleStagePermit('close', database, opening?.openingGeneration);
         await this.request(
           { operation: 'close', database },
           undefined,
@@ -11347,7 +11361,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           undefined,
           undefined,
           undefined,
-          { stagePermit }
+          { ...callOptions, stagePermit }
         );
         if (this.openings.get(database) === opening) this.openings.delete(database);
         this.reconciler.releaseDatabase(database);
@@ -11570,9 +11584,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     if (failed()) throw new ControlStoreWorkerError('unavailable', 'not-committed');
     if (database === undefined && this.c1.hasRootBackupHold())
       throw new ControlStoreWorkerError('busy', 'not-committed');
-    const resumeCommunication = database === undefined ? this.holdCommunicationProducers() : null;
-    if (database === undefined && !resumeCommunication)
-      throw new ControlStoreWorkerError('busy', 'not-committed');
+    let resumeCommunication: (() => void) | null = null;
     const awaitWithinBudget = async <T>(work: Promise<T>): Promise<T> => {
       if (options?.signal?.aborted) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
@@ -11628,22 +11640,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         work.then(finishResolve, finishReject);
       });
     };
-    if (resumeCommunication && this.communicationProducers.size !== 0) {
-      try {
-        await awaitWithinBudget(Promise.allSettled(this.communicationProducers));
-      } catch (error) {
-        resumeCommunication();
-        throw error;
-      }
-      if (failed()) {
-        resumeCommunication();
-        throw new ControlStoreWorkerError('unavailable', 'not-committed');
-      }
-    }
-    if (database === undefined && this.serverWorkProducers.size !== 0) {
-      resumeCommunication?.();
-      throw new ControlStoreWorkerError('busy', 'not-committed');
-    }
     // Capture earlier conflicting tickets BEFORE registering this immutable ticket (A-P2, D2, D8).
     const dependencies: Promise<void>[] = [];
     for (const existing of this.backupTickets.values()) {
@@ -11703,6 +11699,21 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       if (failed()) throw new ControlStoreWorkerError('unavailable', 'not-committed');
       if (database === undefined && this.c1.hasRootBackupHold()) {
         throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+      if (database === undefined) {
+        resumeCommunication = this.holdCommunicationProducers();
+        if (!resumeCommunication) {
+          throw new ControlStoreWorkerError('busy', 'not-committed');
+        }
+        if (this.communicationProducers.size !== 0) {
+          await awaitWithinBudget(Promise.allSettled(this.communicationProducers));
+          if (failed()) {
+            throw new ControlStoreWorkerError('unavailable', 'not-committed');
+          }
+        }
+        if (this.serverWorkProducers.size !== 0) {
+          throw new ControlStoreWorkerError('busy', 'not-committed');
+        }
       }
 
       // Phase 2 ('draining'): now this ticket owns the hold and drains previously posted commands.
@@ -12224,6 +12235,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const decisionCell =
         callOptions?.frozenCommand?.decisionCell ??
         callOptions?.decisionCell ??
+        callOptions?.stagePermit?.decisionCell ??
         (stagePlan ? stagePlan.stages[0]!.cell : createCommandDecisionCell());
       const originalKey: CoreWriteOriginalKey =
         callOptions?.frozenCommand?.originalKey ??

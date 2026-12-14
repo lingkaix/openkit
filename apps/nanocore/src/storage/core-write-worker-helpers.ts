@@ -33,6 +33,10 @@ import {
   tryWorkerDecide,
 } from './core-write-decision-word.js';
 import type { OpeningGeneration, WorkerBarrierReply } from './core-write-lifecycle.js';
+import {
+  CORE_WRITE_PERMISSION_TABLE,
+  resolveCoreWriteMutationKey,
+} from './core-write-operation-table.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import {
   type CoreWriteClassifiedOutcome,
@@ -716,9 +720,19 @@ export function enforceHostTenureInTxHelper(
   ) => Value
 ): void {
   if (!request.v101) return;
+  const mutationKey = resolveCoreWriteMutationKey(request);
+  const permission = CORE_WRITE_PERMISSION_TABLE[mutationKey];
   const family = resolveHostAuthorityWriteFamily(request);
+  if (permission.permissionKind === 'no-host' && family === null) return;
   if (family === null) return;
-  const discipline = HOST_AUTHORITY_OPERATION_DISCIPLINE[family];
+  const discipline =
+    permission.permissionKind === 'live-host-action'
+      ? 'current-ready-and-connection'
+      : permission.permissionKind === 'original-connection-close'
+        ? 'original-connection-close'
+        : permission.permissionKind === 'worker-control'
+          ? 'worker-control'
+          : HOST_AUTHORITY_OPERATION_DISCIPLINE[family];
   const expected = request.v101.expectedTenure;
   if (discipline === 'current-ready-and-connection' && expected === null) {
     throw new HostTenureCheckRefusalError(

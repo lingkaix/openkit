@@ -639,7 +639,9 @@ export function createNanoHostSessionDispatch(
     if (tenure && barrier && !barrier.isOriginalConnectionCurrent(tenure)) {
       throw effectTransportError(409, 'NanoHost effect connection tenure was revoked.');
     }
-    if (!durableTargetSelected) requireCurrentReadiness(readiness);
+    if (!durableTargetSelected && !readiness.runtimeTarget.nativeStorage?.v2) {
+      requireCurrentReadiness(readiness);
+    }
   }
 
   function toExchangeReadiness(readiness: NanoHostPhysicalReadiness): NanoHostExchangeReadiness {

@@ -51,7 +51,7 @@ export const HOST_AUTHORITY_OPERATION_DISCIPLINE = Object.freeze({
   'core-journal.host-desired-objects.apply-sync': 'current-ready-and-connection',
   'core-journal.host-desired-objects.upsert': 'current-ready-and-connection',
   'core-journal.host-desired-objects.advance-want': 'original-record-or-allocation',
-  'core-journal.host-desired-objects.admit-sandbox-allocation': 'original-record-or-allocation',
+  'core-journal.host-desired-objects.admit-sandbox-allocation': 'current-ready-and-connection',
   'core-journal.host-desired-objects.withdraw-core-sandbox-allocation':
     'original-record-or-allocation',
   'core-journal.host-desired-objects.complete-handoff': 'original-record-or-allocation',

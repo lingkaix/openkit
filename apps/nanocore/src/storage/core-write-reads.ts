@@ -27,7 +27,9 @@ import type {
   StoredNanoHostDesiredObject,
 } from './nanohost-desired-objects-native.js';
 import type { NanoHostEpochPlacement } from './nanohost-epoch-invalidation.js';
+import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
 import type { NanoHostEpochInvalidation } from './nanohost-port.js';
+import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
 
 /** Closed reasons why an off-Main bounded snapshot read could not produce a verified value or proved absence (W6). */
 export type AsyncReadUnavailableKind =
@@ -83,6 +85,13 @@ export interface CoreWriteReadQueryMap {
   readonly 'nanohost.runtime-target': {
     readonly params: { readonly targetId?: string | undefined };
     readonly result: NanoHostRuntimeTargetRecord | null;
+  };
+  readonly 'nanohost.prepare-runtime-target-transition': {
+    readonly params: {
+      readonly input: ControlRuntimeTargetInput;
+      readonly occurrenceKey?: string | undefined;
+    };
+    readonly result: NanoHostRuntimeTargetTransition;
   };
   // 2. Transport tokens
   readonly 'nanohost.transport-token': {

@@ -670,6 +670,25 @@ function evaluateHostTenureByDiscipline(input: {
   if (input.discipline === 'current-ready-and-connection') {
     return evaluateCurrentReadyHostTenure(input.expected, input.current);
   }
+  if (input.discipline === 'original-connection-close') {
+    if (input.expected === null) {
+      return evaluateOriginalRecordHostTenure(input.expected, input.current);
+    }
+    const base = evaluateOriginalRecordHostTenure(input.expected, input.current);
+    if (!base.ok) return base;
+    if (
+      input.current &&
+      input.current.ready &&
+      input.current.connectionGeneration !== input.expected.connectionGeneration
+    ) {
+      return {
+        ok: false as const,
+        code: 'tenure_mismatch' as const,
+        reason: `Close session generation (${input.expected.connectionGeneration}) does not match current Ready generation (${input.current.connectionGeneration}).`,
+      };
+    }
+    return { ok: true as const };
+  }
   if (input.discipline === 'worker-control') {
     // Worker-control writes are authenticated by Worker lineage, admitted binding, tokenHash, lease, and sequence
     // inside the worker transaction; they never require a live Host connection binding (A-P3, D12).

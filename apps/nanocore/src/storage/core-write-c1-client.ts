@@ -40,6 +40,7 @@ import {
   createCommandDecisionCell,
   type DecisionCellRef,
   type MultiStageDecisionPlan,
+  readDecisionWord,
   tryMainRevoke,
   tryMainRevokeStagePlan,
 } from './core-write-decision-word.js';
@@ -90,7 +91,6 @@ import {
   remainingTimeMs,
 } from './core-write-time.js';
 import { serverStoragePath } from './db.js';
-import { prepareNanoHostRuntimeTargetTransition } from './nanohost-epoch-transition-prep.js';
 import { RuntimePolicyPublicationResultSchema } from './runtime-policy-publication.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
 import type { StorageResult } from './storage-owner.js';
@@ -229,12 +229,24 @@ export interface CoreWriteC1ClientHost<
     recovery?: unknown,
     callOptions?: unknown
   ): Promise<unknown>;
-  close(database: string): Promise<void>;
-  checkpoint(database: string): Promise<import('./control-store-config.js').ControlCheckpoint>;
-  reclaim(database: string): Promise<boolean>;
+  close(
+    database: string,
+    recovery?: unknown,
+    retiredWorkspacePath?: string,
+    callOptions?: unknown
+  ): Promise<void>;
+  checkpoint(
+    database: string,
+    callOptions?: unknown
+  ): Promise<import('./control-store-config.js').ControlCheckpoint>;
+  reclaim(database: string, callOptions?: unknown): Promise<boolean>;
   sealRecovery(database: string): Promise<string>;
   pauseForDataRootBackup(database?: string, options?: unknown): Promise<() => void>;
-  tryPauseForWorkspaceCapture(database: string): Promise<() => void> | null;
+  tryPauseForWorkspaceCapture(
+    database: string,
+    claim?: (hold: object) => void,
+    options?: unknown
+  ): Promise<() => void> | null;
   openServerOwner(
     root: string,
     descriptor: ServerOwnerDescriptor
@@ -759,6 +771,11 @@ export function bindCoreWriteC1ClientRuntime<
     }
   };
 
+  const openingRefBindings = new WeakMap<
+    CoreWriteOwnerRef,
+    { readonly hostIncarnation: string; readonly identity: string | undefined }
+  >();
+
   const getOpeningRef = (databaseKey: string): CoreWriteOwnerRef | null => {
     const opening = client.openings.get(databaseKey);
     if (!opening?.acknowledged) return null;
@@ -778,12 +795,17 @@ export function bindCoreWriteC1ClientRuntime<
       (opening.command.productOwner?.kind === 'workspace'
         ? opening.command.productOwner.workspaceId
         : 'core');
-    return Object.freeze({
+    const ref = Object.freeze({
       kind: ownerKind,
       ownerId,
       databaseKey,
       openingGeneration: opening.openingGeneration,
     });
+    openingRefBindings.set(ref, {
+      hostIncarnation: opening.host.incarnation,
+      identity: opening.identity,
+    });
+    return ref;
   };
 
   const registerConnectionCommand = (
@@ -869,6 +891,7 @@ export function bindCoreWriteC1ClientRuntime<
             { internalReattachOpen: true, stagePermit }
           );
           opening.identity = deps.readPhysicalDatabaseIdentity(opening.path).identity;
+          opening.openingGeneration = (opening.openingGeneration + 1) as OpeningGeneration;
           opening.openingRequestId = reply.id;
         }
         client.reconciler.markHostReattached(host.index, failedIncarnation);
@@ -946,11 +969,16 @@ export function bindCoreWriteC1ClientRuntime<
       return new ControlStoreWorkerError('precondition', 'not-committed');
     }
     const currentOwnerRef = getOpeningRef(frozen.databaseKey);
+    const originalBinding = openingRefBindings.get(frozen.owner);
     if (
       !currentOwnerRef ||
       currentOwnerRef.kind !== frozen.owner.kind ||
       currentOwnerRef.ownerId !== frozen.owner.ownerId ||
-      currentOwnerRef.openingGeneration !== frozen.owner.openingGeneration
+      currentOwnerRef.openingGeneration !== frozen.owner.openingGeneration ||
+      (originalBinding !== undefined &&
+        (originalBinding.hostIncarnation !== opening.host.incarnation ||
+          (originalBinding.identity !== undefined &&
+            originalBinding.identity !== opening.identity)))
     ) {
       if ('stages' in cell) tryMainRevokeStagePlan(cell);
       else tryMainRevoke(cell);
@@ -1113,12 +1141,19 @@ export function bindCoreWriteC1ClientRuntime<
       tryMainRevoke(barrier.decisionCell);
       return makeError('expired', 'Barrier deadline expired before submission.');
     }
+    if (readDecisionWord(barrier.decisionCell).state !== 'OPEN') {
+      return makeError('precondition', 'Barrier decision cell is not OPEN.');
+    }
     const detachAbort = attachNonSuppressibleAbortRevoke(signal, barrier.decisionCell);
     const entry: WorkerBarrierEntry = barrier;
     try {
       switch (entry.barrierKind) {
         case 'open': {
-          await client.open(entry.openInput);
+          await client.open(entry.openInput, undefined, {
+            signal,
+            deadline: entry.deadline,
+            decisionCell: entry.decisionCell,
+          });
           const opened = client.openings.get(entry.databaseKey);
           return {
             ok: true,
@@ -1130,10 +1165,14 @@ export function bindCoreWriteC1ClientRuntime<
           } as WorkerBarrierReply<Kind>;
         }
         case 'close': {
-          if (opening && opening.openingGeneration !== entry.openingGeneration) {
+          if (!opening || opening.openingGeneration !== entry.openingGeneration) {
             return makeError('generation-mismatch', 'Opening generation mismatch on close.');
           }
-          await client.close(entry.databaseKey);
+          await client.close(entry.databaseKey, undefined, undefined, {
+            signal,
+            deadline: entry.deadline,
+            decisionCell: entry.decisionCell,
+          });
           return {
             ok: true,
             barrierId: entry.barrierId,
@@ -1197,11 +1236,25 @@ export function bindCoreWriteC1ClientRuntime<
           if (!opening || opening.openingGeneration !== entry.openingGeneration) {
             return makeError('generation-mismatch', 'Opening generation mismatch on capture-cut.');
           }
-          const paused = client.tryPauseForWorkspaceCapture(entry.databaseKey);
+          const paused = client.tryPauseForWorkspaceCapture(entry.databaseKey, undefined, {
+            signal,
+            deadline: entry.deadline,
+          });
           if (!paused) {
             return makeError('busy', 'Workspace capture cut is busy.');
           }
           const releaseHold = await paused;
+          if (
+            signal?.aborted ||
+            !hasRemainingTime(entry.deadline, nowMonotonicMs()) ||
+            readDecisionWord(entry.decisionCell).state !== 'OPEN'
+          ) {
+            releaseHold();
+            return makeError(
+              signal?.aborted ? 'precondition' : 'expired',
+              'Capture cut deadline or decision cell expired before hold acquisition.'
+            );
+          }
           client.activeCaptureCuts.set(entry.databaseKey, {
             cutId: entry.cutId,
             captureGeneration: entry.captureGeneration,
@@ -1349,19 +1402,33 @@ export function bindCoreWriteC1ClientRuntime<
           } as WorkerBarrierReply<Kind>;
         }
         case 'checkpoint': {
-          const checkpoint = await client.checkpoint(entry.databaseKey);
+          if (!opening || opening.openingGeneration !== entry.openingGeneration) {
+            return makeError('generation-mismatch', 'Opening generation mismatch on checkpoint.');
+          }
+          const checkpoint = await client.checkpoint(entry.databaseKey, {
+            signal,
+            deadline: entry.deadline,
+            decisionCell: entry.decisionCell,
+          });
           return {
             ok: true,
             barrierId: entry.barrierId,
             barrierKind: 'checkpoint',
             databaseKey: entry.databaseKey,
-            openingGeneration: opening?.openingGeneration ?? entry.openingGeneration,
+            openingGeneration: opening.openingGeneration,
             barrierEpoch: entry.crossPortOrder.barrierEpoch,
             checkpoint,
           } as WorkerBarrierReply<Kind>;
         }
         case 'reclaim': {
-          const complete = await client.reclaim(entry.databaseKey);
+          if (!opening || opening.openingGeneration !== entry.openingGeneration) {
+            return makeError('generation-mismatch', 'Opening generation mismatch on reclaim.');
+          }
+          const complete = await client.reclaim(entry.databaseKey, {
+            signal,
+            deadline: entry.deadline,
+            decisionCell: entry.decisionCell,
+          });
           return {
             ok: true,
             barrierId: entry.barrierId,
@@ -1529,6 +1596,23 @@ export function bindCoreWriteC1ClientRuntime<
           scope: frozenTargetId,
           key: frozenCloseIdentity.originalOccurrenceKey,
         });
+        if (
+          frozenExpectedTenure &&
+          frozenExpectedTenure.connectionGeneration !== frozenCloseIdentity.closedGeneration
+        ) {
+          return buildCoreWriteFailureResult({
+            originalKey: frozenOriginalKey,
+            ack: null,
+            candidate: {
+              outcomeClass: 'refused',
+              provedNotCommitted: true,
+              productWritten: false,
+              auditWritten: false,
+              domainCode: 'tenure_mismatch',
+              message: `Close session generation (${frozenExpectedTenure.connectionGeneration}) does not match closedGeneration (${frozenCloseIdentity.closedGeneration}).`,
+            },
+          });
+        }
         if (frozenExpectedTenure) {
           publicationBarrier.revokeSessionSynchronously(
             {
@@ -1602,17 +1686,24 @@ export function bindCoreWriteC1ClientRuntime<
             authoritativeGeneration: frozenCloseIdentity.observedAuthorityGeneration,
             observedAt: new Date().toISOString(),
           };
-          const prepared = client.readAdmittedNanoHost(root, (sqlite) =>
-            prepareNanoHostRuntimeTargetTransition(
-              sqlite,
-              closeInput,
-              frozenCloseIdentity.originalOccurrenceKey
-            )
+          const preparedRead = await client.reader.readSnapshot(
+            {
+              commandClass: 'read',
+              databaseKey: nanoHostOpening.databaseKey,
+              expectedOpeningGeneration: nanoHostOpening.openingGeneration as OpeningGeneration,
+              queryName: 'nanohost.prepare-runtime-target-transition',
+              params: {
+                input: closeInput,
+                occurrenceKey: frozenCloseIdentity.originalOccurrenceKey,
+              },
+              deadline: frozenDeadline,
+            },
+            liveControl?.signal
           );
-          if (prepared.state !== 'ready') {
+          if (preparedRead.state !== 'value') {
             publicationBarrier.markPublicationLost(
               closeToken,
-              `close_prepare_unavailable:${prepared.reason}`
+              `close_prepare_unavailable:${preparedRead.state}`
             );
             return buildCoreWriteFailureResult({
               originalKey: frozenOriginalKey,
@@ -1623,10 +1714,11 @@ export function bindCoreWriteC1ClientRuntime<
                 productWritten: false,
                 auditWritten: false,
                 domainCode: 'owner_recovery_required',
-                message: `NanoHost target close preparation unavailable (${prepared.reason}).`,
+                message: `NanoHost target close preparation unavailable (${preparedRead.state}).`,
               },
             });
           }
+          const prepared = { state: 'ready' as const, value: preparedRead.value };
           const liveOpening = client.openings.get(nanoHostOpening.databaseKey);
           if (liveOpening?.host.reattachPromise) {
             const leftMs = Math.max(

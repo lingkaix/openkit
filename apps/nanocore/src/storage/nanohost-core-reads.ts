@@ -70,6 +70,7 @@ import {
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './nanohost-epoch-invalidation-native.js';
+import { prepareNanoHostRuntimeTargetTransition } from './nanohost-epoch-transition-prep.js';
 
 /** Verified physical opening descriptor bound to a bounded off-Main snapshot reader (W6). */
 export interface VerifiedReadOpening {
@@ -415,6 +416,19 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           }
           const target = getNanoHostRuntimeTarget({ sqlite }, targetId);
           return (target === null ? absent() : valueResult(target)) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'nanohost.prepare-runtime-target-transition': {
+          const params =
+            request.params as CoreWriteReadQueryMap['nanohost.prepare-runtime-target-transition']['params'];
+          const transition = prepareNanoHostRuntimeTargetTransition(
+            sqlite,
+            params.input,
+            params.occurrenceKey ?? ''
+          );
+          return valueResult(transition) as AsyncReadResult<
             CoreWriteReadQueryMap[QueryName]['result']
           >;
         }
