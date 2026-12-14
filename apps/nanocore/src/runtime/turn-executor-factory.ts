@@ -81,10 +81,6 @@ import {
 } from '../storage/core-journal-native.js';
 import type { NanoHostCaptureGateInput, StorageResult } from '../storage/core-write-ports.js';
 import {
-  readClassifiedWriteInputDigest,
-  resolveCoreWriteClientPort,
-} from '../storage/core-write-ports.js';
-import {
   bindWorkspaceSqlite,
   borrowAdmittedWorkspaceReadDb,
   borrowWorkspaceReadDb,
@@ -94,6 +90,7 @@ import {
   type WorkspaceDb,
 } from '../storage/db.js';
 import {
+  ControlStoreWorkerError,
   isControlWorkerCommitUnknown,
   readDurableOriginalCommitByKey,
 } from '../storage/lifecycle-commit-p03.js';
@@ -418,7 +415,6 @@ import {
   createAndReserveWorkerStorageAttachment,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
-  isProvedPreAllocationFailure,
   listWorkerStorageBindings,
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
@@ -6900,41 +6896,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               attachment
             );
       } catch (error) {
-        // S10 / R1 / R9 / RB26: Resolve commit state strictly via off-Main W8 original-key readback
-        // using the exact deciding semantic input digest (never spec-row guessing).
-        let readbackState: 'committed' | 'proved-not-committed' | 'still-unknown' = 'still-unknown';
-        if (submittedAllocationSpec) {
-          const coreWritePort = resolveCoreWriteClientPort(getControlStoreWorkerClient());
-          const coreDatabaseKey = `core:${this.coreDb.sqlite.name}`;
-          const originalKey = {
-            kind: 'host-desired-object' as const,
-            scope: target.targetId,
-            key: incarnationId,
-          };
-          const decidingDigest =
-            readClassifiedWriteInputDigest(error) ||
-            coreWritePort?.reconciler.lastSubmittedInputDigest?.(coreDatabaseKey, originalKey);
-          if (coreWritePort && decidingDigest) {
-            try {
-              const readback = await coreWritePort.reconciler.readbackByOriginalKey({
-                databaseKey: coreDatabaseKey,
-                originalKey,
-                inputDigest: decidingDigest,
-              });
-              if (readback.kind === 'committed') readbackState = 'committed';
-              else if (readback.kind === 'proved-not-committed')
-                readbackState = 'proved-not-committed';
-            } catch {
-              readbackState = 'still-unknown';
-            }
-          }
-          if (readbackState === 'still-unknown' && isProvedPreAllocationFailure(error)) {
-            readbackState = 'proved-not-committed';
-          }
-        } else {
-          readbackState = 'proved-not-committed';
-        }
-        if (readbackState !== 'proved-not-committed' && submittedAllocationSpec) {
+        // S3 / R6 / 15:28Z + 15:34Z SUP-ANSWER: Entry owns original-key readback before throwing.
+        // Turn acts ONLY on the final error classification; unknown withdraw stays visible.
+        const provedNotCommitted =
+          !submittedAllocationSpec ||
+          error instanceof WorkerStorageBindingError ||
+          (error instanceof ControlStoreWorkerError && error.commit === 'not-committed');
+        if (!provedNotCommitted && submittedAllocationSpec) {
           await publishCoreJournal(
             this.coreDb,
             {
@@ -6953,9 +6921,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 key: `withdraw-allocation:${submittedAllocationSpec.createRequestId}`,
               },
             }
-          ).catch(() => undefined);
+          );
         }
-        if (readbackState === 'proved-not-committed' || isProvedPreAllocationFailure(error)) {
+        if (provedNotCommitted) {
           this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
         }
         throw error;

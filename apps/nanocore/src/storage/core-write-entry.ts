@@ -132,7 +132,11 @@ import {
   nowMonotonicMs,
   remainingTimeMs,
 } from './core-write-time.js';
-import type { CoreWriteSqlOutcome } from './core-write-types.js';
+import type {
+  CoreWriteOperationDisposition,
+  CoreWriteOperationOutcome,
+  CoreWriteSqlOutcome,
+} from './core-write-types.js';
 import { serverStoragePath } from './db.js';
 import { resolveDataRootPath } from './fs-layout.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
@@ -469,6 +473,11 @@ export interface CoreWriteEntry<
     command: Extract<ControlWorkerCommand, { operation: 'write' }>,
     args?: CoreWriteEntryExecuteArgs<TRecovery>
   ): Promise<CoreWriteSqlOutcome>;
+  executeWithOutcome<Op extends ControlWorkerCommand['operation'], TResult>(
+    command: Extract<ControlWorkerCommand, { operation: Op }>,
+    extractResult: (reply: Extract<SuccessReply, { operation: Op }>) => TResult,
+    args?: CoreWriteEntryExecuteArgs<TRecovery>
+  ): Promise<CoreWriteOperationOutcome<TResult>>;
   executeClassified<Op extends ControlWorkerCommand['operation']>(
     command: CoreWriteOperationCommand<Op>,
     callOptions?: CoreWriteCallOptions
@@ -2176,11 +2185,6 @@ export function createCoreWriteEntry<
           entry.originalKey,
           entry.hostIncarnation
         );
-        reconciler.recordSubmittedInputDigest(
-          entry.command.database,
-          entry.originalKey,
-          entry.inputDigest
-        );
       }
     } catch {
       entry.posted = false;
@@ -2323,6 +2327,7 @@ export function createCoreWriteEntry<
       readonly internalReattachOpen?: boolean | undefined;
       readonly onInternalFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
       readonly captureInputDigest?: ((digest: string) => void) | undefined;
+      readonly captureOriginalKey?: ((originalKey: CoreWriteOriginalKey) => void) | undefined;
     }
   ): Promise<SuccessReply> => {
     let callOptions: CoreWriteCallOptions | undefined;
@@ -2697,6 +2702,7 @@ export function createCoreWriteEntry<
         payload: posted,
       });
       internalFlags?.captureInputDigest?.(inputDigest);
+      internalFlags?.captureOriginalKey?.(originalKey);
       trackFrozenPayloadRetention(originalKey, admittedRequest);
 
       const result = new Promise<SuccessReply>((resolvePromise, rejectPromise) => {
@@ -2973,16 +2979,77 @@ export function createCoreWriteEntry<
   };
   executeInternalRef = executeInternal;
 
+  const reconcileUnknownFailureBeforeThrow = async (
+    command: ControlWorkerCommand,
+    originalKey: CoreWriteOriginalKey | undefined,
+    inputDigest: string,
+    error: unknown
+  ): Promise<never> => {
+    if (
+      error instanceof ControlStoreWorkerError &&
+      error.commit === 'unknown' &&
+      originalKey !== undefined &&
+      inputDigest.length > 0 &&
+      'database' in command &&
+      command.operation !== 'open' &&
+      command.operation !== 'close' &&
+      !deps.isStoppingOrClosed()
+    ) {
+      try {
+        const evidence = await reconciler.readbackByOriginalKey({
+          databaseKey: command.database,
+          originalKey,
+          inputDigest,
+        });
+        if (evidence.kind === 'proved-not-committed') {
+          throw new ControlStoreWorkerError(
+            error.code,
+            'not-committed',
+            error.domain,
+            error.classified,
+            error.ack
+          );
+        }
+      } catch (readbackError) {
+        if (
+          readbackError instanceof ControlStoreWorkerError &&
+          readbackError.commit === 'not-committed'
+        ) {
+          throw readbackError;
+        }
+      }
+    }
+    throw error;
+  };
+
   const executeSqlWrite = async (
     command: Extract<ControlWorkerCommand, { operation: 'write' }>,
     args?: CoreWriteEntryExecuteArgs<TRecovery>
   ): Promise<CoreWriteSqlOutcome> => {
     let workerAck: CommandFinalAck | undefined;
-    const reply = await executeInternal(command, args, {
-      onInternalFinalAck: (ack) => {
-        workerAck = ack;
-      },
-    });
+    let capturedOriginalKey: CoreWriteOriginalKey | undefined;
+    let capturedInputDigest = '';
+    let reply: SuccessReply;
+    try {
+      reply = await executeInternal(command, args, {
+        onInternalFinalAck: (ack) => {
+          workerAck = ack;
+        },
+        captureOriginalKey: (key) => {
+          capturedOriginalKey = key;
+        },
+        captureInputDigest: (digest) => {
+          capturedInputDigest = digest;
+        },
+      });
+    } catch (error) {
+      return await reconcileUnknownFailureBeforeThrow(
+        command,
+        capturedOriginalKey,
+        capturedInputDigest,
+        error
+      );
+    }
     const writeReply = reply as Extract<SuccessReply, { operation: 'write' }>;
     if (workerAck?.exactReplay) {
       if (workerAck.replyNotRetained) {
@@ -3002,6 +3069,57 @@ export function createCoreWriteEntry<
       disposition: 'committed' as const,
       results: writeReply.results,
       replyNotRetained: false as const,
+    });
+  };
+
+  const executeWithOutcome = async <Op extends ControlWorkerCommand['operation'], TResult>(
+    command: Extract<ControlWorkerCommand, { operation: Op }>,
+    extractResult: (reply: Extract<SuccessReply, { operation: Op }>) => TResult,
+    args?: CoreWriteEntryExecuteArgs<TRecovery>
+  ): Promise<CoreWriteOperationOutcome<TResult>> => {
+    let workerAck: CommandFinalAck | undefined;
+    let capturedOriginalKey: CoreWriteOriginalKey | undefined;
+    let capturedInputDigest = '';
+    let reply: SuccessReply;
+    try {
+      reply = await executeInternal(command, args, {
+        onInternalFinalAck: (ack) => {
+          workerAck = ack;
+        },
+        captureOriginalKey: (key) => {
+          capturedOriginalKey = key;
+        },
+        captureInputDigest: (digest) => {
+          capturedInputDigest = digest;
+        },
+      });
+    } catch (error) {
+      return await reconcileUnknownFailureBeforeThrow(
+        command,
+        capturedOriginalKey,
+        capturedInputDigest,
+        error
+      );
+    }
+    if (!workerAck) {
+      throw new ControlStoreWorkerError('unavailable', 'unknown');
+    }
+    const productWritten = workerAck.productWritten === true;
+    const auditWritten = workerAck.auditWritten === true;
+    const replyNotRetained = workerAck.replyNotRetained === true;
+    const disposition: CoreWriteOperationDisposition = workerAck.exactReplay
+      ? 'exact-replay'
+      : !productWritten && auditWritten
+        ? 'audit-only-committed'
+        : !productWritten && !auditWritten
+          ? 'no-change'
+          : 'product-committed';
+    return Object.freeze({
+      disposition,
+      productWritten,
+      auditWritten,
+      replyNotRetained,
+      result: extractResult(reply as Extract<SuccessReply, { operation: Op }>),
     });
   };
 
@@ -3791,6 +3909,7 @@ export function createCoreWriteEntry<
     awaitSupervised,
     execute: (command, args) => executeInternal(command, args),
     executeSqlWrite,
+    executeWithOutcome,
     executeClassified,
     coreJournalClassified,
     selectHostIndex,

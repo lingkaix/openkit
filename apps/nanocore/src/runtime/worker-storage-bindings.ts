@@ -240,14 +240,6 @@ export interface SandboxVolumeAllocationInput {
   readonly maxActiveTurns: number;
 }
 
-/** Returns whether a reservation failure is proved pre-commit (never true for unknown Worker replies, A3). */
-export function isProvedPreAllocationFailure(error: unknown): boolean {
-  if (error instanceof LifecycleCommitUnknownError) return false;
-  if (error instanceof WorkerStorageBindingError) return true;
-  if (error instanceof ControlStoreWorkerError) return error.commit === 'not-committed';
-  return false;
-}
-
 /** Executes a coupled V1 + Sandbox(Allocating) post via P03 original-key readback (A3). */
 async function publishAllocationWithReadback(
   coreDb: CoreDb,
@@ -272,7 +264,7 @@ async function publishAllocationWithReadback(
       if (!file?.isFile() || file.nlink !== 1)
         return { kind: 'unknown', holdExit: 'allocation_file_not_pinned' };
       const { client, database } = await bindingWriter(coreDb);
-      const result = await client.coreJournal(database, {
+      const outcome = await client.coreJournal(database, {
         kind: 'read-original-allocation',
         ownerIdentity: `${file.dev}:${file.ino}`,
         key: {
@@ -285,6 +277,7 @@ async function publishAllocationWithReadback(
           expectedGeneration: key.expectedGeneration,
         },
       });
+      const result = outcome.result;
       const observed = result ? (JSON.parse(result) as ReturnType<typeof readOriginal>) : null;
       // An ambiguous reply alone cannot prove that the original writer drained.
       return observed?.kind === 'committed' || observed?.kind === 'unknown'

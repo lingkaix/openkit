@@ -253,3 +253,22 @@ export interface CoreWriteOpenCommand {
   readonly workspaceAgentBootstrap?: unknown;
   readonly unscopedFile?: UnscopedOpenFile;
 }
+
+/**
+ * Typed committed write disposition returned by typed Core write operations (`coreJournal`, `coreBootAudit`)
+ * (ruling 4, 15:31Z/15:34Z SUP-ANSWER). Failures throw `ControlStoreWorkerError` whose `commit` field is final.
+ */
+export type CoreWriteOperationDisposition =
+  | 'product-committed'
+  | 'audit-only-committed'
+  | 'no-change'
+  | 'exact-replay';
+
+/** Typed committed outcome returned by `coreJournal` and `coreBootAudit`. */
+export interface CoreWriteOperationOutcome<TResult = void> {
+  readonly disposition: CoreWriteOperationDisposition;
+  readonly productWritten: boolean;
+  readonly auditWritten: boolean;
+  readonly replyNotRetained: boolean;
+  readonly result: TResult;
+}
