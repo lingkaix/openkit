@@ -7199,8 +7199,9 @@ function isUnscopedOpenFileCurrent(path: string, binding: UnscopedOpenFile): boo
 }
 
 async function openDatabase(request: OpenRequest): Promise<void> {
+  const respondOpenEarly = makeEarlyResponder(request, request.v101, replyV101, reply);
   if (databases.has(request.database) || !openTargetIsSupported(request)) {
-    reply(failure(request.id, 'invalid-request'));
+    respondOpenEarly(failure(request.id, 'invalid-request'));
     return;
   }
   if (
@@ -7218,7 +7219,7 @@ async function openDatabase(request: OpenRequest): Promise<void> {
   const dataRoot = request.dataRoot === undefined ? undefined : realpathSync(request.dataRoot);
   const split = request.serverOwner;
   if (request.unscopedFile && !isUnscopedOpenFileCurrent(request.path, request.unscopedFile)) {
-    reply(failure(request.id, 'invalid-request'));
+    respondOpenEarly(failure(request.id, 'invalid-request'));
     return;
   }
   if (split?.owner === 'server-work') {
@@ -7287,7 +7288,7 @@ async function openDatabase(request: OpenRequest): Promise<void> {
       throw new ServerOwnerAdmissionError('recovery-required');
   }
   if (paths.has(path) || (existingIdentity !== null && identities.has(existingIdentity))) {
-    reply(failure(request.id, 'invalid-request'));
+    respondOpenEarly(failure(request.id, 'invalid-request'));
     return;
   }
   if (
@@ -7328,7 +7329,7 @@ async function openDatabase(request: OpenRequest): Promise<void> {
       } catch (error) {
         const code = failureCode(error, [request.id]);
         if (code !== `migration_unsupported_${migrationScope}`) throw error;
-        reply(failure(request.id, code, 'not-committed'));
+        respondOpenEarly(failure(request.id, code, 'not-committed'));
         return;
       }
     }
