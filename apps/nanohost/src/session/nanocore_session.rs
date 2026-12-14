@@ -4093,8 +4093,6 @@ impl OuterSessionState {
 
 #[cfg(test)]
 mod tests {
-    #[path = "u3_collect_port_tests.rs"]
-    mod u3_collect_port_tests;
     use std::sync::atomic::AtomicBool;
 
     use super::*;

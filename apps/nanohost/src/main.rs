@@ -16,26 +16,10 @@ mod workers;
 mod image_store_cli;
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+mod boundary_tests;
+#[cfg(test)]
 use contract::render_sandbox_policy;
-#[cfg(test)]
-#[allow(dead_code)] // Witness harness for W1..W8 (test-only).
-mod witness_harness;
-#[cfg(test)]
-mod recut_witness_tests;
-#[cfg(test)]
-mod filesystem_capacity_tests;
-#[cfg(test)]
-mod environment_provider_tests;
-#[cfg(test)]
-mod transfer_export_tests;
-#[cfg(test)]
-mod nanocore_tls_tests;
-#[cfg(test)]
-mod nanocore_connection_tests;
-#[cfg(test)]
-mod nanocore_tls_io_tests;
-#[cfg(test)]
-mod nanocore_fixture_contract_tests;
 
 use std::collections::BTreeMap;
 use std::fs::read_to_string;
@@ -2156,31 +2140,6 @@ async fn run_sessions_fixture(
 }
 
 #[cfg(test)]
-mod app_replacement_tests;
-#[cfg(test)]
-mod create_receipt_witness_tests;
-#[cfg(test)]
-mod credential_carrier_acceptance_tests;
-#[cfg(test)]
-mod openshell_provider_tests;
-#[cfg(test)]
-mod openshell_upgrade_tests;
-#[cfg(test)]
-mod release_recut_tests;
-#[cfg(test)]
-mod s5_h2_fixture_witness_tests;
-#[cfg(test)]
-mod session_test_peer;
-#[cfg(all(test, target_os = "linux"))]
-mod slow_pull_tests;
-
-#[cfg(test)]
-mod startup_tls_tests;
-
-#[cfg(test)]
-mod epoch_rebuild_tests;
-
-#[cfg(test)]
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use std::collections::BTreeMap;
@@ -2506,10 +2465,10 @@ mod tests {
         mut input: serde_json::Value,
         epoch: &str,
     ) -> (
-        crate::create_receipt_witness_tests::CorePeer,
+        crate::boundary_tests::create_receipt_witness_tests::CorePeer,
         tokio::sync::oneshot::Receiver<serde_json::Value>,
     ) {
-        use crate::create_receipt_witness_tests::{CorePeer, exchange, sandbox_object, status};
+        use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, exchange, sandbox_object, status};
         let q = stamp_fixture_create(&mut input);
         let object = sandbox_object(input, epoch);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -2644,7 +2603,7 @@ mod tests {
                             .unwrap_err();
                 if !clean {
                     assert!(peer.seen().iter().all(|s| {
-                        crate::create_receipt_witness_tests::status(s, INCARNATION)
+                        crate::boundary_tests::create_receipt_witness_tests::status(s, INCARNATION)
                             .is_none_or(|entry| entry["phase"] != "failed")
                     }), "{case}: uncertain Create cannot report definite failure");
                 }
@@ -2959,7 +2918,7 @@ mod tests {
                 let path = request.uri().path().to_string();
                 let mut body = request.into_body();
                 let trailing = ready_reported && path == "/api/nanohost/transport/objects/exchange";
-                let Some(bytes) = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                let Some(bytes) = crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
                     &mut connection,
                     &mut body,
                     trailing,
@@ -3172,7 +3131,7 @@ mod tests {
                 let (request, mut respond) = request.unwrap();
                 let path = request.uri().path().to_string();
                 let mut body = request.into_body();
-                let bytes = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                let bytes = crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
                     &mut connection,
                     &mut body,
                     false,
@@ -3299,7 +3258,7 @@ mod tests {
     /// The real Worker stream still moves; a second exchange may not overlap it.
     #[tokio::test]
     async fn run_sessions_worker_stream_progresses_during_unacknowledged_inventory() {
-        use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+        use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
         let root = b3_root("inventory-ack");
         let (release, gate) = tokio::sync::oneshot::channel();
         let mut gate = Some(gate);
@@ -3395,7 +3354,7 @@ mod tests {
             let first = log
                 .iter()
                 .position(|s| {
-                    crate::create_receipt_witness_tests::status(s, B3_REQUEST_ID)
+                    crate::boundary_tests::create_receipt_witness_tests::status(s, B3_REQUEST_ID)
                         .is_some_and(|e| e["phase"] == "failed")
                 })
                 .unwrap();
@@ -3405,7 +3364,7 @@ mod tests {
                     .all(|s| s.path == "/worker-control/heartbeat" && s.connection == 0)
             );
             assert_eq!(
-                crate::create_receipt_witness_tests::status(&log[first], B3_REQUEST_ID).unwrap()["attempt"],
+                crate::boundary_tests::create_receipt_witness_tests::status(&log[first], B3_REQUEST_ID).unwrap()["attempt"],
                 1
             );
             assert!(
@@ -3438,7 +3397,7 @@ mod tests {
     /// and two refusals must not cause a second attempt or lose status.
     #[tokio::test]
     async fn run_sessions_first_successor_inventory_preserves_image_after_close_and_503() {
-        use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+        use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
         let root = b3_root("successor-inventory");
         let (mut coordinator, _) =
             crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
@@ -4145,7 +4104,7 @@ mod tests {
             while let Some(Ok((request, mut respond))) = connection.accept().await {
                 let path = request.uri().path().to_string();
                 let mut body = request.into_body();
-                let Some(bytes) = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                let Some(bytes) = crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
                     &mut connection,
                     &mut body,
                     false,
@@ -4963,23 +4922,3 @@ mod tests {
         }
     }
 }
-
-
-#[cfg(test)]
-mod image_import_tests;
-
-#[cfg(test)]
-mod live_inspection_tests;
-
-#[cfg(test)]
-mod host_acceptance_a_tests;
-#[cfg(test)]
-mod host_acceptance_b_tests;
-#[cfg(test)]
-mod host_fix_delta_a_tests;
-#[cfg(test)]
-mod host_fix_delta_b_tests;
-#[cfg(test)]
-mod host_u3_cases_a_tests;
-#[cfg(test)]
-mod host_u3_cases_b_tests;

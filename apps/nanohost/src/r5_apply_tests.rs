@@ -1,5 +1,5 @@
 //! C7.2 / D4 / D7. Inject mismatches at the owner and observe the next operation.
-use super::super::EpochCoordinator;
+use crate::epoch_runtime::EpochCoordinator;
 use crate::SessionControlLoop;
 use crate::boundary_tests::create_receipt_witness_tests::{admit, collection_facts, desired, open_session};
 use crate::exec_core::Clock;

@@ -24,6 +24,8 @@ use crate::contract::{
     HostObjectAbsenceProof, HostSandboxObjectSpec, PERSISTENT_VOLUME_ROOT,
     StorageAttachmentRequest, hex_id, is_incarnation, is_physical_epoch,
 };
+#[cfg(test)]
+use crate::contract::receipt_binding;
 
 /// Mints an `ExactStopProof` inside `exec_core` ONLY from a verified `SettledReceiptEvidence::StopDeleted`
 /// matching the Sandbox spec and current physical Epoch (U3).

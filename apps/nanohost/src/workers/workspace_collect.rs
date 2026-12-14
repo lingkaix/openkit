@@ -43,7 +43,7 @@ use crate::contract::{
 use crate::durable_store::{
     CandidateBody, CollectCommand, StagedCandidate, WorkspaceCandidate, WorkspaceCollectDelivery,
     delivery_headers, is_base64url, is_identifier, is_lowercase_hex, is_request_id,
-    validate_collect_command, validate_collect_value,
+    store_directory, validate_collect_command, validate_collect_value,
 };
 
 
@@ -790,8 +790,6 @@ fn well_formed_git_version(text: &str) -> bool {
 fn is_regular_nonlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
-
-pub use crate::durable_store::store_directory;
 
 fn effect_failed(request_id: &str) -> WorkspaceCollectDelivery {
     json_delivery(

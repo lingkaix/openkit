@@ -5508,7 +5508,7 @@ mod tests {
 
     /// Delays manifest delivery inside the real acquisition allowance, before verification.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn session_registry(
+    pub async fn session_registry(
         delay: Duration,
         entered: tokio::sync::oneshot::Sender<()>,
     ) -> (String, impl Drop, impl Drop) {

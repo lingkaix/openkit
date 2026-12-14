@@ -17,8 +17,12 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Instant;
 
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::{Context, KeyValue};
@@ -31,6 +35,8 @@ use super::route_projection::OuterRouteProjection;
 use crate::contract::{
     MemberFailure, MemberFailureSubject, MemberObservation, MemberProofKind,
 };
+#[cfg(test)]
+use crate::contract::{RuntimeEffectKind, StorageAttachmentRequest};
 use crate::exec_core::{SystemClock, WriterAbsenceProof};
 #[cfg(test)]
 use super::docker_image::{IMAGE_METADATA_TIMEOUT, MID_EPOCH_IMPORT_TIMEOUT, is_canonical_local_digest, race_cancel_deadline, run_image_metadata_command};
@@ -4393,6 +4399,26 @@ fn wait_for_success(child: &mut Child) -> Result<(), &'static str> {
     Err("timeout")
 }
 
+#[cfg(test)]
+fn wait_for_child_success(child: &mut Child, deadline: Instant) -> bool {
+    while crate::exec_core::SystemClock::std_now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return status.success() && crate::exec_core::SystemClock::std_now() < deadline;
+            }
+            Ok(None) => crate::exec_core::sleep_blocking_step(
+                deadline
+                    .saturating_duration_since(crate::exec_core::SystemClock::std_now())
+                    .min(Duration::from_millis(25)),
+            ),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
 /// Shared async lock owner for `EpochCoordinator` held by the root runtime driver.
 #[derive(Clone)]
 pub struct SharedEpochCoordinator(Arc<tokio::sync::Mutex<EpochCoordinator>>);
@@ -4586,7 +4612,7 @@ mod tests {
             );
             return;
         }
-        use crate::create_receipt_witness_tests::{CorePeer, exchange, status};
+        use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, exchange, status};
         use opentelemetry::trace::TraceContextExt;
         use opentelemetry::{Context, global};
         use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};

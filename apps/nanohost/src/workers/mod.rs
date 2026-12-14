@@ -35,7 +35,7 @@ pub(crate) use sandbox_worker::{
 pub(crate) use workspace_collect::{
     CollectCandidateUploader, CollectChecksFetcher, H2CollectCandidateUploader,
     H2CollectChecksFetcher, TransferCollectWorkerDeps,
-    execute_collect_direct_with_ctx, pinned_git, run_transfer_collect_attempt, store_directory,
+    execute_collect_direct_with_ctx, pinned_git, run_transfer_collect_attempt,
     verify_host_git, verify_host_git_with_ctx,
 };
 

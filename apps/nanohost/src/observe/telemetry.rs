@@ -237,10 +237,6 @@ pub fn shutdown(provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>) {
 }
 
 #[cfg(test)]
-#[path = "u3_telemetry_port_tests.rs"]
-mod u3_telemetry_port_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;

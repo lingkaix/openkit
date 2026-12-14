@@ -353,7 +353,7 @@ async fn collect_reference(withdraw: bool) -> bool {
     let (host, tree) = EpochCoordinator::admitted_collection_fixture(&root.0).await;
     fs::create_dir_all(host.collection_scan_root()).unwrap();
     fs::write(tree.join("sample.txt"), b"sample").unwrap();
-    let git = crate::workers::store_directory(
+    let git = crate::durable_store::store_directory(
         host.collection_scan_root(),
         "storage-one",
         "storage-one-volume",

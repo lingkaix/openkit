@@ -803,8 +803,6 @@ pub fn clear_credential_slot(
 
 #[cfg(all(test, unix))]
 mod tests {
-    #[path = "u3_slot_port_tests.rs"]
-    mod u3_slot_port_tests;
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::fs::{self, OpenOptions};
