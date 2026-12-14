@@ -1310,12 +1310,32 @@ async fn run_sessions(
     };
     let (owner_bridge, owner_rx) = workers::OwnerControlBridge::channel();
     let vault = epoch_runtime::StandingResourceVault::new();
-    let sandbox_deps = workers::SandboxWorkerDeps::build(
-        &coordinator,
-        shared_receipts.clone(),
-        owner_bridge.clone(),
+    // U10 Ruling 7 / H10: root attaches the Epoch fence and selects ONLY the narrow bound ports
+    // for Sandbox workers — no `&EpochCoordinator` reference crosses into `workers`.
+    vault.attach_epoch_fence(&coordinator);
+    let sandbox_deps = workers::SandboxWorkerDeps {
+        physical_epoch: worker_env.physical_epoch.clone(),
+        client: worker_env.client.clone(),
+        persistent_volumes: worker_env.persistent_volumes.clone(),
+        docker_socket: worker_env.docker_socket.clone(),
+        run_root: worker_env.run_root.clone(),
+        mount_namespace: coordinator.mount_namespace(),
+        docker_ingress: coordinator.docker_ingress_handle(),
+        source_projection: coordinator.source_projection(),
+        route_projection: route_projection.clone(),
+        receipts: shared_receipts.clone(),
+        owner: owner_bridge.clone(),
         vault,
-    );
+        startup_context: worker_env.startup_context.clone(),
+        #[cfg(test)]
+        fixture_stop_cgroup_root: coordinator.fixture_stop_cgroup_root(),
+        #[cfg(test)]
+        fixture_storage_layout: coordinator.fixture_storage_layout(),
+        #[cfg(test)]
+        fixture_storage_failure: coordinator.fixture_storage_failure(),
+        #[cfg(test)]
+        has_s0_docker: coordinator.has_s0_docker(),
+    };
     let clock = Arc::new(SystemClock::new());
     let mut session_loop = SessionControlLoop::new(
         2,

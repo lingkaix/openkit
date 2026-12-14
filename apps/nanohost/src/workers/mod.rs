@@ -27,14 +27,14 @@ pub(crate) use image_acquisition::{
 pub(crate) use sandbox_worker::{ControlPublicationMsg, OwnerControlBridge, SandboxWorkerDeps};
 #[cfg(test)]
 pub(crate) use sandbox_worker::{
-    build_sandbox_worker_deps, parse_sandbox_environment, parse_storage_attachment,
-    stopped_writer_projection, storage_targets_allowed,
+    parse_sandbox_environment, parse_storage_attachment, stopped_writer_projection,
+    storage_targets_allowed,
 };
 
 pub(crate) use workspace_collect::TransferCollectWorkerDeps;
 
 #[cfg(test)]
-pub(crate) use fixtures::execute_collect;
+pub(crate) use fixtures::{build_sandbox_worker_deps, execute_collect};
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 pub(crate) use fixtures::session_registry;

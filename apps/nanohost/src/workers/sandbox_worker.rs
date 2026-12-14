@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::exec_core::{AttemptHandle, AttemptWorkResult};
 use crate::epoch_runtime::{
-    CredentialCarrier, DockerIngressHandle, EpochCoordinator, IncarnationCreate,
+    CredentialCarrier, DockerIngressHandle, IncarnationCreate,
     IncarnationCreateFailure, NanoHostOpenShellClient, OuterRouteProjection, SourceProjection,
     StandingResourceVault, StopContainers, StorageMount,
 };
@@ -309,7 +309,6 @@ impl SandboxWorkerDeps {
 }
 
 
-/// Builds `SandboxWorkerDeps` in `workers` from narrow `EpochCoordinator` ports (U10 Ruling 7).
 impl OwnerControlBridge {
     pub fn handle_message(
         control: &mut HostControl,
@@ -321,15 +320,6 @@ impl OwnerControlBridge {
 }
 
 impl SandboxWorkerDeps {
-    pub fn build(
-        coordinator: &EpochCoordinator,
-        receipts: SharedReceiptStore,
-        owner: OwnerControlBridge,
-        vault: StandingResourceVault,
-    ) -> Self {
-        build_sandbox_worker_deps(coordinator, receipts, owner, vault)
-    }
-
     pub fn start_effect_observation(
         operation: &'static str,
         startup_context: &SpanContext,
@@ -357,38 +347,6 @@ impl SandboxWorkerDeps {
         handle: AttemptHandle,
     ) -> AttemptWorkResult {
         run_sandbox_stop_attempt(self, grant, loans, handle).await
-    }
-}
-
-pub fn build_sandbox_worker_deps(
-    coordinator: &EpochCoordinator,
-    receipts: SharedReceiptStore,
-    owner: OwnerControlBridge,
-    vault: StandingResourceVault,
-) -> SandboxWorkerDeps {
-    vault.attach_epoch_fence(coordinator);
-    SandboxWorkerDeps {
-        physical_epoch: coordinator.physical_epoch().to_owned(),
-        client: coordinator.openshell_client_handle(),
-        persistent_volumes: coordinator.persistent_volumes_handle(),
-        docker_socket: coordinator.docker_socket_path().to_path_buf(),
-        run_root: coordinator.run_root().to_path_buf(),
-        mount_namespace: coordinator.mount_namespace(),
-        docker_ingress: coordinator.docker_ingress_handle(),
-        source_projection: coordinator.source_projection(),
-        route_projection: coordinator.outer_route_projection(),
-        receipts,
-        owner,
-        vault,
-        startup_context: coordinator.startup_context().clone(),
-        #[cfg(test)]
-        fixture_stop_cgroup_root: coordinator.fixture_stop_cgroup_root(),
-        #[cfg(test)]
-        fixture_storage_layout: coordinator.fixture_storage_layout(),
-        #[cfg(test)]
-        fixture_storage_failure: coordinator.fixture_storage_failure(),
-        #[cfg(test)]
-        has_s0_docker: coordinator.has_s0_docker(),
     }
 }
 
