@@ -371,6 +371,14 @@ export interface CoreWriteClientPort {
     readonly inputDigest: string;
   }>;
 
+  /** Key-only outbox reconcile trigger; Core verifies pending outbox + Native evidence in-tx with zero receipts. */
+  pumpNativeHandoffOutbox(input: {
+    readonly databaseKey: string;
+    readonly targetId: string;
+    readonly objectId: string;
+    readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
+  }): Promise<string | null>;
+
   readonly reader: BoundedSnapshotReader;
   readonly reconciler: CoreWriteLostAckReconciler;
   readonly hostPlacement: CoreHostPlacementRule;

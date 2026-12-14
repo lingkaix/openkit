@@ -4027,10 +4027,10 @@ export function readbackHostDesiredSyncByOriginalKey(
 
 /**
  * Reconciles one pending `host_native_handoff_outbox` entry strictly from durable Core + Native facts
- * (SUP-W1-OUTBOX-SEAL-1214, R5, R6, RB18, RB19).
- * The caller supplies ONLY `(targetId, objectId, handoffKind, observedAt)` — never an originalKey,
- * resultDigest, or completion boolean. If neither matching committed Native evidence nor a valid
- * Core idle-delete obligation settlement holds, the outbox entry stays `'pending'` and returns `null`.
+ * (SUP-W1-OUTBOX-SEAL-1214, SUP-W1-PUMP-NO-RECEIPT-1214, R5, R6, RB18, RB19).
+ * The caller supplies ONLY `(targetId, objectId, handoffKind)` — never an originalKey, observedAt,
+ * resultDigest, or completion boolean. If the row is absent, already completed, or lacks matching
+ * committed Native evidence / Core idle-delete obligation settlement, returns `null` with ZERO writes.
  */
 export function reconcileNativeHandoffOutboxInTx(
   sqlite: Database.Database,
@@ -4038,7 +4038,6 @@ export function reconcileNativeHandoffOutboxInTx(
     readonly targetId: string;
     readonly objectId: string;
     readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
-    readonly observedAt: string;
   },
   obligationHooks?: HostDesiredSyncObligationHooks
 ): {
@@ -4067,67 +4066,14 @@ export function reconcileNativeHandoffOutboxInTx(
       const pending = isPlainRecord(baseMeta.pendingNativeHandoff)
         ? baseMeta.pendingNativeHandoff
         : null;
-      const completed = isPlainRecord(baseMeta.completedNativeHandoff)
-        ? baseMeta.completedNativeHandoff
-        : null;
       const outboxRow = readHostNativeHandoffOutboxRow(
         sqlite,
         input.targetId,
         input.objectId,
         input.handoffKind
       );
-      if (!pending) {
-        if (completed && completed.handoffKind === input.handoffKind) {
-          const activeForReplay = orm
-            .select()
-            .from(hostDesiredObjects)
-            .where(
-              and(
-                eq(hostDesiredObjects.targetId, input.targetId),
-                isNull(hostDesiredObjects.forgottenAt)
-              )
-            )
-            .all();
-          const currentRev =
-            orm
-              .select({ revision: hostDesiredRevisions.revision })
-              .from(hostDesiredRevisions)
-              .where(eq(hostDesiredRevisions.targetId, input.targetId))
-              .get()?.revision ?? 0;
-          for (const row of activeForReplay) {
-            if (normalizeContactLevel(row.everContacted) === 0) {
-              const emitDecision = runDesiredObjectDecision(
-                loadDesiredObjectDecisionState({
-                  targetId: input.targetId,
-                  objectId: row.objectId,
-                  kind: row.kind,
-                  currentRevision: currentRev,
-                  existing: row,
-                  obligationHooks,
-                }),
-                {
-                  kind: 'sync-emit',
-                  syncEpoch: row.originEpochId ?? input.targetId,
-                  syncSeq: 0,
-                  observedAt: input.observedAt,
-                }
-              );
-              persistDesiredObjectRowUpdate(orm, emitDecision, input.targetId, row.objectId, {
-                everContacted: emitDecision.nextObject?.contactLevel ?? 1,
-                updatedAt: input.observedAt,
-              });
-            }
-          }
-          const projected = readNanoHostDesiredSet(sqlite, input.targetId);
-          return {
-            revision: projected.revision,
-            record: decodeStoredRow(existing),
-            objects: [...projected.objects],
-          };
-        }
-        return null;
-      }
       if (
+        !pending ||
         pending.handoffKind !== input.handoffKind ||
         !outboxRow ||
         outboxRow.state !== 'pending'
@@ -4206,9 +4152,10 @@ export function reconcileNativeHandoffOutboxInTx(
         }
       }
 
+      const completedAt = new Date().toISOString();
       orm
         .update(hostNativeHandoffOutbox)
-        .set({ state: 'completed', completedAt: input.observedAt })
+        .set({ state: 'completed', completedAt })
         .where(eq(hostNativeHandoffOutbox.handoffId, outboxRow.handoffId))
         .run();
       const nextMeta: Record<string, unknown> = { ...baseMeta };
@@ -4217,9 +4164,9 @@ export function reconcileNativeHandoffOutboxInTx(
         handoffKind: input.handoffKind,
         originalKey,
         resultDigest,
-        completedAt: input.observedAt,
+        completedAt,
       };
-      const revRow = ensureRevisionRow(orm, input.targetId, input.observedAt);
+      const revRow = ensureRevisionRow(orm, input.targetId, completedAt);
       let hasOpenObligation = false;
       if (existing.kind === 'image') {
         hasOpenObligation =
@@ -4268,14 +4215,14 @@ export function reconcileNativeHandoffOutboxInTx(
           originalKey: {
             kind: 'host-desired-object',
             scope: input.targetId,
-            key: `complete-handoff:${input.objectId}:${input.handoffKind}`,
+            key: outboxRow.handoffId,
           },
           inputDigest: existing.specDigest,
           handoffKind: input.handoffKind,
           handoffOriginalKey: originalKey,
           resultDigest,
           receiverDecision: 'committed',
-          observedAt: input.observedAt,
+          observedAt: completedAt,
         }
       );
       const shouldForget =
@@ -4286,7 +4233,7 @@ export function reconcileNativeHandoffOutboxInTx(
       if (shouldForget) {
         orm
           .update(hostDesiredRevisions)
-          .set({ revision: nextRevision, updatedAt: input.observedAt })
+          .set({ revision: nextRevision, updatedAt: completedAt })
           .where(eq(hostDesiredRevisions.targetId, input.targetId))
           .run();
       }
@@ -4294,8 +4241,8 @@ export function reconcileNativeHandoffOutboxInTx(
         want: shouldForget ? 'forget' : existing.want,
         desiredRevision: shouldForget ? nextRevision : existing.desiredRevision,
         settlementMetaJson: canonicalJsonText(nextMeta),
-        settledAt: existing.settledAt ?? input.observedAt,
-        updatedAt: input.observedAt,
+        settledAt: existing.settledAt ?? completedAt,
+        updatedAt: completedAt,
       });
       const activeAfterHandoff = orm
         .select()
@@ -4322,12 +4269,12 @@ export function reconcileNativeHandoffOutboxInTx(
               kind: 'sync-emit',
               syncEpoch: row.originEpochId ?? input.targetId,
               syncSeq: 0,
-              observedAt: input.observedAt,
+              observedAt: completedAt,
             }
           );
           persistDesiredObjectRowUpdate(orm, emitDecision, input.targetId, row.objectId, {
             everContacted: emitDecision.nextObject?.contactLevel ?? 1,
-            updatedAt: input.observedAt,
+            updatedAt: completedAt,
           });
         }
       }

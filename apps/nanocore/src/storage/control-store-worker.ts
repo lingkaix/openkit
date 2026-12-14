@@ -6054,6 +6054,10 @@ function flush(owner: OwnedDatabase): void {
       request.operation === 'core-journal' &&
       request.input.kind === 'host-desired-objects' &&
       request.input.mutation.kind === 'advance-want';
+    const isPumpOutbox =
+      !isRefusalAudit &&
+      request.operation === 'core-journal' &&
+      request.input.kind === '__internal-pump-native-handoff-outbox';
 
     let receiptInsertedInTx = false;
     let coreWriteCommittedInTx = false;
@@ -6064,7 +6068,9 @@ function flush(owner: OwnedDatabase): void {
         stage: sqlStage,
         originalKey: v101.originalKey,
         isVerifiedNoWrite:
-          isApplySync || isAdvanceWant ? createVerifiedNoWritePredicate(replayState) : undefined,
+          isApplySync || isAdvanceWant || isPumpOutbox
+            ? createVerifiedNoWritePredicate(replayState)
+            : undefined,
         onCutpoint: makeDecisionCutpointHook(v101, request, stageCell),
       },
       (sqlite) => {
@@ -6074,15 +6080,16 @@ function flush(owner: OwnedDatabase): void {
           return refusal!;
         }
         enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead);
-        const receiptOwnerKind: CoreWriteReceiptOwnerKind | null = isRefusalAudit
-          ? null
-          : owner.serverOwner === 'nanohost'
-            ? 'nanohost-native-original-owner'
-            : owner.scopeDb?.scope === 'core'
-              ? 'core-idempotency-requests'
-              : owner.scopeDb?.scope === 'workspace'
-                ? 'workspace-idempotency-requests'
-                : null;
+        const receiptOwnerKind: CoreWriteReceiptOwnerKind | null =
+          isRefusalAudit || isPumpOutbox
+            ? null
+            : owner.serverOwner === 'nanohost'
+              ? 'nanohost-native-original-owner'
+              : owner.scopeDb?.scope === 'core'
+                ? 'core-idempotency-requests'
+                : owner.scopeDb?.scope === 'workspace'
+                  ? 'workspace-idempotency-requests'
+                  : null;
         if (
           receiptOwnerKind !== null &&
           !(isApplySync || isAdvanceWant) &&
@@ -6130,13 +6137,22 @@ function flush(owner: OwnedDatabase): void {
           }
         }
         const changesBefore =
-          receiptOwnerKind !== null && (isApplySync || isAdvanceWant)
+          (receiptOwnerKind !== null && (isApplySync || isAdvanceWant)) || isPumpOutbox
             ? (drizzle(sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ??
               0)
             : 0;
         const result = applyRequest(request.operation, owner, sqlite, request);
         if (!isControlWorkerReply(result)) throw new Error('Invalid database writer result.');
         structuredClone(result);
+        if (isPumpOutbox && result.status === 'ok') {
+          const changesAfter =
+            drizzle(sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ?? 0;
+          if (changesAfter > changesBefore) {
+            coreWriteCommittedInTx = true;
+          } else {
+            verifiedNoWriteInTx = true;
+          }
+        }
         if (receiptOwnerKind !== null && result.status === 'ok') {
           const changesAfter =
             isApplySync || isAdvanceWant
