@@ -828,7 +828,7 @@ fn verify_create_input_matches_spec(
 
 /// Single H-P2 helper verifying settled Stop receipt storage/generation/epoch match before
 /// constructing `HostObjectAbsenceProof::ExactStop`.
-fn exact_stop_proof_from_settled(
+pub(crate) fn exact_stop_proof_from_settled(
     spec: &HostSandboxObjectSpec,
     observing_physical_epoch: &str,
     storage_ref: &str,

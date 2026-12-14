@@ -720,32 +720,130 @@ impl SessionControlLoop {
         }
     }
 
+    /// Checks whether a Sandbox Stop grant already has a durable `StopDeleted` receipt in
+    /// `SharedReceiptStore`'s in-memory index (zero I/O, zero worker, zero aggregate slot).
+    fn settled_stop_from_index(
+        &self,
+        spec: &object_contract::HostSandboxObjectSpec,
+    ) -> Option<(String, String, u64)> {
+        if spec.origin_physical_epoch != self.sandbox_deps.physical_epoch {
+            return None;
+        }
+        let stop_key = guarded_mutation::ReceiptKey::Stop {
+            delete_request_id: spec.delete_request_id.clone(),
+            sandbox_id: spec.sandbox_id.clone(),
+            incarnation_id: spec.incarnation_id.clone(),
+        };
+        match guarded_mutation::GuardedMutation::readback(&self.shared_receipts, &stop_key) {
+            Ok(guarded_mutation::ReadbackEvidence::Settled(
+                guarded_mutation::SettledReceiptEvidence::StopDeleted {
+                    storage_ref,
+                    scope_digest,
+                    attachment_generation,
+                    outcome_digest,
+                },
+            )) if !outcome_digest.is_empty() => {
+                Some((storage_ref, scope_digest, attachment_generation))
+            }
+            _ => None,
+        }
+    }
+
+    /// Completes an already-settled Stop replay synchronously from the in-memory index without
+    /// spawning an attempt worker or holding `exec:aggregate` capacity (R10 / B10).
+    fn complete_settled_stop_replay(
+        &mut self,
+        grant: host_control::AttemptGrant,
+        mut loans: host_control::AttemptLoans,
+        spec: &object_contract::HostSandboxObjectSpec,
+        storage_ref: &str,
+        scope_digest: &str,
+        attachment_generation: u64,
+        emit_notice: bool,
+        queue: &mut std::collections::VecDeque<ControlAction>,
+    ) {
+        let (outcome, residue, proof) = match sandbox_worker::exact_stop_proof_from_settled(
+            spec,
+            &self.sandbox_deps.physical_epoch,
+            storage_ref,
+            scope_digest,
+            attachment_generation,
+        ) {
+            Ok(proof) => (
+                host_kernel::ExecutorOutcome::Absent {
+                    proof: proof.clone(),
+                },
+                host_control::AttemptResidue::None,
+                Some(host_control::AttemptProof::PhysicalAbsence(proof)),
+            ),
+            Err(reason) => (
+                host_kernel::ExecutorOutcome::Unknown {
+                    what: reason.to_owned(),
+                    inspection: "epoch_replacement_required".to_owned(),
+                    detail: None,
+                },
+                host_control::AttemptResidue::Unknown,
+                None,
+            ),
+        };
+        let returns = AttemptReturns {
+            sandbox_id: loans.sandbox_id.take(),
+            carrier: loans.carrier.take(),
+            bridge: loans.bridge.take(),
+            late_native_id: None,
+            cleanup_facts: None,
+        };
+        let more = self.control.exited(
+            grant.key.clone(),
+            outcome.clone(),
+            returns,
+            residue,
+            proof.clone(),
+            self.clock.now(),
+        );
+        queue.extend(more);
+        if emit_notice {
+            self.attempt_runtime.emit_completed_replay_notice(
+                grant.key,
+                outcome,
+                AttemptReturns::default(),
+                residue,
+                proof,
+            );
+        }
+    }
+
     fn enqueue_settled_stop_replays(&mut self, queue: &mut std::collections::VecDeque<ControlAction>) {
-        for (object_id, spec) in self.control.queued_sandbox_stops() {
-            if let (Some(delete_request_id), Some(sandbox_id), Some(incarnation_id)) = (
-                spec.get("deleteRequestId")
-                    .and_then(serde_json::Value::as_str),
-                spec.get("sandboxId").and_then(serde_json::Value::as_str),
-                spec.get("incarnationId")
-                    .and_then(serde_json::Value::as_str),
-            ) {
-                let key = guarded_mutation::ReceiptKey::Stop {
-                    delete_request_id: delete_request_id.to_owned(),
-                    sandbox_id: sandbox_id.to_owned(),
-                    incarnation_id: incarnation_id.to_owned(),
-                };
-                if matches!(
-                    guarded_mutation::GuardedMutation::readback(&self.shared_receipts, &key),
-                    Ok(guarded_mutation::ReadbackEvidence::Settled(
-                        guarded_mutation::SettledReceiptEvidence::StopDeleted { .. }
-                    ))
-                ) {
-                    let admitted = self
-                        .control
-                        .admit_settled_stop_replay(&object_id, self.clock.now());
-                    if !admitted.is_empty() {
-                        queue.extend(admitted);
+        for (object_id, spec_val) in self.control.queued_sandbox_stops() {
+            let Ok(spec) = object_contract::parse_sandbox_spec(&spec_val) else {
+                continue;
+            };
+            let Some((storage_ref, scope_digest, attachment_generation)) =
+                self.settled_stop_from_index(&spec)
+            else {
+                continue;
+            };
+            let admitted = self
+                .control
+                .admit_settled_stop_replay(&object_id, self.clock.now());
+            for action in admitted {
+                match action {
+                    ControlAction::SpawnAttempt { grant, loans }
+                        if grant.kind == HostObjectKind::Sandbox
+                            && grant.op == AttemptOp::StopObject =>
+                    {
+                        self.complete_settled_stop_replay(
+                            grant,
+                            loans,
+                            &spec,
+                            &storage_ref,
+                            &scope_digest,
+                            attachment_generation,
+                            false,
+                            queue,
+                        );
                     }
+                    other => queue.push_back(other),
                 }
             }
         }
@@ -771,6 +869,25 @@ impl SessionControlLoop {
                     let startup_context = self.worker_env.startup_context.clone();
                     let outcome = match kind {
                         HostObjectKind::Sandbox => {
+                            // R10 / B10: settled Stop replays answer directly from the in-memory
+                            // receipt index without spawning a worker or consuming exec:aggregate.
+                            if op == AttemptOp::StopObject
+                                && let Ok(spec) = object_contract::parse_sandbox_spec(&grant.spec)
+                                && let Some((storage_ref, scope_digest, attachment_generation)) =
+                                    self.settled_stop_from_index(&spec)
+                            {
+                                self.complete_settled_stop_replay(
+                                    grant,
+                                    loans,
+                                    &spec,
+                                    &storage_ref,
+                                    &scope_digest,
+                                    attachment_generation,
+                                    true,
+                                    &mut queue,
+                                );
+                                continue;
+                            }
                             let deps = self.sandbox_deps.clone();
                             self.attempt_runtime.spawn(
                                 grant,
@@ -1316,8 +1433,21 @@ async fn run_sessions(
     let worker_env = coordinator.worker_env();
     #[cfg(test)]
     let reconnect_gate = receipt_store.reconnect_gate.clone();
-    // H-P6: in-memory receipt index + single dedicated writer thread shared by workers, readiness, and ACK.
-    let shared_receipts = receipt_store::SharedReceiptStore::new(receipt_store);
+    // H-P6 / R10 (B11): in-memory receipt index + single dedicated writer thread; refuse start
+    // if the initial receipt directory index scan fails.
+    let shared_receipts = match receipt_store::SharedReceiptStore::try_new(receipt_store) {
+        Ok(store) => store,
+        Err(_) => {
+            coordinator.invalidate_startup();
+            return Err(OuterSessionFailure::terminal(
+                OuterSessionStage::Readiness,
+                OuterSessionOperation::None,
+                None,
+                "receipt store index scan unavailable",
+            )
+            .into());
+        }
+    };
     let (owner_bridge, owner_rx) = sandbox_worker::OwnerControlBridge::channel();
     let sandbox_deps =
         coordinator.sandbox_worker_deps(shared_receipts.clone(), owner_bridge.clone());
@@ -1336,10 +1466,6 @@ async fn run_sessions(
     let mut reconnect_after = None;
     let mut initial_startup_deadline = Some(initial_startup_deadline);
     loop {
-        let presentation = nanocore_session::select_and_present_credential(
-            &session_inputs.slot_paths,
-            &selection_context,
-        );
         let terminal_connect = |reason| {
             OuterSessionFailure::terminal(
                 OuterSessionStage::Connect,
@@ -1348,6 +1474,42 @@ async fn run_sessions(
                 reason,
             )
             .with_reconnect_after(reconnect_after)
+        };
+        // R10 / B7: select credential slot off the resident driver thread so reconnect never
+        // performs synchronous file reads on the driver thread.
+        let slot_paths = session_inputs.slot_paths.clone();
+        let sel_ctx = selection_context.clone();
+        let cred_rx = attempt_runtime::spawn_epoch_blocking("select-credential", move || {
+            nanocore_session::select_and_present_credential(&slot_paths, &sel_ctx)
+        });
+        let presentation = match session_loop
+            .drive_while(&member_failure, None, None, cred_rx)
+            .await
+        {
+            Ok((Ok(pres), _)) => pres,
+            Ok((Err(_), _)) => nanocore_session::CredentialPresentationOutcome::NonReady,
+            Err(DriveInterrupt::MemberFailed) => {
+                let fault = coordinator.lock().await.wait().await;
+                let _ = session_loop.control.step(
+                    ControlEvent::InvalidateEpoch {
+                        reason: "nanohost epoch member failed".to_owned(),
+                    },
+                    session_loop.clock.now(),
+                );
+                return Err(attach_member_failure(
+                    terminal_connect("nanohost epoch member failed"),
+                    fault,
+                )
+                .into());
+            }
+            Err(DriveInterrupt::ControlFailure(failure)) => {
+                if initial_startup_deadline.is_some() {
+                    coordinator.lock().await.invalidate_startup();
+                } else {
+                    coordinator.lock().await.invalidate_terminal_session();
+                }
+                return Err(failure.with_reconnect_after(reconnect_after).into());
+            }
         };
         let (io, startup_deadline) = loop {
             // Outage retries preserve a healthy Epoch; each successor attempt gets one budget.

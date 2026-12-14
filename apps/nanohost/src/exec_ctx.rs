@@ -8,7 +8,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -301,6 +301,7 @@ struct EpochCancelInner {
     reason: Mutex<Option<String>>,
     /// Weak/strong child attempt cancel handles notified immediately on Epoch invalidation.
     children: Mutex<Vec<AttemptCancelHandle>>,
+    notify: Notify,
 }
 
 /// Root Epoch cancellation latch owned by `HostControl`; invalidation cascades to all attempts.
@@ -337,6 +338,20 @@ impl EpochCancelToken {
         };
         for handle in handles {
             handle.signal_epoch_failed();
+        }
+        self.inner.notify.notify_waiters();
+    }
+
+    /// Awaits until this Epoch permit is invalidated (R7 / B3).
+    pub(crate) async fn wait_invalidated(&self) {
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_invalidated() {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -390,6 +405,7 @@ struct AttemptCancelState {
     closed: AtomicBool,
     notify: Notify,
     pids: Mutex<Vec<RegisteredPid>>,
+    on_cancel: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Level-triggered per-attempt cancel handle owned by `HostControl` (never blocks).
@@ -408,20 +424,30 @@ impl AttemptCancelHandle {
                 closed: AtomicBool::new(false),
                 notify: Notify::new(),
                 pids: Mutex::new(Vec::new()),
+                on_cancel: Mutex::new(Vec::new()),
             }),
         }
     }
 
-    /// Latches cancellation, wakes all waiters on the bound `ExecCtx`, and SIGKILLs registered children.
+    /// Latches cancellation, runs registered synchronous revocation hooks, SIGKILLs registered
+    /// children, and wakes all waiters on the bound `ExecCtx` (R9 / B5).
     pub(crate) fn cancel(&self) {
         self.state.cancelled.store(true, Ordering::SeqCst);
+        self.run_cancel_hooks();
         self.kill_all_registered();
         self.state.notify.notify_waiters();
     }
 
-    /// Marks this cancel handle closed after attempt exit so the Epoch root can prune it.
+    /// Marks this cancel handle closed after attempt exit so the Epoch root can prune it and
+    /// drops any remaining attempt-scoped revocation hooks.
     pub(crate) fn close(&self) {
         self.state.closed.store(true, Ordering::SeqCst);
+        let mut guard = self
+            .state
+            .on_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clear();
     }
 
     /// Returns true if cancellation has been latched.
@@ -435,8 +461,23 @@ impl AttemptCancelHandle {
 
     fn signal_epoch_failed(&self) {
         self.state.epoch_failed.store(true, Ordering::SeqCst);
+        self.run_cancel_hooks();
         self.kill_all_registered();
         self.state.notify.notify_waiters();
+    }
+
+    fn run_cancel_hooks(&self) {
+        let hooks = {
+            let mut guard = self
+                .state
+                .on_cancel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for hook in hooks {
+            hook();
+        }
     }
 
     fn kill_all_registered(&self) {
@@ -733,7 +774,8 @@ impl ExecDeadline {
                 None => {
                     if entry.pid > 1 {
                         // SAFETY: signal 0 probes whether PID still exists.
-                        unsafe { libc::kill(entry.pid, 0) == -1 }
+                        let kill_failed = unsafe { libc::kill(entry.pid, 0) } == -1;
+                        kill_failed
                             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
                     } else {
                         true
@@ -758,6 +800,26 @@ impl ExecDeadline {
             cancel: self.cancel.clone(),
             epoch: self.epoch.clone(),
         }
+    }
+
+    /// Registers a synchronous revocation hook invoked immediately on attempt cancellation or
+    /// Epoch invalidation (or immediately if already aborted) (R9 / B5).
+    pub(crate) fn register_on_cancel(&self, hook: impl FnOnce() + Send + 'static) {
+        let mut guard = self
+            .cancel
+            .state
+            .on_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.cancel.is_cancelled()
+            || self.cancel.state.epoch_failed.load(Ordering::SeqCst)
+            || self.epoch.as_ref().is_some_and(EpochCancelToken::is_invalidated)
+        {
+            drop(guard);
+            hook();
+            return;
+        }
+        guard.push(Box::new(hook));
     }
 
     fn unregister_pid(&self, entry: RegisteredPid) {
@@ -893,6 +955,12 @@ impl ExecCtx {
         }
     }
 
+    /// Registers a synchronous revocation hook invoked immediately on attempt cancellation or
+    /// Epoch invalidation (or immediately if already aborted) (R9 / B5).
+    pub(crate) fn register_on_cancel(&self, hook: impl FnOnce() + Send + 'static) {
+        self.deadline.register_on_cancel(hook);
+    }
+
     /// Returns true iff any registered child PIDs/PGIDs remain unproved/unreaped (R4 / A15).
     pub(crate) fn has_remaining_children(&self) -> bool {
         self.deadline.has_remaining_children()
@@ -906,7 +974,11 @@ impl ExecCtx {
 
     /// Immediately invalidates the shared Epoch permit bound to this attempt (R7 / B3).
     pub(crate) fn invalidate_epoch(&self, reason: impl Into<String>) {
-        self.deadline.epoch.invalidate(reason);
+        if let Some(epoch) = &self.deadline.epoch {
+            epoch.invalidate(reason);
+        } else {
+            self.deadline.cancel.signal_epoch_failed();
+        }
     }
 
     /// Sleeps synchronously on a blocking worker thread for at most `max_wait`, bounded by

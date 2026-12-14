@@ -12,8 +12,8 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, compiler_fence};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::host_control::AttemptKey;
 
@@ -39,33 +39,94 @@ impl fmt::Display for SecretBufError {
 
 impl std::error::Error for SecretBufError {}
 
+const SLOT_ACTIVE: u8 = 0;
+const SLOT_PROMOTED_STANDING: u8 = 1;
+const SLOT_ZEROED: u8 = 2;
+
 struct SecretSlot {
     bytes: Mutex<Vec<u8>>,
-    zeroed: AtomicBool,
+    /// Atomic lifecycle state: `ACTIVE -> PROMOTED_STANDING -> ZEROED` or `ACTIVE -> ZEROED` (R9/B6/B8).
+    state: AtomicU8,
     sealed: AtomicBool,
+    handed_off: AtomicBool,
+}
+
+/// RAII guard that scrubs the backing secret allocation on drop if invalidated while borrowed (R9/B8).
+struct WipeOnRelease<'a> {
+    slot: &'a SecretSlot,
+    guard: Option<MutexGuard<'a, Vec<u8>>>,
+}
+
+impl Drop for WipeOnRelease<'_> {
+    fn drop(&mut self) {
+        if let Some(mut guard) = self.guard.take() {
+            if self.slot.is_zeroed() {
+                scrub_vec(&mut guard);
+            }
+            drop(guard);
+        }
+        // Linearize against a concurrent `zero_now()` that set `SLOT_ZEROED` while we held
+        // `bytes` and saw `try_lock()` fail before our unlock above.
+        if self.slot.is_zeroed()
+            && let Ok(mut guard) = self.slot.bytes.try_lock()
+        {
+            scrub_vec(&mut guard);
+        }
+    }
 }
 
 impl SecretSlot {
     fn new(bytes: Vec<u8>) -> Self {
         Self {
             bytes: Mutex::new(bytes),
-            zeroed: AtomicBool::new(false),
+            state: AtomicU8::new(SLOT_ACTIVE),
             sealed: AtomicBool::new(false),
+            handed_off: AtomicBool::new(false),
         }
     }
 
-    /// Overwrites every byte in the backing allocation using volatile writes and clears the buffer.
+    /// Synchronously invalidates this slot without waiting on any reader lock (R9 / B8).
+    /// If uncontended, scrubs immediately; if a reader holds `bytes`, `WipeOnRelease` scrubs on drop.
     fn zero_now(&self) {
-        let mut guard = self
-            .bytes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        scrub_vec(&mut guard);
-        self.zeroed.store(true, Ordering::SeqCst);
+        self.state.store(SLOT_ZEROED, Ordering::SeqCst);
+        if let Ok(mut guard) = self.bytes.try_lock() {
+            scrub_vec(&mut guard);
+        }
+    }
+
+    /// Synchronously zeroes an attempt-scoped secret unless it was already promoted into
+    /// accepted standing custody by `HostControl::publish` (R9 / B6).
+    fn zero_transient_now(&self) {
+        if self
+            .state
+            .compare_exchange(
+                SLOT_ACTIVE,
+                SLOT_ZEROED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+            && let Ok(mut guard) = self.bytes.try_lock()
+        {
+            scrub_vec(&mut guard);
+        }
+    }
+
+    /// Atomically promotes this slot from attempt-scoped custody into standing custody.
+    /// Returns `false` if withdrawal or invalidation already zeroed the slot (R9 / B6).
+    fn promote_to_standing(&self) -> bool {
+        self.state
+            .compare_exchange(
+                SLOT_ACTIVE,
+                SLOT_PROMOTED_STANDING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
     }
 
     fn is_zeroed(&self) -> bool {
-        self.zeroed.load(Ordering::SeqCst)
+        self.state.load(Ordering::SeqCst) == SLOT_ZEROED
     }
 
     fn is_sealed(&self) -> bool {
@@ -83,28 +144,43 @@ impl SecretSlot {
     }
 
     fn has_any_nonzero_byte(&self) -> bool {
-        let guard = self
-            .bytes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.iter().any(|&b| b != 0)
+        match self.bytes.try_lock() {
+            Ok(mut guard) => {
+                if self.is_zeroed() {
+                    scrub_vec(&mut guard);
+                    return false;
+                }
+                guard.iter().any(|&b| b != 0)
+            }
+            Err(_) => true,
+        }
     }
 
     fn with_unsealed_bytes<R>(
         &self,
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<R, SecretBufError> {
-        let guard = self
+        let mut guard = self
             .bytes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.zeroed.load(Ordering::SeqCst) {
+        if self.is_zeroed() {
+            scrub_vec(&mut guard);
             return Err(SecretBufError::Zeroed);
         }
         if self.sealed.load(Ordering::SeqCst) {
             return Err(SecretBufError::AlreadySealed);
         }
-        Ok(f(&guard))
+        let holder = WipeOnRelease {
+            slot: self,
+            guard: Some(guard),
+        };
+        let slice = holder
+            .guard
+            .as_ref()
+            .expect("wipe guard holds mutex")
+            .as_slice();
+        Ok(f(slice))
     }
 
     fn seal_for_delivery(&self) -> Result<SealedSecret, SecretBufError> {
@@ -112,37 +188,49 @@ impl SecretSlot {
             .bytes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.zeroed.load(Ordering::SeqCst) {
+        if self.is_zeroed() {
+            scrub_vec(&mut guard);
             return Err(SecretBufError::Zeroed);
         }
         if self.sealed.swap(true, Ordering::SeqCst) {
             return Err(SecretBufError::AlreadySealed);
         }
         let delivered = std::mem::take(&mut *guard);
-        self.zeroed.store(true, Ordering::SeqCst);
+        self.state.store(SLOT_ZEROED, Ordering::SeqCst);
         Ok(SealedSecret { bytes: delivered })
     }
 
-    fn take_for_standing_commit(&self) -> Result<SecretBuf, SecretBufError> {
-        let mut guard = self
+    /// Hands off the SAME revocable `SecretSlot` into a standing-commit `SecretBuf` without
+    /// detaching it from the attempt's `SharedSecretRegistry` until `HostControl::publish`
+    /// promotes it (R9 / B6).
+    fn take_for_standing_commit(slot: &Arc<Self>) -> Result<SecretBuf, SecretBufError> {
+        let mut guard = slot
             .bytes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.zeroed.load(Ordering::SeqCst) {
+        if slot.is_zeroed() {
+            scrub_vec(&mut guard);
             return Err(SecretBufError::Zeroed);
         }
-        if self.sealed.swap(true, Ordering::SeqCst) {
+        if slot.sealed.load(Ordering::SeqCst) || slot.handed_off.swap(true, Ordering::SeqCst) {
             return Err(SecretBufError::AlreadySealed);
         }
-        let moved = std::mem::take(&mut *guard);
-        self.zeroed.store(true, Ordering::SeqCst);
-        Ok(SecretBuf::new(moved))
+        drop(guard);
+        Ok(SecretBuf {
+            slot: Arc::clone(slot),
+            disarmed: AtomicBool::new(false),
+        })
     }
 }
 
 impl Drop for SecretSlot {
     fn drop(&mut self) {
-        self.zero_now();
+        self.state.store(SLOT_ZEROED, Ordering::SeqCst);
+        if let Ok(bytes) = self.bytes.get_mut() {
+            scrub_vec(bytes);
+        } else {
+            self.zero_now();
+        }
     }
 }
 
@@ -185,6 +273,12 @@ impl SecretBuf {
     /// Synchronously zeroes the underlying bytes without waiting for any worker pool.
     pub(crate) fn zero_now(&self) {
         self.slot.zero_now();
+    }
+
+    /// Promotes this buffer from attempt-scoped custody to accepted standing custody (R9 / B6).
+    /// Returns `false` if withdrawal or invalidation already zeroed the backing slot.
+    pub(crate) fn promote_to_standing(&self) -> bool {
+        self.slot.promote_to_standing()
     }
 
     /// Returns whether the buffer has been zeroed.
@@ -331,6 +425,11 @@ impl SecretZeroHandle {
         self.slot.zero_now();
     }
 
+    /// Immediately scrubs the secret bytes unless already promoted to accepted standing custody.
+    pub(crate) fn zero_transient_now(&self) {
+        self.slot.zero_transient_now();
+    }
+
     /// Returns true once the underlying secret buffer has been wiped.
     pub(crate) fn is_zeroed(&self) -> bool {
         self.slot.is_zeroed()
@@ -374,16 +473,16 @@ impl RevocableView {
         self.slot.seal_for_delivery()
     }
 
-    /// Atomically moves unsealed secret bytes out of this attempt's revocation unit into an
-    /// owned `SecretBuf` for standing `HostControl` publication after activation proof (H-P5).
-    /// Marks the attempt copy sealed and zeroed so no duplicate attempt copy survives.
+    /// Hands off this attempt's revocable secret slot into a standing-commit `SecretBuf` for
+    /// `HostControl` publication after activation proof (H-P5 / R9 / B6). The returned `SecretBuf`
+    /// remains attached to the attempt's revocation unit until `HostControl::publish` accepts it.
     pub(crate) fn take_for_standing_commit(&self) -> Result<SecretBuf, SecretBufError> {
-        self.slot.take_for_standing_commit()
+        SecretSlot::take_for_standing_commit(&self.slot)
     }
 
-    /// Synchronously zeroes the underlying secret buffer.
+    /// Synchronously zeroes the underlying secret buffer if still in transient attempt custody.
     pub(crate) fn zero_now(&self) {
-        self.slot.zero_now();
+        self.slot.zero_transient_now();
     }
 
     /// Returns true if the secret has been zeroed.
@@ -502,7 +601,7 @@ impl SecretRegistry {
         };
         let count = handles.len();
         for handle in handles {
-            handle.zero_now();
+            handle.zero_transient_now();
         }
         count
     }
@@ -617,7 +716,7 @@ impl SharedSecretRegistry {
         };
         let count = handles.len();
         for handle in handles {
-            handle.zero_now();
+            handle.zero_transient_now();
         }
         count
     }
@@ -648,7 +747,7 @@ impl SharedSecretRegistry {
         };
         let count = handles.len();
         for handle in handles {
-            handle.zero_now();
+            handle.zero_transient_now();
         }
         count
     }

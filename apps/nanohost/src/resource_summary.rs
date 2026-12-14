@@ -274,7 +274,7 @@ async fn docker_metadata(
     let _drop_guard = DropCancel(Arc::clone(&dropped));
     let dropped_worker = Arc::clone(&dropped);
 
-    crate::attempt_runtime::spawn_epoch_blocking(move || {
+    crate::attempt_runtime::spawn_epoch_blocking("docker-metadata", move || {
         let mut cmd = crate::exec_ctx::command_pgid(&binary);
         cmd.args(["--host", &host])
             .args(&owned_args)

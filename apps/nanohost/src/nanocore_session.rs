@@ -2766,6 +2766,7 @@ pub(crate) async fn fetch_transfer_import_bytes_with_ctx(
     seal_on_complete: bool,
 ) -> Result<(RawImportEntry, Option<serde_json::Value>), &'static str> {
     ctx.run_cancellable(fetch_transfer_import_bytes_inner(
+        Some(ctx),
         authority,
         sender,
         object_id,
@@ -2786,11 +2787,19 @@ pub async fn fetch_transfer_import_bytes(
     staging_root: &std::path::Path,
     seal_on_complete: bool,
 ) -> Result<(RawImportEntry, Option<serde_json::Value>), &'static str> {
-    fetch_transfer_import_bytes_inner(authority, sender, object_id, staging_root, seal_on_complete)
-        .await
+    fetch_transfer_import_bytes_inner(
+        None,
+        authority,
+        sender,
+        object_id,
+        staging_root,
+        seal_on_complete,
+    )
+    .await
 }
 
 async fn fetch_transfer_import_bytes_inner(
+    ctx: Option<&ExecCtx>,
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     object_id: &str,
@@ -2985,6 +2994,8 @@ async fn fetch_transfer_import_bytes_inner(
             }
             let file = if seal_on_complete {
                 stage.complete(Some((byte_length, &sha256)))
+            } else if let Some(ctx) = ctx {
+                stage.complete_unsealed_with_ctx(ctx, Some((byte_length, &sha256)))
             } else {
                 stage.complete_unsealed(Some((byte_length, &sha256)))
             }

@@ -22,10 +22,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::attempt_runtime::{AttemptHandle, AttemptWorkResult};
-use crate::exec_ctx::{
-    EpochCancelToken, ExecAbortReason, ExecCtx, ExecDeadline, OwnerBudget, RegisteredChild,
-    SystemClock,
-};
+use crate::exec_ctx::{ExecAbortReason, ExecCtx, ExecDeadline, RegisteredChild};
 use crate::file_transfer::SandboxTransferClient;
 use crate::host_control::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
 use crate::host_kernel::ExecutorOutcome;

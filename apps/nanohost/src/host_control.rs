@@ -511,7 +511,7 @@ mod target_table {
                     && owned.facts.incarnation_id == binding.expected_incarnation_id
                     && binding.expected_attachment_generation
                         == Some(owned.facts.storage.attachment_generation);
-                if !ok {
+                if !ok || !material.promote_to_standing() {
                     material.zero_now();
                     return PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch);
                 }

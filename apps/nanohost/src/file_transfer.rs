@@ -188,6 +188,7 @@ impl FileStage {
         Ok(VerifiedFile {
             stage: self,
             digest,
+            revoked: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -217,8 +218,44 @@ impl FileStage {
         Ok(VerifiedFile {
             stage: self,
             digest,
+            revoked: Arc::new(AtomicBool::new(false)),
         })
     }
+
+    /// Verifies an unsealed anonymous memory stage and binds synchronous wipe+truncate revocation
+    /// to `ctx` immediately upon receipt so withdrawal wipes received material before publication (R9 / B5).
+    pub(crate) fn complete_unsealed_with_ctx(
+        self,
+        ctx: &ExecCtx,
+        expected: Option<(u64, &str)>,
+    ) -> io::Result<VerifiedFile> {
+        let verified = self.complete_unsealed(expected)?;
+        if verified.stage.directory.is_none() {
+            let mut file_for_wipe = verified.stage.file.try_clone()?;
+            let length = verified.stage.length;
+            let revoked = Arc::clone(&verified.revoked);
+            ctx.register_on_cancel(move || {
+                revoked.store(true, Ordering::SeqCst);
+                scrub_and_truncate_memfd(&mut file_for_wipe, length);
+            });
+        }
+        Ok(verified)
+    }
+}
+
+fn scrub_and_truncate_memfd(file: &mut File, length: u64) {
+    if length > 0 && file.seek(SeekFrom::Start(0)).is_ok() {
+        let zeros = [0_u8; CHUNK_BYTES];
+        let mut left = length;
+        while left > 0 {
+            let chunk = left.min(zeros.len() as u64) as usize;
+            if file.write_all(&zeros[..chunk]).is_err() {
+                break;
+            }
+            left -= chunk as u64;
+        }
+    }
+    let _ = file.set_len(0);
 }
 
 impl Write for FileStage {
@@ -251,18 +288,11 @@ impl Drop for FileStage {
             }
         } else if !self.sealed && self.length > 0 {
             // Scrub and truncate unsealed anonymous memory staging immediately on cancellation/drop (A7).
-            if self.file.seek(SeekFrom::Start(0)).is_ok() {
-                let zeros = [0_u8; CHUNK_BYTES];
-                let mut left = self.length;
-                while left > 0 {
-                    let chunk = left.min(zeros.len() as u64) as usize;
-                    if self.file.write_all(&zeros[..chunk]).is_err() {
-                        break;
-                    }
-                    left -= chunk as u64;
-                }
+            if self.file.metadata().is_ok_and(|meta| meta.len() > 0) {
+                scrub_and_truncate_memfd(&mut self.file, self.length);
+            } else {
+                let _ = self.file.set_len(0);
             }
-            let _ = self.file.set_len(0);
         }
     }
 }
@@ -271,11 +301,15 @@ impl Drop for FileStage {
 pub struct VerifiedFile {
     stage: FileStage,
     digest: String,
+    revoked: Arc<AtomicBool>,
 }
 
 impl VerifiedFile {
     /// Reopens and rehashes the same single-link regular file before each delivery attempt.
     pub fn reader(&self) -> io::Result<File> {
+        if self.revoked.load(Ordering::SeqCst) {
+            return Err(invalid());
+        }
         let mut file = if let Some(directory) = &self.stage.directory {
             OpenOptions::new()
                 .read(true)
@@ -331,6 +365,9 @@ impl VerifiedFile {
 
     /// Applies immutable seals to an unsealed anonymous memory inode immediately before delivery (G1/G2).
     pub fn seal_for_delivery(&mut self) -> io::Result<()> {
+        if self.revoked.load(Ordering::SeqCst) {
+            return Err(invalid());
+        }
         if self.stage.directory.is_some() || self.stage.sealed {
             return Ok(());
         }
@@ -1222,7 +1259,7 @@ pub(crate) async fn run_transfer_import_attempt(
                     let view_for_validate = secret_view.clone();
                     let publisher_for_fault = Arc::clone(&publisher);
                     let disposition = GuardedMutation::guarded_async::<
-                        std::sync::Mutex<crate::receipt_store::ReceiptStore>,
+                        crate::receipt_store::SharedReceiptStore,
                         _,
                         _,
                         _,
@@ -1709,7 +1746,7 @@ pub(crate) async fn run_transfer_import_attempt(
             let inc_id = facts.incarnation_id.clone();
             let sandbox_name = sandbox.name.clone();
             let disposition = GuardedMutation::guarded_async::<
-                std::sync::Mutex<crate::receipt_store::ReceiptStore>,
+                crate::receipt_store::SharedReceiptStore,
                 _,
                 _,
                 _,

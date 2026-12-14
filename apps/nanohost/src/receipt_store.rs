@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, RwLock};
+#[cfg(test)]
+use std::sync::Mutex;
+use std::sync::{Arc, RwLock};
 
 use crate::credential_slots::CredentialSelectionContext;
 use crate::guarded_mutation::{
@@ -1153,47 +1155,50 @@ impl ReceiptStore {
 
     /// Builds an in-memory snapshot of all committed records, staging anomalies, and identity
     /// at store open so `SharedReceiptStore` answers readbacks from memory with zero disk I/O (H-P6).
-    fn build_memory_index(&self) -> ReceiptMemoryIndex {
+    /// R10 / B11: propagates directory enumeration errors instead of returning an empty index.
+    fn build_memory_index(&self) -> Result<ReceiptMemoryIndex, String> {
         let mut records = BTreeMap::new();
         let mut staged_keys = BTreeSet::new();
         let mut corrupted_keys = BTreeSet::new();
-        if let Ok(entries) = fs::read_dir(&self.root) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name_str) = name.to_str() else {
-                    continue;
-                };
-                if let Some(key) = name_str
-                    .strip_prefix('.')
-                    .and_then(|s| s.strip_suffix(".tmp"))
-                    .filter(|key| hex_id(key))
-                {
-                    staged_keys.insert(key.to_owned());
-                    continue;
-                }
-                if let Some(key) = name_str
-                    .strip_suffix(".json")
-                    .filter(|key| hex_id(key))
-                {
-                    match self.read_record(key) {
-                        Ok(record) => {
-                            records.insert(key.to_owned(), record);
-                        }
-                        Err(_) => {
-                            corrupted_keys.insert(key.to_owned());
-                        }
+        let entries = fs::read_dir(&self.root)
+            .map_err(|err| format!("receipt store index scan failed: {err}"))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|err| format!("receipt store index entry scan failed: {err}"))?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if let Some(key) = name_str
+                .strip_prefix('.')
+                .and_then(|s| s.strip_suffix(".tmp"))
+                .filter(|key| hex_id(key))
+            {
+                staged_keys.insert(key.to_owned());
+                continue;
+            }
+            if let Some(key) = name_str
+                .strip_suffix(".json")
+                .filter(|key| hex_id(key))
+            {
+                match self.read_record(key) {
+                    Ok(record) => {
+                        records.insert(key.to_owned(), record);
+                    }
+                    Err(_) => {
+                        corrupted_keys.insert(key.to_owned());
                     }
                 }
             }
         }
-        ReceiptMemoryIndex {
+        Ok(ReceiptMemoryIndex {
             identity: self.identity.clone(),
             records,
             staged_keys,
             corrupted_keys,
             #[cfg(test)]
             reconnect_gate: self.reconnect_gate.clone(),
-        }
+        })
     }
 
     fn write_atomic(&self, temporary: &Path, destination: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1685,15 +1690,32 @@ fn receipt_key_request_id(key: &ReceiptKey) -> &str {
 /// thread and update the in-memory index immediately after each durable write succeeds.
 #[derive(Clone)]
 pub(crate) struct SharedReceiptStore {
-    index: Arc<RwLock<ReceiptMemoryIndex>>,
+    index: Arc<RwLock<Result<ReceiptMemoryIndex, String>>>,
     writer_tx: std::sync::mpsc::Sender<ReceiptWriterCmd>,
 }
 
 #[allow(dead_code)]
 impl SharedReceiptStore {
-    /// Wraps an opened `ReceiptStore` with its in-memory index and one dedicated writer thread.
-    pub(crate) fn new(mut store: ReceiptStore) -> Self {
-        let index = Arc::new(RwLock::new(store.build_memory_index()));
+    /// Opens the in-memory index and dedicated writer thread; refuses start if the initial
+    /// directory scan fails (R10 / B11).
+    pub(crate) fn try_new(store: ReceiptStore) -> Result<Self, String> {
+        let initial = store.build_memory_index()?;
+        Ok(Self::from_initial_index(store, Ok(initial)))
+    }
+
+    /// Test-only constructor preserving a failed scan error in `index` so readback/lookup
+    /// never mistake a failed scan for `Absent` (R10 / B11).
+    #[cfg(test)]
+    pub(crate) fn new(store: ReceiptStore) -> Self {
+        let initial = store.build_memory_index();
+        Self::from_initial_index(store, initial)
+    }
+
+    fn from_initial_index(
+        mut store: ReceiptStore,
+        initial: Result<ReceiptMemoryIndex, String>,
+    ) -> Self {
+        let index = Arc::new(RwLock::new(initial));
         let index_writer = Arc::clone(&index);
         let (writer_tx, writer_rx) = std::sync::mpsc::channel::<ReceiptWriterCmd>();
         let _ = crate::attempt_runtime::spawn_epoch_thread("nanohost-receipt-writer", move || {
@@ -1725,7 +1747,8 @@ impl SharedReceiptStore {
                         if matches!(res, Ok(GuardedReceiptAdmission::First)) {
                             let req_id = receipt_key_request_id(&key);
                             if let Ok(record) = store.read_record(req_id)
-                                && let Ok(mut idx) = index_writer.write()
+                                && let Ok(mut idx_guard) = index_writer.write()
+                                && let Ok(idx) = idx_guard.as_mut()
                             {
                                 idx.records.insert(req_id.to_owned(), record);
                                 idx.staged_keys.remove(req_id);
@@ -1740,7 +1763,8 @@ impl SharedReceiptStore {
                         if matches!(res, Ok(GuardedReceiptAdmission::First)) {
                             let req_id = receipt_key_request_id(&key);
                             if let Ok(record) = store.read_record(req_id)
-                                && let Ok(mut idx) = index_writer.write()
+                                && let Ok(mut idx_guard) = index_writer.write()
+                                && let Ok(idx) = idx_guard.as_mut()
                             {
                                 idx.records.insert(req_id.to_owned(), record);
                                 idx.staged_keys.remove(req_id);
@@ -1758,7 +1782,8 @@ impl SharedReceiptStore {
                         if res.is_ok() {
                             let req_id = receipt_key_request_id(&key);
                             if let Ok(record) = store.read_record(req_id)
-                                && let Ok(mut idx) = index_writer.write()
+                                && let Ok(mut idx_guard) = index_writer.write()
+                                && let Ok(idx) = idx_guard.as_mut()
                             {
                                 idx.records.insert(req_id.to_owned(), record);
                                 idx.staged_keys.remove(req_id);
@@ -1770,7 +1795,8 @@ impl SharedReceiptStore {
                     ReceiptWriterCmd::RecordReadiness { generation, reply } => {
                         let res = store.record_readiness(generation);
                         if res.is_ok()
-                            && let Ok(mut idx) = index_writer.write()
+                            && let Ok(mut idx_guard) = index_writer.write()
+                            && let Ok(idx) = idx_guard.as_mut()
                         {
                             idx.identity = store.identity.clone();
                         }
@@ -1779,7 +1805,8 @@ impl SharedReceiptStore {
                     ReceiptWriterCmd::Ack { key, reply } => {
                         let res = store.ack(&key);
                         if res.is_ok()
-                            && let Ok(mut idx) = index_writer.write()
+                            && let Ok(mut idx_guard) = index_writer.write()
+                            && let Ok(idx) = idx_guard.as_mut()
                         {
                             idx.identity = store.identity.clone();
                             idx.records.remove(&key);
@@ -1799,10 +1826,11 @@ impl SharedReceiptStore {
 
     /// Returns the store pin for authenticated readiness from memory (zero I/O).
     pub(crate) fn instance_id(&self) -> Result<String, String> {
-        let idx = self
+        let guard = self
             .index
             .read()
             .map_err(|_| "receipt store index poisoned".to_owned())?;
+        let idx = guard.as_ref().map_err(Clone::clone)?;
         Ok(idx.identity.store_instance_id.clone())
     }
 
@@ -1868,7 +1896,10 @@ impl SharedReceiptStore {
 
     /// Returns the closed receipt status and optional retained record from memory (zero I/O).
     pub(crate) fn lookup_receipt(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
-        let Ok(idx) = self.index.read() else {
+        let Ok(guard) = self.index.read() else {
+            return ("unknown", None);
+        };
+        let Ok(idx) = guard.as_ref() else {
             return ("unknown", None);
         };
         idx.lookup(key)
@@ -1879,10 +1910,11 @@ impl SharedReceiptStore {
         &self,
         candidates: &[LiveCreateCandidate],
     ) -> Result<Vec<String>, String> {
-        let idx = self
+        let guard = self
             .index
             .read()
             .map_err(|_| "receipt store index poisoned".to_owned())?;
+        let idx = guard.as_ref().map_err(Clone::clone)?;
         Ok(candidates
             .iter()
             .filter(|candidate| {
@@ -1908,7 +1940,10 @@ impl SharedReceiptStore {
         storage_ref: &str,
         attachment_generation: u64,
     ) -> Option<StorageEvidence> {
-        let Ok(idx) = self.index.read() else {
+        let Ok(guard) = self.index.read() else {
+            return None;
+        };
+        let Ok(idx) = guard.as_ref() else {
             return None;
         };
         idx.settled_unmaterialized_create_evidence(
@@ -2071,10 +2106,11 @@ impl ReceiptStoreAccess for SharedReceiptStore {
     }
 
     fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
-        let idx = self
+        let guard = self
             .index
             .read()
             .map_err(|_| "receipt store index poisoned".to_owned())?;
+        let idx = guard.as_ref().map_err(Clone::clone)?;
         idx.readback(key)
     }
 }

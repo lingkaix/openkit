@@ -190,10 +190,8 @@ impl InMemoryWitnessReceiptIo {
     pub(crate) fn new() -> Self {
         Self::default()
     }
-}
 
-impl ReceiptStoreAccess for InMemoryWitnessReceiptIo {
-    fn write_admitted(&self, key: &ReceiptKey) -> Result<GuardedReceiptAdmission, String> {
+    fn write_admitted_inner(&self, key: &ReceiptKey) -> Result<GuardedReceiptAdmission, String> {
         let mut guard = self
             .entries
             .lock()
@@ -209,7 +207,7 @@ impl ReceiptStoreAccess for InMemoryWitnessReceiptIo {
         Ok(GuardedReceiptAdmission::First)
     }
 
-    fn write_settled(
+    fn write_settled_inner(
         &self,
         key: &ReceiptKey,
         settlement: GuardedReceiptSettlement,
@@ -251,6 +249,53 @@ impl ReceiptStoreAccess for InMemoryWitnessReceiptIo {
             guard.push((key.clone(), ReadbackEvidence::Settled(ev)));
         }
         Ok(())
+    }
+}
+
+impl ReceiptStoreAccess for InMemoryWitnessReceiptIo {
+    #[cfg(test)]
+    fn write_admitted(&self, key: &ReceiptKey) -> Result<GuardedReceiptAdmission, String> {
+        self.write_admitted_inner(key)
+    }
+
+    #[cfg(test)]
+    fn write_settled(
+        &self,
+        key: &ReceiptKey,
+        settlement: GuardedReceiptSettlement,
+    ) -> Result<(), String> {
+        self.write_settled_inner(key, settlement)
+    }
+
+    fn write_admitted_async<'a>(
+        &'a self,
+        ctx: &'a crate::exec_ctx::ExecCtx,
+        key: &'a ReceiptKey,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Result<GuardedReceiptAdmission, crate::exec_ctx::ExecAbortReason>,
+                        String,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            if let Err(reason) = ctx.check() {
+                return Ok(Err(reason));
+            }
+            self.write_admitted_inner(key).map(Ok)
+        })
+    }
+
+    fn write_settled_async<'a>(
+        &'a self,
+        key: &'a ReceiptKey,
+        settlement: GuardedReceiptSettlement,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move { self.write_settled_inner(key, settlement) })
     }
 
     fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {

@@ -443,6 +443,7 @@ impl Drop for AttemptExitGuard {
 pub(crate) struct AttemptHandle {
     key: AttemptKey,
     runtime: AttemptRuntime,
+    is_release: bool,
 }
 
 /// Outcome error from `AttemptHandle::run_blocking_cancellable`.
@@ -495,11 +496,22 @@ impl AttemptHandle {
                 label: label.clone(),
             })
             .ok_or_else(|| format!("attempt {:?} is not active", self.key.attempt_id))?;
-        let joined = tokio::task::spawn_blocking(move || {
+        let job = move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
             (outcome, ticket)
-        })
-        .await;
+        };
+        let joined = if self.is_release {
+            // R10 / B9: approved Stop runs on its own release worker pool independent of Tokio's
+            // ordinary blocking pool so busy ordinary work never stalls ingress close or teardown.
+            self.runtime
+                .dispatch_release_blocking(job)
+                .await
+                .map_err(|_| format!("attempt blocking child '{label}' release worker closed"))
+        } else {
+            tokio::task::spawn_blocking(job)
+                .await
+                .map_err(|join_err| format!("attempt blocking child '{label}' join failed: {join_err}"))
+        };
         match joined {
             Ok((Ok(value), ticket)) => {
                 let _ = ticket.mark_joined(true, None);
@@ -511,9 +523,7 @@ impl AttemptHandle {
                 drop(ticket);
                 Err(format!("attempt blocking child '{label}' panicked"))
             }
-            Err(join_err) => Err(format!(
-                "attempt blocking child '{label}' join failed: {join_err}"
-            )),
+            Err(err) => Err(err),
         }
     }
 
@@ -559,7 +569,7 @@ impl AttemptHandle {
         let state_worker = Arc::clone(&state);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<T, ()>>();
 
-        let _ = tokio::task::spawn_blocking(move || {
+        let job = move || {
             if state_worker
                 .compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
@@ -584,7 +594,12 @@ impl AttemptHandle {
                     let _ = done_tx.send(Err(()));
                 }
             }
-        });
+        };
+        if self.is_release {
+            let _ = self.runtime.dispatch_release_blocking(job);
+        } else {
+            let _ = tokio::task::spawn_blocking(job);
+        }
 
         let wait_started = |rx: tokio::sync::oneshot::Receiver<Result<T, ()>>,
                             label: String| async move {
@@ -776,6 +791,9 @@ struct AttemptRuntimeInner {
     /// Dedicated OS worker channel for isolated cleanup and child reaping, independent of
     /// Tokio's blocking pool so saturated blocking workers never delay cleanup/join (D3/W7).
     cleanup_worker: OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+    /// Dedicated OS worker pool for approved Sandbox Stop blocking work (R10 / B9), isolated
+    /// from Tokio's ordinary blocking pool so busy ordinary attempts never stall ingress close.
+    release_worker: OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
     closed: AtomicBool,
     active: Mutex<BTreeMap<AttemptKey, Arc<SharedAttemptEntry>>>,
     /// Standing services adopted under an incarnation (survive `AttemptExited`, Delta 1 D3).
@@ -831,6 +849,7 @@ impl AttemptRuntime {
                 release_lanes: Arc::new(Semaphore::new(config.configured_slots.max(1))),
                 cleanup_lanes: Arc::new(Semaphore::new(config.cleanup_lane_capacity())),
                 cleanup_worker: OnceLock::new(),
+                release_worker: OnceLock::new(),
                 config,
                 done_tx,
                 reaper_tx,
@@ -982,9 +1001,11 @@ impl AttemptRuntime {
         }
 
         let guard = AttemptExitGuard::new(Arc::clone(&entry));
+        let is_release = grant.op == crate::host_control::AttemptOp::StopObject;
         let handle = AttemptHandle {
             key: key.clone(),
             runtime: self.clone(),
+            is_release,
         };
         let runtime_cleanup = self.clone();
         let key_cleanup = key.clone();
@@ -1027,6 +1048,58 @@ impl AttemptRuntime {
         });
 
         SpawnOutcome::Registered { key }
+    }
+
+    /// Emits an already-completed settled Stop replay notice onto `done_tx` without registering
+    /// or spawning an active attempt worker (R10 / B10).
+    pub(crate) fn emit_completed_replay_notice(
+        &self,
+        key: AttemptKey,
+        outcome: ExecutorOutcome,
+        returns: AttemptReturns,
+        residue: AttemptResidue,
+        proof: Option<AttemptProof>,
+    ) {
+        let _ = self.inner.done_tx.send(AttemptExitNotice::new(
+            key, outcome, returns, residue, proof,
+        ));
+    }
+
+    /// Runs one blocking job on the dedicated release worker pool (R10 / B9), never touching
+    /// Tokio's shared ordinary blocking pool.
+    fn dispatch_release_blocking<T, F>(&self, f: F) -> tokio::sync::oneshot::Receiver<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let workers = self.inner.config.configured_slots.max(2);
+        let tx = self.inner.release_worker.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            let rx = Arc::new(Mutex::new(rx));
+            for idx in 0..workers {
+                let rx_worker = Arc::clone(&rx);
+                let _ = std::thread::Builder::new()
+                    .name(format!("nanohost-release-worker-{idx}"))
+                    .spawn(move || loop {
+                        let job = {
+                            let guard = rx_worker
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.recv()
+                        };
+                        let Ok(job) = job else {
+                            break;
+                        };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    });
+            }
+            tx
+        });
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(Box::new(move || {
+            let _ = done_tx.send(f());
+        }));
+        done_rx
     }
 
     /// Registers an attempt child (`register_child(Key, Child) -> JoinTicket`).
