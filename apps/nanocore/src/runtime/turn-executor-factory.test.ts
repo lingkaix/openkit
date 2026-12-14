@@ -1,3 +1,4 @@
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
   createTestServerThread,
@@ -288,14 +289,12 @@ import {
 import {
   testEntityId,
 } from '../test-support/entity-ids.js';
-import { allocateSandboxInTransaction, pinBusySurvivingSandboxesAtBootInTransaction, settleAllocatedSandboxInTransaction } from '../storage/sandbox-allocation-native.js';
-import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
+import { pinBusySurvivingSandboxesAtBootInTransaction } from '../storage/sandbox-allocation-native.js';
 import { joinSandboxParticipantInTransaction } from '../storage/sandbox-participant-native.js';
 import { SandboxTurnAdmissionSchema } from '../storage/sandbox-turn-admission-codecs.js';
 import { retainedTurnAgent } from '../storage/workspace-agent-native.js';
 import {
   createTestHarnessOnReadySandbox,
-  setTestNanoHostSandboxSlots,
   testVolumeAllocation,
 } from '../test-support/sandbox-volume-fixture.js';
 import {
@@ -3534,12 +3533,10 @@ describe('createConfiguredTurnExecutor', () => {
     const timestamp = new Date().toISOString();
     const sibling = testVolumeAllocation(record.originPhysicalEpoch, timestamp, 'unproved-original-stop-slot', heldId);
     // Simulate the admitted two-slot census. This does not enable dual physical provider Create.
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-      setTestNanoHostSandboxSlots(sqlite, record.runtimeTargetId, 2);
-      allocateSandboxInTransaction(sqlite, {
-        ...sibling.sandboxAllocation, runtimeTargetId: record.runtimeTargetId, timestamp,
-      });
-      beginSandboxStopInTransaction(sqlite, { sandboxRuntimeId: heldId, stopRequestId: 'unproved-slot-stop', timestamp });
+    sandboxFixture(coreDb)('stage', {
+      slots: 2,
+      allocation: { ...sibling.sandboxAllocation, runtimeTargetId: record.runtimeTargetId, timestamp },
+      stop: { sandboxRuntimeId: heldId, stopRequestId: 'unproved-slot-stop', timestamp },
     });
     const slots = () => readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
       `SELECT sandbox_runtime_id AS id, lifecycle_state AS state FROM sandbox_runtime_records
@@ -12358,19 +12355,15 @@ describe('createConfiguredTurnExecutor', () => {
             const sibling = testVolumeAllocation(exposed!.originPhysicalEpoch, timestamp);
             // Stage a second Ready incarnation on this Host in the real Native census. No second
             // provider Create is fabricated or claimed by this test.
-            mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-              setTestNanoHostSandboxSlots(sqlite, original.runtime_target_id, 2);
-              allocateSandboxInTransaction(sqlite, {
-                ...sibling.sandboxAllocation,
-                runtimeTargetId: original.runtime_target_id,
-                timestamp,
-              });
-              settleAllocatedSandboxInTransaction(sqlite, {
+            sandboxFixture(coreDb)('stage', {
+              slots: 2,
+              allocation: { ...sibling.sandboxAllocation, runtimeTargetId: original.runtime_target_id, timestamp },
+              settle: {
                 sandboxBindingRef: sibling.sandboxBindingRef,
                 originPhysicalEpoch: exposed!.originPhysicalEpoch,
                 outcome: 'ready',
                 timestamp,
-              });
+              },
             });
             const readySibling = sandboxByBinding(sibling.sandboxBindingRef);
             expect(readySibling).toMatchObject({ lifecycle_state: 'open' });

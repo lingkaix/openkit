@@ -6,11 +6,8 @@ import { expect, it, onTestFinished } from 'vitest';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import {
-  activateWorkerStorageAttachment,
-  createWorkerStorageBinding,
   getWorkerStorageBinding,
   releaseWorkerStorageAttachment,
-  reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
 import {
   mutateAdmittedTestNanoHost,
@@ -19,6 +16,7 @@ import {
   testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { fixtureSandboxIdentity as nanoHostSandboxId } from '../test-support/sandbox-identity.js';
 import { setTestNanoHostCensusNonempty } from '../test-support/sandbox-volume-fixture.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -29,27 +27,6 @@ import {
 } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
-import {
-  allocateSandboxInTransaction,
-  markSandboxStopLostInTransaction,
-  reserveSandboxDeleteRepeatInTransaction,
-  resolveWorkerStorageWriterHoldInTransaction,
-  type SandboxDeleteRepeatDecision,
-  settleAllocatedSandboxInTransaction,
-} from './sandbox-allocation-native.js';
-import {
-  adoptIdleSandboxInTransaction,
-  bindIdleParticipantInTransaction,
-  closeSandboxParticipantInTransaction,
-  joinSandboxParticipantInTransaction,
-  sealTaskParticipantIngress,
-  settleP3UnknownOperationInTransaction,
-  withdrawOrContradictP3InspectionInTransaction,
-} from './sandbox-participant-native.js';
-import {
-  beginSandboxStopInTransaction,
-  completeSandboxStopAtomicInTransaction,
-} from './sandbox-stop-atomic.js';
 
 import { readTaskIngressProof } from './task-execution-census.js';
 
@@ -61,14 +38,12 @@ const sandboxBindingRef = 'original-sandbox-binding';
 
 it('D17: validates the attached Volume before checking the original H2 witness', async () => {
   const f = await allocation('d17-exact-adoption');
-  f.owner.setup((sqlite) =>
-    settleAllocatedSandboxInTransaction(sqlite, {
-      sandboxBindingRef,
-      originPhysicalEpoch: epoch,
-      outcome: 'ready',
-      timestamp: settleAt,
-    })
-  );
+  f.owner.write('settle', {
+    sandboxBindingRef,
+    originPhysicalEpoch: epoch,
+    outcome: 'ready',
+    timestamp: settleAt,
+  });
   const input = {
     sandboxRuntimeId: f.sandboxRuntimeId,
     storageRef,
@@ -83,8 +58,7 @@ it('D17: validates the attached Volume before checking the original H2 witness',
     },
     timestamp: settleAt,
   };
-  const adopt = (request: typeof input) =>
-    f.owner.setup((sqlite) => adoptIdleSandboxInTransaction(sqlite, request));
+  const adopt = (request: typeof input) => f.owner.write('adopt', request);
   const wrongConnection = { ...input, witness: { ...input.witness, connectionGeneration: 2 } };
   expect(() =>
     adopt({ ...wrongConnection, expectedStorageRevision: input.expectedStorageRevision + 1 })
@@ -109,6 +83,7 @@ async function allocation(seed: string, maxActiveTurns = 1) {
   applyMigrations(core);
   let admitted = await openAdmittedTestNanoHost(core);
   const owner = {
+    write: sandboxFixture(core),
     setup: (write: (sqlite: Database.Database) => void) => mutateAdmittedTestNanoHost(core, write),
     read: <T>(query: (sqlite: Database.Database) => T) => readAdmittedTestNanoHost(core, query),
     async reopen() {
@@ -138,38 +113,28 @@ async function allocation(seed: string, maxActiveTurns = 1) {
       receiptStoreId: 'b'.repeat(64),
     })
   ).resolves.toMatchObject({ state: 'ready', value: { ready: true } });
-  owner.setup((sqlite) => {
-    const facts = {
-      storageRef,
-      workspaceId: 'workspace',
-      runtimeTargetId: target.targetId,
-      deploymentId: target.deploymentId,
-      now,
-      threadId: 'thread',
-      responsibleUserId: 'principal',
-      purpose: 'work' as const,
-      layout: {
-        family: 'fixture',
-        version: '1',
-        uid: 1000,
-        gid: 1000,
-        workingDirectory: '/workspace',
-        platform: { architecture: 'amd64', os: 'linux' },
-        targets: [{ target: '/workspace' }],
-      },
-    };
-    const volume = createWorkerStorageBinding({ sqlite }, facts);
-    reserveWorkerStorageAttachment(
-      { sqlite },
-      {
-        ...facts,
-        sandboxBindingRef,
-        launchId: 'session',
-        expectedRevision: volume.revision,
-        authorizeContributor: () => true,
-      }
-    );
-    allocateSandboxInTransaction(sqlite, {
+  const facts = {
+    storageRef,
+    workspaceId: 'workspace',
+    runtimeTargetId: target.targetId,
+    deploymentId: target.deploymentId,
+    now,
+    threadId: 'thread',
+    responsibleUserId: 'principal',
+    purpose: 'work' as const,
+    layout: {
+      family: 'fixture',
+      version: '1',
+      uid: 1000,
+      gid: 1000,
+      workingDirectory: '/workspace',
+      platform: { architecture: 'amd64', os: 'linux' },
+      targets: [{ target: '/workspace' }],
+    },
+  };
+  owner.write('reserve', {
+    facts,
+    allocation: {
       sandboxRuntimeId,
       sandboxBindingRef,
       runtimeTargetId: target.targetId,
@@ -181,7 +146,7 @@ async function allocation(seed: string, maxActiveTurns = 1) {
       allocDeadlineAt: '2026-11-21T00:05:00.000Z',
       maxActiveTurns,
       timestamp: now,
-    });
+    },
   });
   const volume = () => owner.read((sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef }))!;
   const ticket = () => ({
@@ -258,17 +223,15 @@ it('S1 s1-b: a ReadyAck reaches Ready on the Online Epoch after a nonempty reatt
     freshEmpty: false,
   });
   expect(f.sandbox()).toMatchObject({ state: 'allocating' });
-  f.owner.setup((sqlite) =>
-    settleAllocatedSandboxInTransaction(sqlite, {
-      sandboxBindingRef,
-      runtimeTargetId,
-      originPhysicalEpoch: epoch,
-      outcome: 'ready',
-      liveAuthority: true,
-      receiptDigest,
-      timestamp: settleAt,
-    })
-  );
+  f.owner.write('settle', {
+    sandboxBindingRef,
+    runtimeTargetId,
+    originPhysicalEpoch: epoch,
+    outcome: 'ready',
+    liveAuthority: true,
+    receiptDigest,
+    timestamp: settleAt,
+  });
   expect(f.sandbox()).toMatchObject({ state: 'open' });
   expect(
     f.owner.read((sqlite) => readDurableOriginalCommitByRequestId(sqlite, 'original-create'))
@@ -300,7 +263,7 @@ it('rr-s1-commit-path e: binds Stop completion to the original request and retai
   });
   const complete = (key: string, digest: string) => {
     const result = { ...pending, stopRequestId: key, receiptDigest: digest };
-    f.owner.setup((sqlite) => completeSandboxStopAtomicInTransaction(sqlite, result));
+    f.owner.write('stop', result);
   };
   try {
     complete('c'.repeat(64), receiptDigest);
@@ -338,15 +301,13 @@ it('rr-s1-commit-path f: the registered G4 writer cannot grant another repeat at
       WHERE sandbox_runtime_id = ?`)
       .run(stopRequestId, deadline, f.sandboxRuntimeId);
   });
-  f.owner.setup((sqlite) => {
-    expect(
-      reserveSandboxDeleteRepeatInTransaction(sqlite, {
-        sandboxRuntimeId: f.sandboxRuntimeId,
-        deleteRepeatSupported: true,
-        now: settleAt,
-      })
-    ).toMatchObject({ kind: 'dispatch', stopRequestId });
-  });
+  expect(
+    f.owner.write('repeat', {
+      sandboxRuntimeId: f.sandboxRuntimeId,
+      deleteRepeatSupported: true,
+      now: settleAt,
+    })
+  ).toMatchObject({ kind: 'dispatch', stopRequestId });
   const sendCount = () =>
     f.owner.read((sqlite) =>
       sqlite
@@ -427,16 +388,14 @@ it('A8/SC-17: S12, J2 and V2 commit together after verified cleanup readback', a
     );
   const before = { sandbox: f.sandbox(), member: member(), volume: f.volume() };
   const stop = (workspaceCleanupReadbackVerified: boolean) =>
-    f.owner.setup((sqlite) =>
-      completeSandboxStopAtomicInTransaction(sqlite, {
-        sandboxBindingRef,
-        originPhysicalEpoch: epoch,
-        workspaceCleanupReadbackVerified,
-        proofKind: 'stopped_ack',
-        storageSettlement: { ...f.ticket(), outcome: 'available' },
-        timestamp: settleAt,
-      })
-    );
+    f.owner.write('stop', {
+      sandboxBindingRef,
+      originPhysicalEpoch: epoch,
+      workspaceCleanupReadbackVerified,
+      proofKind: 'stopped_ack',
+      storageSettlement: { ...f.ticket(), outcome: 'available' },
+      timestamp: settleAt,
+    });
   expect(() => stop(false)).toThrow('verified Workspace cleanup readback');
   expect({ sandbox: f.sandbox(), member: member(), volume: f.volume() }).toEqual(before);
 
@@ -481,31 +440,26 @@ it('S12/V2 (lane-C 8-05): proved factory cleanup commits Stopped and idle for th
   const f = await allocation('proved-factory-cleanup');
   const reserved = f.volume();
   const ticket = f.ticket();
-  f.owner.setup((sqlite) => {
-    activateWorkerStorageAttachment(
-      { sqlite },
-      {
-        ...ticket,
-        sandboxBindingRef,
-        createOriginPhysicalEpoch: epoch,
-        targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
-        now,
-      }
-    );
-    settleAllocatedSandboxInTransaction(sqlite, {
+  f.owner.write('ready', {
+    activate: {
+      ...ticket,
+      sandboxBindingRef,
+      createOriginPhysicalEpoch: epoch,
+      targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
+      now,
+    },
+    settle: {
       sandboxBindingRef,
       originPhysicalEpoch: epoch,
       outcome: 'ready',
       timestamp: now,
-    });
+    },
   });
   expect(f.sandbox()).toMatchObject({ state: 'open' });
-  f.owner.setup((sqlite) => {
-    beginSandboxStopInTransaction(sqlite, {
-      sandboxRuntimeId: f.sandboxRuntimeId,
-      stopRequestId: 'original-stop',
-      timestamp: now,
-    });
+  f.owner.write('beginStop', {
+    sandboxRuntimeId: f.sandboxRuntimeId,
+    stopRequestId: 'original-stop',
+    timestamp: now,
   });
   expect(f.sandbox()).toMatchObject({ state: 'closing' });
   const attached = f.volume();
@@ -551,21 +505,14 @@ it('S12/V2 (lane-C 8-05): proved factory cleanup commits Stopped and idle for th
 it('A9/D13: unreadable inspect preserves the writer; exact V3 loss cannot be released to Ready', async () => {
   const f = await allocation('writer-hold');
   const generation = f.volume().attachmentGeneration;
-  f.owner.setup((sqlite) => {
-    sqlite
-      .prepare(
-        "UPDATE sandbox_runtime_records SET lifecycle_state = 'lost', cleanup_state = 'unknown' WHERE sandbox_runtime_id = ?"
-      )
-      .run(f.sandboxRuntimeId);
-    completeSandboxStopAtomicInTransaction(sqlite, {
-      sandboxBindingRef,
-      originPhysicalEpoch: epoch,
-      workspaceCleanupReadbackVerified: true,
-      proofKind: 'host_fence_or_watermark',
-      storageSettlement: { ...f.ticket(), outcome: 'inspect_unreadable' },
-      timestamp: settleAt,
-    });
+  f.owner.write('lostHold', {
+    sandboxRuntimeId: f.sandboxRuntimeId,
+    sandboxBindingRef,
+    epoch,
+    settleAt,
+    ticket: f.ticket(),
   });
+
   await f.owner.reopen();
   expect(f.sandbox()).toMatchObject({ state: 'stopped' });
   expect(f.volume()).toMatchObject({
@@ -578,15 +525,13 @@ it('A9/D13: unreadable inspect preserves the writer; exact V3 loss cannot be rel
   await expect(f.resolveHeld(2)).rejects.toThrow();
   expect(f.volume()).toEqual(held);
   const resolve = (attachmentGeneration: number) =>
-    f.owner.setup((sqlite) =>
-      resolveWorkerStorageWriterHoldInTransaction(sqlite, {
-        ...f.ticket(),
-        attachmentGeneration,
-        sandboxBindingRef,
-        outcome: 'lost',
-        timestamp: settleAt,
-      })
-    );
+    f.owner.write('resolveHold', {
+      ...f.ticket(),
+      attachmentGeneration,
+      sandboxBindingRef,
+      outcome: 'lost',
+      timestamp: settleAt,
+    });
   expect(() => resolve(generation + 1)).toThrow('revision changed');
   expect(f.volume()).toEqual(held);
   resolve(generation);
@@ -621,15 +566,11 @@ it('G4/SC-58: two lost Delete copies leave the original repeat eligible after re
       .run(original, deadline, f.sandboxRuntimeId)
   );
   const reserve = (timestamp: string, deleteRepeatSupported = true) => {
-    let result!: SandboxDeleteRepeatDecision;
-    f.owner.setup((sqlite) => {
-      result = reserveSandboxDeleteRepeatInTransaction(sqlite, {
-        sandboxRuntimeId: f.sandboxRuntimeId,
-        deleteRepeatSupported,
-        now: timestamp,
-      });
+    return f.owner.write('repeat', {
+      sandboxRuntimeId: f.sandboxRuntimeId,
+      deleteRepeatSupported,
+      now: timestamp,
     });
-    return result;
   };
   const volumeBefore = f.volume();
   let opportunity = now;
@@ -663,14 +604,12 @@ it('G4/SC-58: two lost Delete copies leave the original repeat eligible after re
 
 it('D17/SC-04: a first-carriage mismatch withdraws its slot, but a repeat requires exact late settlement', async () => {
   const f = await allocation('p3-inspection');
-  f.owner.setup((sqlite) =>
-    settleAllocatedSandboxInTransaction(sqlite, {
-      sandboxBindingRef,
-      originPhysicalEpoch: epoch,
-      outcome: 'ready',
-      timestamp: now,
-    })
-  );
+  f.owner.write('settle', {
+    sandboxBindingRef,
+    originPhysicalEpoch: epoch,
+    outcome: 'ready',
+    timestamp: now,
+  });
   const slot = () =>
     f.owner.read((sqlite) =>
       sqlite
@@ -680,16 +619,14 @@ it('D17/SC-04: a first-carriage mismatch withdraws its slot, but a repeat requir
         .get()
     );
   const decide = (firstCarriage: boolean, operationId: string) =>
-    f.owner.setup((sqlite) =>
-      withdrawOrContradictP3InspectionInTransaction(sqlite, {
-        harnessInstanceId: 'harness',
-        operationId,
-        sequence: 7,
-        firstCarriage,
-        reason: 'roster mismatch',
-        timestamp: settleAt,
-      })
-    );
+    f.owner.write('inspect', {
+      harnessInstanceId: 'harness',
+      operationId,
+      sequence: 7,
+      firstCarriage,
+      reason: 'roster mismatch',
+      timestamp: settleAt,
+    });
   f.owner.setup((sqlite) =>
     sqlite
       .prepare(`INSERT INTO harness_instance_records (
@@ -718,16 +655,14 @@ it('D17/SC-04: a first-carriage mismatch withdraws its slot, but a repeat requir
     nextSequence: 7,
   });
   const settle = (sequence: number) =>
-    f.owner.setup((sqlite) =>
-      settleP3UnknownOperationInTransaction(sqlite, {
-        harnessInstanceId: 'harness',
-        operationId: 'sent-original',
-        sequence,
-        resultJson: '{}',
-        resultFingerprint: 'f'.repeat(64),
-        timestamp: settleAt,
-      })
-    );
+    f.owner.write('settleUnknown', {
+      harnessInstanceId: 'harness',
+      operationId: 'sent-original',
+      sequence,
+      resultJson: '{}',
+      resultFingerprint: 'f'.repeat(64),
+      timestamp: settleAt,
+    });
   expect(() => settle(8)).toThrow('exact original operation');
   expect(slot()).toMatchObject({ state: 'unknown' });
   settle(7);
@@ -757,71 +692,20 @@ it.each(['idle', 'queued', 'dispatched', 'unknown'] as const)(
     };
     const participantId = testEntityId('sp', 'task-member');
     const launch = 'original-session-open';
-    f.owner.setup((sqlite) => {
-      settleAllocatedSandboxInTransaction(sqlite, {
-        sandboxBindingRef,
-        originPhysicalEpoch: epoch,
-        outcome: 'ready',
-        timestamp: now,
-      });
-      sqlite
-        .prepare(`INSERT INTO harness_instance_records (
-      harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
-      runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
-      max_open_sessions, max_active_turns, open_session_count, active_turn_count,
-      lifecycle_state, drain_state, next_sequence, operation_state, operation_id,
-      operation_sequence, operation, created_at, updated_at
-    ) VALUES ('harness', ?, 'harness-ref', 'compatibility', 'codex', 'codex', '1', 1,
-      '{}', 8, 1, 0, 0, 'open', 'accepting', 1, ?, ?, ?, ?, ?, ?)`)
-        .run(
-          f.sandboxRuntimeId,
-          operationState,
-          operationState === 'idle' ? null : launch,
-          operationState === 'idle' ? null : 1,
-          operationState === 'idle' ? null : 'session.open',
-          now,
-          now
-        );
-      sqlite
-        .prepare(`INSERT INTO harness_handles (
-      harness_handle_id, harness_instance_id, launch_id, workspace_id,
-      thread_id, binding_compatibility_key, effective_setup_generation, native_handle_state,
-      next_turn_sequence, cleanup_state, created_at, updated_at, image_digest
-    ) VALUES ('binding', 'harness', 'session', 'workspace', 'thread', 'compatible', 1, 'none',
-      0, 'clean', ?, ?, 'image')`)
-        .run(now, now);
-      joinSandboxParticipantInTransaction(sqlite, {
-        ...address,
-        sandboxRuntimeId: f.sandboxRuntimeId,
-        participantId,
-        launchId: 'session',
-        agentId: 'agent',
-        turnId: 'turn',
-        runOccurrenceId: 'run',
-        principalId: 'principal',
-        role: 'worker',
-        sharingGroup: 'group',
-        exposureDigest: 'digest',
-        exposureVersion: '1',
-        physicalGroupId: 'physical-group',
-        originalLaunchRef: launch,
-        launchSpecDigest: 'spec',
-        originalPlacementRef: 'placement',
-        attemptId: 'attempt',
-        harnessHandleId: 'binding',
-        harnessInstanceId: 'harness',
-        harnessSequence: 1,
-        timestamp: settleAt,
-      });
+    f.owner.write('taskMember', {
+      address,
+      operationState,
+      participantId,
+      launch,
+      sandboxRuntimeId: f.sandboxRuntimeId,
+      sandboxBindingRef,
+      epoch,
+      now,
+      settleAt,
     });
+
     await f.owner.reopen();
-    f.owner.setup((sqlite) =>
-      sealTaskParticipantIngress(
-        sqlite,
-        { ...address, timestamp: settleAt },
-        (turnId) => turnId === 'turn'
-      )
-    );
+    f.owner.write('seal', { ...address, timestamp: settleAt });
     const read = () => f.owner.read((sqlite) => readTaskIngressProof(sqlite, address)?.members);
     if (operationState === 'queued' || operationState === 'idle') {
       const j2Key = `participant-close:${participantId}:J2`;
@@ -854,17 +738,11 @@ it.each(['idle', 'queued', 'dispatched', 'unknown'] as const)(
           readDurableOriginalCommitByKey(sqlite, `participant-never-sent:${launch}`)
         )
       ).toBeNull();
-      f.owner.setup((sqlite) => {
-        beginSandboxStopInTransaction(sqlite, {
-          sandboxRuntimeId: f.sandboxRuntimeId,
-          sandboxBindingRef,
-          stopRequestId: 'a'.repeat(64),
-          timestamp: settleAt,
-        });
-        markSandboxStopLostInTransaction(sqlite, {
-          sandboxRuntimeId: f.sandboxRuntimeId,
-          timestamp: settleAt,
-        });
+      f.owner.write('stopLost', {
+        sandboxRuntimeId: f.sandboxRuntimeId,
+        sandboxBindingRef,
+        stopRequestId: 'a'.repeat(64),
+        timestamp: settleAt,
       });
       expect(read()).toMatchObject([
         { participantId, j2Key: null, isolationKey: `sandbox-lost:${f.sandboxRuntimeId}:${epoch}` },
@@ -878,14 +756,12 @@ it.each(['changed spec', 'competing resident'] as const)(
   async (fault) => {
     // N=2 leaves space for an independent member: mere capacity denial must not pass this case.
     const f = await allocation(`t1-join-${fault}`, 2);
-    f.owner.setup((sqlite) =>
-      settleAllocatedSandboxInTransaction(sqlite, {
-        sandboxBindingRef,
-        originPhysicalEpoch: epoch,
-        outcome: 'ready',
-        timestamp: now,
-      })
-    );
+    f.owner.write('settle', {
+      sandboxBindingRef,
+      originPhysicalEpoch: epoch,
+      outcome: 'ready',
+      timestamp: now,
+    });
     const key = 'exact-launch';
     const input = {
       workspaceId: 'workspace',
@@ -912,8 +788,7 @@ it.each(['changed spec', 'competing resident'] as const)(
       harnessSequence: 1,
       timestamp: settleAt,
     };
-    const join = (spec = input) =>
-      f.owner.setup((sqlite) => joinSandboxParticipantInTransaction(sqlite, spec));
+    const join = (spec = input) => f.owner.write('join', spec);
     const read = () =>
       f.owner.read((sqlite) => ({
         members: sqlite
@@ -963,40 +838,36 @@ it('S4/S5/S7, J1/J2: BIND reuses the place; J2 cannot undo an original whole Sto
   const first = testEntityId('sp', 'first-member');
   const next = testEntityId('sp', 'next-member');
   const join = (participantId: string) =>
-    f.owner.setup((sqlite) =>
-      joinSandboxParticipantInTransaction(sqlite, {
-        ...placement,
-        participantId,
-        launchId: `session-${participantId}`,
-        agentId: 'agent',
-        threadId: `thread-${participantId}`,
-        turnId: 'run-a',
-        runOccurrenceId: 'run-a',
-        principalId: 'principal',
-        role: 'harness',
-        sharingGroup: 'group',
-        exposureDigest: 'digest',
-        exposureVersion: '1',
-        physicalGroupId: 'physical-group',
-        originalLaunchRef: `launch-${participantId}`,
-        launchSpecDigest: 'spec',
-        originalPlacementRef: 'placement',
-        attemptId: 'attempt-a',
-        harnessHandleId: `binding-${participantId}`,
-        harnessInstanceId: `harness-${participantId}`,
-        harnessSequence: 1,
-        timestamp: settleAt,
-      })
-    );
+    f.owner.write('join', {
+      ...placement,
+      participantId,
+      launchId: `session-${participantId}`,
+      agentId: 'agent',
+      threadId: `thread-${participantId}`,
+      turnId: 'run-a',
+      runOccurrenceId: 'run-a',
+      principalId: 'principal',
+      role: 'harness',
+      sharingGroup: 'group',
+      exposureDigest: 'digest',
+      exposureVersion: '1',
+      physicalGroupId: 'physical-group',
+      originalLaunchRef: `launch-${participantId}`,
+      launchSpecDigest: 'spec',
+      originalPlacementRef: 'placement',
+      attemptId: 'attempt-a',
+      harnessHandleId: `binding-${participantId}`,
+      harnessInstanceId: `harness-${participantId}`,
+      harnessSequence: 1,
+      timestamp: settleAt,
+    });
   const close = (participantId: string, phase: 'begin' | 'dispose') =>
-    f.owner.setup((sqlite) =>
-      closeSandboxParticipantInTransaction(sqlite, {
-        ...placement,
-        participantId,
-        phase,
-        timestamp: settleAt,
-      })
-    );
+    f.owner.write('close', {
+      ...placement,
+      participantId,
+      phase,
+      timestamp: settleAt,
+    });
   const readMember = (participantId: string) =>
     f.owner.read((sqlite) =>
       sqlite
@@ -1011,26 +882,22 @@ it('S4/S5/S7, J1/J2: BIND reuses the place; J2 cannot undo an original whole Sto
     lifecycle_state AS state FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
         .get(f.sandboxRuntimeId)
     );
-  f.owner.setup((sqlite) =>
-    settleAllocatedSandboxInTransaction(sqlite, {
-      sandboxBindingRef,
-      originPhysicalEpoch: epoch,
-      outcome: 'ready',
-      timestamp: settleAt,
-    })
-  );
+  f.owner.write('settle', {
+    sandboxBindingRef,
+    originPhysicalEpoch: epoch,
+    outcome: 'ready',
+    timestamp: settleAt,
+  });
   const adopt = (expectedStorageRevision: number, witness: boolean) =>
-    f.owner.setup((sqlite) =>
-      adoptIdleSandboxInTransaction(sqlite, {
-        sandboxRuntimeId: f.sandboxRuntimeId,
-        storageRef,
-        expectedStorageRevision,
-        expectedAttachmentGeneration: f.ticket().attachmentGeneration,
-        bootId: 'new-boot',
-        preBootOriginalCensusWitnessVerified: witness,
-        timestamp: settleAt,
-      })
-    );
+    f.owner.write('adopt', {
+      sandboxRuntimeId: f.sandboxRuntimeId,
+      storageRef,
+      expectedStorageRevision,
+      expectedAttachmentGeneration: f.ticket().attachmentGeneration,
+      bootId: 'new-boot',
+      preBootOriginalCensusWitnessVerified: witness,
+      timestamp: settleAt,
+    });
   // r14/admission.bind: do not rely on the pre-boot census after the selected Volume revision changed.
   expect(() => adopt(f.ticket().expectedRevision + 1, false)).toThrow('revision_conflict');
   expect(() => adopt(f.ticket().expectedRevision, false)).toThrow('census witness');
@@ -1046,17 +913,15 @@ it('S4/S5/S7, J1/J2: BIND reuses the place; J2 cannot undo an original whole Sto
   join(first);
   join(first); // Exact retry must not charge the only place twice.
   expect(() => join(next)).toThrow('capacity N is exhausted');
-  f.owner.setup((sqlite) =>
-    bindIdleParticipantInTransaction(sqlite, {
-      ...placement,
-      participantId: first,
-      turnId: 'run-b',
-      runOccurrenceId: 'run-b',
-      attemptId: 'attempt-b',
-      harnessSequence: 2,
-      timestamp: settleAt,
-    })
-  );
+  f.owner.write('bind', {
+    ...placement,
+    participantId: first,
+    turnId: 'run-b',
+    runOccurrenceId: 'run-b',
+    attemptId: 'attempt-b',
+    harnessSequence: 2,
+    timestamp: settleAt,
+  });
   expect(readMember(first)).toEqual({ state: 'claimed', run: 'run-b' });
   expect(slot()).toMatchObject({ revision: 1 });
   close(first, 'begin');
@@ -1065,13 +930,11 @@ it('S4/S5/S7, J1/J2: BIND reuses the place; J2 cannot undo an original whole Sto
   expect(slot()).toMatchObject({ state: 'open', pinned: 0 });
   join(next);
   // Claimed alone is not boot-busy (D4/D17); use the real S7 owner for this teardown cut.
-  f.owner.setup((sqlite) =>
-    beginSandboxStopInTransaction(sqlite, {
-      sandboxRuntimeId: f.sandboxRuntimeId,
-      stopRequestId: 'member-lifecycle-whole-stop',
-      timestamp: settleAt,
-    })
-  );
+  f.owner.write('beginStop', {
+    sandboxRuntimeId: f.sandboxRuntimeId,
+    stopRequestId: 'member-lifecycle-whole-stop',
+    timestamp: settleAt,
+  });
   await f.owner.reopen();
   expect(slot()).toMatchObject({ state: 'closing', pinned: 1 });
   expect(readMember(next)).toMatchObject({ state: 'closing' });

@@ -20,7 +20,6 @@ import {
 } from 'typescript6';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { prepareNanoHostOwner } from '../app.js';
-
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -31,17 +30,11 @@ import { applyMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import {
-  allocateSandboxInTransaction,
-  beginSandboxStopInTransaction,
-  completeSandboxStopAtomicInTransaction,
-  settleAllocatedSandboxInTransaction,
-} from '../storage/sandbox-allocation-native.js';
-import { joinSandboxParticipantInTransaction } from '../storage/sandbox-participant-native.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { fixtureSandboxIdentity as nanoHostSandboxId } from '../test-support/sandbox-identity.js';
 import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import {
@@ -139,13 +132,11 @@ describe('durable NanoHost RuntimeTarget authority', () => {
     ).resolves.toMatchObject({ slotCount: 2 });
     await owner.reopen();
     const reserve = (seed: string) =>
-      owner.setup((sqlite) =>
-        allocateSandboxInTransaction(sqlite, {
-          ...testVolumeAllocation(physicalEpochA, coordinates.observedAt, seed).sandboxAllocation,
-          runtimeTargetId: targetId,
-          timestamp: coordinates.observedAt,
-        })
-      );
+      sandboxFixture(owner.sqlite.name)('allocate', {
+        ...testVolumeAllocation(physicalEpochA, coordinates.observedAt, seed).sandboxAllocation,
+        runtimeTargetId: targetId,
+        timestamp: coordinates.observedAt,
+      });
     reserve('initial');
     const contenders = await Promise.allSettled(
       ['left', 'right'].map(async (seed) => reserve(seed))
@@ -902,71 +893,15 @@ it('H1 and S3/S8/S9/S10/J1: only lease loss quarantines the Host and its live Sa
       [testEntityId('sbxi', 'host-loss-stopping'), 'closing', 'ready', 'draining'],
       [testEntityId('sbxi', 'host-loss-stopped'), 'stopped', 'unknown', 'draining'],
     ] as const;
-    sqlite.transaction(() => {
-      for (const [id, state] of sandboxes) {
-        allocateSandboxInTransaction(sqlite, {
-          sandboxRuntimeId: id,
-          runtimeTargetId: bootTarget.targetId,
-          originPhysicalEpoch: physicalEpochA,
-          sandboxBindingRef: `binding-${id}`,
-          sandboxIntegrationBindingRef: `integration-${id}`,
-          sandboxCompatibilityKey: 'compatibility',
-          imageDigest: 'image',
-          createRequestId: `create-${id}`,
-          allocDeadlineAt: now,
-          maxActiveTurns: 1,
-          timestamp: bootTarget.observedAt,
-        });
-        if (state === 'open') {
-          settleAllocatedSandboxInTransaction(sqlite, {
-            sandboxBindingRef: `binding-${id}`,
-            originPhysicalEpoch: physicalEpochA,
-            outcome: 'ready',
-            timestamp: bootTarget.observedAt,
-          });
-        } else if (state === 'closing') {
-          beginSandboxStopInTransaction(sqlite, {
-            sandboxRuntimeId: id,
-            stopRequestId: `stop-${id}`,
-            timestamp: bootTarget.observedAt,
-          });
-        } else if (state === 'stopped') {
-          completeSandboxStopAtomicInTransaction(sqlite, {
-            sandboxBindingRef: `binding-${id}`,
-            sandboxRuntimeId: id,
-            originPhysicalEpoch: physicalEpochA,
-            workspaceCleanupReadbackVerified: true,
-            proofKind: 'stopped_ack',
-            timestamp: bootTarget.observedAt,
-          });
-        }
-      }
-      joinSandboxParticipantInTransaction(sqlite, {
-        participantId: testEntityId('sp', 'member'),
-        workspaceId: 'ws',
-        dbGeneration: 1,
-        sandboxRuntimeId: busy,
-        launchId: 'session',
-        agentId: 'agent',
-        threadId: 'thread',
-        turnId: 'turn',
-        runOccurrenceId: 'run',
-        principalId: 'principal',
-        role: 'harness',
-        sharingGroup: 'group',
-        exposureDigest: 'digest',
-        exposureVersion: '1',
-        physicalGroupId: 'physical-group',
-        originalLaunchRef: 'launch',
-        launchSpecDigest: 'spec',
-        originalPlacementRef: 'placement',
-        attemptId: 'attempt',
-        harnessHandleId: 'session-binding',
-        harnessInstanceId: 'harness',
-        harnessSequence: 1,
-        timestamp: bootTarget.observedAt,
-      });
-    })();
+    sandboxFixture(sqlite.name)('census', {
+      now,
+      sandboxes,
+      targetId: bootTarget.targetId,
+      observedAt: bootTarget.observedAt,
+      busy,
+      physicalEpoch: physicalEpochA,
+      participantId: testEntityId('sp', 'member'),
+    });
     const readState = sqlite
       .prepare('SELECT lifecycle_state FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
       .pluck();

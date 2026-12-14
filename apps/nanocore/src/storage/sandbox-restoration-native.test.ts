@@ -3,7 +3,6 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { closeSchedulerExecutionAttemptWithoutEffects } from '../runtime/execution-attempts.js';
 import {
   claimNanoHostIdleCaptureDrain,
@@ -30,6 +29,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import {
   fixtureSandboxIdentity as nanoHostBackendSessionId,
   fixtureSandboxIdentity as nanoHostSandboxId,
@@ -43,10 +43,6 @@ import {
 import { type CoreDb, openCoreDb, openWorkspaceDb, type WorkspaceDb } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
-import {
-  allocateSandboxInTransaction,
-  settleAllocatedSandboxInTransaction,
-} from './sandbox-allocation-native.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 const roots: string[] = [];
@@ -231,31 +227,31 @@ async function fixture(capture = false, drain = true, idle = false) {
   workspace.sqlite.close();
   // Harness creation requires the admitted Ready Sandbox record: stage the allocation and
   // its Ready settlement through the production owners before opening the Harness.
-  mutateAdmittedTestNanoHost(db, (sqlite) => {
-    if (!capture) {
-      allocateSandboxInTransaction(sqlite, {
-        allocDeadlineAt: new Date(Date.parse(timestamp) + 300_000).toISOString(),
-        createRequestId: createHash('sha256')
-          .update(JSON.stringify([physicalEpoch, sandboxRuntimeId, sandboxBindingRef]))
-          .digest('hex'),
-        imageDigest: `sha256:${'f'.repeat(64)}`,
-        maxActiveTurns: 1,
-        originPhysicalEpoch: physicalEpoch,
-        runtimeTargetId: target.targetId,
-        sandboxBindingRef,
-        sandboxCompatibilityKey: compatibility,
-        sandboxIntegrationBindingRef: 'restore-integration',
-        sandboxRuntimeId,
-        timestamp,
-      });
-    }
-    settleAllocatedSandboxInTransaction(sqlite, {
+  sandboxFixture(db)('ready', {
+    allocation: capture
+      ? undefined
+      : {
+          allocDeadlineAt: new Date(Date.parse(timestamp) + 300_000).toISOString(),
+          createRequestId: createHash('sha256')
+            .update(JSON.stringify([physicalEpoch, sandboxRuntimeId, sandboxBindingRef]))
+            .digest('hex'),
+          imageDigest: `sha256:${'f'.repeat(64)}`,
+          maxActiveTurns: 1,
+          originPhysicalEpoch: physicalEpoch,
+          runtimeTargetId: target.targetId,
+          sandboxBindingRef,
+          sandboxCompatibilityKey: compatibility,
+          sandboxIntegrationBindingRef: 'restore-integration',
+          sandboxRuntimeId,
+          timestamp,
+        },
+    settle: {
       originPhysicalEpoch: physicalEpoch,
       outcome: 'ready',
       sandboxBindingRef,
       ...(capture ? { attemptId } : {}),
       timestamp,
-    });
+    },
   });
   await createNanoHostHarnessRuntime(owner, {
     adapterId: 'codex',

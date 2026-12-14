@@ -17,7 +17,6 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -31,7 +30,6 @@ import {
   dispatchNanoHostHarnessOperation as dispatchFixtureHarnessOperation,
   queueNanoHostHarnessOperation,
   settleNanoHostHarnessOperation,
-  testNanoHostParticipantOwner,
 } from '../test-support/nanohost-harness.js';
 import {
   readTestNativeAttemptEvidence,
@@ -39,10 +37,10 @@ import {
   seedTestNanoHostCompletedWorkspaceHandoff,
 } from '../test-support/nanohost-worker-lease.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import {
   createTestHarnessOnReadySandbox,
   setTestNanoHostSandboxSlots,
-  stopTestReadySandbox,
 } from '../test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { readAdmittedTestNanoHostRefusing } from '../test-support/tail-port-a.js';
@@ -507,13 +505,11 @@ describe('private NanoHost Harness records', () => {
               .prepare('SELECT * FROM harness_handles WHERE harness_handle_id=?')
               .get('agent-session-binding-1'),
           }));
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-          beginSandboxStopInTransaction(sqlite, {
-            sandboxRuntimeId,
-            stopRequestId: 'local-drain-pin',
-            timestamp: now,
-          })
-        );
+        sandboxFixture(coreDb)('beginStop', {
+          sandboxRuntimeId,
+          stopRequestId: 'local-drain-pin',
+          timestamp: now,
+        });
         const before = read();
         expect(before.sandbox).toMatchObject({ lifecycle_state: 'closing' });
         expect(before.binding).toBeDefined();
@@ -1979,7 +1975,11 @@ describe('private NanoHost Harness records', () => {
           runtimeTargetId: 'nanohost-a1',
           timestamp: '2098-08-21T00:00:03.000Z',
         })
-      ).rejects.toThrow(/publication physical Epoch is not current/i);
+      ).rejects.toMatchObject({
+        name: 'ControlStoreWorkerError',
+        code: 'precondition',
+        commit: 'not-committed',
+      });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
@@ -4336,14 +4336,12 @@ describe('private NanoHost Harness records', () => {
 });
 
 function stopFixtureSandbox(coreDb: ReturnType<typeof openCoreDb>) {
-  return mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-    stopTestReadySandbox(sqlite, {
-      sandboxBindingRef: 'sandbox-binding-1',
-      sandboxRuntimeId: incarnation,
-      originPhysicalEpoch: physicalEpoch,
-      timestamp: now,
-    })
-  );
+  return sandboxFixture(coreDb)('stopHarness', {
+    sandboxBindingRef: 'sandbox-binding-1',
+    sandboxRuntimeId: incarnation,
+    originPhysicalEpoch: physicalEpoch,
+    timestamp: now,
+  });
 }
 
 /** Returns one submitted fixture Turn's exact start lineage without minted route credentials. */
@@ -4652,33 +4650,31 @@ function joinFixtureParticipant(
   thread = index
 ) {
   const run = testEntityId('attempt', `lease-${index}`);
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-    testNanoHostParticipantOwner.joinParticipant(sqlite, {
-      workspaceId: testEntityId('ws', 'workspace-1'),
-      dbGeneration: 1,
-      sandboxRuntimeId: incarnation,
-      participantId: testEntityId('sp', `participant-${index}`),
-      launchId: testEntityId('launch', `agent-session-${index}`),
-      agentId: 'agent-1',
-      threadId: testEntityId('th', `thread-${thread}`),
-      turnId: testEntityId('tu', `turn-${index}`),
-      runOccurrenceId: run,
-      principalId: 'usr_00000000-0000-7bb1-ad15-a58cc38146bf',
-      role: 'worker',
-      sharingGroup: 'fixture',
-      exposureDigest: 'sha256:' + 'a'.repeat(64),
-      exposureVersion: `package-snapshot-${index}`,
-      physicalGroupId: `process-${index}`,
-      originalLaunchRef: `launch-${index}`,
-      launchSpecDigest: `spec-${index}`,
-      originalPlacementRef: 'sandbox-binding-1',
-      attemptId: run,
-      harnessHandleId: `agent-session-binding-${index === thread ? index : 'same-thread'}`,
-      harnessInstanceId,
-      harnessSequence: 0,
-      timestamp: now,
-    })
-  );
+  sandboxFixture(coreDb)('join', {
+    workspaceId: testEntityId('ws', 'workspace-1'),
+    dbGeneration: 1,
+    sandboxRuntimeId: incarnation,
+    participantId: testEntityId('sp', `participant-${index}`),
+    launchId: testEntityId('launch', `agent-session-${index}`),
+    agentId: 'agent-1',
+    threadId: testEntityId('th', `thread-${thread}`),
+    turnId: testEntityId('tu', `turn-${index}`),
+    runOccurrenceId: run,
+    principalId: 'usr_00000000-0000-7bb1-ad15-a58cc38146bf',
+    role: 'worker',
+    sharingGroup: 'fixture',
+    exposureDigest: 'sha256:' + 'a'.repeat(64),
+    exposureVersion: `package-snapshot-${index}`,
+    physicalGroupId: `process-${index}`,
+    originalLaunchRef: `launch-${index}`,
+    launchSpecDigest: `spec-${index}`,
+    originalPlacementRef: 'sandbox-binding-1',
+    attemptId: run,
+    harnessHandleId: `agent-session-binding-${index === thread ? index : 'same-thread'}`,
+    harnessInstanceId,
+    harnessSequence: 0,
+    timestamp: now,
+  });
 }
 
 /** Combines the exact bytes of the two files that now hold the original witness. */

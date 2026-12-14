@@ -29,10 +29,6 @@ import { applyMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
 import {
-  allocateSandboxInTransaction,
-  settleAllocatedSandboxInTransaction,
-} from '../storage/sandbox-allocation-native.js';
-import {
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
@@ -40,6 +36,7 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
@@ -885,8 +882,8 @@ describe('administrator runtime cleanup view', () => {
           `SELECT physical_epoch AS physicalEpoch FROM nanohost_runtime_targets WHERE target_id = 'target_cleanup'`
         )
         .get() as { readonly physicalEpoch: string };
-      db.transaction(() => {
-        allocateSandboxInTransaction(db, {
+      sandboxFixture(db.name)('stage', {
+        allocation: {
           sandboxRuntimeId: id,
           runtimeTargetId: 'target_cleanup',
           originPhysicalEpoch: target.physicalEpoch,
@@ -898,16 +895,17 @@ describe('administrator runtime cleanup view', () => {
           allocDeadlineAt: NOW,
           maxActiveTurns: 1,
           timestamp: CREATED,
-        });
-        if (lifecycleState === 'lost') {
-          settleAllocatedSandboxInTransaction(db, {
-            sandboxBindingRef: 'sandbox_binding_pending',
-            originPhysicalEpoch: target.physicalEpoch,
-            outcome: 'lost',
-            timestamp: CREATED,
-          });
-        }
-      })();
+        },
+        settle:
+          lifecycleState === 'lost'
+            ? {
+                sandboxBindingRef: 'sandbox_binding_pending',
+                originPhysicalEpoch: target.physicalEpoch,
+                outcome: 'lost',
+                timestamp: CREATED,
+              }
+            : undefined,
+      });
       const result = await read(input);
       expect.soft(result.sources.find(({ source }) => source === 'sandbox-runtime')).toMatchObject({
         availability: 'available',
