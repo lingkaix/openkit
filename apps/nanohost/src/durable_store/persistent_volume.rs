@@ -347,6 +347,10 @@ impl PersistentVolumeStore {
         ctx: &ExecCtx,
     ) -> Result<ImageStorageLayout, &'static str> {
         crate::contract::Contract::validate_digest(digest)?;
+        #[cfg(test)]
+        if let Some(layout) = self.fixture_prepared_layout(digest) {
+            return Ok(layout);
+        }
         let output = self.docker_output_with_ctx(
             &["image", "inspect", "--format", "{{json .}}", digest],
             ctx,

@@ -8,6 +8,10 @@ use super::{
 };
 
 impl TargetTable {
+    pub fn test_sandbox_state_len(&self) -> usize {
+        self.sandbox_state.len()
+    }
+
     pub fn test_standing_bootstrap_count(&self) -> usize {
         self.sandbox_state
             .values()

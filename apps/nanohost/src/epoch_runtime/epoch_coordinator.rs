@@ -1902,6 +1902,11 @@ impl EpochCoordinator {
 
     /// Returns a cloned handle to the persistent volume store.
     pub fn persistent_volumes_handle(&self) -> PersistentVolumeStore {
+        #[cfg(test)]
+        if let Some(layout) = &self.fixture_storage_layout {
+            self.persistent_volumes
+                .set_fixture_prepared_layout(layout.clone());
+        }
         self.persistent_volumes.clone()
     }
 

@@ -677,6 +677,10 @@ impl AttemptHandle {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
             (outcome, ticket)
         };
+        #[cfg(test)]
+        if !self.is_release {
+            super::test_points::record_blocking_job_queued();
+        }
         let joined = if self.is_release {
             // R10 / B9: approved Stop runs on its own release worker pool independent of Tokio's
             // ordinary blocking pool so busy ordinary work never stalls ingress close or teardown.

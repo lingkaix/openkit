@@ -436,6 +436,8 @@ impl CredentialCarrier {
         let sealed = secret
             .seal_for_delivery()
             .map_err(|_| CarrierImportError::PreWriteRefused(INVALID))?;
+        #[cfg(test)]
+        crate::exec_core::test_points::hit_sealed_before_delivery_drop_blocking();
         // The binding remains the same inode. No rename or remount can update a
         // read-only single-file bind; callers must stop readers around this write.
         file.seek(SeekFrom::Start(0))

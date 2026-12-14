@@ -8,6 +8,10 @@ use super::{
 };
 
 impl HostControl {
+    pub(crate) fn target_count_for_test(&self) -> usize {
+        self.targets.test_sandbox_state_len()
+    }
+
     pub(crate) fn sandbox_facts(&self, sandbox_id: &str) -> Option<&SandboxFacts> {
         self.targets.test_sandbox_facts(sandbox_id)
     }

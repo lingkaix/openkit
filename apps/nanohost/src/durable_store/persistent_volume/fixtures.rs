@@ -1,9 +1,14 @@
 //! Test-only fixtures for `durable_store::persistent_volume`.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Value, json};
+
+static FIXTURE_PREPARED_LAYOUTS: OnceLock<Mutex<BTreeMap<(PathBuf, String), ImageStorageLayout>>> =
+    OnceLock::new();
 
 use crate::contract::{
     StorageAttachmentRequest, VolumeMount, validate_digest, validate_opaque_ref,
@@ -16,6 +21,21 @@ use super::{
 };
 
 impl PersistentVolumeStore {
+    pub(crate) fn set_fixture_prepared_layout(&self, layout: ImageStorageLayout) {
+        let map = FIXTURE_PREPARED_LAYOUTS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((self.root.clone(), layout.image_digest.clone()), layout);
+    }
+
+    pub(super) fn fixture_prepared_layout(&self, digest: &str) -> Option<ImageStorageLayout> {
+        let map = FIXTURE_PREPARED_LAYOUTS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(self.root.clone(), digest.to_owned()))
+            .cloned()
+    }
+
     pub(crate) fn open_for_test(root: PathBuf, docker_socket: PathBuf) -> Self {
         Self::open_at(root, docker_socket, unsafe { libc::geteuid() })
             .expect("open test persistent volume store")

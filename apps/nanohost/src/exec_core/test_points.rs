@@ -622,3 +622,37 @@ pub(crate) fn record_completed_tick() {
 pub(crate) fn completed_ticks() -> usize {
     COMPLETED_TICKS.load(Ordering::SeqCst)
 }
+
+// === 13. R1 points: H7 queued ordinary blocking job, H11 sealed-before-drop, H13 post-layout-refusal ===
+
+static ORDINARY_BLOCKING_QUEUED: AtomicUsize = AtomicUsize::new(0);
+static SEALED_BEFORE_DELIVERY_DROP_SLOT: OnceLock<PauseSlot> = OnceLock::new();
+static AFTER_LAYOUT_REFUSAL_SLOT: OnceLock<PauseSlot> = OnceLock::new();
+
+pub(crate) fn record_blocking_job_queued() {
+    ORDINARY_BLOCKING_QUEUED.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn blocking_jobs_queued() -> usize {
+    ORDINARY_BLOCKING_QUEUED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn arm_sealed_before_delivery_drop() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&SEALED_BEFORE_DELIVERY_DROP_SLOT))
+}
+
+pub(crate) fn hit_sealed_before_delivery_drop_blocking() {
+    if let Some(p) = current_slot(slot(&SEALED_BEFORE_DELIVERY_DROP_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+pub(crate) fn arm_after_layout_refusal() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&AFTER_LAYOUT_REFUSAL_SLOT))
+}
+
+pub(crate) async fn hit_after_layout_refusal_async() {
+    if let Some(p) = current_slot(slot(&AFTER_LAYOUT_REFUSAL_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}

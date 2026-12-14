@@ -1986,6 +1986,8 @@ async fn classify_pre_dispatch_storage_failure<T>(
     has_live_sandbox_named: bool,
     storage: &StorageAttachmentRequest,
 ) -> IssueResult<T> {
+    #[cfg(test)]
+    crate::exec_core::test_points::hit_after_layout_refusal_async().await;
     let has_no_live = !has_live_sandbox_named;
     let volumes = deps.persistent_volumes.clone();
     let storage_clone = storage.clone();
