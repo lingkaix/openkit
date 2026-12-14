@@ -332,7 +332,7 @@ it('rolls back V1 on a pin abort or foreign incarnation, then refuses a second a
         read: value.read,
         write: value.owner.writeStorageAttachment,
         authorizeContributor: () => true,
-        isCurrentAttempt: () => true,
+        expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
       }
     );
   const placement = () => readNanoHostOriginalPlacement(backendFixtureDb(coreDb), ref);

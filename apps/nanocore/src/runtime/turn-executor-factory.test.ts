@@ -1294,8 +1294,7 @@ function admittedTestStorageAttachment(
     read: nanoHost.read,
     write: nanoHost.writeStorageAttachment,
     authorizeContributor: () => true,
-    isCurrentAttempt: () =>
-      attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+    expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
   };
 }
 
@@ -1394,8 +1393,7 @@ async function attachNanoHostStorageFixture(
           read: nanoHost.read,
           write: nanoHost.writeStorageAttachment,
           authorizeContributor: () => true,
-          isCurrentAttempt: () =>
-            attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+          expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
         }
       : undefined
   );
@@ -1457,8 +1455,7 @@ async function withHistoryStorageAttempt<Value>(
       read: nanoHost.read,
       write: nanoHost.writeStorageAttachment,
       authorizeContributor: () => true,
-      isCurrentAttempt: () =>
-        attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+      expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
     });
   } finally {
     if (!input.keepOpen)
@@ -3232,13 +3229,11 @@ describe('createConfiguredTurnExecutor', () => {
       'sandbox.delete',
       subject
     );
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-      beginSandboxStopInTransaction(sqlite, {
-        sandboxBindingRef,
-        stopRequestId: originalDelete.requestId!,
-        timestamp: new Date().toISOString(),
-      })
-    );
+    await currentAdmittedTestNanoHostOwner(coreDb)!.harnessLifecycle({
+      kind: 'sandbox.fence',
+      sandboxBindingRef,
+      timestamp: new Date().toISOString(),
+    });
     const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
       getNanoHostRuntimeTarget({ sqlite }, creatorRun.runtimeTargetId)
     )!;
@@ -3281,21 +3276,14 @@ describe('createConfiguredTurnExecutor', () => {
           .mockImplementation(async (request) => {
             expect(request.deleteRequestId).toBe(originalDelete.requestId);
             // The modeled Host has executed Delete. Rejoin the original result through its real H2 receiver.
-            const authorized = Promise.withResolvers<void>();
-            const origAuthorize = request.authorize;
-            const stopped = peer.objectExchange.stopSandboxObject({
-              ...request,
-              authorize: async () => {
-                try {
-                  await origAuthorize?.();
-                } finally {
-                  authorized.resolve();
-                }
-              },
-            });
+            const stopped = peer.objectExchange.stopSandboxObject(request);
             void stopped.catch(() => undefined);
-            // Wait for authorize() (including verifyCaptureAtGate) to complete before syncHost writes.
-            await authorized.promise;
+            // Wait for the actual withdrawal before sending inventory.
+            await vi.waitFor(() => {
+              expect(
+                peer.objectExchange.readDesiredObject(target.targetId, incarnationId)?.want
+              ).toBe('absent');
+            });
             const desired = await vi.waitFor(async () => {
               const next = await syncHost(0, []);
               expect(
@@ -24643,19 +24631,15 @@ describe('retired Workspace resident isolation', () => {
               read: owner.read,
               write: owner.writeStorageAttachment,
               authorizeContributor,
-              isCurrentAttempt: () => {
-                const current = attempts.requireSchedulerExecutionAttempt(coreDb, contributor.attemptId);
-                return (
-                  current.phase === 'open' &&
-                  current.deadline === null &&
-                  current.operationId === null &&
-                  current.bindingRef === attached.currentSandboxBindingRef &&
-                  current.inputRef === contributorPackage.snapshotId &&
-                  current.launchId === contributor.launchId
-                );
+              expectedAttempt: {
+                expectedAttemptBackendId: 'nanohost',
+                expectedAttemptBindingRef: attached.currentSandboxBindingRef ?? '',
+                expectedAttemptInputRef: contributorPackage.snapshotId,
+                expectedAttemptLaunchId: contributor.launchId ?? '',
               },
             }
           );
+          expect(attempts.requireSchedulerExecutionAttempt(coreDb, contributor.attemptId).operationId).toBeNull();
           expect(native.effects).toEqual(effectsBeforeContributor);
           // This preparation only added a contributor to the original generation. It never dispatched.
           expect(

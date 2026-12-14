@@ -33,7 +33,7 @@ import {
   openImageSession as open,
   success,
 } from '../storage/core-write-witness-image.fixture.js';
-import { journal, observe, within } from '../storage/core-write-witness-journal.fixture.js';
+import { arm, journal, observe, within } from '../storage/core-write-witness-journal.fixture.js';
 import { transport } from '../storage/core-write-witness-transport.fixture.js';
 import { openCoreDb, openWorkspaceReadDb } from '../storage/db.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
@@ -243,15 +243,18 @@ it('D04 B20 S2 an upsert withdrawal must settle an unexposed allocation like adv
   expect(step()).toEqual({ phase: 'closed', state: 'cancelled' });
 });
 
-it('D05 B04 W1 Turn allocation retains its journal obligation across authorization', async () => {
+it('D05 B04 W1 Turn allocation retains its journal obligation across an admission delay', async () => {
   const { f, spec, sandboxId, step } = await allocationRequest();
-  const request = {
-    spec,
-    authorize: async () => {
-      await Promise.resolve();
-    },
-  };
-  await f.exchange.admitSandboxObject(request);
+  const pause = arm((s) => s.pauseWorkerAt('before-dequeue', journal(f).target(sandboxId)));
+  const pending = observe(f.exchange.admitSandboxObject({ spec }));
+  try {
+    await within(pause.reached);
+    expect(f.object(sandboxId)).toBeNull();
+  } finally {
+    pause.release();
+    pause.disarm();
+  }
+  expect(await within(pending)).toMatchObject({ ok: true });
   expect(f.object(sandboxId)).toMatchObject({ want: 'run', contactLevel: 0 });
   expect(step()).toEqual({ phase: 'open', state: 'intent' });
 });
@@ -261,18 +264,17 @@ it('D06 B21 W5 delayed Sandbox withdrawal cannot adopt a successor Ready', async
   const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
   await f.exchange.admitSandboxObject({ spec });
   await f.sync(1, 0);
+  const reader = f.storage.v2!.client.reader;
+  const read = reader.readSnapshot.bind(reader);
   const entered = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
-  const admission = observe(
-    f.exchange.withdrawSandboxObject({
-      incarnationId: sandbox,
-      spec,
-      authorize: async () => {
-        entered.resolve();
-        await resume.promise;
-      },
-    })
-  );
+  const hook = vi.spyOn(reader, 'readSnapshot').mockImplementationOnce(async (request, signal) => {
+    const result = await read(request, signal);
+    entered.resolve();
+    await resume.promise;
+    return result;
+  });
+  const admission = observe(f.exchange.withdrawSandboxObject({ incarnationId: sandbox, spec }));
   try {
     await within(entered.promise);
     await f.peer.close();
@@ -292,6 +294,7 @@ it('D06 B21 W5 delayed Sandbox withdrawal cannot adopt a successor Ready', async
     expect(f.authority.mayCarryWork(f.peer.physical)).toBe(false);
     expect(f.target()).toMatchObject({ ready: true, connectionGeneration: 2 });
   } finally {
+    hook.mockRestore();
     resume.resolve();
   }
   expect.soft(await within(admission)).toMatchObject({ ok: false });
@@ -318,14 +321,14 @@ it('D07 B08 S5 image admission cannot adopt a caller Epoch', async () => {
   else expect(f.object(objectId)).toBeNull();
 });
 
-it('D08 B04 W1 transfer admission never switches object ID across authorize', async () => {
+it('D08 B04 W1 transfer admission never switches object ID across delivery', async () => {
   const f = await open();
   const other = '3'.repeat(64);
   const request = {
     operation: 'file.export' as const,
     objectId,
     spec: exportSpec,
-    authorize: async () => {
+    beforeDelivery: async () => {
       await Promise.resolve();
     },
   };
@@ -342,14 +345,17 @@ const inspection = {
   spec: { operation: 'inspect' as const, storageRef: 'wst_u4', attachmentGeneration: 1 },
 };
 
-it('D09 B22 D1-W4 a storage admission aborted by authorization cannot commit', async () => {
+it('D09 B22 D1-W4 a storage admission aborted before delivery cannot commit', async () => {
   const f = await open();
   const caller = new AbortController();
   const result = await observe(
     f.exchange.admitStorageObject({
       ...inspection,
       signal: caller.signal,
-      authorize: () => caller.abort(),
+      beforeDelivery: () => {
+        caller.abort();
+        return undefined;
+      },
     })
   );
   expect(caller.signal.aborted).toBe(true);
@@ -601,20 +607,26 @@ it('D15 B15 FORMAT-02 a retained Sandbox origin in conflict with its digested sp
   ).toBe(0);
 });
 
-it('D16 B22 D1-W4 a cancelled image command does not submit its first Run after authorization', async () => {
+it('D16 B22 D1-W4 a cancelled image command does not submit its first Run at worker dequeue', async () => {
   const f = await open();
   const caller = new AbortController();
-  const result = await observe(
+  const pause = arm((s) => s.pauseWorkerAt('before-dequeue', journal(f).target(objectId)));
+  const pending = observe(
     f.exchange.runImageObject({
       operation: 'image.acquire',
       objectId,
       spec: { operation: 'acquire', imageReference: imageDigest },
       signal: caller.signal,
-      authorize: async () => {
-        caller.abort();
-      },
     })
   );
+  try {
+    await within(pause.reached);
+    caller.abort();
+  } finally {
+    pause.release();
+    pause.disarm();
+  }
+  const result = await within(pending);
   expect(caller.signal.aborted).toBe(true);
   expect(result.ok).toBe(false);
   expect(f.object(objectId)).toBeNull();

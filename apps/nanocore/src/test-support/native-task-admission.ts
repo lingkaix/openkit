@@ -626,28 +626,21 @@ export async function createNativeTaskAdmissionFixture(
               ? AbortSignal.any([request.signal, controller.signal])
               : controller.signal;
             const calls = stockCreatePeer.providerCreateCalls();
-            const authorized = Promise.withResolvers<void>();
-            const origAuthorize = request.authorize;
             const draining = wireCreate.dispatch.objectExchange.startSandboxObject({
               ...request,
-              authorize: async () => {
-                try {
-                  await origAuthorize?.();
-                } finally {
-                  authorized.resolve();
-                }
-              },
               signal,
             });
             void draining.catch(() => undefined);
             try {
-              // Wait until authorize() and upsertDesiredObject commit so stockCreatePeer.create() does not race with readNanoHost.
-              await Promise.race([authorized.promise, draining]);
+              // The peer starts only once the real desired Run is visible.
               await vi.waitFor(async () => {
-                const row = coreDb.sqlite
-                  .prepare('SELECT want FROM host_desired_objects WHERE object_id = ?')
-                  .get(request.spec.incarnationId);
-                if (!row) throw new Error('Desired sandbox object not persisted yet.');
+                if (
+                  coreDb.sqlite
+                    .prepare('SELECT want FROM host_desired_objects WHERE object_id = ?')
+                    .pluck()
+                    .get(request.spec.incarnationId) !== 'run'
+                )
+                  throw new Error('Desired sandbox Run not persisted yet.');
               });
               let reply = await stockCreatePeer.create();
               if (stockCreatePeer.providerCreateCalls() === calls) {

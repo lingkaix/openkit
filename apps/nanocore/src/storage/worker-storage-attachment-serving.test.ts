@@ -3,7 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { prepareNanoHostOwner } from '../app.js';
-import { createSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
+import {
+  createSchedulerExecutionAttempt,
+  markSchedulerExecutionAttemptClosing,
+  requireSchedulerExecutionAttempt,
+} from '../runtime/execution-attempt-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
@@ -15,6 +19,7 @@ import {
 } from '../runtime/worker-storage-bindings.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
+  bumpAdmittedTestStorageRevision,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
@@ -27,13 +32,13 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { openCoreDb, openWorkspaceDb } from './db.js';
+import { arm, observe, within } from './core-write-witness-journal.fixture.js';
+import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
 import { ensureWorkspaceLayout, readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
-import { beginSandboxStopInTransaction } from './sandbox-stop-atomic.js';
 
-it('posts ordinary attachments to the admitted Native CAS under current storage authority', async () => {
+async function setupAttachment() {
   const root = mkdtempSync(join(tmpdir(), 'openkit-serving-storage-attachment-'));
   const core = openCoreDb(root);
   let closeReader: (() => void) | undefined;
@@ -102,18 +107,15 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     })
   ).resolves.toMatchObject({ state: 'ready' });
   const target = getNanoHostRuntimeTarget({ sqlite: read }, placement.targetId)!;
-  let contributorAllowed = true;
-  let revokeBeforePost = false;
-  const authorized = vi.fn(() => contributorAllowed);
+  const authorized = vi.fn(() => true);
   const admitted: AdmittedWorkerStorageAttachment = {
     attemptId,
     target,
     read: storage.value.owner.read,
     authorizeContributor: authorized,
-    isCurrentAttempt: () => true,
+    expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
     async write(command, authority) {
       expect(authority.attemptId).toBe(attemptId);
-      if (revokeBeforePost) contributorAllowed = false;
       return storage.value.owner.writeStorageAttachment(command, authority);
     },
   };
@@ -173,11 +175,144 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
     now,
   };
-  revokeBeforePost = true;
-  await expect(activateWorkerStorageAttachment(core, activation, admitted)).rejects.toThrow();
-  expect(getWorkerStorageBinding({ sqlite: read }, reserved)).toEqual(reserved);
-  revokeBeforePost = false;
-  contributorAllowed = true;
+  return {
+    root,
+    core,
+    attemptId,
+    ownerUserId,
+    read,
+    storage,
+    reserved,
+    admitted,
+    target,
+    activation,
+    allocation,
+    selection,
+    threadId,
+    now,
+    reservation,
+  };
+}
+
+it.each(['audience', 'membership', 'attempt', 'target', 'revision'] as const)(
+  'refuses activation if %s changes after post and leaves both Native rows unchanged',
+  async (fact) => {
+    const {
+      root,
+      core,
+      attemptId,
+      ownerUserId,
+      read,
+      reserved,
+      admitted,
+      target,
+      activation,
+      allocation,
+    } = await setupAttachment();
+    const databaseKey = `server-owner:${serverStoragePath(root, 'nanohost')}`;
+    const pause = arm((s) =>
+      s.pauseWorkerAt('before-dequeue', { databaseKey, operation: 'nanohost-owner' })
+    );
+    const rows = () => ({
+      volume: read
+        .prepare('SELECT * FROM worker_storage_bindings WHERE storage_ref=?')
+        .get(reserved.storageRef) as Record<string, unknown>,
+      sandbox: read
+        .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id=?')
+        .get(allocation.sandboxRuntimeId),
+    });
+    const original = rows();
+    expect(original.volume).toMatchObject({ revision: reserved.revision });
+    expect(original.sandbox).toBeDefined();
+    const work = observe(activateWorkerStorageAttachment(core, activation, admitted));
+    try {
+      await within(pause.reached);
+      expect(rows()).toEqual(original);
+      switch (fact) {
+        case 'audience':
+          expect(
+            core.sqlite
+              .prepare(
+                "UPDATE users SET status='disabled',disabled_at=? WHERE id=? AND status='active'"
+              )
+              .run(new Date().toISOString(), ownerUserId).changes
+          ).toBe(1);
+          break;
+        case 'membership': {
+          const workspace = openWorkspaceDb(root, DEMO_WORKSPACE_ID);
+          try {
+            expect(
+              workspace.sqlite
+                .prepare(
+                  "UPDATE workspace_members SET status='removed',removed_at=? WHERE workspace_id=? AND user_id=? AND status='active'"
+                )
+                .run(new Date().toISOString(), DEMO_WORKSPACE_ID, ownerUserId).changes
+            ).toBe(1);
+          } finally {
+            workspace.sqlite.close();
+          }
+          break;
+        }
+        case 'attempt':
+          expect(requireSchedulerExecutionAttempt(core, attemptId).phase).toBe('open');
+          markSchedulerExecutionAttemptClosing(core, {
+            attemptId,
+            cause: 'test-revoked-before-ready',
+          });
+          expect(requireSchedulerExecutionAttempt(core, attemptId).phase).toBe('closing');
+          break;
+        case 'target':
+          expect(
+            mutateAdmittedTestNanoHost(
+              core,
+              (sqlite) =>
+                sqlite
+                  .prepare(
+                    'UPDATE nanohost_runtime_targets SET connection_generation=connection_generation+1 WHERE target_id=? AND connection_generation=?'
+                  )
+                  .run(target.targetId, target.connectionGeneration).changes
+            )
+          ).toBe(1);
+          break;
+        case 'revision':
+          expect(bumpAdmittedTestStorageRevision(core, reserved)).toBe(1);
+          break;
+      }
+    } finally {
+      pause.release();
+      pause.disarm();
+    }
+    const result = await within(work);
+    expect.soft(result).toMatchObject({
+      ok: false,
+      error:
+        fact === 'audience' || fact === 'membership'
+          ? { code: 'authorization_denied' }
+          : { code: 'precondition', commit: 'not-committed' },
+    });
+    expect(rows()).toEqual(
+      fact === 'revision'
+        ? { ...original, volume: { ...original.volume, revision: reserved.revision + 1 } }
+        : original
+    );
+  }
+);
+
+it('posts ordinary attachments to the admitted Native CAS under current storage authority', async () => {
+  const {
+    core,
+    read,
+    storage,
+    reserved,
+    admitted,
+    target,
+    activation,
+    allocation,
+    selection,
+    threadId,
+    now,
+    reservation,
+  } = await setupAttachment();
   await expect(
     activateWorkerStorageAttachment(core, activation, {
       ...admitted,
@@ -188,7 +323,10 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
   await expect(
     activateWorkerStorageAttachment(core, activation, {
       ...admitted,
-      isCurrentAttempt: () => false,
+      expectedAttempt: {
+        expectedAttemptBackendId: 'nanohost',
+        expectedAttemptLaunchId: 'stale-session',
+      },
     })
   ).rejects.toThrow();
   expect(getWorkerStorageBinding({ sqlite: read }, reserved)).toEqual(reserved);
@@ -229,12 +367,10 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     )
     .get(allocation.sandboxBindingRef) as { readonly sandboxRuntimeId: string } | undefined;
   if (!sandboxRow) throw new Error('Fixture attachment did not admit its Sandbox.');
-  mutateAdmittedTestNanoHost(core, (sqlite) => {
-    beginSandboxStopInTransaction(sqlite, {
-      sandboxRuntimeId: sandboxRow.sandboxRuntimeId,
-      stopRequestId: 'fixture-stop',
-      timestamp: now,
-    });
+  await storage.value.owner.harnessLifecycle({
+    kind: 'sandbox.fence',
+    sandboxBindingRef: allocation.sandboxBindingRef,
+    timestamp: now,
   });
   const released = await storage.value.owner.workerStorageBinding({
     kind: 'release',

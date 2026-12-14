@@ -2235,7 +2235,6 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           imageExecution: {
             actor: { kind: 'user', id: ensureLocalUser(coreDb) },
             workId: 'work-u3-a3',
-            authorize: () => true,
           },
         })
       ).rejects.toMatchObject({ status: 500, code: 'nanohost_object_store_unavailable' });

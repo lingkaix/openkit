@@ -939,8 +939,7 @@ async function _stoppedAnchoredWorker(
           restoreClaimedCleanupResult: runtime.restoreClaimedCleanupResult,
           inspectIdleCleanup: (identity) =>
             runtime.executionReconciler.inspectIdleCleanup(identity),
-          commitPhysicalTransition: (transition, authorize) =>
-            owner.classifyRecovery(transition, authorize ? { authorize } : undefined),
+          commitPhysicalTransition: (transition) => owner.classifyRecovery(transition),
           commitOrphanAudit: owner.commitOrphanAudit,
           commitOrphanRetirement: (retirement, audit) =>
             owner.classifyRecovery({ ...retirement, audit }),

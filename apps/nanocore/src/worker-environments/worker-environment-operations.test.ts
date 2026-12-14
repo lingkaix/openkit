@@ -17,10 +17,7 @@ import type { AuthVariables } from '../auth/middleware.js';
 import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import { FsStore } from '../lib/store.js';
 import { registerOperationJsonRoutes } from '../operation-json-routes.js';
-import {
-  createSchedulerExecutionAttempt,
-  requireSchedulerExecutionAttempt,
-} from '../runtime/execution-attempt-records.js';
+import { createSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import {
   createProductionNanoHostSessionDispatch,
   NanoHostEffectNotEnqueuedError,
@@ -49,10 +46,11 @@ import {
   ControlStoreWorkerError,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import { arm, observe, within } from '../storage/core-write-witness-journal.fixture.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
 import {
+  bumpAdmittedTestStorageRevision,
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -126,12 +124,10 @@ async function releaseFixtureStorageToIdle(
   );
   if (!sandboxRow) throw new Error('Fixture attachment did not admit its Sandbox.');
   if (sandboxRow.lifecycleState !== 'stopping' && sandboxRow.lifecycleState !== 'stopped') {
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-      beginSandboxStopInTransaction(sqlite, {
-        sandboxRuntimeId: sandboxRow.sandboxRuntimeId,
-        stopRequestId: `fixture-stop-${sandboxRow.sandboxRuntimeId}`,
-        timestamp: NOW,
-      });
+    await currentAdmittedTestNanoHostOwner(coreDb)!.harnessLifecycle({
+      kind: 'sandbox.fence',
+      sandboxBindingRef: input.sandboxBindingRef,
+      timestamp: NOW,
     });
   }
   return releaseWorkerStorageAttachment(
@@ -192,8 +188,7 @@ async function attachmentOwner(
     read: value.owner.read,
     write: value.owner.writeStorageAttachment,
     authorizeContributor: () => true,
-    isCurrentAttempt: () =>
-      requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
+    expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
   };
   attachmentOwners.set(coreDb.dataRoot, owner);
   return owner;
@@ -1229,6 +1224,101 @@ describe('Worker environment operations', () => {
     expect(purgeCalls).toBe(1);
   });
 
+  it.each(['token', 'workspace'] as const)(
+    'refuses purge reservation when %s changes after posting',
+    async (fact) => {
+      const purgeStorage = vi.fn();
+      const fixture = await createFixture({ purgeStorage });
+      const { coreDb, binding, workspaceId, operations } = fixture;
+      const actor: Actor = {
+        kind: 'token',
+        tokenId: 'token_admin_local',
+        tokenScope: 'server-admin',
+        userId: 'usr_00000000-0000-7000-8000-000000000001',
+      };
+      const retained = () =>
+        readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, binding));
+      const pause = arm((s) => s.pauseWorkerAt('before-dequeue', { operation: 'nanohost-owner' }));
+      const purge = observe(
+        operations.purge(
+          { actor, workspaceId },
+          {
+            confirmation: `purge-worker-environment:${binding.storageRef}:${binding.revision}`,
+            expectedRevision: binding.revision,
+            requestId: '00000000-0000-4000-8000-000000000006',
+            storageRef: binding.storageRef,
+          }
+        )
+      );
+      try {
+        await within(pause.reached);
+        expect(retained()).toEqual(binding);
+        const revoked =
+          fact === 'token'
+            ? coreDb.sqlite
+                .prepare(
+                  "UPDATE openkit_access_tokens SET revoked_at=?,status='revoked' WHERE token_id=? AND revoked_at IS NULL"
+                )
+                .run(new Date().toISOString(), actor.tokenId)
+            : coreDb.sqlite
+                .prepare(
+                  "UPDATE workspace_registry SET lifecycle_state='archiving' WHERE workspace_id=? AND lifecycle_state='active'"
+                )
+                .run(workspaceId);
+        expect(revoked.changes).toBe(1);
+      } finally {
+        pause.release();
+        pause.disarm();
+      }
+      expect(await within(purge)).toMatchObject({
+        ok: false,
+        error: { code: 'authorization_denied' },
+      });
+      expect(purgeStorage).not.toHaveBeenCalled();
+      expect(retained()).toEqual(binding);
+    }
+  );
+
+  it('does not settle a pending purge if the storage revision changes after the result post', async () => {
+    const armSettlement = () =>
+      arm((s) => s.pauseWorkerAt('before-dequeue', { operation: 'nanohost-owner' }));
+    const held = Promise.withResolvers<ReturnType<typeof armSettlement>>();
+    let deliveries = 0;
+    const { coreDb, operations, binding, actor, workspaceId } = await createFixture({
+      purgeStorage: async ({ binding: pending }) => {
+        deliveries++;
+        held.resolve(armSettlement());
+        return { state: 'purged', storageRef: pending.storageRef };
+      },
+    });
+    const retained = () =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, binding))!;
+    const purge = observe(
+      operations.purge(
+        { actor, workspaceId },
+        {
+          confirmation: `purge-worker-environment:${binding.storageRef}:${binding.revision}`,
+          expectedRevision: binding.revision,
+          requestId: '00000000-0000-4000-8000-000000000008',
+          storageRef: binding.storageRef,
+        }
+      )
+    );
+    const pause = await within(held.promise);
+    const pending = retained();
+    try {
+      await within(pause.reached);
+      expect(pending).toMatchObject({ state: 'purge-pending' });
+      expect(bumpAdmittedTestStorageRevision(coreDb, pending)).toBe(1);
+    } finally {
+      pause.release();
+      pause.disarm();
+    }
+    expect(await within(purge)).toMatchObject({ ok: false, error: { code: 'revision_conflict' } });
+    expect(deliveries).toBe(1);
+    expect(retained()).toEqual({ ...pending, revision: pending.revision + 1 });
+  });
+
   it('refuses purge before purge-pending when the administrator token expires while the Core hold drains', async () => {
     const purgeStorage = vi.fn();
     const fixture = await createFixture({ purgeStorage });
@@ -1247,6 +1337,7 @@ describe('Worker environment operations', () => {
         inspectImage: vi.fn(),
         inspectStorage: vi.fn(),
         prepareImage: vi.fn(),
+        recoverImageEffect: vi.fn(),
         purgeStorage,
       },
       store: fixture.store,
@@ -1254,7 +1345,7 @@ describe('Worker environment operations', () => {
       // first, so the reservation waits for that drain.
       purgeDecisions: admittedWorkerStoragePurgeDecisions(fixture.coreDb, {
         workerStorageBinding: owner.workerStorageBinding,
-        reserveStoragePurge: (command, authorizePurge) => {
+        reserveStoragePurge: (command, authority) => {
           earlier = owner
             .reserveStoragePurge(
               {
@@ -1263,13 +1354,13 @@ describe('Worker environment operations', () => {
                 expectedRevision: 1,
                 schedulerRows: [],
               },
-              () => true
+              { actor: { kind: 'local', userId: actor.userId }, workspaceId: fixture.workspaceId }
             )
             .then(
               () => undefined,
               (error: unknown) => error
             );
-          const reserved = owner.reserveStoragePurge(command, authorizePurge);
+          const reserved = owner.reserveStoragePurge(command, authority);
           reserving.resolve();
           return reserved;
         },
@@ -1281,51 +1372,24 @@ describe('Worker environment operations', () => {
       requestId: '00000000-0000-4000-8000-000000000006',
       storageRef: fixture.binding.storageRef,
     } as const;
-    // Main holds the delivery of the earlier Core-hold writer's reply (its refusal).
-    const emit = Worker.prototype.emit;
-    const captured = Promise.withResolvers<() => void>();
-    let armed = true;
-    const replies = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (
-      this: Worker,
-      event: string | symbol,
-      ...args: unknown[]
-    ) {
-      const reply = args[0];
-      if (
-        armed &&
-        event === 'message' &&
-        typeof reply === 'object' &&
-        reply !== null &&
-        'domain' in reply &&
-        typeof reply.domain === 'object' &&
-        reply.domain !== null &&
-        'operation' in reply.domain &&
-        reply.domain.operation === 'nanohost-owner'
-      ) {
-        armed = false;
-        captured.resolve(() => emit.call(this, event, ...args));
-        return true;
-      }
-      return emit.call(this, event, ...args);
-    });
-    let result: unknown;
+    const pause = arm((s) => s.pauseWorkerAt('before-dequeue', { operation: 'nanohost-owner' }));
+    const purge = observe(operations.purge({ actor, workspaceId: fixture.workspaceId }, input));
     try {
-      const purge = operations.purge({ actor, workspaceId: fixture.workspaceId }, input).then(
-        (value) => ({ value }),
-        (error: unknown) => ({ error })
-      );
-      await reserving.promise;
-      const deliver = await captured.promise;
-      // The token's expiry instant arrives while the reservation waits for the Core hold.
-      fixture.coreDb.sqlite
-        .prepare('UPDATE openkit_access_tokens SET expires_at = ? WHERE token_id = ?')
-        .run(new Date().toISOString(), 'token_admin_local');
-      deliver();
-      expect(await earlier).toMatchObject({ code: 'not_found' });
-      result = await purge;
+      await within(reserving.promise);
+      await within(pause.reached);
+      expect(
+        fixture.coreDb.sqlite
+          .prepare(
+            'UPDATE openkit_access_tokens SET expires_at=? WHERE token_id=? AND expires_at>?'
+          )
+          .run(new Date().toISOString(), 'token_admin_local', new Date().toISOString()).changes
+      ).toBe(1);
     } finally {
-      replies.mockRestore();
+      pause.release();
+      pause.disarm();
     }
+    expect(await earlier).toMatchObject({ code: 'not_found' });
+    const result = await within(purge);
     expect(result).toMatchObject({ error: { code: 'authorization_denied' } });
     expect(purgeStorage).not.toHaveBeenCalled();
     expect(

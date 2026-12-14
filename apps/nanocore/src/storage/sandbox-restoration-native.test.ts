@@ -205,7 +205,7 @@ async function fixture(capture = false, drain = true, idle = false) {
         read: owner.read,
         write: owner.writeStorageAttachment,
         authorizeContributor,
-        isCurrentAttempt: () => requireSchedulerExecutionAttempt(db, attemptId).phase !== 'closed',
+        expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
       }
     );
     recordWorkspaceCaptureRecovery(

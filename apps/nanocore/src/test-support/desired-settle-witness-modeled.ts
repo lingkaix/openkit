@@ -398,10 +398,8 @@ export function createRealBackedModeledNanoHostExchange(
   };
 
   const gateOptional = async (request: {
-    readonly authorize?: (() => unknown) | undefined;
     readonly beforeDelivery?: (() => unknown) | undefined;
   }) => {
-    if (request.authorize) await request.authorize();
     if (request.beforeDelivery) {
       const post = await request.beforeDelivery();
       if (typeof post === 'function') post();
@@ -549,11 +547,7 @@ export function createRealBackedModeledNanoHostExchange(
         }
         return result;
       }
-      // Gate admission before spec parsing so partial mock specs still verify authorize refusal.
-      await gateOptional({
-        authorize: request.authorize,
-        beforeDelivery: requestWithExtras.beforeDelivery,
-      });
+      await gateOptional({ beforeDelivery: requestWithExtras.beforeDelivery });
       await ensureStorage(request.targetId);
       let admittedTargetId = request.targetId ?? activeTargetId;
       if (parsedSpec.success) {
@@ -589,7 +583,6 @@ export function createRealBackedModeledNanoHostExchange(
       return result;
     },
     async awaitSandboxBridgeOpen(request) {
-      if (request.authorize) await request.authorize();
       const spec = readAdmittedSandboxSpec(request.incarnationId);
       return (await config.effect(config.buildBridgeOpenEffectRequest(request, spec))) as Record<
         string,
@@ -599,14 +592,11 @@ export function createRealBackedModeledNanoHostExchange(
     async closeSandboxBridge(request) {
       await ensureStorage();
       const existing = realExchange.readDesiredObject(activeTargetId, request.incarnationId);
-      if (existing?.kind === 'sandbox' && existing.want === 'forget') {
-        if (request.authorize) await request.authorize();
-      } else {
+      if (existing?.kind !== 'sandbox' || existing.want !== 'forget') {
         await realExchange.withdrawSandboxObject({
           incarnationId: request.incarnationId,
           stopMode: 'live',
           operationLabel: 'bridge.close',
-          ...(request.authorize ? { authorize: request.authorize } : {}),
           ...(!existing && !shared
             ? {
                 spec: buildStandaloneWithdrawSpec({
@@ -665,18 +655,16 @@ export function createRealBackedModeledNanoHostExchange(
       const existing = realExchange.readDesiredObject(activeTargetId, request.incarnationId);
       const effectiveSandboxId = request.sandboxId ?? request.incarnationId;
       const deferStandaloneWithdraw = !existing && !explicitOriginEpoch;
-      if (deferStandaloneWithdraw) {
-        if (!config.stopSandbox && request.authorize) await request.authorize();
-      } else if (existing?.kind === 'sandbox' && existing.want === 'forget') {
-        if (!config.stopSandbox && request.authorize) await request.authorize();
-      } else {
+      if (
+        !deferStandaloneWithdraw &&
+        (existing?.kind !== 'sandbox' || existing.want !== 'forget')
+      ) {
         await realExchange.withdrawSandboxObject({
           incarnationId: request.incarnationId,
           stopMode: 'live',
           ...(request.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true } : {}),
           ...(request.deleteRequestId ? { deleteRequestId: request.deleteRequestId } : {}),
           ...(request.operationLabel ? { operationLabel: request.operationLabel } : {}),
-          ...(!config.stopSandbox && request.authorize ? { authorize: request.authorize } : {}),
           ...(!existing && !shared
             ? {
                 spec: buildStandaloneWithdrawSpec({

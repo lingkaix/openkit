@@ -1972,12 +1972,30 @@ describe('admitted NanoHost owner worker', () => {
             when,
             1
           );
-          const guard = vi.fn(() => true);
+          const post = vi.fn();
+          const stop = observeCoreWriteEntry((event) => {
+            if (
+              event.kind === 'post' &&
+              event.operation === 'nanohost-owner' &&
+              event.databaseKey === f.database
+            )
+              post();
+          });
+          onTestFinished(stop);
           Atomics.store(f.gate, 1, 0);
           Atomics.store(f.gate, 0, 0);
           const reserving = f.owner.writeStorageAttachment(
             { ...attachment, authorizedContributorRefs: [contributor.contributorRef] },
-            { attemptId: attempt.attemptId, verifyBeforePost: guard }
+            {
+              attemptId: attempt.attemptId,
+              precondition: {
+                expectedAttemptLaunchId: launchId,
+                expectedAttemptBindingRef: sandboxBindingRef,
+                expectedAttemptInputRef: packageSnapshotId,
+                expectedAttemptBackendId: 'nanohost',
+                expectedPriorRevision: null,
+              },
+            }
           );
           try {
             await Promise.race([waitForHold(f.gate), reserving]);
@@ -1999,7 +2017,8 @@ describe('admitted NanoHost owner worker', () => {
             state: 'attached',
             currentSandboxBindingRef: sandboxBindingRef,
           });
-          expect(guard).toHaveBeenCalledTimes(1);
+          stop();
+          expect(post).toHaveBeenCalledTimes(1);
           await expect(
             f.writer.backendSession(f.coreKey, {
               kind: 'transition',

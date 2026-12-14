@@ -72,7 +72,6 @@ function createDispatch(
       readonly spec: Record<string, unknown> & { readonly operation: string };
       readonly settlementMeta?: unknown;
       readonly imageExecution?: unknown;
-      readonly authorize?: () => void;
     }): Promise<unknown> {
       const { operation, ...rest } = call.spec;
       const input =
@@ -193,7 +192,7 @@ describe('Worker environment runtime effects', () => {
       {
         input: { imageReference: IMAGE.ref },
         kind: 'image.acquire',
-        imageExecution: { actor, workId: publicationTurn.id, authorize },
+        imageExecution: { actor, workId: publicationTurn.id },
         imageSettlement: {
           authoredArtifactId: CANDIDATE.artifactId,
           authoredArtifactVersion: 1,
@@ -297,7 +296,7 @@ describe('Worker environment runtime effects', () => {
       {
         input: { imageReference: IMAGE_DIGEST },
         kind: 'image.acquire',
-        imageExecution: { actor, workId: publicationTurn.id, authorize },
+        imageExecution: { actor, workId: publicationTurn.id },
         imageSettlement: {
           authoredArtifactId: CANDIDATE.artifactId,
           authoredArtifactVersion: 1,

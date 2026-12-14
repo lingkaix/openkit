@@ -17,13 +17,10 @@ import {
 import { admitCoreScheduler } from '../storage/control-store-admission.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { arm, observe, within } from '../storage/core-write-witness-journal.fixture.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
-import {
-  mutateAdmittedTestNanoHost,
-  openAdmittedTestNanoHost,
-} from '../test-support/admitted-nanohost.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
@@ -226,13 +223,27 @@ async function closeCoreDb(coreDb: CoreDb): Promise<void> {
 /** Gives the attachment operation a real pending Core attempt and its acknowledged Workspace. */
 async function admitAttachmentFixture(
   coreDb: CoreDb,
-  input: { workspaceId: string; threadId: string }
+  input: { workspaceId: string; threadId: string; responsibleUserId: string }
 ) {
   const { value } = await openAdmittedTestNanoHost(coreDb);
   const target = value.owner.readRuntimeTarget('target_1');
   if (target.state !== 'ready' || !target.value) throw new Error('Fixture target is unavailable.');
   const ownerUserId = ensureLocalUser(coreDb);
-  recordWorkspaceOwnerMembership({ coreDb, workspaceId: input.workspaceId, ownerUserId });
+  const contributors = [
+    ...new Set([input.responsibleUserId, reservation().responsibleUserId]),
+  ].filter((id) => id !== ownerUserId);
+  for (const userId of contributors) {
+    coreDb.sqlite
+      .prepare(`INSERT INTO users (id,kind,display_name,email,email_verified,created_at,updated_at,status)
+      VALUES (?,'human','Storage contributor',?,0,0,0,'active') ON CONFLICT(id) DO NOTHING`)
+      .run(userId, userId + '@example.invalid');
+  }
+  recordWorkspaceOwnerMembership({
+    coreDb,
+    workspaceId: input.workspaceId,
+    ownerUserId,
+    memberUserIds: contributors,
+  });
   const workspace = openWorkspaceDb(coreDb.dataRoot, input.workspaceId);
   try {
     applyScopedMigrations(workspace);
@@ -259,8 +270,7 @@ async function admitAttachmentFixture(
     read: value.owner.read,
     write: value.owner.writeStorageAttachment,
     authorizeContributor: allowContributor,
-    isCurrentAttempt: () =>
-      requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
+    expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
   };
   return {
     owner,
@@ -268,25 +278,14 @@ async function admitAttachmentFixture(
       reserveWorkerStorageAttachment(coreDb, input, owner),
     activate: (input: Parameters<typeof activateWorkerStorageAttachment>[1]) =>
       activateWorkerStorageAttachment(coreDb, input, owner),
-    release: (input: Parameters<typeof releaseWorkerStorageAttachment>[1]) => {
+    release: async (input: Parameters<typeof releaseWorkerStorageAttachment>[1]) => {
       // The current release owner requires the stop-atomic proof: the admitted Sandbox first
       // records its Stop, then the release carries the verified cleanup proof.
       if (input.sandboxBindingRef) {
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-          const row = sqlite
-            .prepare(
-              'SELECT sandbox_runtime_id AS sandboxRuntimeId, lifecycle_state AS lifecycleState FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
-            )
-            .get(input.sandboxBindingRef) as
-            | { readonly sandboxRuntimeId: string; readonly lifecycleState: string }
-            | undefined;
-          if (row && row.lifecycleState !== 'stopping' && row.lifecycleState !== 'stopped') {
-            beginSandboxStopInTransaction(sqlite, {
-              sandboxRuntimeId: row.sandboxRuntimeId,
-              stopRequestId: `fixture-stop-${row.sandboxRuntimeId}`,
-              timestamp: NOW,
-            });
-          }
+        await requireTestNanoHostOwner(coreDb).harnessLifecycle({
+          kind: 'sandbox.fence',
+          sandboxBindingRef: input.sandboxBindingRef,
+          timestamp: NOW,
         });
       }
       return releaseWorkerStorageAttachment(
@@ -719,23 +718,9 @@ describe('Worker storage bindings', () => {
     };
     const { owner } = await admitAttachmentFixture(coreDb, input);
     const allocated = await createAndReserveWorkerStorageAttachment(coreDb, input, owner);
-    let observedLive = false;
-    const write: typeof owner.write = (request, gate) =>
-      owner.write(request, {
-        ...gate,
-        verifyBeforePost(sqlite) {
-          const live = gate.verifyBeforePost?.(sqlite) ?? false;
-          if (!observedLive && live) {
-            observedLive = true;
-            markSchedulerExecutionAttemptClosing(coreDb, {
-              attemptId: owner.attemptId,
-              cause: 'test-revoked-before-ready',
-            });
-          }
-          return live;
-        },
-      });
-    await Promise.allSettled([
+    const pause = arm((s) => s.pauseWorkerAt('before-dequeue', { operation: 'nanohost-owner' }));
+    expect(requireSchedulerExecutionAttempt(coreDb, owner.attemptId).phase).toBe('open');
+    const activation = observe(
       activateWorkerStorageAttachment(
         coreDb,
         {
@@ -747,10 +732,24 @@ describe('Worker storage bindings', () => {
           targets: allocated.targets.map((target) => ({ ...target, initialized: true })),
           receiptDigest: `sha256:${'a'.repeat(64)}`,
         },
-        { ...owner, write }
-      ),
-    ]);
-    expect(observedLive).toBe(true);
+        owner
+      )
+    );
+    try {
+      await within(pause.reached);
+      markSchedulerExecutionAttemptClosing(coreDb, {
+        attemptId: owner.attemptId,
+        cause: 'test-revoked-before-ready',
+      });
+    } finally {
+      pause.release();
+      pause.disarm();
+    }
+    const result = await within(activation);
+    expect
+      .soft(result)
+      .toMatchObject({ ok: false, error: { code: 'precondition', commit: 'not-committed' } });
+    expect.soft(getWorkerStorageBinding(bindingDb(coreDb), allocated)).toEqual(allocated);
     expect(requireSchedulerExecutionAttempt(coreDb, owner.attemptId).phase).toBe('closing');
     expect(readAllocatedSandbox(coreDb, allocation.sandboxRuntimeId)).not.toMatchObject({
       state: 'open',

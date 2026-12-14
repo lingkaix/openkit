@@ -619,7 +619,7 @@ function modeledPreparationCleanup(
   coreDb: CoreDb,
   backend: FakeWorkerGovernanceBackend
 ): NonNullable<WorkerGovernanceTurnExecutorOptions['cleanupPreparation']> {
-  return (attempt, authorize, now, finish, readyBinding, unenqueued) => {
+  return (attempt, now, finish, readyBinding, unenqueued) => {
     const owner = currentAdmittedTestNanoHostOwner(coreDb);
     if (!owner) throw new Error('The original preparation owner is unavailable.');
     return cleanupNanoHostPreparation(
@@ -637,7 +637,6 @@ function modeledPreparationCleanup(
         await backend.cleanupSession();
         return { kind: 'deleted', requestId };
       },
-      authorize,
       now,
       finish,
       readyBinding,
@@ -954,8 +953,7 @@ async function prepareFixtureStorageAttachment(
     read: owner.read,
     write: owner.writeStorageAttachment,
     authorizeContributor: () => true,
-    isCurrentAttempt: () =>
-      attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+    expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
   } satisfies AdmittedWorkerStorageAttachment;
 }
 
@@ -5387,8 +5385,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           read: owner.read,
           write: owner.writeStorageAttachment,
           authorizeContributor,
-          isCurrentAttempt: () =>
-            attempts.requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
+          expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
         } satisfies AdmittedWorkerStorageAttachment;
         const selected = await reserveWorkerStorageAttachment(
           coreDb,

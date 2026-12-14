@@ -176,7 +176,7 @@ async function acquire(f: Fx) {
   const store = await createTestServerWorkStore(f.core);
   const thread = await createTestServerThread(store, f.core, 'U4', 'conversation');
   const turn = await store.createServerTurn(thread.id, 'Original image', actor);
-  const imageExecution = { actor, workId: turn.id, authorize: () => true };
+  const imageExecution = { actor, workId: turn.id };
   const send = () =>
     exchange.admitImageObject({
       objectId,
@@ -789,7 +789,7 @@ it('B21 D1-W5 a delayed transfer cannot silently adopt a replacement connection'
       operation: 'file.export',
       objectId,
       spec: exportSpec,
-      authorize: async () => {
+      beforeDelivery: async () => {
         entered.resolve();
         await resume.promise;
       },
@@ -820,7 +820,7 @@ it('B21 D1-W5 a delayed transfer cannot silently adopt a replacement connection'
   expect(f.object(objectId)).toBeNull();
 });
 
-it('B22 D1-W4 cancellation while authorizing a transfer prevents its later commit', async () => {
+it('B22 D1-W4 cancellation before transfer delivery prevents its later commit', async () => {
   const f = await open();
   const caller = new AbortController();
   const admission = observe(
@@ -829,7 +829,7 @@ it('B22 D1-W4 cancellation while authorizing a transfer prevents its later commi
       objectId,
       signal: caller.signal,
       spec: exportSpec,
-      authorize: async () => {
+      beforeDelivery: async () => {
         caller.abort();
       },
     })
