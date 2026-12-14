@@ -64,6 +64,7 @@ import {
 } from './nanohost-desired-objects-native.js';
 import { readTarget } from './nanohost-epoch-invalidation.js';
 import {
+  inspectNanoHostRuntimeTargetTransition,
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './nanohost-epoch-invalidation-native.js';
@@ -426,6 +427,15 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
             params.occurrenceKey ?? ''
           );
           return valueResult(transition) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'nanohost.inspect-runtime-target-transition': {
+          const params =
+            request.params as CoreWriteReadQueryMap['nanohost.inspect-runtime-target-transition']['params'];
+          const inspected = inspectNanoHostRuntimeTargetTransition(sqlite, params.original);
+          return valueResult(inspected) as AsyncReadResult<
             CoreWriteReadQueryMap[QueryName]['result']
           >;
         }

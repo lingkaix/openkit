@@ -4646,11 +4646,22 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             owedClose
           ),
         inspectRuntimeTargetTransition: async (original) => {
-          const inspected = readForTransition(
-            (handle) => readers.inspectNanoHostRuntimeTargetTransition(handle, original),
-            owedClose
-          );
-          return inspected.state === 'ready' ? inspected.value : inspected;
+          try {
+            if (!gate.enabled()) return disabled;
+            readCurrent(() => undefined, false, owedClose);
+            const inspected = await this.reader.readSnapshot({
+              databaseKey: database,
+              commandClass: 'read',
+              expectedOpeningGeneration: opening.openingGeneration,
+              queryName: 'nanohost.inspect-runtime-target-transition',
+              params: { original },
+              deadline: deadlineFromTimeoutMs(5_000),
+            });
+            if (inspected.state === 'value') return inspected.value;
+            return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+          } catch (error) {
+            return serverOwnerUnavailable(owner, error);
+          }
         },
         mutateRuntimeTarget: async (original) => {
           try {
