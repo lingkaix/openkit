@@ -5,7 +5,7 @@ import { type ActorRef, responsibleUserIdForActor } from '@openkit/protocol';
 import { HTTPException } from 'hono/http-exception';
 import { asApiError } from '../api-errors.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
-import { type FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
+import { type FsStore, hasStorageReceiptByKey, quickChatWorkspaceIdForUser } from '../lib/store.js';
 import type {
   AssistantOperationInvocationContext,
   OperationInvocationContext,
@@ -943,12 +943,9 @@ export function hasWorkspaceDeletionRetryAuthority(
     return (
       current.administrator ||
       (current.ownerUserId === actor.userId &&
-        Boolean(
-          coreDb.sqlite
-            .prepare(
-              "SELECT 1 FROM idempotency_requests WHERE request_key = ? AND response_kind = 'storage-receipt'"
-            )
-            .get(JSON.stringify(['workspace.lifecycle-delete', workspaceId, request.requestId]))
+        hasStorageReceiptByKey(
+          coreDb.sqlite,
+          JSON.stringify(['workspace.lifecycle-delete', workspaceId, request.requestId])
         ))
     );
   }

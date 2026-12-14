@@ -29,6 +29,10 @@ import {
   recoverDeletedWorkspaceRegistry,
 } from '../workspace-sharing.js';
 import { accessDenied } from '../workspace-sharing-operations.js';
+import {
+  insertWorkspaceStorageReceiptRow,
+  notExistsIdempotencyReceiptSql,
+} from './command-request-records.js';
 import { commandInputHash, presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
@@ -251,28 +255,24 @@ export function publishWorkspaceW1InDb(
         eq(workspaceRegistry.status, 'active'),
         eq(workspaceRegistry.deleteAfter, false),
         command === 'workspace.initialize'
-          ? sql`NOT EXISTS (SELECT 1 FROM idempotency_requests WHERE request_key = ${restoreInventoryKey(workspaceId)})`
+          ? notExistsIdempotencyReceiptSql(restoreInventoryKey(workspaceId))
           : sql`1 = 1`
       )
     )
     .run();
   if (updated.changes !== 1) throw new ControlProductPreconditionError();
   invalidateWorkspaceMembershipSnapshot(core.dataRoot, workspaceId);
-  sqlite
-    .prepare(`INSERT INTO idempotency_requests
-    (request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, response_json, created_at, expires_at)
-    VALUES (?, ?, ?, ?, ?, 'storage-receipt', ?, ?, ?, ?)`)
-    .run(
-      JSON.stringify([command, workspaceId, requestId]),
-      command,
-      requestId,
-      JSON.stringify({ coreId: 'server', targetWorkspaceId: workspaceId }),
-      inputHash,
-      workspaceId,
-      result,
-      at,
-      input.expiresAt ?? null
-    );
+  insertWorkspaceStorageReceiptRow(sqlite, {
+    requestKey: JSON.stringify([command, workspaceId, requestId]),
+    command,
+    requestId,
+    scopeJson: JSON.stringify({ coreId: 'server', targetWorkspaceId: workspaceId }),
+    inputHash,
+    responseId: workspaceId,
+    responseJson: result,
+    createdAt: at,
+    expiresAt: input.expiresAt ?? null,
+  });
 }
 
 /** Fresh init uses the Workspace identity as its stable W1 request key. */

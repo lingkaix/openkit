@@ -14,7 +14,12 @@ import {
   readWorkspaceRegistryStatus,
 } from './db.js';
 import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { releaseVaultReader, vaultHomeReader } from './vault-home-readers.js';
+import {
+  closeVaultReaders,
+  releaseVaultReader,
+  sizeVaultReaderPool,
+  vaultHomeReader,
+} from './vault-home-readers.js';
 
 export type { CoreDb };
 export type VaultOwner = {
@@ -342,4 +347,39 @@ export function orderVaultRows(rows: QueryRow[], key: string) {
       y = String(b.created_at);
     return x === y ? compareCodeUnits(String(a[key]), String(b[key])) : x < y ? -1 : 1;
   });
+}
+
+/** Warm the serving root before readiness. Report pressure without exposing tenant identities. */
+export async function prepareVaultHomes(
+  core: CoreDb,
+  admission: { closed: (workspaceId: string) => boolean; unavailable: () => Error }
+) {
+  const poolSize = await sizeVaultReaderPool();
+  let reason: string | undefined;
+  try {
+    const detach = await warmVaultHomes(core, {
+      ...admission,
+      inventory(homes) {
+        if (homes <= poolSize) {
+          reason = undefined;
+          return;
+        }
+        if (!reason)
+          console.warn(JSON.stringify({ event: 'openkit.vault.reader_overflow', homes, poolSize }));
+        reason = `Vault inventory uses on-demand readers: homes=${homes}, poolSize=${poolSize}.`;
+      },
+    });
+    return {
+      get reason() {
+        return reason;
+      },
+      close() {
+        detach();
+        closeVaultReaders(core.dataRoot);
+      },
+    };
+  } catch (error) {
+    closeVaultReaders(core.dataRoot);
+    throw error;
+  }
 }

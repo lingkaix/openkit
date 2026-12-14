@@ -11,6 +11,7 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
+import { type SQL, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { auditEventFromRow } from '../audit-events.js';
 import { assertScopeAdmitted } from '../bootstrap/readiness.js';
@@ -1407,6 +1408,424 @@ export function insertNativeAdmissionReceipt(
       receipt.createdAt,
       receipt.expiresAt
     );
+}
+
+/** Raw row shape stored in `idempotency_requests` for workspace-membership & admission owners. */
+export interface StoredIdempotencyReceiptRow {
+  readonly request_key: string;
+  readonly command_name: string;
+  readonly request_id: string;
+  readonly scope_json: string;
+  readonly input_hash: string;
+  readonly response_kind: string;
+  readonly response_id: string | null;
+  readonly response_json: string | null;
+  readonly created_at: string;
+  readonly expires_at: string | null;
+}
+
+/** Reads one raw `idempotency_requests` row formatted for `mapCommandRequestRow`. */
+export function readRawCommandRequestRowByKey(
+  sqlite: Database.Database,
+  requestKey: string
+): Parameters<typeof mapCommandRequestRow>[0] | undefined {
+  return sqlite
+    .prepare(
+      'SELECT schema_version AS schemaVersion,request_key AS key,command_name AS command,request_id AS requestId,scope_json AS scopeJson,input_hash AS inputHash,response_kind AS responseKind,response_id AS responseId,response_json AS responseJson,created_at AS createdAt,expires_at AS expiresAt FROM idempotency_requests WHERE request_key=?'
+    )
+    .get(requestKey) as Parameters<typeof mapCommandRequestRow>[0] | undefined;
+}
+
+/** Checks whether an unexpired `idempotency_requests` row exists for `requestKey` at `referenceTime`. */
+export function hasActiveCommandRequestRow(
+  sqlite: Database.Database,
+  requestKey: string,
+  referenceTime: string
+): boolean {
+  return Boolean(
+    sqlite
+      .prepare('SELECT 1 FROM idempotency_requests WHERE request_key=? AND expires_at>?')
+      .get(requestKey, referenceTime)
+  );
+}
+
+/** Checks whether a permanent `storage-receipt` row exists for `requestKey`. */
+export function hasStorageReceiptByKey(sqlite: Database.Database, requestKey: string): boolean {
+  return Boolean(
+    sqlite
+      .prepare(
+        "SELECT 1 FROM idempotency_requests WHERE request_key = ? AND response_kind = 'storage-receipt'"
+      )
+      .get(requestKey)
+  );
+}
+
+/** Reads `input_hash` and `response_json` for a `storage-receipt` row by `requestKey`. */
+export function readStorageReceiptByKey(
+  sqlite: Database.Database,
+  requestKey: string
+): { readonly inputHash: string; readonly result: string } | undefined {
+  return sqlite
+    .prepare(
+      'SELECT input_hash AS inputHash, response_json AS result FROM idempotency_requests WHERE request_key = ? AND response_kind = ?'
+    )
+    .get(requestKey, 'storage-receipt') as
+    | { readonly inputHash: string; readonly result: string }
+    | undefined;
+}
+
+/** Reads all `workspace.lifecycle-delete` receipt payloads matching `workspaceId` and `inputHash`. */
+export function readWorkspaceDeleteStorageReceipts(
+  sqlite: Database.Database,
+  workspaceId: string,
+  inputHash: string
+): readonly string[] {
+  return sqlite
+    .prepare(
+      "SELECT response_json FROM idempotency_requests WHERE command_name = 'workspace.lifecycle-delete' AND response_id = ? AND input_hash = ?"
+    )
+    .pluck()
+    .all(workspaceId, inputHash) as string[];
+}
+
+/** Builds the SQL statement to verify or delete a restore-inventory receipt in a Core write batch. */
+export function buildSettleRestoreInventoryReceiptStatement(input: {
+  readonly requestKey: string;
+  readonly inputHash: string;
+  readonly requestId: string;
+  readonly keepForRetirement: boolean;
+}) {
+  const predicate = `FROM idempotency_requests WHERE request_key = ? AND input_hash = ?
+    AND json_extract(response_json, '$.requestId') = ?`;
+  const parameters = [input.requestKey, input.inputHash, input.requestId];
+  return input.keepForRetirement
+    ? {
+        mode: 'get' as const,
+        sql: `SELECT 1 ${predicate}`,
+        parameters,
+        expectRow: 'present' as const,
+      }
+    : { mode: 'run' as const, sql: `DELETE ${predicate}`, parameters, expectChanges: 1 };
+}
+
+/** Builds the SQL statement listing non-restoring/non-deleted workspaces that still have a restore inventory receipt. */
+export function buildPendingRestoreInventoryWorkspacesStatement(restoreInventoryCommand: string) {
+  return {
+    mode: 'get' as const,
+    sql: `SELECT json_group_array(workspace_id) AS ids FROM workspace_registry
+      WHERE lifecycle_state NOT IN ('restoring', 'deleted') AND EXISTS (
+        SELECT 1 FROM idempotency_requests WHERE request_key = json_array(?, workspace_id, workspace_id))`,
+    parameters: [restoreInventoryCommand],
+  };
+}
+
+/** Builds the SQL statement updating a restore-inventory receipt's candidate payload. */
+export function buildUpdateRestoreInventoryCandidateStatement(input: {
+  readonly responseJson: string;
+  readonly requestKey: string;
+  readonly inputHash: string;
+  readonly requestId: string;
+}) {
+  return {
+    mode: 'run' as const,
+    sql: `UPDATE idempotency_requests SET response_json = ?
+      WHERE request_key = ? AND input_hash = ? AND json_extract(response_json, '$.requestId') = ?
+        AND json_extract(response_json, '$.candidate') IS NULL`,
+    parameters: [input.responseJson, input.requestKey, input.inputHash, input.requestId],
+    expectChanges: 1,
+  };
+}
+
+/** Builds the SQL statement inserting a workspace-lifecycle `storage-receipt` row. */
+export function buildInsertWorkspaceStorageReceiptStatement(input: {
+  readonly requestKey: string;
+  readonly command: string;
+  readonly requestId: string;
+  readonly scopeJson: string;
+  readonly inputHash: string;
+  readonly responseId: string;
+  readonly responseJson: string;
+  readonly createdAt: string;
+  readonly expiresAt: string | null;
+}) {
+  return {
+    mode: 'run' as const,
+    sql: `INSERT INTO idempotency_requests
+            (request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, response_json, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, 'storage-receipt', ?, ?, ?, ?)`,
+    parameters: [
+      input.requestKey,
+      input.command,
+      input.requestId,
+      input.scopeJson,
+      input.inputHash,
+      input.responseId,
+      input.responseJson,
+      input.createdAt,
+      input.expiresAt,
+    ],
+    expectChanges: 1,
+  };
+}
+
+/** Drizzle SQL predicate verifying no restore-inventory receipt exists for `requestKey`. */
+export function notExistsIdempotencyReceiptSql(requestKey: string): SQL {
+  return sql`NOT EXISTS (SELECT 1 FROM idempotency_requests WHERE request_key = ${requestKey})`;
+}
+
+/** Inserts a `storage-receipt` row directly inside an active native recovery transaction. */
+export function insertWorkspaceStorageReceiptRow(
+  sqlite: Database.Database,
+  input: {
+    readonly requestKey: string;
+    readonly command: string;
+    readonly requestId: string;
+    readonly scopeJson: string;
+    readonly inputHash: string;
+    readonly responseId: string;
+    readonly responseJson: string;
+    readonly createdAt: string;
+    readonly expiresAt: string | null;
+  }
+): void {
+  sqlite
+    .prepare(`INSERT INTO idempotency_requests
+    (request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, response_json, created_at, expires_at)
+    VALUES (?, ?, ?, ?, ?, 'storage-receipt', ?, ?, ?, ?)`)
+    .run(
+      input.requestKey,
+      input.command,
+      input.requestId,
+      input.scopeJson,
+      input.inputHash,
+      input.responseId,
+      input.responseJson,
+      input.createdAt,
+      input.expiresAt
+    );
+}
+
+/** Reads one raw Workspace-owned receipt row by `request_key`. */
+export function readRawIdempotencyReceiptRow(
+  sqlite: Database.Database,
+  key: string
+): StoredIdempotencyReceiptRow | null {
+  const row = sqlite
+    .prepare(
+      `SELECT request_key, command_name, request_id, scope_json, input_hash,
+              response_kind, response_id, response_json, created_at, expires_at
+       FROM idempotency_requests WHERE request_key = ?`
+    )
+    .get(key) as StoredIdempotencyReceiptRow | undefined;
+  return row ?? null;
+}
+
+/** Inserts a raw Workspace-owned receipt row ignoring duplicate `request_key` conflicts. */
+export function insertRawIdempotencyReceiptIgnoreConflict(
+  sqlite: Database.Database,
+  receipt: {
+    readonly key: string;
+    readonly command: string;
+    readonly requestId: string;
+    readonly scopeJson: string;
+    readonly inputHash: string;
+    readonly responseKind: string;
+    readonly responseId: string;
+    readonly responseJson?: string | null | undefined;
+    readonly createdAt: string;
+    readonly expiresAt: string | null;
+  }
+): void {
+  sqlite
+    .prepare(
+      `INSERT INTO idempotency_requests (
+        request_key, command_name, request_id, scope_json, input_hash,
+        response_kind, response_id, response_json, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(request_key) DO NOTHING`
+    )
+    .run(
+      receipt.key,
+      receipt.command,
+      receipt.requestId,
+      receipt.scopeJson,
+      receipt.inputHash,
+      receipt.responseKind,
+      receipt.responseId,
+      receipt.responseJson ?? null,
+      receipt.createdAt,
+      receipt.expiresAt
+    );
+}
+
+/** Iterates unexpired command receipts matching `commands` ordered by `request_key`. */
+export function iterateUnexpiredCommandReceipts(
+  source: Database.Database,
+  commands: readonly string[],
+  nowIso: string
+): Iterable<StoredIdempotencyReceiptRow> {
+  if (commands.length === 0) return [];
+  const placeholders = commands.map(() => '?').join(', ');
+  return source
+    .prepare(
+      `SELECT request_key, command_name, request_id, scope_json, input_hash,
+              response_kind, response_id, response_json, created_at, expires_at
+         FROM idempotency_requests WHERE command_name IN (${placeholders})
+          AND expires_at > ? ORDER BY request_key`
+    )
+    .iterate(...commands, nowIso) as Iterable<StoredIdempotencyReceiptRow>;
+}
+
+/** Inserts one raw `idempotency_requests` row strictly (throws on conflict). */
+export function insertRawIdempotencyReceiptRow(
+  target: Database.Database,
+  row: StoredIdempotencyReceiptRow
+): void {
+  target
+    .prepare(
+      `INSERT INTO idempotency_requests (
+       request_key, command_name, request_id, scope_json, input_hash,
+       response_kind, response_id, response_json, created_at, expires_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      row.request_key,
+      row.command_name,
+      row.request_id,
+      row.scope_json,
+      row.input_hash,
+      row.response_kind,
+      row.response_id,
+      row.response_json,
+      row.created_at,
+      row.expires_at
+    );
+}
+
+/** Deletes all receipts matching `commands` from `sqlite`. */
+export function deleteCommandReceiptsByNames(
+  sqlite: Database.Database,
+  commands: readonly string[]
+): void {
+  if (commands.length === 0) return;
+  const placeholders = commands.map(() => '?').join(', ');
+  sqlite
+    .prepare(`DELETE FROM idempotency_requests WHERE command_name IN (${placeholders})`)
+    .run(...commands);
+}
+
+/** Metadata-only lookahead bounds the unchanged canonical Pending command-receipt decoder. */
+export function readNavigationPendingReceiptSizes(
+  sqlite: Database.Database,
+  requestId: string,
+  maximumRows: number
+): Array<{ bytes: number }> {
+  if (!Number.isSafeInteger(maximumRows) || maximumRows < 0 || maximumRows > 64)
+    throw new TypeError('Invalid navigation Pending receipt allowance.');
+  return sqlite
+    .prepare(`SELECT octet_length(request_key)+octet_length(command_name)+octet_length(request_id)
+    +octet_length(scope_json)+octet_length(input_hash)+octet_length(response_kind)+octet_length(response_id)
+    +coalesce(octet_length(response_json),0)+octet_length(created_at)+coalesce(octet_length(expires_at),0) AS bytes
+    FROM idempotency_requests WHERE coalesce(json_extract(scope_json,'$.approvalRequestId'),
+      json_extract(scope_json,'$.userInputRequestId'),json_extract(scope_json,'$.pendingRequestId'))=? LIMIT ?`)
+    .all(requestId, maximumRows + 1) as Array<{ bytes: number }>;
+}
+
+/** Checks whether any `idempotency_requests` row references `turnId` directly or as downstream turn. */
+export function hasTurnIdempotencyReceiptEffect(
+  sqlite: Database.Database,
+  turnId: string
+): boolean {
+  return Boolean(
+    sqlite
+      .prepare(
+        `SELECT 1 FROM idempotency_requests WHERE response_id = @turn OR json_extract(response_json, '$.downstream.turnId') = @turn LIMIT 1`
+      )
+      .get({ turn: turnId })
+  );
+}
+
+/** Reads `task.start` receipts whose `response_id` matches `turnId`. */
+export function readTaskStartTurnReceipts(
+  sqlite: Database.Database,
+  turnId: string
+): Array<{
+  scopeJson: string;
+  requestId: string;
+  inputHash: string;
+  expiresAt: string;
+}> {
+  return sqlite
+    .prepare(
+      `SELECT scope_json AS scopeJson, request_id AS requestId, input_hash AS inputHash,
+        expires_at AS expiresAt
+      FROM idempotency_requests
+      WHERE command_name = 'task.start'
+        AND response_kind = 'turn'
+        AND response_id = ?`
+    )
+    .all(turnId) as Array<{
+    scopeJson: string;
+    requestId: string;
+    inputHash: string;
+    expiresAt: string;
+  }>;
+}
+
+/** Reads `admit-turn` storage-receipt request IDs for a target `turnId`. */
+export function readAdmitTurnStorageReceiptRequestIds(
+  sqlite: Database.Database,
+  turnId: string
+): readonly string[] {
+  return sqlite
+    .prepare(`SELECT request_id FROM idempotency_requests
+          WHERE command_name = 'admit-turn' AND response_kind = 'storage-receipt'
+            AND json_extract(response_json, '$.intent.target.turnId') = ?`)
+    .pluck()
+    .all(turnId) as string[];
+}
+
+/** Reads `response_id` and `response_json` for all receipts with `request_id`. */
+export function readReceiptResponsesByRequestId(
+  sqlite: Database.Database,
+  requestId: string | null
+): Array<{ responseId: string; responseJson: string | null }> {
+  return sqlite
+    .prepare(
+      'SELECT response_id AS responseId, response_json AS responseJson FROM idempotency_requests WHERE request_id = ?'
+    )
+    .all(requestId) as Array<{ responseId: string; responseJson: string | null }>;
+}
+
+/** Reads artifact review decision request IDs joined with their `artifact.review.decide` receipts. */
+export function readArtifactReviewDecisionReceipts(
+  sqlite: Database.Database,
+  workspaceId: string,
+  threadId: string,
+  turnId: string,
+  agentId: string
+): Array<{ decisionRequestId: string }> {
+  return sqlite
+    .prepare(`SELECT review.decision_request_id AS decisionRequestId FROM artifact_reviews AS review
+      JOIN idempotency_requests AS receipt ON receipt.request_id = review.decision_request_id
+        AND receipt.command_name = 'artifact.review.decide' AND receipt.response_kind = 'artifact_review'
+        AND receipt.response_id = review.review_id
+      WHERE review.workspace_id = ? AND review.source_thread_id = ? AND review.follow_up_turn_id = ?
+        AND review.source_agent_id = ?`)
+    .all(workspaceId, threadId, turnId, agentId) as Array<{ decisionRequestId: string }>;
+}
+
+/** Reads `worker_environment.activate` receipt artifact IDs for `requestId` and `actorId`. */
+export function readWorkerEnvironmentActivateReceiptArtifactIds(
+  sqlite: Database.Database,
+  requestId: string | null,
+  actorId: string | null
+): Array<{ artifactId: string }> {
+  return sqlite
+    .prepare(`SELECT response_id AS artifactId FROM idempotency_requests
+        WHERE command_name = 'worker_environment.activate' AND request_id = ? AND response_kind = 'artifact'
+        AND json_extract(scope_json, '$.actorId') = ?`)
+    .all(requestId, actorId) as Array<{ artifactId: string }>;
 }
 
 /** Records the original Workspace deletion receipt alongside the owning Core lifecycle write. */

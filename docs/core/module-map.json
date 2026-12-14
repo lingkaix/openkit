@@ -274,7 +274,15 @@
             "readWorkspaceLifecycle",
             "serverStoragePath",
             "tryBorrowWorkspaceGenerationSqliteOnMain",
-            "WorkspaceDb"
+            "WorkspaceDb",
+            "hasTurnT1OriginalCommitForLaunch",
+            "readActiveParticipantLaunchesWithJoinCommit",
+            "hasCleanedParticipantWholeStopProof",
+            "readParticipantRunOriginalCommits",
+            "releasedPreT1BindSubquerySql",
+            "readParticipantIdsClosedByCoverKey",
+            "readTurnT1RunningOriginalCommits",
+            "hasTurnSettledWithoutAdmitCommit"
           ]
         },
         {
@@ -307,7 +315,8 @@
             "vaultOrigin",
             "vaultRow",
             "vaultRows",
-            "orderVaultRows"
+            "orderVaultRows",
+            "prepareVaultHomes"
           ]
         },
         {
@@ -334,8 +343,32 @@
         },
         {
           "id": "P70",
-          "path": "apps/nanocore/src/storage/vault-home-boot.ts",
-          "exports": ["prepareVaultHomes"]
+          "path": "apps/nanocore/src/storage/command-request-records.ts",
+          "exports": [
+            "readRawCommandRequestRowByKey",
+            "hasActiveCommandRequestRow",
+            "hasStorageReceiptByKey",
+            "readStorageReceiptByKey",
+            "readWorkspaceDeleteStorageReceipts",
+            "buildSettleRestoreInventoryReceiptStatement",
+            "buildPendingRestoreInventoryWorkspacesStatement",
+            "buildUpdateRestoreInventoryCandidateStatement",
+            "buildInsertWorkspaceStorageReceiptStatement",
+            "notExistsIdempotencyReceiptSql",
+            "insertWorkspaceStorageReceiptRow",
+            "readRawIdempotencyReceiptRow",
+            "insertRawIdempotencyReceiptIgnoreConflict",
+            "iterateUnexpiredCommandReceipts",
+            "insertRawIdempotencyReceiptRow",
+            "deleteCommandReceiptsByNames",
+            "readNavigationPendingReceiptSizes",
+            "hasTurnIdempotencyReceiptEffect",
+            "readTaskStartTurnReceipts",
+            "readAdmitTurnStorageReceiptRequestIds",
+            "readReceiptResponsesByRequestId",
+            "readArtifactReviewDecisionReceipts",
+            "readWorkerEnvironmentActivateReceiptArtifactIds"
+          ]
         },
         {
           "id": "P71",
@@ -445,6 +478,7 @@
             "projectOutcomeForRoute",
             "readDecidingReceiptAsEvidence",
             "readDecidingReceiptRow",
+            "readReceiptPruneHorizon",
             "readDecisionWord",
             "remainingTimeMs",
             "resolveCoreWriteClientPort",
@@ -1297,7 +1331,7 @@
         {
           "id": "P28",
           "path": "apps/nanocore/src/lib/store.ts",
-          "exports": ["commandRequestKey"]
+          "exports": ["commandRequestKey", "hasStorageReceiptByKey"]
         },
         {
           "id": "P29",
@@ -1837,7 +1871,7 @@
       "from": "Entry",
       "to": "Database",
       "importers": ["apps/nanocore/src/index.ts"],
-      "targets": ["apps/nanocore/src/storage/vault-home-boot.ts"]
+      "targets": ["apps/nanocore/src/storage/vault-homes.ts"]
     },
     {
       "from": "Execution",

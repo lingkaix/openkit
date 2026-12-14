@@ -544,6 +544,7 @@ export type { NanoHostCaptureGateInput } from './core-write-reads.js';
 export {
   readDecidingReceiptAsEvidence,
   readDecidingReceiptRow,
+  readReceiptPruneHorizon,
 } from './core-write-receipts.js';
 export type {
   CurrentHostReadyFacts,

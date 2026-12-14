@@ -3,6 +3,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { listSchedulerAdmissionLineage } from '../scheduler-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { hasTurnT1OriginalCommitForLaunch } from '../storage/lifecycle-commit-p03.js';
 import { listExportableAgentEnvironmentPackageSnapshots } from './aep-snapshot-ledger.js';
 import {
   listSchedulerExecutionAttemptsForTurn,
@@ -148,10 +149,7 @@ function classifyExecutionEvidence(input: {
         (lease !== undefined && snapshot.launchId === lease.launchId)
     );
     const sessionHit =
-      lease?.launchId &&
-      drizzle(workspaceDb.sqlite).get(
-        sql`SELECT 1 FROM lifecycle_original_commits WHERE edge_id='T1' AND object_name='Turn' AND json_extract(intent_json,'$.launch.launchId')=${lease.launchId} LIMIT 1`
-      );
+      lease?.launchId && hasTurnT1OriginalCommitForLaunch(workspaceDb.sqlite, lease.launchId);
     if (runtime || packageHit || sessionHit) {
       return { decision: 'refused', reason: 'runtime-evidence' };
     }

@@ -15,6 +15,7 @@ import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { serializeStructuredWorkerDelegationRequest } from '../internal-agents/delegation.js';
 import type { FsStore } from '../lib/store.js';
 import { requireSchedulerAdmissionEntry } from '../scheduler-records.js';
+import { hasTurnIdempotencyReceiptEffect } from '../storage/command-request-records.js';
 import type { GoalTaskCitation } from '../storage/control-store-admission-codecs.js';
 import {
   ControlStoreWorkerError,
@@ -560,14 +561,13 @@ async function removeOwnCancelledPreparation(
       sha256Hex(serializeStructuredWorkerDelegationRequest(prepared.delegationRequest))
   )
     return false;
-  const coreEffects = input.coreDb.sqlite
-    .prepare(`
-    SELECT 1 FROM scheduler_execution_attempts WHERE turn_id = @turn
-    UNION ALL SELECT 1 FROM idempotency_requests WHERE response_id = @turn OR json_extract(response_json, '$.downstream.turnId') = @turn
-    LIMIT 1`)
-    .get({
-      turn: checkpoint.turnId,
-    });
+  const coreEffects =
+    input.coreDb.sqlite
+      .prepare('SELECT 1 FROM scheduler_execution_attempts WHERE turn_id = @turn LIMIT 1')
+      .get({
+        turn: checkpoint.turnId,
+      }) ??
+    (hasTurnIdempotencyReceiptEffect(input.coreDb.sqlite, checkpoint.turnId) ? 1 : undefined);
   if (coreEffects) return false;
   try {
     const native = getControlStoreWorkerClient().readAdmittedNanoHost(

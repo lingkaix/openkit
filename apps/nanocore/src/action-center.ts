@@ -29,10 +29,12 @@ import {
   type CoreSchedulerQueueEntry,
   listSchedulerAdmissionEntriesForWorkspace,
 } from './scheduler-records.js';
-import { readPendingCommandRequestRecords } from './storage/command-request-records.js';
+import {
+  readNavigationPendingReceiptSizes,
+  readPendingCommandRequestRecords,
+} from './storage/command-request-records.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
-import { readNavigationPendingReceiptSizes } from './storage/thread-dashboard-records.js';
 import { hasWorkspaceReviewArtifact } from './storage/workspace-review-records.js';
 
 /**

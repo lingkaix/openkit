@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { CommitOutcome, CoreOwnerModuleId, OriginalKeyReadback } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { type SQL, sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   openWorkspaceGenerationSqliteForWorker,
@@ -316,4 +318,143 @@ export function notifyHostLossInTransaction(event: HostLossTransactionEvent): vo
   for (const hook of registeredHostLossHooks.values()) {
     hook(event);
   }
+}
+
+/** Checks whether any `Turn` `T1` original commit references `launchId`. */
+export function hasTurnT1OriginalCommitForLaunch(
+  sqlite: Database.Database,
+  launchId: string
+): boolean {
+  return Boolean(
+    drizzle(sqlite).get(
+      sql`SELECT 1 FROM lifecycle_original_commits WHERE edge_id='T1' AND object_name='Turn' AND json_extract(intent_json,'$.launch.launchId')=${launchId} LIMIT 1`
+    )
+  );
+}
+
+/** Reads active (`claimed` / `closing`) participant launches joined with their original join commit timestamp. */
+export function readActiveParticipantLaunchesWithJoinCommit(
+  sqlite: Database.Database,
+  workspaceId: string,
+  generation: number
+) {
+  return drizzle(sqlite).all<{
+    id: string;
+    agentId: string;
+    threadId: string;
+    turnId: string;
+    runId: string;
+    state: 'claimed' | 'closing';
+    occupied: number;
+    updatedAt: string;
+    environmentPackageSnapshotId: string | null;
+  }>(sql`SELECT p.launch_id AS id,p.agent_id AS agentId,p.thread_id AS threadId,p.turn_id AS turnId,
+ p.run_occurrence_id AS runId,p.state,p.turn_occupied AS occupied,w.package_snapshot_id AS environmentPackageSnapshotId,
+ coalesce(h.updated_at,w.updated_at,c.committed_at) AS updatedAt
+ FROM participant_launches p LEFT JOIN worker_backend_sessions w ON w.attempt_id=p.run_occurrence_id AND w.launch_id=p.launch_id
+ AND w.workspace_id=p.workspace_id AND w.thread_id=p.thread_id AND w.turn_id=p.turn_id
+ LEFT JOIN harness_handles h ON h.harness_handle_id=p.harness_handle_id AND h.launch_id=p.launch_id
+ LEFT JOIN lifecycle_original_commits c ON c.original_key='participant-join:'||p.original_launch_ref
+ WHERE p.workspace_id=${workspaceId} AND p.db_generation=${generation} AND p.state IN ('claimed','closing')`);
+}
+
+/** Verifies a cleaned backend session anchor is covered by a disposed participant J2 and whole-stop S12/S13 commit. */
+export function hasCleanedParticipantWholeStopProof(
+  sqlite: Database.Database,
+  anchor: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly attemptId: string;
+    readonly turnId: string;
+    readonly launchId: string;
+    readonly sandboxBindingRef: string;
+    readonly originPhysicalEpoch: string;
+    readonly runtimeTargetId: string;
+  }
+): boolean {
+  return !!drizzle(sqlite).get(sql`SELECT 1 FROM participant_launches p
+ JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
+ JOIN lifecycle_original_commits j ON j.original_key='participant-close:'||p.participant_id||':J2'
+ JOIN lifecycle_original_commits c ON c.original_key=json_extract(j.intent_json,'$.wholeStopOriginalKey')
+ WHERE p.workspace_id=${anchor.workspaceId} AND p.thread_id=${anchor.threadId}
+   AND p.run_occurrence_id=${anchor.attemptId} AND p.turn_id=${anchor.turnId}
+   AND p.launch_id=${anchor.launchId} AND p.state='disposed' AND p.turn_occupied=0
+   AND s.sandbox_binding_ref=${anchor.sandboxBindingRef} AND s.origin_physical_epoch=${anchor.originPhysicalEpoch}
+   AND s.runtime_target_id=${anchor.runtimeTargetId} AND s.lifecycle_state='stopped'
+   AND j.committed_state='Disposed' AND json_extract(j.intent_json,'$.runOccurrenceId')=p.run_occurrence_id
+   AND json_extract(j.intent_json,'$.sandboxRuntimeId')=p.sandbox_incarnation
+   AND c.object_name='Sandbox' AND c.committed_state='Stopped' AND c.edge_id IN ('S12','S13')
+   AND json_extract(c.intent_json,'$.sandboxRuntimeId')=s.sandbox_runtime_id
+   AND json_extract(c.intent_json,'$.sandboxBindingRef')=s.sandbox_binding_ref
+   AND json_extract(c.intent_json,'$.originPhysicalEpoch')=s.origin_physical_epoch`);
+}
+
+/** Reads `Execution`/`SandboxParticipant` Claimed `participant-run:<runId>:*` original commits (limit 2). */
+export function readParticipantRunOriginalCommits(
+  sqlite: Database.Database,
+  runId: string
+): Array<{ originalKey: string; intentJson: string }> {
+  return drizzle(sqlite).all<{ originalKey: string; intentJson: string }>(sql`
+    SELECT original_key AS originalKey, intent_json AS intentJson FROM lifecycle_original_commits
+    WHERE request_id=${runId} AND owner_module='Execution'
+      AND object_name='SandboxParticipant' AND committed_state='Claimed'
+      AND original_key GLOB ${`participant-run:${runId}:*`} LIMIT 2`);
+}
+
+/** Drizzle SQL subquery checking whether a run end is covered by its own BIND reservation before T1. */
+export function releasedPreT1BindSubquerySql(runId: string | SQL): SQL {
+  return sql`SELECT 1 AS released FROM lifecycle_original_commits e
+    JOIN lifecycle_original_commits r ON r.original_key=json_extract(e.intent_json,'$.cover')
+    WHERE e.request_id=${runId} AND e.owner_module='Execution'
+      AND e.object_name='SandboxParticipant' AND e.committed_state='Released'
+      AND e.original_key='participant-run-end:' || e.request_id || ':' || json_extract(r.intent_json,'$.participantId')
+      AND r.request_id=e.request_id AND r.owner_module='Execution'
+      AND r.object_name='SandboxParticipant' AND r.committed_state='Claimed'
+      AND r.original_key='participant-run:' || e.request_id || ':' || json_extract(r.intent_json,'$.operationId')
+      AND json_extract(r.intent_json,'$.kind')='bind'`;
+}
+
+/** Reads participant IDs on `harnessInstanceId` closed via J2 under `coverOriginalKey`. */
+export function readParticipantIdsClosedByCoverKey(
+  sqlite: Database.Database,
+  harnessInstanceId: string,
+  coverOriginalKey: string
+): Array<{ id: string }> {
+  return drizzle(sqlite).all<{ id: string }>(sql`
+    SELECT p.participant_id AS id FROM sandbox_participants p
+    JOIN lifecycle_original_commits c ON c.original_key = 'participant-close:' || p.participant_id || ':J2'
+    WHERE p.harness_instance_id = ${harnessInstanceId} AND p.task_id IS NOT NULL
+      AND json_extract(c.intent_json, '$.coverRef.originalKey') = ${coverOriginalKey}
+  `);
+}
+
+/** Reads `History`/`Turn` `T1` Running original commits for `(turnId, runId)` (limit 2). */
+export function readTurnT1RunningOriginalCommits(
+  sqlite: Database.Database,
+  turnId: string,
+  runId: string
+): Array<{ key: string; intent: string }> {
+  return drizzle(sqlite).all<{
+    key: string;
+    intent: string;
+  }>(sql`SELECT original_key AS key, intent_json AS intent
+    FROM lifecycle_original_commits WHERE request_id=${turnId} AND edge_id='T1'
+    AND owner_module='History' AND object_name='Turn' AND committed_state='Running'
+    AND json_extract(intent_json,'$.runOccurrenceId')=${runId} LIMIT 2`);
+}
+
+/** Checks whether `turnId` has a terminal `T2`/`T3` commit without a matching `T1` admission commit. */
+export function hasTurnSettledWithoutAdmitCommit(
+  sqlite: Database.Database,
+  turnId: string,
+  reservedRevision?: number
+): boolean {
+  return Boolean(
+    drizzle(sqlite).get(sql`SELECT 1 FROM lifecycle_original_commits
+      WHERE request_id = ${turnId} AND owner_module = 'History' AND object_name = 'Turn'
+        AND edge_id IN ('T2', 'T3') AND NOT EXISTS (
+          SELECT 1 FROM lifecycle_original_commits WHERE request_id = ${turnId} AND owner_module = 'History'
+            AND object_name = 'Turn' AND edge_id = 'T1'
+            AND (${reservedRevision ?? null} IS NULL OR original_key = ${`turn-admit:${turnId}:${reservedRevision}`}))`)
+  );
 }

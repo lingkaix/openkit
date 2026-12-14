@@ -48,6 +48,7 @@ import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import {
   mapCommandRequestRow,
   readCommandRequestRecordsFromSqlite,
+  readRawCommandRequestRowByKey,
   recordControlCommandRequestRecordInDb,
 } from '../storage/command-request-records.js';
 import { prepareControlPendingCommands } from '../storage/control-store-pending.js';
@@ -1733,11 +1734,7 @@ export function applyControlGoalCommand(
         'Original Goal receipt facts are contradictory.',
         400
       );
-    const row = db.sqlite
-      .prepare(
-        'SELECT schema_version AS schemaVersion,request_key AS key,command_name AS command,request_id AS requestId,scope_json AS scopeJson,input_hash AS inputHash,response_kind AS responseKind,response_id AS responseId,response_json AS responseJson,created_at AS createdAt,expires_at AS expiresAt FROM idempotency_requests WHERE request_key=?'
-      )
-      .get(receipt.key) as Parameters<typeof mapCommandRequestRow>[0] | undefined;
+    const row = readRawCommandRequestRowByKey(db.sqlite, receipt.key);
     if (row && (row.expiresAt === null || row.expiresAt > receipt.createdAt)) {
       const prior = mapCommandRequestRow(row);
       if (

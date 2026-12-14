@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
+import { readTurnT1RunningOriginalCommits } from './lifecycle-commit-p03.js';
 import { SandboxTurnAdmissionSchema } from './sandbox-turn-admission-codecs.js';
 
 export const LaunchEvidenceSchema = z.strictObject({
@@ -23,13 +24,7 @@ export function readOriginalTurnRun(
   turnId: string,
   runId: string
 ) {
-  const rows = drizzle(sqlite).all<{
-    key: string;
-    intent: string;
-  }>(sql`SELECT original_key AS key, intent_json AS intent
-    FROM lifecycle_original_commits WHERE request_id=${turnId} AND edge_id='T1'
-    AND owner_module='History' AND object_name='Turn' AND committed_state='Running'
-    AND json_extract(intent_json,'$.runOccurrenceId')=${runId} LIMIT 2`);
+  const rows = readTurnT1RunningOriginalCommits(sqlite, turnId, runId);
   if (rows.length !== 1) throw new Error('Missing or ambiguous original Turn admission.');
   const fact = z.record(z.string(), z.unknown()).parse(JSON.parse(rows[0]!.intent));
   const reservation = SandboxTurnAdmissionSchema.parse(fact.sandboxAdmission);

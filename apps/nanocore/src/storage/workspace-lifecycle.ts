@@ -36,6 +36,14 @@ import {
   prepareWorkspaceDeletionTerminalAudit,
 } from '../workspace-deletion-evidence.js';
 import {
+  buildInsertWorkspaceStorageReceiptStatement,
+  buildPendingRestoreInventoryWorkspacesStatement,
+  buildSettleRestoreInventoryReceiptStatement,
+  buildUpdateRestoreInventoryCandidateStatement,
+  readStorageReceiptByKey,
+  readWorkspaceDeleteStorageReceipts,
+} from './command-request-records.js';
+import {
   prepareWorkspaceGoalStops,
   prepareWorkspacePendingStops,
   type ReadCheckpointNativeEvidence,
@@ -204,13 +212,10 @@ export function readWorkspaceLifecycleReceipt(
   requestId: string,
   inputHash?: string
 ): string | undefined {
-  const previous = owner.coreDb.sqlite
-    .prepare(
-      'SELECT input_hash AS inputHash, response_json AS result FROM idempotency_requests WHERE request_key = ? AND response_kind = ?'
-    )
-    .get(JSON.stringify([command, owner.workspaceId, requestId]), 'storage-receipt') as
-    | { inputHash: string; result: string }
-    | undefined;
+  const previous = readStorageReceiptByKey(
+    owner.coreDb.sqlite,
+    JSON.stringify([command, owner.workspaceId, requestId])
+  );
   if (previous && (typeof previous.result !== 'string' || !previous.result))
     throw workspaceLifecycleConflict('Workspace request receipt is unreadable.');
   if (previous && inputHash !== undefined && previous.inputHash !== inputHash)
@@ -237,21 +242,12 @@ export function readWorkspaceRestoreInventory(
 }
 
 function settleRestoreInventory(inventory: RestoreInventory, keepForRetirement = false) {
-  const predicate = `FROM idempotency_requests WHERE request_key = ? AND input_hash = ?
-    AND json_extract(response_json, '$.requestId') = ?`;
-  const parameters = [
-    restoreInventoryKey(inventory.workspaceId),
-    inventory.inputHash,
-    inventory.requestId,
-  ];
-  return keepForRetirement
-    ? {
-        mode: 'get' as const,
-        sql: `SELECT 1 ${predicate}`,
-        parameters,
-        expectRow: 'present' as const,
-      }
-    : { mode: 'run' as const, sql: `DELETE ${predicate}`, parameters, expectChanges: 1 };
+  return buildSettleRestoreInventoryReceiptStatement({
+    requestKey: restoreInventoryKey(inventory.workspaceId),
+    inputHash: inventory.inputHash,
+    requestId: inventory.requestId,
+    keepForRetirement,
+  });
 }
 
 async function openLifecycleCore(coreDb: CoreDb) {
@@ -273,13 +269,7 @@ async function openLifecycleCore(coreDb: CoreDb) {
 async function listPublishedWorkspacePredecessors(coreDb: CoreDb) {
   const { client, database } = await openLifecycleCore(coreDb);
   const outcome = await client.write(database, [
-    {
-      mode: 'get',
-      sql: `SELECT json_group_array(workspace_id) AS ids FROM workspace_registry
-      WHERE lifecycle_state NOT IN ('restoring', 'deleted') AND EXISTS (
-        SELECT 1 FROM idempotency_requests WHERE request_key = json_array(?, workspace_id, workspace_id))`,
-      parameters: [restoreInventoryCommand],
-    },
+    buildPendingRestoreInventoryWorkspacesStatement(restoreInventoryCommand),
   ]);
   const result = outcome.results?.[0];
   if (result?.mode !== 'get' || typeof result.row?.ids !== 'string')
@@ -337,19 +327,12 @@ export async function recordWorkspaceRestoreCandidate(
   await client.write(
     database,
     [
-      {
-        mode: 'run',
-        sql: `UPDATE idempotency_requests SET response_json = ?
-      WHERE request_key = ? AND input_hash = ? AND json_extract(response_json, '$.requestId') = ?
-        AND json_extract(response_json, '$.candidate') IS NULL`,
-        parameters: [
-          JSON.stringify(inventory),
-          restoreInventoryKey(owner.workspaceId),
-          inventory.inputHash,
-          inventory.requestId,
-        ],
-        expectChanges: 1,
-      },
+      buildUpdateRestoreInventoryCandidateStatement({
+        responseJson: JSON.stringify(inventory),
+        requestKey: restoreInventoryKey(owner.workspaceId),
+        inputHash: inventory.inputHash,
+        requestId: inventory.requestId,
+      }),
     ],
     client.bindWorkspaceLifecycleWrite(database, owner.workspaceId, freeze, currentAuthority)
   );
@@ -482,24 +465,21 @@ export async function commitWorkspaceLifecycle(
           : []),
         ...(options.receipt && !workspaceRestore
           ? [
-              {
-                mode: 'run' as const,
-                sql: `INSERT INTO idempotency_requests
-            (request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, response_json, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, 'storage-receipt', ?, ?, ?, ?)`,
-                parameters: [
-                  JSON.stringify([options.receipt.command, workspaceId, options.receipt.requestId]),
+              buildInsertWorkspaceStorageReceiptStatement({
+                requestKey: JSON.stringify([
                   options.receipt.command,
-                  options.receipt.requestId,
-                  JSON.stringify({ coreId: 'server', targetWorkspaceId: workspaceId }),
-                  options.receipt.inputHash,
                   workspaceId,
-                  options.receipt.result,
-                  now,
-                  edgeId === 'W6' ? commandRequestExpiresAt(now) : null,
-                ],
-                expectChanges: 1,
-              },
+                  options.receipt.requestId,
+                ]),
+                command: options.receipt.command,
+                requestId: options.receipt.requestId,
+                scopeJson: JSON.stringify({ coreId: 'server', targetWorkspaceId: workspaceId }),
+                inputHash: options.receipt.inputHash,
+                responseId: workspaceId,
+                responseJson: options.receipt.result,
+                createdAt: now,
+                expiresAt: edgeId === 'W6' ? commandRequestExpiresAt(now) : null,
+              }),
             ]
           : []),
         ...(options.releaseInventory
@@ -1075,15 +1055,11 @@ export async function reapDeletedWorkspace(
   const fact = current(owner);
   if (fact.state !== 'deleted' || fact.generation === null) return false;
   try {
-    const records = coreDb.sqlite
-      .prepare(
-        "SELECT response_json FROM idempotency_requests WHERE command_name = 'workspace.lifecycle-delete' AND response_id = ? AND input_hash = ?"
-      )
-      .pluck()
-      .all(
-        workspaceId,
-        `sha256:${sha256CanonicalJson({ revision: fact.revision - 1 })}`
-      ) as string[];
+    const records = readWorkspaceDeleteStorageReceipts(
+      coreDb.sqlite,
+      workspaceId,
+      `sha256:${sha256CanonicalJson({ revision: fact.revision - 1 })}`
+    );
     if (records.length !== 1) return false;
     const result = deletionResult.parse(JSON.parse(records[0]!));
     if (result.generation !== fact.generation) return false;

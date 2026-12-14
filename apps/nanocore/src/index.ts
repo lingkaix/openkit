@@ -151,7 +151,7 @@ import { nanoHostStoreDescriptor } from './storage/nanohost-store-descriptor.js'
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
 import { openServerWorkProductReadHandle } from './storage/server-work-product-reads.js';
 import { serverWorkStorageDescriptor } from './storage/server-work-schema.js';
-import { prepareVaultHomes } from './storage/vault-home-boot.js';
+import { prepareVaultHomes } from './storage/vault-homes.js';
 import { appendRecoveredTurnObservation } from './storage/work-observation-recovery.js';
 import {
   runWorkspaceSnapshotMaintenance,

@@ -5,7 +5,9 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import {
   readDurableOriginalCommitByKey,
+  readParticipantRunOriginalCommits,
   recordDurableOriginalCommitInTransaction,
+  releasedPreT1BindSubquerySql,
 } from './lifecycle-commit-p03.js';
 
 import {
@@ -17,11 +19,7 @@ const originalReservation = SandboxTurnAdmissionSchema.extend({ participantId: z
 
 /** A BIND retains the process's original launch ref, not this run's operation ID. */
 export function readParticipantRunReservation(sqlite: Database.Database, runId: string) {
-  const rows = drizzle(sqlite).all<{ originalKey: string; intentJson: string }>(sql`
-    SELECT original_key AS originalKey, intent_json AS intentJson FROM lifecycle_original_commits
-    WHERE request_id=${runId} AND owner_module='Execution'
-      AND object_name='SandboxParticipant' AND committed_state='Claimed'
-      AND original_key GLOB ${`participant-run:${runId}:*`} LIMIT 2`);
+  const rows = readParticipantRunOriginalCommits(sqlite, runId);
   const [row] = rows;
   if (!row) return null;
   const original = originalReservation.parse(JSON.parse(row.intentJson));
@@ -36,15 +34,7 @@ export function readParticipantRunReservation(sqlite: Database.Database, runId: 
 
 /** Only a run end covered by its own BIND reservation proves a pre-T1 release. */
 export function releasedPreT1Bind(runId: string | SQL) {
-  return sql`SELECT 1 AS released FROM lifecycle_original_commits e
-    JOIN lifecycle_original_commits r ON r.original_key=json_extract(e.intent_json,'$.cover')
-    WHERE e.request_id=${runId} AND e.owner_module='Execution'
-      AND e.object_name='SandboxParticipant' AND e.committed_state='Released'
-      AND e.original_key='participant-run-end:' || e.request_id || ':' || json_extract(r.intent_json,'$.participantId')
-      AND r.request_id=e.request_id AND r.owner_module='Execution'
-      AND r.object_name='SandboxParticipant' AND r.committed_state='Claimed'
-      AND r.original_key='participant-run:' || e.request_id || ':' || json_extract(r.intent_json,'$.operationId')
-      AND json_extract(r.intent_json,'$.kind')='bind'`;
+  return releasedPreT1BindSubquerySql(runId);
 }
 
 export function readOriginalSandboxTurnAdmission(

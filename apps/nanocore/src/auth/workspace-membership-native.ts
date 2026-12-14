@@ -8,6 +8,13 @@ import type Database from 'better-sqlite3';
 import { and, asc, desc, eq, gt, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
+  deleteCommandReceiptsByNames,
+  insertRawIdempotencyReceiptIgnoreConflict,
+  insertRawIdempotencyReceiptRow,
+  iterateUnexpiredCommandReceipts,
+  readRawIdempotencyReceiptRow,
+} from '../storage/command-request-records.js';
+import {
   commitInSingleFileTransaction,
   openWorkspaceGenerationSqliteForWorker,
   tryBorrowWorkspaceGenerationSqliteOnMain,
@@ -387,14 +394,7 @@ function readWorkspaceCommandReceiptInDb(
   wsSqlite: Database.Database,
   key: string
 ): StoredWorkspaceReceiptRow | null {
-  const row = wsSqlite
-    .prepare(
-      `SELECT request_key, command_name, request_id, scope_json, input_hash,
-              response_kind, response_id, response_json, created_at, expires_at
-       FROM idempotency_requests WHERE request_key = ?`
-    )
-    .get(key) as StoredWorkspaceReceiptRow | undefined;
-  return row ?? null;
+  return readRawIdempotencyReceiptRow(wsSqlite, key) as StoredWorkspaceReceiptRow | null;
 }
 
 /** Reads one non-expired Workspace-owned idempotency receipt from the selected generation on Worker. */
@@ -422,26 +422,7 @@ function recordWorkspaceCommandReceiptInDb(
   wsSqlite: Database.Database,
   receipt: WorkspaceReceiptCommitInput
 ): void {
-  wsSqlite
-    .prepare(
-      `INSERT INTO idempotency_requests (
-        request_key, command_name, request_id, scope_json, input_hash,
-        response_kind, response_id, response_json, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(request_key) DO NOTHING`
-    )
-    .run(
-      receipt.key,
-      receipt.command,
-      receipt.requestId,
-      receipt.scopeJson,
-      receipt.inputHash,
-      receipt.responseKind,
-      receipt.responseId,
-      receipt.responseJson ?? null,
-      receipt.createdAt,
-      receipt.expiresAt
-    );
+  insertRawIdempotencyReceiptIgnoreConflict(wsSqlite, receipt);
 }
 
 function revokePendingWorkspaceInvitation(
@@ -1159,20 +1140,11 @@ export function reconcileRestoredWorkspaceMembershipInDb(
       input.predecessorGeneration
     );
     if (!source) throw new Error('Workspace sharing receipt source is unavailable.');
-    const receipts = source
-      .prepare(
-        `SELECT request_key, command_name, request_id, scope_json, input_hash,
-              response_kind, response_id, response_json, created_at, expires_at
-         FROM idempotency_requests WHERE command_name IN (${sharingReceiptParameters})
-          AND expires_at > ? ORDER BY request_key`
-      )
-      .iterate(...sharingReceiptCommands, input.nowIso) as Iterable<StoredWorkspaceReceiptRow>;
-    const insert = candidateSqlite.prepare(
-      `INSERT INTO idempotency_requests (
-         request_key, command_name, request_id, scope_json, input_hash,
-         response_kind, response_id, response_json, created_at, expires_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
+    const receipts = iterateUnexpiredCommandReceipts(
+      source,
+      sharingReceiptCommands,
+      input.nowIso
+    ) as Iterable<StoredWorkspaceReceiptRow>;
     for (const receipt of receipts) {
       const effectRetained =
         receipt.response_id !== null &&
@@ -1188,18 +1160,7 @@ export function reconcileRestoredWorkspaceMembershipInDb(
           throw new Error('Restore changes an original Workspace sharing receipt.');
         continue;
       }
-      insert.run(
-        receipt.request_key,
-        receipt.command_name,
-        receipt.request_id,
-        receipt.scope_json,
-        receipt.input_hash,
-        receipt.response_kind,
-        receipt.response_id,
-        receipt.response_json,
-        receipt.created_at,
-        receipt.expires_at
-      );
+      insertRawIdempotencyReceiptRow(candidateSqlite, receipt);
     }
   };
   commitInSingleFileTransaction(
@@ -1226,11 +1187,7 @@ export function seedMovedWorkspaceMembershipInDb(
   const expectedMembers = [...new Set([input.targetOwnerId, ...input.targetMemberUserIds])].sort();
   const run = () => {
     // Source members and pending invitations from the source deployment cannot take effect on target.
-    candidateSqlite
-      .prepare(
-        `DELETE FROM idempotency_requests WHERE command_name IN (${sharingReceiptParameters})`
-      )
-      .run(...sharingReceiptCommands);
+    deleteCommandReceiptsByNames(candidateSqlite, sharingReceiptCommands);
     candidateSqlite.exec('DROP TRIGGER IF EXISTS workspace_member_tombstone_delete_guard');
     candidateSqlite
       .prepare('DELETE FROM workspace_members WHERE workspace_id = ?')
