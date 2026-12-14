@@ -1194,44 +1194,41 @@ pub(crate) fn format_h2_driver_close(result: &Result<(), h2::Error>) -> String {
 }
 
 /// Active authenticated HTTP/2 outer session returned after handshake, admission, and readiness
-/// acknowledgement so the resident control driver can remain independent of I/O waits (H-P6).
+/// acknowledgement so the resident control driver can remain independent of I/O waits (U8).
 pub struct EstablishedOuterSession {
     pub generation: u64,
     pub sender: h2::client::SendRequest<Bytes>,
     _admission_request: h2::SendStream<Bytes>,
     _admission_response: h2::RecvStream,
     _inspection_lifetime: Option<crate::observe::ConnectionObservation>,
-    connection: tokio::task::JoinHandle<Result<(), h2::Error>>,
+    connection_abort: tokio::task::AbortHandle,
+    close_rx: tokio::sync::oneshot::Receiver<OuterSessionFailure>,
 }
 
 impl EstablishedOuterSession {
-    /// Awaits physical HTTP/2 connection closure and classifies it as a reconnectable loss.
+    /// Returns a mutable reference to the bounded close-notification channel populated by the
+    /// off-driver close-watch task (U8: driver never polls the H2 connection driver directly).
+    pub(crate) fn close_rx_mut(&mut self) -> &mut tokio::sync::oneshot::Receiver<OuterSessionFailure> {
+        &mut self.close_rx
+    }
+
+    /// Awaits physical HTTP/2 connection closure via the bounded close channel.
     pub async fn wait_closed(&mut self) -> OuterSessionFailure {
-        if let Err(error) = (&mut self.connection).await {
-            let outcome = if error.is_cancelled() {
-                "cancelled"
-            } else if error.is_panic() {
-                "panicked"
-            } else {
-                "unknown"
-            };
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "nanohost physical connection ended: source=driver_task outcome={outcome} initiator=local reason=none io=none"
-            );
+        match (&mut self.close_rx).await {
+            Ok(failure) => failure,
+            Err(_) => OuterSessionFailure::reconnect(
+                OuterSessionStage::Connect,
+                OuterSessionOperation::None,
+                None,
+                "outer-session physical connection closed",
+                Some(self.generation),
+            ),
         }
-        OuterSessionFailure::reconnect(
-            OuterSessionStage::Connect,
-            OuterSessionOperation::None,
-            None,
-            "outer-session physical connection closed",
-            Some(self.generation),
-        )
     }
 
     /// Explicitly stops the HTTP/2 connection driver after dispatch finishes.
     pub fn close(self) {
-        self.connection.abort();
+        self.connection_abort.abort();
     }
 }
 
@@ -1832,13 +1829,38 @@ where
             ));
         }
     };
+    let connection_abort = connection.abort_handle();
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+    let _close_watch = crate::exec_core::spawn_epoch_standing_task("session.close_watch", async move {
+        if let Err(error) = connection.await {
+            let outcome = if error.is_cancelled() {
+                "cancelled"
+            } else if error.is_panic() {
+                "panicked"
+            } else {
+                "unknown"
+            };
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "nanohost physical connection ended: source=driver_task outcome={outcome} initiator=local reason=none io=none"
+            );
+        }
+        let _ = close_tx.send(OuterSessionFailure::reconnect(
+            OuterSessionStage::Connect,
+            OuterSessionOperation::None,
+            None,
+            "outer-session physical connection closed",
+            Some(generation),
+        ));
+    });
     Ok(EstablishedOuterSession {
         generation,
         sender,
         _admission_request: admission_request,
         _admission_response: admission_response,
         _inspection_lifetime: inspection_lifetime,
-        connection,
+        connection_abort,
+        close_rx,
     })
 }
 

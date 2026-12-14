@@ -7,6 +7,7 @@
 mod attempt_runtime;
 mod capabilities;
 mod credential_slots;
+mod driver;
 mod exec_ctx;
 mod guarded_mutation;
 mod host_control;
@@ -18,6 +19,7 @@ mod staging;
 pub(crate) mod test_points;
 
 // --- Kernel outcome vocabulary (HostKernel / KernelEvent / KernelAction stay sealed) ---
+pub(crate) use driver::{Driver, DriverCommand, DriverEvent};
 pub(crate) use kernel::{ExactStopProof, ExecutorOutcome, StopVerifierMintKey};
 #[allow(unused_imports)]
 pub(crate) use kernel::T24_DEADLINE_BEFORE_START_CAUSE;
