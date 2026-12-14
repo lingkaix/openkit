@@ -443,7 +443,7 @@ fn real_receipt_store_key_mismatch_and_retired_key_fail_closed() {
     };
     settle("a").unwrap();
     assert!(settle("b").is_err());
-    store.ack(&"a".repeat(64)).unwrap();
+    store.ack_verified_for_test(&create(), "hepoch_019af584-0000-7abc-8123-456789abcdef").unwrap();
     assert!(GuardedMutation::readback(&store, &create()).is_err());
     assert!(store.seed_admitted_for_test(&create()).is_err());
 }
