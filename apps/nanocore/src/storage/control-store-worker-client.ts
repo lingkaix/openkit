@@ -298,6 +298,7 @@ import type {
   ControlProvenanceInput,
   ControlSqlStatement,
   CoreWriteOperationOutcome,
+  CoreWritePerCallContext,
   CoreWriteSqlOutcome,
   ServerOwnerDescriptor,
   UnscopedOpenFile,
@@ -3729,7 +3730,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               operation: 'core-journal',
               database: coreDatabase,
               input: { ...input, kind: 'retirement-inspection-intent', openingRequestId },
-              nanoHostOwnerIdentity,
+              context: { nanoHostOwnerIdentity },
             });
             if (reply.operation !== 'core-journal')
               throw new ControlStoreWorkerError('integrity', 'unknown');
@@ -3776,7 +3777,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               database: core.command.database,
               input: frameControlScalarText(json),
               content: new ArrayBuffer(0),
-              nanoHostOwnerIdentity: ownerIdentity,
+              context: { nanoHostOwnerIdentity: ownerIdentity },
             },
             { materialParts: [json] }
           );
@@ -4231,7 +4232,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                   operation: 'core-journal',
                   database: core.command.database,
                   input: original,
-                  nanoHostOwnerIdentity,
+                  context: { nanoHostOwnerIdentity },
                   workspaceOwnerIdentity,
                 });
                 if (reply.operation !== 'core-journal' || reply.result !== null)
@@ -4823,7 +4824,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                       operation: 'core-journal',
                       database: core.command.database,
                       input: { kind: 'undelivered-refusal-successor', ...input },
-                      nanoHostOwnerIdentity,
+                      context: { nanoHostOwnerIdentity },
                       workspaceOwnerIdentity,
                     });
                     if (reply.operation !== 'core-journal' || reply.result !== null)
@@ -9427,7 +9428,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 operation: 'core-journal',
                 database,
                 input: command,
-                ...(nanoHostOwnerIdentity ? { nanoHostOwnerIdentity } : {}),
+                ...(nanoHostOwnerIdentity ? { context: { nanoHostOwnerIdentity } } : {}),
               },
               { callOptions: signal ? { signal } : undefined }
             );
@@ -9489,9 +9490,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   async coreJournal(
     database: string,
     rawInput: ControlCoreJournalInput | ControlCoreImageResult,
-    rawOptions?: CoreWriteCallOptions
+    rawOptions?: CoreWriteCallOptions,
+    rawContext?: CoreWritePerCallContext
   ): Promise<CoreWriteOperationOutcome<string | null>> {
     rawInput = freezeEntry(rawInput);
+    const callerContext = rawContext ? freezeEntry(rawContext) : undefined;
     let options: CoreWriteCallOptions | undefined;
     try {
       options = freezeCallOptions(rawOptions);
@@ -9604,6 +9607,13 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       }
       if ((input.kind === 'image-result' || input.kind === 'idle-intent') && !nativeRead)
         throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+      const mergedContext: CoreWritePerCallContext | undefined =
+        callerContext || nativeRead?.identity
+          ? {
+              ...(callerContext ?? {}),
+              ...(nativeRead?.identity ? { nanoHostOwnerIdentity: nativeRead.identity } : {}),
+            }
+          : undefined;
       return await this.runOperation(
         async () =>
           this.entry.executeWithOutcome<'core-journal', string | null>(
@@ -9611,7 +9621,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               operation: 'core-journal',
               database,
               input,
-              ...(nativeRead?.identity ? { nanoHostOwnerIdentity: nativeRead.identity } : {}),
+              ...(mergedContext ? { context: mergedContext } : {}),
             },
             (reply) => reply.result,
             { callOptions: options }

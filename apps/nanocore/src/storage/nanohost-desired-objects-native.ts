@@ -2295,10 +2295,13 @@ function transitionDesiredObjectStatus(
 export function applyNanoHostDesiredObjectsMutation(
   sqlite: Database.Database,
   rawInput: ControlNanoHostDesiredObjectsInput,
-  obligationHooks?: HostDesiredSyncObligationHooks
+  obligationHooks?: HostDesiredSyncObligationHooks,
+  rawObservedAt?: string
 ): ControlNanoHostDesiredObjectsResult {
   assertControlProductWriter(sqlite);
   const input = ControlNanoHostDesiredObjectsInputSchema.parse(rawInput);
+  const observedAt =
+    rawObservedAt && rawObservedAt.length > 0 ? rawObservedAt : new Date().toISOString();
   const orm = drizzle(sqlite);
 
   if (input.kind === 'admit-sandbox-allocation') {
@@ -2315,7 +2318,7 @@ export function applyNanoHostDesiredObjectsMutation(
       ? obligationHooks.admitSandboxAllocation({
           targetId: input.targetId,
           spec: input.spec,
-          observedAt: input.observedAt,
+          observedAt: observedAt,
         })
       : null;
     const upserted = applyNanoHostDesiredObjectsMutation(
@@ -2342,9 +2345,9 @@ export function applyNanoHostDesiredObjectsMutation(
               },
             }
           : {}),
-        observedAt: input.observedAt,
       },
-      obligationHooks
+      obligationHooks,
+      observedAt
     );
     if (upserted.kind !== 'upsert') {
       throw new NanoHostDesiredObjectsRefusal(
@@ -2401,7 +2404,7 @@ export function applyNanoHostDesiredObjectsMutation(
         const admitted = obligationHooks.admitSandboxAllocation({
           targetId: input.targetId,
           spec: parsedSpec.data,
-          observedAt: input.observedAt,
+          observedAt: observedAt,
         });
         cleanedMeta = {
           ...(cleanedMeta ?? {}),
@@ -2444,9 +2447,9 @@ export function applyNanoHostDesiredObjectsMutation(
         );
       }
       const nextMetaJson = mergeSettlementMeta(existing.settlementMetaJson, input.settlementMeta);
-      const revRow = ensureRevisionRow(orm, input.targetId, input.observedAt);
+      const revRow = ensureRevisionRow(orm, input.targetId, observedAt);
       if (input.blob) {
-        storeVerifiedObjectBlob(orm, input.blob, input.observedAt);
+        storeVerifiedObjectBlob(orm, input.blob, observedAt);
       }
       // B-P1 / D04: Upsert withdrawal routes through the single withdrawal transition owner
       // so mark-0 withdrawal cancels bound obligations and advances to 'forget' like advance-want.
@@ -2458,7 +2461,7 @@ export function applyNanoHostDesiredObjectsMutation(
         existingMeta,
         requestedWant: input.object.want,
         currentRevision: revRow.revision,
-        observedAt: input.observedAt,
+        observedAt: observedAt,
         obligationHooks,
       });
       const targetWant = withdrawalTransition.targetWant;
@@ -2471,7 +2474,7 @@ export function applyNanoHostDesiredObjectsMutation(
         if (wantAdvances) {
           orm
             .update(hostDesiredRevisions)
-            .set({ revision: nextRevision, updatedAt: input.observedAt })
+            .set({ revision: nextRevision, updatedAt: observedAt })
             .where(eq(hostDesiredRevisions.targetId, input.targetId))
             .run();
         }
@@ -2484,10 +2487,8 @@ export function applyNanoHostDesiredObjectsMutation(
             want: wantAdvances ? targetWant : existing.want,
             desiredRevision: wantAdvances ? nextRevision : existing.desiredRevision,
             settlementMetaJson: nextMetaJson,
-            settledAt: markZeroCancelled
-              ? (existing.settledAt ?? input.observedAt)
-              : existing.settledAt,
-            updatedAt: input.observedAt,
+            settledAt: markZeroCancelled ? (existing.settledAt ?? observedAt) : existing.settledAt,
+            updatedAt: observedAt,
           }
         );
         const updated = readNanoHostDesiredObject(sqlite, input.targetId, input.object.id)!;
@@ -2498,9 +2499,9 @@ export function applyNanoHostDesiredObjectsMutation(
 
     const current = readNanoHostDesiredSet(sqlite, input.targetId);
     assertBoundedDesiredSnapshot([...current.objects, input.object]);
-    const revRow = ensureRevisionRow(orm, input.targetId, input.observedAt);
+    const revRow = ensureRevisionRow(orm, input.targetId, observedAt);
     if (input.blob) {
-      storeVerifiedObjectBlob(orm, input.blob, input.observedAt);
+      storeVerifiedObjectBlob(orm, input.blob, observedAt);
     }
     const admitSpec = input.object.spec as Record<string, unknown>;
     const admitState = loadDesiredObjectDecisionState({
@@ -2529,7 +2530,7 @@ export function applyNanoHostDesiredObjectsMutation(
       pinnedReady: admitState.authoritativeReady,
       initialObligations: [],
       admitAllocation: false,
-      observedAt: input.observedAt,
+      observedAt: observedAt,
     });
     if (admitDecision.disposition === 'refused') {
       throw new NanoHostDesiredObjectsRefusal(
@@ -2540,7 +2541,7 @@ export function applyNanoHostDesiredObjectsMutation(
     const nextRevision = admitDecision.nextRevision;
     orm
       .update(hostDesiredRevisions)
-      .set({ revision: nextRevision, updatedAt: input.observedAt })
+      .set({ revision: nextRevision, updatedAt: observedAt })
       .where(eq(hostDesiredRevisions.targetId, input.targetId))
       .run();
     persistDesiredObjectRowInsert(orm, admitDecision, {
@@ -2554,8 +2555,8 @@ export function applyNanoHostDesiredObjectsMutation(
       everContacted: 0,
       originEpochId: resolvedOriginEpochId,
       settlementMetaJson: cleanedMeta ? canonicalJsonText(cleanedMeta) : null,
-      createdAt: input.observedAt,
-      updatedAt: input.observedAt,
+      createdAt: observedAt,
+      updatedAt: observedAt,
       lastObservedEpoch: null,
       lastObservedSeq: null,
       lastObservedAttempt: null,
@@ -2641,7 +2642,7 @@ export function applyNanoHostDesiredObjectsMutation(
     // Mark-0 withdrawal cancels open Core obligations (idle-delete, Core-only sandbox allocation,
     // or bound image.acquire) and advances want straight to 'forget' inside this tx.
     // Never cancel an idle-delete obligation on the very `advance-want` that is registering it (`idle-intent`).
-    const revRow = ensureRevisionRow(orm, input.targetId, input.observedAt);
+    const revRow = ensureRevisionRow(orm, input.targetId, observedAt);
     const withdrawalTransition =
       input.settlementMetaPatch?.idleDeleteReceiptRequired === true
         ? {
@@ -2666,7 +2667,7 @@ export function applyNanoHostDesiredObjectsMutation(
                 inputDigest: existing.specDigest,
                 reason: 'idle-delete',
                 targetWant: 'absent',
-                observedAt: input.observedAt,
+                observedAt: observedAt,
               }
             ),
           }
@@ -2675,7 +2676,7 @@ export function applyNanoHostDesiredObjectsMutation(
             existingMeta,
             requestedWant: input.want,
             currentRevision: revRow.revision,
-            observedAt: input.observedAt,
+            observedAt: observedAt,
             obligationHooks,
           });
     const targetWant = withdrawalTransition.targetWant;
@@ -2693,7 +2694,7 @@ export function applyNanoHostDesiredObjectsMutation(
     if (wantAdvances) {
       orm
         .update(hostDesiredRevisions)
-        .set({ revision: nextRevision, updatedAt: input.observedAt })
+        .set({ revision: nextRevision, updatedAt: observedAt })
         .where(eq(hostDesiredRevisions.targetId, input.targetId))
         .run();
     }
@@ -2706,10 +2707,8 @@ export function applyNanoHostDesiredObjectsMutation(
         want: wantAdvances ? targetWant : existing.want,
         desiredRevision: wantAdvances ? nextRevision : existing.desiredRevision,
         settlementMetaJson: nextMetaJson,
-        settledAt: markZeroCancelled
-          ? (existing.settledAt ?? input.observedAt)
-          : existing.settledAt,
-        updatedAt: input.observedAt,
+        settledAt: markZeroCancelled ? (existing.settledAt ?? observedAt) : existing.settledAt,
+        updatedAt: observedAt,
       }
     );
     const updated = readNanoHostDesiredObject(sqlite, input.targetId, input.objectId);
@@ -2726,7 +2725,7 @@ export function applyNanoHostDesiredObjectsMutation(
     const outcome = obligationHooks.withdrawCoreSandboxAllocation({
       targetId: input.targetId,
       createRequestId: input.createRequestId,
-      observedAt: input.observedAt,
+      observedAt: observedAt,
     });
     const revRow = orm
       .select({ revision: hostDesiredRevisions.revision })
@@ -2812,7 +2811,7 @@ export function applyNanoHostDesiredObjectsMutation(
   const transitionCtx: DesiredObjectTransitionContext = {
     inventory,
     observer,
-    observedAt: input.observedAt,
+    observedAt: observedAt,
     obligationHooks,
   };
 
@@ -2993,12 +2992,12 @@ export function applyNanoHostDesiredObjectsMutation(
               appliedDesiredRevision: inventory.appliedRevision,
               status,
               requiresPreparedImageHandoff: false,
-              observedAt: input.observedAt,
+              observedAt: observedAt,
             }
           );
           persistDesiredObjectRowUpdate(orm, frozenDecision, input.targetId, status.id, {
             settlementMetaJson: refused.nextJson,
-            updatedAt: input.observedAt,
+            updatedAt: observedAt,
           });
           anyCoreWrite = true;
         }
@@ -3042,12 +3041,12 @@ export function applyNanoHostDesiredObjectsMutation(
             appliedDesiredRevision: inventory.appliedRevision,
             status,
             requiresPreparedImageHandoff: false,
-            observedAt: input.observedAt,
+            observedAt: observedAt,
           }
         );
         persistDesiredObjectRowUpdate(orm, nonProofDecision, input.targetId, status.id, {
           settlementMetaJson: refused.nextJson,
-          updatedAt: input.observedAt,
+          updatedAt: observedAt,
         });
         anyCoreWrite = true;
       }
@@ -3112,7 +3111,7 @@ export function applyNanoHostDesiredObjectsMutation(
         originalKey: pendingHandoff.originalKey,
         resultDigest: pendingHandoff.resultDigest,
         projection,
-        observedAt: input.observedAt,
+        observedAt: observedAt,
       });
       pendingNativeHandoffs.push({
         objectId: status.id,
@@ -3160,7 +3159,7 @@ export function applyNanoHostDesiredObjectsMutation(
     // set `settledAt` on discharge, contradictory-final, terminal-absent (failed+residue), AND pending-handoff.
     const nextSettledAt =
       isDischarged || isContradictory || isTerminalAbsent || pendingHandoff
-        ? (row.settledAt ?? input.observedAt)
+        ? (row.settledAt ?? observedAt)
         : row.settledAt;
     const nextLastStatusJson = preserveLockedStatus ? row.lastStatusJson : statusJson;
     const nextLastObservedEpoch = preserveLockedStatus
@@ -3202,7 +3201,7 @@ export function applyNanoHostDesiredObjectsMutation(
           appliedDesiredRevision: inventory.appliedRevision,
           status: storedStatus,
           requiresPreparedImageHandoff: pendingHandoff?.handoffKind === 'image-prepared',
-          observedAt: input.observedAt,
+          observedAt: observedAt,
         }
       );
       persistDesiredObjectRowUpdate(orm, syncDecision, input.targetId, status.id, {
@@ -3215,7 +3214,7 @@ export function applyNanoHostDesiredObjectsMutation(
         lastObservedAttempt: nextLastObservedAttempt,
         lastStatusJson: nextLastStatusJson,
         settledAt: nextSettledAt,
-        updatedAt: input.observedAt,
+        updatedAt: observedAt,
       });
       anyCoreWrite = true;
     }
@@ -3255,12 +3254,12 @@ export function applyNanoHostDesiredObjectsMutation(
         appliedDesiredRevision: inventory.appliedRevision,
         status: null,
         requiresPreparedImageHandoff: false,
-        observedAt: input.observedAt,
+        observedAt: observedAt,
       }
     );
     persistDesiredObjectRowUpdate(orm, closeDecision, input.targetId, row.objectId, {
-      forgottenAt: input.observedAt,
-      updatedAt: input.observedAt,
+      forgottenAt: observedAt,
+      updatedAt: observedAt,
     });
     anyCoreWrite = true;
   }
@@ -3290,12 +3289,12 @@ export function applyNanoHostDesiredObjectsMutation(
           kind: 'sync-emit',
           syncEpoch: inventory.session.physicalEpoch,
           syncSeq: inventory.seq,
-          observedAt: input.observedAt,
+          observedAt: observedAt,
         }
       );
       persistDesiredObjectRowUpdate(orm, emitDecision, input.targetId, row.objectId, {
         everContacted: emitDecision.nextObject?.contactLevel ?? 1,
-        updatedAt: input.observedAt,
+        updatedAt: observedAt,
       });
       anyCoreWrite = true;
     }
@@ -3321,7 +3320,7 @@ export function applyNanoHostDesiredObjectsMutation(
           lastSyncGeneration: inventory.session.connectionGeneration,
           lastSyncSeq: inventory.seq,
           lastSyncDigest: syncDigest,
-          updatedAt: input.observedAt,
+          updatedAt: observedAt,
           schemaVersion: 1,
         })
         .run();
@@ -3334,7 +3333,7 @@ export function applyNanoHostDesiredObjectsMutation(
           lastSyncGeneration: inventory.session.connectionGeneration,
           lastSyncSeq: inventory.seq,
           lastSyncDigest: syncDigest,
-          updatedAt: input.observedAt,
+          updatedAt: observedAt,
         })
         .where(eq(hostDesiredRevisions.targetId, input.targetId))
         .run();

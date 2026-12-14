@@ -39,7 +39,7 @@ import type {
   HostTenurePredicateRegistry,
 } from './core-write-tenure.js';
 import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
-import type { CoreWriteOperationName } from './core-write-types.js';
+import type { CoreWriteOperationName, CoreWritePerCallContext } from './core-write-types.js';
 import type { StorageResult } from './storage-owner.js';
 
 /**
@@ -363,7 +363,8 @@ export interface CoreWriteClientPort {
       readonly deadline?: AbsoluteMonotonicDeadline | undefined;
       readonly expectedTenure?: HostTenureBinding | null | undefined;
       readonly originalKey?: CoreWriteOriginalKey | undefined;
-    }
+    },
+    context?: CoreWritePerCallContext
   ): Promise<{
     readonly result: CoreWriteSubmitResult<{
       readonly status: 'ok';

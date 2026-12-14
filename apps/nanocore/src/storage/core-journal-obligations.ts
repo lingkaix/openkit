@@ -57,10 +57,6 @@ export interface CoreJournalWorkerHooks {
 
 export const IMAGE_TARGET_AUTHORITY_PREFIX = 'image-acquire-target/v1:';
 
-export function hasImageTargetAuthorityRef(authorityRefs: readonly string[]): boolean {
-  return authorityRefs.some((value) => value.startsWith(IMAGE_TARGET_AUTHORITY_PREFIX));
-}
-
 function requireNanoHostEvidenceValue<Value>(
   result: StorageResult<'nanohost', Value> | undefined
 ): Value {

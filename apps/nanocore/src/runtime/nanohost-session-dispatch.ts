@@ -43,10 +43,10 @@ import type { HostTenureBinding, StorageResult } from '../storage/core-write-por
 import {
   type CoreWriteRouteKind,
   deadlineFromTimeoutMs,
-  type OpeningGeneration,
   projectOutcomeForRoute,
   type RouteResponseWritability,
 } from '../storage/core-write-ports.js';
+import { parseCoreImageIntentAdmissionResult } from '../storage/core-write-types.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   readNanoHostObservation,
@@ -62,17 +62,10 @@ import {
 } from '../storage/nanohost-transport-owner.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 import {
-  CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
   decodeExecutionJournalInvocation,
-  encodeExecutionJournalValue,
   executionJournalProcessWitness,
 } from './execution-journal.js';
-import type {
-  ExecutionJournalIntent,
-  ExecutionJournalSpan,
-  ExecutionStepRef,
-} from './execution-step-journal.js';
-import { commandInputHash } from './idempotent-command.js';
+import type { ExecutionStepRef } from './execution-step-journal.js';
 import {
   type CreateReceiptOutcome,
   NanoHostSha256Schema,
@@ -484,36 +477,6 @@ async function abandonImageExecution(
   );
 }
 
-/** Builds bounded private spans; diagnostic ids never become invocation identity or authority. */
-function imageExecutionSpan(
-  traceId: string,
-  name: string
-): ExecutionJournalSpan & { endTimeUnixNano: null } {
-  return {
-    traceId,
-    spanId: randomBytes(8).toString('hex'),
-    flags: 0,
-    name,
-    kind: 'INTERNAL',
-    startTimeUnixNano: BigInt(Date.now()) * 1_000_000n,
-    endTimeUnixNano: null,
-    status: { code: 'UNSET' },
-    attributes: [],
-    droppedAttributesCount: 0,
-    events: [],
-    droppedEventsCount: 0,
-    links: [],
-    droppedLinksCount: 0,
-    instrumentationScope: {
-      name: 'openkit.execution',
-      version: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-      attributes: [],
-      droppedAttributesCount: 0,
-    },
-    resource: { attributes: [], droppedAttributesCount: 0 },
-  };
-}
-
 /**
  * Enables guarded first carriage for both boot and standalone App composition.
  * Recovery continues through the dispatcher's existing accepted and result-only slots.
@@ -717,90 +680,44 @@ export function createNanoHostSessionDispatch(
       validateImageSettlementRequestId(objectId);
       const coreDb = input.coreDb;
       if (!coreDb) {
-        throw effectTransportError(503, 'NanoHost image deciding storage is unavailable.');
+        throw new NanoHostObjectExchangeError(
+          503,
+          'nanohost_object_storage_unavailable',
+          'NanoHost image deciding storage is unavailable.'
+        );
       }
       if (signal?.aborted) {
-        throw effectTransportError(409, 'NanoHost image admission was cancelled.');
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_write_cancelled',
+          'NanoHost image admission was cancelled.'
+        );
       }
       if (!readiness.connectionId) {
-        throw effectTransportError(409, 'NanoHost effect connection identity is unavailable.');
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_session_mismatch',
+          'NanoHost effect connection identity is unavailable.'
+        );
+      }
+      if (settlementMeta.operation !== 'image.acquire') {
+        throw new NanoHostObjectExchangeError(
+          400,
+          'nanohost_object_protocol_fault',
+          'Image admission requires image.acquire settlement metadata.'
+        );
       }
       const actor = ActorRefSchema.parse(imageExecution.actor);
       const workId = z.string().min(1).parse(imageExecution.workId);
-      const executionId = randomUUID();
-      const stepId = randomUUID();
-      const invocationId = randomUUID();
-      const rootSpan = imageExecutionSpan(
-        randomBytes(16).toString('hex'),
-        'Core image preparation'
-      );
-      const bindingRef = `nanohost-target/v1:${readiness.deploymentId}:${readiness.targetId}:${readiness.connectionGeneration}:${readiness.physicalEpoch}`;
-      const fingerprint = commandInputHash({
-        candidate: {
-          authoredArtifactId: settlementMeta.authoredArtifactId,
-          authoredArtifactVersion: settlementMeta.authoredArtifactVersion,
-          authoredContentDigest: settlementMeta.authoredContentDigest,
-          inputDigest: settlementMeta.inputDigest,
-        },
-        input: { imageReference },
-      });
-      const intent: ExecutionJournalIntent = {
-        execution: {
-          ref: { owner: { kind: 'server' }, executionId },
-          definitionVersion: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-          workId,
-          fingerprint,
-          exclusionRefs: [`native-image-invocation/v1:${executionId}:${stepId}`],
-          span: rootSpan,
-        },
-        stepId,
-        parentStepId: null,
-        parent: null,
-        inspectedStep: null,
-        carriage: {
-          operation: 'image.acquire',
-          requestId: objectId,
-          sequence: null,
-          bindingRef,
-          imageReference,
-        },
-        control: {
-          definitionVersion: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-          kind: 'resolve-setup',
-          target: {
-            backendKind: 'nanohost',
-            targetId: readiness.targetId,
-            allocationRef: null,
-          },
-          workId,
-          operationId: null,
-          attemptId: null,
-          invocationId,
-          actor,
-          inputRefs: [
-            `artifact/v1:${settlementMeta.authoredArtifactId}:1:${settlementMeta.authoredContentDigest}`,
-            `image-input/v1:${settlementMeta.inputDigest}`,
-          ],
-          outputRefs: [],
-          fingerprint,
-          permittingDecisionRef: null,
-          authorityRefs: [`turn/v1:${workId}`, bindingRef],
-          retryDeclarationRef: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-          retryPermitted: false,
-          deadlineUnixNano: rootSpan.startTimeUnixNano + 900_000_000_000n,
-          physicalFenceRefs: [],
-        },
-        span: {
-          ...imageExecutionSpan(rootSpan.traceId, 'image.acquire'),
-          parentSpanId: rootSpan.spanId,
-        },
-      };
+      const startTimeUnixNano = BigInt(Date.now()) * 1_000_000n;
       const admittedJson = await publishCoreJournal(
         coreDb,
         {
           kind: 'image-intent',
-          intentJson: encodeExecutionJournalValue(intent),
-          processWitness: executionJournalProcessWitness(),
+          objectId,
+          imageReference,
+          workId,
+          actor,
           target: {
             targetId: readiness.targetId,
             identityId: readiness.identityId,
@@ -808,7 +725,7 @@ export function createNanoHostSessionDispatch(
             connectionGeneration: readiness.connectionGeneration,
             physicalEpoch: readiness.physicalEpoch,
           },
-          settlementMeta: { ...settlementMeta },
+          settlementMeta: { ...settlementMeta, operation: 'image.acquire' },
         },
         {
           ...(signal ? { signal } : {}),
@@ -827,40 +744,51 @@ export function createNanoHostSessionDispatch(
             receiptStoreId: readiness.receiptStoreId,
             connectionId: readiness.connectionId,
           },
+        },
+        {
+          processWitness: executionJournalProcessWitness(),
+          observedAt: new Date().toISOString(),
+          imageIntent: {
+            executionId: randomUUID(),
+            stepId: randomUUID(),
+            invocationId: randomUUID(),
+            traceId: randomBytes(16).toString('hex'),
+            rootSpanId: randomBytes(8).toString('hex'),
+            stepSpanId: randomBytes(8).toString('hex'),
+            startTimeUnixNano: startTimeUnixNano.toString(),
+            deadlineUnixNano: (startTimeUnixNano + 900_000_000_000n).toString(),
+          },
         }
       );
-      if (admittedJson === null) throw new Error('Image intent acknowledgement is missing.');
-      const admitted = decodeExecutionJournalInvocation(admittedJson);
-      let liveState: string = admitted.state;
-      const v2 = readNativeStorageForObjects()?.v2;
-      if (liveState === 'intent' && v2) {
-        const stepRead = await v2.client.reader.readSnapshot(
-          {
-            commandClass: 'read',
-            databaseKey: v2.coreOpening.databaseKey,
-            expectedOpeningGeneration: v2.coreOpening.openingGeneration as OpeningGeneration,
-            queryName: 'core.execution-step-raw',
-            params: {
-              executionId: admitted.ref.execution.executionId,
-              stepId: admitted.ref.stepId,
-            },
-            deadline: deadline ?? deadlineFromTimeoutMs(5_000),
-          },
-          signal
+      if (admittedJson === null) {
+        throw new NanoHostObjectExchangeError(
+          500,
+          'nanohost_object_protocol_fault',
+          'Image intent acknowledgement is missing.'
         );
-        if (stepRead.state === 'value' && stepRead.value !== null) {
-          liveState = stepRead.value.state;
-        }
       }
-      if (liveState !== 'intent') {
-        if (admitted.state !== 'intent') {
-          await abandonImageExecution(coreDb, admitted.ref, true);
-        }
-        throw new Error('Image intent already exists; only result reconciliation is permitted.');
+      const admission = parseCoreImageIntentAdmissionResult(JSON.parse(admittedJson));
+      if (!admission) {
+        throw new NanoHostObjectExchangeError(
+          500,
+          'nanohost_object_protocol_fault',
+          'Image intent acknowledgement shape is invalid.'
+        );
+      }
+      const admitted = decodeExecutionJournalInvocation(admission.invocationJson);
+      if (admission.stepState !== 'intent') {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'recovery_required',
+          'Image intent already exists; only result reconciliation is permitted.'
+        );
       }
       if (signal?.aborted) {
-        await abandonImageExecution(coreDb, admitted.ref, false);
-        throw new Error('Image execution provenance is unavailable.');
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_write_cancelled',
+          'NanoHost image admission was cancelled.'
+        );
       }
       return {
         originalExecutionRef: {

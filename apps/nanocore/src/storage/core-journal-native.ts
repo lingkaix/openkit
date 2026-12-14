@@ -218,11 +218,11 @@ import {
   applyCoreImageResultInDb,
   buildCoreHostObligationHooksForJournal,
   type CoreJournalWorkerHooks,
-  hasImageTargetAuthorityRef,
   settleIdleDeleteWithDecision,
   verifyFreshNativeIdleResident,
 } from './core-journal-obligations.js';
 import type { DesiredStepTransition } from './core-write-ports.js';
+import type { CoreWritePerCallContext } from './core-write-types.js';
 import {
   type CoreDb,
   openAdmittedWorkspaceReadDb,
@@ -4337,13 +4337,13 @@ export function reserveCoreIdleCleanupInDb(
           expectedKind === 'release'
             ? { stopMode: 'idle', idleDeleteReceiptRequired: true }
             : { stopMode: 'idle' },
-        observedAt: new Date().toISOString(),
       },
       buildCoreHostObligationHooksForJournal(db, {
         settleIdleDelete: settleCoreIdleDeleteReceipt,
         writeInspectionStep: writeRetirementInspectionStep,
         settleInspectionResult: settleRetirementInspectionResult,
-      })
+      }),
+      new Date().toISOString()
     );
     if (withdrawn.kind === 'advance-want' && withdrawn.record === null) {
       throw new CoreJournalRefusal(
@@ -5050,7 +5050,8 @@ export function applyControlCoreJournal(
   publication?: NativeRuntimePolicyPublication,
   nanoHost?: NanoHostCoreReads,
   idleCleanupNative?: CoreDb['sqlite'],
-  hooks?: CoreJournalWorkerHooks
+  hooks?: CoreJournalWorkerHooks,
+  context?: CoreWritePerCallContext
 ): string | null {
   assertControlProductWriter(db.sqlite);
   if (input.kind === '__internal-pump-native-handoff-outbox') {
@@ -5112,7 +5113,8 @@ export function applyControlCoreJournal(
           },
           nanoHost,
           hooks
-        )
+        ),
+        context?.observedAt
       )
     );
   }
@@ -5150,6 +5152,183 @@ export function applyControlCoreJournal(
     }
     return null;
   }
+  if (input.kind === 'image-intent') {
+    requireCoreImageTarget(input.target, nanoHost);
+    if (input.actor.kind === 'user') {
+      try {
+        requireCurrentDeploymentAdmin(db, { kind: 'local', userId: input.actor.id });
+      } catch {
+        throw new CoreJournalRefusal('Image execution provenance is unavailable.');
+      }
+    }
+    const bindingRef = imageTargetBinding(input.target);
+    const inputRefs = [
+      `artifact/v1:${input.settlementMeta.authoredArtifactId}:1:${input.settlementMeta.authoredContentDigest}`,
+      `image-input/v1:${input.settlementMeta.inputDigest}`,
+    ];
+    const existingRef = readCoreImageAcquisitionRef(db, input.objectId);
+    if (existingRef) {
+      // B-P3: Idempotent compatible replay inside the Core tx eliminates Main-thread SQLite reads.
+      const existingInvocation = readExecutionJournalInvocation(db, existingRef);
+      const compatible =
+        existingInvocation.control.definitionVersion === CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION &&
+        existingInvocation.control.kind === 'resolve-setup' &&
+        existingInvocation.carriage.operation === 'image.acquire' &&
+        existingInvocation.carriage.requestId === input.objectId &&
+        existingInvocation.carriage.imageReference === input.imageReference &&
+        existingInvocation.carriage.bindingRef === bindingRef &&
+        existingInvocation.control.target?.targetId === input.target.targetId &&
+        isDeepStrictEqual(existingInvocation.control.inputRefs, inputRefs);
+      if (!compatible) {
+        throw new CoreJournalRefusal(
+          'Image intent already exists; only result reconciliation is permitted.'
+        );
+      }
+      return JSON.stringify({
+        admission: 'replay',
+        stepState: existingInvocation.state,
+        invocationJson: encodeExecutionJournalValue(existingInvocation),
+      });
+    }
+    const imageCtx = context?.imageIntent;
+    const executionId = imageCtx?.executionId ?? randomUUID();
+    const stepId = imageCtx?.stepId ?? randomUUID();
+    const invocationId = imageCtx?.invocationId ?? randomUUID();
+    const traceId = imageCtx?.traceId ?? randomBytes(16).toString('hex');
+    const rootSpanId = imageCtx?.rootSpanId ?? randomBytes(8).toString('hex');
+    const stepSpanId = imageCtx?.stepSpanId ?? randomBytes(8).toString('hex');
+    const startTimeUnixNano = imageCtx?.startTimeUnixNano
+      ? BigInt(imageCtx.startTimeUnixNano)
+      : BigInt(Date.now()) * 1_000_000n;
+    const deadlineUnixNano = imageCtx?.deadlineUnixNano
+      ? BigInt(imageCtx.deadlineUnixNano)
+      : startTimeUnixNano + 900_000_000_000n;
+    const fingerprint = commandInputHash({
+      candidate: {
+        authoredArtifactId: input.settlementMeta.authoredArtifactId,
+        authoredArtifactVersion: input.settlementMeta.authoredArtifactVersion,
+        authoredContentDigest: input.settlementMeta.authoredContentDigest,
+        inputDigest: input.settlementMeta.inputDigest,
+      },
+      input: { imageReference: input.imageReference },
+    });
+    const baseSpan = {
+      traceId,
+      flags: 0,
+      kind: 'INTERNAL' as const,
+      startTimeUnixNano,
+      endTimeUnixNano: null,
+      status: { code: 'UNSET' as const },
+      attributes: [],
+      droppedAttributesCount: 0,
+      events: [],
+      droppedEventsCount: 0,
+      links: [],
+      droppedLinksCount: 0,
+      instrumentationScope: {
+        name: 'openkit.execution',
+        version: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
+        attributes: [],
+        droppedAttributesCount: 0,
+      },
+      resource: { attributes: [], droppedAttributesCount: 0 },
+    };
+    const written = writeExecutionJournalIntent(
+      db,
+      {
+        execution: {
+          ref: { owner: { kind: 'server' }, executionId },
+          definitionVersion: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
+          workId: input.workId,
+          fingerprint,
+          exclusionRefs: [`native-image-invocation/v1:${executionId}:${stepId}`],
+          span: { ...baseSpan, spanId: rootSpanId, name: 'Core image preparation' },
+        },
+        stepId,
+        parentStepId: null,
+        parent: null,
+        inspectedStep: null,
+        carriage: {
+          operation: 'image.acquire',
+          requestId: input.objectId,
+          sequence: null,
+          bindingRef,
+          imageReference: input.imageReference,
+        },
+        control: {
+          definitionVersion: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
+          kind: 'resolve-setup',
+          target: {
+            backendKind: 'nanohost',
+            targetId: input.target.targetId,
+            allocationRef: null,
+          },
+          workId: input.workId,
+          operationId: null,
+          attemptId: null,
+          invocationId,
+          actor: input.actor,
+          inputRefs,
+          outputRefs: [],
+          fingerprint,
+          permittingDecisionRef: null,
+          authorityRefs: [
+            `turn/v1:${input.workId}`,
+            bindingRef,
+            imageTargetAuthority(input.target),
+          ],
+          retryDeclarationRef: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
+          retryPermitted: false,
+          deadlineUnixNano,
+          physicalFenceRefs: [],
+        },
+        span: {
+          ...baseSpan,
+          spanId: stepSpanId,
+          parentSpanId: rootSpanId,
+          name: 'image.acquire',
+        },
+      },
+      context?.processWitness ?? executionJournalProcessWitness()
+    );
+    const originalExecutionRef = {
+      executionId: written.ref.execution.executionId,
+      stepId: written.ref.stepId,
+    };
+    applyNanoHostDesiredObjectsMutation(
+      db.sqlite,
+      {
+        kind: 'upsert',
+        targetId: input.target.targetId,
+        originEpochId: input.target.physicalEpoch,
+        object: {
+          id: input.objectId,
+          kind: 'image',
+          want: 'run',
+          spec: {
+            operation: 'acquire',
+            imageReference: input.imageReference,
+          },
+        },
+        settlementMeta: { ...input.settlementMeta, originalExecutionRef },
+      },
+      buildCoreHostObligationHooksForJournal(
+        db,
+        {
+          settleIdleDelete: settleCoreIdleDeleteReceipt,
+          writeInspectionStep: writeRetirementInspectionStep,
+          settleInspectionResult: settleRetirementInspectionResult,
+        },
+        nanoHost
+      ),
+      context?.observedAt ?? new Date().toISOString()
+    );
+    return JSON.stringify({
+      admission: 'fresh',
+      stepState: written.state,
+      invocationJson: encodeExecutionJournalValue(written),
+    });
+  }
   const intent = decodeExecutionJournalIntent(input.intentJson);
   if (intent.execution.ref.owner.kind !== 'server')
     throw new CoreJournalRefusal('Core journal owner conflicts.');
@@ -5177,93 +5356,6 @@ export function applyControlCoreJournal(
       input.candidateDigest
     );
     return null;
-  }
-  if (input.kind === 'image-intent') {
-    requireCoreImageTarget(input.target, nanoHost);
-    if (intent.control.actor.kind === 'user') {
-      try {
-        requireCurrentDeploymentAdmin(db, { kind: 'local', userId: intent.control.actor.id });
-      } catch {
-        throw new CoreJournalRefusal('Image execution provenance is unavailable.');
-      }
-    }
-    if (
-      intent.execution.definitionVersion !== CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION ||
-      intent.control.kind !== 'resolve-setup' ||
-      intent.carriage.operation !== 'image.acquire' ||
-      typeof intent.carriage.imageReference !== 'string' ||
-      intent.carriage.imageReference.length === 0 ||
-      intent.carriage.bindingRef !== imageTargetBinding(input.target) ||
-      intent.control.target?.targetId !== input.target.targetId ||
-      hasImageTargetAuthorityRef(intent.control.authorityRefs)
-    )
-      throw new CoreJournalRefusal('Image execution provenance is unavailable.');
-    const existingRef = readCoreImageAcquisitionRef(db, intent.carriage.requestId);
-    if (existingRef) {
-      // B-P3: Idempotent compatible replay inside the Core tx eliminates Main-thread SQLite reads.
-      const existingInvocation = readExecutionJournalInvocation(db, existingRef);
-      const compatible =
-        existingInvocation.control.definitionVersion === CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION &&
-        existingInvocation.control.kind === 'resolve-setup' &&
-        existingInvocation.carriage.operation === 'image.acquire' &&
-        existingInvocation.carriage.requestId === intent.carriage.requestId &&
-        existingInvocation.carriage.imageReference === intent.carriage.imageReference &&
-        existingInvocation.carriage.bindingRef === intent.carriage.bindingRef &&
-        existingInvocation.control.target?.targetId === input.target.targetId &&
-        isDeepStrictEqual(existingInvocation.control.inputRefs, intent.control.inputRefs);
-      if (!compatible) {
-        throw new CoreJournalRefusal(
-          'Image intent already exists; only result reconciliation is permitted.'
-        );
-      }
-      return encodeExecutionJournalValue(existingInvocation);
-    }
-    const written = writeExecutionJournalIntent(
-      db,
-      {
-        ...intent,
-        control: {
-          ...intent.control,
-          authorityRefs: [...intent.control.authorityRefs, imageTargetAuthority(input.target)],
-        },
-      },
-      input.processWitness
-    );
-    const originalExecutionRef = {
-      executionId: written.ref.execution.executionId,
-      stepId: written.ref.stepId,
-    };
-    applyNanoHostDesiredObjectsMutation(
-      db.sqlite,
-      {
-        kind: 'upsert',
-        targetId: input.target.targetId,
-        originEpochId: input.target.physicalEpoch,
-        object: {
-          id: intent.carriage.requestId,
-          kind: 'image',
-          want: 'run',
-          spec: {
-            operation: 'acquire',
-            imageReference: intent.carriage.imageReference,
-          },
-        },
-        settlementMeta: input.settlementMeta
-          ? { ...input.settlementMeta, originalExecutionRef }
-          : { originalExecutionRef },
-        observedAt: new Date().toISOString(),
-      },
-      buildCoreHostObligationHooksForJournal(
-        db,
-        {
-          settleIdleDelete: settleCoreIdleDeleteReceipt,
-          writeInspectionStep: writeRetirementInspectionStep,
-          settleInspectionResult: settleRetirementInspectionResult,
-        },
-        nanoHost
-      )
-    );
-    return encodeExecutionJournalValue(written);
   }
   if (input.kind === 'idle-intent')
     return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative, hooks);
@@ -6749,13 +6841,13 @@ export function admitRetirementInspectionInDb(
         },
       },
       settlementMeta: { retirementInspection: true },
-      observedAt: input.timestamp,
     },
     buildCoreHostObligationHooksForJournal(core, {
       settleIdleDelete: settleCoreIdleDeleteReceipt,
       writeInspectionStep: writeRetirementInspectionStep,
       settleInspectionResult: settleRetirementInspectionResult,
-    })
+    }),
+    input.timestamp
   );
   return canonicalJsonText(intent);
 }

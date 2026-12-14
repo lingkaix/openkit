@@ -19,6 +19,7 @@ import {
   KernelExecutionProofIntentSchema,
   SelectedKernelInputSchema,
 } from './control-kernel-proof-codecs.js';
+import { commandInputHash } from './control-store-input.js';
 import { ControlNanoHostDesiredObjectsInputSchema } from './core-write-ports.js';
 import { SchedulerExecutionAttemptSchema } from './execution-attempt-codecs.js';
 import {
@@ -515,10 +516,20 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('image-intent'),
-      intentJson: text,
-      processWitness: text,
+      objectId: text,
+      imageReference: text,
+      workId: text,
+      actor: ActorRefSchema,
       target: imageTarget,
-      settlementMeta: z.record(z.string(), z.unknown()).optional(),
+      settlementMeta: z
+        .object({
+          operation: z.literal('image.acquire'),
+          authoredArtifactId: text,
+          authoredArtifactVersion: z.literal(1),
+          authoredContentDigest: text,
+          inputDigest: text,
+        })
+        .strict(),
     })
     .strict(),
   z
@@ -659,4 +670,30 @@ export function isNanoHostResultCoreJournalKind(kind: string): boolean {
     kind === 'retirement-inspection-result' ||
     kind === 'retirement-inspection-scope'
   );
+}
+
+/** Named scope-ref prefix for Core idle-delete execution steps (single owner for producer + matcher, ruling 6). */
+export const IDLE_DELETE_SCOPE_REF_PREFIX = 'idle-delete-scope/v1:' as const;
+
+/** Formats the named idle-delete occurrence scope ref written into `control.inputRefs`. */
+export function formatIdleDeleteScopeRef(input: Readonly<Record<string, unknown>>): string {
+  return `${IDLE_DELETE_SCOPE_REF_PREFIX}${commandInputHash(input)}`;
+}
+
+/**
+ * Matches an idle-delete execution step's `inputRefs` against `(attemptId, incarnationId)`.
+ * Uses the named `idle-delete-scope/v1:<hash>` entry when present, and keeps DA-1 read support
+ * for retained rows persisted with the raw positional `commandInputHash({ attemptId, sandboxId })`.
+ */
+export function matchesIdleDeleteScopeRefs(
+  inputRefs: readonly string[],
+  attemptId: string,
+  incarnationId: string
+): boolean {
+  const expectedHash = commandInputHash({ attemptId, sandboxId: incarnationId });
+  const tagged = inputRefs.filter((ref) => ref.startsWith(IDLE_DELETE_SCOPE_REF_PREFIX));
+  if (tagged.length > 0) {
+    return tagged.length === 1 && tagged[0] === `${IDLE_DELETE_SCOPE_REF_PREFIX}${expectedHash}`;
+  }
+  return inputRefs.length === 0 || inputRefs.includes(expectedHash);
 }

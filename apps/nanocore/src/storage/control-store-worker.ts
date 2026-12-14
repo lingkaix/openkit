@@ -440,6 +440,7 @@ import {
   hasRemainingTime,
   nowMonotonicMs,
 } from './core-write-time.js';
+import { parseCoreImageIntentAdmissionResult } from './core-write-types.js';
 import {
   ALWAYS_TRUE,
   buildCandidateClassifiedOutcome,
@@ -3529,6 +3530,8 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
         lanes.add(`host-desired:${request.input.mutation.targetId}`);
       } else if (request.input.kind === '__internal-pump-native-handoff-outbox') {
         lanes.add(`host-desired:${request.input.targetId}`);
+      } else if (request.input.kind === 'image-intent') {
+        lanes.add(request.input.workId);
       } else lanes.add(decodeExecutionJournalIntent(request.input.intentJson).execution.workId);
       break;
     case 'server-work-owner': {
@@ -4805,11 +4808,11 @@ const transactionHandlers: {
       } else if (input.kind === 'retirement-inspection-scope') {
         result = readRetirementInspectionScope(db, input.requestId);
       } else {
-        if (!request.nanoHostOwnerIdentity)
-          throw new ServerOwnerAdmissionError('recovery-required');
+        const nanoHostIdentity = request.context?.nanoHostOwnerIdentity;
+        if (!nanoHostIdentity) throw new ServerOwnerAdmissionError('recovery-required');
         result = withCurrentPeerRead(
           serverStoragePath(db.dataRoot, 'nanohost'),
-          request.nanoHostOwnerIdentity,
+          nanoHostIdentity,
           (sqlite) =>
             sqlite
               .transaction(() => {
@@ -4836,7 +4839,7 @@ const transactionHandlers: {
     const nativeIdentity =
       journalInput.kind === 'read-original-allocation'
         ? journalInput.ownerIdentity
-        : request.nanoHostOwnerIdentity;
+        : request.context?.nanoHostOwnerIdentity;
     const result =
       journalInput.kind === 'read-original-stop-workspace' ||
       journalInput.kind === 'read-original-create-workspace'
@@ -4932,7 +4935,8 @@ const transactionHandlers: {
                         owner.runtimePolicy,
                         nanoHostReads,
                         sqlite,
-                        hooks
+                        hooks,
+                        request.context
                       )
                     )
                     .deferred();
@@ -4943,7 +4947,8 @@ const transactionHandlers: {
                   owner.runtimePolicy,
                   nanoHostReads,
                   sqlite,
-                  createCoreJournalHandoffHooks(openCurrentPeerRead, sqlite)
+                  createCoreJournalHandoffHooks(openCurrentPeerRead, sqlite),
+                  request.context
                 );
               }
             )
@@ -4953,7 +4958,8 @@ const transactionHandlers: {
               owner.runtimePolicy,
               undefined,
               undefined,
-              createCoreJournalHandoffHooks(openCurrentPeerRead)
+              createCoreJournalHandoffHooks(openCurrentPeerRead),
+              request.context
             );
     return {
       version: CONTROL_WORKER_VERSION,
@@ -5101,13 +5107,13 @@ const transactionHandlers: {
     if (!audit) throw new ControlProductPreconditionError();
     if (audit.stage === 'security.canary') {
       const core = owner.scopeDb;
-      const identity = request.nanoHostOwnerIdentity;
+      const identity = request.context?.nanoHostOwnerIdentity;
       if (core.scope !== 'core' || !identity) throw new ControlProductPreconditionError();
       withCurrentPeerRead(serverStoragePath(core.dataRoot, 'nanohost'), identity, (native) =>
         native.transaction(() => applyStandaloneAuditInDb(core, audit, native)).deferred()
       );
     } else {
-      if (request.nanoHostOwnerIdentity) throw new ControlProductPreconditionError();
+      if (request.context?.nanoHostOwnerIdentity) throw new ControlProductPreconditionError();
       applyStandaloneAuditInDb(owner.scopeDb, audit);
     }
     return {
@@ -6366,7 +6372,59 @@ function flush(owner: OwnedDatabase): void {
             replayState.exactReplayMatched = true;
             const replayed = extractReplayReplyFromReceipt(existingReceipt.receipt);
             if (isControlWorkerReply(replayed)) {
-              const replayedReply = { ...replayed, id: request.id } as ControlWorkerReply;
+              let replayedReply = { ...replayed, id: request.id } as ControlWorkerReply;
+              if (
+                request.operation === 'core-journal' &&
+                request.input.kind === 'image-intent' &&
+                replayedReply.status === 'ok' &&
+                replayedReply.operation === 'core-journal' &&
+                typeof replayedReply.result === 'string'
+              ) {
+                const parsedRaw = JSON.parse(replayedReply.result) as unknown;
+                const parsedAdmission = parseCoreImageIntentAdmissionResult(parsedRaw);
+                const invocationJson = parsedAdmission
+                  ? parsedAdmission.invocationJson
+                  : replayedReply.result;
+                const invObj = JSON.parse(invocationJson) as {
+                  readonly ref?: {
+                    readonly execution?: { readonly executionId?: unknown };
+                    readonly stepId?: unknown;
+                  };
+                  readonly state?: unknown;
+                };
+                let stepState = parsedAdmission
+                  ? parsedAdmission.stepState
+                  : typeof invObj.state === 'string'
+                    ? invObj.state
+                    : 'unknown';
+                if (
+                  typeof invObj.ref?.execution?.executionId === 'string' &&
+                  typeof invObj.ref?.stepId === 'string'
+                ) {
+                  const liveRow = drizzle(sqlite).get<{ readonly state: string }>(sql`
+                    SELECT state
+                    FROM control_execution_steps
+                    WHERE execution_id = ${invObj.ref.execution.executionId}
+                      AND step_id = ${invObj.ref.stepId}
+                  `);
+                  if (liveRow?.state) stepState = liveRow.state;
+                }
+                const normalizedState =
+                  stepState === 'intent' ||
+                  stepState === 'succeeded' ||
+                  stepState === 'failed' ||
+                  stepState === 'unknown'
+                    ? stepState
+                    : 'unknown';
+                replayedReply = {
+                  ...replayedReply,
+                  result: JSON.stringify({
+                    admission: 'replay',
+                    stepState: normalizedState,
+                    invocationJson,
+                  }),
+                };
+              }
               structuredClone(replayedReply);
               return replayedReply;
             }

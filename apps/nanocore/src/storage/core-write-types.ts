@@ -264,6 +264,63 @@ export type CoreWriteOperationDisposition =
   | 'no-change'
   | 'exact-replay';
 
+/** Per-call generated execution/span/timing context for `image-intent` (never digested into caller request identity). */
+export interface CoreWriteImageIntentContext {
+  readonly executionId: string;
+  readonly stepId: string;
+  readonly invocationId: string;
+  readonly traceId: string;
+  readonly rootSpanId: string;
+  readonly stepSpanId: string;
+  readonly startTimeUnixNano: string;
+  readonly deadlineUnixNano: string;
+}
+
+/**
+ * Per-call runtime/diagnostic context carried alongside a frozen caller request on the posted
+ * command (R1, R2). Excluded uniformly from `computeCanonicalOperationDigest` so identical caller
+ * requests across retries or reopens share one deciding digest.
+ */
+export interface CoreWritePerCallContext {
+  readonly nanoHostOwnerIdentity?: string | undefined;
+  readonly observedAt?: string | undefined;
+  readonly processWitness?: string | undefined;
+  readonly imageIntent?: CoreWriteImageIntentContext | undefined;
+}
+
+/**
+ * Typed admission result decided atomically inside the Core worker transaction for `image-intent`
+ * (rulings 2, 4a, 6). `admission` distinguishes fresh commit vs exact replay; `stepState` reports
+ * the current durable step state so dispatch never performs a follow-up read-decide-write.
+ */
+export interface CoreImageIntentAdmissionResult {
+  readonly admission: 'fresh' | 'replay';
+  readonly stepState: 'intent' | 'succeeded' | 'failed' | 'unknown';
+  readonly invocationJson: string;
+}
+
+/** Validates and narrows one serialized `CoreImageIntentAdmissionResult` JSON payload. */
+export function parseCoreImageIntentAdmissionResult(
+  raw: unknown
+): CoreImageIntentAdmissionResult | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length !== 3) return null;
+  const { admission, stepState, invocationJson } = record;
+  if (admission !== 'fresh' && admission !== 'replay') return null;
+  if (
+    stepState !== 'intent' &&
+    stepState !== 'succeeded' &&
+    stepState !== 'failed' &&
+    stepState !== 'unknown'
+  ) {
+    return null;
+  }
+  if (typeof invocationJson !== 'string' || invocationJson.length === 0) return null;
+  return { admission, stepState, invocationJson };
+}
+
 /** Typed committed outcome returned by `coreJournal` and `coreBootAudit`. */
 export interface CoreWriteOperationOutcome<TResult = void> {
   readonly disposition: CoreWriteOperationDisposition;
