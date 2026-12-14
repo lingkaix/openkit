@@ -901,7 +901,7 @@ sys.exit(1)
         matches!(actions.as_slice(), [KernelAction::CancelAttempt { id, .. }] if id == "acquire")
     );
     expire(&mut runtime, &grant, actions.remove(0));
-    load.write_all(b"x").await.unwrap();
+    load.write_all(b"x").await.unwrap_or_else(|e| assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe));
     let joined = tokio::time::timeout(Duration::from_secs(3), completion(&mut runtime))
         .await
         .unwrap();

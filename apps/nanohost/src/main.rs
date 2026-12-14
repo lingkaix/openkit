@@ -1935,7 +1935,7 @@ mod tests {
         }
     }
 
-    fn install_readiness_commit_hook(hook: impl FnOnce() + Send + 'static) {
+    pub(super) fn install_readiness_commit_hook(hook: impl FnOnce() + Send + 'static) {
         *READINESS_COMMIT_HOOK
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(hook));
@@ -4688,3 +4688,8 @@ mod image_import_tests;
 
 #[cfg(test)]
 mod live_inspection_tests;
+
+#[cfg(test)]
+mod host_acceptance_a_tests;
+#[cfg(test)]
+mod host_acceptance_b_tests;

@@ -985,3 +985,6 @@ fn w8_epoch_failure_suppresses_unproved_stop_but_preserves_prior_proof() {
         assert!(d.work.is_empty());
     }
 }
+
+#[path = "host_fix_witness_tests.rs"]
+mod host_fix_witness_tests;
