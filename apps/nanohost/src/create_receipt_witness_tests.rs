@@ -2762,3 +2762,41 @@ fn lost_create_inventory_reply_reconnects_with_same_receipt_and_attempt() {
         })
     });
 }
+
+#[test]
+fn r1_h01_stop_ack_keeps_other_incarnation_create() {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+    witness(|| {
+        Box::pin(async {
+            let root = WitnessRoot::new("h01-create");
+            let run = root.run(1);
+            let receipts = receipt_root(&root.0);
+            let host = witness_coordinator(&receipts, &run);
+            let mut s = open_session(&run, &receipts, &host);
+            let (q, body) = retained_command(129, 129);
+            let first: crate::contract::HostDesiredObject =
+                serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+            h::send(&mut s, 1, vec![first.clone()]).await;
+            h::join(&mut s).await;
+            assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
+            let mut other: crate::contract::HostDesiredObject =
+                serde_json::from_value(sandbox_object(retained_command(130, 130).1, EPOCH))
+                    .unwrap();
+            other.spec["sandboxId"] = first.spec["sandboxId"].clone();
+            other.spec["deleteRequestId"] = json!(q);
+            other.want = crate::contract::HostObjectWant::Absent;
+            h::send(&mut s, 2, vec![first.clone(), other.clone()]).await;
+            assert_eq!(h::status(&mut s, &other.id)["phase"], "absent");
+            other.want = crate::contract::HostObjectWant::Forget;
+            h::send(&mut s, 3, vec![first.clone(), other]).await;
+            s.shared_receipts.check_identity().unwrap();
+            assert_eq!(h::status(&mut s, &first.id)["phase"], "failed");
+            assert_eq!(
+                s.shared_receipts.lookup_receipt(&q).0,
+                "settled",
+                "other T18 unlinked original Create via delete key"
+            );
+            assert!(receipts.join(format!("{q}.json")).is_file());
+        })
+    });
+}

@@ -441,3 +441,24 @@ async fn metadata_cannot_start_after_deadline() {
     assert_eq!(exit.key().object_id, ID);
     assert_eq!(points::observe_worker_metadata_started(), 0);
 }
+
+#[tokio::test]
+async fn r1_h01_create_ack_keeps_other_incarnation_stop() {
+    let dir = root("ack-b");
+    let (_host, mut s) = session(&dir.0);
+    let req = crate::boundary_tests::host_u3_cases_b_tests::seed_stop(&s.shared_receipts, ID);
+    let mut other = sandbox(OTHER, Absent);
+    other.spec["sandboxId"] = json!(ID);
+    other.spec["createRequestId"] = json!(&req);
+    send(&mut s, 1, vec![other.clone()]).await;
+    assert_eq!(status(&mut s, OTHER)["phase"], "absent");
+    other.want = Forget;
+    send(&mut s, 2, vec![other]).await;
+    s.shared_receipts.check_identity().unwrap();
+    let path = dir.0.join("receipts").join(format!("{req}.json"));
+    assert_eq!(s.shared_receipts.lookup_receipt(&req).0, "settled");
+    assert!(
+        path.exists(),
+        "a Create ACK retired another incarnation's Stop"
+    );
+}
