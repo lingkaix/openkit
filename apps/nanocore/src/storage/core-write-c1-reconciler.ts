@@ -8,7 +8,7 @@ import type {
   CoreWriteReadWorkerReply,
   CoreWriteReadWorkerRequest,
 } from './core-write-c2a-read-worker.js';
-import type { FrozenCoreWriteCommand } from './core-write-command.js';
+import { type FrozenCoreWriteCommand, freezePlainEntryValue } from './core-write-command.js';
 import {
   type CommandFinalAck,
   type DecisionCellRef,
@@ -33,6 +33,7 @@ import type {
 import {
   CoreWriteTestSeamNotBoundError,
   type CoreWriteTestSeams,
+  emitCoreWriteEntryObservation,
   type LostReplyLiveWorkerHandle,
   type LostReplyLiveWorkerObservation,
   type PostCommitKillHandle,
@@ -194,11 +195,18 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     this.isolatedHosts.delete(hostIndex);
   }
 
-  async readbackByOriginalKey(input: {
+  async readbackByOriginalKey(rawInput: {
     readonly databaseKey: string;
     readonly originalKey: CoreWriteOriginalKey;
     readonly inputDigest: string;
   }): Promise<CoreWriteReadbackEvidence> {
+    const input = freezePlainEntryValue(rawInput);
+    emitCoreWriteEntryObservation({
+      kind: 'readback',
+      databaseKey: input.databaseKey,
+      originalKey: input.originalKey,
+      inputDigest: input.inputDigest,
+    });
     if (typeof input.inputDigest !== 'string' || input.inputDigest.trim().length === 0) {
       return {
         kind: 'still-unknown',
@@ -364,6 +372,7 @@ export interface C1WorkerTestSeamDispatch {
   readonly sendDropReplyArm?: (armId: string, target: WorkerSeamTarget) => void;
   readonly sendDropReplyDeliver?: (armId: string) => void;
   readonly sendDropReplyDisarm?: (armId: string) => void;
+  readonly postLockRelease?: (worker: Worker) => void;
 }
 
 interface ArmedReattachFault {
@@ -610,7 +619,11 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
         released = true;
         this.activeSqliteLocks.delete(handle);
         try {
-          worker.postMessage('release');
+          if (this.workerDispatch.postLockRelease) {
+            this.workerDispatch.postLockRelease(worker);
+          } else {
+            void worker.terminate();
+          }
         } catch {
           void worker.terminate();
         }
@@ -716,6 +729,8 @@ export class CoreWriteC1ReadWorkerClient {
   >();
   private readonly registered = new Map<string, OpeningGeneration>();
 
+  constructor(private readonly postToWorker: (worker: Worker, message: unknown) => void) {}
+
   private ensureWorker(): Worker {
     if (this.worker) return this.worker;
     let worker: Worker;
@@ -819,7 +834,7 @@ export class CoreWriteC1ReadWorkerClient {
       }
       this.pending.set(id, { resolve: finishResolve, reject: finishReject });
       try {
-        worker.postMessage(build(id));
+        this.postToWorker(worker, build(id));
       } catch (error) {
         this.pending.delete(id);
         finishReject(error instanceof Error ? error : new Error('Failed to post to read worker.'));
@@ -1111,7 +1126,10 @@ export class CoreWriteC1ReadWorkerClient {
             reject: () => resolve(),
           });
           try {
-            worker.postMessage({ kind: 'read-shutdown', id } satisfies CoreWriteReadWorkerRequest);
+            this.postToWorker(worker, {
+              kind: 'read-shutdown',
+              id,
+            } satisfies CoreWriteReadWorkerRequest);
           } catch {
             this.pending.delete(id);
             resolve();

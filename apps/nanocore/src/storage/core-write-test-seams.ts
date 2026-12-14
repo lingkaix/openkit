@@ -264,3 +264,75 @@ export function bindCoreWriteTestSeams(seams: CoreWriteTestSeams): () => void {
     }
   };
 }
+
+/**
+ * Immutable plain-data observation emitted by the Core write entry and W8 readback path
+ * for read-only test points (`core-write-test-points.ts`). Contains zero wire objects.
+ */
+export type CoreWriteEntryObservation =
+  | {
+      readonly kind: 'enqueue' | 'post';
+      readonly operation: string;
+      readonly databaseKey: string;
+      readonly originalKey: CoreWriteOriginalKey;
+      readonly inputDigest: string;
+      readonly attemptId: number;
+      readonly connectionGeneration?: number | undefined;
+    }
+  | {
+      readonly kind: 'readback';
+      readonly databaseKey: string;
+      readonly originalKey: CoreWriteOriginalKey;
+      readonly inputDigest: string;
+    };
+
+const entryObserverListeners = new Set<(event: CoreWriteEntryObservation) => void>();
+
+/** Internal subscription backing `core-write-test-points.ts` (tests import only `core-write-test-points.ts`). */
+export function subscribeCoreWriteEntryObserver(
+  listener: (event: CoreWriteEntryObservation) => void
+): () => void {
+  entryObserverListeners.add(listener);
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    entryObserverListeners.delete(listener);
+  };
+}
+
+/** Emits a deeply frozen entry/readback observation when at least one test observer is attached. */
+export function emitCoreWriteEntryObservation(event: CoreWriteEntryObservation): void {
+  if (entryObserverListeners.size === 0) return;
+  const frozenOriginalKey: CoreWriteOriginalKey = Object.freeze({
+    kind: event.originalKey.kind,
+    scope: event.originalKey.scope,
+    key: event.originalKey.key,
+  });
+  const frozenEvent: CoreWriteEntryObservation =
+    event.kind === 'readback'
+      ? Object.freeze({
+          kind: 'readback',
+          databaseKey: event.databaseKey,
+          originalKey: frozenOriginalKey,
+          inputDigest: event.inputDigest,
+        })
+      : Object.freeze({
+          kind: event.kind,
+          operation: event.operation,
+          databaseKey: event.databaseKey,
+          originalKey: frozenOriginalKey,
+          inputDigest: event.inputDigest,
+          attemptId: event.attemptId,
+          ...(event.connectionGeneration !== undefined
+            ? { connectionGeneration: event.connectionGeneration }
+            : {}),
+        });
+  for (const listener of entryObserverListeners) {
+    try {
+      listener(frozenEvent);
+    } catch {
+      // Read-only test observer errors must never alter production behavior.
+    }
+  }
+}

@@ -47,6 +47,7 @@ import type {
   CoreWritePortKind,
   CoreWriteWireReplyEnvelope,
 } from './core-write-ports.js';
+import { CoreWriteReceiptConflictError } from './core-write-receipts.js';
 import {
   type CurrentHostReadyFacts,
   HOST_AUTHORITY_OPERATION_DISCIPLINE,
@@ -119,6 +120,8 @@ export interface CoreWriteV101Context {
   decisionState: DecisionWordFinalStateName;
   classifiedOutcome?: CoreWriteClassifiedOutcome | undefined;
   verifiedNoWrite?: boolean | undefined;
+  exactReplay?: boolean | undefined;
+  replyNotRetained?: boolean | undefined;
 }
 
 export type StageDecisionPermit = DecisionCellRef;
@@ -220,6 +223,8 @@ export function buildCommandFinalAck(
     stages: [...v101.stages],
     productWritten: v101.productWritten,
     auditWritten: v101.auditWritten,
+    ...(v101.exactReplay ? { exactReplay: true } : {}),
+    ...(v101.replyNotRetained ? { replyNotRetained: true } : {}),
     observedAtMs: nowMonotonicMs(),
   };
 }
@@ -283,6 +288,20 @@ export function buildCandidateClassifiedOutcome(input: {
       message: error.message,
     };
   }
+  if (
+    !hasAnyCommittedStage &&
+    v101.decisionState === 'NOT_COMMITTED' &&
+    error instanceof CoreWriteReceiptConflictError
+  ) {
+    return {
+      outcomeClass: 'refused',
+      provedNotCommitted: true,
+      productWritten: false,
+      auditWritten,
+      domainCode: 'input-conflict',
+      message: error.message,
+    };
+  }
   if (!hasAnyCommittedStage && v101.decisionState === 'NOT_COMMITTED' && domain) {
     return {
       outcomeClass: 'refused',
@@ -322,6 +341,12 @@ export function buildCandidateClassifiedOutcome(input: {
     auditWritten: v101.auditWritten,
     ...(typeof driver === 'string' ? { driverCode: driver } : {}),
   };
+}
+
+export function createVerifiedNoWritePredicate(state: {
+  readonly exactReplayMatched: boolean;
+}): () => boolean {
+  return () => !state.exactReplayMatched;
 }
 
 export function createWorkerSeamRuntime<Owner extends WorkerOwnerLike>(deps: {

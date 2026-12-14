@@ -82,7 +82,9 @@ import {
 import type { NanoHostCaptureGateInput, StorageResult } from '../storage/core-write-ports.js';
 import {
   type AbsoluteMonotonicDeadline,
+  computeCanonicalOperationDigest,
   deadlineFromTimeoutMs,
+  readClassifiedWriteInputDigest,
   resolveCoreWriteClientPort,
 } from '../storage/core-write-ports.js';
 import {
@@ -6901,42 +6903,54 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               attachment
             );
       } catch (error) {
-        // S10 / R1 / B-P3: Resolve commit state strictly via off-Main W8 original-key readback.
+        // S10 / R1 / R9 / RB26: Resolve commit state strictly via off-Main W8 original-key readback
+        // using the exact deciding semantic input digest (never spec-row guessing).
         let readbackState: 'committed' | 'proved-not-committed' | 'still-unknown' = 'still-unknown';
         if (submittedAllocationSpec) {
-          const expectedSpecDigest = commandInputHash(submittedAllocationSpec);
-          if (this.sessionDispatch?.objectExchange.readDesiredObjectAsync) {
-            try {
-              const observedRow = await this.sessionDispatch.objectExchange.readDesiredObjectAsync(
-                target.targetId,
-                incarnationId
-              );
-              if (observedRow && observedRow.specDigest === expectedSpecDigest) {
-                readbackState = 'committed';
-              }
-            } catch {
-              // Fall through to reconciler readback below.
-            }
-          }
-          if (readbackState === 'still-unknown') {
-            const coreWritePort = resolveCoreWriteClientPort(getControlStoreWorkerClient());
-            if (coreWritePort) {
-              try {
-                const readback = await coreWritePort.reconciler.readbackByOriginalKey({
-                  databaseKey: `core:${this.coreDb.sqlite.name}`,
-                  originalKey: {
-                    kind: 'host-desired-object',
-                    scope: target.targetId,
-                    key: incarnationId,
+          const coreWritePort = resolveCoreWriteClientPort(getControlStoreWorkerClient());
+          const coreDatabaseKey = `core:${this.coreDb.sqlite.name}`;
+          const originalKey = {
+            kind: 'host-desired-object' as const,
+            scope: target.targetId,
+            key: incarnationId,
+          };
+          const classifiedDigest = readClassifiedWriteInputDigest(error);
+          const decidingDigest =
+            classifiedDigest ||
+            computeCanonicalOperationDigest({
+              operation: 'core-journal',
+              databaseKey: coreDatabaseKey,
+              originalKey,
+              payload: {
+                database: coreDatabaseKey,
+                operation: 'core-journal' as const,
+                input: {
+                  kind: 'host-desired-objects' as const,
+                  mutation: {
+                    kind: 'upsert' as const,
+                    targetId: target.targetId,
+                    object: {
+                      kind: 'sandbox' as const,
+                      id: incarnationId,
+                      want: 'run' as const,
+                      spec: submittedAllocationSpec,
+                    },
                   },
-                  inputDigest: expectedSpecDigest,
-                });
-                if (readback.kind === 'committed') readbackState = 'committed';
-                else if (readback.kind === 'proved-not-committed')
-                  readbackState = 'proved-not-committed';
-              } catch {
-                readbackState = 'still-unknown';
-              }
+                },
+              },
+            });
+          if (coreWritePort) {
+            try {
+              const readback = await coreWritePort.reconciler.readbackByOriginalKey({
+                databaseKey: coreDatabaseKey,
+                originalKey,
+                inputDigest: decidingDigest,
+              });
+              if (readback.kind === 'committed') readbackState = 'committed';
+              else if (readback.kind === 'proved-not-committed')
+                readbackState = 'proved-not-committed';
+            } catch {
+              readbackState = 'still-unknown';
             }
           }
           if (readbackState === 'still-unknown' && isProvedPreAllocationFailure(error)) {

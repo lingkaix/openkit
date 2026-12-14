@@ -218,18 +218,6 @@ export interface CoreWriteC1ClientHost<
   ) => () => void;
   revokeConnectionCommands: CoreWriteClientPort['revokeConnectionCommands'];
   reattachIsolatedHost: (hostIndex: 0 | 1 | 2 | 3 | 4, databaseKey?: string) => Promise<boolean>;
-  request(
-    command:
-      | ControlWorkerCommand
-      | {
-          readonly kind: 'frozen';
-          readonly frozenCommand: FrozenCoreWriteCommand;
-          readonly nanoHostPeers?: unknown;
-        },
-    transfer?: readonly string[],
-    host?: C1WriterHostLike,
-    ...rest: unknown[]
-  ): Promise<Extract<ControlWorkerReply, { status: 'ok' }>>;
   open(
     input: Omit<Extract<ControlWorkerCommand, { operation: 'open' }>, 'operation'>,
     recovery?: unknown,
@@ -283,6 +271,30 @@ export interface CoreWriteC1ClientHelperDeps {
     owner: 'nanohost',
     error: unknown
   ) => StorageResult<'nanohost', never>;
+  readonly dispatchFrozen: (
+    command: {
+      readonly kind: 'frozen';
+      readonly frozenCommand: FrozenCoreWriteCommand;
+      readonly nanoHostPeers?: unknown;
+    },
+    callOptions?: unknown
+  ) => Promise<Extract<ControlWorkerReply, { status: 'ok' }>>;
+  readonly executeSealed: (
+    command: ControlWorkerCommand,
+    materialParts?: readonly string[],
+    target?: C1WriterHostLike,
+    recovery?: unknown,
+    preparedCapacity?: readonly unknown[],
+    schemaApplicationFacts?: unknown,
+    publicationGuard?: unknown,
+    schedulerWorkspaceId?: string,
+    callOptions?: unknown
+  ) => Promise<Extract<ControlWorkerReply, { status: 'ok' }>>;
+  readonly postRaw: (
+    target: Worker | MessagePort,
+    message: unknown,
+    transferList?: readonly ArrayBuffer[]
+  ) => void;
 }
 
 export function registerDefaultRevokeConnectionCommandsForClient(client: {
@@ -417,7 +429,7 @@ export function bindCoreWriteC1ClientRuntime<
     if (!targetPort) {
       throw new ControlStoreWorkerError('unavailable', 'not-committed');
     }
-    targetPort.postMessage(message, [...transferList]);
+    deps.postRaw(targetPort, message, transferList);
   };
 
   const broadcastTestSeamControl = (message: CoreWriteTestSeamControlMessage): void => {
@@ -653,6 +665,9 @@ export function bindCoreWriteC1ClientRuntime<
   });
 
   client.testSeamsController = new CoreWriteC1TestSeamController(client.reconciler, {
+    postLockRelease: (worker) => {
+      deps.postRaw(worker, 'release');
+    },
     sendPauseArm: (handleId, cutpoint, gateBuffer, target) => {
       const message: CoreWriteTestSeamControlMessage = {
         kind: 'core-write-test-seam',
@@ -733,11 +748,11 @@ export function bindCoreWriteC1ClientRuntime<
       request: BoundedSnapshotReadRequest<QueryName>,
       signal?: AbortSignal
     ) => {
-      const frozenRequest = freezeEntry(request);
+      const frozenRequest = freezePlainEntryValue(request);
       return await executeBoundedSnapshotRead(frozenRequest, signal);
     },
     readCaptureGate: async (request: CaptureGateReadRequest, signal?: AbortSignal) => {
-      const frozenRequest = freezeEntry(request);
+      const frozenRequest = freezePlainEntryValue(request);
       return await executeBoundedCaptureGateRead(frozenRequest, signal);
     },
   };
@@ -881,7 +896,7 @@ export function bindCoreWriteC1ClientRuntime<
             opening.command.database,
             opening.openingGeneration
           );
-          const reply = await client.request(
+          const reply = await deps.executeSealed(
             {
               ...opening.command,
               create: false,
@@ -1016,15 +1031,8 @@ export function bindCoreWriteC1ClientRuntime<
     }
     try {
       let workerAck: CommandFinalAck | undefined;
-      const reply = await client.request(
+      const reply = await deps.dispatchFrozen(
         { kind: 'frozen', frozenCommand: command },
-        undefined,
-        undefined,
-        undefined,
-        [],
-        undefined,
-        undefined,
-        undefined,
         {
           signal: liveControl?.signal,
           onFinalAck: (ack: CommandFinalAck) => {
@@ -1362,7 +1370,7 @@ export function bindCoreWriteC1ClientRuntime<
               'Opening generation mismatch on policy-publication.'
             );
           }
-          const reply = (await client.request(
+          const reply = (await deps.executeSealed(
             {
               operation: 'runtime-policy-publication',
               database: entry.databaseKey,
@@ -1790,7 +1798,7 @@ export function bindCoreWriteC1ClientRuntime<
           const frozenClose = freezeCoreWriteCommand({
             family: 'runtime-target',
             operation: 'nanohost-owner',
-            commandId: allocateCommandId(),
+            commandId: 0,
             owner: activeOwnerRef,
             originalKey: frozenOriginalKey,
             expectedTenure: frozenExpectedTenure,
@@ -1958,6 +1966,7 @@ export function bindCoreWriteC1ClientRuntime<
     allocateCommandId,
     copyPublicInput,
     postToWorkerHost,
+    postRaw: deps.postRaw,
     broadcastTestSeamControl,
     reattachHostAndReopen,
     validateFrozenCommandBinding,

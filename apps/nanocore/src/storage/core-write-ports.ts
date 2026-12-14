@@ -99,6 +99,16 @@ export type CoreWriteSubmitResult<Result> =
     }
   | {
       readonly ok: true;
+      readonly writeDisposition: 'exact-replay';
+      readonly ack: CommandFinalAck & {
+        readonly decisionState: 'COMMITTED';
+        readonly productWritten: false;
+        readonly exactReplay: true;
+      };
+      readonly value: Result;
+    }
+  | {
+      readonly ok: true;
       readonly writeDisposition: 'audit-only-committed';
       readonly ack: CommandFinalAck & {
         readonly decisionState: 'COMMITTED';
@@ -486,11 +496,27 @@ export function resolveCoreWriteClientPort(client: unknown): CoreWriteClientPort
   return null;
 }
 
+const classifiedWriteInputDigests = new WeakMap<object, string>();
+
+/** Associates the exact deciding command `inputDigest` with a classified write error for W8 reconciliation. */
+export function attachClassifiedWriteInputDigest(error: object, inputDigest: string): void {
+  if (typeof inputDigest === 'string' && inputDigest.length > 0) {
+    classifiedWriteInputDigests.set(error, inputDigest);
+  }
+}
+
+/** Reads the deciding command `inputDigest` associated with a classified write error (empty string if absent). */
+export function readClassifiedWriteInputDigest(error: unknown): string {
+  if (!error || typeof error !== 'object') return '';
+  return classifiedWriteInputDigests.get(error) ?? '';
+}
+
 // Public Database C0 port re-exports (single boundary for cross-module Core-write consumers).
 export type { NanoHostCoreReads } from './control-kernel-port.js';
 export type { NanoHostCaptureGateInput } from './control-store-worker-protocol.js';
 export {
   type CoreWriteOwnerRef,
+  computeCanonicalOperationDigest,
   freezeCallOptions,
   freezeCoreWriteCommand,
   freezeEntry,
