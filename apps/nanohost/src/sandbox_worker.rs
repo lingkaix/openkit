@@ -7,8 +7,10 @@
 //! `OwnerControlBridge` to `HostControl::publish` / `HostControl::step` on the owner loop.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -137,7 +139,12 @@ pub(crate) fn handle_owner_control_msg(
             Vec::new()
         }
         OwnerControlMsg::RegisterSecret { key, buf, reply } => {
-            let view = control.register_secret(key, buf);
+            let view = if control.check_publication_gate(&key, now).is_ok() {
+                control.register_secret(key, buf)
+            } else {
+                buf.zero_now();
+                buf.revocable_view()
+            };
             let _ = reply.send(view);
             Vec::new()
         }
@@ -481,6 +488,51 @@ impl OwnerControlBridge {
         let _ = self.tx.send(OwnerControlMsg::InvalidateEpoch {
             reason: reason.into(),
         });
+    }
+}
+
+impl crate::file_transfer::ProviderPublisher for OwnerControlBridge {
+    fn publish<'a>(
+        &'a self,
+        key: AttemptKey,
+        proposal: PublicationProposal,
+    ) -> Pin<Box<dyn Future<Output = PublicationDecision> + Send + 'a>> {
+        let tx = self.tx.clone();
+        Box::pin(async move {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(OwnerControlMsg::Publish {
+                    key,
+                    proposal,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return PublicationDecision::Revoked(PublicationRefusal::EpochInvalidated);
+            }
+            reply_rx
+                .await
+                .unwrap_or(PublicationDecision::Revoked(PublicationRefusal::EpochInvalidated))
+        })
+    }
+}
+
+impl crate::file_transfer::SecretRegistrar for OwnerControlBridge {
+    fn register_secret(&self, key: AttemptKey, buf: SecretBuf) -> RevocableView {
+        let view = buf.revocable_view();
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(OwnerControlMsg::RegisterSecret {
+                key,
+                buf,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            view.zero_now();
+        }
+        view
     }
 }
 
@@ -1558,22 +1610,14 @@ async fn issue_sandbox_create(
                     seed_uncertain: error == "persistent storage seed cleanup uncertain",
                 };
             }
-            // L4-MERGE: switch to `inspect_image_with_ctx` / `attach_with_ctx` after merging L4b.
-            let bridge_ctx = crate::epoch_coordinator::ExecutionContext {
-                exec_id: ctx_for_prep.attempt_id().as_u64(),
-                deadline_at: ctx_for_prep.deadline_at(),
-                cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                notify: Arc::new(tokio::sync::Notify::new()),
-                epoch_failed: crate::epoch_coordinator::MemberFailureSignal::new(),
-            };
             let mounts_res: Result<Vec<StorageMount>, &'static str> = (|| {
                 #[cfg(test)]
                 if let Some(layout) = &fixture_storage_layout {
-                    let mut mounts = volumes_for_prep.attach_before(
+                    let mut mounts = volumes_for_prep.attach_with_ctx(
                         &name_for_prep,
                         &storage_for_prep,
                         layout,
-                        &bridge_ctx,
+                        &ctx_for_prep,
                         || {
                             ctx_for_prep
                                 .check()
@@ -1596,15 +1640,16 @@ async fn issue_sandbox_create(
                     }
                     return Ok(mounts);
                 }
-                let layout = volumes_for_prep.inspect_image_before(&image_digest, &bridge_ctx)?;
+                let layout =
+                    volumes_for_prep.inspect_image_with_ctx(&image_digest, &ctx_for_prep)?;
                 ctx_for_prep
                     .check()
                     .map_err(|_| "sandbox Create aborted before storage attach")?;
-                volumes_for_prep.attach_before(
+                volumes_for_prep.attach_with_ctx(
                     &name_for_prep,
                     &storage_for_prep,
                     &layout,
-                    &bridge_ctx,
+                    &ctx_for_prep,
                     || {
                         ctx_for_prep
                             .check()
@@ -1641,7 +1686,7 @@ async fn issue_sandbox_create(
             } else {
                 let creds_res: Result<CredentialCarrier, &'static str> = (|| {
                     let layout =
-                        volumes_for_prep.inspect_image_before(&image_digest, &bridge_ctx)?;
+                        volumes_for_prep.inspect_image_with_ctx(&image_digest, &ctx_for_prep)?;
                     ctx_for_prep
                         .check()
                         .map_err(|_| "sandbox Create aborted before credential prepare")?;

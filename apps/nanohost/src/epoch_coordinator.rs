@@ -1714,24 +1714,106 @@ impl DockerImageBackend {
         digest: &str,
         ctx: &crate::exec_ctx::ExecCtx,
         backend_contacted: &AtomicBool,
-    ) -> Result<AttemptImportOutcome, ImageImportError> {
-        ctx.check().map_err(|_| ImageImportError::Load)?;
-        let content = store.read_verified(digest)?;
-        ctx.check().map_err(|_| ImageImportError::Load)?;
-        if self.contains_digest_with_ctx(digest, ctx)? {
-            ctx.check().map_err(|_| ImageImportError::Inspect)?;
-            if self.inspect_digest_with_ctx(digest, ctx)? != digest {
-                return Err(ImageImportError::DigestMismatch);
+    ) -> Result<
+        crate::image_acquisition::ImageBackendImportOutcome,
+        crate::image_acquisition::ImageBackendImportError,
+    > {
+        use crate::exec_ctx::ExecAbortReason;
+        use crate::image_acquisition::{ImageBackendImportError, ImageBackendImportOutcome};
+
+        let map_abort = |abort: ExecAbortReason| match abort {
+            ExecAbortReason::Cancelled => ImageBackendImportError::CancelledBeforeContact,
+            ExecAbortReason::DeadlineExceeded => ImageBackendImportError::DeadlineBeforeContact,
+            ExecAbortReason::EpochFailed => ImageBackendImportError::EpochFailedBeforeContact,
+        };
+        ctx.check().map_err(map_abort)?;
+        let content = store
+            .read_verified_with_ctx(digest, ctx)
+            .map_err(|_| match ctx.check() {
+                Err(abort) => map_abort(abort),
+                Ok(()) => ImageBackendImportError::FailedBeforeContact,
+            })?;
+        ctx.check().map_err(map_abort)?;
+        match self.contains_digest_with_ctx(digest, ctx) {
+            Ok(true) => {
+                ctx.check().map_err(map_abort)?;
+                if self
+                    .inspect_digest_with_ctx(digest, ctx)
+                    .map_err(|_| match ctx.check() {
+                        Err(abort) => map_abort(abort),
+                        Ok(()) => ImageBackendImportError::FailedBeforeContact,
+                    })?
+                    != digest
+                {
+                    return Err(ImageBackendImportError::FailedBeforeContact);
+                }
+                return Ok(ImageBackendImportOutcome::AlreadyPresent);
             }
-            return Ok(AttemptImportOutcome::AlreadyPresent);
+            Ok(false) => {}
+            Err(_) => {
+                return Err(match ctx.check() {
+                    Err(abort) => map_abort(abort),
+                    Ok(()) => ImageBackendImportError::FailedBeforeContact,
+                });
+            }
         }
-        self.import_verified_gated_with_ctx(content, ctx, Some(backend_contacted))
-            .map_err(|_| ImageImportError::Load)?;
-        ctx.check().map_err(|_| ImageImportError::Load)?;
-        if self.inspect_digest_with_ctx(digest, ctx)? != digest {
-            return Err(ImageImportError::DigestMismatch);
+        if let Err(abort) =
+            self.import_verified_gated_with_ctx(content, ctx, Some(backend_contacted))
+        {
+            return Err(if backend_contacted.load(Ordering::SeqCst) {
+                ImageBackendImportError::ImportAfterContact
+            } else {
+                map_abort(abort)
+            });
         }
-        Ok(AttemptImportOutcome::Imported)
+        if ctx.check().is_err() {
+            return Err(ImageBackendImportError::ImportAfterContact);
+        }
+        if self
+            .inspect_digest_with_ctx(digest, ctx)
+            .map_err(|_| ImageBackendImportError::ImportAfterContact)?
+            != digest
+        {
+            return Err(ImageBackendImportError::ImportAfterContact);
+        }
+        Ok(ImageBackendImportOutcome::Imported)
+    }
+}
+
+impl crate::image_acquisition::ImageBackendOps for DockerImageBackend {
+    fn docker_socket(&self) -> &Path {
+        DockerImageBackend::docker_socket(self)
+    }
+
+    fn import_attempt_image_with_ctx(
+        &self,
+        store: &ImageStore,
+        digest: &str,
+        ctx: &crate::exec_ctx::ExecCtx,
+        backend_contacted: &AtomicBool,
+    ) -> Result<
+        crate::image_acquisition::ImageBackendImportOutcome,
+        crate::image_acquisition::ImageBackendImportError,
+    > {
+        DockerImageBackend::import_attempt_image_with_ctx(
+            self,
+            store,
+            digest,
+            ctx,
+            backend_contacted,
+        )
+    }
+
+    fn bind_retained_parent_with_ctx(
+        &self,
+        digest: &str,
+        alias: &str,
+        content: File,
+        ctx: &crate::exec_ctx::ExecCtx,
+        mutated: &AtomicBool,
+    ) -> Result<(), crate::image_acquisition::AcquisitionError> {
+        DockerImageBackend::bind_retained_parent_with_ctx(self, digest, alias, content, ctx, mutated)
+            .map_err(|_| crate::image_acquisition::AcquisitionError::InvalidOciResult)
     }
 }
 
@@ -3488,7 +3570,40 @@ pub(crate) struct ReadinessCheckOutput {
     has_containers_or_mounts: bool,
 }
 
+/// Immutable per-Epoch backend handles cloned into all L4a/L4b workers (zero shared mutexes, D2).
+#[derive(Clone)]
+pub(crate) struct WorkerEnv {
+    pub physical_epoch: String,
+    pub client: NanoHostOpenShellClient,
+    pub image_store: ImageStore,
+    pub image_backend: Arc<DockerImageBackend>,
+    pub persistent_volumes: PersistentVolumeStore,
+    pub docker_socket: PathBuf,
+    pub epoch_root: PathBuf,
+    pub run_root: PathBuf,
+    pub file_staging_root: PathBuf,
+    pub collection_scan_root: PathBuf,
+    pub startup_context: opentelemetry::trace::SpanContext,
+}
+
 impl EpochCoordinator {
+    /// Captures immutable per-Epoch worker handles for Image, Storage, and Transfer workers (D2).
+    pub(crate) fn worker_env(&self) -> WorkerEnv {
+        WorkerEnv {
+            physical_epoch: self.physical_epoch.clone(),
+            client: self.client.clone(),
+            image_store: self.image_store.clone(),
+            image_backend: Arc::new(self.image_backend.clone()),
+            persistent_volumes: self.persistent_volumes.clone(),
+            docker_socket: self.image_backend.docker_socket().to_path_buf(),
+            epoch_root: self.epoch_root.clone(),
+            run_root: self.run_root.clone(),
+            file_staging_root: self.file_staging_root.clone(),
+            collection_scan_root: self.collection_scan_root().to_path_buf(),
+            startup_context: self.startup_context.clone(),
+        }
+    }
+
     /// Builds immutable per-Epoch worker handles for `sandbox_worker` (zero shared mutexes, zero `EpochCoordinator` ref).
     #[allow(dead_code)]
     pub(crate) fn sandbox_worker_deps(
@@ -4007,6 +4122,7 @@ impl EpochCoordinator {
 
     /// Pure non-blocking inspection returning `(object_id, incarnation_id)` for any live Sandbox
     /// whose standing bridge or bootstrap monitor has exited unexpectedly (D11 T16 emitter).
+    #[allow(dead_code)]
     pub(crate) fn poll_standing_health_losses(&self) -> Vec<(String, String)> {
         let Some(bindings) = self.incarnation_bindings() else {
             return Vec::new();
@@ -4053,6 +4169,7 @@ impl EpochCoordinator {
     }
 
     /// Returns only the ended startup context for one optional later-effect link.
+    #[allow(dead_code)]
     pub(crate) fn startup_context(&self) -> &opentelemetry::trace::SpanContext {
         &self.startup_context
     }
@@ -5333,6 +5450,7 @@ impl EpochCoordinator {
     }
 
     /// Returns a cloneable, lock-free handle for off-loop image object executors.
+    #[allow(dead_code)]
     pub(crate) fn image_executor_handle(&self) -> ImageExecutorHandle {
         ImageExecutorHandle {
             epoch_root: self.epoch_root.clone(),
@@ -6089,6 +6207,7 @@ impl EpochCoordinator {
     }
 
     /// Selects disk-backed private carriage beneath this Epoch's existing state root.
+    #[allow(dead_code)]
     pub fn file_staging_root(&self) -> &Path {
         &self.file_staging_root
     }
@@ -6336,6 +6455,7 @@ pub(crate) struct HostStateHandle {
 
 impl HostStateHandle {
     /// Creates a production `(handle, receiver)` pair served directly on the owner loop in `main.rs`.
+    #[allow(dead_code)]
     pub(crate) fn channel() -> (Self, tokio::sync::mpsc::UnboundedReceiver<HostStateRequest>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (Self { tx }, rx)
@@ -7915,6 +8035,7 @@ impl EpochCoordinator {
     /// Processes one legacy off-loop executor request on the owner loop while keeping
     /// `HostControl` authoritative for Sandbox facts, provider material, and Epoch health (D1).
     // L4-DELETE: deleted once L4 ports object_executors.rs off HostStateRequest.
+    #[allow(dead_code)]
     pub(crate) fn handle_state_request_with_control(
         &mut self,
         req: HostStateRequest,

@@ -28,6 +28,7 @@ mod image_store_cli;
 mod live_inspection;
 mod nanocore_session;
 mod object_contract;
+#[allow(dead_code)] // L4-DELETE: kept compiling until independent test author ports old witness files.
 mod object_executors;
 #[allow(dead_code)] // Inventory and stop adapters await their qualified producer.
 mod openshell_address;
@@ -73,23 +74,20 @@ use std::time::{Duration, SystemTime};
 
 use attempt_runtime::{
     AttemptExitNotice, AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome,
-    attempt_residue_from_failure,
 };
 use credential_slots::{CredentialSelectionContext, SlotPairPaths};
 #[cfg(test)]
 use epoch_coordinator::RuntimeEffectKind;
 use epoch_coordinator::{
-    DockerImageBackend, EpochCoordinator, EpochFault, EpochPlan, HostStateHandle,
-    HostStateRequest, MemberFailureSignal, RuntimeBackend, STARTUP_READINESS_HARD_LIMIT,
-    configured_backend, resolve_epoch_nameservers,
+    DockerImageBackend, EpochCoordinator, EpochFault, EpochPlan, MemberFailureSignal,
+    RuntimeBackend, STARTUP_READINESS_HARD_LIMIT, configured_backend, resolve_epoch_nameservers,
 };
 use epoch_evidence::{REBUILD_HARD_LIMIT, measure_fence_to_ready};
 use exec_ctx::{Clock, EpochCancelToken, SystemClock};
 use host_control::{
-    AttemptKey, AttemptOp, AttemptProof, AttemptResidue, AttemptReturns, ControlAction,
-    ControlEvent, HostControl,
+    AttemptOp, AttemptResidue, AttemptReturns, ControlAction, ControlEvent, HostControl,
 };
-use host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
+use host_kernel::ExecutorOutcome;
 use image_store::ImageStore;
 #[cfg(test)]
 use nanocore_session::PolledEffectCommand;
@@ -98,14 +96,13 @@ use nanocore_session::{
     TlsTrustMaterial, VerifiedSessionTransport,
 };
 use object_contract::HostObjectKind;
-use object_executors::ObjectExecutorRuntime;
 #[cfg(test)]
-use object_executors::{
+use sandbox_worker::{
     parse_sandbox_environment, parse_storage_attachment, storage_targets_allowed,
 };
 use openshell_client::NanoHostOpenShellClient;
 use persistent_volume::PersistentVolumeStore;
-use receipt_store::{ReceiptStore, ReceiptWriterHandle};
+use receipt_store::ReceiptStore;
 use tokio::sync::{Mutex, mpsc};
 
 /// The original attachment could not be selected. No resident received the body.
@@ -670,32 +667,18 @@ fn commit_acknowledged_readiness(
     }
 }
 
-// L4-DELETE: relay message bridging legacy ObjectExecutorRuntime completions into AttemptRuntime::spawn.
-enum LegacyRelayMsg {
-    Running { facts: serde_json::Value },
-    Finished(ExecutorOutcome),
-}
-
 /// Owner-loop state uniting the pure `HostControl` owner, `AttemptRuntime`, and the persistent
 /// O1 review tick timer so connect, readiness, exchange, and reconnect waits never suspend ticks or exits.
 struct SessionControlLoop {
     clock: Arc<SystemClock>,
-    clock_origin: std::time::Instant,
     control: HostControl,
     attempt_runtime: AttemptRuntime,
     attempt_done_rx: mpsc::UnboundedReceiver<AttemptExitNotice>,
     owner_rx: mpsc::UnboundedReceiver<sandbox_worker::OwnerControlMsg>,
+    owner_bridge: sandbox_worker::OwnerControlBridge,
     sandbox_deps: sandbox_worker::SandboxWorkerDeps,
+    worker_env: epoch_coordinator::WorkerEnv,
     shared_receipts: receipt_store::SharedReceiptStore,
-    // L4-DELETE: legacy executor runtime until L4b merges and object_executors.rs is deleted.
-    object_runtime: ObjectExecutorRuntime,
-    // L4-DELETE: maps (object_id, kernel_exec_id) to the spawned AttemptRuntime bridge worker.
-    legacy_relays: BTreeMap<(String, u64), mpsc::UnboundedSender<LegacyRelayMsg>>,
-    // L4-DELETE: distinguishes Sandbox Running completions from generic AttemptExited completions.
-    pending_legacy_running: BTreeMap<AttemptKey, serde_json::Value>,
-    // L4-DELETE: delivers ExecCtx aborts from AttemptRuntime bridge workers to legacy ObjectExecutorRuntime.
-    legacy_cancel_tx: mpsc::UnboundedSender<(String, HostObjectKind)>,
-    legacy_cancel_rx: mpsc::UnboundedReceiver<(String, HostObjectKind)>,
     review_tick: tokio::time::Interval,
 }
 
@@ -703,12 +686,12 @@ impl SessionControlLoop {
     #[allow(clippy::too_many_arguments)]
     fn new(
         configured_slots: usize,
-        object_runtime: ObjectExecutorRuntime,
+        owner_bridge: sandbox_worker::OwnerControlBridge,
         owner_rx: mpsc::UnboundedReceiver<sandbox_worker::OwnerControlMsg>,
         sandbox_deps: sandbox_worker::SandboxWorkerDeps,
+        worker_env: epoch_coordinator::WorkerEnv,
         shared_receipts: receipt_store::SharedReceiptStore,
         clock: Arc<SystemClock>,
-        clock_origin: std::time::Instant,
     ) -> Self {
         let epoch_cancel = EpochCancelToken::new();
         let control = HostControl::new(
@@ -719,23 +702,18 @@ impl SessionControlLoop {
         let (attempt_runtime, attempt_done_rx, reaper_rx) =
             AttemptRuntime::new(LaneConfig::new(configured_slots, 1));
         attempt_runtime.spawn_reaper(reaper_rx);
-        let (legacy_cancel_tx, legacy_cancel_rx) = mpsc::unbounded_channel();
         let mut review_tick = tokio::time::interval(OBJECT_EXCHANGE_TICK_INTERVAL);
         review_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         Self {
             clock,
-            clock_origin,
             control,
             attempt_runtime,
             attempt_done_rx,
             owner_rx,
+            owner_bridge,
             sandbox_deps,
+            worker_env,
             shared_receipts,
-            object_runtime,
-            legacy_relays: BTreeMap::new(),
-            pending_legacy_running: BTreeMap::new(),
-            legacy_cancel_tx,
-            legacy_cancel_rx,
             review_tick,
         }
     }
@@ -752,135 +730,273 @@ impl SessionControlLoop {
             match action {
                 ControlAction::SendExchange => should_exchange = true,
                 ControlAction::SpawnAttempt { grant, loans } => {
-                    if grant.kind == HostObjectKind::Sandbox {
-                        let deps = self.sandbox_deps.clone();
-                        let spawn_key = grant.key.clone();
-                        let op = grant.op;
-                        let outcome = self.attempt_runtime.spawn(
-                            grant,
-                            loans,
-                            move |g, l, h| async move {
-                                match op {
-                                    AttemptOp::StartObject => {
-                                        sandbox_worker::run_sandbox_start_attempt(deps, g, l, h)
-                                            .await
-                                    }
-                                    AttemptOp::StopObject => {
-                                        sandbox_worker::run_sandbox_stop_attempt(deps, g, l, h)
-                                            .await
-                                    }
-                                }
-                            },
-                        );
-                        if let SpawnOutcome::Failed { loans, reason } = outcome {
-                            let failed_actions = self.control.step(
-                                ControlEvent::SpawnFailed {
-                                    key: spawn_key,
-                                    loans,
-                                    cause: reason,
-                                },
-                                self.clock.now(),
-                            );
-                            queue.extend(failed_actions);
-                        }
-                        continue;
-                    }
-                    let Some(kernel_exec_id) = self.control.kernel_exec_id_for(&grant.key) else {
-                        continue;
-                    };
-                    let deadline_ms = grant
-                        .deadline_at
-                        .saturating_duration_since(self.clock_origin)
-                        .as_millis() as u64;
-                    let legacy_action = match grant.op {
-                        AttemptOp::StartObject => KernelAction::StartObject {
-                            id: grant.key.object_id.clone(),
-                            kind: grant.kind,
-                            spec: grant.spec.clone(),
-                            attempt: kernel_exec_id,
-                            deadline_ms,
-                        },
-                        AttemptOp::StopObject => KernelAction::StopObject {
-                            id: grant.key.object_id.clone(),
-                            kind: grant.kind,
-                            spec: grant.spec.clone(),
-                            attempt: kernel_exec_id,
-                            deadline_ms,
-                        },
-                    };
-                    let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<LegacyRelayMsg>();
-                    let cancel_tx = self.legacy_cancel_tx.clone();
                     let spawn_key = grant.key.clone();
-                    let outcome = self.attempt_runtime.spawn(
-                        grant,
-                        loans,
-                        move |grant, _loans, _handle| async move {
-                            // L4-DELETE: bridge ExecCtx abort to legacy executor while waiting for real join.
-                            let msg = tokio::select! {
-                                biased;
-                                _ = grant.ctx.wait_until_aborted() => {
-                                    let _ = cancel_tx.send((grant.key.object_id.clone(), grant.kind));
-                                    relay_rx.recv().await
-                                }
-                                msg = relay_rx.recv() => msg,
+                    let kind = grant.kind;
+                    let op = grant.op;
+                    let operation_tag = object_contract::spec_operation_tag(kind, &grant.spec);
+                    let startup_context = self.worker_env.startup_context.clone();
+                    let outcome = match kind {
+                        HostObjectKind::Sandbox => {
+                            let deps = self.sandbox_deps.clone();
+                            self.attempt_runtime.spawn(
+                                grant,
+                                loans,
+                                move |g, l, h| async move {
+                                    match op {
+                                        AttemptOp::StartObject => {
+                                            sandbox_worker::run_sandbox_start_attempt(deps, g, l, h)
+                                                .await
+                                        }
+                                        AttemptOp::StopObject => {
+                                            sandbox_worker::run_sandbox_stop_attempt(deps, g, l, h)
+                                                .await
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                        HostObjectKind::Image => {
+                            let fetcher: Option<Arc<dyn image_acquisition::BuildInputFetcher>> =
+                                authority.zip(sender).map(|(auth, tx)| {
+                                    Arc::new(image_acquisition::H2BuildInputFetcher {
+                                        authority: auth.to_owned(),
+                                        sender: tx.clone(),
+                                    }) as Arc<dyn image_acquisition::BuildInputFetcher>
+                                });
+                            let deps = image_acquisition::ImageWorkerDeps {
+                                image_store: self.worker_env.image_store.clone(),
+                                image_backend: Arc::clone(&self.worker_env.image_backend)
+                                    as Arc<dyn image_acquisition::ImageBackendOps>,
+                                persistent_volumes: self.worker_env.persistent_volumes.clone(),
+                                epoch_root: self.worker_env.epoch_root.clone(),
+                                run_root: self.worker_env.run_root.clone(),
+                                build_input_fetcher: fetcher,
                             };
-                            match msg {
-                                Some(LegacyRelayMsg::Running { facts }) => {
-                                    AttemptWorkResult::simple(
-                                        ExecutorOutcome::Succeeded { result: facts },
-                                        AttemptResidue::None,
+                            self.attempt_runtime.spawn(
+                                grant,
+                                loans,
+                                move |g, l, h| async move {
+                                    let mut obs = sandbox_worker::start_effect_observation(
+                                        operation_tag,
+                                        &startup_context,
+                                    );
+                                    let res = image_acquisition::run_image_attempt(deps, g, l, h).await;
+                                    sandbox_worker::finish_effect_observation(&mut obs, &res.outcome);
+                                    res
+                                },
+                            )
+                        }
+                        HostObjectKind::Storage => {
+                            let deps = persistent_volume::StorageWorkerDeps {
+                                store: self.worker_env.persistent_volumes.clone(),
+                                incarnation_by_sandbox_name: self
+                                    .control
+                                    .incarnation_by_sandbox_name(),
+                            };
+                            self.attempt_runtime.spawn(
+                                grant,
+                                loans,
+                                move |g, l, h| async move {
+                                    let mut obs = sandbox_worker::start_effect_observation(
+                                        operation_tag,
+                                        &startup_context,
+                                    );
+                                    let res = persistent_volume::run_storage_attempt(deps, g, l, h).await;
+                                    sandbox_worker::finish_effect_observation(&mut obs, &res.outcome);
+                                    res
+                                },
+                            )
+                        }
+                        HostObjectKind::Transfer => {
+                            let transfer_op = grant
+                                .spec
+                                .get("operation")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let target_sandbox_id = grant
+                                .sandbox_facts
+                                .as_ref()
+                                .map(|f| f.sandbox_id.clone())
+                                .or_else(|| {
+                                    grant
+                                        .spec
+                                        .get("sandboxId")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_default();
+                            let sandbox_client =
+                                Arc::new(file_transfer::OpenShellTransferClient {
+                                    client: self.worker_env.client.clone(),
+                                    physical_epoch: self.worker_env.physical_epoch.clone(),
+                                    docker_socket: self.worker_env.docker_socket.clone(),
+                                }) as Arc<dyn file_transfer::SandboxTransferClient>;
+                            match transfer_op.as_str() {
+                                "import" => {
+                                    let fetcher = authority.zip(sender).map(|(auth, tx)| {
+                                        Arc::new(file_transfer::H2TransferImportFetcher {
+                                            authority: auth.to_owned(),
+                                            sender: tx.clone(),
+                                        }) as Arc<dyn file_transfer::TransferImportFetcher>
+                                    });
+                                    let deps = file_transfer::TransferImportWorkerDeps {
+                                        sandbox_client,
+                                        fetcher,
+                                        provider_publisher: Some(
+                                            Arc::new(self.owner_bridge.clone())
+                                                as Arc<dyn file_transfer::ProviderPublisher>,
+                                        ),
+                                        secret_registrar: Some(
+                                            Arc::new(self.owner_bridge.clone())
+                                                as Arc<dyn file_transfer::SecretRegistrar>,
+                                        ),
+                                        prior_static_providers: self
+                                            .control
+                                            .static_provider_bindings(&target_sandbox_id),
+                                        file_staging_root: self.worker_env.file_staging_root.clone(),
+                                    };
+                                    self.attempt_runtime.spawn(
+                                        grant,
+                                        loans,
+                                        move |g, l, h| async move {
+                                            let mut obs = sandbox_worker::start_effect_observation(
+                                                operation_tag,
+                                                &startup_context,
+                                            );
+                                            let res = file_transfer::run_transfer_import_attempt(
+                                                deps, g, l, h,
+                                            )
+                                            .await;
+                                            sandbox_worker::finish_effect_observation(
+                                                &mut obs,
+                                                &res.outcome,
+                                            );
+                                            res
+                                        },
                                     )
                                 }
-                                Some(LegacyRelayMsg::Finished(outcome)) => {
-                                    let residue = match &outcome {
-                                        ExecutorOutcome::Failed { residue, .. } => {
-                                            attempt_residue_from_failure(*residue)
-                                        }
-                                        ExecutorOutcome::Unknown { .. } => AttemptResidue::Unknown,
-                                        _ => AttemptResidue::None,
+                                "export" => {
+                                    let uploader = authority.zip(sender).map(|(auth, tx)| {
+                                        Arc::new(file_transfer::H2TransferExportUploader {
+                                            authority: auth.to_owned(),
+                                            sender: tx.clone(),
+                                        }) as Arc<dyn file_transfer::TransferExportUploader>
+                                    });
+                                    let deps = file_transfer::TransferExportWorkerDeps {
+                                        sandbox_client,
+                                        uploader,
+                                        file_staging_root: self.worker_env.file_staging_root.clone(),
                                     };
-                                    let proof = match &outcome {
-                                        ExecutorOutcome::Absent { proof } => {
-                                            Some(AttemptProof::PhysicalAbsence(proof.clone()))
-                                        }
-                                        _ => None,
-                                    };
-                                    AttemptWorkResult {
-                                        outcome,
-                                        returns: AttemptReturns::default(),
-                                        residue,
-                                        proof,
-                                    }
+                                    self.attempt_runtime.spawn(
+                                        grant,
+                                        loans,
+                                        move |g, l, h| async move {
+                                            let mut obs = sandbox_worker::start_effect_observation(
+                                                operation_tag,
+                                                &startup_context,
+                                            );
+                                            let res = file_transfer::run_transfer_export_attempt(
+                                                deps, g, l, h,
+                                            )
+                                            .await;
+                                            sandbox_worker::finish_effect_observation(
+                                                &mut obs,
+                                                &res.outcome,
+                                            );
+                                            res
+                                        },
+                                    )
                                 }
-                                None => AttemptWorkResult::simple(
-                                    ExecutorOutcome::Unknown {
-                                        what: "legacy_relay_closed".to_owned(),
-                                        inspection: "required".to_owned(),
-                                        detail: None,
+                                "collect" => {
+                                    let checks_fetcher = authority.zip(sender).map(|(auth, tx)| {
+                                        Arc::new(workspace_collect::H2CollectChecksFetcher {
+                                            authority: auth.to_owned(),
+                                            sender: tx.clone(),
+                                        }) as Arc<dyn workspace_collect::CollectChecksFetcher>
+                                    });
+                                    let candidate_uploader =
+                                        authority.zip(sender).map(|(auth, tx)| {
+                                            Arc::new(workspace_collect::H2CollectCandidateUploader {
+                                                authority: auth.to_owned(),
+                                                sender: tx.clone(),
+                                            })
+                                                as Arc<dyn workspace_collect::CollectCandidateUploader>
+                                        });
+                                    let deps = workspace_collect::TransferCollectWorkerDeps {
+                                        sandbox_client,
+                                        persistent_volumes: self
+                                            .worker_env
+                                            .persistent_volumes
+                                            .clone(),
+                                        collection_scan_root: self
+                                            .worker_env
+                                            .collection_scan_root
+                                            .clone(),
+                                        native_provider_views: self
+                                            .control
+                                            .provider_secret_views(&target_sandbox_id),
+                                        checks_fetcher,
+                                        candidate_uploader,
+                                    };
+                                    self.attempt_runtime.spawn(
+                                        grant,
+                                        loans,
+                                        move |g, l, h| async move {
+                                            let mut obs = sandbox_worker::start_effect_observation(
+                                                operation_tag,
+                                                &startup_context,
+                                            );
+                                            let res =
+                                                workspace_collect::run_transfer_collect_attempt(
+                                                    deps, g, l, h,
+                                                )
+                                                .await;
+                                            sandbox_worker::finish_effect_observation(
+                                                &mut obs,
+                                                &res.outcome,
+                                            );
+                                            res
+                                        },
+                                    )
+                                }
+                                _ => self.attempt_runtime.spawn(
+                                    grant,
+                                    loans,
+                                    move |_g, l, _h| async move {
+                                        AttemptWorkResult {
+                                            outcome: ExecutorOutcome::Failed {
+                                                cause: "transfer operation invalid".to_owned(),
+                                                residue: object_contract::FailureResidue::None,
+                                                detail: Some(serde_json::json!({
+                                                    "failureCode": "effect_failed"
+                                                })),
+                                            },
+                                            returns: AttemptReturns {
+                                                sandbox_id: l.sandbox_id,
+                                                carrier: l.carrier,
+                                                bridge: l.bridge,
+                                                late_native_id: None,
+                                                cleanup_facts: None,
+                                            },
+                                            residue: AttemptResidue::None,
+                                            proof: None,
+                                        }
                                     },
-                                    AttemptResidue::Unknown,
                                 ),
                             }
-                        },
-                    );
-                    match outcome {
-                        SpawnOutcome::Registered { key } => {
-                            self.legacy_relays
-                                .insert((key.object_id, kernel_exec_id), relay_tx);
-                            self.object_runtime
-                                .dispatch_action(legacy_action, authority, sender);
                         }
-                        SpawnOutcome::Failed { loans, reason } => {
-                            let failed_actions = self.control.step(
-                                ControlEvent::SpawnFailed {
-                                    key: spawn_key,
-                                    loans,
-                                    cause: reason,
-                                },
-                                self.clock.now(),
-                            );
-                            queue.extend(failed_actions);
-                        }
+                    };
+                    if let SpawnOutcome::Failed { loans, reason } = outcome {
+                        let failed_actions = self.control.step(
+                            ControlEvent::SpawnFailed {
+                                key: spawn_key,
+                                loans,
+                                cause: reason,
+                            },
+                            self.clock.now(),
+                        );
+                        queue.extend(failed_actions);
                     }
                 }
                 ControlAction::EscalateExpiredQueuedStop {
@@ -928,115 +1044,30 @@ impl SessionControlLoop {
         self.apply_control_actions(actions, authority, sender)
     }
 
-    fn handle_legacy_event(
-        &mut self,
-        event: KernelEvent,
-        authority: Option<&str>,
-        sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
-    ) -> Result<bool, OuterSessionFailure> {
-        match event {
-            KernelEvent::ExecutorProgress {
-                id,
-                attempt,
-                step,
-                progress,
-                facts,
-            } => {
-                if let Some(key) = self.control.attempt_key_for_kernel_exec(&id, attempt) {
-                    let actions = self.control.step(
-                        ControlEvent::AttemptProgress {
-                            key,
-                            step,
-                            progress,
-                            facts,
-                        },
-                        self.clock.now(),
-                    );
-                    return self.apply_control_actions(actions, authority, sender);
-                }
-                Ok(false)
-            }
-            KernelEvent::ExecutorRunning { id, attempt, facts } => {
-                if let Some(key) = self.control.attempt_key_for_kernel_exec(&id, attempt) {
-                    self.pending_legacy_running.insert(key, facts.clone());
-                }
-                if let Some(tx) = self.legacy_relays.remove(&(id, attempt)) {
-                    let _ = tx.send(LegacyRelayMsg::Running { facts });
-                }
-                Ok(false)
-            }
-            KernelEvent::ExecutorFinished {
-                id,
-                attempt,
-                outcome,
-            } => {
-                if let Some(tx) = self.legacy_relays.remove(&(id, attempt)) {
-                    let _ = tx.send(LegacyRelayMsg::Finished(outcome));
-                }
-                Ok(false)
-            }
-            KernelEvent::StandingHealthLost {
-                id,
-                attempt,
-                what,
-                inspection,
-                detail,
-            } => {
-                if let Some(key) = self.control.attempt_key_for_kernel_exec(&id, attempt) {
-                    let actions = self.control.step(
-                        ControlEvent::StandingHealthLost {
-                            key,
-                            what,
-                            inspection,
-                            detail,
-                        },
-                        self.clock.now(),
-                    );
-                    return self.apply_control_actions(actions, authority, sender);
-                }
-                Ok(false)
-            }
-            _ => Ok(false),
-        }
-    }
-
     fn handle_attempt_exit(
         &mut self,
         notice: AttemptExitNotice,
         authority: Option<&str>,
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
     ) -> Result<bool, OuterSessionFailure> {
-        let actions = if let Some(facts) = self.pending_legacy_running.remove(&notice.key) {
-            self.control.step(
-                ControlEvent::AttemptRunning {
-                    key: notice.key,
-                    facts,
-                    sandbox_facts: None,
-                    carrier: None,
-                },
-                self.clock.now(),
-            )
-        } else {
-            self.control.exited(
-                notice.key,
-                notice.outcome,
-                notice.returns,
-                notice.residue,
-                notice.proof,
-                self.clock.now(),
-            )
-        };
+        let actions = self.control.exited(
+            notice.key,
+            notice.outcome,
+            notice.returns,
+            notice.residue,
+            notice.proof,
+            self.clock.now(),
+        );
         self.apply_control_actions(actions, authority, sender)
     }
 
     fn handle_tick(
         &mut self,
-        mut standing_losses: Vec<(String, String)>,
         authority: Option<&str>,
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
     ) -> Result<bool, OuterSessionFailure> {
         let mut should_exchange = false;
-        standing_losses.extend(self.control.poll_standing_health_losses());
+        let standing_losses = self.control.poll_standing_health_losses();
         for (object_id, incarnation_id) in standing_losses {
             if let Some(key) = self.control.running_attempt_key(&object_id) {
                 let actions = self.control.step(
@@ -1061,7 +1092,7 @@ impl SessionControlLoop {
     }
 }
 
-/// Non-blockingly drains completed/progress/cancel events from off-loop workers into `HostControl`.
+/// Non-blockingly drains completed/progress/owner events from off-loop workers into `HostControl`.
 fn drain_object_events(
     session_loop: &mut SessionControlLoop,
     authority: Option<&str>,
@@ -1070,16 +1101,6 @@ fn drain_object_events(
     let mut should_exchange = false;
     while let Ok(msg) = session_loop.owner_rx.try_recv() {
         if session_loop.handle_owner_msg(msg, authority, sender)? {
-            should_exchange = true;
-        }
-    }
-    while let Ok((id, kind)) = session_loop.legacy_cancel_rx.try_recv() {
-        session_loop
-            .object_runtime
-            .dispatch_action(KernelAction::CancelAttempt { id, kind }, authority, sender);
-    }
-    while let Some(event) = session_loop.object_runtime.try_recv() {
-        if session_loop.handle_legacy_event(event, authority, sender)? {
             should_exchange = true;
         }
     }
@@ -1093,12 +1114,11 @@ fn drain_object_events(
 
 /// Runs one `POST /api/nanohost/transport/objects/exchange` round-trip and feeds the resulting
 /// `HostDesiredSet` back into `HostControl`, while continuing to serve ticks, attempt exits,
-/// cancellations, and `HostStateRequest`s on the owner loop (O1).
+/// and worker owner-bridge messages on the owner loop (O1).
 #[allow(clippy::too_many_arguments)]
 async fn run_object_exchange(
     session_loop: &mut SessionControlLoop,
     coordinator: &Arc<Mutex<EpochCoordinator>>,
-    state_rx: &mut mpsc::UnboundedReceiver<HostStateRequest>,
     member_failure: &MemberFailureSignal,
     authority: &str,
     sender: &mut h2::client::SendRequest<bytes::Bytes>,
@@ -1121,30 +1141,6 @@ async fn run_object_exchange(
                         Some(&worker_sender),
                     );
                 }
-                Some(req) = state_rx.recv() => {
-                    coordinator
-                        .lock()
-                        .await
-                        .handle_state_request_with_control(
-                            req,
-                            &mut session_loop.control,
-                            session_loop.clock.now(),
-                        );
-                }
-                Some((id, kind)) = session_loop.legacy_cancel_rx.recv() => {
-                    session_loop.object_runtime.dispatch_action(
-                        KernelAction::CancelAttempt { id, kind },
-                        Some(authority),
-                        Some(&worker_sender),
-                    );
-                }
-                Some(event) = session_loop.object_runtime.recv() => {
-                    let _ = session_loop.handle_legacy_event(
-                        event,
-                        Some(authority),
-                        Some(&worker_sender),
-                    );
-                }
                 Some(notice) = session_loop.attempt_done_rx.recv() => {
                     let _ = session_loop.handle_attempt_exit(
                         notice,
@@ -1153,9 +1149,7 @@ async fn run_object_exchange(
                     );
                 }
                 _ = session_loop.review_tick.tick() => {
-                    let losses = coordinator.lock().await.poll_standing_health_losses();
                     let _ = session_loop.handle_tick(
-                        losses,
                         Some(authority),
                         Some(&worker_sender),
                     );
@@ -1225,45 +1219,27 @@ async fn run_sessions(
     coordinator.set_max_slots(2);
     let physical_epoch = coordinator.physical_epoch().to_string();
     let receipt_store_id = receipt_store.instance_id().to_owned();
-    let image_handle = coordinator.image_executor_handle();
     let route_projection = coordinator.outer_route_projection();
     let member_failure = coordinator.member_failure_signal();
-    let startup_context = coordinator.startup_context().clone();
     let inspection_state = coordinator.inspection_state();
-    let file_staging_root = coordinator.file_staging_root().to_path_buf();
-    // Coordinator stays exclusively owned by this owner loop; executors communicate only via `state_handle` (C7).
-    let coordinator = Arc::new(Mutex::new(coordinator));
-    let (state_handle, mut state_rx) = HostStateHandle::channel();
+    let worker_env = coordinator.worker_env();
     #[cfg(test)]
     let reconnect_gate = receipt_store.reconnect_gate.clone();
     // Worker-thread guarded receipt store shared by Sandbox workers, readiness, and ACK (D6).
     let shared_receipts = receipt_store::SharedReceiptStore::new(receipt_store);
-    let receipt_writer = ReceiptWriterHandle::from_shared(shared_receipts.clone());
     let (owner_bridge, owner_rx) = sandbox_worker::OwnerControlBridge::channel();
-    let sandbox_deps = coordinator
-        .lock()
-        .await
-        .sandbox_worker_deps(shared_receipts.clone(), owner_bridge);
+    let sandbox_deps =
+        coordinator.sandbox_worker_deps(shared_receipts.clone(), owner_bridge.clone());
+    let coordinator = Arc::new(Mutex::new(coordinator));
     let clock = Arc::new(SystemClock::new());
-    let clock_origin = clock.now();
-    let object_runtime = ObjectExecutorRuntime::with_handles(
-        image_handle,
-        state_handle,
-        receipt_writer,
-        member_failure.clone(),
-        startup_context,
-        physical_epoch.clone(),
-        file_staging_root,
-        clock_origin,
-    );
     let mut session_loop = SessionControlLoop::new(
         2,
-        object_runtime,
+        owner_bridge,
         owner_rx,
         sandbox_deps,
+        worker_env,
         shared_receipts.clone(),
         Arc::clone(&clock),
-        clock_origin,
     );
     let selection_context = session_inputs.selection_context.clone();
     let mut reconnect_after = None;
@@ -1317,29 +1293,11 @@ async fn run_sessions(
                     Some(msg) = session_loop.owner_rx.recv() => {
                         let _ = session_loop.handle_owner_msg(msg, None, None);
                     }
-                    Some(req) = state_rx.recv() => {
-                        coordinator.lock().await.handle_state_request_with_control(
-                            req,
-                            &mut session_loop.control,
-                            session_loop.clock.now(),
-                        );
-                    }
-                    Some((id, kind)) = session_loop.legacy_cancel_rx.recv() => {
-                        session_loop.object_runtime.dispatch_action(
-                            KernelAction::CancelAttempt { id, kind },
-                            None,
-                            None,
-                        );
-                    }
-                    Some(event) = session_loop.object_runtime.recv() => {
-                        let _ = session_loop.handle_legacy_event(event, None, None);
-                    }
                     Some(notice) = session_loop.attempt_done_rx.recv() => {
                         let _ = session_loop.handle_attempt_exit(notice, None, None);
                     }
                     _ = session_loop.review_tick.tick() => {
-                        let losses = coordinator.lock().await.poll_standing_health_losses();
-                        let _ = session_loop.handle_tick(losses, None, None);
+                        let _ = session_loop.handle_tick(None, None);
                     }
                     connected = &mut connect_fut => break connected,
                 }
@@ -1396,29 +1354,11 @@ async fn run_sessions(
                             Some(msg) = session_loop.owner_rx.recv() => {
                                 let _ = session_loop.handle_owner_msg(msg, None, None);
                             }
-                            Some(req) = state_rx.recv() => {
-                                coordinator.lock().await.handle_state_request_with_control(
-                                    req,
-                                    &mut session_loop.control,
-                                    session_loop.clock.now(),
-                                );
-                            }
-                            Some((id, kind)) = session_loop.legacy_cancel_rx.recv() => {
-                                session_loop.object_runtime.dispatch_action(
-                                    KernelAction::CancelAttempt { id, kind },
-                                    None,
-                                    None,
-                                );
-                            }
-                            Some(event) = session_loop.object_runtime.recv() => {
-                                let _ = session_loop.handle_legacy_event(event, None, None);
-                            }
                             Some(notice) = session_loop.attempt_done_rx.recv() => {
                                 let _ = session_loop.handle_attempt_exit(notice, None, None);
                             }
                             _ = session_loop.review_tick.tick() => {
-                                let losses = coordinator.lock().await.poll_standing_health_losses();
-                                let _ = session_loop.handle_tick(losses, None, None);
+                                let _ = session_loop.handle_tick(None, None);
                             }
                             _ = &mut retry_sleep => break,
                         }
@@ -1458,29 +1398,11 @@ async fn run_sessions(
                             Some(msg) = session_loop.owner_rx.recv() => {
                                 let _ = session_loop.handle_owner_msg(msg, None, None);
                             }
-                            Some(req) = state_rx.recv() => {
-                                coordinator.lock().await.handle_state_request_with_control(
-                                    req,
-                                    &mut session_loop.control,
-                                    session_loop.clock.now(),
-                                );
-                            }
-                            Some((id, kind)) = session_loop.legacy_cancel_rx.recv() => {
-                                session_loop.object_runtime.dispatch_action(
-                                    KernelAction::CancelAttempt { id, kind },
-                                    None,
-                                    None,
-                                );
-                            }
-                            Some(event) = session_loop.object_runtime.recv() => {
-                                let _ = session_loop.handle_legacy_event(event, None, None);
-                            }
                             Some(notice) = session_loop.attempt_done_rx.recv() => {
                                 let _ = session_loop.handle_attempt_exit(notice, None, None);
                             }
                             _ = session_loop.review_tick.tick() => {
-                                let losses = coordinator.lock().await.poll_standing_health_losses();
-                                let _ = session_loop.handle_tick(losses, None, None);
+                                let _ = session_loop.handle_tick(None, None);
                             }
                             res = &mut readiness_fut => break res,
                         }
@@ -1568,7 +1490,6 @@ async fn run_sessions(
             |generation, mut sender| {
                 let coordinator = Arc::clone(&coordinator);
                 let shared_receipts = shared_receipts.clone();
-                let state_rx = &mut state_rx;
                 let member_failure = member_failure.clone();
                 let session_loop = &mut session_loop;
                 let fence_started = &mut fence_started;
@@ -1626,7 +1547,6 @@ async fn run_sessions(
                         exchange_due = run_object_exchange(
                             session_loop,
                             &coordinator,
-                            state_rx,
                             &member_failure,
                             authority,
                             &mut sender,
@@ -1639,13 +1559,6 @@ async fn run_sessions(
                     // reconnect object exchange reconciles this connection generation (R2).
                     route_projection.bind(authority, sender.clone()).await;
                     loop {
-                        while let Ok(req) = state_rx.try_recv() {
-                            coordinator.lock().await.handle_state_request_with_control(
-                                req,
-                                &mut session_loop.control,
-                                session_loop.clock.now(),
-                            );
-                        }
                         if drain_object_events(session_loop, Some(authority), Some(&sender))
                             .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
                         {
@@ -1658,7 +1571,6 @@ async fn run_sessions(
                             exchange_due = run_object_exchange(
                                 session_loop,
                                 &coordinator,
-                                state_rx,
                                 &member_failure,
                                 authority,
                                 &mut sender,
@@ -1670,7 +1582,6 @@ async fn run_sessions(
                                 exchange_due = run_object_exchange(
                                     session_loop,
                                     &coordinator,
-                                    state_rx,
                                     &member_failure,
                                     authority,
                                     &mut sender,
@@ -1710,30 +1621,6 @@ async fn run_sessions(
                                     exchange_due = true;
                                 }
                             }
-                            Some(req) = state_rx.recv() => {
-                                coordinator.lock().await.handle_state_request_with_control(
-                                    req,
-                                    &mut session_loop.control,
-                                    session_loop.clock.now(),
-                                );
-                            }
-                            Some((id, kind)) = session_loop.legacy_cancel_rx.recv() => {
-                                session_loop.object_runtime.dispatch_action(
-                                    KernelAction::CancelAttempt { id, kind },
-                                    Some(authority),
-                                    Some(&sender),
-                                );
-                            }
-                            Some(event) = session_loop.object_runtime.recv() => {
-                                if session_loop
-                                    .handle_legacy_event(event, Some(authority), Some(&sender))
-                                    .map_err(|failure| {
-                                        failure.with_reconnect_after(Some(generation))
-                                    })?
-                                {
-                                    exchange_due = true;
-                                }
-                            }
                             Some(notice) = session_loop.attempt_done_rx.recv() => {
                                 if session_loop
                                     .handle_attempt_exit(notice, Some(authority), Some(&sender))
@@ -1745,9 +1632,8 @@ async fn run_sessions(
                                 }
                             }
                             _ = session_loop.review_tick.tick() => {
-                                let losses = coordinator.lock().await.poll_standing_health_losses();
                                 if session_loop
-                                    .handle_tick(losses, Some(authority), Some(&sender))
+                                    .handle_tick(Some(authority), Some(&sender))
                                     .map_err(|failure| {
                                         failure.with_reconnect_after(Some(generation))
                                     })?
@@ -1802,29 +1688,14 @@ async fn run_sessions(
                                 .with_reconnect_after(reconnect_after)
                                 .into());
                             }
-                            Some(req) = state_rx.recv() => {
-                                coordinator.lock().await.handle_state_request_with_control(
-                                    req,
-                                    &mut session_loop.control,
-                                    session_loop.clock.now(),
-                                );
-                            }
-                            Some((id, kind)) = session_loop.legacy_cancel_rx.recv() => {
-                                session_loop.object_runtime.dispatch_action(
-                                    KernelAction::CancelAttempt { id, kind },
-                                    None,
-                                    None,
-                                );
-                            }
-                            Some(event) = session_loop.object_runtime.recv() => {
-                                let _ = session_loop.handle_legacy_event(event, None, None);
+                            Some(msg) = session_loop.owner_rx.recv() => {
+                                let _ = session_loop.handle_owner_msg(msg, None, None);
                             }
                             Some(notice) = session_loop.attempt_done_rx.recv() => {
                                 let _ = session_loop.handle_attempt_exit(notice, None, None);
                             }
                             _ = session_loop.review_tick.tick() => {
-                                let losses = coordinator.lock().await.poll_standing_health_losses();
-                                let _ = session_loop.handle_tick(losses, None, None);
+                                let _ = session_loop.handle_tick(None, None);
                             }
                             () = &mut reconnect_sleep => break,
                         }
