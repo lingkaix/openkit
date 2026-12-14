@@ -1437,6 +1437,7 @@ impl ReceiptStore {
         }
         Ok(ReceiptIndexSnapshot {
             version: 0,
+            committed_version: Arc::new(AtomicU64::new(0)),
             identity: self.identity.clone(),
             records,
             staged_keys,
@@ -1705,6 +1706,7 @@ pub struct LiveCreateCandidate {
 #[derive(Clone)]
 pub struct ReceiptIndexSnapshot {
     version: u64,
+    committed_version: Arc<AtomicU64>,
     identity: StoreIdentity,
     records: BTreeMap<String, ReceiptRecord>,
     staged_keys: BTreeSet<String>,
@@ -1719,6 +1721,7 @@ impl ReceiptIndexSnapshot {
     pub fn empty() -> Arc<Self> {
         Arc::new(Self {
             version: 0,
+            committed_version: Arc::new(AtomicU64::new(0)),
             identity: StoreIdentity {
                 schema_version: 1,
                 identity_id: String::new(),
@@ -1770,7 +1773,15 @@ impl ReceiptIndexSnapshot {
         match self.records.get(key) {
             Some(record) if record.outcome.is_some() => ("settled", Some(record.clone())),
             Some(record) => ("admitted", Some(record.clone())),
-            None => ("absent", None),
+            None => {
+                // U8 / U9 / H4: while any durable commit is not yet covered by this
+                // snapshot version, a negative answer must be `unknown`, never `absent`.
+                if self.committed_version.load(AtomicOrdering::SeqCst) > self.version {
+                    ("unknown", None)
+                } else {
+                    ("absent", None)
+                }
+            }
         }
     }
 
@@ -1823,6 +1834,10 @@ impl ReceiptIndexSnapshot {
             return Err("receipt key retired in current epoch".to_owned());
         }
         let Some(record) = self.records.get(request_id) else {
+            // U8 / U9 / H4: never answer `Absent` while a durable commit is unpublished.
+            if self.committed_version.load(AtomicOrdering::SeqCst) > self.version {
+                return Err("receipt index snapshot lags committed version".to_owned());
+            }
             return Ok(ReadbackEvidence::Absent);
         };
         match key {
@@ -2047,7 +2062,6 @@ fn receipt_key_request_id(key: &ReceiptKey) -> &str {
 #[derive(Clone)]
 pub struct SharedReceiptStore {
     latest: tokio::sync::watch::Receiver<Arc<ReceiptIndexSnapshot>>,
-    #[cfg_attr(not(test), allow(dead_code))]
     committed_version: Arc<AtomicU64>,
     writer_tx: tokio::sync::mpsc::UnboundedSender<ReceiptWriterCmd>,
 }
@@ -2063,9 +2077,10 @@ impl SharedReceiptStore {
     }
 
     fn spawn_writer(mut store: ReceiptStore, mut current: ReceiptIndexSnapshot) -> Self {
+        let committed_version = Arc::new(AtomicU64::new(0));
+        current.committed_version = Arc::clone(&committed_version);
         let initial_arc = Arc::new(current.clone());
         let (watch_tx, watch_rx) = tokio::sync::watch::channel(Arc::clone(&initial_arc));
-        let committed_version = Arc::new(AtomicU64::new(0));
         let committed_version_writer = Arc::clone(&committed_version);
         let (writer_tx, mut writer_rx) =
             tokio::sync::mpsc::unbounded_channel::<ReceiptWriterCmd>();
@@ -2091,6 +2106,40 @@ impl SharedReceiptStore {
                 super::test_points::hit_writer_index_before_driver_copy_blocking();
                 driver_subs.retain(|tx| tx.send(Arc::clone(&snapshot)).is_ok());
             };
+            let refresh_and_publish_key =
+                |req_id: &str,
+                 store: &ReceiptStore,
+                 current: &mut ReceiptIndexSnapshot,
+                 watch_tx: &tokio::sync::watch::Sender<Arc<ReceiptIndexSnapshot>>,
+                 driver_subs: &mut Vec<
+                    tokio::sync::mpsc::UnboundedSender<Arc<ReceiptIndexSnapshot>>,
+                >,
+                 committed_version_writer: &AtomicU64| {
+                    let next_version = current.version.saturating_add(1);
+                    current.version = next_version;
+                    committed_version_writer.store(next_version, AtomicOrdering::SeqCst);
+                    match store.read_record(req_id) {
+                        Ok(record) => {
+                            current.records.insert(req_id.to_owned(), record);
+                            current.staged_keys.remove(req_id);
+                            current.quarantined_keys.remove(req_id);
+                        }
+                        Err(_) => {
+                            // U8 / U9 / H4: a failed post-write reread MUST NEVER skip
+                            // publication or leave the committed key reading as absent.
+                            current.records.remove(req_id);
+                            current.staged_keys.remove(req_id);
+                            current.quarantined_keys.insert(req_id.to_owned());
+                        }
+                    }
+                    let snapshot = Arc::new(current.clone());
+                    #[cfg(test)]
+                    super::test_points::hit_writer_before_index_publish_blocking();
+                    let _ = watch_tx.send(Arc::clone(&snapshot));
+                    #[cfg(test)]
+                    super::test_points::hit_writer_index_before_driver_copy_blocking();
+                    driver_subs.retain(|tx| tx.send(Arc::clone(&snapshot)).is_ok());
+                };
 
             while let Some(cmd) = writer_rx.blocking_recv() {
                 match cmd {
@@ -2129,17 +2178,14 @@ impl SharedReceiptStore {
                                 owner_id,
                                 writer_tx_weak.clone(),
                             ));
-                            if let Ok(record) = store.read_record(req_id) {
-                                current.records.insert(req_id.to_owned(), record);
-                                current.staged_keys.remove(req_id);
-                                current.quarantined_keys.remove(req_id);
-                                publish_snapshot(
-                                    &mut current,
-                                    &watch_tx,
-                                    &mut driver_subs,
-                                    &committed_version_writer,
-                                );
-                            }
+                            refresh_and_publish_key(
+                                req_id,
+                                &store,
+                                &mut current,
+                                &watch_tx,
+                                &mut driver_subs,
+                                &committed_version_writer,
+                            );
                         }
                         reply.send(res.map(Ok));
                     }
@@ -2157,17 +2203,14 @@ impl SharedReceiptStore {
                         }
                         let res = store.guarded_write_settled(&key, settlement);
                         if res.is_ok() {
-                            if let Ok(record) = store.read_record(req_id) {
-                                current.records.insert(req_id.to_owned(), record);
-                                current.staged_keys.remove(req_id);
-                                current.quarantined_keys.remove(req_id);
-                                publish_snapshot(
-                                    &mut current,
-                                    &watch_tx,
-                                    &mut driver_subs,
-                                    &committed_version_writer,
-                                );
-                            }
+                            refresh_and_publish_key(
+                                req_id,
+                                &store,
+                                &mut current,
+                                &watch_tx,
+                                &mut driver_subs,
+                                &committed_version_writer,
+                            );
                         }
                         reply.send(res);
                     }
@@ -2246,17 +2289,14 @@ impl SharedReceiptStore {
                         }
                         let res = store.guarded_write_settled(&key, settlement);
                         if res.is_ok() {
-                            if let Ok(record) = store.read_record(req_id) {
-                                current.records.insert(req_id.to_owned(), record);
-                                current.staged_keys.remove(req_id);
-                                current.quarantined_keys.remove(req_id);
-                                publish_snapshot(
-                                    &mut current,
-                                    &watch_tx,
-                                    &mut driver_subs,
-                                    &committed_version_writer,
-                                );
-                            }
+                            refresh_and_publish_key(
+                                req_id,
+                                &store,
+                                &mut current,
+                                &watch_tx,
+                                &mut driver_subs,
+                                &committed_version_writer,
+                            );
                         }
                         reply.send(res);
                     }
@@ -2265,17 +2305,14 @@ impl SharedReceiptStore {
                         let res = store.guarded_write_admitted(&key);
                         if matches!(res, Ok(GuardedReceiptAdmission::First(_))) {
                             let req_id = receipt_key_request_id(&key);
-                            if let Ok(record) = store.read_record(req_id) {
-                                current.records.insert(req_id.to_owned(), record);
-                                current.staged_keys.remove(req_id);
-                                current.quarantined_keys.remove(req_id);
-                                publish_snapshot(
-                                    &mut current,
-                                    &watch_tx,
-                                    &mut driver_subs,
-                                    &committed_version_writer,
-                                );
-                            }
+                            refresh_and_publish_key(
+                                req_id,
+                                &store,
+                                &mut current,
+                                &watch_tx,
+                                &mut driver_subs,
+                                &committed_version_writer,
+                            );
                         }
                         reply.send(res);
                     }
@@ -2288,17 +2325,14 @@ impl SharedReceiptStore {
                         let res = store.guarded_write_settled(&key, settlement);
                         if res.is_ok() {
                             let req_id = receipt_key_request_id(&key);
-                            if let Ok(record) = store.read_record(req_id) {
-                                current.records.insert(req_id.to_owned(), record);
-                                current.staged_keys.remove(req_id);
-                                current.quarantined_keys.remove(req_id);
-                                publish_snapshot(
-                                    &mut current,
-                                    &watch_tx,
-                                    &mut driver_subs,
-                                    &committed_version_writer,
-                                );
-                            }
+                            refresh_and_publish_key(
+                                req_id,
+                                &store,
+                                &mut current,
+                                &watch_tx,
+                                &mut driver_subs,
+                                &committed_version_writer,
+                            );
                         }
                         reply.send(res);
                     }
