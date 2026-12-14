@@ -562,21 +562,25 @@ async fn retry_at_gate(suffix: &str, cut: RetryCut) {
 }
 
 #[test]
+#[ignore = "needs mount-namespace runner: physical lab"]
 fn gs_02a_cancel_at_grant_prevents_a_second_stop() {
     r5::stop_worker(retry_at_gate("gs02a", RetryCut::CancelAtGrant));
 }
 
 #[test]
+#[ignore = "needs mount-namespace runner: physical lab"]
 fn gs_02b_deadline_alone_fences_the_late_grant_before_tick() {
     r5::stop_worker(retry_at_gate("gs02b", RetryCut::ExpiredAtGrant));
 }
 
 #[test]
+#[ignore = "needs mount-namespace runner: physical lab"]
 fn gs_16_last_poll_with_300ms_remaining_cannot_restart_after_expiry() {
     r5::stop_worker(retry_at_gate("gs16", RetryCut::LastPoll));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs mount-namespace runner: physical lab"]
 async fn gs_03_cancel_during_backoff_joins_without_a_second_contact() {
     let root = root("gs03");
     let (host, peer, native) = stop_peer(&root).await;

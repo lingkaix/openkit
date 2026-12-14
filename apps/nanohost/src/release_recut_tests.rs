@@ -949,6 +949,7 @@ async fn t12_pre_contact_transfer_join_with_run_wanted_is_failed_not_absent() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs mount-namespace runner: physical lab"]
 async fn as14_cancel_reaches_the_running_stop_retry_loop() {
     use tokio::net::UnixListener;
     use tokio::time::timeout;
