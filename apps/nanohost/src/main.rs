@@ -59,6 +59,8 @@ mod start_barrier;
 mod telemetry;
 #[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); witness harness for W1..W8.
 mod witness_harness;
+#[cfg(test)]
+mod recut_witness_tests;
 mod workspace_collect;
 
 use std::collections::BTreeMap;

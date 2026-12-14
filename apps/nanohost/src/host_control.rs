@@ -378,6 +378,7 @@ struct ObjectControlMeta {
     deadline_at: Instant,
     cancelling: bool,
     active_attempt: Option<AttemptId>,
+    active_op: Option<AttemptOp>,
     kernel_exec_id: Option<u64>,
     running_attempt: Option<(AttemptId, u64)>,
     t24_failed: Option<HostObjectStatus>,
@@ -673,6 +674,7 @@ impl HostControl {
                             deadline_at: budget.deadline_from(now),
                             cancelling: false,
                             active_attempt: None,
+                            active_op: None,
                             kernel_exec_id: None,
                             running_attempt: None,
                             t24_failed: None,
@@ -781,6 +783,7 @@ impl HostControl {
                     if let Some(meta) = self.objects.get_mut(&key.object_id) {
                         let will_run = meta.want == HostObjectWant::Run && !meta.cancelling;
                         meta.active_attempt = None;
+                        meta.active_op = None;
                         meta.kernel_exec_id = None;
                         meta.cancelling = false;
                         meta.running_attempt = if will_run {
@@ -811,41 +814,55 @@ impl HostControl {
                 residue: _,
                 proof,
             } => {
-                // Always reclaim returned handles and late physical evidence for the exact attempt (D2, D7).
-                self.reclaim_returns(&key, returns);
+                // D4 / W3: fence returns, late physical evidence, and transitions by the exact
+                // active attempt key so a stale or duplicate exit cannot overwrite live state.
                 self.secret_registry.revoke_key(&key);
+                let Some(exec_id) = self.matching_kernel_exec_id(&key) else {
+                    return actions;
+                };
+                self.reclaim_returns(&key, returns);
                 if let Some(handle) = self.active_cancels.remove(&key.attempt_id) {
                     handle.close();
                 }
                 self.attempt_to_object.remove(&key.attempt_id);
 
-                // O3 / F129: suppress unproved Stop results once Epoch is invalidated; only
-                // established PhysicalAbsence proof may be reported.
-                let suppress_unproved_stop = !self.is_epoch_healthy()
-                    && !matches!(proof, Some(AttemptProof::PhysicalAbsence(_)))
-                    && matches!(outcome, ExecutorOutcome::Unknown { .. });
-
-                if let Some(exec_id) = self.matching_kernel_exec_id(&key) {
-                    if let Some(meta) = self.objects.get_mut(&key.object_id) {
-                        meta.active_attempt = None;
-                        meta.kernel_exec_id = None;
-                        meta.cancelling = false;
-                    }
-                    if !suppress_unproved_stop {
-                        // Delta 1 D12: check queued expiry before freed slot can promote a queued object.
-                        if self.expire_queued_deadlines(now) > 0 {
-                            actions.push(ControlAction::SendExchange);
-                        }
-                        let kernel_actions = self.kernel.decide(
-                            KernelEvent::ExecutorFinished {
-                                id: key.object_id,
-                                attempt: exec_id,
-                                outcome,
-                            },
-                            now_ms,
+                let active_op = self
+                    .objects
+                    .get(&key.object_id)
+                    .and_then(|meta| meta.active_op);
+                // O3 / F129 / W8: once Epoch is invalidated, suppress ALL unproved Stop results
+                // (Unknown, Failed, etc.); only an established PhysicalAbsence proof may report.
+                let has_established_absence =
+                    matches!(proof, Some(AttemptProof::PhysicalAbsence(_)))
+                        || matches!(
+                            &outcome,
+                            ExecutorOutcome::Absent { proof }
+                                if !matches!(proof, HostObjectAbsenceProof::NeverStarted)
                         );
-                        self.translate_kernel_actions(kernel_actions, now, &mut actions);
+                let suppress_unproved_stop = !self.is_epoch_healthy()
+                    && active_op == Some(AttemptOp::StopObject)
+                    && !has_established_absence;
+
+                if let Some(meta) = self.objects.get_mut(&key.object_id) {
+                    meta.active_attempt = None;
+                    meta.active_op = None;
+                    meta.kernel_exec_id = None;
+                    meta.cancelling = false;
+                }
+                if !suppress_unproved_stop {
+                    // Delta 1 D12: check queued expiry before freed slot can promote a queued object.
+                    if self.expire_queued_deadlines(now) > 0 {
+                        actions.push(ControlAction::SendExchange);
                     }
+                    let kernel_actions = self.kernel.decide(
+                        KernelEvent::ExecutorFinished {
+                            id: key.object_id,
+                            attempt: exec_id,
+                            outcome,
+                        },
+                        now_ms,
+                    );
+                    self.translate_kernel_actions(kernel_actions, now, &mut actions);
                 }
             }
             ControlEvent::SpawnFailed { key, loans, cause } => {
@@ -859,6 +876,7 @@ impl HostControl {
                 if let Some(exec_id) = self.matching_kernel_exec_id(&key) {
                     if let Some(meta) = self.objects.get_mut(&key.object_id) {
                         meta.active_attempt = None;
+                        meta.active_op = None;
                         meta.kernel_exec_id = None;
                         meta.cancelling = false;
                     }
@@ -1087,6 +1105,7 @@ impl HostControl {
                         meta.never_started = false;
                         meta.cancelling = false;
                         meta.active_attempt = Some(attempt_id);
+                        meta.active_op = Some(AttemptOp::StartObject);
                         meta.kernel_exec_id = Some(kernel_exec_id);
                     }
                     self.attempt_to_object.insert(attempt_id, id.clone());
@@ -1133,6 +1152,7 @@ impl HostControl {
                     if let Some(meta) = self.objects.get_mut(&id) {
                         meta.cancelling = false;
                         meta.active_attempt = Some(attempt_id);
+                        meta.active_op = Some(AttemptOp::StopObject);
                         meta.kernel_exec_id = Some(kernel_exec_id);
                         meta.running_attempt = None;
                     }
