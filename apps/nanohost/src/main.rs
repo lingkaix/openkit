@@ -1849,9 +1849,52 @@ async fn run_sessions(
                     .await?;
                     last_exchange_at = SystemClock::tokio_now();
                 }
-                // Bind resident Harness and capability route projection after the initial
-                // reconnect object exchange reconciles this connection generation (R2).
-                route_projection.bind(authority, established.sender.clone()).await;
+                // Bind resident Harness and capability route projection off-loop after the initial
+                // reconnect object exchange reconciles this connection generation (R2 / U8).
+                let route_projection_for_bind = route_projection.clone();
+                let rp_authority = authority.to_owned();
+                let rp_sender = established.sender.clone();
+                let (rp_tx, rp_rx) = tokio::sync::oneshot::channel();
+                let _route_bind_task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+                    "session.route_bind",
+                    async move {
+                        let route_projection = route_projection_for_bind;
+                        route_projection.bind(&rp_authority, rp_sender).await;
+                        let _ = rp_tx.send(());
+                    },
+                );
+                match session_loop
+                    .await_io_result(
+                        &member_failure,
+                        Some(authority),
+                        Some(&worker_sender),
+                        Some(established.close_rx_mut()),
+                        rp_rx,
+                    )
+                    .await
+                {
+                    Ok(((), dirty)) => exchange_due |= dirty,
+                    Err(DriveInterrupt::MemberFailed) => {
+                        let fault = coordinator.lock().await.wait().await;
+                        let _ = session_loop.control.close_epoch("nanohost epoch member failed");
+                        return Err(attach_member_failure(
+                            OuterSessionFailure::terminal(
+                                OuterSessionStage::Poll,
+                                OuterSessionOperation::None,
+                                None,
+                                "nanohost epoch member failed",
+                            )
+                            .with_reconnect_after(Some(generation)),
+                            fault,
+                        ));
+                    }
+                    Err(DriveInterrupt::ConnectionClosed(closed)) => {
+                        return Err(closed.with_reconnect_after(Some(generation)));
+                    }
+                    Err(DriveInterrupt::ControlFailure(failure)) => {
+                        return Err(failure.with_reconnect_after(Some(generation)));
+                    }
+                }
                 loop {
                     let worker_sender = established.sender.clone();
                     if drain_object_events(&mut session_loop, Some(authority), Some(&worker_sender))
