@@ -364,7 +364,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
     }
   });
 
-  it('S2 a mark-zero withdrawal forgets and cancels, and S7 never_started stays a per-object non-proof', async () => {
+  it('S2 a mark-zero withdrawal forgets and cancels, and a late exact_stop leaves that step without a receipt', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-a5a6-'));
     tempDirs.push(dir);
     const coreDb = openCoreDb(dir);
@@ -445,12 +445,9 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       expect(readNanoHostDesiredSet(coreDb.sqlite, targetId).revision).toBe(revBefore);
       expect(leaseRenewals).toBe(1);
 
-      // Count coreJournal host-desired-objects transactions to prove receipt settlement + discharge + revision bump are ONE commit.
-      const workerClient = getControlStoreWorkerClient();
-      const journalSpy = vi.spyOn(workerClient, 'coreJournal');
-
-      // Valid exact_stop settles the Core idle-delete receipt, discharges want->forget, and bumps revision ONCE.
-      const validExactStop = HostObjectInventorySchema.parse({
+      // S6: the object was never emitted, so this late exact_stop is decided from retained evidence.
+      // It must not consume a receipt on the step the withdrawal already cancelled, or bump the revision.
+      const lateExactStop = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
         seq: 2,
@@ -472,10 +469,129 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           },
         ],
       });
-      const desired = await exchange.exchange(
+      const decided = await exchange.exchange(
         conn,
-        Buffer.from(JSON.stringify(validExactStop), 'utf8')
+        Buffer.from(JSON.stringify(lateExactStop), 'utf8')
       );
+      expect(decided.revision).toBe(revBefore);
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.want).toBe('forget');
+      expect(executionStepState(coreDb.sqlite, `idle-cleanup:${delId}`, `effect:${delId}`)).toBe(
+        'cancelled'
+      );
+      expect(leaseRenewals).toBe(2);
+      const originalStep = readExecutionJournalInvocation(coreDb, {
+        execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${delId}` },
+        stepId: `effect:${delId}`,
+      });
+      expect(readCoreIdleDeleteReceipt(coreDb, originalStep)).toBeNull();
+    } finally {
+      await disposeTestStore(dir);
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('S3 an exact_stop consumes the idle-delete receipt of a Sandbox the Sync listed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-receipt-'));
+    tempDirs.push(dir);
+    const coreDb = openCoreDb(dir);
+    applyMigrations(coreDb);
+    const { deploymentId } = readDataRootLayoutMarker(dir);
+    const admitted = await openAdmittedTestNanoHost(coreDb);
+    try {
+      const targetId = 'host-u3-receipt';
+      const conn = {};
+      let leaseRenewals = 0;
+      const readiness = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: admitted.value,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: () => readiness,
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => admitted.value,
+        readCoreDb: () => coreDb,
+        onHealthySync: () => {
+          leaseRenewals += 1;
+        },
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, message) => new Error(message),
+      });
+
+      const s1 = 'sbxi_01950000-0000-7000-8000-000000000304';
+      const delId = 'c'.repeat(64);
+      const attemptId = 'attempt_01950000-0000-7000-8000-000000000304';
+      const spec = makeSandboxSpec(s1, delId, attemptId);
+      await exchange.admitSandboxObject({ spec });
+      const listedRevision = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
+      const listed = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        seq: 1,
+        appliedRevision: listedRevision,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [
+          {
+            id: s1,
+            kind: 'sandbox',
+            phase: 'running',
+            attempt: 1,
+            facts: { bridgeOpen: true, outcomeDigest: TEST_DIGEST },
+          },
+        ],
+      });
+      await exchange.exchange(conn, Buffer.from(JSON.stringify(listed), 'utf8'));
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.everContacted).toBe(true);
+      expect(leaseRenewals).toBe(1);
+
+      await writeOpenCoreIdleDeleteIntent(coreDb, {
+        targetId,
+        deploymentId,
+        incarnationId: s1,
+        deleteRequestId: delId,
+        attemptId,
+        sandboxBindingRef: spec.sandboxBindingRef,
+      });
+      await exchange.withdrawSandboxObject({ incarnationId: s1, deleteRequestId: delId });
+      const revBefore = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
+      const withdrawn = readNanoHostDesiredObject(coreDb.sqlite, targetId, s1);
+      expect(withdrawn?.everContacted).toBe(true);
+      expect(withdrawn?.want).toBe('absent');
+      expect(executionStepState(coreDb.sqlite, `idle-cleanup:${delId}`, `effect:${delId}`)).toBe(
+        'intent'
+      );
+
+      const workerClient = getControlStoreWorkerClient();
+      const journalSpy = vi.spyOn(workerClient, 'coreJournal');
+      const exactStop = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        seq: 2,
+        appliedRevision: revBefore,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [
+          {
+            id: s1,
+            kind: 'sandbox',
+            phase: 'absent',
+            proof: {
+              kind: 'exact_stop',
+              incarnationId: s1,
+              sandboxId: s1,
+              originPhysicalEpoch: TEST_EPOCH,
+              observingPhysicalEpoch: TEST_EPOCH,
+              writerObservation: {},
+            },
+          },
+        ],
+      });
+      const desired = await exchange.exchange(conn, Buffer.from(JSON.stringify(exactStop), 'utf8'));
       const txCalls = journalSpy.mock.calls.filter(
         ([, input]) => input.kind === 'host-desired-objects'
       );
@@ -483,11 +599,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       expect(desired.revision).toBe(revBefore + 1);
       expect(desired.objects[0]).toMatchObject({ id: s1, want: 'forget' });
       expect(leaseRenewals).toBe(2);
-
-      // Exactly ONE host-desired-objects worker transaction occurred during the entire exchange.
       expect(txCalls).toHaveLength(1);
-
-      // Core idle-delete receipt was settled durably inside that same transaction.
       const originalStep = readExecutionJournalInvocation(coreDb, {
         execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${delId}` },
         stepId: `effect:${delId}`,
@@ -685,7 +797,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
     }
   });
 
-  it('coalesces multi-object discharge into one revision bump and rolls back atomically on forged export sha256', async () => {
+  it('S7 a forged export digest does not fail the exchange', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-batch-'));
     tempDirs.push(dir);
     const coreDb = openCoreDb(dir);
@@ -723,7 +835,27 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const delId = 'd'.repeat(64);
       const t1 = 'e'.repeat(64);
       await exchange.admitSandboxObject({ spec: makeSandboxSpec(s1, delId) });
+      const listedRevision = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
+      const listed = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        seq: 1,
+        appliedRevision: listedRevision,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [
+          {
+            id: s1,
+            kind: 'sandbox',
+            phase: 'running',
+            attempt: 1,
+            facts: { bridgeOpen: true, outcomeDigest: TEST_DIGEST },
+          },
+        ],
+      });
+      await exchange.exchange(conn, Buffer.from(JSON.stringify(listed), 'utf8'));
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.everContacted).toBe(true);
       await exchange.withdrawSandboxObject({ incarnationId: s1, deleteRequestId: delId });
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.want).toBe('absent');
       await exchange.upsertDesiredObject(
         targetId,
         {
@@ -753,11 +885,12 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       );
       const revBefore = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
 
-      // Forged export sha256 paired with valid exact_stop MUST reject the whole Sync atomically.
+      // A mismatched export digest is a per-object contradictory final (S4, S7).
+      // The exchange stands, the sibling exact_stop still forgets, and the transfer goes to absent.
       const mixedBadSync = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
-        seq: 1,
+        seq: 2,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -787,25 +920,118 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           },
         ],
       });
-      await expect(
-        exchange.exchange(conn, Buffer.from(JSON.stringify(mixedBadSync), 'utf8'))
-      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
-
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.want).toBe('absent');
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.lastStatus).toBeNull();
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, t1)?.want).toBe('run');
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, t1)?.lastStatus).toBeNull();
-      expect(readNanoHostDesiredSet(coreDb.sqlite, targetId).revision).toBe(revBefore);
-      expect(leaseRenewals).toBe(0);
-
       const workerClient = getControlStoreWorkerClient();
       const journalSpy = vi.spyOn(workerClient, 'coreJournal');
+      const answer = await exchange
+        .exchange(conn, Buffer.from(JSON.stringify(mixedBadSync), 'utf8'))
+        .catch((error: unknown) => error);
+      const txCalls = journalSpy.mock.calls.filter(
+        ([, input]) => input.kind === 'host-desired-objects'
+      );
+      journalSpy.mockRestore();
+      expect(answer).not.toBeInstanceOf(Error);
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.want).toBe('forget');
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, t1)?.want).toBe('absent');
+      expect(readNanoHostDesiredSet(coreDb.sqlite, targetId).revision).toBe(revBefore + 1);
+      expect(txCalls).toHaveLength(1);
+      expect(leaseRenewals).toBe(2);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
 
-      // Valid exact_stop + valid matching export sha256 discharges BOTH in ONE revision bump.
-      const validBatchSync = HostObjectInventorySchema.parse({
+  it('exact_stop and a matching export digest discharge both objects in one revision', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-batch-ok-'));
+    tempDirs.push(dir);
+    const coreDb = openCoreDb(dir);
+    applyMigrations(coreDb);
+    const { deploymentId } = readDataRootLayoutMarker(dir);
+    const admitted = await openAdmittedTestNanoHost(coreDb);
+    try {
+      const targetId = 'host-u3-batch-ok';
+      const conn = {};
+      let leaseRenewals = 0;
+      const readiness = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: admitted.value,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: () => readiness,
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => admitted.value,
+        readCoreDb: () => coreDb,
+        onHealthySync: () => {
+          leaseRenewals += 1;
+        },
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, message) => new Error(message),
+      });
+      const s1 = 'sbxi_01950000-0000-7000-8000-000000000306';
+      const delId = '6'.repeat(64);
+      const t1 = '7'.repeat(64);
+      await exchange.admitSandboxObject({ spec: makeSandboxSpec(s1, delId) });
+      const listedRevision = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
+      const listed = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
         seq: 1,
+        appliedRevision: listedRevision,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [
+          {
+            id: s1,
+            kind: 'sandbox',
+            phase: 'running',
+            attempt: 1,
+            facts: { bridgeOpen: true, outcomeDigest: TEST_DIGEST },
+          },
+        ],
+      });
+      await exchange.exchange(conn, Buffer.from(JSON.stringify(listed), 'utf8'));
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.everContacted).toBe(true);
+      await exchange.withdrawSandboxObject({ incarnationId: s1, deleteRequestId: delId });
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.want).toBe('absent');
+      await exchange.upsertDesiredObject(
+        targetId,
+        {
+          id: t1,
+          kind: 'transfer',
+          want: 'run',
+          spec: {
+            operation: 'export',
+            incarnationId: s1,
+            sandboxId: s1,
+            slot: 'workspace',
+            relativePath: 'out.txt',
+            presence: 'required',
+            purpose: 'terminal',
+            maxByteLength: 1024,
+          },
+        },
+        {
+          stagedExport: {
+            stagingPath: '/tmp/u3-staged-out.txt',
+            byteLength: 5,
+            sha256: TEST_DIGEST,
+            relativePath: 'out.txt',
+            slot: 'workspace',
+          },
+        }
+      );
+      const revBefore = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
+      const workerClient = getControlStoreWorkerClient();
+      const journalSpy = vi.spyOn(workerClient, 'coreJournal');
+      const validBatchSync = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        seq: 2,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -844,12 +1070,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       );
       journalSpy.mockRestore();
       expect(desired.revision).toBe(revBefore + 1);
-      expect(desired.objects.map((o) => ({ id: o.id, want: o.want }))).toEqual([
-        { id: t1, want: 'forget' },
-        { id: s1, want: 'forget' },
-      ]);
+      const wants = new Map(desired.objects.map((object) => [object.id, object.want]));
+      expect(wants.get(t1)).toBe('forget');
+      expect(wants.get(s1)).toBe('forget');
       expect(txCalls).toHaveLength(1);
-      expect(leaseRenewals).toBe(1);
+      expect(leaseRenewals).toBe(2);
     } finally {
       coreDb.sqlite.close();
     }
