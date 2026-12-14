@@ -633,8 +633,8 @@ pub(crate) fn completed_ticks() -> usize {
 // === 13. R1 points: H7 queued ordinary blocking job, H11 sealed-before-drop, H13 post-layout-refusal ===
 
 static ORDINARY_BLOCKING_QUEUED: AtomicUsize = AtomicUsize::new(0);
-static SEALED_BEFORE_DELIVERY_DROP_SLOT: OnceLock<PauseSlot> = OnceLock::new();
-static AFTER_LAYOUT_REFUSAL_SLOT: OnceLock<PauseSlot> = OnceLock::new();
+static SEALED_BEFORE_DELIVERY_DROP_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static AFTER_LAYOUT_REFUSAL_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 
 pub(crate) fn record_blocking_job_queued() {
     ORDINARY_BLOCKING_QUEUED.fetch_add(1, Ordering::SeqCst);
