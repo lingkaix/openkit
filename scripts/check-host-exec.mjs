@@ -180,9 +180,88 @@ function check(file, source) {
       }
     }
   }
+  // SC5. Check each owner method or message independently. A sandbox ID can
+  // corroborate an attempt target, but cannot select one on its own.
+  function checkTargetArgs(name, index, fields) {
+    // Before Stop admission this one parameter is a kernel object ID.
+    if (name === 'admit_settled_stop_replay') fields = fields.replace(/\bid\s*:\s*&str\b/, '');
+    const sandbox =
+      /\b\w*(?:sandbox_id|sbx_id)\s*:|\bSandboxId\b|\b_*(?:id|sid|sandbox|sbx|target|target_id)\s*:\s*(?:&\s*(?:'\w+\s+)?)?(?:str|String)\b/;
+    if (!sandbox.test(fields)) return;
+    const keys =
+      /(?:^|,)\s*(?:mut\s+)?\w+\s*:\s*(?:&\s*(?:'\w+\s+)?)?(?:\w+\s*::\s*)*(\w+)\s*(?=,|$)/g;
+    for (const k of fields.matchAll(keys)) {
+      if ((aliases.get(k[1]) ?? k[1]).split('::').at(-1) === 'AttemptKey') return;
+    }
+    flag('SC5', index, `${name} accepts a sandbox ID without an AttemptKey`);
+  }
+  const ownerApi = /\b(?:HostControl|OwnerControlBridge|TargetTable|SessionControlLoop)\b/;
+  const ownerBlocks = [];
+  for (const m of text.matchAll(/\bimpl\b[^;{}]*\{/g)) {
+    if (!ownerApi.test(m[0])) continue;
+    const open = m.index + m[0].length - 1;
+    ownerBlocks.push([open, closing(text, open)]);
+  }
+  for (const fn of text.matchAll(/\bfn\s+(\w+)\s*(?:<[^;{}]*?>\s*)?\(/g)) {
+    const open = fn.index + fn[0].length - 1;
+    const args = text.slice(open + 1, closing(text, open));
+    if (
+      ownerApi.test(args) ||
+      ownerBlocks.some(([a, b]) => a < fn.index && fn.index < b) ||
+      ((file === 'host_control.rs' || file === 'sandbox_worker.rs') &&
+        /\b\w*(?:sandbox_id|sbx_id)\s*:/.test(args))
+    ) {
+      checkTargetArgs(fn[1], fn.index, args);
+    }
+  }
+  for (const m of text.matchAll(/\benum\s+OwnerControlMsg\s*\{/g)) {
+    const start = m.index + m[0].length;
+    const body = text.slice(start, closing(text, start - 1));
+    for (const v of body.matchAll(/\b(\w+)\s*\{([^{}]*)\}/g)) {
+      checkTargetArgs(v[1], start + v.index, v[2]);
+    }
+  }
   reject('SC2', /\bstruct\s+AttemptId\s*\(\s*pub\b/g, 'public AttemptId constructor');
   if (file !== 'host_control.rs')
     reject('SC2', /\bstruct\s+AttemptId\b/g, 'AttemptId belongs to host_control');
+  // SC2. Keep the joined exit private even before a caller uses a new constructor.
+  const isNotice = (name) =>
+    (aliases.get(name) ?? name)?.split('::').at(-1) === 'AttemptExitNotice';
+  for (const m of text.matchAll(/\btype\s+(\w+)\s*=\s*(?:\w+\s*::\s*)*(\w+)\s*;/g)) {
+    if (isNotice(m[2])) aliases.set(m[1], 'AttemptExitNotice');
+  }
+  for (const m of text.matchAll(/\bstruct\s+AttemptExitNotice\s*\{/g)) {
+    const start = m.index + m[0].length;
+    const fields = text.slice(start, closing(text, start - 1));
+    if (!runtime || !/(?:^|,)\s*(?:pub\s*\(\s*self\s*\)\s*)?\w+\s*:(?!:)/.test(fields))
+      flag('SC2', m.index, 'AttemptExitNotice needs a private field in attempt_runtime');
+  }
+  const noticeImpls = [];
+  for (const m of text.matchAll(/\bimpl\s+(?:\w+\s*::\s*)*(\w+)\s*\{/g)) {
+    if (!isNotice(m[1])) continue;
+    const open = m.index + m[0].length - 1;
+    noticeImpls.push([open, closing(text, open)]);
+  }
+  // Trait constructors are callable without an explicit pub on the method.
+  for (const m of text.matchAll(
+    /\bimpl\b[^;{}]*?\b(?:From|TryFrom|Default|FromStr)\b[^;{}]*?\bfor\s+(?:\w+\s*::\s*)*(\w+)\s*\{/g
+  )) {
+    if (isNotice(m[1])) flag('SC2', m.index, 'public AttemptExitNotice trait constructor');
+  }
+  const publicFn =
+    /\bpub\b(?!\s*\(\s*self\s*\))(?:\s*\([^)]*\))?\s+(?:(?:async|const|unsafe)\s+)*fn\s+\w+\s*(?:<[^;{}]*?>\s*)?\(/g;
+  for (const fn of text.matchAll(publicFn)) {
+    const inNotice = noticeImpls.some(([a, b]) => a < fn.index && fn.index < b);
+    if (!runtime && !inNotice) continue;
+    const end = closing(text, fn.index + fn[0].length - 1);
+    // Check the constructed type. A channel can carry notices between modules.
+    const result =
+      /^\s*->\s*(?:(?:\w+\s*::\s*)*(?:Box|Result|Option)\s*<\s*)*(?:\w+\s*::\s*)*(\w+)/.exec(
+        text.slice(end + 1)
+      )?.[1];
+    if (isNotice(result) || (inNotice && result === 'Self'))
+      flag('SC2', fn.index, 'public AttemptExitNotice constructor');
+  }
   if (!staging) {
     reject(
       'SC6',
@@ -213,6 +292,18 @@ function check(file, source) {
   const eventEnum = kernel && /\benum\s+KernelEvent\s*\{/.exec(text);
   const enumEnd = eventEnum && closing(text, eventEnum.index + eventEnum[0].length - 1);
   function checkExitPath(i, name, path, before, after, call) {
+    if (
+      !runtime &&
+      name === 'AttemptExitNotice' &&
+      /^\s*\{/.test(after) &&
+      !/(?:\b(?:impl|struct|for)|->)\s*$/.test(before)
+    ) {
+      const close = closing(text, text.indexOf('{', i));
+      if (!/^\s*=(?!=)/.test(text.slice(close + 1)))
+        flag('SC2', i, 'AttemptExitNotice literal outside attempt_runtime');
+    }
+    if (!runtime && call && /(?:^|::)AttemptExitNotice(?:::\w+)?$/.test(path))
+      flag('SC2', i, 'AttemptExitNotice constructor outside attempt_runtime');
     const event =
       /^(?:AttemptRunning|AttemptExited|SpawnFailed|ExecutorRunning|ExecutorFinished)$/.test(name);
     if (event && /^\s*\{/.test(after) && !/\bstruct\s*$/.test(before)) {
@@ -389,6 +480,42 @@ const samples = [
     'attempt_runtime.rs',
     'fn start() { tokio::spawn(work()); }',
   ],
+  // an_external_notice_cannot_complete_a_live_create
+  [
+    'SC2',
+    'main.rs',
+    'fn finish() { send(crate::attempt_runtime::AttemptExitNotice { key, outcome, returns, residue, proof }); }',
+    'main.rs',
+    'fn apply(notice: AttemptExitNotice) { send(notice); }',
+  ],
+  [
+    'SC2',
+    'worker.rs',
+    'use crate::attempt_runtime::{AttemptExitNotice as Exit}; fn finish() { Exit::from_result(result); }',
+    'attempt_runtime.rs',
+    'fn finish() { send(AttemptExitNotice::new(result)); }',
+  ],
+  [
+    'SC2',
+    'attempt_runtime.rs',
+    'impl AttemptExitNotice { pub(crate) fn from_result(result: Outcome) -> Self { todo!() } }',
+    'attempt_runtime.rs',
+    'impl AttemptExitNotice { fn new() -> Self { todo!() } #[cfg(test)] pub(crate) fn for_unit_test() -> Self { Self::new() } }',
+  ],
+  [
+    'SC2',
+    'attempt_runtime.rs',
+    'pub(crate) struct AttemptExitNotice { pub key: AttemptKey, pub(crate) outcome: Outcome }',
+    'attempt_runtime.rs',
+    'pub(crate) struct AttemptExitNotice { pub key: AttemptKey, _sealed: () }',
+  ],
+  [
+    'SC2',
+    'attempt_runtime.rs',
+    'impl From<Outcome> for AttemptExitNotice { fn from(result: Outcome) -> Self { todo!() } }',
+    'attempt_runtime.rs',
+    'pub(crate) fn channel() -> Receiver<AttemptExitNotice> { todo!() }',
+  ],
   [
     'SC2',
     'host_control.rs',
@@ -500,6 +627,43 @@ const samples = [
     'fn lookup(&self, id: &str) { self.sandbox_state.get(id); }',
     'host_control.rs',
     'mod target_table { fn resolve(&self, id: &str) { self.sandbox_state.get(id); } }',
+  ],
+  // owner_message_cannot_rewrite_original_request_by_id
+  [
+    'SC5',
+    'sandbox_worker.rs',
+    'impl OwnerControlBridge { async fn set_sandbox_create_request(&self,\n sandbox_id: String, create_request_id: String, ctx: &ExecCtx) {} }',
+    'sandbox_worker.rs',
+    'impl OwnerControlBridge { async fn set_sandbox_create_request(&self, key: AttemptKey, create_request_id: String, ctx: &ExecCtx) {} }',
+  ],
+  // stop_cannot_clear_another_targets_provider_record
+  [
+    'SC5',
+    'sandbox_worker.rs',
+    'impl OwnerControlBridge { async fn clear_static_providers(&self, sandbox_id: String, ctx: &ExecCtx) {} }',
+    'sandbox_worker.rs',
+    'impl OwnerControlBridge { async fn clear_static_providers(&self, key: AttemptKey, ctx: &ExecCtx) {} }',
+  ],
+  [
+    'SC5',
+    'sandbox_worker.rs',
+    'enum OwnerControlMsg { Publish { key: AttemptKey }, ClearStaticProviders { sandbox_id: String } }',
+    'sandbox_worker.rs',
+    'enum OwnerControlMsg { Publish { key: AttemptKey }, ClearStaticProviders { key: AttemptKey } }',
+  ],
+  [
+    'SC5',
+    'host_control.rs',
+    'impl HostControl { fn lend(&self, id: &str) -> Vec<Binding> { todo!() } }',
+    'host_control.rs',
+    'impl HostControl { fn lend(&self, key: &AttemptKey) -> Vec<Binding> { todo!() } }',
+  ],
+  [
+    'SC5',
+    'host_control.rs',
+    'impl TargetTable { fn attach(&mut self, key: Option<AttemptKey>, sandbox_id: &str) {} }',
+    'host_control.rs',
+    'impl TargetTable { fn attach(&mut self, key: &AttemptKey, sandbox_id: &str) {} }',
   ],
   [
     'SC6',
