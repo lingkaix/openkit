@@ -16,10 +16,10 @@ import {
   getCommandRequestRecordFromDb,
   inspectServerWorkReceipt,
   normalizeCommandRequestResponse,
-  recordControlCommandRequestRecordInDb,
 } from './command-request-records.js';
 import type { decideServerWorkInDb } from './control-store-admission.js';
 import type { CoreDb } from './db.js';
+import { recordControlCommandRequestRecordInDb } from './legacy-receipt-writes.js';
 import {
   parseServerProductAdmissionDraft,
   readServerTurnAdmission,

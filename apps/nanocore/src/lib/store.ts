@@ -6,7 +6,25 @@ import {
   receivedItemInfluences,
 } from '../security/context-influence.js';
 import { notebookWriteInfluence } from '../security/notebook-influence.js';
-import { commandRequestOwner } from '../storage/command-request-codecs.js';
+import {
+  type CommandRequestName,
+  type CommandRequestRecord,
+  type CommandRequestResponse,
+  type CommandRequestResponseKind,
+  type CommandRequestScope,
+  type ConversationCommandReceiptMetadata,
+  commandRequestOwner,
+} from '../storage/command-request-codecs.js';
+
+export type {
+  CommandRequestName,
+  CommandRequestRecord,
+  CommandRequestResponse,
+  CommandRequestResponseKind,
+  CommandRequestScope,
+  ConversationCommandReceiptMetadata,
+};
+
 import {
   type CommandReceipt,
   ControlCommandReceiptAdmissionSchema,
@@ -16,10 +34,8 @@ import {
   isRecordedItemFailure,
   prepareControlReadMetadata,
 } from '../storage/control-store-read-metadata.js';
-import {
-  commitInSingleFileTransaction,
-  readDurableOriginalCommitByKey,
-} from '../storage/lifecycle-commit-p03.js';
+import { commitInSingleFileTransaction } from '../storage/legacy-receipt-writes.js';
+import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import {
   StoredTaskSteerDispositionV1Schema,
   type TaskSteerDisposition,
@@ -249,7 +265,6 @@ import {
   getCommandRequestRecordFromDb,
   listCommandRequestRecords,
   normalizeCommandRequestResponse,
-  prepareControlCommandRequestStatement,
   readCommandRequestRecordsFromSqlite,
 } from '../storage/command-request-records.js';
 import {
@@ -481,236 +496,6 @@ export interface TerminalTurnPublication {
   readonly interruptCommand?: ControlTerminalTransition['interruptCommand'];
   /** Actual admitted execution and step identities; omission creates no execution or release. */
   readonly execution?: ControlTerminalTransition['execution'];
-}
-
-/**
- * Stable command names tracked by the app-local idempotency ledger.
- */
-export type CommandRequestName =
-  | 'task.steer'
-  | 'knowledge.tell'
-  | 'knowledge.maintain'
-  | 'knowledge.server.maintain'
-  | 'knowledge.server.tell'
-  | 'administration.server-mcp-create'
-  | 'administration.server-mcp-stage-version'
-  | 'administration.server-mcp-select-version'
-  | 'administration.server-mcp-update-binding'
-  | 'administration.server-mcp-remove'
-  | 'vault.server-mcp-secret-create'
-  | 'vault.server-mcp-secret-rotate'
-  | 'vault.server-mcp-secret-revoke'
-  | 'vault.server-mcp-grant-create'
-  | 'vault.server-mcp-grant-revoke'
-  | 'vault.server-mcp-grant-narrow'
-  | 'catalog.shared-mcp-set-disabled'
-  | 'catalog.skill-import'
-  | 'catalog.skill-select'
-  | 'catalog.skill-pin'
-  | 'catalog.skill-remove'
-  | 'catalog.skill-purge'
-  | 'catalog.skill-candidate-submit'
-  | 'catalog.skill-candidate-decide'
-  | 'catalog.skill-candidate-withdraw'
-  | 'workspace.create'
-  | 'workspace.update'
-  | 'workspace.invitation.create'
-  | 'workspace.invitation.accept'
-  | 'workspace.invitation.decline'
-  | 'workspace.invitation.revoke'
-  | 'workspace.member.remove'
-  | 'workspace.leave'
-  | 'workspace.ownership.transfer'
-  | 'workspace.access.recover'
-  | 'workspace.delete'
-  | 'workspace.retire-quarantined'
-  | 'user.disable'
-  | 'knowledge.notebook.create'
-  | 'knowledge.notebook.delete'
-  | 'knowledge.package.import'
-  | 'knowledge.notebook.update'
-  | 'knowledge.notebook.restore'
-  | 'knowledge.schema.apply'
-  | 'knowledge.source.register'
-  | 'thread.create'
-  | 'thread.update'
-  | 'thread.archive'
-  | 'conversation.submit'
-  | 'task.start'
-  | 'turn.start'
-  | 'turn.input.submit'
-  | 'turn.interrupt'
-  | 'approval.respond'
-  | 'user_input.answer'
-  | 'pending_request.withdraw'
-  | 'workspace_sync.review.decide'
-  | 'workspace_sync.recovery.decide'
-  | 'knowledge.proposal.draft'
-  | 'knowledge.proposal.decide'
-  | 'knowledge.proposal.reverse'
-  | 'goal.create'
-  | 'goal.card.create'
-  | 'goal.card.edit'
-  | 'goal.card.cancel'
-  | 'goal.plan.propose'
-  | 'goal.cancel'
-  | 'goal.completion.accept'
-  | 'goal.plan.approve'
-  | 'goal.intent.revise'
-  | 'worker.recovery.retry'
-  | 'worker_environment.purge'
-  | 'worker_environment.prepare'
-  | 'administration.configuration.apply'
-  | 'worker_environment.activate'
-  | 'artifact.import'
-  | 'artifact.version-commit'
-  | 'artifact.version-file-commit'
-  | 'evaluation.candidate-set-create'
-  | 'evaluation.candidate-set-select'
-  | 'evaluation.judgement-add'
-  | 'material.range-correct'
-  | 'artifact.introduce'
-  | 'artifact.submit'
-  | 'artifact.review.decide'
-  | 'artifact.review.select'
-  | 'material.create'
-  | 'material.save'
-  | 'material.bind'
-  | 'material.unbind'
-  | 'material.exclude'
-  | 'material.restore'
-  | 'kernel.apps.create'
-  | 'kernel.schema.update'
-  | 'kernel.snapshots.rollback'
-  | 'kernel.format.upgrade'
-  | 'catalog.light-app-import'
-  | 'catalog.light-app-history-import'
-  | 'catalog.light-app-select'
-  | 'catalog.light-app-pin'
-  | 'kernel.apps.retire'
-  | 'kernel.records.create'
-  | 'kernel.records.update'
-  | 'kernel.records.batch'
-  | 'generative-ui.publish';
-
-/**
- * Resource kind returned by an idempotent command.
- */
-export type CommandRequestResponseKind =
-  | 'catalog_mcp'
-  | 'vault_reference'
-  | 'vault_grant'
-  | 'light_app_definition'
-  | 'light_app_catalog'
-  | 'skill_version'
-  | 'skill_catalog'
-  | 'skill_candidate'
-  | 'workspace'
-  | 'workspace_invitation'
-  | 'workspace_member'
-  | 'workspace_recovery'
-  | 'workspace_deletion'
-  | 'user'
-  | 'knowledge'
-  | 'knowledge_notebook_revision'
-  | 'knowledge_schema_report'
-  | 'knowledge_source'
-  | 'thread'
-  | 'turn'
-  | 'approval'
-  | 'pending_request'
-  | 'git_push_record'
-  | 'artifact'
-  | 'artifact_review'
-  | 'evaluation_candidate_set'
-  | 'evaluation_judgement'
-  | 'workspace_sync_review'
-  | 'knowledge_proposal'
-  | 'knowledge_proposal_review'
-  | 'goal'
-  | 'goal_plan'
-  | 'goal_review'
-  | 'steering_terminal_outcome'
-  | 'material'
-  | 'material_revision'
-  | 'thread_material_binding'
-  | 'light_app'
-  | 'light_app_record'
-  | 'light_app_batch'
-  | 'generative_presentation'
-  | 'worker_environment';
-
-/**
- * Non-secret scope identifiers used to isolate idempotency keys.
- */
-export type CommandRequestScope = Readonly<Record<string, string>>;
-
-/** Bounded, non-authoritative metadata retained only by a `conversation.submit` receipt. */
-export interface ConversationCommandReceiptMetadata {
-  /** Opaque target accepted by the original command. */
-  readonly targetRef: string;
-  /** Product-visible logical model accepted by the original command. */
-  readonly logicalModelId: string | null;
-  /** Actual receiving Workspace and Thread selected by the branch. */
-  readonly receivingWorkspaceId: string;
-  readonly receivingThreadId: string;
-  /** Optional downstream business owner created by a handoff. */
-  readonly downstream:
-    | { readonly kind: 'task'; readonly turnId: string }
-    | { readonly kind: 'goal'; readonly goalId: string; readonly turnId: string }
-    | null;
-  /** Closed Chat outcome needed to locate its fixed durable owners. */
-  readonly resultKind:
-    | 'knowledge-answer'
-    | 'provider-answer'
-    | 'clarification'
-    | 'task-handoff'
-    | 'goal-handoff'
-    | 'worker-turn'
-    | 'goal-intent'
-    | 'goal-steering'
-    | 'refused';
-  /** Original successful HTTP status for the closed outcome. */
-  readonly status: 200 | 202;
-}
-
-/**
- * Resource pointer stored for replaying an idempotent command response.
- */
-export interface CommandRequestResponse {
-  /** Resource kind produced by the original command. */
-  kind: CommandRequestResponseKind;
-  /** Resource id produced by the original command. */
-  id: string;
-  /** Bounded receipt metadata allowed only for `conversation.submit`. */
-  conversationMetadata?: ConversationCommandReceiptMetadata;
-  /** Only a directly accepted preparation has this key. Explicit null identifies local mode. */
-  credentialRef?: Extract<
-    CommandReceipt,
-    { command: 'worker_environment.prepare' }
-  >['response']['credentialRef'];
-}
-
-/**
- * Persisted idempotency ledger record.
- */
-export interface CommandRequestRecord {
-  /** Stable ledger key derived from command, scope, and request id. */
-  key: string;
-  /** Command name that accepted the request. */
-  command: CommandRequestName;
-  /** Caller-supplied idempotency and correlation id. */
-  requestId: string;
-  /** Non-secret scope ids used for deduplication. */
-  scope: CommandRequestScope;
-  /** Hash of canonical command input. */
-  inputHash: string;
-  /** Resource pointer returned by the command. */
-  response: CommandRequestResponse;
-  /** Timestamp when the record was created. */
-  createdAt: string;
-  /** Ordinary expiry, or null for a permanent Core external event. */
-  expiresAt: string | null;
 }
 
 /**
@@ -3661,19 +3446,30 @@ export class FsStore {
       const admission: unknown = input.revalidatePublication();
       if (admission && typeof (admission as { then?: unknown }).then === 'function')
         throw new TypeError('Knowledge publication admission must be synchronous.');
-      await client.write(database, [
-        ...(input.nextHead
-          ? controlKnowledgeHeadStatements(input.nextHead, input.expectedHead)
-          : [controlKnowledgeHeadGuardStatement(db, input.expectedHead)]),
-        ...(input.newProposal ? [controlKnowledgeProposalStatement(input.newProposal)] : []),
-        ...(input.review
-          ? [controlKnowledgeReviewStatement(db, input.review.proposalId, input.review.review)]
-          : []),
-        ...input.audits.map(prepareAuditEventStatement),
-        ...(input.receipt
-          ? [prepareControlCommandRequestStatement(db.workspaceId, input.receipt)]
-          : []),
-      ]);
+      await client.write(
+        database,
+        [
+          ...(input.nextHead
+            ? controlKnowledgeHeadStatements(input.nextHead, input.expectedHead)
+            : [controlKnowledgeHeadGuardStatement(db, input.expectedHead)]),
+          ...(input.newProposal ? [controlKnowledgeProposalStatement(input.newProposal)] : []),
+          ...(input.review
+            ? [controlKnowledgeReviewStatement(db, input.review.proposalId, input.review.review)]
+            : []),
+          ...input.audits.map(prepareAuditEventStatement),
+        ],
+        undefined,
+        input.receipt
+          ? { originalKey: { kind: 'receipt', scope: db.workspaceId, key: input.receipt.key } }
+          : undefined,
+        input.receipt
+          ? {
+              kind: 'workspace-command-receipt',
+              workspaceId: db.workspaceId,
+              record: input.receipt,
+            }
+          : undefined
+      );
     } catch (error) {
       if (
         error instanceof ControlStoreWorkerError &&

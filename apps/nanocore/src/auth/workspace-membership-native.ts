@@ -8,9 +8,6 @@ import type Database from 'better-sqlite3';
 import { and, asc, desc, eq, gt, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
-  deleteCommandReceiptsByNames,
-  insertRawIdempotencyReceiptIgnoreConflict,
-  insertRawIdempotencyReceiptRow,
   iterateUnexpiredCommandReceipts,
   readRawIdempotencyReceiptRow,
 } from '../storage/command-request-records.js';
@@ -18,7 +15,12 @@ import {
   openWorkspaceGenerationSqliteForWorker,
   tryBorrowWorkspaceGenerationSqliteOnMain,
 } from '../storage/db.js';
-import { commitInSingleFileTransaction } from '../storage/lifecycle-commit-p03.js';
+import {
+  commitInSingleFileTransaction,
+  deleteCommandReceiptsByNames,
+  insertRawIdempotencyReceiptIgnoreConflict,
+  insertRawIdempotencyReceiptRow,
+} from '../storage/legacy-receipt-writes.js';
 import {
   workspaceInvitations,
   workspaceMembers,

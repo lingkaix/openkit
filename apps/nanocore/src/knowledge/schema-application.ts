@@ -40,8 +40,8 @@ import { listExportableAgentEnvironmentPackageSnapshots } from '../runtime/aep-s
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
 import {
+  type CommandRequestRecord,
   getCommandRequestRecordFromDb,
-  prepareControlCommandRequestStatement,
 } from '../storage/command-request-records.js';
 import { CONTROL_STORE_BUDGET } from '../storage/control-store-config.js';
 import {
@@ -222,6 +222,7 @@ export interface PreparedNativeSchemaApplication {
   readonly result: ApplyKnowledgeSchemaResponse;
   readonly files: ControlPhysicalForecastFiles;
   readonly statements: readonly ControlSqlStatement[];
+  readonly receiptRecord?: CommandRequestRecord;
   /** Runs only at the leading FIFO barrier, synchronously before the SQL tuple. */
   readonly publishHistory: () => void;
   readonly revalidate: () => void;
@@ -771,11 +772,11 @@ function* nativeSchemaApplicationSteps(
           now: new Date(receipt.createdAt),
         })
       ),
-      prepareControlCommandRequestStatement(workspaceId, {
-        ...original,
-        response: { kind: responseKind, id: result.reportDigest },
-      }),
     ];
+    const receiptRecord: CommandRequestRecord = {
+      ...original,
+      response: { kind: responseKind, id: result.reportDigest },
+    };
     const directory = join(workspaceRoot, 'knowledge', 'schema', 'history');
     const files = [
       {
@@ -800,6 +801,7 @@ function* nativeSchemaApplicationSteps(
       result,
       files,
       statements,
+      receiptRecord,
       revalidate,
       validateInputs,
       publishHistory: () => {

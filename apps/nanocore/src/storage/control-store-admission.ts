@@ -47,23 +47,14 @@ import {
   commandRequestExpiresAt,
   commandRequestKey,
   getCommandRequestRecordFromDb,
-  insertChannelInboundReservation,
-  insertNativeAdmissionReceipt,
   inspectChannelInboundReceipt,
   inspectPairingAuditReceipt,
   inspectServerWorkReceipt,
   mapCommandRequestRow,
   normalizeCommandRequestResponse,
-  pruneControlAdmissionReceipts,
   readRawCommandRequestRowByKey,
-  recordControlCommandRequestRecordInDb,
-  replaceChannelInboundStage,
   serverWorkAuditResource,
   serverWorkDecisionEventId,
-  writeChannelInboundSettlement,
-  writeCommandRequestRecordInDb,
-  writePairingAuditReceipt,
-  writeServerWorkReceipt,
 } from './command-request-records.js';
 import type {
   ChannelInboundEnvelope,
@@ -121,6 +112,17 @@ import {
 } from './control-store-worker-client.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import { isActiveWorkspaceGeneration, readDataRootLayoutMarker } from './fs-layout.js';
+import {
+  insertChannelInboundReservation,
+  insertNativeAdmissionReceipt,
+  pruneControlAdmissionReceipts,
+  recordControlCommandRequestRecordInDb,
+  replaceChannelInboundStage,
+  writeChannelInboundSettlement,
+  writeCommandRequestRecordInDb,
+  writePairingAuditReceipt,
+  writeServerWorkReceipt,
+} from './legacy-receipt-writes.js';
 import { StoredItemV1Schema } from './retained-work-items-v1.js';
 import type { ServerWorkIntent, ServerWorkReceipt } from './server-work-port.js';
 import { type StorageDecision, storageReceipt, storageRequestId } from './storage-owner.js';

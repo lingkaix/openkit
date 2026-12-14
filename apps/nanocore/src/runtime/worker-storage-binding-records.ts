@@ -11,7 +11,7 @@ import {
 
 import type Database from 'better-sqlite3';
 import type { CoreDb } from '../storage/db.js';
-import { commitInSingleFileTransaction } from '../storage/lifecycle-commit-p03.js';
+import { commitInSingleFileTransaction } from '../storage/legacy-receipt-writes.js';
 
 type WorkerStorageBindingDb = { readonly sqlite: Database.Database };
 

@@ -158,6 +158,7 @@
         "apps/nanocore/src/storage/canonical-write-capacity.ts",
         "apps/nanocore/src/storage/command-request-codecs.ts",
         "apps/nanocore/src/storage/command-request-records.ts",
+        "apps/nanocore/src/storage/legacy-receipt-writes.ts",
         "apps/nanocore/src/storage/control-execution-presence.ts",
         "apps/nanocore/src/storage/control-kernel-port.ts",
         "apps/nanocore/src/storage/control-kernel-proof-codecs.ts",
@@ -256,13 +257,11 @@
           "exports": [
             "ControlStoreWorkerError",
             "LifecycleCommitUnknownError",
-            "commitInSingleFileTransaction",
             "readSingleFileSnapshot",
             "executeRegisteredCommitWithReadback",
             "isControlWorkerCommitUnknown",
             "notifyHostLossInTransaction",
             "registerHostLossCommitHook",
-            "recordDurableOriginalCommitInTransaction",
             "readDurableOriginalCommitByKey",
             "readDurableOriginalCommitByRequestId",
             "DurableOriginalCommitInput",
@@ -325,7 +324,11 @@
         {
           "id": "P64",
           "path": "apps/nanocore/src/storage/control-product-writer.ts",
-          "exports": ["assertControlProductWriter", "ControlProductPreconditionError"]
+          "exports": [
+            "assertControlProductWriter",
+            "ControlProductPreconditionError",
+            "ControlWriteReceiptAction"
+          ]
         },
         {
           "id": "P65",
@@ -345,22 +348,16 @@
           "id": "P70",
           "path": "apps/nanocore/src/storage/command-request-records.ts",
           "exports": [
+            "CommandRequestRecord",
             "readRawCommandRequestRowByKey",
             "hasActiveCommandRequestRow",
             "hasStorageReceiptByKey",
             "readStorageReceiptByKey",
             "readWorkspaceDeleteStorageReceipts",
-            "buildSettleRestoreInventoryReceiptStatement",
             "buildPendingRestoreInventoryWorkspacesStatement",
-            "buildUpdateRestoreInventoryCandidateStatement",
-            "buildInsertWorkspaceStorageReceiptStatement",
             "notExistsIdempotencyReceiptSql",
-            "insertWorkspaceStorageReceiptRow",
             "readRawIdempotencyReceiptRow",
-            "insertRawIdempotencyReceiptIgnoreConflict",
             "iterateUnexpiredCommandReceipts",
-            "insertRawIdempotencyReceiptRow",
-            "deleteCommandReceiptsByNames",
             "readNavigationPendingReceiptSizes",
             "hasTurnIdempotencyReceiptEffect",
             "readTaskStartTurnReceipts",
@@ -368,6 +365,34 @@
             "readReceiptResponsesByRequestId",
             "readArtifactReviewDecisionReceipts",
             "readWorkerEnvironmentActivateReceiptArtifactIds"
+          ]
+        },
+        {
+          "id": "P80",
+          "path": "apps/nanocore/src/storage/legacy-receipt-writes.ts",
+          "exports": [
+            "applyControlWriteReceiptActionInTx",
+            "commitInSingleFileTransaction",
+            "deleteCommandReceiptsByNames",
+            "insertChannelInboundReservation",
+            "insertKernelRequest",
+            "insertNanoHostEpochFenceReservation",
+            "insertNativeAdmissionReceipt",
+            "insertRawIdempotencyReceiptIgnoreConflict",
+            "insertRawIdempotencyReceiptRow",
+            "insertWorkspaceCommandRequestRowInTx",
+            "insertWorkspaceStorageReceiptRow",
+            "pruneControlAdmissionReceipts",
+            "recordCommandRequestRecordInDb",
+            "recordControlCommandRequestRecordInDb",
+            "recordDurableOriginalCommitInTransaction",
+            "recordWorkspaceDeletionReceiptInDb",
+            "replaceChannelInboundStage",
+            "writeChannelInboundSettlement",
+            "writeCommandRequestRecordInDb",
+            "writeNanoHostEpochFenceReceipt",
+            "writePairingAuditReceipt",
+            "writeServerWorkReceipt"
           ]
         },
         {
@@ -398,7 +423,15 @@
         {
           "id": "P74",
           "path": "apps/nanocore/src/storage/command-request-codecs.ts",
-          "exports": ["SchedulerCredentialRefSchema"]
+          "exports": [
+            "CommandRequestName",
+            "CommandRequestRecord",
+            "CommandRequestResponse",
+            "CommandRequestResponseKind",
+            "CommandRequestScope",
+            "ConversationCommandReceiptMetadata",
+            "SchedulerCredentialRefSchema"
+          ]
         },
         {
           "id": "P77",
@@ -1573,17 +1606,15 @@
         {
           "id": "P79",
           "path": "apps/nanocore/src/runtime/agent-environment.ts",
-          "exports": ["resolveAgentEnvironmentPackageMetadataAsync"]
+          "exports": [
+            "AgentEnvironmentPackagePreview",
+            "resolveAgentEnvironmentPackageMetadataAsync"
+          ]
         },
         {
           "id": "P13",
           "path": "apps/nanocore/src/agents/setup-resolver.ts",
           "exports": ["supplyPort"]
-        },
-        {
-          "id": "P80",
-          "path": "apps/nanocore/src/runtime/agent-environment.ts",
-          "exports": ["AgentEnvironmentPackagePreview"]
         }
       ]
     },

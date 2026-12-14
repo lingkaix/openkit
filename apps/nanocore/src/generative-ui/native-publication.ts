@@ -6,10 +6,7 @@ import { prepareAuditEvent, prepareAuditEventStatement } from '../audit-events.j
 import { KernelCommandError } from '../generative-kernel/errors.js';
 import { commandRequestKey } from '../lib/store.js';
 import { IdempotencyKeyConflictError } from '../operation-error.js';
-import {
-  getCommandRequestRecordFromDb,
-  recordControlCommandRequestRecordInDb,
-} from '../storage/command-request-records.js';
+import { getCommandRequestRecordFromDb } from '../storage/command-request-records.js';
 import {
   type ControlProductContentMount,
   ControlProductPreconditionError,
@@ -25,6 +22,7 @@ import {
 import type { WorkspaceDb } from '../storage/db.js';
 import { isActiveWorkspaceGeneration, workspaceDbPath } from '../storage/fs-layout.js';
 import { prepareRetainedProductJson } from '../storage/immutable-content.js';
+import { recordControlCommandRequestRecordInDb } from '../storage/legacy-receipt-writes.js';
 import {
   ControlGenerativePresentationSchema,
   type ControlGenerativePresentationWire,

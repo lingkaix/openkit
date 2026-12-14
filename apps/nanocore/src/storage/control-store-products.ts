@@ -71,6 +71,10 @@ import { prepareControlReadMetadata } from './control-store-read-metadata.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import { userDbPath } from './fs-layout.js';
 import {
+  recordControlCommandRequestRecordInDb,
+  writeCommandRequestRecordInDb,
+} from './legacy-receipt-writes.js';
+import {
   NATIVE_THREAD_LOGIN_FEATURE,
   NativeThreadLoginSchema,
   nextNativeThreadLogin,
@@ -2921,12 +2925,8 @@ function applyTerminalReceipt(
   const { receipt, audit } = command;
   if (!terminalOwners) throw new ControlProductPreconditionError();
   const { commandRequestKey } = terminalOwners.store;
-  const {
-    mapCommandRequestRow,
-    normalizeCommandRequestResponse,
-    readRawCommandRequestRowByKey,
-    recordControlCommandRequestRecordInDb,
-  } = terminalOwners.requests;
+  const { mapCommandRequestRow, normalizeCommandRequestResponse, readRawCommandRequestRowByKey } =
+    terminalOwners.requests;
   const { recordServerAuditEvent, recordWorkspaceAuditEvent } = terminalOwners.audit;
   const owner = input.owner;
   if (
@@ -3404,7 +3404,7 @@ export function applyControlTerminal(
       receipt.key,
       receipt.createdAt
     );
-    if (!prior) terminalOwners.requests.writeCommandRequestRecordInDb(db, receipt);
+    if (!prior) writeCommandRequestRecordInDb(db, receipt);
     else if (prior.inputHash !== receipt.inputHash || prior.response.id !== commit.artifactId)
       throw new ControlProductPreconditionError();
   }

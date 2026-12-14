@@ -14,7 +14,7 @@ import { z } from 'zod';
 import type { WorkInputRef } from './storage/control-kernel-port.js';
 import { commandInputHash } from './storage/control-store-input.js';
 import type { CoreDb } from './storage/db.js';
-import { commitInSingleFileTransaction } from './storage/lifecycle-commit-p03.js';
+import { commitInSingleFileTransaction } from './storage/legacy-receipt-writes.js';
 import type {
   SchedulerAdmissionDenialReason,
   SchedulerAdmissionStatus,

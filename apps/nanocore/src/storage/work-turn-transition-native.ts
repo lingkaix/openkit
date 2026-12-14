@@ -5,9 +5,9 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { advanceGoalForThread } from '../runtime/goal-native.js';
 import {
   commitInSingleFileTransaction,
-  readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
-} from './lifecycle-commit-p03.js';
+} from './legacy-receipt-writes.js';
+import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import { projectTurnStatus, TurnStateSchema, turnRowJson } from './retained-work-metadata-v1.js';
 import { controlProductEntries, controlTurns } from './schema/work-product.js';
 import { retainedTurnAgent, writeAgentScopes } from './workspace-agent-native.js';

@@ -36,10 +36,7 @@ import {
   prepareWorkspaceDeletionTerminalAudit,
 } from '../workspace-deletion-evidence.js';
 import {
-  buildInsertWorkspaceStorageReceiptStatement,
   buildPendingRestoreInventoryWorkspacesStatement,
-  buildSettleRestoreInventoryReceiptStatement,
-  buildUpdateRestoreInventoryCandidateStatement,
   readStorageReceiptByKey,
   readWorkspaceDeleteStorageReceipts,
 } from './command-request-records.js';
@@ -241,13 +238,13 @@ export function readWorkspaceRestoreInventory(
   return inventory;
 }
 
-function settleRestoreInventory(inventory: RestoreInventory, keepForRetirement = false) {
-  return buildSettleRestoreInventoryReceiptStatement({
+function settleRestoreInventoryAction(inventory: RestoreInventory, keepForRetirement = false) {
+  return {
     requestKey: restoreInventoryKey(inventory.workspaceId),
     inputHash: inventory.inputHash,
     requestId: inventory.requestId,
     keepForRetirement,
-  });
+  };
 }
 
 async function openLifecycleCore(coreDb: CoreDb) {
@@ -310,8 +307,19 @@ export async function reapPublishedWorkspacePredecessor(
   const { database } = await openLifecycleCore(coreDb);
   await client.write(
     database,
-    [settleRestoreInventory(inventory)],
-    client.bindWorkspaceLifecycleWrite(database, workspaceId, freeze, () => {})
+    [],
+    client.bindWorkspaceLifecycleWrite(
+      database,
+      workspaceId,
+      freeze,
+      () => {},
+      undefined,
+      undefined,
+      {
+        kind: 'workspace-lifecycle-receipts',
+        settleInventory: settleRestoreInventoryAction(inventory),
+      }
+    )
   );
 }
 
@@ -326,15 +334,24 @@ export async function recordWorkspaceRestoreCandidate(
   const database = `core:${nativeProductScope(owner.coreDb.dataRoot, { kind: 'server' }).path}`;
   await client.write(
     database,
-    [
-      buildUpdateRestoreInventoryCandidateStatement({
-        responseJson: JSON.stringify(inventory),
-        requestKey: restoreInventoryKey(owner.workspaceId),
-        inputHash: inventory.inputHash,
-        requestId: inventory.requestId,
-      }),
-    ],
-    client.bindWorkspaceLifecycleWrite(database, owner.workspaceId, freeze, currentAuthority)
+    [],
+    client.bindWorkspaceLifecycleWrite(
+      database,
+      owner.workspaceId,
+      freeze,
+      currentAuthority,
+      undefined,
+      undefined,
+      {
+        kind: 'workspace-lifecycle-receipts',
+        updateInventory: {
+          responseJson: JSON.stringify(inventory),
+          requestKey: restoreInventoryKey(owner.workspaceId),
+          inputHash: inventory.inputHash,
+          requestId: inventory.requestId,
+        },
+      }
+    )
   );
 }
 
@@ -416,6 +433,39 @@ export async function commitWorkspaceLifecycle(
             }),
           }
         : undefined;
+    const lifecycleReceiptAction =
+      (options.receipt && !workspaceRestore) || options.releaseInventory
+        ? {
+            kind: 'workspace-lifecycle-receipts' as const,
+            ...(options.receipt && !workspaceRestore
+              ? {
+                  insert: {
+                    requestKey: JSON.stringify([
+                      options.receipt.command,
+                      workspaceId,
+                      options.receipt.requestId,
+                    ]),
+                    command: options.receipt.command,
+                    requestId: options.receipt.requestId,
+                    scopeJson: JSON.stringify({ coreId: 'server', targetWorkspaceId: workspaceId }),
+                    inputHash: options.receipt.inputHash,
+                    responseId: workspaceId,
+                    responseJson: options.receipt.result,
+                    createdAt: now,
+                    expiresAt: edgeId === 'W6' ? commandRequestExpiresAt(now) : null,
+                  },
+                }
+              : {}),
+            ...(options.releaseInventory
+              ? {
+                  settleInventory: settleRestoreInventoryAction(
+                    options.releaseInventory,
+                    edgeId === 'W1' && fact.generation !== null
+                  ),
+                }
+              : {}),
+          }
+        : undefined;
     const posting = client.bindWorkspaceLifecycleWrite(
       database,
       workspaceId,
@@ -424,7 +474,9 @@ export async function commitWorkspaceLifecycle(
         options.currentAuthority?.();
         if (options.actor || offlineMove) admitWorkspaceLifecycle(owner, options.actor);
       },
-      workspaceRestore
+      workspaceRestore,
+      undefined,
+      lifecycleReceiptAction
     );
     await client.write(
       database,
@@ -463,33 +515,6 @@ export async function commitWorkspaceLifecycle(
               },
             ]
           : []),
-        ...(options.receipt && !workspaceRestore
-          ? [
-              buildInsertWorkspaceStorageReceiptStatement({
-                requestKey: JSON.stringify([
-                  options.receipt.command,
-                  workspaceId,
-                  options.receipt.requestId,
-                ]),
-                command: options.receipt.command,
-                requestId: options.receipt.requestId,
-                scopeJson: JSON.stringify({ coreId: 'server', targetWorkspaceId: workspaceId }),
-                inputHash: options.receipt.inputHash,
-                responseId: workspaceId,
-                responseJson: options.receipt.result,
-                createdAt: now,
-                expiresAt: edgeId === 'W6' ? commandRequestExpiresAt(now) : null,
-              }),
-            ]
-          : []),
-        ...(options.releaseInventory
-          ? [
-              settleRestoreInventory(
-                options.releaseInventory,
-                edgeId === 'W1' && fact.generation !== null
-              ),
-            ]
-          : []),
         ...(edgeId === 'W8' && (options.actor || offlineMove) && options.receipt
           ? [
               prepareWorkspaceDeletionTerminalAudit({
@@ -503,7 +528,20 @@ export async function commitWorkspaceLifecycle(
             ]
           : []),
       ],
-      posting
+      posting,
+      options.receipt
+        ? {
+            originalKey: {
+              kind: 'receipt',
+              scope: workspaceId,
+              key: JSON.stringify([
+                options.receipt.command,
+                workspaceId,
+                options.receipt.requestId,
+              ]),
+            },
+          }
+        : undefined
     );
     if (edgeId === 'W1') invalidateWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId);
     if (edgeId === 'W1' && fact.generation !== null) {

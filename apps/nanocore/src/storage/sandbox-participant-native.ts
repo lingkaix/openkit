@@ -10,9 +10,9 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
 import {
   commitInSingleFileTransaction,
-  readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
-} from './lifecycle-commit-p03.js';
+} from './legacy-receipt-writes.js';
+import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import { retireUnusedNanoHostBindSession } from './nanohost-recovery-native.js';
 import {
   readIdleParticipantForRun,

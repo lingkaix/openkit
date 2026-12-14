@@ -14,10 +14,8 @@ import {
 } from '../runtime/nanohost-runtime-target-records.js';
 import { assertControlProductWriter } from './control-product-writer.js';
 import type { HostTenurePredicateRegistry, StorageResult } from './core-write-ports.js';
-import {
-  commitInSingleFileTransaction,
-  notifyHostLossInTransaction,
-} from './lifecycle-commit-p03.js';
+import { commitInSingleFileTransaction } from './legacy-receipt-writes.js';
+import { notifyHostLossInTransaction } from './lifecycle-commit-p03.js';
 import {
   coversLaterNanoHostReadinessClose,
   type EpochTargetRow,

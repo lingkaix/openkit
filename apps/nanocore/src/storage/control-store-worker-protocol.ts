@@ -83,6 +83,7 @@ import type {
   CommunicationWriterReply,
 } from './communication-writer.js';
 import type { ControlKernelStore } from './control-kernel-port.js';
+import type { ControlWriteReceiptAction } from './control-product-writer.js';
 import {
   ChannelInboundEnvelopeSchema,
   ChannelInboundKeySchema,
@@ -1336,6 +1337,7 @@ export type ControlWorkerCommand =
           readonly operation: 'write';
           readonly statements: readonly ControlSqlStatement[];
           readonly workspaceRestore?: ControlWorkspaceRestorePublication;
+          readonly receiptAction?: ControlWriteReceiptAction;
         }
       | { readonly operation: 'recovery-history'; readonly workspaceId: string }
       | { readonly operation: 'recovery-cleanup'; readonly input: ControlRecoveryCleanupInput }
@@ -2696,7 +2698,7 @@ export function isControlWorkerRequest(
   if (
     value.operation === 'write' &&
     (!Array.isArray(value.statements) ||
-      value.statements.length === 0 ||
+      (value.statements.length === 0 && !value.receiptAction) ||
       !value.statements.every(isLocalSql))
   )
     return false;

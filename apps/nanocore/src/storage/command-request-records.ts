@@ -86,7 +86,7 @@ import {
 import type { ControlWorkspaceDeletionInput } from './workspace-deletion-codecs.js';
 
 /** Raw SQLite row for one command idempotency request. */
-type CommandRequestRow = {
+export type CommandRequestRow = {
   readonly schemaVersion?: number;
   readonly key: string;
   readonly command: CommandRequestName;
@@ -102,7 +102,7 @@ type CommandRequestRow = {
 };
 
 /** Scoped database that can own command idempotency requests. */
-type CommandRequestDb = CoreDb | UserDb | WorkspaceDb | AppDb;
+export type CommandRequestDb = CoreDb | UserDb | WorkspaceDb | AppDb;
 
 const APP_COMMAND_REQUEST_SELECT = `SELECT
   request_key AS key,
@@ -125,7 +125,7 @@ export const COMMAND_REQUEST_SELECT = APP_COMMAND_REQUEST_SELECT.replace(
 
 // A direct acceptance stays live only while its *own* v1 Artifact commit points
 // to the open publication Turn. A later Turn on the same Thread cannot pin it.
-const OPEN_PREPARATION = `(command_name='worker_environment.prepare' AND response_kind='artifact'
+export const OPEN_PREPARATION = `(command_name='worker_environment.prepare' AND response_kind='artifact'
   AND response_json IS NOT NULL AND EXISTS (
     SELECT 1 FROM artifact_version_heads a JOIN control_turns t ON t.id=a.turn_id
     WHERE a.artifact_id=idempotency_requests.response_id AND a.accepted_version_id=1
@@ -142,45 +142,28 @@ const WORKSPACE_RECEIPT_SELECT = COMMAND_REQUEST_SELECT.replace(
 );
 
 /** The owning database selects the versioned Core row or the separately versioned native App row. */
-function commandRequestSelect(db: CommandRequestDb): string {
+export function commandRequestSelect(db: CommandRequestDb): string {
   if (db.scope === 'workspace') return WORKSPACE_RECEIPT_SELECT;
   return db.scope === 'app' ? APP_COMMAND_REQUEST_SELECT : COMMAND_REQUEST_SELECT;
 }
 
+export type {
+  ChannelInboundEnvelope,
+  ChannelInboundReceipt,
+  CommandRequestName,
+  CommandRequestRecord,
+  CommandRequestResponse,
+  CommandRequestScope,
+  ControlProductOwner,
+  ControlWorkspaceDeletionInput,
+  NanoHostEpochInvalidation,
+  NanoHostEpochReceipt,
+  PairingAuditIntent,
+  PairingAuditReceipt,
+  ServerWorkIntent,
+  ServerWorkReceipt,
+};
 export { normalizeCommandRequestResponse };
-
-/**
- * Stores an App command only on its actual native worker connection.
- *
- * @param db Native App database that owns the request scope.
- * @param record Complete command request record.
- */
-export function recordCommandRequestRecordInDb(db: AppDb, record: CommandRequestRecord): void {
-  if (db.scope !== 'app')
-    throw new Error('Native admission receipts belong to the database worker.');
-  assertControlProductWriter(db.sqlite);
-  assertCommandRequestDbOwner(db, record.scope);
-  writeCommandRequestRecordInDb(db, record);
-}
-
-/** Writes the original receipt in its complete native tuple and prunes ordinary expiry only on that physical owner. */
-export function recordControlCommandRequestRecordInDb(
-  db: CoreDb | WorkspaceDb | UserDb,
-  record: CommandRequestRecord
-): void {
-  assertControlProductWriter(db.sqlite);
-  assertCommandRequestDbOwner(db, record.scope);
-  writeCommandRequestRecordInDb(db, record);
-  pruneControlAdmissionReceipts(
-    db.sqlite,
-    db.scope === 'core'
-      ? { kind: 'server' }
-      : db.scope === 'user'
-        ? { kind: 'user', userId: db.userId }
-        : { kind: 'workspace', workspaceId: db.workspaceId },
-    record.createdAt
-  );
-}
 
 const permanentKernelScope = '{"coreId":"server"}';
 
@@ -210,31 +193,6 @@ function matchesKernelRequestRow(
     row.responseId === responseId &&
     row.expiresAt === null
   );
-}
-
-export function insertKernelRequest(
-  db: CoreDb,
-  intent: { verb: string; requestId: string; inputDigest: string },
-  responseId: string,
-  payload: unknown,
-  createdAt: string
-): void {
-  assertControlProductWriter(db.sqlite);
-  db.sqlite
-    .prepare(`INSERT INTO idempotency_requests
-      (schema_version, request_key, command_name, request_id, scope_json, input_hash,
-       response_kind, response_id, response_json, created_at, expires_at)
-      VALUES (1, ?, ?, ?, ?, ?, 'storage-receipt', ?, ?, ?, NULL)`)
-    .run(
-      intent.requestId,
-      intent.verb,
-      intent.requestId,
-      permanentKernelScope,
-      intent.inputDigest,
-      responseId,
-      canonicalIdentifierName(payload),
-      createdAt
-    );
 }
 
 export { vaultEpochFenceOccurrence } from './nanohost-epoch-invalidation.js';
@@ -289,7 +247,7 @@ export function vaultEpochMayAuthorizeWriter(
   );
 }
 
-const retainedEpochReceiptSchema = z.strictObject({
+export const retainedEpochReceiptSchema = z.strictObject({
   intent: NanoHostEpochInvalidationSchema,
   disposition: z.literal('applied'),
   result: z.strictObject({
@@ -304,7 +262,7 @@ const reservedEpochFenceSchema = z.strictObject({
 });
 const retainedEpochFenceSchema = z.union([reservedEpochFenceSchema, retainedEpochReceiptSchema]);
 
-function parseEpochFenceIntent(input: unknown): NanoHostEpochInvalidation | null {
+export function parseEpochFenceIntent(input: unknown): NanoHostEpochInvalidation | null {
   const parsed = NanoHostEpochInvalidationSchema.safeParse(input);
   if (!parsed.success) return null;
   const candidate = parsed.data;
@@ -456,49 +414,7 @@ export function inspectNanoHostEpochFenceReceipt(
   return { state: completeHistory ? 'absent' : 'unknown' };
 }
 
-/** Closes predecessor admission under the exact occurrence before publishing its census. */
-export function insertNanoHostEpochFenceReservation(
-  db: CoreDb,
-  input: NanoHostEpochInvalidation
-): void {
-  const intent = parseEpochFenceIntent(input);
-  if (!intent) throw new Error('NanoHost Epoch census is outside its original occurrence.');
-  insertKernelRequest(
-    db,
-    intent,
-    intent.target.runtimeTargetId,
-    {
-      state: 'reserved',
-      intent,
-    },
-    new Date().toISOString()
-  );
-}
-
-export function writeNanoHostEpochFenceReceipt(
-  db: CoreDb,
-  intent: NanoHostEpochInvalidation
-): NanoHostEpochReceipt {
-  const receipt = retainedEpochReceiptSchema.parse(
-    storageReceipt(intent, {
-      disposition: 'applied',
-      result: { fencedHolderReceiptIds: intent.target.holderReceiptIds },
-    })
-  );
-  assertControlProductWriter(db.sqlite);
-  const changed = db.sqlite
-    .prepare(`UPDATE idempotency_requests SET response_json=?
-    WHERE request_key=? AND response_kind='storage-receipt' AND response_json=?`)
-    .run(
-      canonicalIdentifierName(receipt),
-      intent.requestId,
-      canonicalIdentifierName({ state: 'reserved', intent })
-    );
-  if (changed.changes !== 1) throw new Error('NanoHost Epoch fence lost its original reservation.');
-  return receipt;
-}
-
-const retainedPairingReceiptSchema = z
+export const retainedPairingReceiptSchema = z
   .object({
     intent: PairingAuditIntentSchema,
     disposition: z.literal('applied'),
@@ -548,23 +464,6 @@ export function inspectPairingAuditReceipt(
   }
 }
 
-/** Writes the original permanent pairing receipt in the native Audit transaction. */
-export function writePairingAuditReceipt(
-  db: CoreDb,
-  intent: PairingAuditIntent,
-  createdAt: string
-): PairingAuditReceipt {
-  assertControlProductWriter(db.sqlite);
-  const receipt = retainedPairingReceiptSchema.parse(
-    storageReceipt(intent, {
-      disposition: 'applied',
-      result: { eventId: intent.target.eventId },
-    })
-  );
-  insertKernelRequest(db, intent, receipt.result.eventId, receipt, createdAt);
-  return receipt;
-}
-
 const retainedChannelReceiptSchema = z.strictObject({
   intent: ChannelInboundEnvelopeSchema,
   disposition: z.literal('applied'),
@@ -580,7 +479,7 @@ const retainedChannelRequestSchema = z.discriminatedUnion('state', [
     receipt: retainedChannelReceiptSchema,
   }),
 ]);
-type RetainedChannelRequest = z.infer<typeof retainedChannelRequestSchema>;
+export type RetainedChannelRequest = z.infer<typeof retainedChannelRequestSchema>;
 
 export function channelRequestEnvelope(state: RetainedChannelRequest): ChannelInboundEnvelope {
   if (state.state === 'reserved') return state.envelope;
@@ -634,61 +533,11 @@ export function inspectChannelInboundReceipt(
   }
 }
 
-/** Allocates one permanent reservation for the first authenticated occurrence. */
-export function insertChannelInboundReservation(
-  db: CoreDb,
-  envelope: ChannelInboundEnvelope,
-  createdAt: string
-): void {
-  insertKernelRequest(
-    db,
-    envelope,
-    envelope.requestId,
-    {
-      state: 'reserved',
-      envelope,
-    },
-    createdAt
-  );
-}
-
-/** The saved phase and exact original payload guard all later stage transitions. */
-export function replaceChannelInboundStage(
-  db: CoreDb,
-  original: RetainedChannelRequest,
-  next: RetainedChannelRequest
-): void {
-  assertControlProductWriter(db.sqlite);
-  const envelope = channelRequestEnvelope(original);
-  const changed = db.sqlite
-    .prepare(`UPDATE idempotency_requests
-    SET response_json = ?
-    WHERE request_key = ? AND response_kind = 'storage-receipt' AND response_json = ?`)
-    .run(canonicalIdentifierName(next), envelope.requestId, canonicalIdentifierName(original));
-  if (changed.changes !== 1) throw new Error('Channel occurrence lost its original stage.');
-}
-
-/** Commits the outcome at the original permanent key and preserves its bound origin. */
-export function writeChannelInboundSettlement(
-  db: CoreDb,
-  original: Extract<RetainedChannelRequest, { state: 'reserved' | 'origin-bound' }>,
-  outcome: Extract<ChannelInboundReceipt, { disposition: 'applied' }>['result']
-): ChannelInboundReceipt {
-  const envelope = channelRequestEnvelope(original);
-  const receipt = storageReceipt(envelope, { disposition: 'applied', result: outcome });
-  replaceChannelInboundStage(db, original, {
-    state: 'settled',
-    origin: original.state === 'origin-bound' ? original.origin : null,
-    receipt,
-  });
-  return receipt;
-}
-
 const serverWorkReceiptCarriage = z.strictObject({
   intent: ServerWorkKernelIntentSchema,
   receiptDigest: PolicyDigestV1Schema,
 });
-const retainedServerWorkReceiptSchema = z.discriminatedUnion('disposition', [
+export const retainedServerWorkReceiptSchema = z.discriminatedUnion('disposition', [
   serverWorkReceiptCarriage.extend({
     disposition: z.literal('applied'),
     result: z.strictObject({ decisionRef: AuditEventIdSchema }),
@@ -755,60 +604,6 @@ export function inspectServerWorkReceipt<Intent extends ServerWorkIntent>(
   } catch {
     return { state: 'unknown' };
   }
-}
-
-export function writeServerWorkReceipt<Intent extends ServerWorkIntent>(
-  db: CoreDb,
-  receipt: ServerWorkReceipt<Intent>,
-  createdAt: string
-): void {
-  const original = retainedServerWorkReceiptSchema.parse(receipt);
-  insertKernelRequest(
-    db,
-    original.intent,
-    serverWorkDecisionEventId(original.intent.requestId),
-    original,
-    createdAt
-  );
-}
-
-/** One row serializer on an actual scoped connection; command entry points retain authority, transaction and maintenance ownership. */
-export function writeCommandRequestRecordInDb(
-  db: CommandRequestDb,
-  record: CommandRequestRecord
-): void {
-  const scope = parseStoredCommandScope(record.scope);
-  const response = normalizeCommandRequestResponse(record.command, record.response);
-  const previous = db.sqlite
-    .prepare(`${commandRequestSelect(db)} WHERE request_key = ?`)
-    .get(record.key) as CommandRequestRow | undefined;
-  const previousResponseKind: string | undefined = previous?.responseKind;
-  if (previousResponseKind === 'storage-receipt') throw new ControlProductPreconditionError();
-  if (previous && db.scope !== 'app') readRetainedV1(previous, () => undefined);
-  const values = commandRequestValues(record);
-  if (
-    previous?.responseJson &&
-    previous.command === record.command &&
-    previous.inputHash === record.inputHash &&
-    previous.scopeJson === JSON.stringify(scope) &&
-    previous.responseKind === response.kind &&
-    previous.responseId === response.id
-  ) {
-    const retained =
-      db.scope === 'app' ? decodeCommandRequestPayloadV1(previous) : mapCommandRequestRow(previous);
-    if (JSON.stringify(retained.response) === JSON.stringify(response))
-      values.response_json = previous.responseJson;
-    else if (previous.preparationOpen) throw new ControlProductPreconditionError();
-  } else if (previous?.preparationOpen) throw new ControlProductPreconditionError();
-  const columns = Object.keys(values).filter(
-    (column) => db.scope !== 'app' || column !== 'schema_version'
-  ) as (keyof typeof values)[];
-  db.sqlite
-    .prepare(
-      `INSERT OR REPLACE INTO idempotency_requests (${columns.join(', ')})
-       VALUES (${columns.map(() => '?').join(', ')})`
-    )
-    .run(...columns.map((column) => values[column]));
 }
 
 /**
@@ -1252,7 +1047,7 @@ export function mapCommandRequestRow(row: CommandRequestRow): CommandRequestReco
 }
 
 /** Decodes the fixed receipt payload after its SQL row or native App format has been admitted. */
-function decodeCommandRequestPayloadV1(row: CommandRequestRow): CommandRequestRecord {
+export function decodeCommandRequestPayloadV1(row: CommandRequestRow): CommandRequestRecord {
   const scope = parseCommandScope(row.command, JSON.parse(row.scopeJson));
   if (row.expiresAt === null) {
     throw new Error('An ordinary command receipt has no expiry.');
@@ -1314,88 +1109,6 @@ export function commandRequestKey(
  */
 export function commandRequestExpiresAt(createdAt: string): string {
   return new Date(new Date(createdAt).getTime() + COMMAND_REQUEST_RETENTION_MS).toISOString();
-}
-
-/** Prepares one original Workspace receipt for its complete native tuple. */
-export function prepareControlCommandRequestStatement(
-  workspaceId: string,
-  record: CommandRequestRecord
-): Extract<ControlSqlStatement, { mode: 'run' }> {
-  WorkspaceIdSchema.parse(workspaceId);
-  const owner = commandRequestOwner(parseStoredCommandScope(record.scope));
-  if (owner.scope !== 'workspace' || owner.workspaceId !== workspaceId)
-    throw new Error('Native command receipt requires its exact Workspace owner.');
-  const values = commandRequestValues(record);
-  const columns = Object.keys(values);
-  return {
-    mode: 'run',
-    sql: `INSERT INTO idempotency_requests (${columns.join(', ')})
-          VALUES (${columns.map(() => '?').join(', ')})`,
-    parameters: Object.values(values),
-    expectChanges: 1,
-  };
-}
-
-/** The native database owner prunes ordinary expired commands; permanent event joins and other physical owners remain untouched. */
-export function pruneControlAdmissionReceipts(
-  sqlite: Database.Database,
-  owner: ControlProductOwner | { readonly kind: 'user'; readonly userId: string },
-  referenceTime: string
-): void {
-  assertControlProductWriter(sqlite);
-  z.string().datetime().parse(referenceTime);
-  if (owner.kind === 'user') {
-    sqlite
-      .prepare(
-        `DELETE FROM idempotency_requests WHERE schema_version=1 AND command_name!='core-write.receipt' AND expires_at IS NOT NULL AND expires_at<=? AND json_extract(scope_json,'$.userId')=? AND json_extract(scope_json,'$.coreId') IS NULL AND json_extract(scope_json,'$.workspaceId') IS NULL AND json_extract(scope_json,'$.appId') IS NULL`
-      )
-      .run(referenceTime, owner.userId);
-    return;
-  }
-  const scope =
-    owner.kind === 'server'
-      ? "json_extract(scope_json,'$.coreId')='server' AND json_extract(scope_json,'$.workspaceId') IS NULL"
-      : `json_extract(scope_json,'$.workspaceId')=? AND json_extract(scope_json,'$.coreId') IS NULL AND NOT ${OPEN_PREPARATION}`;
-  sqlite
-    .prepare(
-      `DELETE FROM idempotency_requests WHERE schema_version=1 AND command_name!='core-write.receipt' AND expires_at IS NOT NULL AND expires_at<=? AND ${scope} AND json_extract(scope_json,'$.userId') IS NULL AND json_extract(scope_json,'$.appId') IS NULL`
-    )
-    .run(referenceTime, ...(owner.kind === 'workspace' ? [owner.workspaceId] : []));
-}
-
-/** Inserts the deciding native admission receipt after its product tuple has been verified. */
-export function insertNativeAdmissionReceipt(
-  sqlite: Database.Database,
-  receipt: {
-    key: string;
-    command: CommandRequestName;
-    requestId: string;
-    scope: CommandRequestScope;
-    inputHash: string;
-    createdAt: string;
-    expiresAt: string | null;
-  },
-  response: CommandRequestResponse
-): void {
-  assertControlProductWriter(sqlite);
-  sqlite
-    .prepare(
-      'INSERT INTO idempotency_requests (schema_version,request_key,command_name,request_id,scope_json,input_hash,response_kind,response_id,response_json,created_at,expires_at) VALUES (1,?,?,?,?,?,?,?,?,?,?)'
-    )
-    .run(
-      receipt.key,
-      receipt.command,
-      receipt.requestId,
-      JSON.stringify(receipt.scope),
-      receipt.inputHash,
-      response.kind,
-      response.id,
-      response.conversationMetadata === undefined
-        ? null
-        : JSON.stringify(response.conversationMetadata),
-      receipt.createdAt,
-      receipt.expiresAt
-    );
 }
 
 /** Raw row shape stored in `idempotency_requests` for workspace-membership & admission owners. */
@@ -1476,26 +1189,6 @@ export function readWorkspaceDeleteStorageReceipts(
     .all(workspaceId, inputHash) as string[];
 }
 
-/** Builds the SQL statement to verify or delete a restore-inventory receipt in a Core write batch. */
-export function buildSettleRestoreInventoryReceiptStatement(input: {
-  readonly requestKey: string;
-  readonly inputHash: string;
-  readonly requestId: string;
-  readonly keepForRetirement: boolean;
-}) {
-  const predicate = `FROM idempotency_requests WHERE request_key = ? AND input_hash = ?
-    AND json_extract(response_json, '$.requestId') = ?`;
-  const parameters = [input.requestKey, input.inputHash, input.requestId];
-  return input.keepForRetirement
-    ? {
-        mode: 'get' as const,
-        sql: `SELECT 1 ${predicate}`,
-        parameters,
-        expectRow: 'present' as const,
-      }
-    : { mode: 'run' as const, sql: `DELETE ${predicate}`, parameters, expectChanges: 1 };
-}
-
 /** Builds the SQL statement listing non-restoring/non-deleted workspaces that still have a restore inventory receipt. */
 export function buildPendingRestoreInventoryWorkspacesStatement(restoreInventoryCommand: string) {
   return {
@@ -1507,90 +1200,9 @@ export function buildPendingRestoreInventoryWorkspacesStatement(restoreInventory
   };
 }
 
-/** Builds the SQL statement updating a restore-inventory receipt's candidate payload. */
-export function buildUpdateRestoreInventoryCandidateStatement(input: {
-  readonly responseJson: string;
-  readonly requestKey: string;
-  readonly inputHash: string;
-  readonly requestId: string;
-}) {
-  return {
-    mode: 'run' as const,
-    sql: `UPDATE idempotency_requests SET response_json = ?
-      WHERE request_key = ? AND input_hash = ? AND json_extract(response_json, '$.requestId') = ?
-        AND json_extract(response_json, '$.candidate') IS NULL`,
-    parameters: [input.responseJson, input.requestKey, input.inputHash, input.requestId],
-    expectChanges: 1,
-  };
-}
-
-/** Builds the SQL statement inserting a workspace-lifecycle `storage-receipt` row. */
-export function buildInsertWorkspaceStorageReceiptStatement(input: {
-  readonly requestKey: string;
-  readonly command: string;
-  readonly requestId: string;
-  readonly scopeJson: string;
-  readonly inputHash: string;
-  readonly responseId: string;
-  readonly responseJson: string;
-  readonly createdAt: string;
-  readonly expiresAt: string | null;
-}) {
-  return {
-    mode: 'run' as const,
-    sql: `INSERT INTO idempotency_requests
-            (request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, response_json, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, 'storage-receipt', ?, ?, ?, ?)`,
-    parameters: [
-      input.requestKey,
-      input.command,
-      input.requestId,
-      input.scopeJson,
-      input.inputHash,
-      input.responseId,
-      input.responseJson,
-      input.createdAt,
-      input.expiresAt,
-    ],
-    expectChanges: 1,
-  };
-}
-
 /** Drizzle SQL predicate verifying no restore-inventory receipt exists for `requestKey`. */
 export function notExistsIdempotencyReceiptSql(requestKey: string): SQL {
   return sql`NOT EXISTS (SELECT 1 FROM idempotency_requests WHERE request_key = ${requestKey})`;
-}
-
-/** Inserts a `storage-receipt` row directly inside an active native recovery transaction. */
-export function insertWorkspaceStorageReceiptRow(
-  sqlite: Database.Database,
-  input: {
-    readonly requestKey: string;
-    readonly command: string;
-    readonly requestId: string;
-    readonly scopeJson: string;
-    readonly inputHash: string;
-    readonly responseId: string;
-    readonly responseJson: string;
-    readonly createdAt: string;
-    readonly expiresAt: string | null;
-  }
-): void {
-  sqlite
-    .prepare(`INSERT INTO idempotency_requests
-    (request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, response_json, created_at, expires_at)
-    VALUES (?, ?, ?, ?, ?, 'storage-receipt', ?, ?, ?, ?)`)
-    .run(
-      input.requestKey,
-      input.command,
-      input.requestId,
-      input.scopeJson,
-      input.inputHash,
-      input.responseId,
-      input.responseJson,
-      input.createdAt,
-      input.expiresAt
-    );
 }
 
 /** Reads one raw Workspace-owned receipt row by `request_key`. */
@@ -1606,44 +1218,6 @@ export function readRawIdempotencyReceiptRow(
     )
     .get(key) as StoredIdempotencyReceiptRow | undefined;
   return row ?? null;
-}
-
-/** Inserts a raw Workspace-owned receipt row ignoring duplicate `request_key` conflicts. */
-export function insertRawIdempotencyReceiptIgnoreConflict(
-  sqlite: Database.Database,
-  receipt: {
-    readonly key: string;
-    readonly command: string;
-    readonly requestId: string;
-    readonly scopeJson: string;
-    readonly inputHash: string;
-    readonly responseKind: string;
-    readonly responseId: string;
-    readonly responseJson?: string | null | undefined;
-    readonly createdAt: string;
-    readonly expiresAt: string | null;
-  }
-): void {
-  sqlite
-    .prepare(
-      `INSERT INTO idempotency_requests (
-        request_key, command_name, request_id, scope_json, input_hash,
-        response_kind, response_id, response_json, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(request_key) DO NOTHING`
-    )
-    .run(
-      receipt.key,
-      receipt.command,
-      receipt.requestId,
-      receipt.scopeJson,
-      receipt.inputHash,
-      receipt.responseKind,
-      receipt.responseId,
-      receipt.responseJson ?? null,
-      receipt.createdAt,
-      receipt.expiresAt
-    );
 }
 
 /** Iterates unexpired command receipts matching `commands` ordered by `request_key`. */
@@ -1662,44 +1236,6 @@ export function iterateUnexpiredCommandReceipts(
           AND expires_at > ? ORDER BY request_key`
     )
     .iterate(...commands, nowIso) as Iterable<StoredIdempotencyReceiptRow>;
-}
-
-/** Inserts one raw `idempotency_requests` row strictly (throws on conflict). */
-export function insertRawIdempotencyReceiptRow(
-  target: Database.Database,
-  row: StoredIdempotencyReceiptRow
-): void {
-  target
-    .prepare(
-      `INSERT INTO idempotency_requests (
-       request_key, command_name, request_id, scope_json, input_hash,
-       response_kind, response_id, response_json, created_at, expires_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      row.request_key,
-      row.command_name,
-      row.request_id,
-      row.scope_json,
-      row.input_hash,
-      row.response_kind,
-      row.response_id,
-      row.response_json,
-      row.created_at,
-      row.expires_at
-    );
-}
-
-/** Deletes all receipts matching `commands` from `sqlite`. */
-export function deleteCommandReceiptsByNames(
-  sqlite: Database.Database,
-  commands: readonly string[]
-): void {
-  if (commands.length === 0) return;
-  const placeholders = commands.map(() => '?').join(', ');
-  sqlite
-    .prepare(`DELETE FROM idempotency_requests WHERE command_name IN (${placeholders})`)
-    .run(...commands);
 }
 
 /** Metadata-only lookahead bounds the unchanged canonical Pending command-receipt decoder. */
@@ -1814,29 +1350,4 @@ export function readWorkerEnvironmentActivateReceiptArtifactIds(
         WHERE command_name = 'worker_environment.activate' AND request_id = ? AND response_kind = 'artifact'
         AND json_extract(scope_json, '$.actorId') = ?`)
     .all(requestId, actorId) as Array<{ artifactId: string }>;
-}
-
-/** Records the original Workspace deletion receipt alongside the owning Core lifecycle write. */
-export function recordWorkspaceDeletionReceiptInDb(
-  db: CoreDb,
-  input: Extract<ControlWorkspaceDeletionInput, { stage: 'complete' }>
-): string {
-  const createdAt = new Date().toISOString();
-  const scope = {
-    coreId: 'server',
-    actorId: input.actor.userId,
-    targetWorkspaceId: input.workspaceId,
-  };
-  const key = commandRequestKey('workspace.delete', input.request.requestId, scope);
-  recordControlCommandRequestRecordInDb(db, {
-    key,
-    command: 'workspace.delete',
-    requestId: input.request.requestId,
-    scope,
-    inputHash: commandInputHash(input.request),
-    response: { kind: 'workspace_deletion', id: input.request.requestId },
-    createdAt,
-    expiresAt: commandRequestExpiresAt(createdAt),
-  });
-  return key;
 }

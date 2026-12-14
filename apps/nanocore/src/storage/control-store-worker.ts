@@ -197,12 +197,10 @@ import {
 import { applyAutomationScannerInDb } from './automation-scanner-native.js';
 import {
   hasActiveCommandRequestRow,
-  insertKernelRequest,
   inspectChannelInboundReceipt,
   inspectNanoHostEpochFenceReceipt,
   inspectPairingAuditReceipt,
   inspectServerWorkReceipt,
-  recordWorkspaceDeletionReceiptInDb,
 } from './command-request-records.js';
 import { inspectPendingDecision } from './communication-inbound.js';
 import { readChannelInboundProof } from './communication-inbound-native.js';
@@ -499,6 +497,12 @@ import {
 import { HarnessLifecycleRefusal } from './harness-lifecycle-codecs.js';
 import { applyControlHarnessLifecycle } from './harness-lifecycle-native.js';
 import { pendingPlanStagePath, prepareRetainedProductJson } from './immutable-content.js';
+import {
+  applyControlWriteReceiptActionInTx,
+  insertKernelRequest,
+  insertWorkspaceCommandRequestRowInTx,
+  recordWorkspaceDeletionReceiptInDb,
+} from './legacy-receipt-writes.js';
 import {
   applyAppMigrations,
   applyNativeScopeMigrations,
@@ -4011,10 +4015,18 @@ const transactionHandlers: {
     request: SqlRequest<Op>
   ) => ControlWorkerReply;
 } = {
-  'schema-application'(_owner, sqlite, request) {
-    if (!request.preparedSchemaApplication) throw new ControlProductPreconditionError();
+  'schema-application'(owner, sqlite, request) {
+    if (!request.preparedSchemaApplication || owner.scopeDb?.scope !== 'workspace')
+      throw new ControlProductPreconditionError();
     request.preparedSchemaApplication.revalidate();
     apply(sqlite, request.preparedSchemaApplication.statements);
+    if (request.preparedSchemaApplication.receiptRecord) {
+      insertWorkspaceCommandRequestRowInTx(
+        sqlite,
+        owner.scopeDb.workspaceId,
+        request.preparedSchemaApplication.receiptRecord
+      );
+    }
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,
@@ -5698,6 +5710,9 @@ const transactionHandlers: {
       applyWorkspaceRestorePublicationInDb(owner.scopeDb, request.workspaceRestore);
     }
     const results = apply(sqlite, request.statements);
+    if (request.receiptAction) {
+      applyControlWriteReceiptActionInTx(sqlite, owner.scopeDb?.scope, request.receiptAction);
+    }
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,

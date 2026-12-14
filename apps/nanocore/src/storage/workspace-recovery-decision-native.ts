@@ -1,12 +1,10 @@
 import { z } from 'zod';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error-core.js';
-import {
-  commandRequestKey,
-  recordControlCommandRequestRecordInDb,
-} from './command-request-records.js';
+import { commandRequestKey } from './command-request-records.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import type { WorkspaceDb } from './db.js';
+import { recordControlCommandRequestRecordInDb } from './legacy-receipt-writes.js';
 import { listWorkerOutputManifests } from './workspace-handoff-read.js';
 import { resolveWorkspaceReconciliationRecord } from './workspace-reconciliation-decision.js';
 import {

@@ -8,10 +8,8 @@ import {
   releaseWorkerStorageAttachment,
   type WorkerStorageTarget,
 } from '../runtime/worker-storage-binding-records.js';
-import {
-  commitInSingleFileTransaction,
-  readDurableOriginalCommitByKey,
-} from './lifecycle-commit-p03.js';
+import { commitInSingleFileTransaction } from './legacy-receipt-writes.js';
+import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import {
   closeSandboxParticipantInTransaction,
   readSandboxStopMembers,

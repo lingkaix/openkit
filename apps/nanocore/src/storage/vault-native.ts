@@ -31,14 +31,11 @@ import {
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { isServerMcpGrant, isServerMcpReference } from '../vault/server-mcp-authority.js';
 import {
-  insertNanoHostEpochFenceReservation,
   inspectNanoHostEpochFenceReceipt,
   readNanoHostEpochFenceRecord,
   readNanoHostEpochRetirementHistory,
-  recordControlCommandRequestRecordInDb,
   vaultEpochFenceOccurrence,
   vaultEpochMayAuthorizeWriter,
-  writeNanoHostEpochFenceReceipt,
 } from './command-request-records.js';
 import {
   ControlProductPreconditionError,
@@ -51,6 +48,11 @@ import {
 } from './control-store-products.js';
 import { bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
+import {
+  insertNanoHostEpochFenceReservation,
+  recordControlCommandRequestRecordInDb,
+  writeNanoHostEpochFenceReceipt,
+} from './legacy-receipt-writes.js';
 import type { NanoHostCoveredReadinessClose } from './nanohost-epoch-invalidation.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import { NativeThreadLoginSchema } from './native-thread-login.js';

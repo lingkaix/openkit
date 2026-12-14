@@ -29,16 +29,14 @@ import {
   recoverDeletedWorkspaceRegistry,
 } from '../workspace-sharing.js';
 import { accessDenied } from '../workspace-sharing-operations.js';
-import {
-  insertWorkspaceStorageReceiptRow,
-  notExistsIdempotencyReceiptSql,
-} from './command-request-records.js';
+import { notExistsIdempotencyReceiptSql } from './command-request-records.js';
 import { commandInputHash, presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import type { ControlWorkspaceRestorePublication } from './control-store-worker-protocol.js';
 import { type CoreDb, readWorkspaceLifecycle } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
+import { insertWorkspaceStorageReceiptRow } from './legacy-receipt-writes.js';
 import type { WorkspaceBackupManifest } from './workspace-backup-bundle.js';
 import { validateWorkspaceMoveMapping } from './workspace-move-mapping.js';
 import {

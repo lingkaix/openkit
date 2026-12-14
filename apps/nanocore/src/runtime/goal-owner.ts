@@ -49,7 +49,6 @@ import {
   mapCommandRequestRow,
   readCommandRequestRecordsFromSqlite,
   readRawCommandRequestRowByKey,
-  recordControlCommandRequestRecordInDb,
 } from '../storage/command-request-records.js';
 import { prepareControlPendingCommands } from '../storage/control-store-pending.js';
 import {
@@ -72,6 +71,7 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
 import { prepareRetainedProductJson } from '../storage/immutable-content.js';
+import { recordControlCommandRequestRecordInDb } from '../storage/legacy-receipt-writes.js';
 import { readPendingItemAssociations } from '../storage/thread-dashboard-records.js';
 import { agentScopeKey } from '../storage/workspace-agent-native.js';
 import {

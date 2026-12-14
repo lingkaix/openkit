@@ -61,16 +61,14 @@ import {
   type InflightIdempotentCommand,
   runIdempotentCommand,
 } from './runtime/idempotent-command.js';
-import {
-  getCommandRequestRecordFromDb,
-  recordControlCommandRequestRecordInDb,
-} from './storage/command-request-records.js';
+import { getCommandRequestRecordFromDb } from './storage/command-request-records.js';
 import { assertControlProductWriter } from './storage/control-store-products.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
+import { recordControlCommandRequestRecordInDb } from './storage/legacy-receipt-writes.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
 import {
   ControlCoreSharingSchema,

@@ -15,11 +15,7 @@ import {
   pendingRequestItemId,
   readPendingRequest,
 } from '../runtime/pending-requests.js';
-import {
-  commandRequestKey,
-  getCommandRequestRecordFromDb,
-  recordControlCommandRequestRecordInDb,
-} from './command-request-records.js';
+import { commandRequestKey, getCommandRequestRecordFromDb } from './command-request-records.js';
 import { applyControlAdmission } from './control-store-admission.js';
 import { commandInputHash } from './control-store-input.js';
 import {
@@ -45,6 +41,7 @@ import {
   ControlPendingTransitionSchema,
 } from './control-store-publication-codecs.js';
 import type { WorkspaceDb } from './db.js';
+import { recordControlCommandRequestRecordInDb } from './legacy-receipt-writes.js';
 import { prepareWorkspaceQueueInputBatch } from './workspace-queue-inputs.js';
 
 export type { ControlPendingTransition } from './control-store-publication-codecs.js';
