@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path';
+import { types } from 'node:util';
 import {
   ApplyKnowledgeSchemaRequestSchema,
   type ApplyKnowledgeSchemaResponse,
@@ -167,6 +168,29 @@ import {
   type SandboxReleaseRefusalAttachmentSchema,
   type UndeliveredRefusalSuccessorSchema,
 } from './core-journal-codecs.js';
+import type { OriginalSlotMessage } from './core-write-command.js';
+import {
+  DECISION_CELL_BYTES,
+  MAX_DECISION_GENERATION,
+  type MultiStageDecisionPlan,
+} from './core-write-decision-word.js';
+import type {
+  WorkerBarrierEntry,
+  WorkerBarrierKind,
+  WorkerBarrierReply,
+} from './core-write-lifecycle.js';
+import {
+  type CoreWriteWireCommandEnvelope,
+  type CoreWriteWireReplyEnvelope,
+  isCoreWriteWireCommandEnvelope,
+} from './core-write-ports.js';
+import type {
+  LostReplyLiveWorkerObservation,
+  PostCommitKillObservation,
+  WorkerPauseCutpoint,
+  WorkerPauseObservation,
+  WorkerSeamTarget,
+} from './core-write-test-seams.js';
 import type { ControlEvaluationCandidate } from './evaluation-candidate-codecs.js';
 import {
   type ControlExecutionAttemptInput,
@@ -330,7 +354,7 @@ import type {
 
 /** Internal wire version; effect-bearing initialization requires matching peers, not a retained-format migration. */
 // Version 99 is the unsupported peer in the parent admission witness.
-export const CONTROL_WORKER_VERSION = 100;
+export const CONTROL_WORKER_VERSION = 101;
 
 /** Non-retained inputs from the original Main Policy, Review and scope-admission owners. */
 const schemaApplicationActor = ControlCoreSharingActorSchema.transform(
@@ -2706,4 +2730,348 @@ export function isControlWorkerRequest(
   } catch {
     return false;
   }
+}
+
+/** Private v101 worker lifecycle barrier request envelope (W3, D1-W3, A5, W12). */
+export interface CoreWriteWireBarrierMessage {
+  readonly kind: 'core-write-barrier';
+  readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+  readonly hostIncarnation: string;
+  readonly barrier: WorkerBarrierEntry;
+}
+
+/** Private v101 worker lifecycle barrier reply envelope (W3, D1-W3, A5, W12). */
+export interface CoreWriteWireBarrierReplyMessage {
+  readonly kind: 'core-write-barrier-reply';
+  readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+  readonly hostIncarnation: string;
+  readonly reply: WorkerBarrierReply;
+}
+
+/** Private v101 bidirectional original-slot continuation envelope bypassing parked FIFO barriers (W2, A3). */
+export interface CoreWriteOriginalSlotWireMessage {
+  readonly kind: 'core-write-original-slot';
+  readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+  readonly hostIncarnation: string;
+  readonly message: OriginalSlotMessage;
+}
+
+/** Private v101 test-only worker seam control frames (C0 R1/R2); dormant unless explicitly armed. */
+export type CoreWriteTestSeamControlMessage =
+  | {
+      readonly kind: 'core-write-test-seam';
+      readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+      readonly action: 'arm-pause';
+      readonly handleId: string;
+      readonly cutpoint: WorkerPauseCutpoint;
+      readonly target?: WorkerSeamTarget | undefined;
+      /** 4-byte Int32Array SharedArrayBuffer initialized to 0; worker waits via Atomics.wait and Main releases via store(1)+notify. */
+      readonly gateBuffer: SharedArrayBuffer;
+    }
+  | {
+      readonly kind: 'core-write-test-seam';
+      readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+      readonly action: 'disarm-pause';
+      readonly handleId: string;
+    }
+  | {
+      readonly kind: 'core-write-test-seam';
+      readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+      readonly action: 'arm-kill-after-commit';
+      readonly handleId: string;
+      readonly target: WorkerSeamTarget;
+    }
+  | {
+      readonly kind: 'core-write-test-seam';
+      readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+      readonly action: 'disarm-kill-after-commit';
+      readonly handleId: string;
+    }
+  | {
+      readonly kind: 'core-write-test-seam';
+      readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+      readonly action: 'arm-drop-reply';
+      readonly handleId: string;
+      readonly target: WorkerSeamTarget;
+    }
+  | {
+      readonly kind: 'core-write-test-seam';
+      readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+      readonly action: 'disarm-drop-reply';
+      readonly handleId: string;
+    }
+  | {
+      readonly kind: 'core-write-test-seam';
+      readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+      readonly action: 'deliver-late-reply';
+      readonly handleId: string;
+    };
+
+/** Private v101 worker-to-Main test seam observation event frames (C0 R1/R2). */
+export type CoreWriteTestSeamEventMessage =
+  | {
+      readonly kind: 'core-write-test-seam-event';
+      readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+      readonly event: 'pause-reached';
+      readonly handleId: string;
+      readonly observation: WorkerPauseObservation;
+    }
+  | {
+      readonly kind: 'core-write-test-seam-event';
+      readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+      readonly event: 'kill-fired';
+      readonly handleId: string;
+      readonly observation: PostCommitKillObservation;
+    }
+  | {
+      readonly kind: 'core-write-test-seam-event';
+      readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+      readonly event: 'reply-dropped';
+      readonly handleId: string;
+      readonly observation: LostReplyLiveWorkerObservation;
+    };
+
+const VALID_BARRIER_KINDS: ReadonlySet<string> = new Set<WorkerBarrierKind>([
+  'backup-pause',
+  'backup-resume',
+  'capture-cut',
+  'capture-cut-action',
+  'capture-cut-release',
+  'close',
+  'open',
+  'policy-publication',
+  'checkpoint',
+  'reclaim',
+  'seal',
+]);
+
+const VALID_PAUSE_CUTPOINTS: ReadonlySet<string> = new Set<WorkerPauseCutpoint>([
+  'before-dequeue',
+  'after-lock-before-handler',
+  'before-withdraw-decision',
+  'before-deciding-cas',
+  'after-deciding-before-commit',
+  'after-tenant-commit-before-outer-commit',
+  'after-file-replace-before-commit',
+  'after-commit-before-reply',
+]);
+
+function isValidStagePlan(plan: unknown): plan is MultiStageDecisionPlan {
+  if (!isRecord(plan) || !types.isSharedArrayBuffer(plan.buffer) || !Array.isArray(plan.stages)) {
+    return false;
+  }
+  if (
+    plan.stages.length === 0 ||
+    plan.buffer.byteLength < plan.stages.length * DECISION_CELL_BYTES
+  ) {
+    return false;
+  }
+  return plan.stages.every(
+    (entry) =>
+      isRecord(entry) &&
+      typeof entry.stage === 'string' &&
+      isRecord(entry.cell) &&
+      types.isSharedArrayBuffer(entry.cell.buffer) &&
+      entry.cell.buffer === plan.buffer &&
+      typeof entry.cell.index === 'number' &&
+      Number.isSafeInteger(entry.cell.index) &&
+      entry.cell.index >= 0 &&
+      (entry.cell.index + 1) * DECISION_CELL_BYTES <= entry.cell.buffer.byteLength &&
+      typeof entry.cell.generation === 'bigint' &&
+      entry.cell.generation > 0n &&
+      entry.cell.generation <= MAX_DECISION_GENERATION
+  );
+}
+
+/**
+ * Validates a v101 `CoreWriteWireCommandEnvelope` including protocol version, port class,
+ * decision cell / multi-stage plan bounds, and the inner `ControlWorkerCommand` payload (W1, A2, W12).
+ */
+export function isCoreWriteWireCommandRequest(
+  value: unknown,
+  allowNanoHostResult = false
+): value is CoreWriteWireCommandEnvelope {
+  if (!isCoreWriteWireCommandEnvelope(value)) return false;
+  if (value.protocolVersion !== CONTROL_WORKER_VERSION) return false;
+  if (value.portKind !== (allowNanoHostResult ? 'nanohost-result' : 'ordinary')) return false;
+  if ((value.decisionCell.index + 1) * DECISION_CELL_BYTES > value.decisionCell.buffer.byteLength) {
+    return false;
+  }
+  if (value.stagePlan !== null && !isValidStagePlan(value.stagePlan)) return false;
+  const innerAsLegacy = {
+    ...value.command,
+    version: CONTROL_WORKER_VERSION,
+    id: value.id,
+  };
+  return isControlWorkerRequest(innerAsLegacy, allowNanoHostResult);
+}
+
+/** Validates a v101 `CoreWriteWireBarrierMessage` from Main (W3, A5, W12). */
+export function isCoreWriteWireBarrierMessage(
+  value: unknown
+): value is CoreWriteWireBarrierMessage {
+  if (!isRecord(value)) return false;
+  if (
+    value.kind !== 'core-write-barrier' ||
+    value.protocolVersion !== CONTROL_WORKER_VERSION ||
+    typeof value.hostIncarnation !== 'string' ||
+    value.hostIncarnation.length === 0 ||
+    !isRecord(value.barrier)
+  ) {
+    return false;
+  }
+  const barrier = value.barrier;
+  if (
+    barrier.commandClass !== 'lifecycle-barrier' ||
+    typeof barrier.barrierKind !== 'string' ||
+    !VALID_BARRIER_KINDS.has(barrier.barrierKind) ||
+    typeof barrier.barrierId !== 'string' ||
+    barrier.barrierId.length === 0 ||
+    typeof barrier.databaseKey !== 'string' ||
+    barrier.databaseKey.length === 0 ||
+    typeof barrier.openingGeneration !== 'number' ||
+    !Number.isSafeInteger(barrier.openingGeneration) ||
+    barrier.openingGeneration < 0 ||
+    !isRecord(barrier.crossPortOrder) ||
+    typeof barrier.crossPortOrder.barrierEpoch !== 'number' ||
+    !Number.isSafeInteger(barrier.crossPortOrder.barrierEpoch) ||
+    barrier.crossPortOrder.barrierEpoch < 0 ||
+    !isRecord(barrier.deadline) ||
+    typeof barrier.deadline.deadlineMs !== 'number' ||
+    !Number.isFinite(barrier.deadline.deadlineMs) ||
+    typeof barrier.deadline.originBudgetMs !== 'number' ||
+    !Number.isFinite(barrier.deadline.originBudgetMs) ||
+    barrier.deadline.originBudgetMs < 0 ||
+    !isRecord(barrier.decisionCell) ||
+    !types.isSharedArrayBuffer(barrier.decisionCell.buffer) ||
+    typeof barrier.decisionCell.index !== 'number' ||
+    !Number.isSafeInteger(barrier.decisionCell.index) ||
+    barrier.decisionCell.index < 0 ||
+    (barrier.decisionCell.index + 1) * DECISION_CELL_BYTES >
+      barrier.decisionCell.buffer.byteLength ||
+    typeof barrier.decisionCell.generation !== 'bigint' ||
+    barrier.decisionCell.generation <= 0n ||
+    barrier.decisionCell.generation > MAX_DECISION_GENERATION
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Validates a v101 `CoreWriteOriginalSlotWireMessage` (forecast / decision / return) (W2, A3). */
+export function isCoreWriteOriginalSlotWireMessage(
+  value: unknown
+): value is CoreWriteOriginalSlotWireMessage {
+  if (!isRecord(value)) return false;
+  if (
+    value.kind !== 'core-write-original-slot' ||
+    value.protocolVersion !== CONTROL_WORKER_VERSION ||
+    typeof value.hostIncarnation !== 'string' ||
+    value.hostIncarnation.length === 0 ||
+    !isRecord(value.message)
+  ) {
+    return false;
+  }
+  const msg = value.message;
+  if (
+    typeof msg.id !== 'number' ||
+    !Number.isSafeInteger(msg.id) ||
+    msg.id < 0 ||
+    typeof msg.database !== 'string' ||
+    msg.database.length === 0
+  ) {
+    return false;
+  }
+  if (msg.slotKind === 'forecast') {
+    return Array.isArray(msg.files);
+  }
+  if (msg.slotKind === 'forecast-decision') {
+    return (
+      msg.decision === 'admitted' ||
+      msg.decision === 'no-space' ||
+      msg.decision === 'unavailable' ||
+      msg.decision === 'precondition'
+    );
+  }
+  if (msg.slotKind === 'return') {
+    return (
+      typeof msg.returnedBytes === 'number' &&
+      Number.isFinite(msg.returnedBytes) &&
+      msg.returnedBytes >= 0 &&
+      typeof msg.stage === 'string' &&
+      msg.stage.length > 0
+    );
+  }
+  return false;
+}
+
+/** Validates a v101 test-seam control frame (C0 R1/R2). */
+export function isCoreWriteTestSeamControlMessage(
+  value: unknown
+): value is CoreWriteTestSeamControlMessage {
+  if (!isRecord(value)) return false;
+  if (
+    value.kind !== 'core-write-test-seam' ||
+    value.protocolVersion !== CONTROL_WORKER_VERSION ||
+    typeof value.handleId !== 'string' ||
+    value.handleId.length === 0
+  ) {
+    return false;
+  }
+  switch (value.action) {
+    case 'arm-pause':
+      return (
+        typeof value.cutpoint === 'string' &&
+        VALID_PAUSE_CUTPOINTS.has(value.cutpoint) &&
+        types.isSharedArrayBuffer(value.gateBuffer) &&
+        value.gateBuffer.byteLength >= Int32Array.BYTES_PER_ELEMENT
+      );
+    case 'disarm-pause':
+    case 'disarm-kill-after-commit':
+    case 'disarm-drop-reply':
+    case 'deliver-late-reply':
+      return true;
+    case 'arm-kill-after-commit':
+    case 'arm-drop-reply':
+      return isRecord(value.target);
+    default:
+      return false;
+  }
+}
+
+/** Validates a v101 `CoreWriteWireReplyEnvelope` sent from worker back to Main (A2). */
+export function isCoreWriteWireReplyEnvelope(value: unknown): value is CoreWriteWireReplyEnvelope {
+  if (!isRecord(value)) return false;
+  return (
+    value.kind === 'core-write-reply' &&
+    value.protocolVersion === CONTROL_WORKER_VERSION &&
+    typeof value.hostIncarnation === 'string' &&
+    value.hostIncarnation.length > 0 &&
+    typeof value.id === 'number' &&
+    Number.isSafeInteger(value.id) &&
+    value.id >= 0 &&
+    typeof value.operation === 'string' &&
+    value.operation.length > 0 &&
+    isRecord(value.originalKey) &&
+    isRecord(value.ack) &&
+    isControlWorkerReply(value.reply)
+  );
+}
+
+/** Validates a v101 `CoreWriteWireBarrierReplyMessage` sent from worker back to Main (A5). */
+export function isCoreWriteWireBarrierReplyMessage(
+  value: unknown
+): value is CoreWriteWireBarrierReplyMessage {
+  if (!isRecord(value)) return false;
+  return (
+    value.kind === 'core-write-barrier-reply' &&
+    value.protocolVersion === CONTROL_WORKER_VERSION &&
+    typeof value.hostIncarnation === 'string' &&
+    value.hostIncarnation.length > 0 &&
+    isRecord(value.reply) &&
+    typeof value.reply.ok === 'boolean' &&
+    typeof value.reply.barrierId === 'string' &&
+    typeof value.reply.barrierKind === 'string' &&
+    VALID_BARRIER_KINDS.has(value.reply.barrierKind)
+  );
 }
