@@ -58,7 +58,6 @@ const ownerExports = new Map([
       'WorkspaceRecoveryFreezeOrigin',
       'assertExistingAppReadReady',
       'nativeUserDatabasePath',
-      'readWorkspaceLifecycleAtRoot',
     ],
   ],
   [
@@ -136,7 +135,7 @@ const writeOwners = new Map([
   ['nanohost_transport_tokens', ['auth/nanohost-transport-native.ts']],
   ['nanohost_runtime_targets', ['runtime/nanohost-runtime-target-records.ts']],
 ]);
-// SUP-W1-RULEB-SCOPE-1214 (17:59Z). Direct driver/opener edges for W1.
+// SUP-W1-RULEB-SCOPE-1214 rev3. Direct driver/opener edges for W1.
 // The broader read and backup graph is owned by validate-main-sync-apis.
 const sqlModules = new Set([...sqlOwners.values(), ...writeOwners.values()].flat());
 const w1Owners = new Set([
@@ -156,7 +155,7 @@ const legacyOpeners = new Set([
   'storage/workspace-backup.ts',
   'storage/workspace-recovery-journal.ts',
 ]);
-const authority = new Set([...sqlOwners.keys(), 'control_execution_steps']);
+const isAuthority = (table) => sqlOwners.has(table) || table.startsWith('host_desired_');
 const driver = /^(?:better-sqlite3(?:\/.*)?|node:sqlite|sqlite3)$/;
 const production = (path) =>
   !/(?:^|\/)(?:test-support|__tests__|__fixtures__|node_modules)(?:\/|$)|\.(?:test|spec|test-support|fixture|d)\.[cm]?[jt]sx?$/.test(
@@ -258,12 +257,14 @@ function sqlText(node) {
     return (sqlText(node.left) ?? ' ? ') + (sqlText(node.right) ?? ' ? ');
   }
 }
-function checkSql(path, node, report, read) {
-  // Drizzle can build the SELECT without a literal SQL statement.
+function checkSql(path, node, report, access) {
+  // Drizzle can build a query without a literal SQL statement.
   if (
     ts.isCallExpression(node) &&
     ts.isPropertyAccessExpression(node.expression) &&
-    /^(?:from|(?:left|inner|right|full|cross)Join)$/.test(node.expression.name.text)
+    /^(?:from|(?:left|inner|right|full|cross)Join|update|insert|delete)$/.test(
+      node.expression.name.text
+    )
   ) {
     const arg = node.arguments[0];
     const name =
@@ -275,7 +276,8 @@ function checkSql(path, node, report, read) {
           : undefined);
     if (name) {
       const table = name.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
-      if (authority.has(table) || table.startsWith('host_desired_')) read(node, table);
+      if (isAuthority(table))
+        access(node, table, /^(?:update|insert|delete)$/.test(node.expression.name.text));
     }
   }
 
@@ -301,11 +303,11 @@ function checkSql(path, node, report, read) {
   )
     return;
   const words = new Set(text.toLowerCase().match(/[a-z_]\w*/g));
-  if (words.has('select') || words.has('join')) {
-    for (const table of words) {
-      if (authority.has(table) || table.startsWith('host_desired_')) read(node, table);
-    }
-  }
+  const writes =
+    /\b(?:insert\s+(?:or\s+\w+\s+)?into|replace\s+into|update\s+|delete\s+from|alter\s+table|drop\s+table|create\s+table)\b/i.test(
+      text
+    );
+  for (const table of words) if (isAuthority(table)) access(node, table, writes);
   for (const [table, allowed] of sqlOwners) {
     if (words.has(table) && !allowed.includes(path)) report('d', node, table);
   }
@@ -405,7 +407,7 @@ function check(input, mainModules = []) {
   const edges = new Map();
   const imports = [];
   const openerEdges = [];
-  const reads = [];
+  const accesses = [];
   const wireAccess = [];
   const reexports = [];
   const add = (rule, path, line, detail) => findings.push({ rule, path, line, detail });
@@ -494,7 +496,9 @@ function check(input, mainModules = []) {
         if (member === 'postMessage')
           wireAccess.push([path, line(source, node), 'accesses postMessage outside the entry']);
       }
-      checkSql(path, node, report, (at, table) => reads.push([path, line(source, at), table]));
+      checkSql(path, node, report, (at, table, writes) =>
+        accesses.push([path, line(source, at), table, writes])
+      );
     });
   }
   const fromMain = reachable(edges, [main, ...mainModules]);
@@ -509,25 +513,28 @@ function check(input, mainModules = []) {
   for (const { path, line, spec } of imports) {
     if (w1Owners.has(path)) add('b', path, line, `b1 imports driver ${spec}`);
   }
-  // One finding per SQL module, even when many Main modules import it.
-  // Mixed control_execution_steps readers belong to main-sync-io-1213.
-  // Main-only readers of those steps are covered by b3 below.
-  const mixed = new Set([...sqlOwners.values()].flat());
-  for (const [path, , table] of reads)
-    if (fromWorker.has(path) && table !== 'control_execution_steps') mixed.add(path);
-  for (const path of mixed) {
-    if (!fromMain.has(path)) continue;
+  // b2 counts modules. Pure worker modules may own SQL. The two sealed
+  // owners must never become runtime dependencies of Main.
+  const blocked = new Map();
+  for (const path of [receipt, desired]) {
+    if (files.has(path) && !workerOnly(path)) blocked.set(path, 1);
+  }
+  for (const [path, position, table, writes] of accesses) {
+    if (workerOnly(path)) continue;
+    if (writes || w1Owners.has(path) || (fromMain.has(path) && fromWorker.has(path))) {
+      if (!blocked.has(path)) blocked.set(path, position);
+    } else if (fromMain.has(path)) {
+      add('b', path, position, `b3 Main reads ${table}`);
+    }
+  }
+  for (const [path, position] of blocked) {
     const callers = [...fromMain].filter((parent) => edges.get(parent)?.includes(path));
     add(
       'b',
       path,
-      1,
-      `b2 ${fromWorker.has(path) ? 'mixed' : 'Main'} SQL owner, imported by ${callers.join(', ') || 'server entry'}`
+      position,
+      `b2 ${fromWorker.has(path) ? 'mixed' : 'non-worker'} SQL owner, imported by ${callers.join(', ') || 'no Main importer'}`
     );
-  }
-  for (const [path, position, table] of reads) {
-    if (fromMain.has(path) && !fromWorker.has(path))
-      add('b', path, position, `b3 Main reads ${table}`);
   }
   decisionCalls(files, edges, reexports, add);
   return findings;
@@ -639,14 +646,26 @@ function examples() {
     [
       'b',
       main,
-      "coreDb.sqlite.prepare('SELECT * FROM control_execution_steps');",
+      "coreDb.sqlite.prepare('SELECT * FROM host_desired_future');",
       "coreDb.sqlite.prepare('SELECT * FROM ordinary');",
     ],
     [
       'b',
       main,
-      'orm.select().from(schema.controlExecutionSteps);',
+      'orm.select().from(schema.hostDesiredObjects);',
       'orm.select().from(schema.ordinary);',
+    ],
+    [
+      'b',
+      main,
+      'orm.update(schema.hostDesiredObjects).set({});',
+      'orm.update(schema.ordinary).set({});',
+    ],
+    [
+      'b',
+      main,
+      "db.exec('DELETE FROM host_desired_future');",
+      "db.prepare('SELECT * FROM control_execution_steps');",
     ],
     ['b', client, "import {open} from './db.js';", "import type {open} from './db.js';"],
     ['b', main, "import './runtime/mixed.js';", "import './runtime/step-reader.js';"],
@@ -675,11 +694,16 @@ function examples() {
     ['c', main, 'worker["postMessage"](message);', 'worker.on("message", f);'],
     [
       'd',
-      main,
+      worker,
       "db.exec('UPDATE host_native_handoff_outbox SET state = 1');",
       "db.exec('UPDATE ordinary SET state = 1');",
     ],
-    ['d', main, "db.exec('DELETE FROM host_desired_objects');", "db.exec('DELETE FROM ordinary');"],
+    [
+      'd',
+      worker,
+      "db.exec('DELETE FROM host_desired_objects');",
+      "db.exec('DELETE FROM ordinary');",
+    ],
     [
       'd',
       worker,
@@ -688,7 +712,7 @@ function examples() {
     ],
     [
       'd',
-      main,
+      worker,
       'sql\x60UPDATE idempotency_requests SET value = \x24{v}\x60',
       'sql\x60UPDATE ordinary SET value = \x24{v}\x60',
     ],
