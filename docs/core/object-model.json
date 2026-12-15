@@ -3753,26 +3753,26 @@
       "store": {
         "kind": "Host receipt files",
         "evidence": {
-          "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 116,
-          "lineEnd": 116
+          "path": "apps/nanohost/src/exec_core/receipt_store.rs",
+          "lineStart": 1407,
+          "lineEnd": 1409
         }
       },
       "identity": {
         "key": "requestId under pinned enrolled Host store instance",
         "evidence": {
-          "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 247,
-          "lineEnd": 247
+          "path": "apps/nanohost/src/exec_core/receipt_store.rs",
+          "lineStart": 1075,
+          "lineEnd": 1082
         },
         "mintedBy": [
           {
             "module": "M8",
             "operation": "admit exact canonical Create",
             "citation": {
-              "path": "apps/nanohost/src/receipt_store.rs",
-              "lineStart": 247,
-              "lineEnd": 247
+              "path": "apps/nanohost/src/exec_core/receipt_store.rs",
+              "lineStart": 1056,
+              "lineEnd": 1089
             }
           }
         ]
@@ -3786,17 +3786,17 @@
               "module": "M8",
               "operation": "settle before reply",
               "citation": {
-                "path": "apps/nanohost/src/receipt_store.rs",
-                "lineStart": 297,
-                "lineEnd": 297
+                "path": "apps/nanohost/src/exec_core/receipt_store.rs",
+                "lineStart": 3130,
+                "lineEnd": 3163
               }
             }
           ],
           "citations": [
             {
-              "path": "apps/nanohost/src/receipt_store.rs",
-              "lineStart": 116,
-              "lineEnd": 116
+              "path": "apps/nanohost/src/exec_core/receipt_store.rs",
+              "lineStart": 1407,
+              "lineEnd": 1409
             }
           ]
         }
@@ -3804,36 +3804,36 @@
       "stateMachine": {
         "states": ["admitted", "settled", "retired"],
         "evidence": {
-          "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 116,
-          "lineEnd": 116
+          "path": "apps/nanohost/src/exec_core/receipt_store.rs",
+          "lineStart": 1407,
+          "lineEnd": 1409
         },
         "transitions": [
           {
             "from": null,
             "to": "admitted",
             "evidence": {
-              "path": "apps/nanohost/src/receipt_store.rs",
-              "lineStart": 247,
-              "lineEnd": 247
+              "path": "apps/nanohost/src/exec_core/receipt_store.rs",
+              "lineStart": 2948,
+              "lineEnd": 2948
             }
           },
           {
             "from": "admitted",
             "to": "settled",
             "evidence": {
-              "path": "apps/nanohost/src/receipt_store.rs",
-              "lineStart": 297,
-              "lineEnd": 297
+              "path": "apps/nanohost/src/exec_core/receipt_store.rs",
+              "lineStart": 3130,
+              "lineEnd": 3163
             }
           },
           {
             "from": "settled",
             "to": "retired",
             "evidence": {
-              "path": "apps/nanohost/src/receipt_store.rs",
-              "lineStart": 374,
-              "lineEnd": 374
+              "path": "apps/nanohost/src/exec_core/receipt_store.rs",
+              "lineStart": 1151,
+              "lineEnd": 1162
             }
           }
         ]
