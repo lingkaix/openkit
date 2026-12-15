@@ -1894,8 +1894,6 @@ export function createNanoHostObjectExchange(
       return translateRefusal(error);
     });
 
-    let finalRevision = syncResult.revision;
-    let finalObjects = syncResult.objects;
     const recordById = new Map<string, StoredNanoHostDesiredObject>();
     for (const record of syncResult.records) {
       recordById.set(record.objectId, structuredClone(record));
@@ -1941,25 +1939,8 @@ export function createNanoHostObjectExchange(
       const completed = JSON.parse(rawValue) as {
         readonly revision: number;
         readonly record: StoredNanoHostDesiredObject;
-        readonly objects?: readonly HostDesiredObject[];
       };
       notifyWaiters(completed.record.targetId, completed.record);
-      if (completed.objects) {
-        // DB20 / DB20b / DB20c / UB13: A Sync reply must always serve one coherent committed
-        // (revision, objects) snapshot. Only adopt the post-pump snapshot when it introduces no
-        // uncontacted late-admitted sibling; otherwise keep the apply-sync snapshot intact so
-        // revision and objects never mix across snapshots and the next Sync serves the new revision.
-        const emittedIds = new Set(finalObjects.map((entry) => entry.id));
-        const hasOmittedSibling = completed.objects.some(
-          (entry) => entry.id !== completed.record.objectId && !emittedIds.has(entry.id)
-        );
-        if (!hasOmittedSibling) {
-          finalRevision = completed.revision;
-          finalObjects = [...completed.objects];
-        }
-      } else {
-        finalRevision = completed.revision;
-      }
       recordById.set(completed.record.objectId, completed.record);
       notifiedRecordsById.set(completed.record.objectId, completed.record);
     };
@@ -2059,15 +2040,16 @@ export function createNanoHostObjectExchange(
     }
     notifyAcceptedSyncReady(readiness);
 
-    // S1: Build desired set strictly from the committed `apply-sync` / `complete-handoff` result.
+    // SUP-W1-SYNC-REPLY-RULING-1215: The Sync reply is verbatim the snapshot committed and
+    // returned by `apply-sync`. Follow-up outbox settlement never alters reply revision or objects.
     const desired: HostDesiredSet = HostDesiredSetSchema.parse({
       schemaVersion: 1,
       session: {
         physicalEpoch: readiness.physicalEpoch,
         connectionGeneration: readiness.connectionGeneration,
       },
-      revision: finalRevision,
-      objects: finalObjects,
+      revision: syncResult.revision,
+      objects: syncResult.objects,
     });
     const encodedBytes = Buffer.byteLength(canonicalJsonText(desired), 'utf8');
     if (encodedBytes > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
