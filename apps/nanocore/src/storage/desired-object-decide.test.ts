@@ -391,6 +391,24 @@ const table = kinds.flatMap((kind) => [
   })),
 ]);
 
+// B-1: neither a physical epoch nor caller-supplied origin identifies a Ready
+// connection. Keep omitted and explicit null separate at the decision boundary.
+it.each([
+  { label: 'epoch only', stored: { authoritativeEpoch: epoch }, origin: {} },
+  { label: 'origin only', stored: {}, origin: { originEpochId: epoch } },
+  { label: 'explicit null origin', stored: {}, origin: { originEpochId: null } },
+  { label: 'omitted origin', stored: {}, origin: {} },
+])('[B-1] missing both Ready facts refuses Run: $label', ({ stored, origin }) => {
+  const state = { ...initial('image'), authoritativeReady: null, ...stored };
+  const event = {
+    ...admit('image', null),
+    initialWant: 'run' as const,
+    initialSettlementMeta: null,
+    ...origin,
+  };
+  refused(state, event);
+});
+
 describe('desired object state × event', () => {
   it.each(table)('$name', ({ state }) => {
     const { kind, existing } = state;
@@ -798,6 +816,73 @@ function modelStatus(
       return { ...object, phase, proof: { kind: 'never_started' } };
   }
 }
+
+// Internal architecture witness. The transaction is a write capability, never
+// another source of desired state. Check the real definition AND the driver:
+// a decoy compliant overload or a wrapper assembling a parallel patch is not enough.
+it('[B-1] apply consumes only the decision returned by decide', async () => {
+  const ts = await import('typescript6');
+  const file = 'nanohost-desired-objects-native.ts';
+  const source = ts.createSourceFile(
+    file,
+    readFileSync(new URL('./nanohost-desired-objects-native.ts', import.meta.url), 'utf8'),
+    ts.ScriptTarget.Latest,
+    true
+  );
+  const name = 'applyDesiredObjectDecisionInTx';
+  // Top-level, so no captured per-command values or callbacks.
+  const definitions = source.statements
+    .filter(ts.isFunctionDeclaration)
+    .filter((fn) => fn.name?.text === name && fn.body);
+  expect(definitions).toHaveLength(1);
+  const apply = definitions[0]!;
+  const parameters = apply.parameters.map((p) => p.name.getText());
+  const sink = parameters[0] === 'orm' ? ['orm'] : [];
+  expect.soft(parameters).toEqual([...sink, 'decision']);
+  // No implicit arguments, captured receiver, or second read through the writer.
+  function checkInputs(node: import('typescript6').Node) {
+    if (
+      node.kind === ts.SyntaxKind.ThisKeyword ||
+      (ts.isIdentifier(node) && node.text === 'arguments')
+    ) {
+      throw new Error(`Implicit apply input: ${node.getText()}`);
+    }
+    if (ts.isIdentifier(node) && node.text === 'orm') {
+      const use = node.parent;
+      if (ts.isPropertyAccessExpression(use)) {
+        expect(['insert', 'update', 'delete']).toContain(use.name.text);
+      } else {
+        expect(ts.isCallExpression(use) && use.expression.getText()).toBe(
+          'upsertNativeHandoffOutboxInTx'
+        );
+      }
+    }
+    ts.forEachChild(node, checkInputs);
+  }
+  checkInputs(apply.body!);
+  const calls: import('typescript6').CallExpression[] = [];
+  function visit(node: import('typescript6').Node) {
+    if (ts.isCallExpression(node) && node.expression.getText() === name) calls.push(node);
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  expect(calls).toHaveLength(1);
+  const call = calls[0]!;
+  expect.soft(call.arguments.map((arg) => arg.getText())).toEqual([...sink, 'decision']);
+  const block = ts.findAncestor(call, ts.isBlock);
+  expect(block).toBeDefined();
+  const bindings = block!.statements
+    .filter(ts.isVariableStatement)
+    .flatMap((s) => s.declarationList.declarations)
+    .filter((d) => d.name.getText() === 'decision');
+  expect(bindings).toHaveLength(1);
+  const binding = bindings[0]!;
+  expect(binding.parent.flags & ts.NodeFlags.Const).not.toBe(0);
+  const value = binding.initializer;
+  expect(value && ts.isCallExpression(value) && value.expression.getText()).toBe(
+    'decideDesiredObjectTransition'
+  );
+});
 
 it('T02/T05, T08–T10, T13–T21 keep physical release separate from a locked result', () => {
   const contract: Contract = JSON.parse(

@@ -4,6 +4,7 @@ import './w1-b-store.fixture.js';
 // SUP-W1-TESTS-B-1215 B-4 / R10. Exercise both public producers, not the receiver's parser.
 import { createHash, randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
 import { publishCoreJournal } from '../runtime/core-journal-owner.js';
 import {
@@ -16,8 +17,10 @@ import {
 import { writeOpenCoreIdleDeleteIntent } from '../test-support/open-core-idle-delete.js';
 import { physicalEpoch, targetId } from './core-write-witness-host.fixture.js';
 import { journal, observe } from './core-write-witness-journal.fixture.js';
+import { serverStoragePath } from './db.js';
 import { substituteFact } from './w1-b-facts.fixture.js';
 import {
+  atReceiptLookup,
   coreTables,
   countWrites,
   removeCounters,
@@ -168,6 +171,47 @@ const cases = ['exchange', 'journal'].flatMap((path) =>
     'valid build',
   ].map((fault) => ({ path, fault }))
 );
+
+it('[B-1] refuse Run when stored Ready diverges from pinned Ready before decide', async () => {
+  const f = await open();
+  const connectionId = f.authority.connectionId!(f.peer.physical)!;
+  const { send, options } = journal(f, connectionId).admission(objectId);
+  const pinned = options.expectedTenure;
+  const otherStore = 'b'.repeat(64);
+  expect(pinned.receiptStoreId).not.toBe(otherStore);
+  const db = f.core.sqlite;
+  const before = snapshot(db);
+  const hits = countWrites(db, writes);
+  const result = await atReceiptLookup(send, () => {
+    // Change one stored coordinate only, after live tenure succeeded. Keep
+    // connection, target, generation and physical epoch exactly as pinned.
+    expect(f.target()).toMatchObject({
+      ready: true,
+      receiptStoreId: pinned.receiptStoreId,
+      connectionGeneration: pinned.connectionGeneration,
+      physicalEpoch: pinned.physicalEpoch,
+    });
+    const native = new Database(serverStoragePath(f.core.dataRoot, 'nanohost'), {
+      fileMustExist: true,
+    });
+    try {
+      expect(
+        native
+          .prepare(
+            'UPDATE nanohost_runtime_targets SET receipt_store_id=? WHERE target_id=? AND receipt_store_id=?'
+          )
+          .run(otherStore, targetId, pinned.receiptStoreId).changes
+      ).toBe(1);
+    } finally {
+      native.close();
+    }
+    expect(f.target()?.receiptStoreId).toBe(otherStore);
+  }).finally(() => removeCounters(db, writes));
+  expect.soft(result.ok).toBe(false);
+  expect.soft(hits()).toBe(0);
+  expect.soft(f.object(objectId)).toBeNull();
+  expect(snapshot(db)).toStrictEqual(before);
+});
 
 it.each(cases)('[B-4] $path: $fault', async ({ path, fault }) => {
   const f = await open();
