@@ -3469,7 +3469,6 @@ export function reconcileNativeHandoffOutboxInTx(
 ): {
   readonly revision: number;
   readonly record: StoredNanoHostDesiredObject;
-  readonly objects: readonly HostDesiredObject[];
 } | null {
   assertControlProductWriter(sqlite);
   if (!sqlite.inTransaction) {
@@ -3679,13 +3678,11 @@ export function reconcileNativeHandoffOutboxInTx(
     settledAt: existing.settledAt ?? completedAt,
     updatedAt: completedAt,
   });
-  // K10 (UB13): Standalone outbox reconciliation is not a Host Sync emission and never
-  // marks other objects on the same target as contacted.
+  // K10 (UB13) / SUP-W1-SYNC-REPLY-RULING-1215: Standalone outbox reconciliation is not a Host
+  // Sync emission, never marks other objects as contacted, and returns only `{ revision, record }`.
   const updated = readNanoHostDesiredObject(sqlite, input.targetId, input.objectId)!;
-  const projected = readNanoHostDesiredSet(sqlite, input.targetId);
   return {
-    revision: projected.revision,
+    revision: nextRevision,
     record: updated,
-    objects: [...projected.objects],
   };
 }
