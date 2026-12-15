@@ -1414,7 +1414,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       current = await readReleasedResidentAsync(
         this.coreDb,
         scope,
-        this.backend.readThreadHandleLaunch?.(scope)?.launchId,
+        (await this.backend.readThreadHandleLaunch?.(scope))?.launchId,
         true
       );
     } catch (error) {
@@ -1537,7 +1537,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const verified = await readReleasedResidentAsync(
         this.coreDb,
         scope,
-        this.backend.readThreadHandleLaunch?.(scope)?.launchId,
+        (await this.backend.readThreadHandleLaunch?.(scope))?.launchId,
         true
       );
       if (!verified || verified.runId !== current.runId || verified.id !== current.id)
@@ -1673,7 +1673,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const refreshed = await readReleasedResidentAsync(
         this.coreDb,
         scope,
-        this.backend.readThreadHandleLaunch?.(scope)?.launchId,
+        (await this.backend.readThreadHandleLaunch?.(scope))?.launchId,
         true
       );
       if (!refreshed || refreshed.runId !== current.runId || refreshed.id !== current.id) {
@@ -1935,7 +1935,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     const current = await readReleasedResidentAsync(
       this.coreDb,
       scope,
-      this.backend.readThreadHandleLaunch?.(scope)?.launchId,
+      (await this.backend.readThreadHandleLaunch?.(scope))?.launchId,
       true
     );
     await verifyPreparedSessionPlan(current);
@@ -2278,7 +2278,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         'The original preparation has no acknowledged predecessor Login departure.',
         409
       );
-    if (this.backend.readThreadHandleLaunch?.(scope))
+    if (await this.backend.readThreadHandleLaunch?.(scope))
       throw new TurnStartValidationError(
         'recovery_required',
         'The predecessor handle was not removed.',
@@ -3756,7 +3756,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       existingResident = await readReleasedResidentAsync(
         this.coreDb,
         residentScope,
-        this.backend.readThreadHandleLaunch?.(residentScope)?.launchId
+        (await this.backend.readThreadHandleLaunch?.(residentScope))?.launchId
       );
       if (
         existingResident &&

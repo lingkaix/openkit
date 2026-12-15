@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { Database } from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -142,9 +143,9 @@ export async function readReleasedResidentAsync(
 ) {
   if (!launchId) return null;
   if (!core) throw new Error('Missing resident Worker owner.');
-  const row = await requireNanoHostSnapshot(core, 'nanohost.resident-worker', [
-    { workspaceId: scope.workspaceId, threadId: scope.threadId },
-  ]);
+  const subject = { workspaceId: scope.workspaceId, threadId: scope.threadId };
+  const read = () => requireNanoHostSnapshot(core, 'nanohost.resident-worker', [subject]);
+  const row = await read();
   if (
     !row ||
     row.id !== launchId ||
@@ -163,6 +164,8 @@ export async function readReleasedResidentAsync(
   )?.snapshot;
   if (!pkg || pkg.scope.threadId !== scope.threadId || pkg.scope.turnId !== row.turnId)
     throw new Error('Invalid resident Worker package.');
+  if (!isDeepStrictEqual(row, await read()))
+    throw new Error('Resident Worker changed during package verification.');
   return { ...row, sessionCompatibilityKey: sessionCompatibilityKeyFromPackage(pkg) };
 }
 
