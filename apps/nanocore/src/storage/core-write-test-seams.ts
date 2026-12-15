@@ -147,6 +147,27 @@ export interface CoreWriteTestSeams {
   observeAck(listener: (ack: CommandFinalAck) => void): () => void;
 
   /**
+   * Resolves when that killed worker incarnation has exited.
+   * Same contract as `CoreWriteC1Reconciler.awaitWorkerExit`.
+   * Owner lane: **C1** (`core-write-c1-reconciler.ts`).
+   */
+  awaitWorkerExit(hostIncarnation: string): Promise<void>;
+
+  /**
+   * True while that host is isolated or reattach has failed. Tests poll until false.
+   * Same contract as `CoreWriteC1Reconciler.isHostIsolated`.
+   * Owner lane: **C1** (`core-write-c1-reconciler.ts`).
+   */
+  isHostIsolated(hostIndex: 0 | 1 | 2 | 3 | 4): boolean;
+
+  /**
+   * Fires for each off-Main core snapshot read, including `core.attempt-workspace-id`.
+   * The disposer unsubscribes.
+   * Owner lane: **C1** (`core-write-c1-reconciler.ts`).
+   */
+  observeCoreSnapshot(listener: (read: { readonly queryName: string }) => void): () => void;
+
+  /**
    * Arms a one-shot worker process/thread kill strictly after SQLite COMMIT and before sending the ACK reply (X6).
    * Owner lane: **C2** (`control-store-worker.ts`).
    */
@@ -190,6 +211,9 @@ export const CORE_WRITE_TEST_SEAM_OWNERS = Object.freeze({
   bindCoreWriteTestSeams: 'C1',
   pauseWorkerAt: 'C2',
   observeAck: 'C1',
+  awaitWorkerExit: 'C1',
+  isHostIsolated: 'C1',
+  observeCoreSnapshot: 'C1',
   armKillAfterCommitBeforeReply: 'C2',
   holdSqliteLock: 'C1',
   seedNextCommandId: 'C1',
@@ -225,6 +249,9 @@ export function createInertCoreWriteTestSeams(): CoreWriteTestSeams {
   return Object.freeze({
     pauseWorkerAt: () => notBound('pauseWorkerAt'),
     observeAck: () => notBound('observeAck'),
+    awaitWorkerExit: async () => notBound('awaitWorkerExit'),
+    isHostIsolated: () => notBound('isHostIsolated'),
+    observeCoreSnapshot: () => notBound('observeCoreSnapshot'),
     armKillAfterCommitBeforeReply: () => notBound('armKillAfterCommitBeforeReply'),
     holdSqliteLock: async () => notBound('holdSqliteLock'),
     seedNextCommandId: () => notBound('seedNextCommandId'),

@@ -651,7 +651,7 @@ describe('core-write C0 shared interfaces (R1 + R2 + R3 A1-A17)', () => {
     expect(desiredSetCheck.targetId).toBe('t1');
   });
 
-  it('C0 R1 + R2 notes: supports all 8 cutpoints and per-binding disposer tokens', () => {
+  it('C0 R1 + R2 notes: supports all 8 cutpoints and per-binding disposer tokens', async () => {
     const inert = getCoreWriteTestSeams();
     const cutpoints: readonly WorkerPauseCutpoint[] = [
       'before-dequeue',
@@ -668,6 +668,14 @@ describe('core-write C0 shared interfaces (R1 + R2 + R3 A1-A17)', () => {
       CoreWriteTestSeamNotBoundError
     );
     expect(CORE_WRITE_TEST_SEAM_OWNERS.armDropReplyKeepWorkerAlive).toBe('C2');
+    expect(CORE_WRITE_TEST_SEAM_OWNERS.awaitWorkerExit).toBe('C1');
+    expect(CORE_WRITE_TEST_SEAM_OWNERS.isHostIsolated).toBe('C1');
+    expect(CORE_WRITE_TEST_SEAM_OWNERS.observeCoreSnapshot).toBe('C1');
+    await expect(inert.awaitWorkerExit('host-incarnation')).rejects.toBeInstanceOf(
+      CoreWriteTestSeamNotBoundError
+    );
+    expect(() => inert.isHostIsolated(0)).toThrow(CoreWriteTestSeamNotBoundError);
+    expect(() => inert.observeCoreSnapshot(() => {})).toThrow(CoreWriteTestSeamNotBoundError);
 
     const custom: CoreWriteTestSeams = {
       ...inert,
