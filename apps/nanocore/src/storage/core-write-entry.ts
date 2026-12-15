@@ -1517,6 +1517,23 @@ export function createCoreWriteEntry<
     }
   };
 
+  // Check the runtime call too: JavaScript callers do not carry the port's query union.
+  const snapshotOwner = (name: CoreWriteReadQueryName) => {
+    if (typeof name !== 'string') return null;
+    if (
+      name === 'nanohost.desired-object' ||
+      name === 'nanohost.desired-set' ||
+      name === 'nanohost.object-blob'
+    )
+      return 'core';
+    if (name.startsWith('core.')) return 'core';
+    if (name.startsWith('workspace.')) return 'workspace';
+    if (name.startsWith('nanohost.')) return 'nanohost';
+    if (name.startsWith('communication.')) return 'communication';
+    if (name.startsWith('server-work.')) return 'server-work';
+    return null;
+  };
+
   const executeBoundedSnapshotRead = async <QueryName extends CoreWriteReadQueryName>(
     request: BoundedSnapshotReadRequest<QueryName>,
     signal?: AbortSignal
@@ -1549,6 +1566,14 @@ export function createCoreWriteEntry<
         reason: 'Owning host requires recovery.',
       };
     }
+    if (
+      snapshotOwner(request.queryName) !==
+      (opening.command.serverOwner?.owner ?? opening.command.initialize)
+    )
+      return {
+        state: 'failed-verification',
+        reason: 'Snapshot query does not belong to this opening.',
+      };
     const readerGeneration = ++nextReaderGeneration as ReaderGeneration;
     opening.readerGeneration = readerGeneration;
     opening.activeReaders += 1;
@@ -4241,6 +4266,7 @@ export function createCoreWriteEntry<
           deadline: AbsoluteMonotonicDeadline,
           signal?: AbortSignal
         ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>> => {
+          params = freezeEntry(params);
           const current = deps.openings.get(coreDatabase);
           if (current !== boundCore || current.identity !== coreIdentity) {
             return { state: 'unavailable', kind: 'opening-mismatch', reason: 'Core file changed.' };
@@ -4265,12 +4291,17 @@ export function createCoreWriteEntry<
         ) => {
           params = freezeEntry(params);
           const liveSnapshotOpening = resolveLiveNanoHostOpening();
+          if (!liveSnapshotOpening)
+            return Promise.resolve({
+              state: 'unavailable' as const,
+              kind: 'opening-mismatch' as const,
+              reason: 'Native file changed.',
+            });
           return reader.readSnapshot(
             {
               commandClass: 'read',
               databaseKey: nanoHostOpening.databaseKey,
-              expectedOpeningGeneration: (liveSnapshotOpening?.opening.openingGeneration ??
-                nanoHostOpening.openingGeneration) as OpeningGeneration,
+              expectedOpeningGeneration: liveSnapshotOpening.opening.openingGeneration,
               queryName,
               params,
               deadline,
@@ -4763,6 +4794,8 @@ export function createCoreWriteEntry<
     ) {
       params = freezeEntry(params);
       const deadline = deadlineFromTimeoutMs(5_000);
+      if (snapshotOwner(queryName) !== 'workspace')
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
       const { database, opening } = await workspaceReadOpening(dataRoot, workspaceId, { deadline });
       return reader.readSnapshot({
         commandClass: 'read',
@@ -4810,9 +4843,11 @@ export function createCoreWriteEntry<
       };
     },
     readCoreSnapshotAtRoot: async (dataRoot, queryName, params, timeoutMs = 10_000) => {
+      params = freezeEntry(params);
+      if (snapshotOwner(queryName) !== 'core')
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
       const corePath = coreDbPath(dataRoot);
       const coreKey = `core:${corePath}`;
-      params = freezeEntry(params);
       const deadline = deadlineFromTimeoutMs(timeoutMs);
       while (hasConflictingBackupTicket([coreKey]))
         await waitForDatabaseHoldReleased(coreKey, { deadline });
