@@ -946,7 +946,12 @@ export async function prepareNanoHostOwner(
 export async function settlePreparedNanoHostImage(
   coreDb: CoreDb | undefined,
   storage: NanoHostAppStorage,
-  { settlement, target, acquisitionDecisionDigest }: Parameters<SettleNanoHostPreparedImage>[0]
+  {
+    settlement,
+    target,
+    acquisitionDecisionDigest,
+    originalExecution,
+  }: Parameters<SettleNanoHostPreparedImage>[0]
 ): Promise<void> {
   if (!coreDb || storage.state !== 'ready' || storage.value.dataRoot !== resolve(coreDb.dataRoot))
     throw new WorkerImageSettlementDeferred();
@@ -961,6 +966,7 @@ export async function settlePreparedNanoHostImage(
       settlement,
       target,
       ...(acquisitionDecisionDigest === undefined ? {} : { acquisitionDecisionDigest }),
+      ...(originalExecution === undefined ? {} : { originalExecution }),
     });
   } catch (error) {
     if (error instanceof WorkerImageSettlementConflict) throw error;

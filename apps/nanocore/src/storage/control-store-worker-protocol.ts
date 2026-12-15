@@ -722,6 +722,18 @@ const nanoHostPreparedImageResult = z.strictObject({
     .string()
     .regex(/^sha256:[0-9a-f]{64}$/)
     .optional(),
+  originalExecution: z
+    .strictObject({
+      execution: z.strictObject({
+        owner: z.discriminatedUnion('kind', [
+          z.strictObject({ kind: z.literal('server') }),
+          z.strictObject({ kind: z.literal('workspace'), workspaceId: z.string().min(1) }),
+        ]),
+        executionId: z.string().min(1),
+      }),
+      stepId: z.string().min(1),
+    })
+    .optional(),
 });
 
 const nanoHostHarnessTurnInput = ControlHarnessLifecycleInputSchema.refine(
