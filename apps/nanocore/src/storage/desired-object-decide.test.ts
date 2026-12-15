@@ -349,6 +349,7 @@ function withdraw(objectId: string, explicit: DesiredBoundObligation | null = nu
     kind: 'withdraw',
     objectId,
     advanceRequestId: 'withdraw-1',
+    pinnedReady: null,
     explicitObligation: explicit,
     sandboxWithdrawPatch: null,
     observedAt,
@@ -570,6 +571,23 @@ describe('withdrawal', () => {
     });
     const out = decide(target(existing), withdraw(imageId));
     expect(out.disposition).toBe('no-change');
+    expect(out.objectOps).toEqual([]);
+  });
+
+  it('a withdrawal whose pin no longer matches the current authority is refused', () => {
+    const existing = row({
+      objectId: imageId,
+      kind: 'image',
+      meta: imageMeta(),
+      contactLevel: 1,
+      obligations: [duty('image-acquire', imageId)],
+    });
+    const out = decide(target(existing), {
+      ...withdraw(imageId),
+      pinnedReady: { ...ready, connectionGeneration: 3 },
+    });
+    expect(out.disposition).toBe('refused');
+    expect(out.refusalError?.code).toBe('connection_mismatch');
     expect(out.objectOps).toEqual([]);
   });
 
