@@ -11,6 +11,13 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
 import { publishCoreJournal } from '../runtime/core-journal-owner.js';
+import {
+  acquire,
+  imageDigest,
+  objectId,
+  openImageSession,
+  success,
+} from '../test-support/core-write-witness-image.fixture.js';
 import { controlStoreFor } from './control-store.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import {
@@ -39,13 +46,6 @@ import {
   receiptStoreId,
   targetId,
 } from './core-write-witness-host.fixture.js';
-import {
-  acquire,
-  imageDigest,
-  objectId,
-  openImageSession,
-  success,
-} from './core-write-witness-image.fixture.js';
 import {
   arm,
   journal,

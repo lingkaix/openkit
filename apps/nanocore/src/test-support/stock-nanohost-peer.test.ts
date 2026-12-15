@@ -12,7 +12,7 @@ import {
   imageDigest,
   objectId,
   openImageSession,
-} from '../storage/core-write-witness-image.fixture.js';
+} from './core-write-witness-image.fixture.js';
 import { nanoHostObjectExchangeFromEffects } from './nanohost-object-adapter.js';
 import { createModeledNanoHostObjectExchange } from './stock-nanohost-peer.js';
 

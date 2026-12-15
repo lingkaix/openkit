@@ -25,15 +25,6 @@ import {
   receiptStoreId,
   targetId,
 } from '../storage/core-write-witness-host.fixture.js';
-import {
-  acquire,
-  build,
-  imageDigest,
-  objectId,
-  openImageSession as open,
-  openRejectedSyncSession,
-  success,
-} from '../storage/core-write-witness-image.fixture.js';
 import { arm, journal, observe, within } from '../storage/core-write-witness-journal.fixture.js';
 import { transport } from '../storage/core-write-witness-transport.fixture.js';
 import { openCoreDb, openWorkspaceReadDb } from '../storage/db.js';
@@ -44,6 +35,15 @@ import {
   testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
+import {
+  acquire,
+  build,
+  imageDigest,
+  objectId,
+  openImageSession as open,
+  openRejectedSyncSession,
+  success,
+} from '../test-support/core-write-witness-image.fixture.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';

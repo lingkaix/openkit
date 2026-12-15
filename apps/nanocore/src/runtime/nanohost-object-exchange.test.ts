@@ -10,12 +10,6 @@ import {
 } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
-import {
-  acquire,
-  openImageSession,
-  objectId as preparedId,
-  success,
-} from '../storage/core-write-witness-image.fixture.js';
 import { observeHostLeaseRenewals } from '../storage/core-write-witness-transport.fixture.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
@@ -29,6 +23,12 @@ import {
 } from '../storage/nanohost-desired-objects-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  acquire,
+  openImageSession,
+  objectId as preparedId,
+  success,
+} from '../test-support/core-write-witness-image.fixture.js';
 import { writeOpenCoreIdleDeleteIntent } from '../test-support/open-core-idle-delete.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import { publishCoreJournal } from './core-journal-owner.js';

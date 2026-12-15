@@ -118,7 +118,7 @@ import {
   objectId,
   openImageSession as open,
   success,
-} from '../storage/core-write-witness-image.fixture.js';
+} from '../test-support/core-write-witness-image.fixture.js';
 
 const sandbox = 'sbxi_01950000-0000-7000-8000-000000000303';
 function makeSandboxSpec(incarnationId: string, deleteRequestId: string): HostSandboxObjectSpec {
@@ -712,6 +712,23 @@ it('unchanged heartbeat Sync adds no Core write, receipt or FULL transaction', a
       .all();
   const prior = receipts();
   await f.sync(2, 0);
+  expect(counters()).toEqual(before);
+  expect(receipts()).toEqual(prior);
+
+  // T25 changes only the worker's latest observation, even when the next Sync clears it.
+  const untracked = {
+    id: 'c25'.padEnd(64, '0'),
+    kind: 'sandbox',
+    phase: 'running',
+    attempt: 1,
+    facts: {},
+  };
+  await f.sync(3, 0, untracked);
+  expect((await f.exchange.readHostCensus(targetId))?.untrackedObjects).toEqual([untracked]);
+  expect(counters()).toEqual(before);
+  expect(receipts()).toEqual(prior);
+  await f.sync(4, 0);
+  expect((await f.exchange.readHostCensus(targetId))?.untrackedObjects).toEqual([]);
   expect(counters()).toEqual(before);
   expect(receipts()).toEqual(prior);
   await verifyGrowthControl(f);
