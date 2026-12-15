@@ -16,6 +16,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, MessagePort, parentPort, workerData } from 'node:worker_threads';
 import { PROTOCOL_VERSION, RequestIdSchema, writeRetainedV1 } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   changeVerifiedFileMode,
   copyFileForCut,
@@ -1237,26 +1238,16 @@ function domainRefusal(
     operation === 'core-journal' &&
     error instanceof CoreWriteReceiptConflictError &&
     request?.operation === 'core-journal' &&
-    request.input.kind === 'host-desired-objects'
-  ) {
-    const mutationKind = request.input.mutation.kind;
-    if (mutationKind === 'apply-sync')
-      return {
-        operation: 'core-journal',
-        code: 'core_journal_refused',
-        message: error.message,
-        status: 409,
-        reasonCode: 'nanohost_object_sync_rejected',
-      };
-    if (mutationKind === 'upsert' || mutationKind === 'admit-sandbox-allocation')
-      return {
-        operation: 'core-journal',
-        code: 'core_journal_refused',
-        message: error.message,
-        status: 409,
-        reasonCode: 'nanohost_object_spec_conflict',
-      };
-  }
+    request.input.kind === 'host-desired-objects' &&
+    request.input.mutation.kind === 'apply-sync'
+  )
+    return {
+      operation: 'core-journal',
+      code: 'core_journal_refused',
+      message: error.message,
+      status: 409,
+      reasonCode: 'nanohost_object_sync_rejected',
+    };
   if (
     operation === 'worker-image' &&
     error instanceof TypeError &&
@@ -6481,6 +6472,30 @@ function flush(owner: OwnedDatabase): void {
             v101.inputDigest
           );
           if (existingReceipt.status === 'input-conflict') {
+            if (
+              request.operation === 'core-journal' &&
+              request.input.kind === 'host-desired-objects'
+            ) {
+              const mutation = request.input.mutation;
+              if (mutation.kind === 'upsert' || mutation.kind === 'admit-sandbox-allocation') {
+                const objectId =
+                  mutation.kind === 'upsert' ? mutation.object.id : mutation.spec.incarnationId;
+                const incomingKind = mutation.kind === 'upsert' ? mutation.object.kind : 'sandbox';
+                const incomingSpec =
+                  mutation.kind === 'upsert' ? mutation.object.spec : mutation.spec;
+                const stored = readNanoHostDesiredObject(sqlite, mutation.targetId, objectId);
+                if (
+                  stored &&
+                  (stored.kind !== incomingKind ||
+                    stored.specDigest !== sha256CanonicalJson(incomingSpec))
+                ) {
+                  throw new NanoHostDesiredObjectsRefusal(
+                    'nanohost_object_spec_conflict',
+                    `Desired object ${objectId} has an immutable spec and cannot be rewritten.`
+                  );
+                }
+              }
+            }
             throw new CoreWriteReceiptConflictError(
               v101.originalKey,
               v101.inputDigest,
