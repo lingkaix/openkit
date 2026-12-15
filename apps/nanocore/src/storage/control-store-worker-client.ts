@@ -865,8 +865,8 @@ interface CommunicationOwnerDependencies {
   ) => PairingAuthorityObservation;
   readonly createCommunicationDiscord: typeof import('./communication-discord.js').createCommunicationDiscord;
   readonly relayNextPairingAudit: typeof import('./communication-pairing-relay.js').relayNextPairingAudit;
-  readonly CommunicationWriterCommandSchema: typeof import('./communication-writer.js').CommunicationWriterCommandSchema;
-  readonly CommunicationWriterReplySchema: typeof import('./communication-writer.js').CommunicationWriterReplySchema;
+  readonly parseCommand: typeof import('./communication-writer.js').CommunicationWriterCommandSchema.parse;
+  readonly safeParseReply: typeof import('./communication-writer.js').CommunicationWriterReplySchema.safeParse;
 }
 
 export interface CommunicationOwnerBinding {
@@ -2388,6 +2388,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     progressPublication?: ControlItemAppend
   ): Promise<T> {
     opening = freezeEntry(opening);
+    turns = freezeEntry(turns);
+    progressPublication = freezeEntry(progressPublication);
     input = this.#entry.copyTurnPublicationInput(input);
     this.#assertAccepting();
     const physical = opening.physicalScope ?? opening.productOwner;
@@ -2413,7 +2415,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     const workspaceLease =
       owner && workspaceId && release ? { owner, workspaceId, release } : undefined;
     try {
-      const target = freezeEntry(opening);
+      const target = opening;
       const database = target.database;
       this.#assertScopeProducerAdmission(database);
       const context = this.#operationContext.getStore();
@@ -5446,8 +5448,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         observeAuthority,
         createCommunicationDiscord,
         relayNextPairingAudit,
-        CommunicationWriterCommandSchema,
-        CommunicationWriterReplySchema,
+        parseCommand,
+        safeParseReply,
       } = dependencies;
       const root = await realpath(coreDb.dataRoot);
       const opened = await this.openServerOwner(root, communicationOwner);
@@ -5506,7 +5508,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         )
           return communicationHeld;
         try {
-          const json = JSON.stringify(CommunicationWriterCommandSchema.parse(mutation));
+          const json = JSON.stringify(parseCommand(mutation));
           const reply = await this.#entry.execute(
             {
               operation: 'communication-owner',
@@ -5519,9 +5521,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             { materialParts: [json] }
           );
           const decoded =
-            reply.operation === 'communication-owner'
-              ? CommunicationWriterReplySchema.safeParse(reply.result)
-              : null;
+            reply.operation === 'communication-owner' ? safeParseReply(reply.result) : null;
           if (!decoded?.success || decoded.data.stage !== mutation.stage)
             throw new ControlStoreWorkerError('invalid-request', 'unknown');
           return {
@@ -5551,7 +5551,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const settleReceipt = (
         stage: 'settle-origin' | 'settle-handled' | 'settle-pairing-audit',
         input: unknown
-      ) => write(CommunicationWriterCommandSchema.parse({ stage, input }), noValue);
+      ) => write(parseCommand({ stage, input }), noValue);
       const writer: CommunicationDiscordWrites = {
         stageEnvelope: (rawEnvelope, externalAccountId) => {
           const envelope = freezeEntry(rawEnvelope);

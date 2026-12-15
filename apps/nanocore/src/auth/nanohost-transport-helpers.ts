@@ -1,4 +1,3 @@
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type {
   CoreWriteClassifiedOutcome,
   RouteOutcomeProjection as CoreWriteRouteProjection,
@@ -8,7 +7,6 @@ import type {
   TargetPublicationToken,
 } from '../storage/core-write-ports.js';
 import { deadlineFromTimeoutMs, formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
-import type { CoreDb } from '../storage/db.js';
 
 import type {
   AdmittedNanoHostTransportStorage,
@@ -16,15 +14,13 @@ import type {
 } from '../storage/nanohost-transport-owner.js';
 import type { NanoHostTransportTokenRecord } from './nanohost-transport-token-store.js';
 
-export type NanoHostFencingStorage = CoreDb | AdmittedNanoHostTransportStorage;
-
 const FENCING_READ_TIMEOUT_MS = 10_000;
 
 export async function readFencingTarget(
-  storage: NanoHostFencingStorage,
+  storage: AdmittedNanoHostTransportStorage,
   identityId: string
 ): Promise<{ readonly connectionGeneration: number; readonly targetId: string } | undefined> {
-  if ('owner' in storage && storage.v2) {
+  if (storage.v2) {
     const observed = await storage.v2.readNanoHostSnapshot(
       'nanohost.fencing-target',
       [identityId],
@@ -34,23 +30,16 @@ export async function readFencingTarget(
     if (observed.state !== 'value') throw new Error('NanoHost transport storage is unavailable.');
     return observed.value ?? undefined;
   }
-  const result =
-    'owner' in storage
-      ? await storage.owner.readSnapshot('nanohost.fencing-target', [identityId])
-      : await getControlStoreWorkerClient().readNanoHostSnapshot(
-          storage.dataRoot,
-          'nanohost.fencing-target',
-          [identityId]
-        );
+  const result = await storage.owner.readSnapshot('nanohost.fencing-target', [identityId]);
   if (result.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
   return result.value ?? undefined;
 }
 
 export async function readFencingToken(
-  storage: NanoHostFencingStorage,
+  storage: AdmittedNanoHostTransportStorage,
   tokenId: string
 ): Promise<NanoHostTransportTokenRecord | null> {
-  if ('owner' in storage && storage.v2) {
+  if (storage.v2) {
     const observed = await storage.v2.readNanoHostSnapshot(
       'nanohost.transport-token',
       { mode: 'by-id', tokenId },
@@ -60,14 +49,10 @@ export async function readFencingToken(
     if (observed.state !== 'value') throw new Error('NanoHost transport storage is unavailable.');
     return observed.value;
   }
-  const result =
-    'owner' in storage
-      ? await storage.owner.readSnapshot('nanohost.transport-token', { mode: 'by-id', tokenId })
-      : await getControlStoreWorkerClient().readNanoHostSnapshot(
-          storage.dataRoot,
-          'nanohost.transport-token',
-          { mode: 'by-id', tokenId }
-        );
+  const result = await storage.owner.readSnapshot('nanohost.transport-token', {
+    mode: 'by-id',
+    tokenId,
+  });
   if (result.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
   return result.value;
 }
