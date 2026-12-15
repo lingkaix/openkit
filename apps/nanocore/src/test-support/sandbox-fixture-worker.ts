@@ -595,3 +595,5 @@ parentPort!.on('message', ({ path, kind, input, done, port }: Request) => {
     Atomics.notify(done, 0);
   }
 });
+
+parentPort!.postMessage('ready');

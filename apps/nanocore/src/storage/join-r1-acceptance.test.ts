@@ -61,6 +61,7 @@ import {
   createNativeCommandTurn,
   createNativeTaskAdmissionFixture,
 } from '../test-support/native-task-admission.js';
+import { prepareSandboxFixtureWorker, sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
@@ -70,9 +71,11 @@ import {
 import { openCoreDb, openWorkspaceDb, openWorkspaceReadDb } from './db.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
-import { readParticipantRunReservation, readSandboxTurnSession } from './sandbox-turn-admission.js';
+import {
+  readParticipantRunReservation,
+  readSandboxTurnSession,
+} from './sandbox-turn-admission-reads.js';
 import { readOriginalTurnRun } from './turn-launch-records.js';
-import { recordSandboxTurnSessionReport } from './work-lifecycle-native.js';
 import { readThreadResumeProof } from './work-turn-admission-read.js';
 
 // T1 must compare one frozen session decision. Only the peer, the timing of delivery
@@ -679,9 +682,11 @@ it('A3: a normal late report after T1 proceeds, but losing currentRun between re
 async function measureJoin(samples: number[]) {
   const f = await fixture();
   const { r: first, h } = await f.first();
+  await prepareSandboxFixtureWorker();
   const proof = readAdmittedTestNanoHost(f.coreDb, (db) =>
     readSandboxTurnSession(db, h.reservation, digest)
   )!;
+  expect(proof).toBeDefined();
   f.changeImage();
   const next = await f.publish('slow-aep');
   const db = openWorkspaceDb(f.root, workspaceId);
@@ -747,30 +752,25 @@ async function measureJoin(samples: number[]) {
     start = performance.now();
     const load = (async () => {
       while (end === Infinity) {
-        await owner.vault(
-          f.coreDb,
-          'reference-create',
-          {
-            referenceId: testEntityId('vault', `join-load-${vault}`),
-            ownerScope: 'workspace',
-            workspaceId,
-            displayName: 'JOIN control-loop load',
-            secretKind: 'github-token',
-            backendKind: 'encrypted-file',
-            backendLocator: `synthetic-join-${vault}`,
-          },
-          async () => {
-            recordSandboxTurnSessionReport(db.sqlite, {
-              reservation: h.reservation,
-              participantId: proof.participantId,
-              sessionRef: `sha256:${digest}`,
-              nativeReceipt: proof.receiptDigest,
-              timestamp: new Date().toISOString(),
-            });
-            reports++;
-            await new Promise<void>((resolve) => setTimeout(resolve, 45));
-          }
-        );
+        // Replay the original Workspace-only report before submitting each Vault write.
+        sandboxFixture(db.sqlite.name)('reportSession', {
+          reservation: h.reservation,
+          participantId: proof.participantId,
+          sessionRef: `sha256:${digest}`,
+          nativeReceipt: proof.receiptDigest,
+          timestamp: new Date().toISOString(),
+        });
+        reports++;
+        await new Promise<void>((resolve) => setTimeout(resolve, 45));
+        await owner.vault(f.coreDb, 'reference-create', {
+          referenceId: testEntityId('vault', `join-load-${vault}`),
+          ownerScope: 'workspace',
+          workspaceId,
+          displayName: 'JOIN control-loop load',
+          secretKind: 'github-token',
+          backendKind: 'encrypted-file',
+          backendLocator: `synthetic-join-${vault}`,
+        });
         vault++;
       }
     })();

@@ -44,6 +44,7 @@ import {
   createNativeCommandTurn,
   createNativeTaskAdmissionFixture,
 } from '../test-support/native-task-admission.js';
+import { prepareSandboxFixtureWorker, sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
@@ -53,9 +54,11 @@ import {
 import { openCoreDb, openWorkspaceDb, openWorkspaceReadDb } from './db.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
-import { readParticipantRunReservation, readSandboxTurnSession } from './sandbox-turn-admission.js';
+import {
+  readParticipantRunReservation,
+  readSandboxTurnSession,
+} from './sandbox-turn-admission-reads.js';
 import { readOriginalTurnRun } from './turn-launch-records.js';
-import { recordSandboxTurnSessionReport } from './work-lifecycle-native.js';
 import { readThreadResumeProof } from './work-turn-admission-read.js';
 
 // T1 must compare one frozen session decision. Only the peer, the timing of delivery
@@ -797,9 +800,11 @@ it('P4: after a release refusal the scheduler must not prepare the predecessor l
 it('P6: control-loop p99 during queued JOIN, slow AEP and Vault and concurrent reports is at most 20 ms', async () => {
   const f = await fixture();
   const { r: first, h } = await f.first();
+  await prepareSandboxFixtureWorker();
   const proof = readAdmittedTestNanoHost(f.coreDb, (db) =>
     readSandboxTurnSession(db, h.reservation, digest)
   )!;
+  expect(proof).toBeDefined();
   f.changeImage();
   const next = await f.publish('measured');
   const db = openWorkspaceDb(f.root, workspaceId);
@@ -844,31 +849,25 @@ it('P6: control-loop p99 during queued JOIN, slow AEP and Vault and concurrent r
     const load = (async () => {
       while (running) {
         const referenceId = testEntityId('vault', `join-load-${vault}`);
-        await owner.vault(
-          f.coreDb,
-          'reference-create',
-          {
-            referenceId,
-            ownerScope: 'workspace',
-            workspaceId,
-            displayName: 'JOIN control-loop load',
-            secretKind: 'github-token',
-            backendKind: 'encrypted-file',
-            backendLocator: `synthetic-join-${vault}`,
-          },
-          async () => {
-            // Delay the Vault submission, not its result. Replay the real Native receipt.
-            recordSandboxTurnSessionReport(db.sqlite, {
-              reservation: h.reservation,
-              participantId: proof.participantId,
-              sessionRef: `sha256:${digest}`,
-              nativeReceipt: proof.receiptDigest,
-              timestamp: new Date().toISOString(),
-            });
-            reports++;
-            await new Promise<void>((resolve) => setTimeout(resolve, 45));
-          }
-        );
+        // Replay the original Workspace-only report before submitting each Vault write.
+        sandboxFixture(db.sqlite.name)('reportSession', {
+          reservation: h.reservation,
+          participantId: proof.participantId,
+          sessionRef: `sha256:${digest}`,
+          nativeReceipt: proof.receiptDigest,
+          timestamp: new Date().toISOString(),
+        });
+        reports++;
+        await new Promise<void>((resolve) => setTimeout(resolve, 45));
+        await owner.vault(f.coreDb, 'reference-create', {
+          referenceId,
+          ownerScope: 'workspace',
+          workspaceId,
+          displayName: 'JOIN control-loop load',
+          secretKind: 'github-token',
+          backendKind: 'encrypted-file',
+          backendLocator: `synthetic-join-${vault}`,
+        });
         vault++;
       }
     })();
