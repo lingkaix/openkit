@@ -26,6 +26,8 @@ import {
   type AttentionDelivery,
   AttentionNotifications,
   enqueueAttentionInDb,
+  getAttentionForRecipientInDb,
+  pageAttentionForRecipientInDb,
 } from './notifications/attention.js';
 import { createOperationInvocation } from './operation-composition.js';
 import { projectApprovalEffect } from './runtime/pending-request-disclosure.js';
@@ -44,10 +46,15 @@ import { createCommunicationDiscord } from './storage/communication-discord.js';
 import { inspectPendingDecision, requireChannelStorage } from './storage/communication-inbound.js';
 import { readChannelInboundProof } from './storage/communication-inbound-native.js';
 import {
+  readCommunicationBinding,
+  readCommunicationBindingForAccount,
+} from './storage/communication-pairing-native.js';
+import {
   communicationKernelFixture,
   openCommunicationFixture,
 } from './storage/communication-worker.test-support.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
+import type { CommunicationSnapshotRead } from './storage/core-write-reads.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from './storage/db.js';
 import { ensureLayout } from './storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
@@ -384,7 +391,7 @@ async function fixture(
     new AttentionNotifications(communicationDb).listForActor(actor.userId, {}, () => true);
   const revoke = () =>
     withProducer(async () => {
-      const binding = requireChannelStorage(services.credentials.readBinding(actor.userId));
+      const binding = requireChannelStorage(await services.credentials.readBinding(actor.userId));
       if (!binding) throw new Error('Expected the original binding.');
       return requireChannelStorage(
         await services.credentials.unbind({
@@ -721,8 +728,36 @@ describe('Discord to native Pending Request seam', () => {
       const unexpected = async (): Promise<never> => {
         throw new Error('Unexpected Discord writer call.');
       };
+      const unavailable = {
+        state: 'unavailable' as const,
+        owner: 'communication' as const,
+        reason: 'recovery-required' as const,
+      };
+      const readSnapshot = (async (name: string, params: readonly unknown[]) => {
+        switch (name) {
+          case 'communication.binding':
+            return ready(readCommunicationBinding(sqlite, String(params[0])));
+          case 'communication.account':
+            return ready(readCommunicationBindingForAccount(sqlite, String(params[0])));
+          case 'communication.delivery':
+            return ready(
+              getAttentionForRecipientInDb(sqlite, String(params[0]), String(params[1]), () => true)
+            );
+          case 'communication.recipient-page':
+            return ready(
+              pageAttentionForRecipientInDb(
+                sqlite,
+                String(params[0]),
+                params[1] as { limit?: number; cursor?: { createdAt: string; id: string } },
+                () => true
+              )
+            );
+          default:
+            return unavailable;
+        }
+      }) as CommunicationSnapshotRead;
       const communication = createCommunicationDiscord({
-        read: (read) => ready(read(sqlite)),
+        readSnapshot,
         status: () => ({ state: 'ready', owner: 'communication' }),
         withAuthority: unexpected,
         pairingAuditReady: () => {},
@@ -760,7 +795,7 @@ describe('Discord to native Pending Request seam', () => {
           settleChannelInbound: unexpected,
         },
         attention: {
-          read: (read) => ready(read(sqlite)),
+          readSnapshot,
           enqueue: async (selection) => ready(enqueueAttentionInDb(sqlite, selection, clock)),
           claim: async (selection) =>
             ready(claimCommunicationAttentionInDb(sqlite, selection, clock)),
@@ -800,14 +835,14 @@ describe('Discord to native Pending Request seam', () => {
       const coreQuery = vi.spyOn(f.coreDb.sqlite, 'prepare');
       try {
         expect(services.discord).toBeNull();
-        expect(services.credentials.readBinding(actor.userId)).toEqual(
+        expect(await services.credentials.readBinding(actor.userId)).toEqual(
           ready(expect.objectContaining({ revision, externalAccountId: discordUserId }))
         );
         await expect(services.attentionRaised(f.record())).rejects.toMatchObject({
           code: 'channel_storage_unavailable',
         });
         expect(
-          services.notifications.pageForActor(actor.userId, {}, services.readableDelivery)
+          await services.notifications.pageForActor(actor.userId, {}, services.readableDelivery)
         ).toEqual({
           items: [],
           hasMore: false,
@@ -815,7 +850,7 @@ describe('Discord to native Pending Request seam', () => {
         fenced = false;
         await services.attentionRaised(f.record());
         await services.recoverAttention();
-        const page = services.notifications.pageForActor(
+        const page = await services.notifications.pageForActor(
           actor.userId,
           {},
           services.readableDelivery
@@ -1281,7 +1316,7 @@ describe('Discord to native Pending Request seam', () => {
       f.sendAttention.mockImplementation(async (input) => {
         entered!();
         await prepared;
-        if (!input.beforeSend())
+        if (!(await input.beforeSend()))
           return { status: 'failed-no-send', code: 'simulated-current-authority-refusal' };
         messageContacts++;
         return { status: 'sent', externalMessageId: '523456789012345678' };
