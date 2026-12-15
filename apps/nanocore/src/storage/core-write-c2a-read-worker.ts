@@ -103,6 +103,7 @@ import {
   matchesNanoHostSandboxBindingIncarnation,
   readNanoHostCreatorForMember,
   readNanoHostCreatorForSession,
+  readNanoHostOriginalPlacement,
   readNanoHostOriginalPlacementForSandbox,
   type WorkerBackendSessionRecord,
   workerBackendImageIdentity,
@@ -2512,7 +2513,32 @@ const workspaceQueries = {
     if (workspaceId !== attempt.workspaceId || !isDeepStrictEqual(expected, attempt)) return null;
     const target = getNanoHostRuntimeTarget({ sqlite }, targetId);
     if (!target?.ready || target.physicalEpoch !== physicalEpoch) return null;
-    const anchor = getWorkerBackendSession({ sqlite }, attempt.attemptId);
+    const owner = { sqlite };
+    const anchor = getWorkerBackendSession(owner, attempt.attemptId);
+    // A warm member can observe its creator's retained Create. It cannot apply or
+    // retire a receipt on the creator's behalf.
+    if (mode === 'observe' && anchor && !anchor.originalPlacement) {
+      if (
+        anchor.workspaceId !== workspaceId ||
+        anchor.threadId !== attempt.threadId ||
+        anchor.turnId !== attempt.turnId ||
+        anchor.launchId !== attempt.launchId ||
+        anchor.sandboxBindingRef !== attempt.bindingRef ||
+        anchor.packageSnapshotId !== attempt.inputRef
+      )
+        return null;
+      const creator = readNanoHostCreatorForSession(owner, anchor);
+      if (!creator || creator.workspaceId !== workspaceId) return null;
+      const original = requireSchedulerExecutionAttempt(core, creator.attemptId);
+      const subject = readJournalCreateSubject(workspaceDb, original, creator, target, {
+        generation: readWorkspaceLifecycle(core.sqlite, workspaceId)?.generation,
+        original: readNanoHostOriginalPlacement(
+          owner,
+          `worker_backend_sessions:${creator.attemptId}`
+        ),
+      });
+      return subject ? { subject, applied: false, retired: false } : null;
+    }
     const subject = readJournalCreateSubject(workspaceDb, attempt, anchor, target, null);
     if (!subject) return null;
     return {

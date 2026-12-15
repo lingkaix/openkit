@@ -10128,7 +10128,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (!isDeepStrictEqual(current, requireSchedulerExecutionAttempt(this.coreDb, attemptId)))
           throw new Error('NanoHost Create receipt execution authority changed.');
         const subject = proof?.subject;
-        if (!subject || subject.create.requestId !== request.requestId)
+        if (
+          !subject ||
+          subject.anchor.attemptId !== attemptId ||
+          subject.create.requestId !== request.requestId
+        )
           throw new Error('NanoHost Create receipt lost its original outbox.');
         fingerprint = outcome.data.outcomeDigest;
         const attachment =
