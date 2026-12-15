@@ -2137,6 +2137,8 @@ where
         ))
     };
     let liveness = SessionLiveness::new(observation_active);
+    #[cfg(test)]
+    crate::exec_core::test_points::record_session_liveness_closed_flag(liveness.closed_flag());
     let driver_guard = H2DriverLivenessGuard::new(
         liveness.clone(),
         Arc::clone(&admitted_generation),

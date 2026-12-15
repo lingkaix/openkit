@@ -1591,3 +1591,121 @@ pub(crate) fn build_input_before_send_hits() -> usize {
 pub(crate) fn reset_build_input_before_send_hits() {
     BUILD_INPUT_BEFORE_SEND_HITS.store(0, Ordering::SeqCst);
 }
+
+// === 19. R2-4 B review follow-up observation & pause points ===
+
+static READINESS_WRITE_BEFORE_RECORD_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> =
+    OnceLock::new();
+static READINESS_WRITE_BEFORE_RECORD_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_readiness_write_before_record() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&READINESS_WRITE_BEFORE_RECORD_SLOT))
+}
+
+pub(crate) async fn hit_readiness_write_before_record_async() {
+    READINESS_WRITE_BEFORE_RECORD_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&READINESS_WRITE_BEFORE_RECORD_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn readiness_write_before_record_hits() -> usize {
+    READINESS_WRITE_BEFORE_RECORD_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_readiness_write_before_record_hits() {
+    READINESS_WRITE_BEFORE_RECORD_HITS.store(0, Ordering::SeqCst);
+}
+
+static READINESS_WRITE_BEFORE_WAIT_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static READINESS_WRITE_BEFORE_WAIT_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_readiness_write_before_wait() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&READINESS_WRITE_BEFORE_WAIT_SLOT))
+}
+
+pub(crate) async fn hit_readiness_write_before_wait_async() {
+    READINESS_WRITE_BEFORE_WAIT_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&READINESS_WRITE_BEFORE_WAIT_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn readiness_write_before_wait_hits() -> usize {
+    READINESS_WRITE_BEFORE_WAIT_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_readiness_write_before_wait_hits() {
+    READINESS_WRITE_BEFORE_WAIT_HITS.store(0, Ordering::SeqCst);
+}
+
+static MEMBER_MONITOR_AFTER_FAIL_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static MEMBER_MONITOR_AFTER_FAIL_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_member_monitor_after_fail() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&MEMBER_MONITOR_AFTER_FAIL_SLOT))
+}
+
+pub(crate) fn hit_member_monitor_after_fail_blocking() {
+    MEMBER_MONITOR_AFTER_FAIL_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&MEMBER_MONITOR_AFTER_FAIL_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+pub(crate) fn member_monitor_after_fail_hits() -> usize {
+    MEMBER_MONITOR_AFTER_FAIL_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_member_monitor_after_fail_hits() {
+    MEMBER_MONITOR_AFTER_FAIL_HITS.store(0, Ordering::SeqCst);
+}
+
+static SESSION_LIVENESS_CLOSED_FLAGS: OnceLock<Mutex<Vec<Arc<AtomicBool>>>> = OnceLock::new();
+
+pub(crate) fn record_session_liveness_closed_flag(flag: Arc<AtomicBool>) {
+    SESSION_LIVENESS_CLOSED_FLAGS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(flag);
+}
+
+pub(crate) fn first_session_liveness_closed_flag() -> Option<Arc<AtomicBool>> {
+    SESSION_LIVENESS_CLOSED_FLAGS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .first()
+        .cloned()
+}
+
+pub(crate) fn observed_session_liveness_closed_flags() -> Vec<Arc<AtomicBool>> {
+    SESSION_LIVENESS_CLOSED_FLAGS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(crate) fn clear_session_liveness_closed_flags() {
+    SESSION_LIVENESS_CLOSED_FLAGS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+static MEMBER_FAILURE_COORDINATOR_WAIT_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn record_member_failure_coordinator_wait_entry() {
+    MEMBER_FAILURE_COORDINATOR_WAIT_ENTRIES.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn member_failure_coordinator_wait_entries() -> usize {
+    MEMBER_FAILURE_COORDINATOR_WAIT_ENTRIES.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_member_failure_coordinator_wait_entries() {
+    MEMBER_FAILURE_COORDINATOR_WAIT_ENTRIES.store(0, Ordering::SeqCst);
+}

@@ -816,6 +816,8 @@ impl EpochMemberMonitor {
                     inspection.close();
                 }
                 worker_signal.fail();
+                #[cfg(test)]
+                crate::exec_core::test_points::hit_member_monitor_after_fail_blocking();
                 fence_initiated(&mut children.children, &fault, &fence_started_path);
                 worker_fence_completed.mark_done();
                 let _ = failure_tx.send(fault);

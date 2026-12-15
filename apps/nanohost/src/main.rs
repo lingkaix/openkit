@@ -1594,12 +1594,16 @@ mod local_work {
             let handle = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
                 "session.readiness_write",
                 async move {
+                    #[cfg(test)]
+                    crate::exec_core::test_points::hit_readiness_write_before_record_async().await;
                     let res = receipts_for_ready.record_readiness_async(generation).await;
                     let _ = rw_tx.send(res);
                 },
             );
             self.readiness_write = Some(rw_rx);
             self.readiness_write_task = Some(handle);
+            #[cfg(test)]
+            crate::exec_core::test_points::hit_readiness_write_before_wait_async().await;
             let rx = self.readiness_write.as_mut().expect("readiness_write set");
             match session_loop
                 .await_established_io(member_failure, established, None, rx)
@@ -1639,6 +1643,8 @@ mod local_work {
                     .with_reconnect_after(Some(generation)))
                 }
                 Err(DriveInterrupt::MemberFailed) => {
+                    #[cfg(test)]
+                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
                     let fault = coordinator.wait().await;
                     session_loop.close_epoch_off_loop("nanohost epoch member failed");
                     Err(attach_member_failure(
@@ -1678,7 +1684,9 @@ mod local_work {
                         ));
                     }
                     Err(None) => {
-                        let fault = coordinator.wait().await;
+                        #[cfg(test)]
+                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                    let fault = coordinator.wait().await;
                         return Err(attach_member_failure(
                             readiness_member_failure().with_reconnect_after(Some(generation)),
                             fault,
@@ -1829,6 +1837,8 @@ mod local_work {
                     }
                 }
                 Err(DriveInterrupt::MemberFailed) => {
+                    #[cfg(test)]
+                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
                     let fault = coordinator.wait().await;
                     session_loop.close_epoch_off_loop("nanohost epoch member failed");
                     Err(attach_member_failure(
@@ -1893,7 +1903,9 @@ mod local_work {
                 {
                     Ok(_) | Err(DriveInterrupt::TaskDropped) => {}
                     Err(DriveInterrupt::MemberFailed) => {
-                        let fault = coordinator.wait().await;
+                        #[cfg(test)]
+                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                    let fault = coordinator.wait().await;
                         session_loop.close_epoch_off_loop("nanohost epoch member failed");
                         return Err(attach_member_failure(readiness_member_failure(), fault));
                     }
@@ -1930,7 +1942,9 @@ mod local_work {
                         }
                     }
                     Err(DriveInterrupt::MemberFailed) => {
-                        let fault = coordinator.wait().await;
+                        #[cfg(test)]
+                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                    let fault = coordinator.wait().await;
                         session_loop.close_epoch_off_loop("nanohost epoch member failed");
                         return Err(attach_member_failure(readiness_member_failure(), fault));
                     }
@@ -2013,6 +2027,8 @@ async fn run_object_exchange(
     {
         Ok(pair) => pair,
         Err(DriveInterrupt::MemberFailed) => {
+            #[cfg(test)]
+            crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
             let fault = coordinator.wait().await;
             session_loop.close_epoch_off_loop("nanohost epoch member failed");
             let failure = attach_member_failure(
@@ -2189,6 +2205,8 @@ async fn run_sessions(
         {
             Ok((pres, _)) => pres,
             Err(DriveInterrupt::MemberFailed) => {
+                #[cfg(test)]
+                crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
                 let fault = coordinator.wait().await;
                 session_loop.close_epoch_off_loop("nanohost epoch member failed");
                 pending_local.drain_for_terminal(&mut session_loop).await;
@@ -2251,6 +2269,8 @@ async fn run_sessions(
             {
                 Ok(pair) => pair,
                 Err(DriveInterrupt::MemberFailed) => {
+                    #[cfg(test)]
+                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
                     let fault = coordinator.wait().await;
                     session_loop.close_epoch_off_loop("nanohost epoch member failed");
                     pending_local.drain_for_terminal(&mut session_loop).await;
@@ -2324,7 +2344,9 @@ async fn run_sessions(
                     {
                         Ok(_) => {}
                         Err(DriveInterrupt::MemberFailed) => {
-                            let fault = coordinator.wait().await;
+                            #[cfg(test)]
+                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                    let fault = coordinator.wait().await;
                             session_loop.close_epoch_off_loop("nanohost epoch member failed");
                             pending_local.drain_for_terminal(&mut session_loop).await;
                             return Err(attach_member_failure(
@@ -2404,7 +2426,9 @@ async fn run_sessions(
                         {
                             Ok((res, _)) => res,
                             Err(DriveInterrupt::MemberFailed) => {
-                                let fault = coordinator.wait().await;
+                                #[cfg(test)]
+                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                    let fault = coordinator.wait().await;
                                 session_loop.close_epoch_off_loop("nanohost epoch member failed");
                                 return Err(attach_member_failure(readiness_member_failure(), fault));
                             }
@@ -2542,7 +2566,9 @@ async fn run_sessions(
                 {
                     Ok((res, _)) => res?,
                     Err(DriveInterrupt::MemberFailed) => {
-                        let fault = coordinator.wait().await;
+                        #[cfg(test)]
+                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                    let fault = coordinator.wait().await;
                         session_loop.close_epoch_off_loop("nanohost epoch member failed");
                         return Err(attach_member_failure(
                             readiness_member_failure().with_reconnect_after(reconnect_after),
@@ -2670,7 +2696,9 @@ async fn run_sessions(
                     tokio::select! {
                         biased;
                         () = member_failure.cancelled() => {
-                            let fault = coordinator.wait().await;
+                            #[cfg(test)]
+                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                    let fault = coordinator.wait().await;
                             session_loop.close_epoch_off_loop("nanohost epoch member failed");
                             let failure = attach_member_failure(
                                 OuterSessionFailure::terminal(
