@@ -2,7 +2,7 @@
 /** Storage65: a retiring physical generation excludes later admissions while earlier readers finish. */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Worker as NativeWorker } from 'node:worker_threads';
@@ -48,6 +48,7 @@ import {
   disposeTestStore,
   openTestNativeWorkspace,
 } from '../test-support/store.js';
+import { readUserEvidence } from '../test-support/user-read-evidence.js';
 import {
   readPublishedWorkspaceRevision,
   recordWorkspaceOwnerMembership,
@@ -72,8 +73,9 @@ import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
-import { openInitializedUserReadDb } from './server-owner-bindings.js';
+import { initializeUserStorage } from './server-owner-bindings.js';
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
+import type { StorageResult } from './storage-owner.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 const observation = vi.hoisted(() => ({
@@ -485,67 +487,53 @@ it('refuses late User OPEN and reader acquisition while preserving the earlier a
     captured = resolve;
   });
   observation.userAckCaptured = captured;
-  let acceptedReader: Awaited<ReturnType<typeof openInitializedUserReadDb>> | undefined;
-  const accepted = openInitializedUserReadDb(f.client, f.root, f.userId);
+  let acceptedSettled = false;
+  const accepted = initializeUserStorage(f.client, f.root, f.userId).then(() => {
+    acceptedSettled = true;
+  });
   await ack;
   const userCommand = command(key, true),
     entered = draining(path),
     closing = result(f.client.close(key));
   await entered;
-  let lateOpen: Outcome<void> | undefined,
-    lateRead: Outcome<Awaited<ReturnType<typeof openInitializedUserReadDb>>> | undefined;
+  let lateOpen: Outcome<void> | undefined, lateRead: StorageResult<'user', boolean> | undefined;
   const lateOpening = result(f.client.open(userCommand)).then((value) => {
     lateOpen = value;
     return value;
   });
-  const lateReading = result(openInitializedUserReadDb(f.client, f.root, f.userId)).then(
-    (value) => {
+  const lateReading = f.client
+    .readUserSnapshot(f.root, f.userId, 'user.readiness', [])
+    .then((value) => {
       lateRead = value;
       return value;
-    }
-  );
+    });
+  let migrationTimestamps: number[] = [];
+  let closed: Outcome<void> | undefined;
   try {
     await f.client.checkpoint(f.database); // Real sibling native ACK supplies progress while the original User ACK remains held.
     expect(lateOpen).toBeDefined();
-    expect(lateRead).toBeDefined();
     expectBusy(lateOpen!);
-    expectBusy(lateRead!);
-    expect(posted('open', key)).toHaveLength(1);
-    expect(observation.userMain).toHaveLength(0);
-    expect(posted('close', key)).toHaveLength(0);
-    observation.releaseUserAck!();
-    acceptedReader = await accepted;
-    readers.add(acceptedReader.sqlite);
-    policy(acceptedReader.sqlite);
-    const journal = JSON.parse(
-      (await import('node:fs')).readFileSync(
-        new URL('../../drizzle/user/meta/_journal.json', import.meta.url),
-        'utf8'
-      )
-    ) as { entries: Array<{ when: number }> };
-    expect(
-      acceptedReader.sqlite
-        .prepare('SELECT created_at FROM __drizzle_migrations ORDER BY created_at')
-        .pluck()
-        .all()
-    ).toEqual(journal.entries.map((entry) => entry.when).sort((a, b) => a - b));
-    await f.client.checkpoint(f.database);
-    expect(posted('close', key)).toHaveLength(0);
-    expect(observation.userMain).toHaveLength(1);
+    expect(acceptedSettled).toBe(false);
   } finally {
     observation.releaseUserAck?.();
-    acceptedReader ??= await accepted;
-    readers.add(acceptedReader.sqlite);
-    const late = await lateReading;
-    if (late.status === 'fulfilled') {
-      readers.add(late.value.sqlite);
-      if (late.value.sqlite.open) late.value.sqlite.close();
-    }
-    if (acceptedReader.sqlite.open) acceptedReader.sqlite.close();
-    await Promise.allSettled([closing, lateOpening]);
+    await accepted;
+    migrationTimestamps = readUserEvidence<{ created_at: number }>(
+      f.root,
+      f.userId,
+      'SELECT created_at FROM __drizzle_migrations ORDER BY created_at'
+    ).map((row) => row.created_at);
+    closed = await closing;
+    await Promise.allSettled([lateOpening, lateReading]);
   }
-  expect(await closing).toEqual({ status: 'fulfilled', value: undefined });
-  expect(acknowledged('close', key)).toHaveLength(1);
+  const journal = JSON.parse(
+    readFileSync(new URL('../../drizzle/user/meta/_journal.json', import.meta.url), 'utf8')
+  ) as { entries: Array<{ when: number }> };
+  expect(migrationTimestamps).toEqual(
+    journal.entries.map((entry) => entry.when).sort((a, b) => a - b)
+  );
+  expect(closed).toEqual({ status: 'fulfilled', value: undefined });
+  // The retired reader threw busy. The named read must still refuse the retiring generation with that code.
+  expect(lateRead).toMatchObject({ state: 'unavailable', reason: 'busy' });
   clean(path);
 });
 

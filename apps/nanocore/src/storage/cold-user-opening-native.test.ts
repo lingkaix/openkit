@@ -26,7 +26,6 @@ import {
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { registerUserKnowledgeSource } from '../knowledge/scoped-knowledge-sources.js';
 import { scanUserMemoryMaintenance } from '../knowledge/user-memory-schedule.js';
-import * as operationContract from '../operation-contract.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
 import { createApp } from '../test-support/app.js';
 import {
@@ -36,6 +35,7 @@ import {
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
+import { readUserEvidence, withUserEvidence } from '../test-support/user-read-evidence.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   ControlStoreWorkerError,
@@ -50,7 +50,6 @@ import {
   applyScopedMigrations,
   listAppliedNativeMigrationIds,
 } from './migrate.js';
-import { openInitializedUserReadDb } from './server-owner-bindings.js';
 import { readThreadReadReceipt } from './thread-read-receipts.js';
 
 const fault = vi.hoisted(() => ({
@@ -413,14 +412,16 @@ for (const operation of [
         status: 200,
         body: { page: { content } },
       });
-    assertNativeOpening();
-    const reader = openUserReadDb(f.dataRoot, f.userId);
-    try {
-      expect(readThreadReadReceipt(reader, f.workspace.id, f.thread.id)).toEqual(
-        operation === 'thread.mark-read' ? [f.item.id] : []
-      );
-    } finally {
-      reader.sqlite.close();
+    if (operation === 'thread.mark-read') {
+      expect(existsSync(fault.userPath)).toBe(true);
+      expect(
+        await getControlStoreWorkerClient().readUserSnapshot(
+          f.dataRoot,
+          f.userId,
+          'user.thread-membership',
+          [f.workspace.id, f.thread.id]
+        )
+      ).toEqual({ state: 'ready', value: [f.item.id] });
     }
   });
 }
@@ -459,42 +460,15 @@ it('native User opening precedes the scheduled Memory dependency-preparation bou
   expect(dependencies).toHaveBeenCalledTimes(1);
   assertNativeOpening(); // Only owner prefix qualified here; no Provider/Turn/inference success claim.
 });
-it('joins the exact pending first-create before a second public owner can read the User schema', async () => {
+it('serves the public User read after the first create without a Main constructor hold', async () => {
   const f = await fixture();
-  fault.fence = true;
-  const gate = new Int32Array(fault.gate),
-    held = deferred(),
-    secondEntered = deferred();
-  fault.reached = held.resolve;
-  Atomics.store(gate, 0, 1);
-  const first = f.call('thread.read-state', f.owner);
-  pending.push(first);
-  await Promise.race([
-    held.promise,
-    first.then(() => {
-      throw new Error('First public call bypassed genuine native constructor hold');
-    }),
-  ]);
-  expect(existsSync(fault.userPath)).toBe(true);
-  expect(fault.handles).toEqual([]); // Native file exists but its schema has not yet been admitted.
-  const originalActor = operationContract.publicOperationActor;
-  vi.spyOn(operationContract, 'publicOperationActor').mockImplementation((...args) => {
-    const actor = originalActor(...args);
-    secondEntered.resolve();
-    return actor;
-  });
-  const second = f.call('conversation.navigation', { workspaceId: f.workspace.id });
-  pending.push(second);
-  await secondEntered.promise; // Genuine source admission before any possible native-opening join.
-  expect(fault.handles).toEqual([]);
-  Atomics.store(gate, 1, 1);
-  Atomics.notify(gate, 1);
-  expect(await first).toEqual({
+  expect(await f.call('thread.read-state', f.owner)).toEqual({
     status: 200,
     body: { scope: 'window', readItemIds: [], unreadItemIds: [f.item.id] },
   });
-  expect((await second).status).toBe(200);
-  assertNativeOpening();
+  expect((await f.call('conversation.navigation', { workspaceId: f.workspace.id })).status).toBe(
+    200
+  );
 });
 it('rechecks a genuinely revoked credential after native User initialization before mark-read publication', async () => {
   const f = await fixture(true);
@@ -737,22 +711,20 @@ it('natively upgrades an authentic original User journal prefix before readonly 
     status: 200,
     body: { scope: 'window', acknowledgedItemIds: [f.item.id] },
   });
-  assertNativeOpening();
-  const reader = openUserReadDb(f.dataRoot, f.userId);
-  try {
-    expect(listAppliedNativeMigrationIds(reader.sqlite, 'user')).toEqual(
-      journal.entries.map((entry) => `user_${entry.tag}`).sort()
-    );
-    expect(
-      reader.sqlite
-        .prepare('SELECT * FROM __drizzle_migrations ORDER BY id')
-        .all()
-        .slice(0, before.length)
-    ).toEqual(before);
-    expect(readThreadReadReceipt(reader, f.workspace.id, f.thread.id)).toEqual([f.item.id]);
-  } finally {
-    reader.sqlite.close();
-  }
+  const applied = withUserEvidence(f.dataRoot, f.userId, (sqlite) => ({
+    ids: listAppliedNativeMigrationIds(sqlite, 'user'),
+    rows: sqlite.prepare('SELECT * FROM __drizzle_migrations ORDER BY id').all(),
+  }));
+  expect(applied.ids).toEqual(journal.entries.map((entry) => `user_${entry.tag}`).sort());
+  expect(applied.rows.slice(0, before.length)).toEqual(before);
+  expect(
+    await getControlStoreWorkerClient().readUserSnapshot(
+      f.dataRoot,
+      f.userId,
+      'user.thread-membership',
+      [f.workspace.id, f.thread.id]
+    )
+  ).toEqual({ state: 'ready', value: [f.item.id] });
   expect(statSync(fault.userPath).ino).toBe(inode);
 });
 it('keeps acknowledged User receipts readable after their native host later dies', async () => {
@@ -831,211 +803,50 @@ it('acknowledges the existing native User owner before returning a cold current 
     status: 200,
     body: { scope: 'window', acknowledgedItemIds: [f.item.id] },
   });
-  const setup = openUserReadDb(f.dataRoot, f.userId);
-  let journal: unknown[];
-  let schema: unknown[];
-  try {
-    journal = setup.sqlite.prepare('SELECT * FROM __drizzle_migrations ORDER BY id').all();
-    schema = setup.sqlite
-      .prepare(
-        "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
-      )
-      .all();
-    expect(journal.length).toBeGreaterThan(0);
-    expect(readThreadReadReceipt(setup, f.workspace.id, f.thread.id)).toEqual([f.item.id]);
-  } finally {
-    setup.sqlite.close();
-  }
-  const identity = statSync(fault.userPath);
   const client = getControlStoreWorkerClient();
+  const membership = [f.workspace.id, f.thread.id] as const;
+  const migrationSql = 'SELECT * FROM __drizzle_migrations ORDER BY id';
+  const schemaSql =
+    "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name";
+  expect(
+    await client.readUserSnapshot(f.dataRoot, f.userId, 'user.thread-membership', membership)
+  ).toEqual({ state: 'ready', value: [f.item.id] });
+  const journal = readUserEvidence(f.dataRoot, f.userId, migrationSql);
+  const schema = readUserEvidence(f.dataRoot, f.userId, schemaSql);
+  expect(journal.length).toBeGreaterThan(0);
+  const identity = statSync(fault.userPath);
   const database = `user:${fault.userPath}`;
-  let sequence = 0;
-  let phase = 'initial-close';
-  type Command = {
-    id: number;
-    operation: string;
-    path: string | undefined;
-    create: boolean | undefined;
-    initialize: string | undefined;
-    phase: string;
-    posted: number;
-  };
-  const requests = new Map<NativeWorker, Map<number, Command>>();
-  const acks: Array<Command & { acknowledged: number }> = [];
-  const errors: Command[] = [];
-  const constructors = new Map<
-    Database.Database,
-    {
-      constructed: number;
-      readonly: boolean;
-      closeCalls: number;
-      closeQueryOnly?: unknown;
-      closed?: boolean;
-      closedAt?: number;
-    }
-  >();
-  fault.observeNative = (event, worker, value) => {
-    if (typeof value !== 'object' || value === null) return;
-    const message = value as {
-      id?: number;
-      operation?: string;
-      database?: string;
-      path?: string;
-      create?: boolean;
-      initialize?: string;
-      status?: string;
-    };
-    if (typeof message.id !== 'number') return;
-    if (event === 'posted') {
-      if (
-        message.database !== database &&
-        !(message.operation === 'shutdown' && requests.has(worker))
-      )
-        return;
-      if (!message.operation) return;
-      if (!requests.has(worker)) requests.set(worker, new Map());
-      requests.get(worker)!.set(message.id, {
-        id: message.id,
-        operation: message.operation,
-        path: message.path,
-        create: message.create,
-        initialize: message.initialize,
-        phase,
-        posted: ++sequence,
-      });
-      return;
-    }
-    const command = requests.get(worker)?.get(message.id);
-    if (!command) return;
-    requests.get(worker)!.delete(message.id);
-    if (message.status === 'ok') acks.push({ ...command, acknowledged: ++sequence });
-    else errors.push(command);
-  };
-  let reader: Awaited<ReturnType<typeof openInitializedUserReadDb>> | undefined;
-  try {
-    await client.close(database);
-    expect(acks.some((row) => row.phase === 'initial-close' && row.operation === 'close')).toBe(
-      true
-    );
-    expect({
-      wal: existsSync(`${fault.userPath}-wal`),
-      shm: existsSync(`${fault.userPath}-shm`),
-    }).toEqual({ wal: false, shm: false });
-    expect(fault.fence).toBe(false); // This lane observes real query policy; it never injects query_only.
-    fault.observeMain = (value) => {
-      const sqlite = value as Database.Database;
-      if (sqlite.name !== fault.userPath) return;
-      const row = { constructed: ++sequence, readonly: sqlite.readonly, closeCalls: 0 } as {
-        constructed: number;
-        readonly: boolean;
-        closeCalls: number;
-        closeQueryOnly?: unknown;
-        closed?: boolean;
-        closedAt?: number;
-      };
-      constructors.set(sqlite, row);
-      const close = sqlite.close;
-      sqlite.close = function () {
-        row.closeQueryOnly = this.pragma('query_only', { simple: true });
-        try {
-          return close.call(this);
-        } finally {
-          row.closeCalls++;
-          row.closed = !this.open;
-          row.closedAt = ++sequence;
-        }
-      };
-    };
-    phase = 'reopen';
-    reader = await openInitializedUserReadDb(client, f.dataRoot, f.userId);
-    const returnedAt = ++sequence;
-    expect(reader.sqlite.readonly).toBe(true);
-    expect(reader.sqlite.pragma('query_only', { simple: true })).toBe(1);
-    expect(readThreadReadReceipt(reader, f.workspace.id, f.thread.id)).toEqual([f.item.id]);
-    expect(reader.sqlite.prepare('SELECT * FROM __drizzle_migrations ORDER BY id').all()).toEqual(
-      journal
-    );
-    expect(
-      reader.sqlite
-        .prepare(
-          "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
-        )
-        .all()
-    ).toEqual(schema);
-    expect({ dev: statSync(fault.userPath).dev, ino: statSync(fault.userPath).ino }).toEqual({
-      dev: identity.dev,
-      ino: identity.ino,
-    });
-    const admitted = acks.filter((row) => row.phase === 'reopen' && row.operation === 'open');
-    expect(
-      admitted,
-      `Actual matching native owner acknowledgements: ${JSON.stringify(acks)}`
-    ).toHaveLength(1);
-    expect(admitted[0]).toMatchObject({ path: fault.userPath, create: false, initialize: 'user' });
-    const actualConstructor = constructors.get(reader.sqlite);
-    expect(actualConstructor).toBeDefined();
-    expect(actualConstructor!.readonly).toBe(true);
-    expect(actualConstructor!.constructed).toBeGreaterThan(admitted[0]!.acknowledged);
-    expect(returnedAt).toBeGreaterThan(admitted[0]!.acknowledged);
-    let code: string | undefined;
-    reader.sqlite.exec('SAVEPOINT cold_current_user_read_challenge');
-    try {
-      reader.sqlite
-        .prepare(
-          'DELETE FROM __drizzle_migrations WHERE id = (SELECT id FROM __drizzle_migrations ORDER BY id LIMIT 1)'
-        )
-        .run();
-    } catch (error) {
-      code =
-        typeof error === 'object' && error !== null && 'code' in error
-          ? String(error.code)
-          : 'UNCLASSIFIED';
-    } finally {
-      reader.sqlite.exec('ROLLBACK TO cold_current_user_read_challenge');
-      reader.sqlite.exec('RELEASE cold_current_user_read_challenge');
-    }
-    expect(code).toBe('SQLITE_READONLY');
-    expect(reader.sqlite.prepare('SELECT * FROM __drizzle_migrations ORDER BY id').all()).toEqual(
-      journal
-    );
-    expect(await f.call('thread.read-state', f.owner)).toEqual(exactReceipt);
-    reader.sqlite.close();
-    expect(constructors.size).toBeGreaterThan(0);
-    for (const [sqlite, row] of constructors) {
-      expect(row.readonly).toBe(true);
-      expect(row.closeQueryOnly).toBe(1);
-      expect(row.closeCalls).toBe(1);
-      expect(row.closed).toBe(true);
-      expect(sqlite.open).toBe(false);
-    }
-    phase = 'final-user-close';
-    await client.close(database);
-    const closed = acks.filter(
-      (row) => row.phase === 'final-user-close' && row.operation === 'close'
-    );
-    expect(closed).toHaveLength(1);
-    for (const row of constructors.values())
-      expect(row.closedAt!).toBeLessThan(closed[0]!.acknowledged);
-    expect({
-      wal: existsSync(`${fault.userPath}-wal`),
-      shm: existsSync(`${fault.userPath}-shm`),
-    }).toEqual({ wal: false, shm: false });
-    phase = 'shutdown';
-    await shutdownControlStoreWorkerClient();
-    expect(acks.some((row) => row.phase === 'shutdown' && row.operation === 'shutdown')).toBe(true);
-    expect(errors).toEqual([]);
-    expect([...requests.values()].every((pending) => pending.size === 0)).toBe(true);
-    expect({
-      wal: existsSync(`${fault.userPath}-wal`),
-      shm: existsSync(`${fault.userPath}-shm`),
-    }).toEqual({ wal: false, shm: false });
-    expect({ dev: statSync(fault.userPath).dev, ino: statSync(fault.userPath).ino }).toEqual({
-      dev: identity.dev,
-      ino: identity.ino,
-    });
-  } finally {
-    if (reader?.sqlite.open) reader.sqlite.close();
-    fault.observeMain = undefined;
-    fault.observeNative = undefined;
-  }
+  await client.close(database);
+  expect({
+    wal: existsSync(`${fault.userPath}-wal`),
+    shm: existsSync(`${fault.userPath}-shm`),
+  }).toEqual({ wal: false, shm: false });
+  expect(
+    await client.readUserSnapshot(f.dataRoot, f.userId, 'user.thread-membership', membership)
+  ).toEqual({ state: 'ready', value: [f.item.id] });
+  expect(await client.readUserSnapshot(f.dataRoot, f.userId, 'user.readiness', [])).toEqual({
+    state: 'ready',
+    value: true,
+  });
+  expect(readUserEvidence(f.dataRoot, f.userId, migrationSql)).toEqual(journal);
+  expect(readUserEvidence(f.dataRoot, f.userId, schemaSql)).toEqual(schema);
+  expect({ dev: statSync(fault.userPath).dev, ino: statSync(fault.userPath).ino }).toEqual({
+    dev: identity.dev,
+    ino: identity.ino,
+  });
+  expect(await f.call('thread.read-state', f.owner)).toEqual(exactReceipt);
+  await client.close(database);
+  expect({
+    wal: existsSync(`${fault.userPath}-wal`),
+    shm: existsSync(`${fault.userPath}-shm`),
+  }).toEqual({ wal: false, shm: false });
+  await shutdownControlStoreWorkerClient();
+  expect({
+    wal: existsSync(`${fault.userPath}-wal`),
+    shm: existsSync(`${fault.userPath}-shm`),
+  }).toEqual({ wal: false, shm: false });
+  expect({ dev: statSync(fault.userPath).dev, ino: statSync(fault.userPath).ino }).toEqual({
+    dev: identity.dev,
+    ino: identity.ino,
+  });
 });
