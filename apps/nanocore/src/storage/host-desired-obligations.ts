@@ -1080,9 +1080,13 @@ export function createCoreHostObligationHooks(
       }
       if (binding.kind === 'invalid') return false;
       const expectedStepState = input.expectedOutcome === 'success' ? 'completed' : 'failed';
+      const expectedPhaseOk =
+        input.expectedOutcome === 'failure'
+          ? binding.rootPhase === 'closed' || binding.rootPhase === 'closing'
+          : binding.rootPhase === 'closed';
       const decisionDigest = input.meta?.acquisitionDecisionDigest;
       return (
-        binding.rootPhase === 'closed' &&
+        expectedPhaseOk &&
         binding.stepState === expectedStepState &&
         typeof decisionDigest === 'string' &&
         decisionDigest.length > 0 &&
