@@ -3671,6 +3671,18 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             readPhysicalDatabaseIdentity(corePath).identity !== core.identity)
         )
           throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+        await this.entry.waitForDatabaseHoldReleased(coreKey);
+        assertCurrent();
+        if (!opening.identity || this.entry.hasRootBackupHold())
+          throw new ControlStoreWorkerError('busy', 'not-committed');
+        if (
+          this.openings.get(coreKey) !== core ||
+          this.entry.isOpeningHostFailed(core) ||
+          core.retirement ||
+          (!verifyPhysicalInWorker &&
+            readPhysicalDatabaseIdentity(corePath).identity !== core.identity)
+        )
+          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
         const releaseNative = reserveMainScopeReadAcquisition(opening.path);
         try {
           return await run(core, coreOpeningRequestId, nativeIdentity);

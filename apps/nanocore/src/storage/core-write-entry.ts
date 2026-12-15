@@ -544,6 +544,7 @@ export interface CoreWriteEntry<
   hasRootBackupHold(): boolean;
   activeDatabaseHold(database: string): CoreWriteDatabaseHold<TRecovery> | undefined;
   hasDatabaseHold(database: string): boolean;
+  waitForDatabaseHoldReleased(database: string, options?: CoreWriteCallOptions): Promise<void>;
   hasConflictingBackupTicket(databases: readonly string[]): boolean;
   pauseForDataRootBackup(database?: string, rawOptions?: CoreWriteCallOptions): Promise<() => void>;
   drainAndUnregisterOpeningReads(
@@ -771,6 +772,17 @@ export function createCoreWriteEntry<
   };
 
   const hasDatabaseHold = (database: string): boolean => activeDatabaseHold(database) !== undefined;
+
+  const waitForDatabaseHoldReleased = async (
+    database: string,
+    options?: CoreWriteCallOptions
+  ): Promise<void> => {
+    let hold = activeDatabaseHold(database);
+    while (hold !== undefined) {
+      await awaitSupervised(hold.released, options);
+      hold = activeDatabaseHold(database);
+    }
+  };
 
   const hasConflictingBackupTicket = (databases: readonly string[]): boolean => {
     const dbSet = new Set(databases);
@@ -4184,6 +4196,7 @@ export function createCoreWriteEntry<
     hasRootBackupHold,
     activeDatabaseHold,
     hasDatabaseHold,
+    waitForDatabaseHoldReleased,
     hasConflictingBackupTicket,
     pauseForDataRootBackup,
     drainAndUnregisterOpeningReads: (databaseKey, openingGeneration) =>
