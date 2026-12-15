@@ -1946,7 +1946,9 @@ pub(crate) async fn cr2_hit(id: usize, p: u8, after: bool) {
 
 pub(crate) fn cr2_hit_sync(id: usize, p: u8, after: bool) {
     if let Some(gate) = cr2_pause(id, p, after) {
-        gate.arrive_and_wait_blocking();
+        // Keep the synchronous handshake parked, not its Tokio worker:
+        // after P6 the newly registered writer may still be in its local queue.
+        tokio::task::block_in_place(|| gate.arrive_and_wait_blocking());
     }
 }
 
