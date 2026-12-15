@@ -315,8 +315,8 @@
           "kind": "sql-ddl",
           "symbol": "pending_requests",
           "path": "apps/nanocore/drizzle/workspace/0000_baseline.sql",
-          "lineStart": 358,
-          "lineEnd": 358
+          "lineStart": 371,
+          "lineEnd": 371
         }
       ],
       "tests": [
@@ -859,8 +859,8 @@
           "kind": "sql-ddl",
           "symbol": "idempotency_requests",
           "path": "apps/nanocore/drizzle/core/0000_baseline.sql",
-          "lineStart": 78,
-          "lineEnd": 78
+          "lineStart": 137,
+          "lineEnd": 137
         }
       ],
       "tests": [
@@ -1081,8 +1081,8 @@
           "kind": "sql-ddl",
           "symbol": "openkit_access_tokens",
           "path": "apps/nanocore/drizzle/core/0000_baseline.sql",
-          "lineStart": 96,
-          "lineEnd": 96
+          "lineStart": 165,
+          "lineEnd": 165
         }
       ],
       "tests": [
@@ -1111,15 +1111,15 @@
           "kind": "sql-ddl",
           "symbol": "recurring_schedules",
           "path": "apps/nanocore/drizzle/workspace/0000_baseline.sql",
-          "lineStart": 505,
-          "lineEnd": 505
+          "lineStart": 518,
+          "lineEnd": 518
         },
         {
           "kind": "sql-ddl",
           "symbol": "recurring_occurrences",
           "path": "apps/nanocore/drizzle/workspace/0000_baseline.sql",
-          "lineStart": 518,
-          "lineEnd": 518
+          "lineStart": 531,
+          "lineEnd": 531
         }
       ],
       "tests": [
@@ -1247,16 +1247,16 @@
       ],
       "tests": [
         {
-          "path": "apps/nanocore/src/runtime/nanohost-session-dispatch.test.ts",
-          "lineStart": 5006,
-          "lineEnd": 5006,
-          "name": "enforces pre-enqueue refusal, zero wire bytes when launch authority is revoked in held first-write callback, once-only send on matching authority, and post-send retention on late revocation"
+          "path": "apps/nanocore/src/runtime/nanohost-object-exchange.test.ts",
+          "lineStart": 134,
+          "lineEnd": 134,
+          "name": "enforces immutable specs, monotonic wants, and 64-object snapshot bound via control-store worker"
         },
         {
-          "path": "apps/nanocore/src/runtime/nanohost-effect-first-carriage.test.ts",
-          "lineStart": 354,
-          "lineEnd": 354,
-          "name": "uses the same native first write on all 12 fixed poll routes"
+          "path": "apps/nanocore/src/runtime/nanohost-object-exchange.test.ts",
+          "lineStart": 445,
+          "lineEnd": 445,
+          "name": "drives Sandbox standing lifecycle (Create, Bridge Open, Close, ExactStop, Forget) through durable objects"
         }
       ]
     },
@@ -1271,16 +1271,16 @@
           "kind": "request-identity-function",
           "symbol": "export function createNanoHostEffectRequest",
           "path": "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
-          "lineStart": 82,
-          "lineEnd": 82
+          "lineStart": 84,
+          "lineEnd": 84
         }
       ],
       "tests": [
         {
-          "path": "apps/nanocore/src/runtime/nanohost-session-dispatch.test.ts",
-          "lineStart": 4736,
-          "lineEnd": 4736,
-          "name": "registers two result-only expectations of the same operation kind for distinct immutable original requestIds and settles only the matching owner while the sibling still accepts its own result"
+          "path": "apps/nanocore/src/runtime/nanohost-object-exchange.test.ts",
+          "lineStart": 926,
+          "lineEnd": 926,
+          "name": "splits admit/read/withdraw cleanly and never withdraws on wait failure"
         },
         {
           "path": "apps/nanocore/src/runtime/nanohost-credential-effect-identity.test.ts",
@@ -1494,22 +1494,10 @@
           "lineEnd": 844
         },
         {
-          "name": "consumes a dropped Create result by its original Q on a successor connection",
+          "name": "rr-s1-commit-path h: acknowledges an all-settled Create page without reading Core",
           "path": "apps/nanocore/src/runtime/nanohost-create-receipt.test.ts",
-          "lineStart": 157,
-          "lineEnd": 157
-        },
-        {
-          "name": "holds a possibly delivered Create when the successor reports a missing key",
-          "path": "apps/nanocore/src/runtime/nanohost-create-receipt.test.ts",
-          "lineStart": 187,
-          "lineEnd": 187
-        },
-        {
-          "name": "carries a queued Create once after reconnect when no prior write took place",
-          "path": "apps/nanocore/src/runtime/nanohost-create-receipt.test.ts",
-          "lineStart": 219,
-          "lineEnd": 219
+          "lineStart": 14,
+          "lineEnd": 14
         }
       ]
     },
@@ -1643,8 +1631,8 @@
           "kind": "typescript-schema",
           "symbol": "worker.collection-lost",
           "path": "apps/nanocore/src/storage/work-observations.ts",
-          "lineStart": 282,
-          "lineEnd": 282
+          "lineStart": 1244,
+          "lineEnd": 1244
         }
       ],
       "tests": [
