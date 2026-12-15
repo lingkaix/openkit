@@ -226,7 +226,6 @@ import {
 } from './db.js';
 import { ExecutionAttemptRefusal } from './execution-attempt-codecs.js';
 import type { ControlHarnessLifecycleInput } from './harness-lifecycle-codecs.js';
-import { createNanoHostCoreReads } from './nanohost-core-reads-factory.js';
 import {
   NanoHostWorkerRetirementCoveredSchema,
   nanoHostPhysicalCleanupFenceRef,
@@ -3982,6 +3981,7 @@ export function reserveCoreIdleCleanupInDb(
   db: CoreDb,
   input: IdleCleanupIntent,
   native: CoreDb['sqlite'] | undefined,
+  nativeRead: Pick<NanoHostCoreReads, 'readResident'>,
   desiredBridge: CoreJournalDesiredBridge,
   hooks: CoreJournalWorkerHooks
 ): string {
@@ -4065,9 +4065,6 @@ export function reserveCoreIdleCleanupInDb(
       input.originPhysicalEpoch,
       nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId)
     ) as { id: string; drain: string } | undefined;
-  const nativeRead = createNanoHostCoreReads({
-    read: (query) => ({ state: 'ready', value: query(native) }),
-  });
   const originalDrain = refusal ? nativeRead.readResident(input.sandboxBindingRef) : undefined;
   const idleCohort =
     cleanup && resident?.drain === 'draining'
@@ -5330,8 +5327,10 @@ export function applyControlCoreJournal(
     );
     return null;
   }
-  if (input.kind === 'idle-intent')
-    return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative, desiredBridge, hooks);
+  if (input.kind === 'idle-intent') {
+    if (!nanoHost) throw new CoreJournalRefusal('Idle cleanup requires the pinned Native reader.');
+    return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative, nanoHost, desiredBridge, hooks);
+  }
   throw new CoreJournalRefusal('Unknown Core journal operation.');
 }
 

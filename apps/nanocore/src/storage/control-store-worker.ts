@@ -5068,19 +5068,7 @@ const transactionHandlers: {
                     undefined,
                     sqlite
                   );
-                const nanoHostReads = createNanoHostCoreReads({
-                  read: (query) => {
-                    try {
-                      return { state: 'ready', value: query(sqlite) };
-                    } catch {
-                      return {
-                        state: 'unavailable',
-                        owner: 'nanohost',
-                        reason: 'recovery-required',
-                      };
-                    }
-                  },
-                });
+                const nanoHostReads = createNanoHostCoreReads(sqlite);
                 const input = journalInput;
                 if (input.kind === 'undelivered-refusal-successor') {
                   if (!request.workspaceOwnerIdentity) throw new ControlProductPreconditionError();

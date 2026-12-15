@@ -1664,37 +1664,35 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
             const { actor, replaceNow, affectedStorage, residentMembers, requestId, target } =
               input;
             const coreDb = options.coreDb!;
-            const readResidentBinding = (storageRef: string) => {
+            if (affectedStorage.length !== 1)
+              throw new Error('Resident storage group is unavailable.');
+            const expected = affectedStorage[0]!;
+            const requireAuthority = async () => {
               const read =
                 nanoHostStorage.state === 'ready'
-                  ? nanoHostStorage.value.owner.read((sqlite) =>
-                      getWorkerStorageBinding({ sqlite }, { storageRef })
-                    )
+                  ? await nanoHostStorage.value.owner.readSnapshot('nanohost.resident-placement', [
+                      expected.storageRef,
+                    ])
                   : nanoHostStorage;
               if (read.state !== 'ready')
                 throw new WorkerEnvironmentOperationError(
                   'recovery_required',
                   'NanoHost resident storage requires recovery.'
                 );
-              return read.value;
-            };
-            const requireAuthority = () => {
               workerEnvironmentPreparation.readResolved({ actor }, input.resolvedCandidate);
-              for (const ref of affectedStorage) {
-                const binding = readResidentBinding(ref.storageRef);
-                if (
-                  !binding ||
-                  !binding.contributors.every(
-                    (contributor) =>
-                      contributor.workspaceId === replaceNow.workspaceId &&
-                      contributor.responsibleUserId === actor.userId &&
-                      workspaceIdForOwner(
-                        sharedStore.getThread(contributor.workspaceId, contributor.threadId).owner
-                      ) === replaceNow.workspaceId
-                  )
+              const { binding } = read.value;
+              if (
+                !binding ||
+                !binding.contributors.every(
+                  (contributor) =>
+                    contributor.workspaceId === replaceNow.workspaceId &&
+                    contributor.responsibleUserId === actor.userId &&
+                    workspaceIdForOwner(
+                      sharedStore.getThread(contributor.workspaceId, contributor.threadId).owner
+                    ) === replaceNow.workspaceId
                 )
-                  throw new Error('Worker source audience changed.');
-              }
+              )
+                throw new Error('Worker source audience changed.');
               requireAdministratorOperation(coreDb, actor, 'workspace.configure');
               if (
                 !isWorkspaceOperationAuthorized(coreDb, actor, replaceNow.workspaceId, {
@@ -1704,17 +1702,14 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
                 })
               )
                 throw new Error('Worker environment authority changed.');
+              return { binding, placement: read.value.placement };
             };
-            requireAuthority();
-            if (affectedStorage.length !== 1)
-              throw new Error('Resident storage group is unavailable.');
-            const expected = affectedStorage[0]!;
-            const before = readResidentBinding(expected.storageRef);
+            const { binding: before } = await requireAuthority();
             if (!before || before.revision !== expected.expectedRevision)
               throw new Error('Worker storage changed.');
             for (const member of residentMembers) {
               if (!member.turnId) continue;
-              requireAuthority();
+              await requireAuthority();
               const turn = sharedStore.getTurn(
                 replaceNow.workspaceId,
                 member.threadId,
@@ -1739,8 +1734,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
                 throw new Error('Worker still requires human intervention.');
               await markSchedulerAttemptForTerminalTurn(coreDb, terminal);
             }
-            requireAuthority();
-            const released = readResidentBinding(before.storageRef);
+            const { binding: released } = await requireAuthority();
             if (
               !released ||
               released.scopeDigest !== before.scopeDigest ||
@@ -1789,32 +1783,11 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
                 },
               }).catch(reject);
             });
-            requireAuthority();
-            const after = readResidentBinding(before.storageRef);
+            const { binding: after, placement } = await requireAuthority();
             const image = workerEnvironmentPreparation.readResolved(
               { actor },
               input.resolvedCandidate
             ).resolved.image;
-            const sandboxBindingRef = after?.currentSandboxBindingRef;
-            const sandbox =
-              sandboxBindingRef && nanoHostStorage.state === 'ready'
-                ? nanoHostStorage.value.owner.read(
-                    (sqlite) =>
-                      sqlite
-                        .prepare(
-                          'SELECT image_digest AS imageDigest, health_state AS health, cleanup_state AS cleanup FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
-                        )
-                        .get(sandboxBindingRef) as
-                        | { imageDigest: string; health: string; cleanup: string }
-                        | undefined
-                  )
-                : undefined;
-            if (sandbox?.state === 'unavailable')
-              throw new WorkerEnvironmentOperationError(
-                'recovery_required',
-                'NanoHost replacement evidence requires recovery.'
-              );
-            const placement = sandbox?.value;
             const disposition =
               after?.state === 'attached' &&
               after.attachmentGeneration > before.attachmentGeneration &&
@@ -2748,10 +2721,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
 
   let channelServices: ChannelServices | undefined;
   const communicationStorage = options.communicationStorage;
-  const readNanoHostTarget =
-    nanoHostStorage.state === 'ready'
-      ? nanoHostStorage.value.owner.readRuntimeTarget
-      : () => nanoHostStorage;
+
   const readNanoHostTargetAsync =
     nanoHostStorage.state === 'ready' && nanoHostStorage.value.v2
       ? (targetId: string, signal?: AbortSignal) =>
@@ -3683,7 +3653,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     ...(nanoHostConfig ? { nanoHostConfig } : {}),
     dataRoot,
     nanoHostSessionAuthority: nanohostTransportSessionAuthority,
-    readNanoHostTarget,
+
     ...(readNanoHostTargetAsync ? { readNanoHostTargetAsync } : {}),
     ...(nanoHostEnrollment ? { nanoHostEnrollment } : {}),
     ...(nanoHostAdministratorTransport ? { nanoHostAdministratorTransport } : {}),
@@ -3752,7 +3722,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     ...(nanoHostConfig ? { nanoHostConfig } : {}),
     dataRoot,
     nanoHostSessionAuthority: nanohostTransportSessionAuthority,
-    readNanoHostTarget,
+
     ...(readNanoHostTargetAsync ? { readNanoHostTargetAsync } : {}),
     ...(nanoHostEnrollment ? { nanoHostEnrollment } : {}),
     ...(nanoHostAdministratorTransport ? { nanoHostAdministratorTransport } : {}),

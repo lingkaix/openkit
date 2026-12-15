@@ -142,7 +142,7 @@ export function createAdministratorCleanupOperationImplementations(
       requireAdministrator(coreDb, actor);
       return result;
     },
-    'administration.cleanup-read': (_input, context) => {
+    'administration.cleanup-read': async (_input, context) => {
       const actor = publicOperationActor(context);
       const coreDb = dependencies.coreDb;
       if (!coreDb) throw unavailable();
@@ -289,9 +289,9 @@ export function createAdministratorCleanupOperationImplementations(
         }
       }
       requireAdministrator(coreDb, actor);
-      let runtime: ReturnType<typeof readRuntimeCleanupView>;
+      let runtime: Awaited<ReturnType<typeof readRuntimeCleanupView>>;
       try {
-        runtime = readRuntimeCleanupView({
+        runtime = await readRuntimeCleanupView({
           coreDb,
           ...(dependencies.nanoHostCleanupOwner
             ? { nanoHostCleanupOwner: dependencies.nanoHostCleanupOwner }

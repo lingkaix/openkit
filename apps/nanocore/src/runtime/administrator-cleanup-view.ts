@@ -14,6 +14,7 @@ import {
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
 import { OperationError } from '../operation-error.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { StorageResult } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
@@ -56,7 +57,7 @@ export interface ReadRuntimeCleanupViewInput {
   /** Selected NanoHost owner for all physical observations. */
   readonly nanoHostCleanupOwner?: StorageResult<
     'nanohost',
-    Pick<AdmittedNanoHostTransportStorage['owner'], 'read'>
+    Pick<AdmittedNanoHostTransportStorage['owner'], 'readSnapshot'>
   >;
   /** Original authenticated actor, not an ActorRef or retained eligibility result. */
   readonly actor: Actor | undefined;
@@ -97,7 +98,76 @@ const sourceSelects: Record<Exclude<RuntimeSource, 'execution-attempt'>, string>
  * @throws OperationError when authority storage or the Core snapshot is unavailable.
  * @throws RangeError when an internal budget cannot carry the required metadata or exceeds a cap.
  */
-export function readRuntimeCleanupView(input: ReadRuntimeCleanupViewInput): RuntimeCleanupView {
+export async function readRuntimeCleanupView(
+  input: ReadRuntimeCleanupViewInput
+): Promise<RuntimeCleanupView> {
+  requireAdministrator(input);
+  requireBudgets(input);
+  const params = {
+    actor: input.actor,
+    observedAt: input.now.toISOString(),
+    maxEntries: input.maxEntries,
+    maxBytes: input.maxBytes,
+  };
+  const native = input.nanoHostCleanupOwner;
+  try {
+    if (native?.state === 'ready' && input.maxEntries > 0) {
+      const pair = await native.value.readSnapshot('nanohost.core-cleanup-view', [params]);
+      if (pair.state === 'ready') return admitProjection(pair.value);
+    }
+    const core = await getControlStoreWorkerClient().readCoreSnapshotAtRoot(
+      input.coreDb.dataRoot,
+      'core.cleanup-view',
+      params
+    );
+    if (core.state !== 'value') throw unavailable(core.state);
+    return admitProjection(core.value);
+  } finally {
+    requireAdministrator(input);
+  }
+}
+
+export type CleanupProjectionInput = Pick<
+  ReadRuntimeCleanupViewInput,
+  'actor' | 'maxEntries' | 'maxBytes'
+> & { readonly observedAt: string };
+type Projection =
+  | { kind: 'view'; view: RuntimeCleanupView }
+  | { kind: 'denied' | 'unavailable' | 'budget' };
+
+function admitProjection(result: Projection) {
+  if (result.kind === 'denied') throw new DeploymentAdminRequiredError();
+  if (result.kind === 'budget')
+    throw new RangeError('The runtime cleanup byte budget cannot carry source coverage.');
+  if (result.kind === 'view') return result.view;
+  throw unavailable(result.kind);
+}
+
+/** Worker-only. Both handles are already inside their verified short snapshots. */
+export function projectRuntimeCleanupView(
+  coreDb: CoreDb,
+  params: CleanupProjectionInput,
+  native?: Database.Database
+): Projection {
+  try {
+    const view = projectSources({ ...params, coreDb, now: new Date(params.observedAt) }, native);
+    return { kind: 'view', view };
+  } catch (error) {
+    return {
+      kind:
+        error instanceof DeploymentAdminRequiredError
+          ? 'denied'
+          : error instanceof RangeError
+            ? 'budget'
+            : 'unavailable',
+    };
+  }
+}
+
+function projectSources(
+  input: ReadRuntimeCleanupViewInput,
+  native: Database.Database | undefined
+): RuntimeCleanupView {
   requireAdministrator(input);
   const observedAt = input.now.toISOString();
   requireBudgets(input);
@@ -176,43 +246,17 @@ export function readRuntimeCleanupView(input: ReadRuntimeCleanupViewInput): Runt
     if (metadataBytes(result) + itemBytes > input.maxBytes) exhausted = 'byte_limit';
   }
 
-  try {
-    input.coreDb.sqlite.transaction(() => {
-      const [execution, ...nativeSources] = result.sources;
-      observeSource(execution!, input.coreDb.sqlite);
-      const native = input.nanoHostCleanupOwner;
-      const coreItemCount = result.items.length;
-      // The four Native sources and their RuntimeTarget comparisons use one owner snapshot.
-      let admitted = false;
-      if (native?.state === 'ready' && !exhausted && result.items.length < input.maxEntries) {
-        try {
-          admitted =
-            native.value.read((sqlite) =>
-              sqlite.transaction(() => {
-                for (const source of nativeSources) observeSource(source, sqlite);
-              })()
-            ).state === 'ready';
-        } catch (error) {
-          if (error instanceof DeploymentAdminRequiredError || error instanceof OperationError)
-            throw error;
-        }
-      }
-      if (!admitted) {
-        result.items.length = coreItemCount;
-        for (const source of nativeSources) {
-          requireAdministrator(input);
-          markUnavailable(source);
-          if (exhausted || result.items.length === input.maxEntries)
-            source.reasons.unshift(exhausted ?? 'count_limit');
-        }
-      }
-    })();
-  } catch (error) {
-    if (error instanceof DeploymentAdminRequiredError || error instanceof OperationError)
-      throw error;
-    throw unavailable(error);
+  const [execution, ...nativeSources] = result.sources;
+  observeSource(execution!, input.coreDb.sqlite);
+  for (const source of nativeSources) {
+    if (native) observeSource(source, native);
+    else {
+      requireAdministrator(input);
+      markUnavailable(source);
+      if (exhausted || result.items.length === input.maxEntries)
+        source.reasons.unshift(exhausted ?? 'count_limit');
+    }
   }
-  // Publication authority is current after the snapshot, rather than pinned by its earlier read.
   requireAdministrator(input);
   result.incomplete = result.sources.some((source) => source.incomplete);
   // Admission includes actual coverage metadata, not only item bytes. No new source reads or

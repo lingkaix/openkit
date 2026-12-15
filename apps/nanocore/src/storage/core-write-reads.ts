@@ -92,6 +92,12 @@ export interface SandboxRuntimeSnapshotRow {
  * Zero `unknown` result types: every query name fixes both its params and concrete return shape.
  */
 export interface CoreWriteReadQueryMap extends OwnerReadQueries {
+  readonly 'core.cleanup-view': {
+    readonly params: import('../runtime/administrator-cleanup-view.js').CleanupProjectionInput;
+    readonly result: ReturnType<
+      typeof import('../runtime/administrator-cleanup-view.js').projectRuntimeCleanupView
+    >;
+  };
   readonly 'workspace.release-steps': {
     readonly params: {
       readonly attemptId: string;

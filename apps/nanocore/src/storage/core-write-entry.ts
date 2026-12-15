@@ -954,8 +954,32 @@ export function createCoreWriteEntry<
     const deadline = input.kind === 'product-readback' ? input.deadline : input.request.deadline;
     const options = { signal, deadline };
     try {
-      while (hasConflictingBackupTicket([trackKey]))
-        await waitForDatabaseHoldReleased(trackKey, options);
+      // A paired observation owns both physical flights until the read worker actually stops.
+      const paired =
+        input.kind === 'snapshot' && input.request.queryName.startsWith('nanohost.core-');
+      const peerKey =
+        paired && input.opening?.dataRoot
+          ? `core:${coreDbPath(input.opening.dataRoot)}`
+          : undefined;
+      const peer = peerKey ? deps.openings.get(peerKey) : undefined;
+      const keys = peerKey ? [trackKey, peerKey] : [trackKey];
+      for (;;) {
+        const blocked = keys.find((key) => hasConflictingBackupTicket([key]));
+        if (!blocked) break;
+        await waitForDatabaseHoldReleased(blocked, options);
+      }
+      if (
+        paired &&
+        (!peerKey ||
+          !peer?.acknowledged ||
+          !peer.identity ||
+          peer.retirement ||
+          peer.closing ||
+          deps.openings.get(peerKey) !== peer ||
+          hosts[peer.hostIndex]!.failed ||
+          reconciler.isHostIsolated(peer.hostIndex))
+      )
+        throw new ControlStoreWorkerError('unavailable', 'not-committed');
       assertAdmitted(options);
       const opening = deps.openings.get(trackKey);
       const transient = input.kind === 'snapshot' && input.trackDatabaseKey !== undefined;
@@ -977,7 +1001,9 @@ export function createCoreWriteEntry<
       if (!opening) transientInFlightReads.set(trackKey, reads);
       const flight = Promise.withResolvers<unknown>();
       reads.add(flight.promise);
+      peer?.inFlightReads.add(flight.promise);
       const release = () => {
+        peer?.inFlightReads.delete(flight.promise);
         reads.delete(flight.promise);
         if (!opening && !reads.size) transientInFlightReads.delete(trackKey);
         completeBackupDrain();
@@ -986,7 +1012,20 @@ export function createCoreWriteEntry<
       const dispatch = async () => {
         try {
           return await (input.kind === 'snapshot'
-            ? readWorkerClient.readSnapshot(input.opening, input.request, signal)
+            ? readWorkerClient.readSnapshot(
+                input.opening,
+                input.request,
+                signal,
+                peerKey && peer?.identity
+                  ? {
+                      databaseKey: peerKey,
+                      path: peer.path,
+                      identity: peer.identity,
+                      openingGeneration: peer.openingGeneration,
+                      dataRoot: peer.command.dataRoot,
+                    }
+                  : undefined
+              )
             : input.kind === 'capture-gate'
               ? readWorkerClient.readCaptureGate(input.opening, input.request, signal)
               : readWorkerClient.readProductReadback({

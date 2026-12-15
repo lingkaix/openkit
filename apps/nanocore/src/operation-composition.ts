@@ -78,7 +78,6 @@ import { createRecoveryOperationImplementations } from './runtime/worker-recover
 import { createWorkspaceSyncOperationImplementations } from './runtime/workspace-sync-operations.js';
 import { createServerThreadOperations } from './server-thread-operations.js';
 import type { FileStorageAdmission } from './storage/artifacts/file-admission.js';
-import type { StorageResult } from './storage/core-write-ports.js';
 import type { AsyncReadResult } from './storage/core-write-reads.js';
 import { createDataRootAdminOperationImplementations } from './storage/data-root-admin-operations.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
@@ -234,9 +233,7 @@ export interface OperationInvocationDependencies {
   readonly mode?: CoreMode;
   readonly nanoHostConfig?: Pick<OpenKitNanoHostConfig, 'identityId' | 'deploymentId'> &
     Partial<OpenKitNanoHostConfig>;
-  readonly readNanoHostTarget?: (
-    targetId: string
-  ) => StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>;
+
   /** Independent off-Main async NanoHost target reader (W6). */
   readonly readNanoHostTargetAsync?: (
     targetId: string,
@@ -309,9 +306,7 @@ export function createOperationImplementations(dependencies: OperationInvocation
       createOperationInvocation: (input) =>
         createOperationInvocation({
           ...input,
-          ...(dependencies.readNanoHostTarget
-            ? { readNanoHostTarget: dependencies.readNanoHostTarget }
-            : {}),
+
           ...(dependencies.readNanoHostTargetAsync
             ? { readNanoHostTargetAsync: dependencies.readNanoHostTargetAsync }
             : {}),
@@ -379,9 +374,7 @@ export function createOperationImplementations(dependencies: OperationInvocation
       ...(dependencies.nanoHostEnrollment
         ? { nanoHostEnrollment: dependencies.nanoHostEnrollment }
         : {}),
-      ...(dependencies.readNanoHostTarget
-        ? { readNanoHostTarget: dependencies.readNanoHostTarget }
-        : {}),
+
       ...(dependencies.readNanoHostTargetAsync
         ? { readNanoHostTargetAsync: dependencies.readNanoHostTargetAsync }
         : {}),

@@ -15,12 +15,11 @@ import {
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { readConfiguredNanoHostRuntimeTargetStatus } from '../runtime/nanohost-runtime-target.js';
 import {
   type NanoHostRuntimeTargetRecord,
   readConfiguredNanoHostRuntimeTargetStatusAsync,
 } from '../runtime/nanohost-runtime-target-records.js';
-import type { NanoHostCoreReads, StorageResult } from '../storage/core-write-ports.js';
+import type { StorageResult } from '../storage/core-write-ports.js';
 import type { AsyncReadResult } from '../storage/core-write-reads.js';
 import { type CoreDb, readDataRootDeploymentId } from '../storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
@@ -272,7 +271,6 @@ export function createNanoHostOperationImplementations({
   mode,
   nanoHostConfig,
   sessionAuthority,
-  readNanoHostTarget,
   readNanoHostTargetAsync,
   nanoHostEnrollment,
   administratorTransport,
@@ -282,7 +280,6 @@ export function createNanoHostOperationImplementations({
   readonly nanoHostConfig?: Pick<OpenKitNanoHostConfig, 'identityId' | 'deploymentId'> &
     Partial<OpenKitNanoHostConfig>;
   readonly sessionAuthority?: NanoHostTransportSessionAuthority;
-  readonly readNanoHostTarget?: NanoHostCoreReads['readTarget'];
   /** Independent off-Main async NanoHost target reader (W6). */
   readonly readNanoHostTargetAsync?: (
     targetId: string,
@@ -551,26 +548,20 @@ export function createNanoHostOperationImplementations({
       context?: AdmittedOperationContext
     ) => {
       context?.signal?.throwIfAborted();
-      if (readNanoHostTargetAsync && mode === 'server' && nanoHostConfig) {
-        return readConfiguredNanoHostRuntimeTargetStatusAsync({
-          mode,
-          nanoHostConfig,
-          readSnapshot: (targetId) => readNanoHostTargetAsync(targetId, context?.signal),
-        }).then((observation) =>
-          observation.ok
-            ? observation.status
-            : failure(observation.message, observation.code, observation.httpStatus)
-        );
-      }
-      const observation = readConfiguredNanoHostRuntimeTargetStatus({
-        coreDb,
+      return readConfiguredNanoHostRuntimeTargetStatusAsync({
         mode,
-        ...(readNanoHostTarget ? { readNanoHostTarget } : {}),
         ...(nanoHostConfig ? { nanoHostConfig } : {}),
-      });
-      if (!observation.ok)
-        return failure(observation.message, observation.code, observation.httpStatus);
-      return observation.status;
+        ...(readNanoHostTargetAsync
+          ? {
+              readSnapshot: (targetId: string) =>
+                readNanoHostTargetAsync(targetId, context?.signal),
+            }
+          : {}),
+      }).then((observation) =>
+        observation.ok
+          ? observation.status
+          : failure(observation.message, observation.code, observation.httpStatus)
+      );
     },
 
     'nanohost.token-issue': async (input, context) => {

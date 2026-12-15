@@ -1225,7 +1225,7 @@ export interface WorkerGovernanceBackend extends ExecutionBackend {
    */
   planSession(
     environmentPackage: AgentEnvironmentPackagePreview
-  ): WorkerGovernanceBackendSessionIdentity;
+  ): WorkerGovernanceBackendSessionIdentity | Promise<WorkerGovernanceBackendSessionIdentity>;
 
   /** Reads whether the one configured physical runtime can admit this secret-free package. */
   inspectMaterializationCapacity?(
