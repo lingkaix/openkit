@@ -1187,6 +1187,7 @@ type ControlStorePort = Pick<
   | 'recordResolvedAgentSetup'
   | 'recordCommandReceipt'
   | 'scopedNotebookSql'
+  | 'userNotebookStage'
   | 'userCapability'
   | 'coreBootAudit'
   | 'coreCapability'
@@ -8878,6 +8879,38 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       undefined,
       undefined,
       typeof owner === 'string' ? this.#openings.get(owner)?.command : owner
+    );
+  }
+
+  /** One User journal stage, with the receipt and its Audit in the same deciding transaction. */
+  async userNotebookStage(
+    dataRoot: string,
+    input: import('./user-notebook-stage.js').UserNotebookStage
+  ): Promise<null> {
+    input = freezeEntry(input);
+    assertScopeAdmitted(dataRoot, 'user', input.userId);
+    const path = userDbPath(dataRoot, input.userId);
+    const database = `user:${path}`;
+    const command = { database, path, create: false, initialize: 'user' as const };
+    return this.runOperation(
+      async () => {
+        await this.open(command);
+        assertScopeAdmitted(dataRoot, 'user', input.userId);
+        const reply = await this.#entry.execute({
+          operation: 'user-notebook-stage',
+          database,
+          input,
+        });
+        if (reply.operation !== 'user-notebook-stage' || reply.result !== null)
+          throw new ControlStoreWorkerError('invalid-request', 'unknown');
+        return null;
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      command
     );
   }
 
