@@ -374,6 +374,7 @@ export type ReadStoppedWorkspaceTaskEvidence = <Value>(
 ) => Promise<Awaited<Value>>;
 
 export interface OfflineRecoveryAuthority {
+  readonly lock: ReturnType<typeof acquireDataRootLock>;
   readonly rootLockId: string;
   assertCurrent(): void;
   readVolumeRefs(workspaceId: string): Promise<string[]>;
@@ -411,6 +412,7 @@ export async function withRecoveryRoot<T>(
       (read) => withStoppedWorkspaceTaskEvidence(dataRoot, ownedLock, read),
       {
         rootLockId,
+        lock: ownedLock,
         assertCurrent,
         readVolumeRefs(workspaceId) {
           assertCurrent();

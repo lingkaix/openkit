@@ -90,6 +90,7 @@ import {
   getWorkerStorageBindingForSandbox,
   isWorkspaceWorkerStorageProvedAbsent,
   listWorkerStorageBindings,
+  readWorkspaceStorageCleanupCensus,
   selectWorkerStorageBinding,
   WorkerStorageBindingError,
   type WorkerStorageSelectionInput,
@@ -231,6 +232,8 @@ const localOwnerQueries = {
     sqlite: Database.Database,
     input: Parameters<typeof matchesAcceptedWorkerControlSequence>[1]
   ) => matchesAcceptedWorkerControlSequence({ sqlite }, input),
+  'nanohost.workspace-deletion-volumes': (sqlite: Database.Database, workspaceId: string) =>
+    readWorkspaceStorageCleanupCensus({ sqlite }, workspaceId),
   'nanohost.workspace-storage-absent': (sqlite: Database.Database, workspaceId: string) =>
     isWorkspaceWorkerStorageProvedAbsent({ sqlite }, workspaceId),
   'nanohost.rejected-evidence': (sqlite: Database.Database, workspaceId: string) =>
