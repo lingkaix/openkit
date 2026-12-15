@@ -355,13 +355,24 @@ describe('bounded receipt public operation contract', () => {
         }
         return result;
       });
-      vi.spyOn(client, 'readUserSnapshot').mockImplementation(
-        (dataRoot, userId, queryName, params) =>
-          read(dataRoot, userId, queryName, params).then((result) => {
-            if (queryName.startsWith('user.')) revoked = true;
+      if (operation === 'thread.mark-read') {
+        const initialize = serverOwnerBindings.initializeUserStorage;
+        vi.spyOn(serverOwnerBindings, 'initializeUserStorage').mockImplementation(
+          async (worker, dataRoot, userId) => {
+            const result = await initialize(worker, dataRoot, userId);
+            revoked = true;
             return result;
-          })
-      );
+          }
+        );
+      } else {
+        vi.spyOn(client, 'readUserSnapshot').mockImplementation(
+          (dataRoot, userId, queryName, params) =>
+            read(dataRoot, userId, queryName, params).then((result) => {
+              if (queryName === 'user.thread-membership') revoked = true;
+              return result;
+            })
+        );
+      }
       // Current admission may hide an inaccessible Thread as not found.
       expect([403, 404]).toContain((await request(operation, [eligible[34]!])).status);
       expect(refused).toBe(true);

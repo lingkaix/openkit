@@ -176,6 +176,7 @@ it('refuses quarantined existing and missing Users before native admission or la
     key = `user:${f.path}`;
   await initializeUserStorage(f.client, f.root, f.userId);
   await f.client.close(key);
+  expect(acks('close', key)).toHaveLength(1);
   expect(existsSync(`${f.path}-wal`)).toBe(false);
   expect(existsSync(`${f.path}-shm`)).toBe(false);
   const missingId = allocateEntityId('usr'),
@@ -183,7 +184,10 @@ it('refuses quarantined existing and missing Users before native admission or la
     missingRoot = dirname(dirname(missingPath)),
     userRoot = dirname(dirname(f.path));
   expect(existsSync(missingRoot)).toBe(false);
-  const retained = snapshot(userRoot);
+  const retained = snapshot(userRoot),
+    offerCount = posts('open', key).length;
+  observed.selected.add(f.path);
+  observed.selected.add(missingPath);
   refuseScope(f.root, { scope: 'user', id: f.userId, check: 'records' });
   refuseScope(f.root, { scope: 'user', id: missingId, check: 'records' });
   const existing = await f.client.readUserSnapshot(f.root, f.userId, 'user.readiness', []);
@@ -196,6 +200,9 @@ it('refuses quarantined existing and missing Users before native admission or la
   });
   expect(existing).toEqual({ state: 'unavailable', owner: 'user', reason: 'recovery-required' });
   expect(missing).toEqual({ state: 'unavailable', owner: 'user', reason: 'recovery-required' });
+  expect(posts('open', key)).toHaveLength(offerCount);
+  expect(posts('open', `user:${missingPath}`)).toHaveLength(0);
+  expect(observed.main).toHaveLength(0);
   expect(snapshot(userRoot)).toEqual(retained);
   expect(existsSync(missingRoot)).toBe(false);
 });
@@ -205,11 +212,17 @@ it('reports a genuinely absent admitted User as missing without creating its dir
     missingId = allocateEntityId('usr'),
     missingPath = userDbPath(f.root, missingId),
     scopeRoot = dirname(dirname(missingPath));
+  observed.selected.add(missingPath);
   expect(existsSync(scopeRoot)).toBe(false);
   const selected = await f.client.readUserSnapshot(f.root, missingId, 'user.readiness', []);
   expect(selected).toEqual({ state: 'unavailable', owner: 'user', reason: 'missing' });
+  expect(posts('open', `user:${missingPath}`)).toHaveLength(0);
+  expect(observed.main).toHaveLength(0);
   expect(existsSync(scopeRoot)).toBe(false);
   await f.client.checkpoint(f.coreKey);
+  expect(acks('checkpoint', f.coreKey)).toHaveLength(1);
+  expect(posts('open', `user:${missingPath}`)).toHaveLength(0);
+  expect(observed.main).toHaveLength(0);
   expect(existsSync(scopeRoot)).toBe(false);
   report('missing', {
     selected,
@@ -221,6 +234,7 @@ it('joins the real pending original User OPEN acknowledgement before named readi
   const f = await fixture(),
     key = `user:${f.path}`;
   expect(existsSync(f.path)).toBe(false);
+  observed.selected.add(f.path);
   observed.holdPath = f.path;
   const captured = new Promise<void>((resolve) => {
     observed.captured = resolve;
@@ -242,10 +256,15 @@ it('joins the real pending original User OPEN acknowledgement before named readi
     await f.client.checkpoint(f.coreKey); // A genuine sibling ACK proves event-loop progress while User readiness remains held.
     expect(resolved).toBe(false);
     expect(originalSettled).toBe(false);
+    expect(posts('open', key)).toHaveLength(1);
+    expect(acks('open', key)).toHaveLength(0);
+    expect(observed.main).toHaveLength(0);
   } finally {
     observed.release?.();
   }
   const readiness = await Promise.all([original, selected]).then(([, result]) => result);
+  expect(acks('open', key)).toHaveLength(1);
+  expect(observed.main).toHaveLength(0);
   expect(readiness).toEqual({ state: 'ready', value: true });
   const journal = JSON.parse(
     readFileSync(new URL('../../drizzle/user/meta/_journal.json', import.meta.url), 'utf8')
@@ -262,6 +281,7 @@ it('joins the real pending original User OPEN acknowledgement before named readi
     currentJournal: timestamps,
   });
   await f.client.close(key);
+  expect(acks('close', key)).toHaveLength(1);
   expect(existsSync(`${f.path}-wal`)).toBe(false);
   expect(existsSync(`${f.path}-shm`)).toBe(false);
 });

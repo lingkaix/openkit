@@ -26,6 +26,7 @@ import {
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { registerUserKnowledgeSource } from '../knowledge/scoped-knowledge-sources.js';
 import { scanUserMemoryMaintenance } from '../knowledge/user-memory-schedule.js';
+import * as operationContract from '../operation-contract.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
 import { createApp } from '../test-support/app.js';
 import {
@@ -60,7 +61,8 @@ const fault = vi.hoisted(() => ({
     | undefined
     | ((event: 'posted' | 'reply', worker: NativeWorker, value: unknown) => void),
   fence: false,
-  gate: new SharedArrayBuffer(8),
+  gate: new SharedArrayBuffer(12),
+  readerChallenge: undefined as undefined | { readonly: boolean; queryOnly: number; code: string },
   handles: [] as Array<{ open: boolean; readonly: boolean }>,
   createdOnMain: 0,
   nativeOpened: 0,
@@ -168,7 +170,42 @@ vi.mock('node:worker_threads', async (load) => {
             }
           });
           const prepare = Original.prototype.prepare;
+          const challenged = new WeakSet();
           Original.prototype.prepare = function (...args) {
+            if (
+              selectedPaths.has(this.name) &&
+              gate.length > 2 &&
+              Atomics.load(gate, 2) === 1 &&
+              !challenged.has(this)
+            ) {
+              const readonly = this.readonly === true;
+              let queryOnly = -1;
+              try {
+                queryOnly = Number(this.pragma('query_only', { simple: true }));
+              } catch (error) {}
+              if (readonly || queryOnly === 1) {
+              challenged.add(this);
+              let code = 'NO_ERROR';
+              try {
+                this.exec('SAVEPOINT cold_current_user_read_challenge');
+                Reflect.apply(prepare, this, [
+                  'DELETE FROM __drizzle_migrations WHERE id = (SELECT id FROM __drizzle_migrations ORDER BY id LIMIT 1)',
+                ]).run();
+                code = 'WROTE';
+              } catch (error) {
+                code = error && error.code ? String(error.code) : 'UNCLASSIFIED';
+              } finally {
+                try { this.exec('ROLLBACK TO cold_current_user_read_challenge'); } catch (error) {}
+                try { this.exec('RELEASE cold_current_user_read_challenge'); } catch (error) {}
+              }
+              parentPort.postMessage({
+                coldUserFixture: 'reader-challenge',
+                readonly,
+                queryOnly,
+                code,
+              });
+              }
+            }
             // Count and hold the real writable User owner before migration SQL, not its readonly preflight.
             if (selectedPaths.has(this.name) && this.readonly === false && !seen.has(this)) {
               seen.add(this);
@@ -226,6 +263,15 @@ vi.mock('node:worker_threads', async (load) => {
           return true;
         }
         if (event === 'message' && signal?.coldUserFixture) {
+          if (signal.coldUserFixture === 'reader-challenge') {
+            const challenge = signal as { readonly?: boolean; queryOnly?: number; code?: string };
+            fault.readerChallenge = {
+              readonly: challenge.readonly === true,
+              queryOnly: Number(challenge.queryOnly),
+              code: String(challenge.code),
+            };
+            return true;
+          }
           if (signal.coldUserFixture === 'opened') {
             fault.nativeOpened++;
             fault.userHost = this;
@@ -269,7 +315,8 @@ afterEach(async () => {
   fault.observeNative = undefined;
   fault.userPath = '';
   fault.fence = false;
-  fault.gate = new SharedArrayBuffer(8);
+  fault.gate = new SharedArrayBuffer(12);
+  fault.readerChallenge = undefined;
   fault.handles.length = 0;
   fault.sqlErrors.length = 0;
   fault.createdOnMain = 0;
@@ -405,17 +452,30 @@ for (const operation of [
         status: 200,
         body: { page: { content } },
       });
-    if (operation === 'thread.mark-read') {
-      expect(existsSync(fault.userPath)).toBe(true);
-      expect(
-        await getControlStoreWorkerClient().readUserSnapshot(
-          f.dataRoot,
-          f.userId,
-          'user.thread-membership',
-          [f.workspace.id, f.thread.id]
-        )
-      ).toEqual({ state: 'ready', value: [f.item.id] });
+    if (operation === 'thread.read-state' || operation === 'conversation.navigation') {
+      expect(fault.nativeOpened, 'a public read must not create the User').toBe(0);
+      expect(fault.userOpenIds.size).toBe(0);
+      expect(fault.createdOnMain).toBe(0);
+      expect(fault.sqlErrors).toEqual([]);
+      expect(existsSync(fault.userPath)).toBe(false);
+      return;
     }
+    expect(fault.nativeOpened).toBe(1);
+    expect(fault.userOpenIds.size).toBe(1);
+    expect(fault.createdOnMain).toBe(0);
+    expect(fault.sqlErrors).toEqual([]);
+    expect(existsSync(fault.userPath)).toBe(true);
+    expect(
+      await getControlStoreWorkerClient().readUserSnapshot(
+        f.dataRoot,
+        f.userId,
+        'user.thread-membership',
+        [f.workspace.id, f.thread.id]
+      )
+    ).toEqual({
+      state: 'ready',
+      value: operation === 'thread.mark-read' ? [f.item.id] : [],
+    });
   });
 }
 it('native User opening precedes the scheduled Memory dependency-preparation boundary', async () => {
@@ -451,15 +511,49 @@ it('native User opening precedes the scheduled Memory dependency-preparation bou
   });
   expect(dependencies).toHaveBeenCalledTimes(1);
 });
-it('serves the public User read after the first create without a Main constructor hold', async () => {
+it('races two public owners against the pending first User creation', async () => {
   const f = await fixture();
-  expect(await f.call('thread.read-state', f.owner)).toEqual({
-    status: 200,
-    body: { scope: 'window', readItemIds: [], unreadItemIds: [f.item.id] },
+  fault.fence = true;
+  const gate = new Int32Array(fault.gate),
+    held = deferred(),
+    secondEntered = deferred();
+  fault.reached = held.resolve;
+  Atomics.store(gate, 0, 1);
+  const first = f.call('thread.mark-read', { ...f.owner, itemIds: [f.item.id] });
+  pending.push(first);
+  await Promise.race([
+    held.promise,
+    first.then(() => {
+      throw new Error('Mark-read bypassed the writable User constructor hold');
+    }),
+  ]);
+  expect(existsSync(fault.userPath)).toBe(true);
+  expect(fault.nativeOpened).toBe(1);
+  expect(fault.userOpenIds.size).toBe(1);
+  expect(fault.createdOnMain).toBe(0);
+  expect(fault.sqlErrors).toEqual([]);
+  const originalActor = operationContract.publicOperationActor;
+  vi.spyOn(operationContract, 'publicOperationActor').mockImplementation((...args) => {
+    const actor = originalActor(...args);
+    secondEntered.resolve();
+    return actor;
   });
-  expect((await f.call('conversation.navigation', { workspaceId: f.workspace.id })).status).toBe(
-    200
-  );
+  const second = f.call('conversation.navigation', { workspaceId: f.workspace.id });
+  pending.push(second);
+  await secondEntered.promise;
+  expect(fault.userOpenIds.size).toBe(1);
+  expect(fault.nativeOpened).toBe(1);
+  Atomics.store(gate, 1, 1);
+  Atomics.notify(gate, 1);
+  expect(await first).toEqual({
+    status: 200,
+    body: { scope: 'window', acknowledgedItemIds: [f.item.id] },
+  });
+  expect((await second).status).toBe(200);
+  expect(fault.nativeOpened).toBe(1);
+  expect(fault.userOpenIds.size).toBe(1);
+  expect(fault.createdOnMain).toBe(0);
+  expect(fault.sqlErrors).toEqual([]);
 });
 it('rechecks a genuinely revoked credential after native User initialization before mark-read publication', async () => {
   const f = await fixture(true);
@@ -702,6 +796,11 @@ it('natively upgrades an authentic original User journal prefix before readonly 
     status: 200,
     body: { scope: 'window', acknowledgedItemIds: [f.item.id] },
   });
+  expect(fault.nativeOpened).toBe(1);
+  expect(fault.userOpenIds.size).toBe(1);
+  expect(fault.createdOnMain).toBe(0);
+  expect(fault.sqlErrors).toEqual([]);
+  expect(existsSync(fault.userPath)).toBe(true);
   const applied = withUserEvidence(f.dataRoot, f.userId, (sqlite) => ({
     ids: listAppliedNativeMigrationIds(sqlite, 'user'),
     rows: sqlite.prepare('SELECT * FROM __drizzle_migrations ORDER BY id').all(),
@@ -794,50 +893,120 @@ it('acknowledges the existing native User owner before returning a cold current 
     status: 200,
     body: { scope: 'window', acknowledgedItemIds: [f.item.id] },
   });
-  const client = getControlStoreWorkerClient();
-  const membership = [f.workspace.id, f.thread.id] as const;
-  const migrationSql = 'SELECT * FROM __drizzle_migrations ORDER BY id';
-  const schemaSql =
-    "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name";
-  expect(
-    await client.readUserSnapshot(f.dataRoot, f.userId, 'user.thread-membership', membership)
-  ).toEqual({ state: 'ready', value: [f.item.id] });
-  const journal = readUserEvidence(f.dataRoot, f.userId, migrationSql);
-  const schema = readUserEvidence(f.dataRoot, f.userId, schemaSql);
-  expect(journal.length).toBeGreaterThan(0);
   const identity = statSync(fault.userPath);
+  const client = getControlStoreWorkerClient();
   const database = `user:${fault.userPath}`;
+  const membership = [f.workspace.id, f.thread.id] as const;
+  let sequence = 0;
+  let phase = 'initial-close';
+  type Command = {
+    id: number;
+    operation: string;
+    path: string | undefined;
+    create: boolean | undefined;
+    initialize: string | undefined;
+    phase: string;
+    posted: number;
+  };
+  const requests = new Map<NativeWorker, Map<number, Command>>();
+  const acks: Array<Command & { acknowledged: number }> = [];
+  const errors: Command[] = [];
+  fault.observeNative = (event, worker, value) => {
+    if (typeof value !== 'object' || value === null) return;
+    const message = value as {
+      id?: number;
+      operation?: string;
+      database?: string;
+      path?: string;
+      create?: boolean;
+      initialize?: string;
+      status?: string;
+    };
+    if (typeof message.id !== 'number') return;
+    if (event === 'posted') {
+      if (
+        message.database !== database &&
+        !(message.operation === 'shutdown' && requests.has(worker))
+      )
+        return;
+      if (!message.operation) return;
+      if (!requests.has(worker)) requests.set(worker, new Map());
+      requests.get(worker)!.set(message.id, {
+        id: message.id,
+        operation: message.operation,
+        path: message.path,
+        create: message.create,
+        initialize: message.initialize,
+        phase,
+        posted: ++sequence,
+      });
+      return;
+    }
+    const command = requests.get(worker)?.get(message.id);
+    if (!command) return;
+    requests.get(worker)!.delete(message.id);
+    if (message.status === 'ok') acks.push({ ...command, acknowledged: ++sequence });
+    else errors.push(command);
+  };
   await client.close(database);
+  expect(acks.some((row) => row.phase === 'initial-close' && row.operation === 'close')).toBe(true);
   expect({
     wal: existsSync(`${fault.userPath}-wal`),
     shm: existsSync(`${fault.userPath}-shm`),
   }).toEqual({ wal: false, shm: false });
-  expect(
-    await client.readUserSnapshot(f.dataRoot, f.userId, 'user.thread-membership', membership)
-  ).toEqual({ state: 'ready', value: [f.item.id] });
+  phase = 'reopen';
+  fault.readerChallenge = undefined;
+  Atomics.store(new Int32Array(fault.gate), 2, 1);
+  const reopened = await client.readUserSnapshot(
+    f.dataRoot,
+    f.userId,
+    'user.thread-membership',
+    membership
+  );
+  const returnedAt = ++sequence;
+  Atomics.store(new Int32Array(fault.gate), 2, 0);
+  expect(reopened).toEqual({ state: 'ready', value: [f.item.id] });
+  const admitted = acks.filter((row) => row.phase === 'reopen' && row.operation === 'open');
+  expect(admitted).toHaveLength(1);
+  expect(admitted[0]).toMatchObject({ path: fault.userPath, create: false, initialize: 'user' });
+  expect(returnedAt).toBeGreaterThan(admitted[0]!.acknowledged);
+  expect(fault.readerChallenge).toEqual({ readonly: true, queryOnly: 1, code: 'SQLITE_READONLY' });
   expect(await client.readUserSnapshot(f.dataRoot, f.userId, 'user.readiness', [])).toEqual({
     state: 'ready',
     value: true,
   });
+  const migrationSql = 'SELECT * FROM __drizzle_migrations ORDER BY id';
+  const schemaSql =
+    "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name";
+  const journal = readUserEvidence(f.dataRoot, f.userId, migrationSql);
+  const schema = readUserEvidence(f.dataRoot, f.userId, schemaSql);
+  expect(journal.length).toBeGreaterThan(0);
+  expect(schema.length).toBeGreaterThan(0);
+  expect(await f.call('thread.read-state', f.owner)).toEqual(exactReceipt);
+  phase = 'final-user-close';
+  await client.close(database);
+  const closed = acks.filter(
+    (row) => row.phase === 'final-user-close' && row.operation === 'close'
+  );
+  expect(closed).toHaveLength(1);
+  expect(returnedAt).toBeLessThan(closed[0]!.acknowledged);
+  expect({
+    wal: existsSync(`${fault.userPath}-wal`),
+    shm: existsSync(`${fault.userPath}-shm`),
+  }).toEqual({ wal: false, shm: false });
+  phase = 'shutdown';
+  await shutdownControlStoreWorkerClient();
+  expect(acks.some((row) => row.phase === 'shutdown' && row.operation === 'shutdown')).toBe(true);
+  expect(errors).toEqual([]);
+  expect([...requests.values()].every((pendingFrames) => pendingFrames.size === 0)).toBe(true);
+  expect({
+    wal: existsSync(`${fault.userPath}-wal`),
+    shm: existsSync(`${fault.userPath}-shm`),
+  }).toEqual({ wal: false, shm: false });
+  expect({ dev: statSync(fault.userPath).dev, ino: statSync(fault.userPath).ino }).toEqual({
+    dev: identity.dev,
+    ino: identity.ino,
+  });
   expect(readUserEvidence(f.dataRoot, f.userId, migrationSql)).toEqual(journal);
   expect(readUserEvidence(f.dataRoot, f.userId, schemaSql)).toEqual(schema);
-  expect({ dev: statSync(fault.userPath).dev, ino: statSync(fault.userPath).ino }).toEqual({
-    dev: identity.dev,
-    ino: identity.ino,
-  });
-  expect(await f.call('thread.read-state', f.owner)).toEqual(exactReceipt);
-  await client.close(database);
-  expect({
-    wal: existsSync(`${fault.userPath}-wal`),
-    shm: existsSync(`${fault.userPath}-shm`),
-  }).toEqual({ wal: false, shm: false });
-  await shutdownControlStoreWorkerClient();
-  expect({
-    wal: existsSync(`${fault.userPath}-wal`),
-    shm: existsSync(`${fault.userPath}-shm`),
-  }).toEqual({ wal: false, shm: false });
-  expect({ dev: statSync(fault.userPath).dev, ino: statSync(fault.userPath).ino }).toEqual({
-    dev: identity.dev,
-    ino: identity.ino,
-  });
 });

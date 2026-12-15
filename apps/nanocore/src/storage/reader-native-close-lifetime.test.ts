@@ -382,6 +382,13 @@ it('joins an accepted first User open ACK before physical close and serves the c
     expect(settled).toBe(false);
     worker.releaseOpenAck();
     await opening;
+    const reading = client.readUserSnapshot(root, FIXTURE_LOCAL_USER_ID, 'user.readiness', []);
+    await nextTurn();
+    await Promise.race([worker.observe(path), outcome]);
+    expect(Atomics.load(gate, 2), 'physical close while the named User read is outstanding').toBe(
+      0
+    );
+    expect(await reading).toEqual({ state: 'ready', value: true });
   } finally {
     if (observation.holdOpenAck) worker.releaseOpenAck();
     await opening;
@@ -389,6 +396,9 @@ it('joins an accepted first User open ACK before physical close and serves the c
     await outcome;
   }
   await expect(close).resolves.toBeUndefined();
+  expect(Atomics.load(gate, 1)).toBe(1);
+  expect(Atomics.load(gate, 2)).toBe(1);
+  expect(Atomics.load(gate, 3)).toBe(0);
   expect(existsSync(`${path}-wal`)).toBe(false);
   expect(existsSync(`${path}-shm`)).toBe(false);
   const journal = JSON.parse(

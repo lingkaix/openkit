@@ -270,6 +270,7 @@ it('excludes a prior Vault inode at a path now owned by an enrolled User writer'
   expect(statSync(path).ino).not.toBe(prior);
   await initializeUserStorage(writer, root, userId);
   await writer.shutdown();
+  expect(probe.writes).toBeGreaterThan(0);
   expect(probe.cold).not.toContain(path);
   expect(existsSync(`${path}-wal`)).toBe(false);
 });

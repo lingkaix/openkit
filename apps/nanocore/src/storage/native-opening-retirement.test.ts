@@ -513,6 +513,11 @@ it('refuses late User OPEN and reader acquisition while preserving the earlier a
     await f.client.checkpoint(f.database); // Real sibling native ACK supplies progress while the original User ACK remains held.
     expect(lateOpen).toBeDefined();
     expectBusy(lateOpen!);
+    expect(lateRead).toBeDefined();
+    expect(lateRead).toMatchObject({ state: 'unavailable', reason: 'busy' });
+    expect(posted('open', key)).toHaveLength(1);
+    expect(posted('close', key)).toHaveLength(0);
+    expect(observation.userMain).toHaveLength(0);
     expect(acceptedSettled).toBe(false);
   } finally {
     observation.releaseUserAck?.();
@@ -532,7 +537,8 @@ it('refuses late User OPEN and reader acquisition while preserving the earlier a
     journal.entries.map((entry) => entry.when).sort((a, b) => a - b)
   );
   expect(closed).toEqual({ status: 'fulfilled', value: undefined });
-  // The retired reader threw busy. The named read must still refuse the retiring generation with that code.
+  expect(acknowledged('close', key)).toHaveLength(1);
+  // The late named read must already have refused while the original ACK was held.
   expect(lateRead).toMatchObject({ state: 'unavailable', reason: 'busy' });
   clean(path);
 });
