@@ -32,7 +32,6 @@ import {
   activateWorkerStorageAttachment,
   admitWorkerStorageContributor,
   createAndReserveWorkerStorageAttachment,
-  getWorkerStorageBinding,
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
   type WorkerStorageBinding,
@@ -51,7 +50,6 @@ import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createTestSessionActor } from '../test-support/app.js';
 import { controlWorkerReply } from '../test-support/control-native-transport.js';
@@ -1074,11 +1072,10 @@ describe('Worker environment operations', () => {
       } else {
         await expect(result).rejects.toMatchObject({ code: 'unavailable' });
         expect(purgeStorage).not.toHaveBeenCalled();
-        expect(
-          readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-            getWorkerStorageBinding({ sqlite }, input)
-          )
-        ).toMatchObject({ state: 'idle', revision: expectedRevision });
+        expect(await readAdmittedStorageBinding(fixture.coreDb, input.storageRef)).toMatchObject({
+          state: 'idle',
+          revision: expectedRevision,
+        });
       }
     }
   );
@@ -1109,9 +1106,7 @@ describe('Worker environment operations', () => {
     expect(purgeStorage).not.toHaveBeenCalled();
     expect(result).toMatchObject({ code: 'revision_conflict' });
     expect(
-      readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        getWorkerStorageBinding({ sqlite }, fixture.binding)
-      )
+      await readAdmittedStorageBinding(fixture.coreDb, fixture.binding.storageRef)
     ).toMatchObject({ state: 'idle', revision: fixture.binding.revision, purgedAt: null });
   });
 
@@ -1275,8 +1270,7 @@ describe('Worker environment operations', () => {
         tokenScope: 'server-admin',
         userId: 'usr_00000000-0000-7000-8000-000000000001',
       };
-      const retained = () =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, binding));
+      const retained = () => readAdmittedStorageBinding(coreDb, binding.storageRef);
       const pause = arm((s) => s.pauseWorkerAt('before-dequeue', { operation: 'nanohost-owner' }));
       const purge = observe(
         operations.purge(
@@ -1291,7 +1285,7 @@ describe('Worker environment operations', () => {
       );
       try {
         await within(pause.reached);
-        expect(retained()).toEqual(binding);
+        expect(await retained()).toEqual(binding);
         const revoked =
           fact === 'token'
             ? coreDb.sqlite
@@ -1314,7 +1308,7 @@ describe('Worker environment operations', () => {
         error: { code: 'authorization_denied' },
       });
       expect(purgeStorage).not.toHaveBeenCalled();
-      expect(retained()).toEqual(binding);
+      expect(await retained()).toEqual(binding);
     }
   );
 
@@ -1330,8 +1324,7 @@ describe('Worker environment operations', () => {
         return { state: 'purged', storageRef: pending.storageRef };
       },
     });
-    const retained = () =>
-      readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, binding))!;
+    const retained = () => readAdmittedStorageBinding(coreDb, binding.storageRef);
     const purge = observe(
       operations.purge(
         { actor, workspaceId },
@@ -1344,7 +1337,8 @@ describe('Worker environment operations', () => {
       )
     );
     const pause = await within(held.promise);
-    const pending = retained();
+    const pending = await retained();
+    if (!pending) throw new Error('NanoHost fixture read: missing storage binding.');
     try {
       await within(pause.reached);
       expect(pending).toMatchObject({ state: 'purge-pending' });
@@ -1355,7 +1349,7 @@ describe('Worker environment operations', () => {
     }
     expect(await within(purge)).toMatchObject({ ok: false, error: { code: 'revision_conflict' } });
     expect(deliveries).toBe(1);
-    expect(retained()).toEqual({ ...pending, revision: pending.revision + 1 });
+    expect(await retained()).toEqual({ ...pending, revision: pending.revision + 1 });
   });
 
   it('refuses purge before purge-pending when the administrator token expires while the Core hold drains', async () => {
@@ -1431,11 +1425,9 @@ describe('Worker environment operations', () => {
     const result = await within(purge);
     expect(result).toMatchObject({ error: { code: 'authorization_denied' } });
     expect(purgeStorage).not.toHaveBeenCalled();
-    expect(
-      readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
-      )
-    ).toEqual(fixture.binding);
+    expect(await readAdmittedStorageBinding(fixture.coreDb, fixture.binding.storageRef)).toEqual(
+      fixture.binding
+    );
   });
 
   it.each([
@@ -1483,11 +1475,7 @@ describe('Worker environment operations', () => {
         storageRef: input.storageRef,
         requestId: input.requestId,
       });
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-          getWorkerStorageBinding({ sqlite }, input)
-        )
-      ).toMatchObject({
+      expect(await readAdmittedStorageBinding(fixture.coreDb, input.storageRef)).toMatchObject({
         state: 'purge-pending',
         revision: input.expectedRevision + 1,
         purgedAt: null,
@@ -1559,11 +1547,9 @@ describe('Worker environment operations', () => {
     // The unknown commit fails that admitted owner generation. Restart it to read the committed row.
     await shutdownControlStoreWorkerClient();
     await openAdmittedTestNanoHost(fixture.coreDb);
-    expect(
-      readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        getWorkerStorageBinding({ sqlite }, input)
-      )
-    ).toMatchObject({ state: 'purged' });
+    expect(await readAdmittedStorageBinding(fixture.coreDb, input.storageRef)).toMatchObject({
+      state: 'purged',
+    });
     expect(purgeCalls).toBe(1);
 
     await shutdownControlStoreWorkerClient();
