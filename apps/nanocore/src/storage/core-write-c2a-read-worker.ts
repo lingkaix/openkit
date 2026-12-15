@@ -18,6 +18,10 @@ import {
 } from '../runtime/administrator-cleanup-view.js';
 import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
+  prepareNativeExecutionEvidence,
+  type ReadCheckpointNativeEvidence,
+} from '../runtime/execution-attempt-checkpoint-proof.js';
+import {
   isSchedulerExecutionBusyRefusal,
   listOpenSchedulerExecutionAttempts,
   listSchedulerExecutionAttemptsForTurn,
@@ -184,6 +188,13 @@ const ownerQueries = {
     page: Parameters<typeof pageAttentionForRecipientInDb>[2]
   ) => pageAttentionForRecipientInDb(sqlite, userId, page, () => true),
   'nanohost.available': (_db: Database.Database) => true,
+  'nanohost.checkpoint-effects': (
+    sqlite: Database.Database,
+    requests: readonly Parameters<ReadCheckpointNativeEvidence>[]
+  ) => {
+    const read = prepareNativeExecutionEvidence(sqlite);
+    return requests.map(([turnId, leases]) => read(turnId, leases));
+  },
   'nanohost.containment-members': (
     sqlite: Database.Database,
     backendSessionIds: readonly string[]
@@ -421,6 +432,67 @@ const ownerQueries = {
 
 type NativeCorePair = { core: CoreDb; sqlite: Database.Database };
 const pairedQueries = {
+  'nanohost.core-archive-census': (
+    { core: coreDb, sqlite }: NativeCorePair,
+    workspaceId: string,
+    deleting: boolean
+  ) => {
+    const native = {
+      incarnations: sqlite
+        .prepare(
+          'SELECT attempt_id FROM worker_backend_sessions WHERE workspace_id = ? ORDER BY attempt_id'
+        )
+        .pluck()
+        .all(workspaceId) as string[],
+      liveSandboxes: drizzle(sqlite)
+        .values<string[]>(sql`
+          WITH sandbox_owners AS (
+            SELECT sandbox.sandbox_runtime_id, session.workspace_id
+            FROM sandbox_runtime_records sandbox JOIN worker_backend_sessions session
+              ON session.sandbox_binding_ref = sandbox.sandbox_binding_ref
+              AND session.runtime_target_id = sandbox.runtime_target_id
+              AND session.origin_physical_epoch = sandbox.origin_physical_epoch
+            UNION
+            SELECT harness.sandbox_runtime_id, binding.workspace_id
+            FROM harness_instance_records harness JOIN harness_handles binding
+              ON binding.harness_instance_id = harness.harness_instance_id
+          )
+          SELECT sandbox_runtime_id FROM sandbox_runtime_records sandbox
+          WHERE sandbox.lifecycle_state <> 'stopped' AND (NOT EXISTS (
+            SELECT 1 FROM sandbox_owners o WHERE o.sandbox_runtime_id = sandbox.sandbox_runtime_id
+          ) OR EXISTS (
+            SELECT 1 FROM sandbox_owners o WHERE o.sandbox_runtime_id = sandbox.sandbox_runtime_id
+              AND o.workspace_id = ${workspaceId}
+          ))
+          UNION
+          SELECT attempt_id FROM worker_backend_sessions WHERE workspace_id = ${workspaceId}
+            AND (state <> 'cleaned' OR physical_cleaned_at IS NULL)
+          ORDER BY 1
+        `)
+        .flat(),
+      volumes: sqlite
+        .prepare(
+          deleting
+            ? "SELECT storage_ref FROM worker_storage_bindings WHERE workspace_id = ? AND state <> 'purged' ORDER BY storage_ref"
+            : "SELECT storage_ref FROM worker_storage_bindings WHERE workspace_id = ? AND state NOT IN ('idle', 'purged') ORDER BY storage_ref"
+        )
+        .pluck()
+        .all(workspaceId) as string[],
+    };
+    const submitted = coreDb.sqlite
+      .prepare(`
+    SELECT a.attempt_id FROM scheduler_execution_attempts a
+    JOIN scheduler_admission_entries q ON q.queue_entry_id = a.queue_entry_id
+    WHERE a.workspace_id = ? AND q.backend_id = 'nanohost' AND
+      (a.phase <> 'closed' OR a.disposition <> 'not_accepted')
+  `)
+      .pluck()
+      .all(workspaceId) as string[];
+    return {
+      ...native,
+      incarnations: [...new Set([...native.incarnations, ...submitted])],
+    };
+  },
   'nanohost.core-containment': (
     { core: coreDb, sqlite }: NativeCorePair,
     launchIds: readonly string[],
