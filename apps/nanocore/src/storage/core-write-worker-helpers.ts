@@ -891,13 +891,10 @@ export function enforceHostTenureInTxHelper(
   activeConnectionState?: {
     readonly activeByTarget: ReadonlyMap<string, HostTenureBinding>;
     readonly revokedIds: ReadonlySet<string>;
-    /** A-3 slot authority table: `{ state: 'active' | 'closed', issuedBinding }`; missing or closed = refuse. */
+    /** A-3 slot authority table: `HostTenureBinding & { state: 'active' | 'closed' }`; missing, closed, or revoked = refuse. */
     readonly slots?: ReadonlyMap<
       string,
-      {
-        readonly state: 'active' | 'closed';
-        readonly issuedBinding: HostTenureBinding;
-      }
+      HostTenureBinding & { readonly state: 'active' | 'closed' }
     >;
   }
 ): void {
@@ -987,6 +984,12 @@ export function enforceHostTenureInTxHelper(
     }
     if (discipline === 'current-ready-and-connection' && expected !== null) {
       if (activeConnectionState?.slots !== undefined) {
+        if (activeConnectionState.revokedIds.has(expected.connectionId)) {
+          throw new HostTenureCheckRefusalError(
+            'connection_revoked',
+            `Host connection ${expected.connectionId} has been revoked.`
+          );
+        }
         const slot = activeConnectionState.slots.get(expected.connectionId);
         if (!slot) {
           throw new HostTenureCheckRefusalError(
@@ -1000,15 +1003,14 @@ export function enforceHostTenureInTxHelper(
             `Host connection slot ${expected.connectionId} is closed.`
           );
         }
-        const issued = slot.issuedBinding;
         if (
-          issued.targetId !== expected.targetId ||
-          issued.deploymentId !== expected.deploymentId ||
-          issued.identityId !== expected.identityId ||
-          issued.physicalEpoch !== expected.physicalEpoch ||
-          issued.connectionGeneration !== expected.connectionGeneration ||
-          issued.receiptStoreId !== expected.receiptStoreId ||
-          issued.connectionId !== expected.connectionId
+          slot.targetId !== expected.targetId ||
+          slot.deploymentId !== expected.deploymentId ||
+          slot.identityId !== expected.identityId ||
+          slot.physicalEpoch !== expected.physicalEpoch ||
+          slot.connectionGeneration !== expected.connectionGeneration ||
+          slot.receiptStoreId !== expected.receiptStoreId ||
+          slot.connectionId !== expected.connectionId
         ) {
           throw new HostTenureCheckRefusalError(
             'tenure_mismatch',
@@ -1017,11 +1019,11 @@ export function enforceHostTenureInTxHelper(
         }
         if (
           current &&
-          issued.targetId === current.targetId &&
-          issued.connectionGeneration === current.connectionGeneration &&
-          issued.physicalEpoch === current.physicalEpoch
+          slot.targetId === current.targetId &&
+          slot.connectionGeneration === current.connectionGeneration &&
+          slot.physicalEpoch === current.physicalEpoch
         ) {
-          current = { ...current, activeConnectionId: issued.connectionId };
+          current = { ...current, activeConnectionId: slot.connectionId };
         }
       } else {
         if (activeConnectionState?.revokedIds.has(expected.connectionId)) {

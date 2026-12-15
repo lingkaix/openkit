@@ -1376,7 +1376,8 @@
             "isAdmittedWorkerStorageContributorAuthorized",
             "matchesNativeImageSettlementReceipt",
             "matchesNativeSandboxStopReceipt",
-            "readCurrentHostReadyFactsFromNative"
+            "readCurrentHostReadyFactsFromNative",
+            "runInVerifiedShortSnapshot"
           ]
         },
         {
