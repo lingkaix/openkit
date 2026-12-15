@@ -10,7 +10,6 @@ import {
   assertControlProductWriter,
   type ControlReceiptWriters,
 } from '../storage/control-product-writer.js';
-import type { NanoHostCoreReads } from '../storage/core-write-ports.js';
 import type { AsyncReadResult } from '../storage/core-write-reads.js';
 import {
   readDurableOriginalCommitByKey,
@@ -879,7 +878,7 @@ export function getNanoHostRuntimeTarget(
  * and never fabricates absence from `unavailable` or `failed-verification`.
  */
 export async function readConfiguredNanoHostRuntimeTargetStatusAsync(input: {
-  readonly readSnapshot: (
+  readonly readSnapshot?: (
     targetId: string
   ) => Promise<AsyncReadResult<NanoHostRuntimeTargetRecord | null>>;
   readonly mode: CoreMode;
@@ -907,6 +906,7 @@ export async function readConfiguredNanoHostRuntimeTargetStatusAsync(input: {
       message: 'NanoHost deployment configuration is unavailable.',
     };
   }
+  if (!input.readSnapshot) return unavailable;
   const observed = await input.readSnapshot(input.nanoHostConfig.identityId);
   switch (observed.state) {
     case 'unavailable':
@@ -952,75 +952,6 @@ export async function readConfiguredNanoHostRuntimeTargetStatusAsync(input: {
       throw new Error(`Unhandled AsyncReadResult state: ${String(exhaustive)}`);
     }
   }
-}
-
-/**
- * Reads the startup-configured NanoHost RuntimeTarget as the redacted readiness observation shared by the canonical JSON operation and internal administration Tool.
- *
- * @param input Startup mode, configured identity, and selected NanoHost reader.
- * @returns Ready or unready status fields, or the configured observation's missing, configuration, storage or server-mode failure.
- */
-export function readConfiguredNanoHostRuntimeTargetStatus(input: {
-  readonly coreDb: NanoHostRuntimeTargetDb | undefined;
-  readonly readNanoHostTarget?: NanoHostCoreReads['readTarget'];
-  readonly mode: CoreMode;
-  readonly nanoHostConfig?: Pick<OpenKitNanoHostConfig, 'identityId' | 'deploymentId'>;
-}): NanoHostRuntimeTargetStatusObservation {
-  if (input.mode !== 'server') {
-    return {
-      ok: false,
-      code: 'nanohost_transport_admin_server_mode_required',
-      httpStatus: 404,
-      message: 'NanoHost transport administration is only available in server mode.',
-    };
-  }
-  const unavailable = {
-    ok: false,
-    code: 'nanohost_transport_storage_unavailable',
-    httpStatus: 503,
-    message: 'NanoHost transport token storage is unavailable.',
-  } as const;
-  if (!input.readNanoHostTarget && !input.coreDb) return unavailable;
-  if (!input.nanoHostConfig) {
-    return {
-      ok: false,
-      code: 'nanohost_transport_config_unavailable',
-      httpStatus: 503,
-      message: 'NanoHost deployment configuration is unavailable.',
-    };
-  }
-
-  const observation = input.readNanoHostTarget?.(input.nanoHostConfig.identityId);
-  if (observation?.state === 'unavailable') return unavailable;
-  const target = observation
-    ? observation.value
-    : getNanoHostRuntimeTarget(input.coreDb!, input.nanoHostConfig.identityId);
-  if (
-    !target ||
-    target.identityId !== input.nanoHostConfig.identityId ||
-    target.deploymentId !== input.nanoHostConfig.deploymentId
-  ) {
-    return {
-      ok: false,
-      code: 'nanohost_runtime_target_not_found',
-      httpStatus: 404,
-      message: 'Configured NanoHost RuntimeTarget is unavailable.',
-    };
-  }
-
-  return {
-    ok: true,
-    status: NanoHostRuntimeTargetStatusResponseSchema.parse({
-      connectionGeneration: target.connectionGeneration,
-      deploymentId: target.deploymentId,
-      freshEmpty: target.freshEmpty,
-      identityId: target.identityId,
-      observedAt: target.observedAt,
-      physicalEpoch: target.physicalEpoch,
-      predecessorFenced: target.predecessorFenced,
-      ready: target.ready,
-    }),
-  };
 }
 
 /** A nonempty manifest can grant carriage only on the already admitted physical Epoch. */

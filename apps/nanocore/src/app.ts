@@ -2721,10 +2721,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
 
   let channelServices: ChannelServices | undefined;
   const communicationStorage = options.communicationStorage;
-  const readNanoHostTarget =
-    nanoHostStorage.state === 'ready'
-      ? nanoHostStorage.value.owner.readRuntimeTarget
-      : () => nanoHostStorage;
+
   const readNanoHostTargetAsync =
     nanoHostStorage.state === 'ready' && nanoHostStorage.value.v2
       ? (targetId: string, signal?: AbortSignal) =>
@@ -3656,7 +3653,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     ...(nanoHostConfig ? { nanoHostConfig } : {}),
     dataRoot,
     nanoHostSessionAuthority: nanohostTransportSessionAuthority,
-    readNanoHostTarget,
+
     ...(readNanoHostTargetAsync ? { readNanoHostTargetAsync } : {}),
     ...(nanoHostEnrollment ? { nanoHostEnrollment } : {}),
     ...(nanoHostAdministratorTransport ? { nanoHostAdministratorTransport } : {}),
@@ -3725,7 +3722,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     ...(nanoHostConfig ? { nanoHostConfig } : {}),
     dataRoot,
     nanoHostSessionAuthority: nanohostTransportSessionAuthority,
-    readNanoHostTarget,
+
     ...(readNanoHostTargetAsync ? { readNanoHostTargetAsync } : {}),
     ...(nanoHostEnrollment ? { nanoHostEnrollment } : {}),
     ...(nanoHostAdministratorTransport ? { nanoHostAdministratorTransport } : {}),

@@ -2,7 +2,7 @@ import type { BootReadinessSnapshot, OperationalReadiness } from '@openkit/app-a
 import { observeAppUpdatePreflight } from '../app-update/preflight.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import { OperationError } from '../operation-error.js';
-import { readConfiguredNanoHostRuntimeTargetStatus } from '../runtime/nanohost-runtime-target.js';
+
 import { readConfiguredNanoHostRuntimeTargetStatusAsync } from '../runtime/nanohost-runtime-target-records.js';
 
 /** Projects independent readiness dimensions without claiming helper eligibility or a live host probe. */
@@ -15,7 +15,6 @@ export async function observeOperationalReadiness(
     | 'nanoHostConfig'
     | 'mode'
     | 'appUpdateServices'
-    | 'readNanoHostTarget'
     | 'readNanoHostTargetAsync'
   >,
   boot: BootReadinessSnapshot,
@@ -40,20 +39,12 @@ export async function observeOperationalReadiness(
     try {
       signal?.throwIfAborted();
       // W6: Readiness reads use independent snapshots and never wait behind an ACK barrier.
-      const result = dependencies.readNanoHostTargetAsync
-        ? await readConfiguredNanoHostRuntimeTargetStatusAsync({
-            mode: dependencies.mode ?? 'local',
-            nanoHostConfig: config,
-            readSnapshot: (targetId) => dependencies.readNanoHostTargetAsync!(targetId, signal),
-          })
-        : readConfiguredNanoHostRuntimeTargetStatus({
-            coreDb: dependencies.coreDb,
-            mode: dependencies.mode ?? 'local',
-            nanoHostConfig: config,
-            ...(dependencies.readNanoHostTarget
-              ? { readNanoHostTarget: dependencies.readNanoHostTarget }
-              : {}),
-          });
+      const read = dependencies.readNanoHostTargetAsync;
+      const result = await readConfiguredNanoHostRuntimeTargetStatusAsync({
+        mode: dependencies.mode ?? 'local',
+        nanoHostConfig: config,
+        ...(read ? { readSnapshot: (targetId: string) => read(targetId, signal) } : {}),
+      });
       if (result.ok) {
         const age = now() - Date.parse(result.status.observedAt);
         const knownAge = Number.isFinite(age) && age >= 0;
