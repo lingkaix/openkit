@@ -164,6 +164,7 @@ export interface HostDesiredSyncObligationHooks {
     readonly meta: Record<string, unknown> | null;
     readonly requireOpen?: boolean | undefined;
     readonly expectedImageReference?: string | undefined;
+    readonly expectedCreateRequestId?: string | undefined;
   }):
     | { readonly kind: 'none' }
     | {
@@ -1669,11 +1670,21 @@ function validateHostDesiredObjectAdmission(input: {
         receiptRequired: true,
       });
     }
-    if (input.requireAllocationAttempt && !obligationHooks?.admitSandboxAllocation) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        'Core Sandbox allocation admission requires its owning Core journal context.'
-      );
+    if (input.requireAllocationAttempt) {
+      if (!obligationHooks?.admitSandboxAllocation) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          'Core Sandbox allocation admission requires its owning Core journal context.'
+        );
+      }
+      if (
+        obligationHooks.hasSchedulerExecutionAttempt?.(parsedSandboxSpec.data.attemptId) !== true
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Core Sandbox allocation ${parsedSandboxSpec.data.createRequestId} requires an existing scheduler execution attempt (${parsedSandboxSpec.data.attemptId}).`
+        );
+      }
     }
     let sandboxAllocation: { readonly executionId: string; readonly stepId: string } | null = null;
     let admitAllocation = false;
@@ -1727,6 +1738,7 @@ function validateHostDesiredObjectAdmission(input: {
         objectId: object.id,
         meta: cleanedMeta,
         requireOpen: false,
+        expectedCreateRequestId: parsedSandboxSpec.data.createRequestId,
       });
       if (resolved.kind !== 'bound') {
         throw new NanoHostDesiredObjectsRefusal(
@@ -2808,14 +2820,18 @@ function applyNanoHostDesiredObjectsMutationInner(
       }
       const updated = readNanoHostDesiredObject(sqlite, targetId, object.id)!;
       if (isAllocation) {
+        if (!validated.sandboxAllocation) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            `Core Sandbox allocation ${input.spec.createRequestId} has no committed allocation step.`
+          );
+        }
         return {
           kind: 'admit-sandbox-allocation',
           revision: nextRevision,
           record: updated,
-          executionId:
-            validated.sandboxAllocation?.executionId ??
-            `sandbox-allocation:${input.spec.createRequestId}`,
-          stepId: validated.sandboxAllocation?.stepId ?? `admit:${input.spec.incarnationId}`,
+          executionId: validated.sandboxAllocation.executionId,
+          stepId: validated.sandboxAllocation.stepId,
         };
       }
       return { kind: 'upsert', revision: nextRevision, record: updated };
@@ -2890,14 +2906,18 @@ function applyNanoHostDesiredObjectsMutationInner(
     );
     const inserted = readNanoHostDesiredObject(sqlite, targetId, object.id)!;
     if (isAllocation) {
+      if (!validated.sandboxAllocation) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Core Sandbox allocation ${input.spec.createRequestId} has no committed allocation step.`
+        );
+      }
       return {
         kind: 'admit-sandbox-allocation',
         revision: nextRevision,
         record: inserted,
-        executionId:
-          validated.sandboxAllocation?.executionId ??
-          `sandbox-allocation:${input.spec.createRequestId}`,
-        stepId: validated.sandboxAllocation?.stepId ?? `admit:${input.spec.incarnationId}`,
+        executionId: validated.sandboxAllocation.executionId,
+        stepId: validated.sandboxAllocation.stepId,
       };
     }
     return { kind: 'upsert', revision: nextRevision, record: inserted };
@@ -3774,6 +3794,25 @@ function reconcileNativeHandoffOutboxInner(
           }
         : {}),
     };
+    // B-F12 (UB15 / R10): Core completion of a `sandbox-runtime` handoff ALWAYS requires
+    // verified committed Native stop evidence matching THIS Sandbox's exact binding; if an open
+    // Core idle-delete step still exists, settle it only AFTER Native verification passes.
+    const nativeVerified =
+      obligationHooks?.verifyNativeHandoffReceipt?.({
+        targetId: input.targetId,
+        objectId: input.objectId,
+        handoffKind: input.handoffKind,
+        originalKey,
+        resultDigest,
+        meta: {
+          ...baseMeta,
+          deleteRequestId,
+          ...(parsedSpec.success ? { sandboxBindingRef: parsedSpec.data.sandboxBindingRef } : {}),
+        },
+      }) === true;
+    if (!nativeVerified) {
+      return null;
+    }
     const hasOpenIdleDelete =
       obligationHooks !== undefined &&
       obligationHooks.hasOpenIdleDeleteObligation(deleteRequestId, idleScope);
@@ -3794,23 +3833,6 @@ function reconcileNativeHandoffOutboxInner(
         }
       }
       if (!coreIdleDeleteSettled) {
-        return null;
-      }
-    } else {
-      const nativeVerified =
-        obligationHooks?.verifyNativeHandoffReceipt?.({
-          targetId: input.targetId,
-          objectId: input.objectId,
-          handoffKind: input.handoffKind,
-          originalKey,
-          resultDigest,
-          meta: {
-            ...baseMeta,
-            deleteRequestId,
-            ...(parsedSpec.success ? { sandboxBindingRef: parsedSpec.data.sandboxBindingRef } : {}),
-          },
-        }) === true;
-      if (!nativeVerified) {
         return null;
       }
     }

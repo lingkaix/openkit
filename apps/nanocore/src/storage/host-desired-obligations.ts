@@ -371,6 +371,7 @@ function resolveCoreExecutionStepBinding(
     readonly meta: Record<string, unknown> | null;
     readonly requireOpen?: boolean | undefined;
     readonly expectedImageReference?: string | undefined;
+    readonly expectedCreateRequestId?: string | undefined;
   }
 ): ResolvedCoreExecutionStepBinding {
   const rawRef = input.meta?.originalExecutionRef;
@@ -522,6 +523,16 @@ function resolveCoreExecutionStepBinding(
     return {
       kind: 'invalid',
       reason: `Core sandbox allocation step (${executionId}/${stepId}) target/incarnation does not match ${input.targetId}/${input.objectId}.`,
+    };
+  }
+  if (
+    input.expectedCreateRequestId !== undefined &&
+    (step.carriage.requestId !== input.expectedCreateRequestId ||
+      root.workId !== input.expectedCreateRequestId)
+  ) {
+    return {
+      kind: 'invalid',
+      reason: `Core sandbox allocation step (${executionId}/${stepId}) createRequestId (${step.carriage.requestId}) does not match ${input.expectedCreateRequestId}.`,
     };
   }
   if (input.requireOpen && (root.phase === 'closed' || step.state !== 'intent')) {
@@ -1069,9 +1080,13 @@ export function createCoreHostObligationHooks(
       }
       if (binding.kind === 'invalid') return false;
       const expectedStepState = input.expectedOutcome === 'success' ? 'completed' : 'failed';
+      const expectedPhaseOk =
+        input.expectedOutcome === 'failure'
+          ? binding.rootPhase === 'closed' || binding.rootPhase === 'closing'
+          : binding.rootPhase === 'closed';
       const decisionDigest = input.meta?.acquisitionDecisionDigest;
       return (
-        binding.rootPhase === 'closed' &&
+        expectedPhaseOk &&
         binding.stepState === expectedStepState &&
         typeof decisionDigest === 'string' &&
         decisionDigest.length > 0 &&
