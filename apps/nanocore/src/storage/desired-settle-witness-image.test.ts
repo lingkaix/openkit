@@ -665,7 +665,7 @@ it('S5 an exact stop of another Sandbox does not discharge an image', async () =
         JSON.stringify({
           ...sync,
           seq: 2,
-          appliedRevision: 2,
+          appliedRevision: 1,
           objects: [
             {
               id: objectId,
@@ -685,8 +685,9 @@ it('S5 an exact stop of another Sandbox does not discharge an image', async () =
       )
     )
     .catch((error: unknown) => error);
-  // A well-formed proof for another object is a per-object non-proof (S5, S7): the exchange stands, and the image is not discharged.
-  expect(reply).not.toBeInstanceOf(Error);
+  // exact_stop on an image is a protocol fault. The withdrawn image stays absent.
+  expect(reply).toMatchObject({ code: 'nanohost_object_protocol_fault' });
+  expect(String(reply)).toContain('cannot report exact_stop proof');
   expect((await exchange.readDesiredObject(admitted.targetId, objectId))?.want).toBe('absent');
 });
 

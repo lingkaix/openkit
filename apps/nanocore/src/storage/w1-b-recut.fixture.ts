@@ -29,7 +29,31 @@ export function snapshot(db: Awaited<ReturnType<typeof host>>['core']['sqlite'])
     ].map((table) => [table, db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()])
   );
 }
-export async function openJournal() {
+type HostSession = Awaited<ReturnType<typeof host>>;
+
+export interface Journal extends HostSession {
+  readonly db: HostSession['core']['sqlite'];
+  readonly databaseKey: string;
+  journal(input: ControlCoreJournalInput): Promise<{ result: string | null }>;
+  raw(mutation: unknown): Promise<{ result: string | null }>;
+  send(mutation: unknown): Promise<unknown>;
+  report(
+    seq: number,
+    appliedRevision?: number,
+    ...objects: unknown[]
+  ): {
+    kind: 'apply-sync';
+    targetId: string;
+    inventory: { appliedRevision?: number; objects: unknown[] } & Record<string, unknown>;
+    observer: { identityId: string; deploymentId: string; receiptStoreId: string };
+  };
+  sync(seq: number, appliedRevision?: number, ...objects: unknown[]): Promise<unknown>;
+  withdraw(objectId: string): Promise<unknown>;
+  reconnect(epoch?: string): Promise<void>;
+  refuse(mutation: unknown): Promise<void>;
+}
+
+export async function openJournal(): Promise<Journal> {
   const f = await host();
   const db = f.core.sqlite;
   const databaseKey = `core:${nativeProductScope(f.core.dataRoot, { kind: 'server' }).path}`;
@@ -127,4 +151,3 @@ export async function openJournal() {
     refuse,
   };
 }
-export type Journal = Awaited<ReturnType<typeof openJournal>>;

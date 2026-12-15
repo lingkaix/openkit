@@ -3,16 +3,20 @@ import type { HostObjectStatus } from '@openkit/worker-protocol';
 import { describe, expect, it } from 'vitest';
 import {
   type DesiredBoundObligation,
+  type DesiredStepTransition,
   decideDesiredObjectTransition,
   type DesiredObjectDecideEvent as Event,
   type DesiredObjectDecideOutput as Output,
   type DesiredObjectRecordState as Row,
   type DesiredObjectDecisionState as State,
 } from './desired-object-decide.js';
-import type {
-  ParsedStoredOutboxRow,
-  StoredRefusedEvidenceEntry,
-  StoredSettlementMeta,
+import {
+  NanoHostDesiredObjectsRefusal,
+  type ParsedStoredOutboxRow,
+  parseCallerSettlementMeta,
+  parseStoredSettlementMetaJson,
+  type StoredRefusedEvidenceEntry,
+  type StoredSettlementMeta,
 } from './nanohost-desired-objects-codecs.js';
 
 // Target-level decide. Handoff, step outcome, and sent revisions are loaded facts.
@@ -168,8 +172,132 @@ function target(
   };
 }
 
+const planKeys = [
+  'allocationTransitions',
+  'blobOp',
+  'blobPruneDigests',
+  'disposition',
+  'journalAllocationOps',
+  'journalStepOps',
+  'nextRevision',
+  'objectOps',
+  'outboxOps',
+  'refusalError',
+  'reply',
+  'revisionOp',
+  'stepTransitions',
+] as const;
+
+function priorOf(state: State, objectId: string): Row | undefined {
+  return (
+    state.activeObjects.find((row) => row.objectId === objectId) ??
+    (state.subject?.objectId === objectId ? state.subject : undefined)
+  );
+}
+
+function assertClosedPlan(state: State, out: Output): void {
+  expect(Object.keys(out).sort()).toEqual([...planKeys].sort());
+  expect(out.journalStepOps.map((op) => op.transition)).toEqual([...out.stepTransitions]);
+  expect(out.journalAllocationOps.map((op) => op.transition)).toEqual([
+    ...out.allocationTransitions,
+  ]);
+  const wantOrder = { run: 0, absent: 1, forget: 2 } as const;
+  for (const op of out.objectOps) {
+    const next = op.record;
+    const prior = priorOf(state, next.objectId);
+    if (prior !== undefined) {
+      expect([next.targetId, next.objectId, next.kind]).toEqual([
+        prior.targetId,
+        prior.objectId,
+        prior.kind,
+      ]);
+      expect(next.originEpochId).toEqual(prior.originEpochId);
+      expect(next.specDigest).toEqual(prior.specDigest);
+      expect(next.spec).toEqual(prior.spec);
+      expect(next.createdAt).toEqual(prior.createdAt);
+      expect(wantOrder[next.want]).toBeGreaterThanOrEqual(wantOrder[prior.want]);
+      expect(next.contactLevel).toBeGreaterThanOrEqual(prior.contactLevel);
+      if (next.want !== prior.want) {
+        expect(out.nextRevision).toBeGreaterThan(state.targetRevision.revision);
+        expect(next.desiredRevision).toBe(out.nextRevision);
+      }
+      if (prior.stepOutcome.state !== 'open') expect(next.stepOutcome).toEqual(prior.stepOutcome);
+    }
+    if (next.want === 'forget') {
+      expect(next.obligations.filter((item) => item.open)).toEqual([]);
+      expect(next.allocationState).not.toBe('open');
+      expect(next.handoff.state).not.toBe('pending');
+    }
+  }
+  if (out.reply !== null && out.reply.kind === 'apply-sync') {
+    for (const refusal of out.reply.perObjectRefusals ?? []) {
+      if (refusal.disposition !== 'non-proof') continue;
+      const prior = priorOf(state, refusal.objectId);
+      const next = out.objectOps.find((op) => op.record.objectId === refusal.objectId)?.record;
+      if (prior !== undefined && next !== undefined) {
+        expect(next.lastStatus).toEqual(prior.lastStatus);
+        expect(next.stepOutcome).toEqual(prior.stepOutcome);
+      }
+      const ids = new Set((prior?.obligations ?? []).map((item) => item.obligationId));
+      expect(out.stepTransitions.filter((step) => ids.has(step.obligationId))).toEqual([]);
+    }
+  }
+  const boundIds = new Set<string>();
+  for (const row of state.activeObjects) {
+    for (const item of row.obligations) boundIds.add(`${item.kind}:${item.obligationId}`);
+  }
+  if (state.subject !== null) {
+    for (const item of state.subject.obligations) boundIds.add(`${item.kind}:${item.obligationId}`);
+  }
+  for (const op of out.objectOps) {
+    for (const item of op.record.obligations) boundIds.add(`${item.kind}:${item.obligationId}`);
+  }
+  for (const step of out.stepTransitions) {
+    expect(boundIds.has(`${step.obligationKind}:${step.obligationId}`)).toBe(true);
+  }
+  for (const allocation of out.allocationTransitions) {
+    const carrier =
+      out.objectOps.find((op) => op.record.kind === 'sandbox')?.record ?? state.subject;
+    if (carrier !== null && typeof carrier.spec.createRequestId === 'string') {
+      expect(allocation.createRequestId).toBe(carrier.spec.createRequestId);
+    }
+  }
+  if (out.disposition === 'refused') {
+    expect(out.refusalError).not.toBeNull();
+    expect(out.nextRevision).toBe(state.targetRevision.revision);
+    expect(out.revisionOp).toEqual({ kind: 'none' });
+    expect(out.blobOp).toEqual({ kind: 'none' });
+    expect(out.blobPruneDigests).toEqual([]);
+    expect(out.objectOps).toEqual([]);
+    expect(out.outboxOps).toEqual([]);
+    expect(out.stepTransitions).toEqual([]);
+    expect(out.allocationTransitions).toEqual([]);
+    expect(out.journalStepOps).toEqual([]);
+    expect(out.journalAllocationOps).toEqual([]);
+    expect(out.reply).toBeNull();
+  }
+  if (out.disposition === 'no-change') {
+    expect(out.refusalError).toBeNull();
+    expect(out.nextRevision).toBe(state.targetRevision.revision);
+    expect(out.revisionOp).toEqual({ kind: 'none' });
+    expect(out.blobOp).toEqual({ kind: 'none' });
+    expect(out.blobPruneDigests).toEqual([]);
+    expect(out.objectOps).toEqual([]);
+    expect(out.outboxOps).toEqual([]);
+    expect(out.stepTransitions).toEqual([]);
+    expect(out.allocationTransitions).toEqual([]);
+  } else if (out.disposition === 'mutated') {
+    expect(out.refusalError).toBeNull();
+  }
+}
+
 function decide(state: State, event: Event): Output {
-  return decideDesiredObjectTransition(state, event);
+  const before = structuredClone({ state, event });
+  const out = decideDesiredObjectTransition(state, event);
+  expect({ state, event }).toEqual(before);
+  expect(decideDesiredObjectTransition(state, event)).toEqual(out);
+  assertClosedPlan(state, out);
+  return out;
 }
 function written(out: Output): Row {
   const op = out.objectOps[0];
@@ -690,29 +818,43 @@ describe('apply-sync', () => {
   });
 });
 
-describe('complete-handoff', () => {
-  function pendingImage(obligations: Row['obligations'] = [duty('image-acquire', imageId)]): State {
-    const subject = row({
-      objectId: imageId,
-      kind: 'image',
-      meta: imageMeta(),
-      want: 'absent',
-      contactLevel: 2,
-      handoff: {
-        state: 'pending',
-        handoffKind: 'image-prepared',
-        originalKey: imageId,
-        resultDigest: imageDigest,
-      },
-      obligations,
-      lastStatus:
-        obligations.length === 0
-          ? absentStatus(imageId, 'image', { kind: 'operator_fence', attestationRef: 'operator/1' })
-          : null,
-    });
-    return { ...target(subject), pendingOutbox: [pendingOutbox] };
-  }
+function pendingImage(obligations: Row['obligations'] = [duty('image-acquire', imageId)]): State {
+  const subject = row({
+    objectId: imageId,
+    kind: 'image',
+    meta: imageMeta(),
+    want: 'absent',
+    contactLevel: 2,
+    handoff: {
+      state: 'pending',
+      handoffKind: 'image-prepared',
+      originalKey: imageId,
+      resultDigest: imageDigest,
+    },
+    obligations,
+    lastStatus:
+      obligations.length === 0
+        ? absentStatus(imageId, 'image', { kind: 'operator_fence', attestationRef: 'operator/1' })
+        : null,
+  });
+  return { ...target(subject), pendingOutbox: [pendingOutbox] };
+}
 
+describe('complete-handoff', () => {
+  it('a receiverDecision outside the closed union refuses before any write', () => {
+    const state = pendingImage();
+    const malformed = decide(state, {
+      ...complete('pending'),
+      receiverDecision: 'omitted' as 'pending',
+    });
+    expect(malformed.disposition).toBe('refused');
+    expect(malformed.refusalError).toMatchObject({
+      code: 'invalid_event_input',
+      wireCode: 'nanohost_object_protocol_fault',
+    });
+    expect(malformed.objectOps).toEqual([]);
+    expect(malformed.outboxOps).toEqual([]);
+  });
   it('pending and refused receiver decisions do not complete the outbox', () => {
     const state = pendingImage();
     const pending = decide(state, complete('pending'));
@@ -725,11 +867,8 @@ describe('complete-handoff', () => {
     expect(refused.outboxOps).toEqual([]);
   });
 
-  it('a missing or unverified step does not complete only the desired side', () => {
+  it('an unverified step does not complete only the desired side', () => {
     const state = pendingImage();
-    const missing = decide(state, { ...complete('verified'), handoffId: 'handoff-missing' });
-    expect(missing.disposition).toBe('no-change');
-    expect(missing.objectOps).toEqual([]);
     const unverified = decide(state, complete('verified', false));
     expect(unverified.disposition).toBe('no-change');
     expect(unverified.outboxOps).toEqual([]);
@@ -826,8 +965,1365 @@ describe('stage-transfer', () => {
   });
 });
 
+const kinds = ['image', 'sandbox', 'storage', 'transfer'] as const;
+type Kind = (typeof kinds)[number];
+const objectIds: Record<Kind, string> = {
+  image: imageId,
+  sandbox: sandboxId,
+  storage: storageId,
+  transfer: transferId,
+};
+const transferExportSpec = {
+  operation: 'export' as const,
+  incarnationId: sandboxId,
+  sandboxId,
+  relativePath: 'result.txt',
+  slot: 'result',
+  presence: 'required' as const,
+  purpose: 'terminal' as const,
+  maxByteLength: 100,
+  finalStatusAccepted: true,
+};
+const deleteRequestId = 'd'.repeat(64);
+const hostPhases = [
+  'queued',
+  'attempting',
+  'running',
+  'succeeded',
+  'failed',
+  'unknown',
+  'releasing',
+  'absent',
+] as const satisfies readonly HostObjectStatus['phase'][];
+type Residue = 'none' | 'present' | 'unknown';
+
+function metaFor(kind: Kind): StoredSettlementMeta {
+  if (kind === 'image') return imageMeta();
+  if (kind === 'sandbox') return sandboxMeta();
+  if (kind === 'storage') return storageMeta();
+  return transferMeta();
+}
+function specFor(kind: Kind): Row['spec'] {
+  if (kind === 'image') return imageSpec;
+  if (kind === 'sandbox') return sandboxSpec;
+  if (kind === 'storage') return storageSpec;
+  return transferExportSpec;
+}
+function dutyFor(kind: Kind): DesiredBoundObligation {
+  const obligationKind = {
+    image: 'image-acquire',
+    sandbox: 'sandbox-allocation',
+    storage: 'retirement-inspection',
+    transfer: 'transfer-step',
+  } as const;
+  return {
+    kind: obligationKind[kind],
+    obligationId: `original-step-${kind}`,
+    occurrenceId: kind === 'sandbox' ? createRequestId : objectIds[kind],
+    open: true,
+    receiptRequired: kind === 'storage',
+  };
+}
+function idleDuty(): DesiredBoundObligation {
+  return {
+    kind: 'idle-delete',
+    obligationId: 'original-delete',
+    occurrenceId: deleteRequestId,
+    open: true,
+    receiptRequired: true,
+  };
+}
+function preparedImageMeta(): StoredSettlementMeta {
+  return {
+    ...unsent,
+    metaKind: 'image-prepared',
+    operation: 'image.acquire',
+    authoredArtifactId: 'artifact-1',
+    authoredArtifactVersion: 1,
+    authoredContentDigest: imageDigest,
+    inputDigest: imageDigest,
+    originalExecutionRef: null,
+    requiresNativeImageHandoff: true,
+  };
+}
+function admitKind(kind: Kind, pin: typeof ready | null): Event {
+  const object =
+    kind === 'image'
+      ? { id: imageId, kind, want: 'run' as const, spec: imageSpec }
+      : kind === 'sandbox'
+        ? { id: sandboxId, kind, want: 'run' as const, spec: sandboxSpec }
+        : kind === 'storage'
+          ? { id: storageId, kind, want: 'run' as const, spec: storageSpec }
+          : { id: transferId, kind, want: 'run' as const, spec: transferExportSpec };
+  return {
+    kind: 'admit',
+    replyKind: 'upsert',
+    object,
+    specDigest: `${kind}-digest`,
+    resolvedOriginEpochId: epoch,
+    pinnedReady: pin,
+    callerMeta: metaFor(kind),
+    initialObligations: [dutyFor(kind)],
+    admitAllocation: kind === 'sandbox',
+    sandboxAllocation: kind === 'sandbox' ? { executionId: 'exec-1', stepId: 'step-1' } : null,
+    blobInsert: null,
+    observedAt,
+  };
+}
+function commit(state: State, out: Output): State {
+  const objectId = state.subject?.objectId;
+  const subject =
+    (objectId === undefined
+      ? undefined
+      : out.objectOps.find((op) => op.record.objectId === objectId)?.record) ?? state.subject;
+  let targetRevision = state.targetRevision;
+  if (out.revisionOp.kind !== 'none') {
+    const op = out.revisionOp;
+    targetRevision = {
+      exists: true,
+      revision: op.revision,
+      lastSync:
+        op.lastSyncEpoch === null ||
+        op.lastSyncGeneration === null ||
+        op.lastSyncSeq === null ||
+        op.lastSyncDigest === null ||
+        op.lastSentRevision === null
+          ? null
+          : {
+              epoch: op.lastSyncEpoch,
+              generation: op.lastSyncGeneration,
+              seq: op.lastSyncSeq,
+              digest: op.lastSyncDigest,
+              sentRevision: op.lastSentRevision,
+            },
+    };
+  }
+  return {
+    ...state,
+    targetRevision,
+    subject,
+    activeObjects: subject !== null && subject.forgottenAt === null ? [subject] : [],
+  };
+}
+function recordOf(out: Output, objectId: string, fallback: Row): Row {
+  return out.objectOps.find((op) => op.record.objectId === objectId)?.record ?? fallback;
+}
+function observerOf(pin: typeof ready) {
+  return {
+    targetId: pin.targetId,
+    identityId: pin.identityId,
+    deploymentId: pin.deploymentId,
+    physicalEpoch: pin.physicalEpoch,
+    connectionGeneration: pin.connectionGeneration,
+    receiptStoreId: pin.receiptStoreId,
+  };
+}
+function reportFact(patch: Partial<ReportFact> = {}): ReportFact {
+  return {
+    epochReplacementFenceVerified: false,
+    operatorFenceAttestationVerified: false,
+    acquisitionDecisionDigest: null,
+    storageInspectRefusedReason: null,
+    sanitizedStorageResult: null,
+    sandboxStopHandoffDigest: null,
+    sandboxStopHandoffProjection: null,
+    awaitsAttachedStorageDelete: false,
+    ...patch,
+  };
+}
+function matrixRow(kind: Kind, want: Row['want'], contact: 0 | 1 | 2): Row {
+  const forgotten = want === 'forget';
+  const sent = contact === 0 ? null : 12;
+  return row({
+    objectId: objectIds[kind],
+    kind,
+    meta: {
+      ...metaFor(kind),
+      runSentRevision: want === 'run' ? sent : null,
+      absentSentRevision: want === 'absent' ? sent : null,
+      forgetSentRevision: want === 'forget' ? sent : null,
+    },
+    spec: specFor(kind),
+    specDigest: `${kind}-digest`,
+    want,
+    desiredRevision: contact === 0 ? 17 : 12,
+    contactLevel: contact,
+    allocationState: kind !== 'sandbox' ? 'none' : forgotten ? 'closed-cancelled' : 'open',
+    obligations: forgotten ? [{ ...dutyFor(kind), open: false }] : [dutyFor(kind)],
+    stepOutcome: forgotten
+      ? { state: 'cancelled', reason: 'withdrawn before exposure', settledAt: createdAt }
+      : { state: 'open' },
+    settledAt: forgotten ? createdAt : null,
+  });
+}
+function modelStatus(
+  kind: Kind,
+  phase: HostObjectStatus['phase'],
+  residue: Residue
+): HostObjectStatus {
+  const id = objectIds[kind];
+  const base = { id, kind };
+  switch (phase) {
+    case 'queued':
+      return { ...base, phase, waitsFor: [] };
+    case 'attempting':
+    case 'releasing':
+      return { ...base, phase, attempt: 1, step: phase, startedAtMs: 1, deadlineMs: 60_000 };
+    case 'running':
+      return { ...base, phase, attempt: 1, facts: {} };
+    case 'succeeded':
+      return { ...base, phase, attempt: 1, result: { digest: imageDigest } };
+    case 'failed':
+      return { ...base, phase, attempt: 1, cause: 'create failed', residue };
+    case 'unknown':
+      return { ...base, phase, attempt: 1, what: 'release', inspection: 'pending' };
+    case 'absent':
+      return kind === 'sandbox'
+        ? {
+            ...base,
+            phase,
+            proof: {
+              kind: 'exact_stop',
+              incarnationId: sandboxId,
+              sandboxId,
+              originPhysicalEpoch: epoch,
+              observingPhysicalEpoch: epoch,
+              writerObservation: {},
+            },
+          }
+        : { ...base, phase, proof: { kind: 'never_started' } };
+  }
+}
+function stopStatus(incarnationId: string, originPhysicalEpoch: string): HostObjectStatus {
+  return {
+    id: sandboxId,
+    kind: 'sandbox',
+    phase: 'absent',
+    proof: {
+      kind: 'exact_stop',
+      incarnationId,
+      sandboxId,
+      originPhysicalEpoch,
+      observingPhysicalEpoch: epoch,
+      writerObservation: {},
+    },
+  };
+}
+
+describe('plan invariants', () => {
+  it('keeps inputs unchanged and returns the same full plan on retry', () => {
+    const state = target(null);
+    const event = admit();
+    const before = structuredClone({ state, event });
+    const first = decide(state, event);
+    expect({ state, event }).toEqual(before);
+    expect(first.disposition).toBe('mutated');
+    expect(first.objectOps.map((op) => op.kind)).toEqual(['insert']);
+    expect(first.outboxOps).toEqual([]);
+    expect(first.stepTransitions).toEqual([]);
+    expect(first.revisionOp).toMatchObject({ kind: 'update', revision: 18 });
+    const inserted = first.objectOps[0]?.record;
+    expect(inserted).toMatchObject({
+      objectId: imageId,
+      kind: 'image',
+      specDigest: 'digest-1',
+      spec: imageSpec,
+      createdAt: observedAt,
+    });
+  });
+});
+
+describe('per-kind admission and stored metadata', () => {
+  it.each(kinds)('%s admission inserts one row and no outbox', (kind) => {
+    const event = admitKind(kind, ready);
+    const out = decide(target(null), event);
+    expect(out.disposition).toBe('mutated');
+    expect(out.nextRevision).toBe(18);
+    expect(out.revisionOp).toEqual({
+      kind: 'update',
+      targetId: ready.targetId,
+      revision: 18,
+      lastSyncEpoch: null,
+      lastSyncGeneration: null,
+      lastSyncSeq: null,
+      lastSyncDigest: null,
+      lastSentRevision: null,
+      updatedAt: observedAt,
+    });
+    expect(out.blobOp).toEqual({ kind: 'none' });
+    expect(out.blobPruneDigests).toEqual([]);
+    expect(out.outboxOps).toEqual([]);
+    expect(out.stepTransitions).toEqual([]);
+    expect(out.allocationTransitions).toEqual([]);
+    expect(out.objectOps).toEqual([
+      {
+        kind: 'insert',
+        record: {
+          targetId: ready.targetId,
+          objectId: objectIds[kind],
+          kind,
+          want: 'run',
+          spec: specFor(kind),
+          specDigest: `${kind}-digest`,
+          desiredRevision: 18,
+          contactLevel: 0,
+          originEpochId: epoch,
+          meta: metaFor(kind),
+          stepOutcome: { state: 'open' },
+          handoff: { state: 'none' },
+          allocationState: kind === 'sandbox' ? 'open' : 'none',
+          obligations: [dutyFor(kind)],
+          lastStatus: null,
+          lastObservedEpoch: null,
+          lastObservedSeq: null,
+          lastObservedAttempt: null,
+          createdAt: observedAt,
+          updatedAt: observedAt,
+          settledAt: null,
+          forgottenAt: null,
+        },
+      },
+    ]);
+    if (out.reply?.kind !== 'upsert') throw new Error('expected upsert reply');
+    expect(out.reply.revision).toBe(18);
+    expect(out.reply.record).toMatchObject({ objectId: objectIds[kind], want: 'run' });
+  });
+
+  it.each(kinds)('%s refuses each missing or stale Ready field on its own', (kind) => {
+    const cases: {
+      label: string;
+      auth: typeof ready | null;
+      pin: typeof ready | null;
+      code: string;
+    }[] = [
+      {
+        label: 'authoritative missing',
+        auth: null,
+        pin: ready,
+        code: 'missing_authoritative_epoch',
+      },
+      { label: 'pin missing', auth: ready, pin: null, code: 'missing_authoritative_epoch' },
+      { label: 'both missing', auth: null, pin: null, code: 'missing_authoritative_epoch' },
+      {
+        label: 'stale epoch',
+        auth: ready,
+        pin: { ...ready, physicalEpoch: successor },
+        code: 'epoch_mismatch',
+      },
+      {
+        label: 'stale generation',
+        auth: ready,
+        pin: { ...ready, connectionGeneration: 3 },
+        code: 'connection_mismatch',
+      },
+      {
+        label: 'stale connection',
+        auth: ready,
+        pin: { ...ready, connectionId: 'connection-3' },
+        code: 'connection_mismatch',
+      },
+      {
+        label: 'stale deployment',
+        auth: ready,
+        pin: { ...ready, deploymentId: 'deployment-0' },
+        code: 'connection_mismatch',
+      },
+      {
+        label: 'stale identity',
+        auth: ready,
+        pin: { ...ready, identityId: 'host-0' },
+        code: 'connection_mismatch',
+      },
+      {
+        label: 'stale store',
+        auth: ready,
+        pin: { ...ready, receiptStoreId: 'store-0' },
+        code: 'connection_mismatch',
+      },
+      {
+        label: 'stale target',
+        auth: ready,
+        pin: { ...ready, targetId: 'host-2' },
+        code: 'connection_mismatch',
+      },
+    ];
+    for (const item of cases) {
+      const out = decide(target(null, freshRevision(), item.auth), admitKind(kind, item.pin));
+      expect(out.disposition, item.label).toBe('refused');
+      expect(out.refusalError?.code, item.label).toBe(item.code);
+      expect(out.objectOps, item.label).toEqual([]);
+    }
+  });
+
+  it('decodes legal metadata and refuses omitted or alien stored fields', () => {
+    const legalJson = JSON.stringify({
+      runSentRevision: null,
+      absentSentRevision: null,
+      forgetSentRevision: null,
+      refusedEvidence: [],
+    });
+    const legal = parseStoredSettlementMetaJson('image', imageSpec, legalJson, imageId);
+    expect(legal).toEqual(imageMeta());
+    const admitted = decide(target(null), { ...admit(), callerMeta: legal });
+    expect(admitted.objectOps).toEqual([
+      expect.objectContaining({
+        kind: 'insert',
+        record: expect.objectContaining({ meta: legal, want: 'run' }),
+      }),
+    ]);
+    expect(admitted.outboxOps).toEqual([]);
+    expect(parseCallerSettlementMeta('image', imageSpec, null, imageId)).toEqual(imageMeta());
+    expect(parseStoredSettlementMetaJson('image', imageSpec, null, imageId)).toEqual(imageMeta());
+    const preparedWithoutDigest = {
+      operation: 'image.acquire',
+      authoredArtifactId: 'ar_01950000000070008000000000000001',
+      authoredArtifactVersion: 1,
+      authoredContentDigest: imageDigest,
+      originalExecutionRef: null,
+      requiresNativeImageHandoff: false,
+      runSentRevision: null,
+      absentSentRevision: null,
+      forgetSentRevision: null,
+      refusedEvidence: [],
+    };
+    expect(() =>
+      parseStoredSettlementMetaJson(
+        'image',
+        imageSpec,
+        JSON.stringify(preparedWithoutDigest),
+        imageId
+      )
+    ).toThrow(NanoHostDesiredObjectsRefusal);
+    expect(() =>
+      parseStoredSettlementMetaJson(
+        'image',
+        imageSpec,
+        JSON.stringify({ ...JSON.parse(legalJson), retainedExactStopProof: {} }),
+        imageId
+      )
+    ).toThrow(NanoHostDesiredObjectsRefusal);
+  });
+
+  it.each(kinds)('%s refuses an omitted caller meta before any write', (kind) => {
+    const event = admitKind(kind, ready);
+    Reflect.deleteProperty(event, 'callerMeta');
+    const out = decide(target(null), event);
+    expect(out.disposition).toBe('refused');
+    expect(out.refusalError?.code).toBe('invalid_event_input');
+    expect(out.objectOps).toEqual([]);
+    expect(out.outboxOps).toEqual([]);
+  });
+});
+
+describe('four-kind exposure, withdrawal and late reports', () => {
+  it.each(kinds)('%s cancels before exposure and keeps the duty after it', (kind) => {
+    const subject = matrixRow(kind, 'run', 0);
+    const state = target(subject, sentRevision());
+    const emitted = decide(state, syncOf(state, [], 0, 2));
+    const emittedRow = written(emitted);
+    expect(emittedRow.want).toBe('run');
+    expect(emittedRow.contactLevel).toBe(1);
+    expect(emittedRow.meta.runSentRevision).toBe(emitted.nextRevision);
+    expect(emitted.outboxOps).toEqual([]);
+    expect(emitted.stepTransitions).toEqual([]);
+    expect(emitted.revisionOp).toMatchObject({
+      kind: 'update',
+      revision: emitted.nextRevision,
+      lastSentRevision: emitted.nextRevision,
+      lastSyncSeq: 2,
+    });
+    const afterEmit = commit(state, emitted);
+    const withdrawn = decide(afterEmit, withdraw(objectIds[kind]));
+    const withdrawnRow = written(withdrawn);
+    expect(withdrawnRow.want).toBe('absent');
+    expect(withdrawnRow.stepOutcome).toEqual({ state: 'open' });
+    expect(withdrawnRow.obligations).toEqual([dutyFor(kind)]);
+    expect(withdrawn.stepTransitions).toEqual([]);
+    expect(withdrawn.allocationTransitions).toEqual([]);
+    expect(withdrawn.outboxOps).toEqual([]);
+    const duplicate = decide(afterEmit, syncOf(afterEmit, [], 0, 2));
+    expect(duplicate.disposition).toBe('refused');
+    expect(duplicate.refusalError?.code).toBe('sync_rejected');
+    expect(duplicate.objectOps).toEqual([]);
+
+    const cancelled = decide(state, withdraw(objectIds[kind]));
+    const cancelledRow = written(cancelled);
+    const cancelOutcome = {
+      state: 'cancelled' as const,
+      reason: 'withdrawn before exposure',
+      settledAt: observedAt,
+    };
+    expect(cancelledRow.want).toBe('forget');
+    expect(cancelledRow.stepOutcome).toEqual(cancelOutcome);
+    expect(cancelledRow.obligations).toEqual([{ ...dutyFor(kind), open: false }]);
+    expect(cancelled.stepTransitions).toEqual([
+      {
+        obligationId: dutyFor(kind).obligationId,
+        obligationKind: dutyFor(kind).kind,
+        outcome: cancelOutcome,
+        observer: null,
+        sanitizedStorageResult: null,
+      },
+    ]);
+    expect(cancelled.outboxOps).toEqual([]);
+    if (kind === 'sandbox') {
+      expect(cancelled.allocationTransitions).toEqual([
+        { createRequestId, nextState: 'closed-cancelled', observedAt },
+      ]);
+      expect(cancelledRow.allocationState).toBe('closed-cancelled');
+    } else {
+      expect(cancelled.allocationTransitions).toEqual([]);
+    }
+    const afterCancel = commit(state, cancelled);
+    const tombstone = decide(afterCancel, syncOf(afterCancel, [], 0, 2));
+    const tomb = written(tombstone);
+    expect(tomb.want).toBe('forget');
+    expect(tomb.stepOutcome).toEqual(cancelOutcome);
+    expect(tombstone.stepTransitions).toEqual([]);
+    expect(tomb.meta.forgetSentRevision).toBe(tombstone.nextRevision);
+  });
+
+  it.each(kinds)('%s late report on a forget row does not open a step', (kind) => {
+    const subject = matrixRow(kind, 'forget', 1);
+    const state = target(subject, sentRevision());
+    const late = decide(state, syncOf(state, [modelStatus(kind, 'unknown', 'none')], 12, 2));
+    expect(late.stepTransitions).toEqual([]);
+    expect(late.outboxOps).toEqual([]);
+    expect(recordOf(late, objectIds[kind], subject).want).toBe('forget');
+    expect(recordOf(late, objectIds[kind], subject).stepOutcome).toEqual(subject.stepOutcome);
+  });
+});
+
+describe('sandbox stop, epoch fence and keyed inspection', () => {
+  function deleting(): Row {
+    return row({
+      objectId: sandboxId,
+      kind: 'sandbox',
+      meta: { ...sandboxMeta(), absentSentRevision: 17 },
+      spec: sandboxSpec,
+      specDigest: 'sandbox-digest',
+      want: 'absent',
+      desiredRevision: 12,
+      contactLevel: 2,
+      allocationState: 'settled-ready',
+      obligations: [idleDuty()],
+    });
+  }
+
+  it('rejects a Stop whose incarnation or epoch is not the original occurrence', () => {
+    const state = target(deleting(), sentRevision());
+    for (const status of [
+      stopStatus('other-incarnation', epoch),
+      stopStatus(sandboxId, successor),
+    ]) {
+      const out = decide(state, syncOf(state, [status], 17, 2));
+      expect(out.disposition).toBe('refused');
+      expect(out.refusalError?.code).toBe('protocol_fault');
+      expect(out.objectOps).toEqual([]);
+      expect(out.outboxOps).toEqual([]);
+      expect(out.stepTransitions).toEqual([]);
+      expect(out.allocationTransitions).toEqual([]);
+    }
+  });
+
+  it('never_started at contact 2 keeps the idle duty and does not forget', () => {
+    const subject = deleting();
+    const state = target(subject, sentRevision());
+    const out = decide(
+      state,
+      syncOf(state, [absentStatus(sandboxId, 'sandbox', { kind: 'never_started' })], 17, 2)
+    );
+    const next = written(out);
+    expect(next.want).toBe('absent');
+    expect(next.obligations).toEqual([idleDuty()]);
+    expect(next.stepOutcome).toEqual({ state: 'open' });
+    expect(out.stepTransitions).toEqual([]);
+    expect(out.outboxOps).toEqual([]);
+    if (out.reply?.kind !== 'apply-sync') throw new Error('expected apply-sync reply');
+    expect(out.reply.perObjectRefusals).toEqual([
+      expect.objectContaining({ objectId: sandboxId, seq: 2, disposition: 'non-proof' }),
+    ]);
+  });
+
+  it('a matching Stop opens one sandbox handoff and completion closes that occurrence', () => {
+    const projection = {
+      deleteRequestId,
+      receiptResult: { stopped: true },
+      observer: null,
+    };
+    const state = target(deleting(), sentRevision());
+    const proved = decide(
+      state,
+      syncOf(state, [stopStatus(sandboxId, epoch)], 17, 2, {
+        [sandboxId]: reportFact({
+          sandboxStopHandoffDigest: imageDigest,
+          sandboxStopHandoffProjection: projection,
+        }),
+      })
+    );
+    const handoffId = `${ready.targetId}:${sandboxId}:sandbox-runtime`;
+    expect(proved.outboxOps).toEqual([
+      {
+        kind: 'insert',
+        handoffId,
+        targetId: ready.targetId,
+        objectId: sandboxId,
+        handoffKind: 'sandbox-runtime',
+        originalKey: deleteRequestId,
+        resultDigest: imageDigest,
+        projection,
+        createdAt: observedAt,
+      },
+    ]);
+    expect(proved.stepTransitions).toEqual([]);
+    const held = written(proved);
+    expect(held.want).toBe('absent');
+    expect(held.obligations).toEqual([idleDuty()]);
+    expect(held.stepOutcome).toEqual({
+      state: 'succeeded',
+      imageDigest: null,
+      settledAt: observedAt,
+    });
+    expect(held.handoff).toEqual({
+      state: 'pending',
+      handoffKind: 'sandbox-runtime',
+      originalKey: deleteRequestId,
+      resultDigest: imageDigest,
+    });
+    if (held.meta.metaKind !== 'sandbox') throw new Error('expected sandbox meta');
+    expect(held.meta.retainedExactStopProof).toMatchObject({
+      incarnationId: sandboxId,
+      sandboxId,
+      originPhysicalEpoch: epoch,
+      observingPhysicalEpoch: epoch,
+    });
+    const pending = proved.outboxOps[0];
+    if (pending?.kind !== 'insert') throw new Error('expected outbox insert');
+    const readyToClose = {
+      ...commit(state, proved),
+      pendingOutbox: [
+        {
+          handoffId: pending.handoffId,
+          targetId: pending.targetId,
+          objectId: pending.objectId,
+          handoffKind: pending.handoffKind,
+          originalKey: pending.originalKey,
+          resultDigest: pending.resultDigest,
+          projection: pending.projection as ParsedStoredOutboxRow['projection'],
+          rawProjection: pending.projection,
+          state: 'pending' as const,
+          createdAt: pending.createdAt,
+          completedAt: null,
+        },
+      ],
+    };
+    const wrongKey = decide(readyToClose, {
+      kind: 'complete-handoff',
+      objectId: sandboxId,
+      handoffId,
+      handoffKind: 'sandbox-runtime',
+      originalKey: 'e'.repeat(64),
+      resultDigest: imageDigest,
+      receiverDecision: 'verified',
+      refusalReason: null,
+      stepTerminalVerified: true,
+      idleDeleteClosed: true,
+      observedAt,
+    });
+    expect(wrongKey.disposition).toBe('refused');
+    expect(wrongKey.refusalError?.code).toBe('handoff_mismatch');
+    expect(wrongKey.objectOps).toEqual([]);
+    expect(wrongKey.outboxOps).toEqual([]);
+    const closed = decide(readyToClose, {
+      kind: 'complete-handoff',
+      objectId: sandboxId,
+      handoffId,
+      handoffKind: 'sandbox-runtime',
+      originalKey: deleteRequestId,
+      resultDigest: imageDigest,
+      receiverDecision: 'verified',
+      refusalReason: null,
+      stepTerminalVerified: true,
+      idleDeleteClosed: true,
+      observedAt,
+    });
+    expect(closed.outboxOps).toEqual([{ kind: 'complete', handoffId, completedAt: observedAt }]);
+    expect(closed.stepTransitions).toEqual([]);
+    const forgotten = written(closed);
+    expect(forgotten.want).toBe('forget');
+    expect(forgotten.obligations).toEqual([{ ...idleDuty(), open: false }]);
+    expect(forgotten.handoff).toMatchObject({
+      state: 'completed',
+      originalKey: deleteRequestId,
+      resultDigest: imageDigest,
+    });
+    expect(forgotten.stepOutcome).toEqual(held.stepOutcome);
+  });
+
+  it('refuses a cross-epoch applied revision and does not forget an uncovered never_started', () => {
+    const pin = {
+      ...ready,
+      physicalEpoch: successor,
+      connectionGeneration: 5,
+      connectionId: 'connection-5',
+    };
+    const subject = row({
+      objectId: sandboxId,
+      kind: 'sandbox',
+      meta: { ...sandboxMeta(), absentSentRevision: 12 },
+      spec: sandboxSpec,
+      want: 'absent',
+      desiredRevision: 12,
+      contactLevel: 1,
+      obligations: [dutyFor('sandbox')],
+    });
+    const state = target(subject, sentRevision(), pin);
+    const ahead = decide(
+      state,
+      syncOf(state, [absentStatus(sandboxId, 'sandbox', { kind: 'never_started' })], 17, 2)
+    );
+    expect(ahead.disposition).toBe('refused');
+    expect(ahead.refusalError?.code).toBe('protocol_fault');
+    expect(ahead.objectOps).toEqual([]);
+    const uncovered = decide(
+      state,
+      syncOf(state, [absentStatus(sandboxId, 'sandbox', { kind: 'never_started' })], 0, 2)
+    );
+    expect(written(uncovered).want).toBe('absent');
+    expect(written(uncovered).obligations).toEqual([dutyFor('sandbox')]);
+    expect(uncovered.stepTransitions).toEqual([]);
+    if (uncovered.reply?.kind !== 'apply-sync') throw new Error('expected apply-sync reply');
+    expect(uncovered.reply.perObjectRefusals?.[0]).toMatchObject({ disposition: 'non-proof' });
+  });
+
+  it('epoch replacement emits the keyed unknown step and releases the allocation', () => {
+    const pin = {
+      ...ready,
+      physicalEpoch: successor,
+      connectionGeneration: 5,
+      connectionId: 'connection-5',
+    };
+    const subject = row({
+      objectId: sandboxId,
+      kind: 'sandbox',
+      meta: sandboxMeta(),
+      spec: sandboxSpec,
+      want: 'absent',
+      contactLevel: 1,
+      allocationState: 'open',
+      originEpochId: epoch,
+      obligations: [dutyFor('sandbox')],
+    });
+    const state = target(subject, freshRevision(), pin);
+    const proof = {
+      kind: 'epoch_replacement' as const,
+      originPhysicalEpoch: epoch,
+      observingPhysicalEpoch: successor,
+      fenceRef: 'fence-1',
+    };
+    const outcome = {
+      state: 'unknown' as const,
+      reason: 'epoch_replacement',
+      settledAt: observedAt,
+    };
+    const accepted = decide(
+      state,
+      syncOf(state, [absentStatus(sandboxId, 'sandbox', proof)], 0, 1, {
+        [sandboxId]: reportFact({ epochReplacementFenceVerified: true }),
+      })
+    );
+    const step: DesiredStepTransition = {
+      obligationId: dutyFor('sandbox').obligationId,
+      obligationKind: 'sandbox-allocation',
+      outcome,
+      observer: observerOf(pin),
+      sanitizedStorageResult: null,
+    };
+    expect(accepted.stepTransitions).toEqual([step]);
+    expect(accepted.journalStepOps).toEqual([
+      expect.objectContaining({ objectId: sandboxId, kind: 'sandbox', transition: step }),
+    ]);
+    expect(accepted.allocationTransitions).toEqual([
+      { createRequestId, nextState: 'released', observedAt },
+    ]);
+    expect(accepted.outboxOps).toEqual([]);
+    const next = written(accepted);
+    expect(next.want).toBe('forget');
+    expect(next.stepOutcome).toEqual(outcome);
+    expect(next.allocationState).toBe('released');
+    expect(next.obligations).toEqual([{ ...dutyFor('sandbox'), open: false }]);
+    const unverified = decide(
+      state,
+      syncOf(state, [absentStatus(sandboxId, 'sandbox', proof)], 0, 1)
+    );
+    expect(unverified.stepTransitions).toEqual([]);
+    expect(unverified.journalStepOps).toEqual([]);
+    expect(unverified.allocationTransitions).toEqual([]);
+    expect(written(unverified).want).toBe('absent');
+    expect(written(unverified).stepOutcome).toEqual({ state: 'open' });
+    expect(written(unverified).obligations).toEqual([dutyFor('sandbox')]);
+  });
+
+  it('unknown inspection emits its step and an open acquire emits none', () => {
+    const inspection = row({
+      objectId: storageId,
+      kind: 'storage',
+      meta: { ...storageMeta(), runSentRevision: 17 },
+      spec: storageSpec,
+      contactLevel: 1,
+      obligations: [dutyFor('storage')],
+    });
+    const inspectionState = target(inspection);
+    const unknownOutcome = {
+      state: 'unknown' as const,
+      reason: 'result unavailable',
+      settledAt: observedAt,
+    };
+    const inspected = decide(
+      inspectionState,
+      syncOf(
+        inspectionState,
+        [
+          {
+            id: storageId,
+            kind: 'storage',
+            phase: 'unknown',
+            attempt: 1,
+            what: 'result unavailable',
+            inspection: 'inconclusive',
+          },
+        ],
+        0,
+        1
+      )
+    );
+    const inspectionStep: DesiredStepTransition = {
+      obligationId: dutyFor('storage').obligationId,
+      obligationKind: 'retirement-inspection',
+      outcome: unknownOutcome,
+      observer: observerOf(ready),
+      sanitizedStorageResult: null,
+    };
+    expect(inspected.stepTransitions).toEqual([inspectionStep]);
+    expect(inspected.journalStepOps).toEqual([
+      expect.objectContaining({ objectId: storageId, transition: inspectionStep }),
+    ]);
+    expect(written(inspected).want).toBe('absent');
+    expect(written(inspected).stepOutcome).toEqual(unknownOutcome);
+    expect(written(inspected).obligations).toEqual([{ ...dutyFor('storage'), open: false }]);
+
+    const acquire = row({
+      objectId: imageId,
+      kind: 'image',
+      meta: { ...imageMeta(), runSentRevision: 17 },
+      spec: imageSpec,
+      contactLevel: 1,
+      obligations: [dutyFor('image')],
+    });
+    const acquireState = target(acquire);
+    const held = decide(
+      acquireState,
+      syncOf(
+        acquireState,
+        [
+          {
+            id: imageId,
+            kind: 'image',
+            phase: 'unknown',
+            attempt: 1,
+            what: 'result unavailable',
+            inspection: 'inconclusive',
+          },
+        ],
+        0,
+        1
+      )
+    );
+    expect(held.stepTransitions).toEqual([]);
+    expect(held.journalStepOps).toEqual([]);
+    expect(held.outboxOps).toEqual([]);
+    expect(written(held).want).toBe('run');
+    expect(written(held).stepOutcome).toEqual({ state: 'open' });
+    expect(written(held).obligations).toEqual([dutyFor('image')]);
+  });
+});
+
+describe('contradictory finals stay locked', () => {
+  it('locks an image success without a digest so a later digest cannot succeed', () => {
+    const subject = row({
+      objectId: imageId,
+      kind: 'image',
+      meta: { ...imageMeta(), runSentRevision: 17 },
+      spec: imageSpec,
+      contactLevel: 1,
+      obligations: [dutyFor('image')],
+    });
+    const state = target(subject, sentRevision());
+    const failed = decide(
+      state,
+      syncOf(
+        state,
+        [{ id: imageId, kind: 'image', phase: 'succeeded', attempt: 1, result: {} }],
+        17,
+        2
+      )
+    );
+    expect(failed.disposition).toBe('mutated');
+    if (failed.reply?.kind !== 'apply-sync') throw new Error('expected apply-sync reply');
+    expect(failed.reply.perObjectRefusals).toEqual([
+      expect.objectContaining({ objectId: imageId, disposition: 'contradictory-final' }),
+    ]);
+    const locked = written(failed);
+    expect(locked.want).toBe('absent');
+    expect(locked.stepOutcome).toMatchObject({ state: 'failed', owner: 'core' });
+    expect(failed.stepTransitions).toEqual([
+      expect.objectContaining({
+        obligationId: dutyFor('image').obligationId,
+        obligationKind: 'image-acquire',
+        outcome: expect.objectContaining({ state: 'failed' }),
+      }),
+    ]);
+    expect(failed.outboxOps).toEqual([]);
+    const later = decide(
+      commit(state, failed),
+      syncOf(
+        commit(state, failed),
+        [
+          {
+            id: imageId,
+            kind: 'image',
+            phase: 'succeeded',
+            attempt: 1,
+            result: { digest: imageDigest },
+          },
+        ],
+        17,
+        3
+      )
+    );
+    expect(later.stepTransitions).toEqual([]);
+    expect(later.outboxOps).toEqual([]);
+    expect(recordOf(later, imageId, locked).stepOutcome).toEqual(locked.stepOutcome);
+    expect(recordOf(later, imageId, locked).want).not.toBe('run');
+  });
+
+  it('locks a transfer export that does not match staged bytes', () => {
+    const subject = row({
+      objectId: transferId,
+      kind: 'transfer',
+      meta: { ...transferMeta(), runSentRevision: 17 },
+      spec: transferExportSpec,
+      contactLevel: 1,
+      obligations: [dutyFor('transfer')],
+    });
+    const state = target(subject, sentRevision());
+    const failed = decide(
+      state,
+      syncOf(
+        state,
+        [
+          {
+            id: transferId,
+            kind: 'transfer',
+            phase: 'succeeded',
+            attempt: 1,
+            result: { state: 'exported', byteLength: 10, sha256: 'invalid' },
+          },
+        ],
+        17,
+        2
+      )
+    );
+    if (failed.reply?.kind !== 'apply-sync') throw new Error('expected apply-sync reply');
+    expect(failed.reply.perObjectRefusals).toEqual([
+      expect.objectContaining({
+        objectId: transferId,
+        disposition: 'contradictory-final',
+      }),
+    ]);
+    const locked = written(failed);
+    expect(locked.want).toBe('absent');
+    expect(locked.stepOutcome).toMatchObject({
+      state: 'failed',
+      owner: 'core',
+      failedCheck: 'transfer.stagedExport',
+    });
+    expect(failed.stepTransitions).toEqual([
+      expect.objectContaining({
+        obligationId: dutyFor('transfer').obligationId,
+        obligationKind: 'transfer-step',
+        outcome: expect.objectContaining({ state: 'failed', failedCheck: 'transfer.stagedExport' }),
+      }),
+    ]);
+    expect(failed.outboxOps).toEqual([]);
+    const committed = commit(state, failed);
+    const later = decide(
+      committed,
+      syncOf(
+        committed,
+        [
+          {
+            id: transferId,
+            kind: 'transfer',
+            phase: 'succeeded',
+            attempt: 1,
+            result: { state: 'exported', byteLength: 4, sha256: imageDigest },
+          },
+        ],
+        17,
+        3
+      )
+    );
+    expect(later.stepTransitions).toEqual([]);
+    expect(later.outboxOps).toEqual([]);
+    expect(recordOf(later, transferId, locked).stepOutcome).toEqual(locked.stepOutcome);
+  });
+});
+
+describe('handoff binding', () => {
+  it('refuses a handoff id that is not the pending row, before and after completion', () => {
+    const state = pendingImage();
+    const wrong = decide(state, {
+      ...complete('verified'),
+      handoffId: `${pendingOutbox.handoffId}-other`,
+    });
+    expect(wrong.disposition).toBe('refused');
+    expect(wrong.refusalError?.code).toBe('handoff_mismatch');
+    expect(wrong.objectOps).toEqual([]);
+    expect(wrong.outboxOps).toEqual([]);
+    const done = decide(pendingImage([]), complete('verified'));
+    const closed = {
+      ...commit(pendingImage([]), done),
+      pendingOutbox: [] as ParsedStoredOutboxRow[],
+    };
+    const replay = decide(closed, complete('verified'));
+    expect(replay.disposition).toBe('no-change');
+    expect(replay.objectOps).toEqual([]);
+    expect(replay.outboxOps).toEqual([]);
+    const after = decide(closed, {
+      ...complete('verified'),
+      handoffId: `${pendingOutbox.handoffId}-other`,
+    });
+    expect(after.disposition).toBe('refused');
+    expect(after.objectOps).toEqual([]);
+    expect(after.outboxOps).toEqual([]);
+  });
+
+  it('refuses the wrong original key and an omitted handoff id with no write', () => {
+    const state = pendingImage();
+    const wrongKey = decide(state, { ...complete('verified'), originalKey: 'other-key' });
+    expect(wrongKey.disposition).toBe('refused');
+    expect(wrongKey.refusalError?.code).toBe('handoff_mismatch');
+    expect(wrongKey.objectOps).toEqual([]);
+    expect(wrongKey.outboxOps).toEqual([]);
+    const omitted = { ...complete('verified') };
+    Reflect.deleteProperty(omitted, 'handoffId');
+    const out = decide(state, omitted);
+    expect(out.disposition).toBe('refused');
+    expect(out.refusalError?.code).toBe('invalid_event_input');
+    expect(out.objectOps).toEqual([]);
+    expect(out.outboxOps).toEqual([]);
+  });
+
+  it('completion writes the object and the outbox together, or neither', () => {
+    const held = decide(pendingImage(), complete('verified'));
+    expect(written(held).handoff).toMatchObject({ state: 'completed', resultDigest: imageDigest });
+    expect(written(held).want).toBe('absent');
+    expect(written(held).obligations).toEqual([duty('image-acquire', imageId)]);
+    expect(held.outboxOps).toEqual([
+      { kind: 'complete', handoffId: pendingOutbox.handoffId, completedAt: observedAt },
+    ]);
+    expect(held.objectOps).toHaveLength(1);
+  });
+});
+
+describe('forget stamp and prepared handoff', () => {
+  function forgotten(forgetSent: number | null): Row {
+    return row({
+      objectId: imageId,
+      kind: 'image',
+      meta: { ...imageMeta(), forgetSentRevision: forgetSent },
+      spec: imageSpec,
+      want: 'forget',
+      desiredRevision: 12,
+      contactLevel: 2,
+      obligations: [],
+      stepOutcome: {
+        state: 'cancelled',
+        reason: 'withdrawn before exposure',
+        settledAt: createdAt,
+      },
+      settledAt: createdAt,
+    });
+  }
+
+  it.each([
+    { label: 'missing', sent: null, closes: false },
+    { label: 'stale', sent: 11, closes: false },
+    { label: 'current', sent: 17, closes: true },
+  ])('$label Forget stamp closes only when the omission covers it', ({ sent, closes }) => {
+    const state = target(forgotten(sent), sentRevision());
+    const out = decide(state, syncOf(state, [], 17, 2));
+    if (sent === 11) {
+      expect(out.disposition).toBe('refused');
+      expect(out.refusalError?.code).toBe('protocol_fault');
+      expect(out.objectOps).toEqual([]);
+      return;
+    }
+    const next = recordOf(out, imageId, forgotten(sent));
+    expect(next.forgottenAt).toBe(closes ? observedAt : null);
+    if (closes) {
+      expect(out.objectOps).toEqual([expect.objectContaining({ kind: 'update' })]);
+      if (out.reply?.kind !== 'apply-sync') throw new Error('expected apply-sync reply');
+      expect(out.reply.objects).toEqual([]);
+    } else {
+      expect(next.want).toBe('forget');
+      if (out.reply?.kind !== 'apply-sync') throw new Error('expected apply-sync reply');
+      expect(out.reply.objects.map((item) => item.id)).toContain(imageId);
+    }
+  });
+
+  function runningPrepared(): Row {
+    return row({
+      objectId: imageId,
+      kind: 'image',
+      meta: { ...preparedImageMeta(), runSentRevision: 17 },
+      spec: imageSpec,
+      contactLevel: 1,
+      obligations: [dutyFor('image')],
+    });
+  }
+  function successStatus(digest: string, attempt = 1): HostObjectStatus {
+    return { id: imageId, kind: 'image', phase: 'succeeded', attempt, result: { digest } };
+  }
+  const preparedProjection = {
+    operation: 'image.acquire',
+    authoredArtifactId: 'artifact-1',
+    authoredArtifactVersion: 1,
+    authoredContentDigest: imageDigest,
+    inputDigest: imageDigest,
+    requestId: imageId,
+    resultDigest: imageDigest,
+    originalExecutionRef: null,
+    acquisitionDecisionDigest: null,
+  };
+
+  it('image success inserts one pending outbox and completion does not rewrite it', () => {
+    const state = target(runningPrepared(), sentRevision());
+    const unknownFirst = decide(
+      state,
+      syncOf(
+        state,
+        [
+          {
+            id: imageId,
+            kind: 'image',
+            phase: 'unknown',
+            attempt: 1,
+            what: 'result unavailable',
+            inspection: 'inconclusive',
+          },
+        ],
+        0,
+        2
+      )
+    );
+    const afterUnknown = commit(state, unknownFirst);
+    const rolled = decide(afterUnknown, syncOf(afterUnknown, [successStatus(imageDigest)], 0, 3));
+    const direct = decide(state, syncOf(state, [successStatus(imageDigest)], 0, 2));
+    for (const out of [rolled, direct]) {
+      expect(out.outboxOps).toEqual([
+        {
+          kind: 'insert',
+          handoffId: `${ready.targetId}:${imageId}:image-prepared`,
+          targetId: ready.targetId,
+          objectId: imageId,
+          handoffKind: 'image-prepared',
+          originalKey: imageId,
+          resultDigest: imageDigest,
+          projection: preparedProjection,
+          createdAt: observedAt,
+        },
+      ]);
+      expect(out.stepTransitions).toEqual([
+        expect.objectContaining({
+          obligationId: dutyFor('image').obligationId,
+          outcome: expect.objectContaining({ state: 'succeeded', imageDigest }),
+        }),
+      ]);
+      const next = written(out);
+      expect(next.want).toBe('run');
+      expect(next.handoff).toEqual({
+        state: 'pending',
+        handoffKind: 'image-prepared',
+        originalKey: imageId,
+        resultDigest: imageDigest,
+      });
+      expect(next.stepOutcome).toMatchObject({ state: 'succeeded', imageDigest });
+    }
+    const accepted = commit(state, direct);
+    const laterUnknown = decide(
+      accepted,
+      syncOf(
+        accepted,
+        [
+          {
+            id: imageId,
+            kind: 'image',
+            phase: 'unknown',
+            attempt: 1,
+            what: 'result unavailable',
+            inspection: 'inconclusive',
+          },
+        ],
+        0,
+        3
+      )
+    );
+    expect(laterUnknown.outboxOps).toEqual([]);
+    expect(laterUnknown.stepTransitions).toEqual([]);
+    expect(recordOf(laterUnknown, imageId, written(direct)).handoff).toEqual(
+      written(direct).handoff
+    );
+    expect(recordOf(laterUnknown, imageId, written(direct)).stepOutcome).toEqual(
+      written(direct).stepOutcome
+    );
+    const insert = direct.outboxOps[0];
+    if (insert?.kind !== 'insert') throw new Error('expected handoff insert');
+    const pending: State = {
+      ...accepted,
+      pendingOutbox: [
+        {
+          handoffId: insert.handoffId,
+          targetId: insert.targetId,
+          objectId: insert.objectId,
+          handoffKind: insert.handoffKind,
+          originalKey: insert.originalKey,
+          resultDigest: insert.resultDigest,
+          projection: insert.projection as ParsedStoredOutboxRow['projection'],
+          rawProjection: insert.projection,
+          state: 'pending',
+          createdAt: insert.createdAt,
+          completedAt: null,
+        },
+      ],
+    };
+    const finished = decide(pending, {
+      kind: 'complete-handoff',
+      objectId: imageId,
+      handoffId: insert.handoffId,
+      handoffKind: 'image-prepared',
+      originalKey: imageId,
+      resultDigest: imageDigest,
+      receiverDecision: 'verified',
+      refusalReason: null,
+      stepTerminalVerified: true,
+      idleDeleteClosed: false,
+      observedAt,
+    });
+    expect(finished.outboxOps).toEqual([
+      { kind: 'complete', handoffId: insert.handoffId, completedAt: observedAt },
+    ]);
+    expect(written(finished).want).toBe('forget');
+    expect(written(finished).handoff).toMatchObject({
+      state: 'completed',
+      resultDigest: imageDigest,
+    });
+    expect(written(finished).stepOutcome).toEqual(written(direct).stepOutcome);
+    const again = decide(
+      { ...commit(pending, finished), pendingOutbox: [] },
+      {
+        kind: 'complete-handoff',
+        objectId: imageId,
+        handoffId: insert.handoffId,
+        handoffKind: 'image-prepared',
+        originalKey: imageId,
+        resultDigest: imageDigest,
+        receiverDecision: 'verified',
+        refusalReason: null,
+        stepTerminalVerified: true,
+        idleDeleteClosed: false,
+        observedAt,
+      }
+    );
+    expect(again.disposition).toBe('no-change');
+    expect(again.outboxOps).toEqual([]);
+  });
+
+  it.each([true, false])(
+    'a conflicting digest does not rewrite the prepared result (confirmation first = %s)',
+    (confirmationFirst) => {
+      const subject = row({
+        objectId: imageId,
+        kind: 'image',
+        meta: { ...preparedImageMeta(), runSentRevision: 17 },
+        spec: imageSpec,
+        want: 'run',
+        contactLevel: 2,
+        handoff: {
+          state: 'pending',
+          handoffKind: 'image-prepared',
+          originalKey: imageId,
+          resultDigest: imageDigest,
+        },
+        stepOutcome: { state: 'succeeded', imageDigest, settledAt: createdAt },
+        settledAt: createdAt,
+        obligations: [{ ...dutyFor('image'), open: false }],
+        lastStatus: successStatus(imageDigest),
+      });
+      const pendingState: State = {
+        ...target(subject, sentRevision()),
+        pendingOutbox: [
+          {
+            ...pendingOutbox,
+            handoffId: `${ready.targetId}:${imageId}:image-prepared`,
+            projection: preparedProjection as ParsedStoredOutboxRow['projection'],
+          },
+        ],
+      };
+      const confirm: Event = {
+        kind: 'complete-handoff',
+        objectId: imageId,
+        handoffId: `${ready.targetId}:${imageId}:image-prepared`,
+        handoffKind: 'image-prepared',
+        originalKey: imageId,
+        resultDigest: imageDigest,
+        receiverDecision: 'verified',
+        refusalReason: null,
+        stepTerminalVerified: true,
+        idleDeleteClosed: false,
+        observedAt,
+      };
+      const conflict = syncOf(pendingState, [successStatus(`sha256:${'f'.repeat(64)}`)], 17, 2);
+      const first = decide(pendingState, confirmationFirst ? confirm : conflict);
+      const mid = commit(pendingState, first);
+      const secondState = confirmationFirst ? { ...mid, pendingOutbox: [] } : mid;
+      const second = decide(
+        secondState,
+        confirmationFirst
+          ? syncOf(secondState, [successStatus(`sha256:${'f'.repeat(64)}`)], 17, 3)
+          : confirm
+      );
+      const end = recordOf(second, imageId, recordOf(first, imageId, subject));
+      expect(end.handoff.state).toBe('completed');
+      expect(end.want).toBe('forget');
+      expect(end.stepOutcome).toEqual(subject.stepOutcome);
+      expect(
+        [...first.outboxOps, ...second.outboxOps].filter((op) => op.kind === 'insert')
+      ).toEqual([]);
+      expect([...first.outboxOps, ...second.outboxOps]).toEqual([
+        {
+          kind: 'complete',
+          handoffId: `${ready.targetId}:${imageId}:image-prepared`,
+          completedAt: observedAt,
+        },
+      ]);
+    }
+  );
+});
+
 describe('apply driver', () => {
-  it('apply consumes only the decision and does not default a deleted handoff field', async () => {
+  async function loadApply() {
     const ts = await import('typescript6');
     const source = ts.createSourceFile(
       'nanohost-desired-objects-native.ts',
@@ -835,12 +2331,19 @@ describe('apply driver', () => {
       ts.ScriptTarget.Latest,
       true
     );
-    const functions = source.statements.filter(ts.isFunctionDeclaration);
-    const apply = functions.find((fn) => fn.name?.text === 'applyDesiredObjectDecisionInTx');
-    const driver = functions.find((fn) => fn.name?.text === 'runDesiredTransaction');
-    expect(apply).toBeDefined();
-    expect(driver).toBeDefined();
-    expect(apply!.parameters.map((p) => p.name.getText())).toEqual(['sqlite', 'decision']);
+    const definitions = source.statements
+      .filter(ts.isFunctionDeclaration)
+      .filter((fn) => fn.name?.text === 'applyDesiredObjectDecisionInTx' && fn.body);
+    expect(definitions).toHaveLength(1);
+    return { ts, source, apply: definitions[0]! };
+  }
+
+  it('does not default projection or deleted handoff fields inside apply', async () => {
+    const { ts, apply } = await loadApply();
+    expect(apply.parameters.map((parameter) => parameter.name.getText())).toEqual([
+      'sqlite',
+      'decision',
+    ]);
     const defaults: string[] = [];
     function inspect(node: import('typescript6').Node) {
       if (
@@ -848,7 +2351,8 @@ describe('apply driver', () => {
         (node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
           node.operatorToken.kind === ts.SyntaxKind.BarBarToken) &&
         ts.isPropertyAccessExpression(node.left) &&
-        (node.left.name.text === 'handoffsToComplete' ||
+        (node.left.name.text === 'projection' ||
+          node.left.name.text === 'handoffsToComplete' ||
           node.left.name.text === 'objectOps' ||
           node.left.name.text === 'outboxOps' ||
           node.left.name.text === 'stepTransitions')
@@ -857,36 +2361,77 @@ describe('apply driver', () => {
       }
       ts.forEachChild(node, inspect);
     }
-    inspect(apply!.body!);
+    inspect(apply.body!);
     expect(defaults).toEqual([]);
-    expect(apply!.getText()).not.toContain('handoffsToComplete');
-    const calls: string[] = [];
+    expect(apply.getText()).not.toContain('handoffsToComplete');
+  });
+
+  it('apply has no implicit receiver and does not read through the writer', async () => {
+    const { ts, apply } = await loadApply();
+    const reads: string[] = [];
+    function checkInputs(node: import('typescript6').Node) {
+      if (
+        node.kind === ts.SyntaxKind.ThisKeyword ||
+        (ts.isIdentifier(node) && node.text === 'arguments')
+      ) {
+        reads.push(`implicit ${node.getText()}`);
+      }
+      if (
+        ts.isPropertyAccessExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        (node.expression.text === 'orm' || node.expression.text === 'sqlite') &&
+        node.name.text !== 'insert' &&
+        node.name.text !== 'update' &&
+        node.name.text !== 'delete'
+      ) {
+        reads.push(node.getText());
+      }
+      ts.forEachChild(node, checkInputs);
+    }
+    checkInputs(apply.body!);
+    expect(reads).toEqual([]);
+  });
+
+  it('the module calls apply once, with the const decision from decide', async () => {
+    const { ts, source } = await loadApply();
+    const calls: import('typescript6').CallExpression[] = [];
     function visit(node: import('typescript6').Node) {
       if (
         ts.isCallExpression(node) &&
         node.expression.getText() === 'applyDesiredObjectDecisionInTx'
       ) {
-        calls.push(node.arguments.map((arg) => arg.getText()).join(','));
+        calls.push(node);
       }
       ts.forEachChild(node, visit);
     }
-    visit(driver!.body!);
-    expect(calls).toEqual(['sqlite,decision']);
-    expect(driver!.getText()).toContain(
-      'const decision = decideDesiredObjectTransition(state, event)'
+    visit(source);
+    expect(calls).toHaveLength(1);
+    const call = calls[0]!;
+    expect(call.arguments.map((arg) => arg.getText())).toEqual(['sqlite', 'decision']);
+    const block = ts.findAncestor(call, ts.isBlock);
+    expect(block).toBeDefined();
+    const bindings = block!.statements
+      .filter(ts.isVariableStatement)
+      .flatMap((statement) => statement.declarationList.declarations)
+      .filter((declaration) => declaration.name.getText() === 'decision');
+    expect(bindings).toHaveLength(1);
+    const binding = bindings[0]!;
+    expect(binding.parent.flags & ts.NodeFlags.Const).not.toBe(0);
+    const value = binding.initializer;
+    expect(value && ts.isCallExpression(value) && value.expression.getText()).toBe(
+      'decideDesiredObjectTransition'
     );
   });
 });
 
-it('T02/T05, T08–T10, T13–T21 keep physical release separate from a locked result', () => {
-  type Contract = {
+it('executes kind × want × contact × residue × phase and keeps a locked failure', () => {
+  const contract: {
     standingKinds: string[];
     runToCompletionKinds: string[];
     wants: string[];
     phases: string[];
     transitions: { id: string; from: string; guard: string; to: string }[];
-  };
-  const contract: Contract = JSON.parse(
+  } = JSON.parse(
     readFileSync(
       new URL('../../../../docs/core/nanohost-object-contract.json', import.meta.url),
       'utf8'
@@ -894,7 +2439,7 @@ it('T02/T05, T08–T10, T13–T21 keep physical release separate from a locked r
   );
   const edges = new Map(contract.transitions.map((item) => [item.id, item]));
   const classes = [...contract.standingKinds, ...contract.runToCompletionKinds];
-  expect(classes.toSorted()).toEqual(['image', 'sandbox', 'storage', 'transfer']);
+  expect(classes.toSorted()).toEqual([...kinds].toSorted());
   expect(contract.wants).toEqual(['run', 'absent', 'forget']);
   expect(edges.get('T02')).toMatchObject({ from: 'none', to: 'absent' });
   expect(edges.get('T05')).toMatchObject({ from: 'queued', guard: 'never_started', to: 'absent' });
@@ -907,4 +2452,113 @@ it('T02/T05, T08–T10, T13–T21 keep physical release separate from a locked r
     (id) => edges.get(id)?.to
   );
   expect(incoming).toEqual(contract.phases);
+
+  const mismatches: string[] = [];
+  for (const kind of kinds) {
+    for (const want of ['run', 'absent', 'forget'] as const) {
+      for (const contact of [0, 1, 2] as const) {
+        const label = [kind, want, contact].join('/');
+        const local = want === 'forget' || contact === 0;
+        const subject = matrixRow(kind, want, contact);
+        const state = target(subject, sentRevision());
+        const withdrawal = decide(state, withdraw(objectIds[kind]));
+        const withdrawn = recordOf(withdrawal, objectIds[kind], subject);
+        if (want === 'forget') {
+          if (withdrawal.disposition !== 'no-change' || withdrawal.stepTransitions.length !== 0) {
+            mismatches.push(`${label}/forget-withdraw`);
+          }
+        } else if (contact === 0) {
+          if (
+            withdrawn.want !== 'forget' ||
+            withdrawn.stepOutcome.state !== 'cancelled' ||
+            withdrawal.stepTransitions.length !== 1 ||
+            withdrawal.outboxOps.length !== 0
+          ) {
+            mismatches.push(`${label}/mark-zero`);
+          }
+        } else if (
+          withdrawn.want !== 'absent' ||
+          withdrawal.stepTransitions.length !== 0 ||
+          withdrawn.obligations.some((item) => !item.open) ||
+          withdrawal.outboxOps.length !== 0
+        ) {
+          mismatches.push(`${label}/exposed-withdraw`);
+        }
+        const afterWithdrawal = commit(state, withdrawal);
+        if (!local) {
+          const emittedOut = decide(afterWithdrawal, syncOf(afterWithdrawal, [], 0, 30));
+          const emitted = commit(afterWithdrawal, emittedOut);
+          const absentSent = emitted.subject?.meta.absentSentRevision;
+          if (typeof absentSent !== 'number' || emitted.subject === null) {
+            mismatches.push(`${label}/absent-stamp`);
+          } else {
+            const early = decide(
+              emitted,
+              syncOf(
+                emitted,
+                [{ id: objectIds[kind], kind, phase: 'absent', proof: { kind: 'never_started' } }],
+                absentSent,
+                31
+              )
+            );
+            const earlyRow = recordOf(early, objectIds[kind], emitted.subject);
+            const canCancel = contact === 1 && kind !== 'storage';
+            if (canCancel) {
+              if (
+                earlyRow.want !== 'forget' ||
+                !early.stepTransitions.some(
+                  (step) =>
+                    step.obligationId === dutyFor(kind).obligationId &&
+                    step.outcome.state === 'cancelled'
+                )
+              ) {
+                mismatches.push(`${label}/never-started`);
+              }
+            } else if (earlyRow.want !== 'absent' || early.stepTransitions.length !== 0) {
+              mismatches.push(`${label}/never-started-hold`);
+            }
+          }
+        }
+        for (const residue of ['none', 'present', 'unknown'] as const) {
+          const failure = decide(
+            afterWithdrawal,
+            syncOf(afterWithdrawal, [modelStatus(kind, 'failed', residue)], 17, 21)
+          );
+          if (failure.disposition === 'refused') {
+            mismatches.push(`${label}/${residue}/failure-refused`);
+            continue;
+          }
+          const failedRow = recordOf(failure, objectIds[kind], afterWithdrawal.subject ?? subject);
+          if (failedRow.want !== (local ? 'forget' : 'absent')) {
+            mismatches.push(`${label}/${residue}/failure-want/${failedRow.want}`);
+          }
+          if (!local && failedRow.stepOutcome.state !== 'failed') {
+            mismatches.push(`${label}/${residue}/failure-outcome/${failedRow.stepOutcome.state}`);
+          }
+          const previous = commit(afterWithdrawal, failure);
+          const locked = previous.subject?.stepOutcome;
+          for (const phase of hostPhases) {
+            const result = decide(
+              previous,
+              syncOf(previous, [modelStatus(kind, phase, residue)], 17, 22)
+            );
+            const next = recordOf(result, objectIds[kind], previous.subject ?? failedRow);
+            const exact = kind === 'sandbox' && phase === 'absent';
+            const expected = local || exact ? 'forget' : 'absent';
+            if (
+              next.want !== expected ||
+              result.stepTransitions.length !== 0 ||
+              result.outboxOps.length !== 0 ||
+              JSON.stringify(next.stepOutcome) !== JSON.stringify(locked)
+            ) {
+              mismatches.push(
+                [label, residue, phase, expected, next.want, next.stepOutcome.state].join('/')
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+  expect(mismatches).toEqual([]);
 });

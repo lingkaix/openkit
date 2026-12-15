@@ -71,7 +71,9 @@ async function withdrawAfterRun(f: Journal) {
 it('[B-R3] all closed: empty r4 remains acknowledgeable on reconnect', async () => {
   const f = await openJournal();
   await withdrawAfterRun(f);
-  expect(await f.sync(2, 1)).toMatchObject({ revision: 2, objects: [{ want: 'absent' }] });
+  // The Run was sent at r1. An empty inventory may claim only applied 0 until that Run is reported.
+  expect(await f.sync(2, 0)).toMatchObject({ revision: 2, objects: [{ want: 'absent' }] });
+  expect(f.object(objectId)?.want).not.toBe('forget');
   expect(await f.sync(3, 2, absent)).toMatchObject({ revision: 3, objects: [{ want: 'forget' }] });
   expect(await f.sync(4, 3)).toMatchObject({ revision: 4, objects: [] });
   expect(f.object(objectId)?.forgottenAt).toEqual(expect.any(String));
@@ -85,7 +87,7 @@ it('[B-R3] all closed: empty r4 remains acknowledgeable on reconnect', async () 
 it('[V-5] never_started requires appliedDesiredRevision on the raw inventory', async () => {
   const f = await openJournal();
   await withdrawAfterRun(f);
-  expect(await f.sync(2, 1)).toMatchObject({ revision: 2, objects: [{ want: 'absent' }] });
+  expect(await f.sync(2, 0)).toMatchObject({ revision: 2, objects: [{ want: 'absent' }] });
   const request = f.report(3, 2, absent);
   const { appliedRevision: _, ...inventory } = request.inventory;
   await f.refuse({ ...request, inventory });
@@ -101,11 +103,13 @@ it.each([2, 4])(
     const id = '4'.repeat(64);
     await f.send({ ...acquireInput, object: { ...acquireInput.object, id } });
     await f.withdraw(id);
-    const sent = await f.sync(2, 1);
+    // applied 0 emits both Absents. The first Absent is sent here, at reply revision 4.
+    const sent = await f.sync(2, 0);
     expect(sent.revision).toBe(4);
     expect(sent.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'absent' }));
     const before = snapshot(f.db);
-    const result = await observe(f.sync(3, applied, absent));
+    const sibling = { id, kind: 'image' as const, phase: 'queued' as const, waitsFor: [] };
+    const result = await observe(f.sync(3, applied, absent, sibling));
     if (!result.ok) {
       expect(applied).toBe(2);
       expect(result.error).toMatchObject({ code: 'nanohost_object_sync_rejected' });
@@ -118,3 +122,15 @@ it.each([2, 4])(
     expect(f.object(objectId)?.want).toBe(applied === 4 ? 'forget' : 'absent');
   }
 );
+
+it('[B-R3] omitting an applied active Run is a protocol fault', async () => {
+  const f = await openJournal();
+  await f.send(acquireInput);
+  const sent = await f.sync(1, 0);
+  expect(sent.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'run' }));
+  expect(sent.revision).toBeGreaterThan(0);
+  const before = snapshot(f.db);
+  await f.refuse(f.report(2, sent.revision));
+  expect(snapshot(f.db)).toStrictEqual(before);
+  expect(f.object(objectId)?.want).toBe('run');
+});
