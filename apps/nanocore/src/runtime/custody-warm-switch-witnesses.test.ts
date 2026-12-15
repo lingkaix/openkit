@@ -34,6 +34,7 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { readOriginalWorkerRetirementMemberClaim } from '../storage/core-journal-native.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { ensureLayout } from '../storage/fs-layout.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import { getVaultGrant } from '../storage/vault-native-codecs.js';
 import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
 import {
@@ -106,7 +107,6 @@ import type { SchedulerRetirementSelection } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
 import { observeResidentWorker } from './nanohost-attempt-records.js';
 import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
-import { readCreateReceiptSubject } from './nanohost-create-settlement.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import {
   inspectNanoHostHarnessContinuity,
@@ -1331,14 +1331,19 @@ describe('Astra custody original retirement regressions', () => {
       const target = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
         getNanoHostRuntimeTarget({ sqlite }, 'target_local')
       )!;
-      const subject = readCreateReceiptSubject(
-        f.coreDb,
-        attempt,
-        (read) => readAdmittedTestNanoHost(f.coreDb, read),
-        target,
-        true
-      );
-      expect(subject?.anchor.attemptId, 'B has no Create of its own').toBe(creator.attemptId);
+      const current = requireSchedulerExecutionAttempt(f.coreDb, attempt.attemptId);
+      const epoch = target.physicalEpoch;
+      const proof =
+        epoch === null
+          ? null
+          : await requireNanoHostSnapshot(f.coreDb, 'nanohost.core-workspace-create-proof', [
+              current.workspaceId,
+              current,
+              target.targetId,
+              epoch,
+              'observe',
+            ]);
+      expect(proof?.subject.anchor.attemptId, 'B has no Create of its own').toBe(creator.attemptId);
       expect(
         readAdmittedTestNanoHost(f.coreDb, (sqlite) => {
           const native = { sqlite };
