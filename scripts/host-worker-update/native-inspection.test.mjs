@@ -22,8 +22,8 @@ let buildRoot;
 let executable;
 
 before(async () => {
-  const source = path.join(producerRoot, 'apps/nanohost/src/live_inspection.rs');
-  const runtimeIdentity = path.join(producerRoot, 'apps/nanohost/src/runtime_identity.rs');
+  const source = path.join(producerRoot, 'apps/nanohost/src/observe/live_inspection.rs');
+  const runtimeIdentity = path.join(producerRoot, 'apps/nanohost/src/contract/runtime_identity.rs');
   await assert.doesNotReject(
     fs.access(source),
     'P02 before P29: the live inspection producer must be present'
