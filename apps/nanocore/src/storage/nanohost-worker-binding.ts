@@ -148,7 +148,7 @@ export function nanoHostWorkerCancellationFinalEligible(
 export function resolveAdmittedNanoHostWorkerBinding(
   coreDb: CoreDb,
   sqlite: Database.Database,
-  input: WorkerControlTokenBindingInput,
+  input: WorkerBindingProof,
   now = new Date().toISOString()
 ): NanoHostAttemptTokenBindingResolution {
   const native = readBinding(coreDb, sqlite, input);
@@ -158,7 +158,7 @@ export function resolveAdmittedNanoHostWorkerBinding(
 export function resolveAdmittedNanoHostFinalBinding(
   coreDb: CoreDb,
   sqlite: Database.Database,
-  input: WorkerControlTokenBindingInput,
+  input: WorkerBindingProof,
   now = new Date().toISOString()
 ): WorkerControlFinalStatusTokenBindingResolution {
   return sqlite
@@ -203,24 +203,32 @@ export function readOriginalNanoHostWorkerCoordinates(
     : null;
 }
 
-function readBinding(
-  coreDb: CoreDb,
-  sqlite: Database.Database,
-  input: WorkerControlTokenBindingInput
-) {
-  const original = readOriginalNanoHostWorkerCoordinates(coreDb, sqlite, input);
-  if (!original || (input.token !== undefined && !/^[A-Za-z0-9_-]{43}$/.test(input.token)))
-    return { status: 'rejected', reason: 'binding-not-found' } as const;
-  return inspectNanoHostWorkerBinding(sqlite, original, {
-    lineage: input.lineage,
-    sandboxBindingRef: input.sandboxBindingRef,
-    tokenFamily: input.tokenFamily,
-    ...(input.token === undefined
+type WorkerBindingProof = Binding & { readonly token?: never };
+
+/** Tokens stay at the gateway. A malformed token never becomes a tokenless lookup. */
+export function projectWorkerBinding(input: WorkerControlTokenBindingInput): WorkerBindingProof {
+  const { lineage, sandboxBindingRef, token, tokenFamily } = input;
+  return {
+    lineage,
+    sandboxBindingRef,
+    tokenFamily,
+    ...(token === undefined
       ? {}
       : {
-          tokenHash: createHash('sha256')
-            .update(Buffer.from(input.token, 'base64url'))
-            .digest('hex'),
+          tokenHash: /^[A-Za-z0-9_-]{43}$/.test(token)
+            ? createHash('sha256').update(Buffer.from(token, 'base64url')).digest('hex')
+            : '',
         }),
-  });
+  };
+}
+
+function readBinding(coreDb: CoreDb, sqlite: Database.Database, input: WorkerBindingProof) {
+  const original = readOriginalNanoHostWorkerCoordinates(coreDb, sqlite, input);
+  if (
+    !original ||
+    input.token !== undefined ||
+    (input.tokenHash === undefined) !== (input.tokenFamily === undefined)
+  )
+    return { status: 'rejected', reason: 'binding-not-found' } as const;
+  return inspectNanoHostWorkerBinding(sqlite, original, input);
 }

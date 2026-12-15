@@ -112,7 +112,10 @@ import {
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
-import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
+import {
+  projectWorkerBinding,
+  resolveAdmittedNanoHostWorkerBinding,
+} from '../storage/nanohost-worker-binding.js';
 import {
   NATIVE_THREAD_LOGIN_FEATURE,
   type NativeThreadLogin,
@@ -1446,12 +1449,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     );
   }
 
-  private resolveLiveWorkerBinding(
-    input: Parameters<typeof resolveAdmittedNanoHostWorkerBinding>[2]
-  ) {
+  private resolveLiveWorkerBinding(input: Parameters<typeof projectWorkerBinding>[0]) {
     if (!this.nanoHostOwner) return resolveNanoHostAttemptTokenBinding(this.coreDb, input);
     return this.readNanoHost(({ sqlite }) =>
-      resolveAdmittedNanoHostWorkerBinding(this.coreDb, sqlite, input)
+      resolveAdmittedNanoHostWorkerBinding(this.coreDb, sqlite, projectWorkerBinding(input))
     );
   }
 
@@ -2955,6 +2956,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public async prepareHarnessContinuity(
     input: WorkerGovernanceHarnessContinuityInput
   ): Promise<WorkerGovernanceHarnessContinuityDisposition> {
+    await this.workerControlGateway?.waitForRestore();
     const requireAdmission = () => {
       // Same boot hold as the capacity inspection: refuse before any launch effect exists.
       if (this.workerControlGateway?.restoreHeld())
@@ -4770,6 +4772,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public async inspectMaterializationCapacity(
     environmentPackage: AgentEnvironmentPackagePreview
   ): Promise<'available' | 'capacity-saturated'> {
+    await this.workerControlGateway?.waitForRestore();
     // A held Worker Control restore can only refuse registration. Report the existing unavailable
     // result here, before any dispatch commit, Workspace intent or Sandbox effect exists to unwind.
     if (this.workerControlGateway?.restoreHeld()) return 'capacity-saturated';
@@ -12543,7 +12546,7 @@ function currentWorkerStorageAudienceAuthorizer(
   readRuntimeConfig: (() => PublicNetworkConfiguration) | undefined,
   store: FsStore,
   resolveAdmittedBinding?: (
-    input: Parameters<typeof resolveAdmittedNanoHostWorkerBinding>[2]
+    input: Parameters<typeof projectWorkerBinding>[0]
   ) => ReturnType<typeof resolveAdmittedNanoHostWorkerBinding>
 ): (contributor: WorkerStorageContributor) => boolean {
   const { scope } = environmentPackage;
