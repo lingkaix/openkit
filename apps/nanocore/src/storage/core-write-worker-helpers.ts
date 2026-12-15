@@ -1587,14 +1587,9 @@ export function isCoreCommittedImageHandoffValid(
       return false;
     }
     const rawRef = proj.originalExecutionRef;
-    if (settlement.operation === 'image.build') {
-      // B-4 / B-5: Image build has no Core execution step definition; any originalExecutionRef fails closed.
-      return (
-        (rawRef === undefined || rawRef === null) && proj.acquisitionDecisionDigest === undefined
-      );
-    }
+    // Only an unbound acquire or build can have no step. Reject half of a binding pair.
     if (rawRef === undefined || rawRef === null) {
-      return proj.acquisitionDecisionDigest === undefined;
+      return proj.acquisitionDecisionDigest === rawRef;
     }
     if (
       settlement.operation !== 'image.acquire' ||
