@@ -6,23 +6,15 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { expect, it, onTestFinished } from 'vitest';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import {
   readDurableOriginalCommitByKey,
   readDurableOriginalCommitByRequestId,
 } from './lifecycle-commit-p03.js';
 import { publishedTurnState } from './retained-work-metadata-v1.js';
-import {
-  admitTurnWithThreadBindingInTransaction,
-  transitionTurnLifecycleInTransaction,
-  updateThreadBindingConditionallyInTransaction,
-  type WorkTurnLifecycleEdgeId,
-} from './work-lifecycle-native.js';
+import type { WorkTurnLifecycleEdgeId } from './work-lifecycle-native.js';
 import { claimWorkspaceAgentTurn } from './workspace-agent-native.js';
-import {
-  admitWorkspaceTask,
-  beginWorkspaceTaskStop,
-  readWorkspaceTasks,
-} from './workspace-task-native.js';
+import { readWorkspaceTasks } from './workspace-task-native.js';
 
 const now = '2026-11-21T00:00:00.000Z';
 const threadId = 'thread';
@@ -120,12 +112,12 @@ it('T1 verifies the existing scoped Agent claim and only the owning terminal Tur
     INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json)
     SELECT 'other', 'segment', status, schema_version, revision, record_json FROM control_turns WHERE id='first'`);
   expect(() =>
-    admitTurnWithThreadBindingInTransaction(w.db, { ...admission('other', 1), threadId: 'segment' })
+    sandboxFixture(w.db.name)('admitTurn', { ...admission('other', 1), threadId: 'segment' })
   ).toThrow('already owned');
   expect(w.turn('other')).toEqual({ status: 'Queued', revision: 1 });
-  admitTurnWithThreadBindingInTransaction(w.db, admission('first', 1));
+  sandboxFixture(w.db.name)('admitTurn', admission('first', 1));
   expect(agent()).toMatchObject({ revision: 1, active_turn_id: 'first' });
-  transitionTurnLifecycleInTransaction(w.db, {
+  sandboxFixture(w.db.name)('finishTurn', {
     threadId,
     turnId: 'first',
     edgeId: 'T9',
@@ -144,7 +136,7 @@ it('G1/SC-50+SC-67: after reopen T1 refuses a selection made before the prior ru
   w.seedTurn('prior', 'completed');
   w.seedTurn('next');
   const stale = admission('next', 1);
-  updateThreadBindingConditionallyInTransaction(w.db, {
+  sandboxFixture(w.db.name)('updateThreadBinding', {
     threadId,
     expectedThreadRevision: 1,
     expectedCurrentRun: 'prior',
@@ -153,7 +145,7 @@ it('G1/SC-50+SC-67: after reopen T1 refuses a selection made before the prior ru
     timestamp: now,
   });
   w.reopen();
-  expect(() => admitTurnWithThreadBindingInTransaction(w.db, stale)).toThrow('revision conflict');
+  expect(() => sandboxFixture(w.db.name)('admitTurn', stale)).toThrow('revision conflict');
   expect(w.turn('next')).toEqual({ status: 'Queued', revision: 1 });
   expect(w.binding()).toMatchObject({ currentRun: 'prior', sessionRef: 'sx' });
   expect(readDurableOriginalCommitByRequestId(w.db, 'next')).toBeNull();
@@ -166,7 +158,7 @@ it('G1/T1: a fresh Thread revision cannot repair the reservation’s stale null 
   w.seedTurn('prior', 'completed');
   w.seedTurn('next');
   const reservedSelection = admission('next', 1);
-  const revision = updateThreadBindingConditionallyInTransaction(w.db, {
+  const revision = sandboxFixture(w.db.name)('updateThreadBinding', {
     threadId,
     expectedThreadRevision: 1,
     expectedCurrentRun: 'prior',
@@ -180,7 +172,7 @@ it('G1/T1: a fresh Thread revision cannot repair the reservation’s stale null 
   // Refresh only the CAS revision; do not replace the already reserved session selection.
   expect
     .soft(() =>
-      admitTurnWithThreadBindingInTransaction(w.db, {
+      sandboxFixture(w.db.name)('admitTurn', {
         ...reservedSelection,
         expectedThreadRevision: revision,
       })
@@ -199,25 +191,10 @@ it('T1/K3: a Queued Turn cannot activate after its exact Task stops admitting wo
     scopeRef: 'original-task',
     originalKey: 'original-task-command',
   } as const;
-  w.db.transaction(() => {
-    const binding = claimWorkspaceAgentTurn(w.db, 'workspace', scope, 'next');
-    admitWorkspaceTask(w.db, 'workspace', scope, binding.scopeKey);
-    w.db
-      .prepare(`INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json)
-      VALUES ('next', ?, 'Queued', 1, 1, ?)`)
-      .run(threadId, JSON.stringify({ agentScope: binding }));
-    const [task] = readWorkspaceTasks(w.db, 'workspace', threadId);
-    beginWorkspaceTaskStop(w.db, task!, {
-      target: 'Cancelled',
-      reason: 'Fixture cancel',
-      originalKey: 'stop-command',
-      timestamp: now,
-      workspaceObligations: [],
-    });
-  })();
+  sandboxFixture(w.db.name)('stopQueuedTask', { scope, threadId, now });
   w.reopen();
   expect(readWorkspaceTasks(w.db, 'workspace', threadId)).toMatchObject([{ state: 'Stopping' }]);
-  expect(() => admitTurnWithThreadBindingInTransaction(w.db, admission('next', 1))).toThrow(/Task/);
+  expect(() => sandboxFixture(w.db.name)('admitTurn', admission('next', 1))).toThrow(/Task/);
   expect(w.turn('next')).toEqual({ status: 'Queued', revision: 1 });
   expect(readDurableOriginalCommitByRequestId(w.db, 'next')).toBeNull();
 });
@@ -225,7 +202,7 @@ it('T1/K3: a Queued Turn cannot activate after its exact Task stops admitting wo
 it('T5/T1: a requeued Turn has a distinct run binding without replacing its first Running receipt', () => {
   const w = workspace();
   w.seedTurn('turn');
-  const first = admitTurnWithThreadBindingInTransaction(w.db, {
+  const first = sandboxFixture(w.db.name)('admitTurn', {
     ...admission('turn', 1),
     participantClaimRef: 'original-claim',
   });
@@ -234,7 +211,7 @@ it('T5/T1: a requeued Turn has a distinct run binding without replacing its firs
   const original = readDurableOriginalCommitByKey(w.db, firstKey);
   expect(original).toMatchObject({ edgeId: 'T1', committedState: 'Running' });
   const transition = (edgeId: 'T4' | 'T5', expectedTurnRevision: number) =>
-    transitionTurnLifecycleInTransaction(w.db, {
+    sandboxFixture(w.db.name)('finishTurn', {
       turnId: 'turn',
       threadId,
       edgeId,
@@ -246,7 +223,7 @@ it('T5/T1: a requeued Turn has a distinct run binding without replacing its firs
   const queued = transition('T5', waiting.turnRevision);
   expect(w.turn('turn')).toEqual({ status: 'Queued', revision: queued.turnRevision });
   expect(queued.turnRevision).toBe(first.turnRevision + 2);
-  const restarted = admitTurnWithThreadBindingInTransaction(w.db, {
+  const restarted = sandboxFixture(w.db.name)('admitTurn', {
     ...admission('turn', first.threadRevision),
     expectedTurnRevision: queued.turnRevision,
     participantClaimRef: 'next-claim',
@@ -271,7 +248,7 @@ it('T5/T1: a requeued Turn has a distinct run binding without replacing its firs
 it('T11/L0: interruption retains the exact Running admission rather than requeueing it', () => {
   const w = workspace();
   w.seedTurn('turn');
-  const first = admitTurnWithThreadBindingInTransaction(w.db, admission('turn', 1));
+  const first = sandboxFixture(w.db.name)('admitTurn', admission('turn', 1));
   const admitted = readDurableOriginalCommitByKey(w.db, 'turn-admit:turn:1');
   expect(admitted).toMatchObject({ edgeId: 'T1', committedState: 'Running' });
   const binding = w.binding();
@@ -285,7 +262,7 @@ it('T11/L0: interruption retains the exact Running admission rather than requeue
     publicStatus: 'interrupted',
     timestamp: now,
   } as const;
-  const result = transitionTurnLifecycleInTransaction(w.db, interrupt);
+  const result = sandboxFixture(w.db.name)('finishTurn', interrupt);
   w.reopen();
   expect(w.turn('turn')).toEqual({ revision: first.turnRevision + 1, status: 'Cancelled' });
   expect(
@@ -294,7 +271,7 @@ it('T11/L0: interruption retains the exact Running admission rather than requeue
       .pluck()
       .get('turn')
   ).toBe('interrupted');
-  expect(transitionTurnLifecycleInTransaction(w.db, interrupt)).toEqual(result);
+  expect(sandboxFixture(w.db.name)('finishTurn', interrupt)).toEqual(result);
   expect(readDurableOriginalCommitByKey(w.db, 'turn-admit:turn:1')).toEqual(admitted);
   expect(w.binding()).toEqual(binding);
 });
@@ -304,13 +281,13 @@ it('T1/S-1: binding rollback is atomic and the original admission survives later
   w.seedTurn('first');
   w.db.exec(`CREATE TRIGGER refuse_thread_binding BEFORE UPDATE ON control_threads
     BEGIN SELECT RAISE(ABORT, 'fixture binding publication failed'); END`);
-  expect(() => admitTurnWithThreadBindingInTransaction(w.db, admission('first', 1))).toThrow(
+  expect(() => sandboxFixture(w.db.name)('admitTurn', admission('first', 1))).toThrow(
     'fixture binding publication failed'
   );
   expect(w.turn('first')).toEqual({ status: 'Queued', revision: 1 });
   expect(readDurableOriginalCommitByRequestId(w.db, 'first')).toBeNull();
   w.db.exec('DROP TRIGGER refuse_thread_binding');
-  admitTurnWithThreadBindingInTransaction(w.db, admission('first', 1));
+  sandboxFixture(w.db.name)('admitTurn', admission('first', 1));
   w.reopen();
   expect(w.turn('first')).toEqual({ status: 'Running', revision: 2 });
   expect(w.binding()).toMatchObject({ currentRun: 'first', harnessKind: 'codex' });
@@ -326,7 +303,7 @@ it('T1/S-1: binding rollback is atomic and the original admission survives later
     threadRevision: 2,
     turnRevision: 2,
   });
-  transitionTurnLifecycleInTransaction(w.db, {
+  sandboxFixture(w.db.name)('finishTurn', {
     threadId,
     turnId: 'first',
     edgeId: 'T9',
@@ -359,15 +336,15 @@ it.each([
       timestamp: now,
     };
     expect(() =>
-      transitionTurnLifecycleInTransaction(w.db, { ...input, expectedTurnRevision: 2 })
+      sandboxFixture(w.db.name)('finishTurn', { ...input, expectedTurnRevision: 2 })
     ).toThrow('precondition mismatch');
     expect(w.turn(turnId)).toEqual({
       status: from === 'pending' ? 'Queued' : 'Running',
       revision: 1,
     });
-    expect(transitionTurnLifecycleInTransaction(w.db, input)).toEqual({ turnRevision: 2, status });
+    expect(sandboxFixture(w.db.name)('finishTurn', input)).toEqual({ turnRevision: 2, status });
     w.reopen();
-    expect(transitionTurnLifecycleInTransaction(w.db, input)).toEqual({ turnRevision: 2, status });
+    expect(sandboxFixture(w.db.name)('finishTurn', input)).toEqual({ turnRevision: 2, status });
     expect(readDurableOriginalCommitByRequestId(w.db, turnId)).toMatchObject({
       edgeId,
       committedState: modelStatus,
@@ -379,7 +356,7 @@ it('v3.1 removes T8: a Running Turn cannot take the retired edge', () => {
   const w = workspace();
   w.seedTurn('turn', 'running');
   expect(() =>
-    transitionTurnLifecycleInTransaction(w.db, {
+    sandboxFixture(w.db.name)('finishTurn', {
       threadId,
       turnId: 'turn',
       edgeId: 'T8' as WorkTurnLifecycleEdgeId,

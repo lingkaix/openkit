@@ -450,7 +450,10 @@ export function createRealBackedModeledNanoHostExchange(
 
   /** Simulated Host posting one full-snapshot inventory into the real Core exchange. */
   const reportHostStatus = async (targetId: string, status: HostObjectStatus): Promise<void> => {
-    const desired = realExchange.readDesiredSet(targetId);
+    // A reconnected Host must include the resident created by the previous exchange.
+    // Read the full committed set before claiming its revision in this Sync.
+    if (!realExchange.readDesiredSetAsync) throw new Error('Missing desired-set snapshot reader.');
+    const desired = await realExchange.readDesiredSetAsync(targetId);
     const byId = new Map<string, HostObjectStatus>();
     for (const obj of desired.objects) {
       if (obj.want === 'forget') continue;

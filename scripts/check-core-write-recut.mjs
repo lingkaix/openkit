@@ -361,10 +361,6 @@ const mixedWriterLimits = new Map([
   ['workspace-materials.ts', 1],
   ['workspace-sharing-operations.ts', 1],
   ['storage/workspace-task-native.ts', 2],
-  ['storage/sandbox-participant-native.ts', 4],
-  ['storage/sandbox-turn-admission.ts', 2],
-  ['storage/work-turn-transition-native.ts', 1],
-  ['storage/workspace-agent-transitions.ts', 2],
   ['storage/control-store-products.ts', 1],
   ['storage/control-store-admission.ts', 1],
   ['storage/control-store-pending.ts', 1],
@@ -663,7 +659,7 @@ function examples() {
     ],
     [
       worker,
-      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import './receipt-table-writes.js'; import '../runtime/mixed.js'; import '../runtime/step-reader.js'; import '../workspace-materials.js';",
+      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import './receipt-table-writes.js'; import '../runtime/mixed.js'; import '../runtime/step-reader.js'; import './sandbox-participant-native.js'; import '../workspace-materials.js';",
     ],
     [
       receipt,
@@ -678,6 +674,7 @@ function examples() {
       receiptWrites,
       "db.exec('INSERT INTO idempotency_requests VALUES (?)'); db.exec('DELETE FROM lifecycle_original_commits');",
     ],
+    ['storage/sandbox-participant-native.ts', 'recordDurableOriginalCommitInTransaction();'],
     ['runtime/worker-storage-bindings.ts', ''],
     ['runtime/mixed.ts', 'db.select().from(schema.hostDesiredObjects);'],
     ['runtime/step-reader.ts', "db.prepare('SELECT * FROM control_execution_steps')"],
@@ -786,6 +783,12 @@ function examples() {
       'const statement="recordDurableOriginalCommitInTransaction()";',
     ],
     ['b', 'workspace-materials.ts', 'recordControlCommandRequestRecordInDb();', 'const other=1;'],
+    [
+      'b',
+      main,
+      "import './storage/sandbox-participant-native.js';",
+      "import type { Participant } from './storage/sandbox-participant-native.js';",
+    ],
     [
       'b',
       'storage/command-request-records.ts',

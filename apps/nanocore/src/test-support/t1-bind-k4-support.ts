@@ -4,8 +4,6 @@ import { join } from 'node:path';
 import { Worker as NativeWorker } from 'node:worker_threads';
 import { deriveEntityId } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import { and, eq } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { expect, vi } from 'vitest';
 import {
   createInMemoryRuntimeConfigSnapshot,
@@ -29,6 +27,8 @@ import { getWorkerBackendSession } from '../runtime/worker-backend-session-recor
 import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { applyControlAdmission } from '../storage/control-store-admission.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { isControlWorkerRequest } from '../storage/control-store-worker-protocol.js';
+import { isCoreWriteWireCommandEnvelope } from '../storage/core-write-ports.js';
 import { type CoreDb, openWorkspaceDb, openWorkspaceReadDb } from '../storage/db.js';
 import {
   readDurableOriginalCommitByKey,
@@ -36,14 +36,8 @@ import {
 } from '../storage/lifecycle-commit-p03.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
-import { workspaceThreadAgentScopes } from '../storage/schema/work-product.js';
-import { stopWorkspaceAgent } from '../storage/workspace-agent-transitions.js';
 import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
-import {
-  beginWorkspaceTaskStop,
-  captureTaskWorkspaceObligations,
-  readWorkspaceTasks,
-} from '../storage/workspace-task-native.js';
+import { readWorkspaceTasks } from '../storage/workspace-task-native.js';
 import {
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -56,6 +50,7 @@ import { testGoalDomainProposal } from './goal-domain.js';
 import { ensureLocalUser } from './local-user.js';
 import { admitTestNativeEnvironmentForRoot } from './native-environment.js';
 import { createNativeTaskAdmissionFixture } from './native-task-admission.js';
+import { sandboxFixture } from './sandbox-fixture.js';
 import { createTestQueueEntry } from './scheduler-admissions.js';
 import { withStockNanoHostStopPeer } from './stock-nanohost-peer.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from './store.js';
@@ -215,16 +210,16 @@ export async function stageT1BindCrashSubprocess(root: string): Promise<never> {
     this: NativeWorker,
     ...args: Parameters<NativeWorker['postMessage']>
   ) {
-    const frame = args[0] as {
-      operation?: string;
-      input?: { kind?: string; reservation?: SandboxTurnAdmission };
-    };
+    const frame: unknown = args[0];
+    if (!isCoreWriteWireCommandEnvelope(frame)) return Reflect.apply(post, this, args);
+    const request = { ...frame.command, version: frame.protocolVersion, id: frame.id };
     if (
-      frame?.operation === 'journal' &&
-      frame.input?.kind === 'admit-sandbox-turn' &&
-      frame.input.reservation?.turnId === secondEntry.turnId
+      isControlWorkerRequest(request) &&
+      request.operation === 'journal' &&
+      request.input?.kind === 'admit-sandbox-turn' &&
+      request.input.reservation?.turnId === secondEntry.turnId
     ) {
-      offered.resolve(frame.input.reservation);
+      offered.resolve(request.input.reservation);
       return;
     }
     return Reflect.apply(post, this, args);
@@ -788,45 +783,13 @@ export async function runC5EndToEndGateT5K4Witness(root: string) {
     await getControlStoreWorkerClient().shutdown();
     const reopenedDb = openWorkspaceDb(root, DEMO_WORKSPACE_ID);
     try {
-      reopenedDb.sqlite.transaction(() => {
-        const [taskB] = readWorkspaceTasks(
-          reopenedDb.sqlite,
-          DEMO_WORKSPACE_ID,
-          armB.taskThread.id
-        );
-        expect(taskB?.state).toBe('Active');
-        expect(taskB?.parent.kind).toBe('goal');
-        const blockedTaskB = {
-          ...taskB!,
-          state: 'Blocked' as const,
-          revision: taskB!.revision + 1,
-        };
-        drizzle(reopenedDb.sqlite)
-          .update(workspaceThreadAgentScopes)
-          .set({ taskInstancesJson: JSON.stringify({ [blockedTaskB.taskId]: blockedTaskB }) })
-          .where(
-            and(
-              eq(workspaceThreadAgentScopes.id, armB.taskThread.id),
-              eq(workspaceThreadAgentScopes.workspaceId, DEMO_WORKSPACE_ID)
-            )
-          )
-          .run();
-        beginWorkspaceTaskStop(reopenedDb.sqlite, blockedTaskB, {
-          target: 'Cancelled',
-          reason: 'Gate rejected under K4',
-          originalKey: 'c5-k4-stop',
-          timestamp: nowIso,
-          workspaceObligations: captureTaskWorkspaceObligations(reopenedDb.sqlite, blockedTaskB),
-        });
-        stopWorkspaceAgent(reopenedDb.sqlite, undefined, {
-          workspaceId: DEMO_WORKSPACE_ID,
-          threadId: armB.taskThread.id,
-          scopeKey: blockedTaskB.agentScopeKey,
-          reason: 'Gate rejected under K4',
-          originalKey: 'c5-k4-stop',
-          timestamp: nowIso,
-        });
-      })();
+      const taskB = sandboxFixture(reopenedDb.sqlite.name)('stopBlockedGoalTask', {
+        workspaceId: DEMO_WORKSPACE_ID,
+        threadId: armB.taskThread.id,
+        timestamp: nowIso,
+      });
+      expect(taskB?.state).toBe('Active');
+      expect(taskB?.parent.kind).toBe('goal');
     } finally {
       reopenedDb.sqlite.close();
     }

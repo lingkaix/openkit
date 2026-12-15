@@ -614,14 +614,21 @@ it('8-05b: unretained Host and Workspace references do not release the original 
         },
       ],
     };
-    expect(removeNanoHostSandboxRuntimeByBinding(owner, bindingRef)).toBe('incomplete');
+    expect(
+      removeNanoHostSandboxRuntimeByBinding(owner, bindingRef, testNanoHostParticipantOwner)
+    ).toBe('incomplete');
     expect(lifecycle()).toBe('open');
     expect(binding()).toEqual({ launchId: session.launchId });
     expect(
-      removeNanoHostSandboxRuntimeForHarness(owner, runtime.harnessInstanceId, {
-        ...fabricated,
-        hostDeleteReceipt: { ...hostDeleteReceipt, incarnationId: testEntityId('sbxi', 'other') },
-      })
+      removeNanoHostSandboxRuntimeForHarness(
+        owner,
+        runtime.harnessInstanceId,
+        testNanoHostParticipantOwner,
+        {
+          ...fabricated,
+          hostDeleteReceipt: { ...hostDeleteReceipt, incarnationId: testEntityId('sbxi', 'other') },
+        }
+      )
     ).toBe('incomplete');
     expect(lifecycle()).toBe('open');
     expect(binding()).toEqual({ launchId: session.launchId });
@@ -630,11 +637,19 @@ it('8-05b: unretained Host and Workspace references do not release the original 
       removeNanoHostSandboxRuntimeByBinding(
         owner,
         bindingRef,
-        retainedProofShape as unknown as Parameters<typeof removeNanoHostSandboxRuntimeByBinding>[2]
+        testNanoHostParticipantOwner,
+        retainedProofShape as unknown as Parameters<typeof removeNanoHostSandboxRuntimeByBinding>[3]
       )
     ).toBe('incomplete');
     expect(lifecycle()).toBe('open');
-    expect(removeNanoHostSandboxRuntimeByBinding(owner, bindingRef, fabricated)).toBe('incomplete');
+    expect(
+      removeNanoHostSandboxRuntimeByBinding(
+        owner,
+        bindingRef,
+        testNanoHostParticipantOwner,
+        fabricated
+      )
+    ).toBe('incomplete');
     expect(lifecycle()).toBe('open');
     expect(binding()).toEqual({ launchId: session.launchId });
   });

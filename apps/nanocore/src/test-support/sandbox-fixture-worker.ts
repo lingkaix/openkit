@@ -42,6 +42,7 @@ import {
   admitTurnWithThreadBindingInTransaction,
   recordSandboxTurnSessionReport,
   transitionTurnLifecycleInTransaction,
+  updateThreadBindingConditionallyInTransaction,
 } from '../storage/work-lifecycle-native.js';
 import { harnessWrites } from './harness-fixture-writes.js';
 import {
@@ -49,6 +50,7 @@ import {
   setTestNanoHostSandboxSlots,
   stopTestReadySandbox,
 } from './sandbox-volume-records.js';
+import { workspaceWrites } from './workspace-fixture-writes.js';
 
 type Allocation = Parameters<typeof allocateSandboxInTransaction>[1];
 type Settlement = Parameters<typeof settleAllocatedSandboxInTransaction>[1];
@@ -143,6 +145,8 @@ const writes = {
     return settleExecutionJournalStep(bindCoreSqlite(sqlite, dataRoot), input);
   },
   ...harnessWrites,
+  ...workspaceWrites,
+  updateThreadBinding: updateThreadBindingConditionallyInTransaction,
   admitTurn: admitTurnWithThreadBindingInTransaction,
   reportSession: recordSandboxTurnSessionReport,
   finishTurn: transitionTurnLifecycleInTransaction,
