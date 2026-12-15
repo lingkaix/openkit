@@ -258,7 +258,6 @@ import {
 import type {
   CoreWriteReadQueryMap,
   NanoHostCaptureGateInput,
-  NanoHostSnapshotQuery,
   NanoHostSnapshotRead,
 } from './core-write-reads.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
@@ -3324,99 +3323,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
 
   readonly readCoreSnapshotAtRoot = this.#entry.readCoreSnapshotAtRoot;
 
-  #ownerSnapshot<Owner extends 'server-work' | 'communication'>(
-    owner: Owner,
-    opening: Opening,
-    available: () => boolean
-  ) {
-    const databaseKey = opening.command.database;
-    const identity = opening.identity;
-    return async <Name extends Extract<keyof CoreWriteReadQueryMap, `${Owner}.${string}`>>(
-      queryName: Name,
-      params: Readonly<CoreWriteReadQueryMap[Name]['params']>
-    ): Promise<StorageResult<Owner, CoreWriteReadQueryMap[Name]['result']>> => {
-      try {
-        params = freezeEntry(params);
-        if (
-          !identity ||
-          identity !== opening.identity ||
-          this.#openings.get(databaseKey) !== opening ||
-          !available() ||
-          opening.retirement ||
-          !opening.acknowledged
-        )
-          throw new ServerOwnerAdmissionError('recovery-required');
-        const snapshot = await this.#entry.reader.readSnapshot({
-          commandClass: 'read',
-          databaseKey,
-          expectedOpeningGeneration: opening.openingGeneration,
-          queryName,
-          params,
-          deadline: deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
-        });
-        if (snapshot.state === 'value') return { state: 'ready', value: snapshot.value };
-        return {
-          state: 'unavailable',
-          owner,
-          reason: snapshot.state === 'failed-verification' ? 'corrupt' : 'recovery-required',
-        };
-      } catch (error) {
-        return serverOwnerUnavailable(owner, error);
-      }
-    };
-  }
-
-  async readWorkspaceSnapshotAtRoot<
-    Name extends Extract<keyof CoreWriteReadQueryMap, `workspace.${string}`>,
-  >(
-    dataRoot: string,
-    workspaceId: string,
-    queryName: Name,
-    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
-  ) {
-    params = freezeEntry(params);
-    const deadline = deadlineFromTimeoutMs(5_000);
-    const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
-    const database = `workspace:${scope.path}`;
-    if (!this.#openings.get(database)?.acknowledged) {
-      await this.open(
-        {
-          database,
-          path: scope.path,
-          create: false,
-          initialize: 'workspace',
-          dataRoot,
-          productOwner: scope.owner,
-          contentMount: scope.contentMount,
-        },
-        undefined,
-        { deadline }
-      );
-    }
-    const opening = this.#openings.get(database);
-    if (!opening?.acknowledged) throw new ControlStoreWorkerError('not-open', 'not-committed');
-    return this.#entry.reader.readSnapshot({
-      commandClass: 'read',
-      databaseKey: database,
-      expectedOpeningGeneration: opening.openingGeneration,
-      queryName,
-      params,
-      deadline,
-    });
-  }
-
-  async readNanoHostSnapshot<Name extends NanoHostSnapshotQuery>(
-    dataRoot: string,
-    queryName: Name,
-    params: Readonly<CoreWriteReadQueryMap[Name]['params']>,
-    signal?: AbortSignal
-  ): Promise<StorageResult<'nanohost', CoreWriteReadQueryMap[Name]['result']>> {
-    params = freezeEntry(params);
-    const key = `server-owner:${serverStoragePath(resolve(dataRoot), 'nanohost')}`;
-    const owner = this.#openings.get(key)?.nanoHostOwnerBinding;
-    if (!owner) return { state: 'unavailable', owner: 'nanohost', reason: 'missing' };
-    return owner.readSnapshot(queryName, params, signal);
-  }
+  readonly readWorkspaceSnapshotAtRoot = this.#entry.readWorkspaceSnapshotAtRoot;
+  readonly readNanoHostSnapshot = this.#entry.readNanoHostSnapshot;
 
   /** Binds gated NanoHost methods through existing-only admission and one acknowledged opening. */
   async bindNanoHostOwner(
@@ -5549,7 +5457,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         !this.#entry.isOpeningHostFailed(opening) &&
         !opening.retirement &&
         this.#openings.get(database) === opening;
-      const readSnapshot = this.#ownerSnapshot(owner, opening, available);
+      const readSnapshot = this.#entry.ownerSnapshot(owner, opening, available);
       const status = (): StorageStatus<'communication'> =>
         available() ? { state: 'ready', owner } : communicationHeld;
 
@@ -6047,7 +5955,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           return serverOwnerUnavailable(owner, error);
         }
       };
-      const read = this.#ownerSnapshot(
+      const read = this.#entry.ownerSnapshot(
         owner,
         opening,
         () => !!readers && !this.#stopping && !this.#entry.isOpeningHostFailed(opening)
@@ -7365,7 +7273,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               database,
               input,
               ...(peerScope || mayUseNative
-                ? { nanoHostPeers: this.nanoHostProofPeers(database, db.dataRoot) }
+                ? { nanoHostPeers: this.#entry.nanoHostProofPeers(database, db.dataRoot) }
                 : {}),
             },
             { callOptions: options }
@@ -7829,7 +7737,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         physicalIdentity: file.workspaceIdentity,
       };
       await this.admitOpen(command, lease);
-      const nanoHostPeers = this.nanoHostProofPeers(database, dataRoot);
+      const nanoHostPeers = this.#entry.nanoHostProofPeers(database, dataRoot);
       {
         const writer = this.#openings.get(database);
         try {
@@ -9815,31 +9723,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     }
   }
 
-  /** Bind the peer identities without acquiring a partial ticket. The entry grants the entire set at post. */
-  private nanoHostProofPeers(
-    database: string,
-    root = this.#openings.get(database)?.command.dataRoot
-  ): NanoHostProofPeers {
-    if (!root || this.#openings.get(database)?.command.dataRoot !== root)
-      throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-    const identity = (key: string) => {
-      const opening = this.#openings.get(key);
-      if (
-        !opening?.acknowledged ||
-        !opening.identity ||
-        opening.retirement ||
-        this.#entry.isOpeningHostFailed(opening)
-      ) {
-        throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-      }
-      return opening.identity;
-    };
-    return {
-      coreIdentity: identity(`core:${coreDbPath(root)}`),
-      nanoHostIdentity: identity(`server-owner:${serverStoragePath(root, 'nanohost')}`),
-    };
-  }
-
   /**
    * Acknowledges only the exact original capture/recovery tuple; unknown replies remain unknown.
    * With `guard`, the Workspace commit rechecks that accepted-final commitment in the pinned Core and
@@ -9867,14 +9750,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         });
       let reply: Success;
       if (guard) {
-        const pins = this.nanoHostProofPeers(database, guard.dataRoot);
+        const pins = this.#entry.nanoHostProofPeers(database, guard.dataRoot);
         reply = await post({
           ...pins,
           attemptId: guard.attemptId,
           commitmentHash: guard.commitmentHash,
         });
       } else if (input.action === 'claim') {
-        reply = await post(undefined, this.nanoHostProofPeers(database));
+        reply = await post(undefined, this.#entry.nanoHostProofPeers(database));
       } else reply = await post();
       return (reply as Extract<Success, { operation: 'workspace-capture' }>).result;
     } catch (error) {
@@ -9973,7 +9856,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           ...(nanoHostPeers ? { nanoHostPeers } : {}),
         });
       if (continueReleasedPredecessorAt) {
-        await post(this.nanoHostProofPeers(database, continueReleasedPredecessorAt));
+        await post(this.#entry.nanoHostProofPeers(database, continueReleasedPredecessorAt));
       } else await post();
     } catch (error) {
       if (

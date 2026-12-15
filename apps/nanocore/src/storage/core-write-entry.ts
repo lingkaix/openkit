@@ -122,6 +122,8 @@ import type {
   CaptureGateReadRequest,
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
+  NanoHostSnapshotQuery,
+  NanoHostSnapshotRead,
 } from './core-write-reads.js';
 import {
   CORE_HOST_PLACEMENT_RULE,
@@ -175,6 +177,9 @@ interface CoreWriteFileAdmission {
 }
 
 const DEFAULT_CORE_WRITE_TIMEOUT_MS = 30_000;
+type NanoHostProofPeers = NonNullable<
+  Extract<ControlWorkerCommand, { operation: 'workspace-capture' }>['nanoHostPeers']
+>;
 
 type SuccessReply = Extract<ControlWorkerReply, { status: 'ok' }>;
 type OpenCommand = Extract<ControlWorkerCommand, { operation: 'open' }>;
@@ -203,6 +208,7 @@ export type CoreWriteHostIndex = 0 | 1 | 2 | 3 | 4;
 
 /** Opening record shape shared with the typed-operations client without exposing Worker handles. */
 export interface CoreWriteEntryOpening {
+  readonly nanoHostOwnerBinding?: { readonly readSnapshot: NanoHostSnapshotRead };
   readonly hostIndex: CoreWriteHostIndex;
   readonly command: Omit<OpenCommand, 'operation'>;
   readonly path: string;
@@ -389,10 +395,10 @@ interface CoreWriteEntryDeps<
     readonly file: { isFile(): boolean; readonly nlink: number | bigint };
   };
   readonly nanoHostStoreDescriptor: ServerOwnerDescriptor;
-  readonly serverOwnerUnavailable: (
-    owner: 'nanohost',
+  readonly serverOwnerUnavailable: <Owner extends 'server-work' | 'communication' | 'nanohost'>(
+    owner: Owner,
     error: unknown
-  ) => StorageResult<'nanohost', never>;
+  ) => StorageResult<Owner, never>;
   readonly openServerOwner: (
     dataRoot: string,
     descriptor: ServerOwnerDescriptor
@@ -568,6 +574,29 @@ export interface CoreWriteEntry<
     databaseKey: string,
     openingGeneration: OpeningGeneration
   ): Promise<void>;
+  ownerSnapshot<Owner extends 'server-work' | 'communication'>(
+    owner: Owner,
+    opening: TOpening,
+    available: () => boolean
+  ): <Name extends Extract<keyof CoreWriteReadQueryMap, `${Owner}.${string}`>>(
+    queryName: Name,
+    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+  ) => Promise<StorageResult<Owner, CoreWriteReadQueryMap[Name]['result']>>;
+  readWorkspaceSnapshotAtRoot<
+    Name extends Extract<keyof CoreWriteReadQueryMap, `workspace.${string}`>,
+  >(
+    dataRoot: string,
+    workspaceId: string,
+    queryName: Name,
+    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+  ): Promise<AsyncReadResult<CoreWriteReadQueryMap[Name]['result']>>;
+  readNanoHostSnapshot<Name extends NanoHostSnapshotQuery>(
+    dataRoot: string,
+    queryName: Name,
+    params: Readonly<CoreWriteReadQueryMap[Name]['params']>,
+    signal?: AbortSignal
+  ): Promise<StorageResult<'nanohost', CoreWriteReadQueryMap[Name]['result']>>;
+  nanoHostProofPeers(database: string, root?: string): NanoHostProofPeers;
   readCoreSnapshotAtRoot<QueryName extends CoreWriteReadQueryName>(
     dataRoot: string,
     queryName: QueryName,
@@ -4593,6 +4622,121 @@ export function createCoreWriteEntry<
     pauseForDataRootBackup,
     drainAndUnregisterOpeningReads: (databaseKey, openingGeneration) =>
       readWorkerClient.drainAndUnregisterOpening(databaseKey, openingGeneration),
+    ownerSnapshot<Owner extends 'server-work' | 'communication'>(
+      owner: Owner,
+      opening: TOpening,
+      available: () => boolean
+    ) {
+      const databaseKey = opening.command.database;
+      const identity = opening.identity;
+      return async <Name extends Extract<keyof CoreWriteReadQueryMap, `${Owner}.${string}`>>(
+        queryName: Name,
+        params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+      ): Promise<StorageResult<Owner, CoreWriteReadQueryMap[Name]['result']>> => {
+        try {
+          params = freezeEntry(params);
+          if (
+            !identity ||
+            identity !== opening.identity ||
+            deps.openings.get(databaseKey) !== opening ||
+            !available() ||
+            opening.retirement ||
+            !opening.acknowledged
+          )
+            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+          const snapshot = await reader.readSnapshot({
+            commandClass: 'read',
+            databaseKey,
+            expectedOpeningGeneration: opening.openingGeneration,
+            queryName,
+            params,
+            deadline: deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
+          });
+          if (snapshot.state === 'value') return { state: 'ready', value: snapshot.value };
+          return {
+            state: 'unavailable',
+            owner,
+            reason: snapshot.state === 'failed-verification' ? 'corrupt' : 'recovery-required',
+          };
+        } catch (error) {
+          return deps.serverOwnerUnavailable(owner, error);
+        }
+      };
+    },
+    async readWorkspaceSnapshotAtRoot<
+      Name extends Extract<keyof CoreWriteReadQueryMap, `workspace.${string}`>,
+    >(
+      dataRoot: string,
+      workspaceId: string,
+      queryName: Name,
+      params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+    ) {
+      params = freezeEntry(params);
+      const deadline = deadlineFromTimeoutMs(5_000);
+      const scope = deps.nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+      const database = `workspace:${scope.path}`;
+      if (!deps.openings.get(database)?.acknowledged) {
+        await deps.openDatabase(
+          {
+            database,
+            path: scope.path,
+            create: false,
+            initialize: 'workspace',
+            dataRoot,
+            productOwner: scope.owner,
+            contentMount: scope.contentMount,
+          },
+          undefined,
+          { deadline }
+        );
+      }
+      const opening = deps.openings.get(database);
+      if (!opening?.acknowledged) throw new ControlStoreWorkerError('not-open', 'not-committed');
+      return reader.readSnapshot({
+        commandClass: 'read',
+        databaseKey: database,
+        expectedOpeningGeneration: opening.openingGeneration,
+        queryName,
+        params,
+        deadline,
+      });
+    },
+    async readNanoHostSnapshot<Name extends NanoHostSnapshotQuery>(
+      dataRoot: string,
+      queryName: Name,
+      params: Readonly<CoreWriteReadQueryMap[Name]['params']>,
+      signal?: AbortSignal
+    ): Promise<StorageResult<'nanohost', CoreWriteReadQueryMap[Name]['result']>> {
+      params = freezeEntry(params);
+      const key = `server-owner:${serverStoragePath(resolve(dataRoot), 'nanohost')}`;
+      const owner = deps.openings.get(key)?.nanoHostOwnerBinding;
+      if (!owner) return { state: 'unavailable', owner: 'nanohost', reason: 'missing' };
+      return owner.readSnapshot(queryName, params, signal);
+    },
+    /** Bind the peer identities without acquiring a partial ticket. The entry grants the entire set at post. */
+    nanoHostProofPeers(
+      database: string,
+      root = deps.openings.get(database)?.command.dataRoot
+    ): NanoHostProofPeers {
+      if (!root || deps.openings.get(database)?.command.dataRoot !== root)
+        throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+      const identity = (key: string) => {
+        const opening = deps.openings.get(key);
+        if (
+          !opening?.acknowledged ||
+          !opening.identity ||
+          opening.retirement ||
+          hosts[opening.hostIndex]!.failed
+        ) {
+          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+        }
+        return opening.identity;
+      };
+      return {
+        coreIdentity: identity(`core:${coreDbPath(root)}`),
+        nanoHostIdentity: identity(`server-owner:${serverStoragePath(root, 'nanohost')}`),
+      };
+    },
     readCoreSnapshotAtRoot: async (dataRoot, queryName, params, timeoutMs = 10_000) => {
       const corePath = coreDbPath(dataRoot);
       const coreKey = `core:${corePath}`;

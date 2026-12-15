@@ -31,6 +31,7 @@ import {
   ControlNanoHostDesiredObjectsInputSchema,
   type ControlNanoHostDesiredObjectsResult,
   type DesiredStepTransition,
+  type HostTenureBinding,
   type NanoHostCoreReads,
   type StoredNanoHostDesiredObject,
 } from './core-write-ports.js';
@@ -719,7 +720,10 @@ export interface CoreJournalWorkerHooks {
     path: string,
     read: (freshNative: Database.Database) => Value
   ) => Value;
-  readonly readAuthoritativeTargetEpoch: (dataRoot: string, targetId: string) => string | null;
+  readonly readAuthoritativeReadyFacts: (
+    dataRoot: string,
+    targetId: string
+  ) => HostTenureBinding | null;
   readonly verifyNativeHandoffReceipt: (
     dataRoot: string,
     input: {
@@ -742,7 +746,7 @@ export interface CoreJournalDesiredBridge {
   readonly applyDesiredObjectsMutation: (
     sqlite: Database.Database,
     rawInput: ControlNanoHostDesiredObjectsInput,
-    obligationHooks?: unknown,
+    obligationHooks: unknown,
     observedAt?: string
   ) => ControlNanoHostDesiredObjectsResult;
   readonly readDesiredObject: (
