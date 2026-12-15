@@ -16,7 +16,11 @@ import {
   type MultiStageDecisionPlan,
   type StageCommitOutcome,
 } from './core-write-decision-word.js';
-import type { WorkerBarrierEntry, WorkerBarrierReply } from './core-write-lifecycle.js';
+import type {
+  OpeningGeneration,
+  WorkerBarrierEntry,
+  WorkerBarrierReply,
+} from './core-write-lifecycle.js';
 import type {
   CoreWriteLostAckReconciler,
   CoreWriteOriginalKey,
@@ -213,6 +217,7 @@ export interface CoreWriteWireCommandEnvelope<
   readonly keyless?: boolean | undefined;
   readonly inputDigest: string;
   readonly expectedTenure: HostTenureBinding | null;
+  readonly expectedOpeningGeneration?: OpeningGeneration | undefined;
   readonly deadline: AbsoluteMonotonicDeadline;
   readonly decisionCell: DecisionCellRef;
   readonly stagePlan: MultiStageDecisionPlan | null;

@@ -49,6 +49,7 @@ import {
   type CoreWriteOriginalSlotWireMessage,
   type CoreWriteTestSeamControlMessage,
   type CoreWriteTestSeamEventMessage,
+  type CoreWriteWireActiveConnectionMessage,
   type CoreWriteWireHostCensusQueryMessage,
   type CoreWriteWireHostCensusReplyMessage,
   controlMaterialTransferSize,
@@ -327,6 +328,7 @@ interface PendingEntry<TRecovery = unknown> {
   readonly keyless: boolean;
   readonly inputDigest: string;
   readonly expectedTenure: HostTenureBinding | null;
+  readonly expectedOpeningGeneration?: OpeningGeneration | undefined;
   readonly internalReattachOpen: boolean;
   detachAbort?: (() => void) | undefined;
   detachConnection?: (() => void) | undefined;
@@ -683,13 +685,9 @@ export function createCoreWriteEntry<
   const nanoHostResultPorts = new WeakMap<WriterHost, MessagePort>();
   const armedWorkerSeamMessages = new Map<string, CoreWriteTestSeamControlMessage>();
   const connectionRegistry = new CoreWriteC1ConnectionRegistry();
-  const openingRefBindings = new WeakMap<
-    CoreWriteOwnerRef,
-    {
-      readonly clientIncarnationId: string;
-      readonly hostIncarnation: string;
-      readonly identity: string | undefined;
-    }
+  const activeConnectionsByTarget = new Map<string, HostTenureBinding>();
+  const boundPublicationBarriers = new Set<
+    BindAdmittedNanoHostOwnerV2Input['publicationBarrier']
   >();
 
   // SOLE Main-thread `.postMessage(` site across the entire codebase (R1, Rule c).
@@ -1469,17 +1467,33 @@ export function createCoreWriteEntry<
       databaseKey,
       openingGeneration: opening.openingGeneration,
     });
-    const host = hosts[opening.hostIndex]!;
-    openingRefBindings.set(ref, {
-      clientIncarnationId,
-      hostIncarnation: host.incarnation,
-      identity: opening.identity,
-    });
     return ref;
   };
 
-  const revokeConnectionCommands = (connectionId: string): number =>
-    connectionRegistry.revoke(connectionId);
+  const syncActiveConnectionToHost0 = (message: CoreWriteWireActiveConnectionMessage): void => {
+    const host0 = hosts[0]!;
+    if (!host0.worker || host0.failed || host0.terminated) return;
+    try {
+      postToWorkerHost(host0, 'ordinary', message);
+    } catch {
+      // Worker exited concurrently; state will replay on next startWorker(hosts[0]).
+    }
+  };
+
+  const revokeConnectionCommands = (connectionId: string): number => {
+    for (const [tId, active] of activeConnectionsByTarget) {
+      if (active.connectionId === connectionId) {
+        activeConnectionsByTarget.delete(tId);
+      }
+    }
+    syncActiveConnectionToHost0({
+      kind: 'core-write-active-connection',
+      protocolVersion: CONTROL_WORKER_VERSION,
+      action: 'revoke',
+      connectionId,
+    });
+    return connectionRegistry.revoke(connectionId);
+  };
 
   registerDefaultRevokeConnectionCommands((connectionId) => revokeConnectionCommands(connectionId));
 
@@ -2066,11 +2080,13 @@ export function createCoreWriteEntry<
             reconciler.markHostReattachFailed(host.index);
             return false;
           }
+          const nextOpeningGeneration = (opening.openingGeneration + 1) as OpeningGeneration;
           const reply = await executeInternalRef(
             {
               ...opening.command,
               create: false,
               operation: 'open',
+              openingGeneration: nextOpeningGeneration,
             },
             {
               targetHostIndex: host.index,
@@ -2080,7 +2096,7 @@ export function createCoreWriteEntry<
             }
           );
           opening.identity = deps.readPhysicalDatabaseIdentity(opening.path).identity;
-          opening.openingGeneration = (opening.openingGeneration + 1) as OpeningGeneration;
+          opening.openingGeneration = nextOpeningGeneration;
           opening.openingRequestId = reply.id;
         }
         reconciler.markHostReattached(host.index, failedIncarnation);
@@ -2201,6 +2217,16 @@ export function createCoreWriteEntry<
         // Ignore if worker exited immediately.
       }
     }
+    if (host === hosts[0]) {
+      for (const binding of activeConnectionsByTarget.values()) {
+        syncActiveConnectionToHost0({
+          kind: 'core-write-active-connection',
+          protocolVersion: CONTROL_WORKER_VERSION,
+          action: 'register',
+          binding,
+        });
+      }
+    }
     return host.worker;
   };
 
@@ -2220,14 +2246,26 @@ export function createCoreWriteEntry<
   ): ControlStoreWorkerError | null => {
     const family = resolveHostAuthorityWriteFamily(command);
     const requiresLiveConn = family === null || requiresCurrentReadyTenure(family);
-    if (
-      requiresLiveConn &&
-      expectedTenure?.connectionId &&
-      connectionRegistry.isRevoked(expectedTenure.connectionId)
-    ) {
-      if ('stages' in cell) tryMainRevokeStagePlan(cell);
-      else tryMainRevoke(cell);
-      return new ControlStoreWorkerError('precondition', 'not-committed');
+    if (requiresLiveConn && expectedTenure?.connectionId) {
+      const revoked = connectionRegistry.isRevoked(expectedTenure.connectionId);
+      let barrierRejected = false;
+      for (const barrier of boundPublicationBarriers) {
+        if (!barrier.isOriginalConnectionCurrent(expectedTenure)) {
+          barrierRejected = true;
+          break;
+        }
+      }
+      const active = activeConnectionsByTarget.get(expectedTenure.targetId);
+      const activeMismatch =
+        active !== undefined &&
+        active.connectionGeneration === expectedTenure.connectionGeneration &&
+        active.physicalEpoch === expectedTenure.physicalEpoch &&
+        active.connectionId !== expectedTenure.connectionId;
+      if (revoked || barrierRejected || activeMismatch) {
+        if ('stages' in cell) tryMainRevokeStagePlan(cell);
+        else tryMainRevoke(cell);
+        return new ControlStoreWorkerError('precondition', 'not-committed');
+      }
     }
     return null;
   };
@@ -2368,6 +2406,9 @@ export function createCoreWriteEntry<
         ...(entry.keyless ? { keyless: true } : {}),
         inputDigest: entry.inputDigest,
         expectedTenure: entry.expectedTenure,
+        ...(entry.expectedOpeningGeneration !== undefined
+          ? { expectedOpeningGeneration: entry.expectedOpeningGeneration }
+          : {}),
         deadline: entry.deadline,
         decisionCell: entry.decisionCell,
         stagePlan: entry.stagePlan,
@@ -2539,6 +2580,7 @@ export function createCoreWriteEntry<
     args?: CoreWriteEntryExecuteArgs<TRecovery>,
     internalFlags?: {
       readonly internalReattachOpen?: boolean | undefined;
+      readonly expectedOpeningGeneration?: OpeningGeneration | undefined;
       readonly onInternalFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
       readonly captureInputDigest?: ((digest: string) => void) | undefined;
       readonly captureOriginalKey?: ((originalKey: CoreWriteOriginalKey) => void) | undefined;
@@ -2629,7 +2671,8 @@ export function createCoreWriteEntry<
         !progressCopy.borrowing &&
         ((command.operation === 'open' &&
           !progressCopy.openUsed &&
-          commandInputHash({ ...command, operation: undefined }) === progressCopy.openingHash) ||
+          commandInputHash({ ...command, operation: undefined, openingGeneration: undefined }) ===
+            progressCopy.openingHash) ||
           (command.operation === 'item' &&
             !progressCopy.itemUsed &&
             command.input.item.type === 'status' &&
@@ -3004,6 +3047,9 @@ export function createCoreWriteEntry<
           keyless,
           inputDigest,
           expectedTenure,
+          ...(internalFlags?.expectedOpeningGeneration !== undefined
+            ? { expectedOpeningGeneration: internalFlags.expectedOpeningGeneration }
+            : {}),
           internalReattachOpen,
           ...(internalFlags?.onInternalFinalAck
             ? { onInternalFinalAck: internalFlags.onInternalFinalAck }
@@ -3389,7 +3435,8 @@ export function createCoreWriteEntry<
 
   const executeClassified = async <Op extends ControlWorkerCommand['operation']>(
     rawCommand: CoreWriteOperationCommand<Op>,
-    rawCallOptions?: CoreWriteCallOptions
+    rawCallOptions?: CoreWriteCallOptions,
+    expectedOpeningGeneration?: OpeningGeneration
   ): Promise<{
     readonly result: CoreWriteSubmitResult<CoreWriteOperationOkReply<Op>>;
     readonly inputDigest: string;
@@ -3447,6 +3494,7 @@ export function createCoreWriteEntry<
           captureInputDigest: (digest) => {
             capturedDigest = digest;
           },
+          ...(expectedOpeningGeneration !== undefined ? { expectedOpeningGeneration } : {}),
         }
       );
       const typedReply = reply as unknown as CoreWriteOperationOkReply<Op>;
@@ -3549,14 +3597,16 @@ export function createCoreWriteEntry<
       const nanoHostDatabase = `server-owner:${serverStoragePath(root, owner)}`;
       const coreOpening = getOpeningRef(coreDatabase);
       const nanoHostOpening = getOpeningRef(nanoHostDatabase);
-      const boundNanoHostIdentity = deps.openings.get(nanoHostDatabase)?.identity;
-      if (!coreOpening || !nanoHostOpening) {
+      const boundNanoHostOpening = deps.openings.get(nanoHostDatabase);
+      const boundNanoHostIdentity = boundNanoHostOpening?.identity;
+      if (!coreOpening || !nanoHostOpening || !boundNanoHostOpening) {
         return { state: 'unavailable', owner, reason: 'recovery-required' };
       }
       const resolveLiveNanoHostOpening = () => {
         const opening = deps.openings.get(nanoHostOpening.databaseKey);
         if (
           !opening?.acknowledged ||
+          opening !== boundNanoHostOpening ||
           opening.retirement ||
           opening.openingRequestId === undefined ||
           (boundNanoHostIdentity !== undefined && opening.identity !== boundNanoHostIdentity)
@@ -3568,6 +3618,16 @@ export function createCoreWriteEntry<
         return { opening, ownerRef };
       };
       const publicationBarrier = input.publicationBarrier;
+      boundPublicationBarriers.add(publicationBarrier);
+      publicationBarrier.bindActiveConnectionObserver?.((binding) => {
+        activeConnectionsByTarget.set(binding.targetId, binding);
+        syncActiveConnectionToHost0({
+          kind: 'core-write-active-connection',
+          protocolVersion: CONTROL_WORKER_VERSION,
+          action: 'register',
+          binding,
+        });
+      });
       const submitTargetClose: AdmittedNanoHostOwnerV2['submitTargetClose'] = async (
         closeRawInput
       ) => {
@@ -3670,25 +3730,45 @@ export function createCoreWriteEntry<
           scope: frozenTargetId,
           key: frozenCloseIdentity.originalOccurrenceKey,
         });
-        const occurrenceGenMatch = /^(?:session-close|close-disconnected):[^:]+:(\d+):/.exec(
+        const occurrenceFencedMatch = /^session-close:fence:([^:]+):(\d+):/.exec(
           frozenCloseIdentity.originalOccurrenceKey
         );
-        if (
-          occurrenceGenMatch !== null &&
-          Number(occurrenceGenMatch[1]) !== frozenCloseIdentity.closedGeneration
-        ) {
-          return buildCoreWriteFailureResult({
-            originalKey: frozenOriginalKey,
-            ack: null,
-            candidate: {
-              outcomeClass: 'refused',
-              provedNotCommitted: true,
-              productWritten: false,
-              auditWritten: false,
-              domainCode: 'stale_close_occurrence',
-              message: `Close occurrence generation (${occurrenceGenMatch[1]}) does not match closedGeneration (${frozenCloseIdentity.closedGeneration}).`,
-            },
-          });
+        const occurrenceStdMatch =
+          occurrenceFencedMatch === null
+            ? /^(?:session-close|close-disconnected):([^:]+):(\d+):/.exec(
+                frozenCloseIdentity.originalOccurrenceKey
+              )
+            : null;
+        const occurrenceMatch = occurrenceFencedMatch ?? occurrenceStdMatch;
+        if (occurrenceMatch !== null) {
+          if (occurrenceMatch[1] !== frozenTargetId) {
+            return buildCoreWriteFailureResult({
+              originalKey: frozenOriginalKey,
+              ack: null,
+              candidate: {
+                outcomeClass: 'refused',
+                provedNotCommitted: true,
+                productWritten: false,
+                auditWritten: false,
+                domainCode: 'close_occurrence_mismatch',
+                message: `Close occurrence target (${occurrenceMatch[1]}) does not match targetId (${frozenTargetId}).`,
+              },
+            });
+          }
+          if (Number(occurrenceMatch[2]) !== frozenCloseIdentity.closedGeneration) {
+            return buildCoreWriteFailureResult({
+              originalKey: frozenOriginalKey,
+              ack: null,
+              candidate: {
+                outcomeClass: 'refused',
+                provedNotCommitted: true,
+                productWritten: false,
+                auditWritten: false,
+                domainCode: 'stale_close_occurrence',
+                message: `Close occurrence generation (${occurrenceMatch[2]}) does not match closedGeneration (${frozenCloseIdentity.closedGeneration}).`,
+              },
+            });
+          }
         }
         if (
           frozenExpectedTenure &&
@@ -3834,12 +3914,16 @@ export function createCoreWriteEntry<
               authoritativeGeneration: frozenCloseIdentity.observedAuthorityGeneration,
             },
           };
-          const { result: submitted } = await executeClassified(closePayload, {
-            originalKey: frozenOriginalKey,
-            expectedTenure: frozenExpectedTenure,
-            deadline: frozenDeadline,
-            ...(liveControl?.signal ? { signal: liveControl.signal } : {}),
-          });
+          const { result: submitted } = await executeClassified(
+            closePayload,
+            {
+              originalKey: frozenOriginalKey,
+              expectedTenure: frozenExpectedTenure,
+              deadline: frozenDeadline,
+              ...(liveControl?.signal ? { signal: liveControl.signal } : {}),
+            },
+            opening.openingGeneration
+          );
           if (submitted.ok) {
             publicationBarrier.completePublication(
               closeToken,
@@ -3906,7 +3990,10 @@ export function createCoreWriteEntry<
         const frozenDatabase = freezePlainEntryValue(rawDatabase);
         if (typeof frozenDatabase === 'string') {
           if (frozenDatabase.length === 0) {
-            throw new CoreWriteEntryError('Backup target database must be non-empty.');
+            throw new CoreWriteEntryError(
+              'forbidden_value',
+              'Backup target database must be non-empty.'
+            );
           }
           targetDatabases = new Set([frozenDatabase]);
         } else if (Array.isArray(frozenDatabase)) {
@@ -3916,11 +4003,17 @@ export function createCoreWriteEntry<
               (item): item is string => typeof item === 'string' && item.length > 0
             )
           ) {
-            throw new CoreWriteEntryError('Backup target databases must be non-empty strings.');
+            throw new CoreWriteEntryError(
+              'forbidden_value',
+              'Backup target databases must be non-empty strings.'
+            );
           }
           targetDatabases = new Set(frozenDatabase);
         } else {
-          throw new CoreWriteEntryError('Backup target database must be a string or string array.');
+          throw new CoreWriteEntryError(
+            'forbidden_value',
+            'Backup target database must be a string or string array.'
+          );
         }
       }
     } catch (error) {
@@ -4176,6 +4269,8 @@ export function createCoreWriteEntry<
       testSeamsController.dispose();
       unbindTestSeams();
       connectionRegistry.clear();
+      activeConnectionsByTarget.clear();
+      boundPublicationBarriers.clear();
       reconciler.clear();
       for (const ticket of backupTickets.values()) {
         ticket.state = 'cancelled';

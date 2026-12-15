@@ -541,6 +541,16 @@ export function evaluateCurrentReadyHostTenure(
       reason: `RuntimeTarget receiptStoreId (${current.receiptStoreId ?? 'null'}) does not match expected store (${expected.receiptStoreId}).`,
     };
   }
+  if (
+    current.activeConnectionId !== undefined &&
+    current.activeConnectionId !== expected.connectionId
+  ) {
+    return {
+      ok: false,
+      code: 'connection_revoked',
+      reason: `RuntimeTarget active connectionId does not match expected connection (${expected.connectionId}).`,
+    };
+  }
   return { ok: true };
 }
 

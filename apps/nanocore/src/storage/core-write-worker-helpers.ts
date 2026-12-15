@@ -115,6 +115,7 @@ export interface CoreWriteV101Context {
   readonly keyless?: boolean | undefined;
   readonly inputDigest: string;
   readonly expectedTenure: HostTenureBinding | null;
+  readonly expectedOpeningGeneration?: OpeningGeneration | undefined;
   readonly deadline: AbsoluteMonotonicDeadline;
   readonly decisionCell: DecisionCellRef;
   readonly stagePlan: MultiStageDecisionPlan | null;
@@ -172,6 +173,7 @@ interface WithheldReplyEntry {
 export interface WorkerOwnerLike {
   readonly path: string;
   readonly identity: string;
+  readonly openingGeneration?: OpeningGeneration | undefined;
   readonly serverOwner?: string | undefined;
   readonly scopeDb?: { readonly scope: string; readonly dataRoot: string } | undefined;
   readonly pending: WorkerWriteRequestLike[];
@@ -825,9 +827,23 @@ export function enforceHostTenureInTxHelper(
     path: string,
     identity: string,
     read: (peerSqlite: Database.Database) => Value
-  ) => Value
+  ) => Value,
+  activeConnectionState?: {
+    readonly activeByTarget: ReadonlyMap<string, HostTenureBinding>;
+    readonly revokedIds: ReadonlySet<string>;
+  }
 ): void {
   if (!request.v101) return;
+  if (
+    request.v101.expectedOpeningGeneration !== undefined &&
+    owner.openingGeneration !== undefined &&
+    owner.openingGeneration !== request.v101.expectedOpeningGeneration
+  ) {
+    throw new HostTenureCheckRefusalError(
+      'tenure_mismatch',
+      `Database opening generation (${owner.openingGeneration}) does not match expected opening generation (${request.v101.expectedOpeningGeneration}).`
+    );
+  }
   const rawMutationKey = resolveCoreWriteMutationKey(request);
   const mutationKey =
     rawMutationKey === 'core-journal.host-desired-objects.upsert' &&
@@ -907,6 +923,26 @@ export function enforceHostTenureInTxHelper(
         current = withCurrentPeerRead(nativePath, nativeIdentity, (nativeSqlite) =>
           readCurrentHostReadyFactsFromNative(nativeSqlite, actualTargetId)
         );
+      }
+    }
+    if (
+      discipline === 'current-ready-and-connection' &&
+      expected !== null &&
+      activeConnectionState?.revokedIds.has(expected.connectionId)
+    ) {
+      throw new HostTenureCheckRefusalError(
+        'connection_revoked',
+        `Host connection ${expected.connectionId} has been revoked.`
+      );
+    }
+    if (current && activeConnectionState) {
+      const active = activeConnectionState.activeByTarget.get(current.targetId);
+      if (
+        active &&
+        active.connectionGeneration === current.connectionGeneration &&
+        active.physicalEpoch === current.physicalEpoch
+      ) {
+        current = { ...current, activeConnectionId: active.connectionId };
       }
     }
   }

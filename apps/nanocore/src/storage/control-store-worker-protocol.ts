@@ -173,6 +173,7 @@ import {
   type MultiStageDecisionPlan,
 } from './core-write-decision-word.js';
 import type {
+  OpeningGeneration,
   WorkerBarrierEntry,
   WorkerBarrierKind,
   WorkerBarrierReply,
@@ -184,6 +185,7 @@ import {
   isCoreWriteWireCommandEnvelope,
 } from './core-write-ports.js';
 import type { NanoHostCaptureGateInput } from './core-write-reads.js';
+import type { HostTenureBinding } from './core-write-tenure.js';
 import type {
   ControlInitializationScope,
   ControlPhysicalForecastFiles,
@@ -1395,6 +1397,7 @@ export type ControlWorkerCommand =
           readonly workspaceOpeningIdentity?: string;
           readonly workspaceAgentBootstrap?: import('./workspace-agent-bootstrap-codec.js').WorkspaceAgentBootstrap;
           readonly unscopedFile?: UnscopedOpenFile;
+          readonly openingGeneration?: OpeningGeneration;
         }
       | {
           readonly operation: 'app-kernel';
@@ -2819,6 +2822,15 @@ export interface CoreWriteWireHostCensusQueryMessage {
   readonly targetId: string;
 }
 
+/** Private control message synchronizing Ready-issued active connections to host-0 worker (K5 / A06). */
+export interface CoreWriteWireActiveConnectionMessage {
+  readonly kind: 'core-write-active-connection';
+  readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+  readonly action: 'register' | 'revoke';
+  readonly binding?: HostTenureBinding | undefined;
+  readonly connectionId?: string | undefined;
+}
+
 /** Private read-only reply carrying the Core write worker's in-memory Host untracked census (01:46Z T25). */
 export interface CoreWriteWireHostCensusReplyMessage {
   readonly kind: 'core-write-host-census-reply';
@@ -3180,6 +3192,38 @@ export function isCoreWriteWireHostCensusQueryMessage(
     typeof value.targetId === 'string' &&
     value.targetId.length > 0
   );
+}
+
+/** Validates a private active-connection control message sent from Main to the host-0 worker (K5 / A06). */
+export function isCoreWriteWireActiveConnectionMessage(
+  value: unknown
+): value is CoreWriteWireActiveConnectionMessage {
+  if (!isRecord(value)) return false;
+  if (
+    value.kind !== 'core-write-active-connection' ||
+    value.protocolVersion !== CONTROL_WORKER_VERSION
+  ) {
+    return false;
+  }
+  if (value.action === 'revoke') {
+    return typeof value.connectionId === 'string' && value.connectionId.length > 0;
+  }
+  if (value.action === 'register') {
+    const b = value.binding;
+    return (
+      isRecord(b) &&
+      typeof b.targetId === 'string' &&
+      b.targetId.length > 0 &&
+      typeof b.connectionId === 'string' &&
+      b.connectionId.length > 0 &&
+      typeof b.connectionGeneration === 'number' &&
+      typeof b.physicalEpoch === 'string' &&
+      typeof b.deploymentId === 'string' &&
+      typeof b.identityId === 'string' &&
+      typeof b.receiptStoreId === 'string'
+    );
+  }
+  return false;
 }
 
 /** Validates a private read-only Host census reply sent from the Core write worker back to Main (01:46Z T25). */

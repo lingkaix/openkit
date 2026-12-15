@@ -27,6 +27,7 @@ export interface CurrentHostReadyFacts {
   readonly predecessorFenced: boolean;
   readonly connectionGeneration: number;
   readonly receiptStoreId: string | null;
+  readonly activeConnectionId?: string | undefined;
 }
 
 /**
@@ -188,6 +189,9 @@ export function resolveHostAuthorityWriteFamily(command: {
         ? (command.mutation as Record<string, unknown>)
         : null;
     const kind = typeof mutation?.kind === 'string' ? mutation.kind : null;
+    if (kind === 'runtime-target-close') {
+      return 'nanohost-owner.runtime-target.close';
+    }
     if (kind === 'runtime-target') {
       const mutInput =
         mutation?.input !== null && typeof mutation?.input === 'object'

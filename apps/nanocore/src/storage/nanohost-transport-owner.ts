@@ -77,6 +77,8 @@ export interface TargetPublicationBarrierController extends TargetPublicationBar
   registerActiveConnection(binding: HostTenureBinding): void;
   /** Binds C1's `CoreWriteClientPort.revokeConnectionCommands` so synchronous session revocation races W4 decision words (A1, D1-W5). */
   bindConnectionCommandRevoker(revoker: (connectionId: string) => number): void;
+  /** Observes active Ready connection registrations so the Core write entry and host-0 worker verify connectionId (K5 / A06). */
+  bindActiveConnectionObserver?(observer: (binding: HostTenureBinding) => void): void;
   /** Inspects the currently active publication stage for `targetId`, or `null` when idle. */
   activeStage(targetId: string): TargetPublicationStage | null;
   /** Returns true when any target on this owner currently has an in-flight publication stage. */
@@ -134,6 +136,7 @@ export function createTargetPublicationBarrier(
   const activeByTarget = new Map<string, ActivePublicationEntry>();
   const lastPublishedGenerationByTarget = new Map<string, number>();
   const activeConnectionByTarget = new Map<string, HostTenureBinding>();
+  const activeConnectionObservers = new Set<(binding: HostTenureBinding) => void>();
   const revokedConnections = new Set<string>();
   const pendingCloseByOccurrence = new Map<string, ExactCloseIdentity>();
   const obligationsByOccurrence = new Map<string, TargetPublicationRecoveryObligation>();
@@ -404,10 +407,20 @@ export function createTargetPublicationBarrier(
     registerActiveConnection(binding): void {
       revokedConnections.delete(binding.connectionId);
       activeConnectionByTarget.set(binding.targetId, binding);
+      for (const observer of activeConnectionObservers) {
+        observer(binding);
+      }
     },
 
     bindConnectionCommandRevoker(revoker): void {
       connectionRevoker = revoker;
+    },
+
+    bindActiveConnectionObserver(observer): void {
+      activeConnectionObservers.add(observer);
+      for (const existing of activeConnectionByTarget.values()) {
+        observer(existing);
+      }
     },
 
     activeStage(targetId): TargetPublicationStage | null {

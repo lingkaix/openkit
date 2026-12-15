@@ -337,6 +337,7 @@ import {
   isControlWorkerRequest,
   isCoreWriteOriginalSlotWireMessage,
   isCoreWriteTestSeamControlMessage,
+  isCoreWriteWireActiveConnectionMessage,
   isCoreWriteWireBarrierMessage,
   isCoreWriteWireCommandRequest,
   isCoreWriteWireHostCensusQueryMessage,
@@ -909,6 +910,8 @@ interface OwnedDatabase {
 
 const workLifecycleOwner = createWorkLifecycleOwner();
 const databases = new Map<string, OwnedDatabase>();
+const activeConnectionByTarget = new Map<string, HostTenureBinding>();
+const revokedConnectionIds = new Set<string>();
 const paths = new Set<string>();
 const identities = new Set<string>();
 /** An existing OPEN keeps its original admitted slot through private authority inspection. */
@@ -6471,7 +6474,10 @@ function flush(owner: OwnedDatabase): void {
           apply(sqlite, [request.protocolAudit!]);
           return refusal!;
         }
-        enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead);
+        enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead, {
+          activeByTarget: activeConnectionByTarget,
+          revokedIds: revokedConnectionIds,
+        });
         const ackOwnerKind: CoreWriteReceiptOwnerKind | null =
           isRefusalAudit || isPumpOutbox
             ? null
@@ -8161,6 +8167,20 @@ function receive(value: unknown, privateResultPort = false): void {
     }
     return;
   }
+  if (isCoreWriteWireActiveConnectionMessage(value)) {
+    if (value.action === 'register' && value.binding) {
+      revokedConnectionIds.delete(value.binding.connectionId);
+      activeConnectionByTarget.set(value.binding.targetId, value.binding);
+    } else if (value.action === 'revoke' && value.connectionId) {
+      revokedConnectionIds.add(value.connectionId);
+      for (const [tId, binding] of activeConnectionByTarget) {
+        if (binding.connectionId === value.connectionId) {
+          activeConnectionByTarget.delete(tId);
+        }
+      }
+    }
+    return;
+  }
   if (isCoreWriteWireHostCensusQueryMessage(value)) {
     const entry = databases.get(value.database)?.hostCensusByTarget.get(value.targetId) ?? null;
     const response: CoreWriteWireHostCensusReplyMessage = {
@@ -8241,6 +8261,9 @@ function receive(value: unknown, privateResultPort = false): void {
     ...(envelope.keyless === true ? { keyless: true } : {}),
     inputDigest: envelope.inputDigest,
     expectedTenure: envelope.expectedTenure,
+    ...(envelope.expectedOpeningGeneration !== undefined
+      ? { expectedOpeningGeneration: envelope.expectedOpeningGeneration }
+      : {}),
     deadline: envelope.deadline,
     decisionCell: envelope.decisionCell,
     stagePlan: envelope.stagePlan,
