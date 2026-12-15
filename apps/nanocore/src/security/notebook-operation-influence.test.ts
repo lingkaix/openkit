@@ -419,7 +419,7 @@ it.each([false, true])(
       { externallyInfluenced }
     );
     expect(
-      notebookWritingContextInfluence({
+      await notebookWritingContextInfluence({
         store: f.store,
         producer: { kind: 'agent', id: 'knowledge-manager' },
         sourceTurnId: turn.id,
@@ -429,6 +429,6 @@ it.each([false, true])(
       { store: f.store, outputThreadId: thread.id, outputTurnId: turn.id },
       { externallyInfluenced: true }
     );
-    expect(f.store.getServerTurnById(turn.id).externallyInfluenced).toBe(true);
+    expect((await f.store.getServerTurnById(turn.id)).externallyInfluenced).toBe(true);
   }
 );

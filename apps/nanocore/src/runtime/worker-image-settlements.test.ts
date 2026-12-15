@@ -519,7 +519,7 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     );
     expect(getLocalUserId(f.db)).toBe(actor.id);
     expect(
-      (await createTestServerWorkStore(f.db)).getServerTurn(thread.id, publicationTurn.id)
+      await (await createTestServerWorkStore(f.db)).getServerTurn(thread.id, publicationTurn.id)
     ).toMatchObject({
       id: publicationTurn.id,
       owner: { kind: 'server' },

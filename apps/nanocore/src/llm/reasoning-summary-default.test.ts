@@ -242,7 +242,7 @@ async function createWorkerSummaryFixture(): Promise<WorkerSummaryFixture> {
   });
   const environmentPackage = AgentEnvironmentPackageSchema.parse(
     await resolveAgentEnvironmentPackage({
-      captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
+      captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
       agentSetup,
       launchId: 'launch_00000000-0000-72a4-a75d-bbe733e57f67',
       backend: { kind: 'openshell' },

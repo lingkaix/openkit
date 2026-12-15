@@ -65,9 +65,11 @@ it('never borrows a stored administrator credential for scheduled Server mainten
   });
   await scan('2026-10-18T08:00:00.000Z');
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
-  const turns = store
-    .listServerThreads()
-    .flatMap((thread) => store.listServerThreadTurns(thread.id));
+  const turns = (
+    await Promise.all(
+      (await store.listServerThreads()).map((thread) => store.listServerThreadTurns(thread.id))
+    )
+  ).flat();
   expect(turns).toHaveLength(1);
   expect(turns[0]).toMatchObject({ status: 'failed', triggerSource: { kind: 'automation' } });
   expect(turns[0]!.items).toContainEqual(
@@ -77,7 +79,7 @@ it('never borrows a stored administrator credential for scheduled Server mainten
     })
   );
   await scan('2026-10-18T09:00:00.000Z');
-  expect(store.listServerThreadTurns(turns[0]!.threadId)).toHaveLength(1);
+  expect(await store.listServerThreadTurns(turns[0]!.threadId)).toHaveLength(1);
 });
 
 it('keeps scheduling off by default and retains a visible unavailable-model outcome once per day', async () => {

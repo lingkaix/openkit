@@ -5404,7 +5404,7 @@ async function createObservedInferenceRouteFixture(
   const token = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
   if (worker) {
     const environmentPackage = await resolveAgentEnvironmentPackage({
-      captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
+      captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
       agentSetup: createTestAgentSetup({
         logicalModelId: 'observed-tier',
         privateRoute: { providerProfileId: 'observed-provider', providerModel },

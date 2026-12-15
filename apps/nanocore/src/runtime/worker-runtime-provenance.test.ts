@@ -1137,7 +1137,7 @@ async function createImportFixture(
       },
       createdAt: '2026-07-13T00:00:00.000Z',
       requestId: 'req_runtime_provenance_import_1',
-      captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
+      captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
       turn,
       turnInput: 'Import runtime provenance',
       userId: 'usr_00000000-0000-7000-8000-000000000001',
