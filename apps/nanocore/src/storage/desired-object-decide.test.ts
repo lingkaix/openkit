@@ -703,6 +703,62 @@ function mutation(state: State, event: Keyed) {
   return committed;
 }
 
+describe('[B-1] complete persistence decisions', () => {
+  const handoffId = `${ready.targetId}:${ids.image}:image-prepared`;
+  const completion = {
+    handoffId,
+    handoffKind: 'image-prepared',
+    originalKey: ids.image,
+    resultDigest: imageDigest,
+    completedAt: observedAt,
+  };
+  const withMeta = {
+    ...pending,
+    existing: { ...pending.existing!, settlementMeta: {} },
+  };
+
+  it.each(['omitted', 'explicit'])('admit with %s metadata decides an insert', (mode) => {
+    const event = admit('image');
+    const explicitAdmission = { ...event, initialSettlementMeta: null };
+    const result = mutation(initial('image'), mode === 'omitted' ? event : explicitAdmission);
+    expect(result).toMatchObject({
+      persistenceOp: 'insert',
+      nextObject: { want: 'run', settlementMeta: null },
+      handoffsToComplete: [],
+    });
+  });
+
+  it.each(['omitted', 'explicit'])(
+    'complete with %s metadata decides one outbox update',
+    (mode) => {
+      const event = { ...complete('committed'), handoffId };
+      const result = mutation(mode === 'omitted' ? pending : withMeta, event);
+      expect(result).toMatchObject({
+        persistenceOp: 'update',
+        nextObject: { handoff: { state: 'completed' } },
+        handoffsToComplete: [completion],
+      });
+    }
+  );
+
+  it('missing handoffId cannot complete only the desired side', () => {
+    const event = complete('committed');
+    const result = decide(withMeta, event);
+    // A refusal is safe. If the owner derives the canonical id, the same
+    // decision must include the exact corresponding durable outbox update.
+    if (result.disposition === 'refused') {
+      refused(withMeta, event);
+      return;
+    }
+    expect(result).toMatchObject({
+      disposition: 'mutated',
+      persistenceOp: 'update',
+      nextObject: { handoff: { state: 'completed' } },
+      handoffsToComplete: [completion],
+    });
+  });
+});
+
 describe('adjacent orders and rollback', () => {
   it.each(kinds)('%s exposure before and after withdrawal', (kind) => {
     const state = stored(kind);
@@ -820,7 +876,7 @@ function modelStatus(
 // Internal architecture witness. The transaction is a write capability, never
 // another source of desired state. Check the real definition AND the driver:
 // a decoy compliant overload or a wrapper assembling a parallel patch is not enough.
-it('[B-1] apply consumes only the decision returned by decide', async () => {
+async function readDecisionApply() {
   const ts = await import('typescript6');
   const file = 'nanohost-desired-objects-native.ts';
   const source = ts.createSourceFile(
@@ -835,7 +891,33 @@ it('[B-1] apply consumes only the decision returned by decide', async () => {
     .filter(ts.isFunctionDeclaration)
     .filter((fn) => fn.name?.text === name && fn.body);
   expect(definitions).toHaveLength(1);
-  const apply = definitions[0]!;
+  return { ts, source, name, apply: definitions[0]! };
+}
+
+it.each(['projection', 'handoffsToComplete'])(
+  '[B-1] apply cannot supply a fallback for %s',
+  async (field) => {
+    const { ts, apply } = await readDecisionApply();
+    const defaults: string[] = [];
+    function inspect(node: import('typescript6').Node) {
+      if (
+        ts.isBinaryExpression(node) &&
+        (node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+          node.operatorToken.kind === ts.SyntaxKind.BarBarToken) &&
+        ts.isPropertyAccessExpression(node.left) &&
+        node.left.name.text === field
+      ) {
+        defaults.push(node.getText());
+      }
+      ts.forEachChild(node, inspect);
+    }
+    inspect(apply.body!);
+    expect(defaults).toEqual([]);
+  }
+);
+
+it('[B-1] apply consumes only the decision returned by decide', async () => {
+  const { ts, source, name, apply } = await readDecisionApply();
   const parameters = apply.parameters.map((p) => p.name.getText());
   const sink = parameters[0] === 'orm' ? ['orm'] : [];
   expect.soft(parameters).toEqual([...sink, 'decision']);
