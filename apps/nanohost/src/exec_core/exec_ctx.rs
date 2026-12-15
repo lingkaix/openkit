@@ -390,6 +390,11 @@ struct EpochCancelInner {
     /// Direct monitor wake hook installed once by `EpochCoordinator` (U6, lock-free `OnceLock`).
     #[allow(clippy::type_complexity)]
     monitor_wake: OnceLock<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// Active outer-session liveness trip hook installed by `SessionLiveness::new` (R2-4 C1).
+    /// Invoked synchronously inside `EpochCancelInner::close` BEFORE notifying waiters or fencing
+    /// so every session generation sees end before any cleanup or await.
+    #[allow(clippy::type_complexity)]
+    session_end_hook: tokio::sync::watch::Sender<Option<Arc<dyn Fn() + Send + Sync>>>,
     monitor_woken: AtomicBool,
     notify: Notify,
 }
@@ -403,6 +408,7 @@ impl Default for EpochCancelInner {
             has_registered_pids: AtomicBool::new(false),
             first_cause: OnceLock::new(),
             monitor_wake: OnceLock::new(),
+            session_end_hook: tokio::sync::watch::channel(None).0,
             monitor_woken: AtomicBool::new(false),
             notify: Notify::new(),
         }
@@ -410,15 +416,20 @@ impl Default for EpochCancelInner {
 }
 
 impl EpochCancelInner {
-    /// Single Epoch close sequence (U6 / U8):
+    /// Single Epoch close sequence (U6 / U8 / R2-4 C1):
     /// 1. Record first cause (lock-free `OnceLock`).
     /// 2. Mark all Epoch material revoked (lock-free atomic store).
-    /// 3. Close Epoch permits (`invalidated = true`) and enqueue off-loop child-PID kill if any.
+    /// 3. Close Epoch permits (`invalidated = true`), trip the active session liveness latch
+    ///    synchronously, and enqueue off-loop child-PID kill if any.
     /// 4. Wake async waiters and the Epoch monitor directly (zero mutexes, zero syscalls inline).
     fn close(&self, reason: String) {
         let _ = self.first_cause.set(reason.clone());
         self.material_revoked.store(true, Ordering::SeqCst);
         let was_already_closed = self.invalidated.swap(true, Ordering::SeqCst);
+        let session_hook = self.session_end_hook.borrow().clone();
+        if let Some(hook) = session_hook {
+            hook();
+        }
         if self.has_registered_pids.load(Ordering::SeqCst) {
             enqueue_pid_killer(PidKillerCmd::KillEpoch(self.epoch_id));
         }
@@ -536,6 +547,18 @@ impl EpochCancelToken {
     /// Installs the direct monitor wake hook invoked synchronously on Epoch close (U6).
     pub fn attach_monitor_wake(&self, wake: Arc<dyn Fn(&str) + Send + Sync>) {
         EpochOwner::from_token(self).attach_monitor_wake(wake);
+    }
+
+    /// Installs the active outer-session liveness trip hook invoked synchronously on Epoch close
+    /// before any member cleanup or await (R2-4 C1). Register-then-read: if already invalidated,
+    /// invokes `hook` immediately.
+    pub fn set_session_end_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.inner
+            .session_end_hook
+            .send_replace(Some(Arc::clone(&hook)));
+        if self.is_invalidated() {
+            hook();
+        }
     }
 
     /// Returns the lock-free Epoch material revocation flag (U7).

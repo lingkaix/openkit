@@ -30,6 +30,17 @@ use crate::exec_core::{OwnerBudget, SystemClock};
 
 tokio::task_local! {
     static MEMBER_FAILURE_WATCH: MemberFailureSignal;
+    static READINESS_ACK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce(u64) + Send>>>;
+}
+
+fn fire_readiness_ack_hook(generation: u64) {
+    let hook = READINESS_ACK_HOOK
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten();
+    if let Some(hook) = hook {
+        hook(generation);
+    }
 }
 
 /// Runs `future` where outer-session admission can observe member fencing.
@@ -1413,14 +1424,24 @@ impl SessionLiveness {
             .try_with(MemberFailureSignal::epoch_cancel_token)
             .unwrap_or_else(|_| EpochCancelToken::new());
         let (failure_tx, _) = tokio::sync::watch::channel(None);
-        Self {
+        let liveness = Self {
             inner: Arc::new(SessionLivenessInner {
                 closed: Arc::new(AtomicBool::new(false)),
                 observation_active,
-                epoch_cancel,
+                epoch_cancel: epoch_cancel.clone(),
                 failure_tx,
             }),
-        }
+        };
+        // Register-then-read at the Epoch close owner (R2-4 C1): any monitored child exit or
+        // Epoch invalidation synchronously trips this latch inside `EpochCancelInner::close`
+        // BEFORE member cleanup, fencing, or driver `hs_rx` receive.
+        let weak = Arc::downgrade(&liveness.inner);
+        epoch_cancel.set_session_end_hook(Arc::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                SessionLiveness { inner }.trip(member_failure_terminal(None));
+            }
+        }));
+        liveness
     }
 
     fn sync_epoch_cancel_if_invalidated(&self) -> bool {
@@ -1674,6 +1695,18 @@ impl SessionSender {
 }
 
 impl EstablishedOuterSession {
+    /// Scopes the single synchronous readiness-ACK recorder invoked in the same step Core accepts
+    /// `POST /api/nanohost/transport/session/readiness` (`204 No Content`), BEFORE any deadline
+    /// check, member-failure return, or `hs_tx` handoff (R2-4 C1 / C5).
+    pub async fn scope_readiness_ack<F: Future>(
+        on_ack: impl FnOnce(u64) + Send + 'static,
+        future: F,
+    ) -> F::Output {
+        READINESS_ACK_HOOK
+            .scope(std::cell::RefCell::new(Some(Box::new(on_ack))), future)
+            .await
+    }
+
     /// Single sealed admission gate (R2-4 P3 / C1 / C2): reads the level-triggered latch and
     /// `member_failure` as live, emits `ControlEvent::SessionConnected`, mints `SessionSender`
     /// via its private constructor keeping raw `h2::client::SendRequest` private to
@@ -2148,6 +2181,11 @@ where
                         )
                         .with_reconnect_after(Some(connection_generation))
                     })?;
+                // R2-4 C1 / C5: Core accepted the readiness ACK (`204 No Content`). Record the
+                // readiness generation in this same synchronous step BEFORE any deadline check,
+                // member-failure check, or `hs_tx` handoff so the outcome never depends on
+                // handshake-receive vs child-exit ordering.
+                fire_readiness_ack_hook(connection_generation);
                 if readiness_deadline.is_some_and(|deadline| tokio::time::Instant::now() > deadline)
                 {
                     return Err(hard_bound_failure());
@@ -2228,6 +2266,11 @@ where
                             .with_reconnect_after(Some(connection_generation))
                         })?;
                 }
+                // R2-4 C1 / C5: Core accepted the readiness ACK (`204 No Content`). Record the
+                // readiness generation in this same synchronous step BEFORE any deadline check,
+                // member-failure check, or `hs_tx` handoff so the outcome never depends on
+                // handshake-receive vs child-exit ordering.
+                fire_readiness_ack_hook(connection_generation);
                 if readiness_deadline.is_some_and(|deadline| tokio::time::Instant::now() > deadline)
                 {
                     return Err(hard_bound_failure());

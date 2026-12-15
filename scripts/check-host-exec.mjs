@@ -612,7 +612,31 @@ function check(file, source, graph, allows = approvals) {
         );
     }
   }
+  if (file === 'exec_core/exec_ctx.rs') {
+    for (const m of text.matchAll(/\bfn\s+close\s*\(\s*&self\s*,\s*reason\s*:\s*String\s*\)\s*\{/g)) {
+      const open = m.index + m[0].length - 1;
+      const body = text.slice(open, closing(text, open) + 1);
+      const hookAt = body.indexOf('self.session_end_hook');
+      const notifyAt = body.indexOf('self.notify.notify_waiters()');
+      if (notifyAt >= 0 && (hookAt < 0 || hookAt > notifyAt))
+        flag(
+          'SC3',
+          open + notifyAt,
+          'EpochCancelInner::close must trip session_end_hook before notify_waiters/monitor_wake'
+        );
+    }
+  }
   if (file === 'main.rs') {
+    for (const m of text.matchAll(/\bpub\s*\(\s*super\s*\)\s+async\s+fn\s+run_readiness_write\b[^{};]*\{/g)) {
+      const open = m.index + m[0].length - 1;
+      const body = text.slice(open, closing(text, open) + 1);
+      for (const bad of body.matchAll(/\brecord_readiness_async\b/g))
+        flag(
+          'SC3',
+          open + bad.index,
+          'run_readiness_write must adopt the task started atomically at readiness ACK, not spawn a deferred write'
+        );
+    }
     reject(
       'SC3',
       /\bControlEvent\s*::\s*SessionConnected\b/g,
@@ -1134,6 +1158,18 @@ const samples = [
     'epoch_runtime/route_projection.rs',
     'struct Target { sender: h2::client::SendRequest<Bytes> }',
     'struct Target { closed: Arc<AtomicBool> }',
+  ],
+  [
+    'SC3',
+    'exec_core/exec_ctx.rs',
+    'fn close(&self, reason: String) { self.invalidated.swap(true, Ordering::SeqCst); self.notify.notify_waiters(); }',
+    'fn close(&self, reason: String) { self.invalidated.swap(true, Ordering::SeqCst); let h = self.session_end_hook.borrow().clone(); if let Some(h) = h { h(); } self.notify.notify_waiters(); }',
+  ],
+  [
+    'SC3',
+    'main.rs',
+    'pub(super) async fn run_readiness_write(&mut self) { let _ = receipts.record_readiness_async(1).await; }',
+    'pub(super) async fn run_readiness_write(&mut self) { self.adopt_started_readiness_write(); }',
   ],
   [
     'SC3',
