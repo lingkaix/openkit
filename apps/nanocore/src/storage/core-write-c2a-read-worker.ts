@@ -181,6 +181,7 @@ import {
   readThreadReadReceipt,
   readThreadReadReceiptByteSize,
 } from './thread-read-membership-native.js';
+import { userProductQueries } from './user-memory-records.js';
 import { readWorkerFinalEvidenceOrNull } from './worker-control-final-status-codecs.js';
 import { AgentEnvironmentSnapshotReadError } from './workspace-file-records.js';
 
@@ -193,6 +194,7 @@ function requireIdleEvidence<Value>(
 }
 
 const userQueries = {
+  ...userProductQueries,
   'user.readiness': (db: import('./db.js').UserDb) => !hasPendingUserMigrations(db.sqlite),
   'user.thread-membership': readThreadReadReceipt,
   'user.thread-window': (
