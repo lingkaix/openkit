@@ -84,8 +84,35 @@ export async function host(start: 'ready' | 'unallocated' = 'ready') {
   }
   const connection = {};
   const renew = vi.fn<() => void>();
-  // Keep the already authenticated first connection's tuple, even after Native advances.
-  const readiness = { ...scope, ...session, connectionId: randomUUID(), nativeStorage: storage };
+  const recorded = await storage.owner.readRuntimeTarget(targetId);
+  const admitted =
+    recorded.state === 'ready' && recorded.value?.physicalEpoch && recorded.value.receiptStoreId
+      ? recorded.value
+      : undefined;
+  if (start === 'ready' && !admitted)
+    throw new Error('Ready barrier requires the admitted RuntimeTarget.');
+  const connectionId = randomUUID();
+  if (admitted?.physicalEpoch && admitted.receiptStoreId) {
+    storage.publicationBarrier?.registerActiveConnection({
+      targetId: admitted.targetId,
+      identityId: admitted.identityId,
+      deploymentId: admitted.deploymentId,
+      physicalEpoch: admitted.physicalEpoch,
+      connectionGeneration: admitted.connectionGeneration,
+      receiptStoreId: admitted.receiptStoreId,
+      connectionId,
+    });
+  }
+  const readiness = {
+    targetId: admitted?.targetId ?? scope.targetId,
+    identityId: admitted?.identityId ?? scope.identityId,
+    deploymentId: admitted?.deploymentId ?? scope.deploymentId,
+    physicalEpoch: admitted?.physicalEpoch ?? session.physicalEpoch,
+    receiptStoreId: admitted?.receiptStoreId ?? session.receiptStoreId,
+    connectionGeneration: admitted?.connectionGeneration ?? session.connectionGeneration,
+    connectionId,
+    nativeStorage: storage,
+  };
   function exchangeFor(connection: object, readiness: NanoHostExchangeReadiness) {
     return createNanoHostObjectExchange({
       requireExchangeReadiness: (current) => {
