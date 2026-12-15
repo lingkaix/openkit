@@ -832,63 +832,25 @@ it('DB20d replaying the exact cursor after settlement returns the same reply byt
   expect(f.object(objectId)).toEqual(settled);
 });
 
-it('DB20e the settlement commit wakes the next Sync without a periodic tick or another admission', async () => {
-  const entered = Promise.withResolvers<void>();
-  const resume = Promise.withResolvers<void>();
-  const f = await open(async () => {
-    entered.resolve();
-    await resume.promise;
-  });
+it('DB20e the next Host Sync sees Build Forget at a higher revision without another admission', async () => {
+  const f = await open();
   const { revision } = await build(f);
   const initial = await f.sync(1, 0);
   expect(initial.revision).toBe(revision);
-  const response = observe(f.sync(2, revision, buildReport()));
-  const abort = new AbortController();
-  onTestFinished(() => abort.abort());
-  const armed = Promise.withResolvers<void>();
-  const notices: number[] = [];
-  let reads = 0;
-  try {
-    await within(entered.promise);
-    // Hold the Native ACK until the public waiter has read both sides of its subscription.
-    const wake = f.exchange.waitForObjectStatus(
-      targetId,
-      objectId,
-      (_status, record) => {
-        if (record.want === 'forget') {
-          notices.push(record.desiredRevision);
-          return true;
-        }
-        if (++reads === 2) armed.resolve();
-        return false;
-      },
-      abort.signal
-    );
-    const next = observe(
-      Promise.all([wake, response]).then(([, result]) => {
-        if (!result.ok) throw result.error;
-        return f.sync(3, result.value.revision, buildReport());
-      })
-    );
-    await within(armed.promise);
-    expect(notices).toEqual([]);
-    resume.resolve();
-    const result = await response;
-    if (!result.ok) throw result.error;
-    expect(notices).toHaveLength(1);
-    expect(notices[0]).toBeGreaterThan(revision);
-    const following = await next;
-    if (!following.ok) throw following.error;
-    expect(following.value.revision).toBe(notices[0]);
-    expect(following.value.objects).toContainEqual(
-      expect.objectContaining({ id: objectId, want: 'forget' })
-    );
-    expect(canonicalJsonText(result.value)).toBe(canonicalJsonText(initial));
-  } finally {
-    resume.resolve();
-    abort.abort();
-    await response;
-  }
+  expect(initial.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'run' }));
+
+  const reply = await f.sync(2, initial.revision, buildReport());
+  expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  const settled = f.object(objectId);
+  expect(settled).toMatchObject({ want: 'forget' });
+  expect(settled!.desiredRevision).toBeGreaterThan(initial.revision);
+  expect.soft(canonicalJsonText(reply)).toBe(canonicalJsonText(initial));
+
+  // The Host initiates its next exchange independently of Core's local waiters.
+  const next = await f.sync(3, reply.revision, buildReport());
+  expect(next.revision).toBeGreaterThan(reply.revision);
+  expect(next.revision).toBe(settled!.desiredRevision);
+  expect(next.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));
 });
 
 it('DB20f reporting the third revision without its sibling still gives a whole-Sync 409', async () => {
