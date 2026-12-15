@@ -6,7 +6,6 @@ import { settlePreparedNanoHostImage } from '../app.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import {
   acquire,
@@ -63,6 +62,31 @@ function pending(f: Session) {
 }
 function deliver(f: Session, input: Delivery) {
   return settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, input);
+}
+async function settlement(f: Session) {
+  const settled = await f.storage.owner.readSnapshot('nanohost.image-settlement', {
+    requestId: objectId,
+  });
+  if (settled.state !== 'ready') {
+    throw new Error(`NanoHost image settlement read is ${settled.state}`);
+  }
+  return settled.value;
+}
+function coreProjectionStage(field: string): string {
+  if (
+    field === 'paired outbox binding loss' ||
+    field === 'operation' ||
+    field === 'authoredArtifactVersion'
+  ) {
+    return 'projection_json is invalid';
+  }
+  if (field === 'requestId' || field === 'resultDigest') {
+    return 'projection disagrees with row keys';
+  }
+  if (field === 'acquisitionDecisionDigest') {
+    return 'bound Core execution step is not verified terminal';
+  }
+  return 'disagrees with desired image metadata';
 }
 
 // Drive the real owner to one of two durable boundaries. The test interrupt never
@@ -198,7 +222,10 @@ it.each(projections)(
         expect(result.error).toMatchObject({
           code: 'precondition',
           commit: 'not-committed',
-          domain: { reasonCode: 'nanohost_object_protocol_fault' },
+          domain: {
+            reasonCode: 'nanohost_object_protocol_fault',
+            message: expect.stringContaining(coreProjectionStage(field)),
+          },
         });
       }
     } else {
@@ -310,7 +337,7 @@ it.each(stepFaults)(
     else {
       const attempt = await observe(deliver(f, input));
       expect.soft(attempt.ok).toBe(false);
-      expect.soft(f.receipt()).toBeNull();
+      expect.soft(await settlement(f)).toBeNull();
     }
     pending(f);
   }
@@ -324,7 +351,7 @@ it('[B-5] Native cannot fall back to caller metadata with no committed outbox', 
   ).toBe(1);
   const attempt = await observe(deliver(f, input));
   expect.soft(attempt.ok).toBe(false);
-  expect(f.receipt()).toBeNull();
+  expect(await settlement(f)).toBeNull();
   expect(outbox(f)).toBeUndefined();
   expect(f.object(objectId)?.want).not.toBe('forget');
   expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
@@ -334,12 +361,9 @@ it.each([false, true])(
   '[B-5] writer restart consumes the exact Native receipt once; failed build=$0',
   async (failed) => {
     const { f } = await interrupt(true, failed);
-    const read = () =>
-      readAdmittedTestNanoHost(f.core, (db) =>
-        db.prepare('SELECT * FROM worker_image_settlements').all()
-      );
-    const original = read();
-    expect(original).toHaveLength(1);
+    const read = () => settlement(f);
+    const original = await read();
+    expect(original).not.toBeNull();
     const client = getControlStoreWorkerClient();
     await f.authority.closeAllPhysicalConnections();
     await shutdownTestStoreWorker();
@@ -347,16 +371,16 @@ it.each([false, true])(
     expect(getControlStoreWorkerClient()).not.toBe(client);
     await pump(f);
     completed(f);
-    const record = () => [
+    const record = async () => [
       outbox(f),
       f.object(objectId),
-      read(),
+      await read(),
       f.core.sqlite.prepare('SELECT * FROM control_execution_steps').all(),
     ];
-    const once = record();
-    expect(read()).toStrictEqual(original);
+    const once = await record();
+    expect(once[2]).toStrictEqual(original);
     await pump(f);
-    expect(record()).toStrictEqual(once);
+    expect(await record()).toStrictEqual(once);
     expect(f.object(objectId)?.want).toBe(failed ? 'absent' : 'forget');
   }
 );
