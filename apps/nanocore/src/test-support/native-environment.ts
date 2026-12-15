@@ -187,14 +187,16 @@ export function withTestPreparedNativeEnvironment<
     resolveAgentEnvironmentPackageMetadataAsync: (
       input: Parameters<T['resolveAgentEnvironmentPackageMetadataAsync']>[0]
     ) => actual.resolveAgentEnvironmentPackageMetadataAsync(prepared(input)),
-    resolveAgentEnvironmentPackage: (
+    resolveAgentEnvironmentPackage: async (
       input: Omit<ResolveAgentEnvironmentPackageInput, 'captureCoverage'> &
         Partial<Pick<ResolveAgentEnvironmentPackageInput, 'captureCoverage'>>
     ) =>
       actual.resolveAgentEnvironmentPackage({
         ...prepared(input),
         captureCoverage:
-          'captureCoverage' in input ? input.captureCoverage! : { scope: 'server', value: 'off' },
+          'captureCoverage' in input
+            ? await input.captureCoverage!
+            : { scope: 'server', value: 'off' },
       }),
   };
 }
