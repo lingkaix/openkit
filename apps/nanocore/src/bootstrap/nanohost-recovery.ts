@@ -12,18 +12,14 @@ import {
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import type { AdmittedNanoHostAttemptRecovery } from '../runtime/nanohost-attempt-recovery.js';
 import {
-  readCreateReceiptSubject,
+  type CreateReceiptSubject,
   retainCreateEpochHold,
   retirePreGrantCreate,
 } from '../runtime/nanohost-create-settlement.js';
 import { readNanoHostReadyBindingCleanup } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import {
-  readNanoHostCreatorForSession,
-  type WorkerBackendSessionRecord,
-} from '../runtime/worker-backend-session-records.js';
-import {
-  getWorkerStorageBinding,
   releaseWorkerStorageAttachment,
   type WorkerStorageInspector,
   type WriteNanoHostStorageTransition,
@@ -240,15 +236,21 @@ export async function cleanupNanoHostPreparation(
       classification,
     });
   const initial = observe();
-  const readNative = <Value>(read: (sqlite: CoreDb['sqlite']) => Value): Value => {
-    const result = owner.read(read);
-    if (result.state !== 'ready') throw new ControlProductPreconditionError();
-    return result.value;
-  };
-  const create =
-    attempt.deadline === null
-      ? readCreateReceiptSubject(coreDb, attempt, readNative, initial.target)
-      : null;
+  let create: CreateReceiptSubject | null = null;
+  if (attempt.deadline === null) {
+    const evidence = await owner.readSnapshot('nanohost.core-workspace-cleanup-create', [
+      attempt.workspaceId,
+      attempt,
+    ]);
+    if (
+      evidence.state !== 'ready' ||
+      !evidence.value ||
+      !isDeepStrictEqual(evidence.value.initial, initial) ||
+      !isDeepStrictEqual(requireSchedulerExecutionAttempt(coreDb, attempt.attemptId), attempt)
+    )
+      throw new ControlProductPreconditionError();
+    create = evidence.value.subject;
+  }
   if (create && initial.target.physicalEpoch !== create.create.originPhysicalEpoch) {
     await retainCreateEpochHold(coreDb, attempt, create, initial.target.physicalEpoch!);
     throw new ControlProductPreconditionError();
@@ -263,9 +265,11 @@ export async function cleanupNanoHostPreparation(
       occurrence.connectionGeneration === physicalCleanup.connectionGeneration &&
       physicalCleanup.physicalEpoch === create.create.originPhysicalEpoch
     ) {
-      const binding = readNative((sqlite) =>
-        getWorkerStorageBinding({ sqlite }, { storageRef: create.create.storageRef })
-      );
+      const observed = await owner.readSnapshot('nanohost.storage-binding-by-ref', {
+        storageRef: create.create.storageRef,
+      });
+      if (observed.state !== 'ready') throw new ControlProductPreconditionError();
+      const binding = observed.value;
       const generation = create.create.generation;
       if (
         !binding ||
@@ -331,7 +335,7 @@ export async function cleanupNanoHostPreparation(
           coreDb,
           attempt,
           create,
-          readNative,
+          owner.readSnapshot,
           owner.writeStorageTransition
         );
       if (decision === 'unknown-hold') throw new NanoHostRecoveryRefusal('image-outcome-unknown');
@@ -350,14 +354,19 @@ export async function cleanupNanoHostPreparation(
   const identity = cleanupIdentity(initial.session);
   let before = initial;
   const canClaim = ['materializing', 'materialized'].includes(initial.session.state);
-  const occurrence = canClaim
-    ? prepareNanoHostCleanupOccurrence(
-        initial.session,
-        readNative((sqlite) => readNanoHostCreatorForSession({ sqlite }, initial.session)),
-        initial.target,
-        selectOperation(identity)
-      )
-    : initial.proof?.occurrence;
+  const creator = canClaim
+    ? await owner.readSnapshot('nanohost.idle-creator', [initial.session])
+    : null;
+  if (creator && creator.state !== 'ready') throw new ControlProductPreconditionError();
+  const occurrence =
+    canClaim && creator
+      ? prepareNanoHostCleanupOccurrence(
+          initial.session,
+          creator.value,
+          initial.target,
+          selectOperation(identity)
+        )
+      : initial.proof?.occurrence;
   if (canClaim) {
     if (!occurrence) throw new ControlProductPreconditionError();
     const ack = await post(initial, { kind: 'claim', occurrence });

@@ -44,6 +44,7 @@ import {
   hasNanoHostAttemptPreEffectProof,
   hasNanoHostUnusedFailedStartAnchorProof,
 } from '../runtime/nanohost-attempt-recovery.js';
+import { readJournalCreateSubject } from '../runtime/nanohost-create-settlement.js';
 import {
   deriveNanoHostSandboxDeleteRequestId,
   nanoHostExactDeleteDigest,
@@ -760,6 +761,27 @@ const pairedQueries = {
 } as const;
 type WorkspaceEvidence = NativeCorePair & { workspaceDb: WorkspaceDb };
 const workspaceQueries = {
+  'nanohost.core-workspace-cleanup-create': (
+    { core, sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    original: ReturnType<typeof requireSchedulerExecutionAttempt>
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, original.attemptId);
+    if (
+      attempt.workspaceId !== workspaceId ||
+      attempt.deadline !== null ||
+      !isDeepStrictEqual(original, attempt)
+    )
+      return null;
+    const cleanup = readNanoHostCleanupOnly(sqlite, attempt);
+    if (!cleanup || cleanup.session.workspaceId !== workspaceId) return null;
+    const target = getNanoHostRuntimeTarget({ sqlite }, cleanup.session.runtimeTargetId);
+    if (!target) return null;
+    return {
+      initial: { ...cleanup, target },
+      subject: readJournalCreateSubject(workspaceDb, attempt, cleanup.session, target, null),
+    };
+  },
   'nanohost.core-workspace-unused-preparation': (
     { core, sqlite, workspaceDb }: WorkspaceEvidence,
     workspaceId: string,

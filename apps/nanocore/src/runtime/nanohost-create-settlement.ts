@@ -85,14 +85,7 @@ export function readCreateReceiptSubject(
   readNative: NativeRead,
   target: { readonly identityId: string; readonly targetId: string; readonly deploymentId: string },
   requireOriginalPlacement = false,
-  deferPackageCheck?: {
-    resolved?: SchedulerExecutionAttemptRecord;
-    header?: {
-      readonly create: NonNullable<ReturnType<typeof readCreateOccurrence>>;
-      readonly anchor: NonNullable<ReturnType<typeof getWorkerBackendSession>>;
-      readonly laterEffect: boolean;
-    };
-  }
+  deferPackageCheck?: DeferredCreatePackage
 ) {
   if (requireOriginalPlacement) {
     const creator = readNative((sqlite) => {
@@ -115,10 +108,42 @@ export function readCreateReceiptSubject(
       attempt = requireSchedulerExecutionAttempt(coreDb, creator.attemptId);
   }
   const workspace = borrowAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
+  const anchor = readNative((sqlite) => getWorkerBackendSession({ sqlite }, attempt.attemptId));
+  const placement = requireOriginalPlacement
+    ? {
+        generation: readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId)?.generation,
+        original: readNative((sqlite) =>
+          readNanoHostOriginalPlacement({ sqlite }, `worker_backend_sessions:${attempt.attemptId}`)
+        ),
+      }
+    : null;
+  return readJournalCreateSubject(workspace, attempt, anchor, target, placement, deferPackageCheck);
+}
+type DeferredCreatePackage = {
+  resolved?: SchedulerExecutionAttemptRecord;
+  header?: {
+    readonly create: NonNullable<ReturnType<typeof readCreateOccurrence>>;
+    readonly anchor: NonNullable<ReturnType<typeof getWorkerBackendSession>>;
+    readonly laterEffect: boolean;
+  };
+};
+
+/** Verify the receipt against the selected Workspace journal and the exact physical session. */
+export function readJournalCreateSubject(
+  workspace: WorkspaceDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  anchor: ReturnType<typeof getWorkerBackendSession>,
+  target: { readonly identityId: string; readonly targetId: string; readonly deploymentId: string },
+  placementProof: {
+    readonly generation: number | null | undefined;
+    readonly original: ReturnType<typeof readNanoHostOriginalPlacement>;
+  } | null,
+  deferPackageCheck?: DeferredCreatePackage
+) {
+  if (workspace.workspaceId !== attempt.workspaceId) return null;
   const create = readCreateOccurrence(workspace, attempt);
   if (!create || create.identityId !== target.identityId || create.targetId !== target.targetId)
     return null;
-  const anchor = readNative((sqlite) => getWorkerBackendSession({ sqlite }, attempt.attemptId));
   if (
     !anchor ||
     anchor.workspaceId !== attempt.workspaceId ||
@@ -132,11 +157,8 @@ export function readCreateReceiptSubject(
     anchor.originPhysicalEpoch !== create.originPhysicalEpoch
   )
     return null;
-  if (requireOriginalPlacement) {
-    const generation = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId)?.generation;
-    const placement = readNative((sqlite) =>
-      readNanoHostOriginalPlacement({ sqlite }, `worker_backend_sessions:${attempt.attemptId}`)
-    );
+  if (placementProof) {
+    const { generation, original: placement } = placementProof;
     if (
       generation == null ||
       !placement ||
@@ -553,7 +575,7 @@ export async function retirePreGrantCreate(
   coreDb: CoreDb,
   attempt: SchedulerExecutionAttemptRecord,
   subject: CreateReceiptSubject,
-  readNative: NativeRead,
+  readSnapshot: import('../storage/core-write-reads.js').NanoHostSnapshotRead,
   transition: WriteNanoHostStorageTransition
 ): Promise<void> {
   const { create, anchor } = subject;
@@ -566,9 +588,12 @@ export async function retirePreGrantCreate(
     create.original.control.outputRefs.length !== 0
   )
     throw new Error('NanoHost Create pre-grant journal evidence conflicts.');
-  const binding = readNative((sqlite) =>
-    getWorkerStorageBinding({ sqlite }, { storageRef: create.storageRef })
-  );
+  const evidence = await readSnapshot('nanohost.storage-binding-by-ref', {
+    storageRef: create.storageRef,
+  });
+  if (evidence.state !== 'ready')
+    throw new Error('NanoHost Create pre-grant Volume is unavailable.');
+  const binding = evidence.value;
   if (
     binding &&
     (binding.workspaceId !== anchor.workspaceId ||
