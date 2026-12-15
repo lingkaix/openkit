@@ -502,6 +502,145 @@ function check(file, source, graph, allows = approvals) {
       'spawn_sandbox_create is restricted to Sandbox StartObject dispatch'
     );
   }
+  // R2-4 static rules: lock-free H2 driver, ConnectedSession gate, SessionSender, bounded diagnostics,
+  // and local-writer-only join boundary.
+  reject(
+    'SC3',
+    /\b(?:close_watch_abort|close_rx_mut|await_io_result)\b/g,
+    'legacy close_watch / close_rx / optional-close await is forbidden; use SessionLiveness'
+  );
+  for (const m of text.matchAll(/\bspawn_epoch_standing_task\s*\(/g)) {
+    const paren = m.index + m[0].length - 1;
+    const raw = source.slice(m.index, closing(text, paren) + 1);
+    if (/"session\.close_watch"/.test(raw))
+      flag('SC3', m.index, 'legacy session.close_watch task is forbidden; use SessionLiveness');
+  }
+  for (const m of text.matchAll(/\bspawn_epoch_blocking\s*\(/g)) {
+    const paren = m.index + m[0].length - 1;
+    const raw = source.slice(m.index, closing(text, paren) + 1);
+    if (/"(?:session\.reconnect_diag|inspection\.clear)"/.test(raw))
+      flag('MG4', m.index, 'diagnostic writes and inspection drops must never use EPOCH_BLOCKING_TX');
+  }
+  if (!['session/nanocore_session.rs', 'epoch_runtime/route_projection.rs'].includes(file)) {
+    reject(
+      'SC3',
+      /\bSessionSender\s*::\s*from_session_parts\b/g,
+      'SessionSender::from_session_parts is restricted to session::nanocore_session'
+    );
+  }
+  if (
+    [
+      'workers/image_acquisition.rs',
+      'workers/file_transfer.rs',
+      'workers/workspace_collect.rs',
+      'main.rs',
+    ].includes(file)
+  ) {
+    reject(
+      'SC3',
+      /\bh2\s*::\s*client\s*::\s*SendRequest\b/g,
+      'worker byte paths and session loop must use SessionSender, never raw h2::client::SendRequest'
+    );
+  }
+  if (file === 'epoch_runtime/route_projection.rs') {
+    let outsideSessionSender = text;
+    for (const m of text.matchAll(/\b(?:pub\s+struct|impl)\s+SessionSender\b[^{};]*\{/g)) {
+      const open = m.index + m[0].length - 1;
+      const close = closing(text, open);
+      outsideSessionSender =
+        outsideSessionSender.slice(0, open) +
+        ' '.repeat(close - open + 1) +
+        outsideSessionSender.slice(close + 1);
+    }
+    for (const m of outsideSessionSender.matchAll(/\bh2\s*::\s*client\s*::\s*SendRequest\b/g))
+      flag('SC3', m.index, 'OuterRouteProjection must use SessionSender, never raw h2::client::SendRequest');
+  }
+  if (file === 'session/nanocore_session.rs') {
+    for (const m of text.matchAll(/\bspawn_epoch_standing_task\s*\(/g)) {
+      const paren = m.index + m[0].length - 1;
+      const end = closing(text, paren);
+      const raw = source.slice(m.index, end + 1);
+      if (!/"nanocore-h2-driver"/.test(raw)) continue;
+      const body = text.slice(m.index, end + 1);
+      for (const bad of body.matchAll(
+        /\b(?:stderr|eprintln\s*!|spawn_epoch_blocking)\b|\.\s*(?:try_lock|lock|join)\s*\(/g
+      ))
+        flag(
+          'MG4',
+          m.index + bad.index,
+          `nanocore-h2-driver root must stay lock-free and never touch stderr/lock/join (${bad[0]})`
+        );
+    }
+    for (const m of text.matchAll(/\bfn\s+(finish|drop)\s*\([^{};]*\{/g)) {
+      const open = m.index + m[0].length - 1;
+      const body = text.slice(open, closing(text, open) + 1);
+      const tripAt = body.indexOf('self.liveness.trip(');
+      if (tripAt < 0) continue;
+      const beforeTrip = body.slice(0, tripAt);
+      for (const bad of beforeTrip.matchAll(
+        /\b(?:stderr|eprintln\s*!|enqueue_diagnostic_line|spawn_epoch_blocking)\b|\.\s*(?:try_lock|lock|join)\s*\(/g
+      ))
+        flag(
+          'MG4',
+          open + bad.index,
+          `H2DriverLivenessGuard::${m[1]} must trip SessionLiveness before ${bad[0]}`
+        );
+    }
+  }
+  if (file === 'main.rs') {
+    let outsideConnected = text;
+    for (const m of text.matchAll(/\bmod\s+connected_session\s*\{/g)) {
+      const open = m.index + m[0].length - 1;
+      const close = closing(text, open);
+      outsideConnected =
+        outsideConnected.slice(0, open) +
+        ' '.repeat(close - open + 1) +
+        outsideConnected.slice(close + 1);
+    }
+    for (const m of outsideConnected.matchAll(
+      /\bConnectedSession\s*\{|\bControlEvent\s*::\s*SessionConnected\b/g
+    ))
+      flag(
+        'SC3',
+        m.index,
+        'ConnectedSession construction and SessionConnected emission are restricted to admit_connected_session'
+      );
+    for (const m of text.matchAll(/\basync\s+fn\s+run_sessions\b[^{};]*\{/g)) {
+      const open = m.index + m[0].length - 1;
+      const body = text.slice(open, closing(text, open) + 1);
+      for (const bad of body.matchAll(
+        /\b(?:spawn_epoch_blocking|record_readiness_async)\b/g
+      ))
+        flag(
+          'SC3',
+          open + bad.index,
+          `run_sessions must route local writers through PendingSessionLocalWork (${bad[0]})`
+        );
+      const establishAt = body.indexOf('EstablishedOuterSession::establish(');
+      const afterEstablish = establishAt >= 0 ? body.slice(establishAt) : '';
+      const sessionEndAt = afterEstablish.indexOf('match session_result');
+      const establishedWindow =
+        sessionEndAt >= 0 ? afterEstablish.slice(0, sessionEndAt) : '';
+      const firstAwaitEnd = establishedWindow.indexOf('let established =');
+      if (firstAwaitEnd >= 0) {
+        const afterHandshakeAwait = establishedWindow.slice(
+          establishedWindow.indexOf('};', firstAwaitEnd) + 2
+        );
+        for (const bad of afterHandshakeAwait.matchAll(/\bawait_unconnected_io\b/g))
+          flag(
+            'SC3',
+            open + establishAt + establishedWindow.indexOf('};', firstAwaitEnd) + 2 + bad.index,
+            'post-establish waits must use await_established_io selecting on SessionLiveness'
+          );
+      }
+    }
+  } else {
+    reject(
+      'SC3',
+      /\bConnectedSession\s*\{/g,
+      'ConnectedSession construction is restricted to admit_connected_session'
+    );
+  }
   if (file === 'exec_core/attempt_runtime.rs') {
     reject('SC3', /\b(?:abort_on_epoch|is_release)\b/g, 'legacy lane/epoch permission bypass');
     const allowedCatchUnwind = new Set([
@@ -883,6 +1022,73 @@ const samples = [
     'fn check(r: &AttemptRuntime) { r.spawn_sandbox_create(g, l, w); }',
     'fn check(r: &AttemptRuntime) { r.spawn(g, l, w); }',
   ],
+  // R2-4 static rule red/green samples
+  [
+    'MG4',
+    'session/nanocore_session.rs',
+    'fn start() { let _ = spawn_epoch_standing_task("nanocore-h2-driver", async move { let r = c.await; let _ = writeln!(std::io::stderr().lock(), "x"); r }); }',
+    'fn start() { let _ = spawn_epoch_standing_task("nanocore-h2-driver", async move { let r = c.await; guard.finish(&r); r }); }',
+  ],
+  [
+    'MG4',
+    'session/nanocore_session.rs',
+    'impl Guard { fn finish(self) { enqueue_diagnostic_line("x".into()); self.liveness.trip(err); } }',
+    'impl Guard { fn finish(self) { self.liveness.trip(err); enqueue_diagnostic_line("x".into()); } }',
+  ],
+  [
+    'SC3',
+    'main.rs',
+    'fn f() { let c = ConnectedSession { established, sender, authority }; }',
+    'mod connected_session { fn f() { let c = ConnectedSession { established, sender, authority }; } }',
+  ],
+  [
+    'SC3',
+    'main.rs',
+    'fn f() { let ev = ControlEvent::SessionConnected { physical_epoch, connection_generation: 1, receipt_store_id }; }',
+    'mod connected_session { fn f() { let ev = ControlEvent::SessionConnected { physical_epoch, connection_generation: 1, receipt_store_id }; } }',
+  ],
+  [
+    'SC3',
+    'main.rs',
+    'fn f() { if let Ok(_) = established.close_rx_mut().try_recv() {} }',
+    'fn f() { if established.is_closed() {} }',
+  ],
+  [
+    'SC3',
+    'main.rs',
+    'async fn run_sessions() { let _ = AttemptRuntime::spawn_epoch_blocking("commit-readiness", move || {}); }',
+    'mod local_work { fn start() { let _ = AttemptRuntime::spawn_epoch_blocking("commit-readiness", move || {}); } } async fn run_sessions() { pending.run_readiness_commit().await; }',
+  ],
+  [
+    'SC3',
+    'main.rs',
+    'async fn run_sessions() { let session_result = async { let _ = EstablishedOuterSession::establish(io); let established = match s.await_unconnected_io(&mf, &mut rx).await { Ok(v) => v }; let _ = s.await_unconnected_io(&mf, &mut rw).await; }; match session_result { _ => {} } }',
+    'async fn run_sessions() { let session_result = async { let _ = EstablishedOuterSession::establish(io); let established = match s.await_unconnected_io(&mf, &mut rx).await { Ok(v) => v }; let _ = s.await_established_io(&mf, &established, None, &mut rw).await; }; match session_result { _ => {} } }',
+  ],
+  [
+    'MG4',
+    'session/nanocore_session.rs',
+    'fn diag() { let _ = AttemptRuntime::spawn_epoch_blocking("session.reconnect_diag", move || {}); }',
+    'fn diag() { enqueue_diagnostic_line("reconnect".into()); }',
+  ],
+  [
+    'SC3',
+    'workers/image_acquisition.rs',
+    'struct Fetcher { sender: h2::client::SendRequest<Bytes> }',
+    'struct Fetcher { sender: crate::epoch_runtime::SessionSender }',
+  ],
+  [
+    'SC3',
+    'epoch_runtime/route_projection.rs',
+    'pub struct SessionSender { sender: h2::client::SendRequest<Bytes> } struct Target { sender: h2::client::SendRequest<Bytes> }',
+    'pub struct SessionSender { sender: h2::client::SendRequest<Bytes> } struct Target { sender: SessionSender }',
+  ],
+  [
+    'SC3',
+    'workers/file_transfer.rs',
+    'fn bypass(s: h2::client::SendRequest<Bytes>) { let _ = SessionSender::from_session_parts(s, flag); }',
+    'fn ok(s: &SessionSender) { let _ = s.is_closed(); }',
+  ],
 ];
 const sampleApprovals = new Map([
   ['workers/tool.rs', new Set(['launch'])],
@@ -1040,7 +1246,7 @@ function checkSessionLoop(sources, fixtures) {
     // synchronous admission code in AttemptRuntime::spawn remain in scope.
     const transfers = [];
     for (const m of body.matchAll(
-      /\b(?:spawn(?:_blocking|_epoch_blocking|_epoch_standing_task|_sandbox_create)?|dispatch_release_blocking)\s*\(/g
+      /\b(?:spawn(?:_blocking|_epoch_blocking|_epoch_standing_task|_epoch_thread|_sandbox_create)?|dispatch_release_blocking)\s*\(/g
     )) {
       const from = m.index + m[0].length;
       // An enclosing dispatch may already have hidden this nested callback.
@@ -1122,7 +1328,7 @@ function checkSessionLoop(sources, fixtures) {
     // Infer the concrete type from an unambiguous method on the result binding.
     const received = new Map();
     for (const m of body.matchAll(
-      /\blet\s+(?:mut\s+)?(\w+)\s*=\s*(?:match\s+)?\w+\s*\.\s*await_io_result\s*\(/g
+      /\blet\s+(?:mut\s+)?(\w+)\s*=\s*(?:match\s+)?\w+\s*\.\s*await_(?:io_result|unconnected_io|established_io)\s*\(/g
     ))
       received.set(m[1], m.index);
     for (const call of body.matchAll(/(\.\s*)?((?:\w+\s*::\s*)*\w+)\s*(?:\(|!\s*[({[])/g)) {
@@ -1331,7 +1537,7 @@ function inspectTree(sources) {
       }
     }
   }
-  const facadeLimit = 161;
+  const facadeLimit = 162;
   if (facade.size > facadeLimit)
     findings.push({
       rule: 'MG2',
@@ -1388,9 +1594,9 @@ function facadeExample(count) {
 }
 checkTreePair(
   'MG2',
+  facadeExample(163),
   facadeExample(162),
-  facadeExample(161),
-  (r) => r.facade.size === 161 && r.methods.size === 1
+  (r) => r.facade.size === 162 && r.methods.size === 1
 );
 // Exercise the whole call chain. A worker may perform the same operation that
 // its caller cannot perform on the session loop.
@@ -1440,8 +1646,8 @@ for (const operation of [
   'unsafe { libc::kill(pid, signal); }',
 ]) {
   loopPair(
-    `async fn run_sessions() { on_result(); } fn on_result() { ${operation} }`,
-    `async fn run_sessions() { spawn_epoch_blocking("worker", move || { ${operation} }); }`
+    `impl SessionControlLoop { fn dispatch(&self) { on_result(); } } fn on_result() { ${operation} }`,
+    `impl SessionControlLoop { fn dispatch(&self) { spawn_epoch_blocking("worker", move || { ${operation} }); } }`
   );
 }
 loopPair(
@@ -1449,25 +1655,25 @@ loopPair(
   'use std::fs as disk; async fn run_sessions() { let _ = "disk::metadata(path)"; }'
 );
 loopPair(
-  'async fn run_sessions() { spawn_epoch_blocking(read_label(), move || {}); } fn read_label() { log.lock(); }',
-  'async fn run_sessions() { spawn_epoch_blocking("log", move || log.lock()); }'
+  'impl SessionControlLoop { fn dispatch(&self) { spawn_epoch_blocking(read_label(), move || {}); } } fn read_label() { log.lock(); }',
+  'impl SessionControlLoop { fn dispatch(&self) { spawn_epoch_blocking("log", move || log.lock()); } }'
 );
 loopPair(
   'async fn run_sessions() { observe().await; } async fn observe() { shared.lock().await; }',
-  'async fn run_sessions() { await_io_result().await; } async fn observe() { shared.lock().await; }'
+  'async fn run_sessions() { await_unconnected_io().await; } async fn observe() { shared.lock().await; }'
 );
 loopPair(
   'impl SessionControlLoop { fn tick(&self) { self.review(); } fn review(&self) { out.write_all(bytes); } }',
   'impl SessionControlLoop { fn tick(&self) { let mut out = String::new(); write!(out, "status"); } }'
 );
 loopPair(
-  'async fn run_sessions() { logger.lock(); spawn_epoch_blocking("a", move || {}); }',
-  'async fn run_sessions() { spawn_epoch_standing_task("a", async move { spawn_epoch_blocking("b", move || logger.lock()); }); }'
+  'impl SessionControlLoop { fn dispatch(&self) { logger.lock(); spawn_epoch_blocking("a", move || {}); } }',
+  'impl SessionControlLoop { fn dispatch(&self) { spawn_epoch_standing_task("a", async move { spawn_epoch_blocking("b", move || logger.lock()); }); } }'
 );
 
 // The worker creates the session. Its lifetime guard ends on the loop.
 const receiveSession =
-  'let mut next = match driver.await_io_result(rx).await { Ok(v) => v, Err(_) => return }; next.wait_closed().await;';
+  'let mut next = match driver.await_unconnected_io(rx).await { Ok(v) => v, Err(_) => return }; next.wait_closed().await;';
 loopPair(
   `async fn run_sessions() { ${receiveSession} }`,
   `async fn run_sessions() { tokio::spawn(async move { ${receiveSession} }); }`,
@@ -1529,8 +1735,8 @@ for (const variant of [
   );
 }
 loopPair(
-  'fn run_sessions() { drop(AttemptRuntime::spawn_epoch_blocking("end", move || release())); }',
-  'async fn run_sessions() { let _ = AttemptRuntime::spawn_epoch_blocking("end", move || release()).await; }'
+  'impl SessionControlLoop { fn cleanup(&self) { drop(AttemptRuntime::spawn_epoch_blocking("end", move || release())); } }',
+  'impl SessionControlLoop { async fn cleanup(&self) { let _ = AttemptRuntime::spawn_epoch_blocking("end", move || release()).await; } }'
 );
 loopPair(
   'fn run_sessions() { let _ = tokio::spawn(async move { release().await; }); }',

@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
 use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_client::errors::OciDistributionError;
 use oci_client::manifest::{
@@ -2290,7 +2289,7 @@ pub trait BuildInputFetcher: Send + Sync {
 #[derive(Clone)]
 pub struct H2BuildInputFetcher {
     pub authority: String,
-    pub sender: h2::client::SendRequest<Bytes>,
+    pub sender: crate::epoch_runtime::SessionSender,
 }
 
 impl BuildInputFetcher for H2BuildInputFetcher {
@@ -2302,12 +2301,12 @@ impl BuildInputFetcher for H2BuildInputFetcher {
         dockerfile_byte_length: u64,
     ) -> Pin<Box<dyn Future<Output = Result<String, &'static str>> + Send + 'a>> {
         let authority = self.authority.clone();
-        let mut sender = self.sender.clone();
+        let sender = self.sender.clone();
         Box::pin(async move {
             crate::session::EstablishedOuterSession::fetch_object_build_input(
                 ctx,
                 &authority,
-                &mut sender,
+                &sender,
                 object_id,
                 dockerfile_digest,
                 dockerfile_byte_length,
@@ -2335,7 +2334,7 @@ impl ImageWorkerDeps {
         persistent_volumes: PersistentVolumeStore,
         epoch_root: PathBuf,
         run_root: PathBuf,
-        h2_endpoint: Option<(&str, &h2::client::SendRequest<Bytes>)>,
+        h2_endpoint: Option<(&str, &crate::epoch_runtime::SessionSender)>,
     ) -> Self {
         let build_input_fetcher = h2_endpoint.map(|(auth, tx)| {
             Arc::new(H2BuildInputFetcher {

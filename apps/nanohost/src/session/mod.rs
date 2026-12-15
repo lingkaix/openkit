@@ -15,9 +15,9 @@ pub(crate) use nanocore_session::{
 #[cfg(test)]
 pub(crate) use nanocore_session::{
     AsyncRustlsClientStream, CredentialPresentationOutcome, PolledEffectCommand, VerifiedSessionIo,
-    build_verified_tls_client_config, connect_verified_session_transport, exchange_objects,
+    build_verified_tls_client_config, connect_verified_session_transport,
     format_h2_driver_close, format_tls_processing_failure, prepare_verified_session_transport,
 };
 
 #[cfg(test)]
-pub(crate) use fixtures::{fetch_transfer_import_bytes, run_outer_session};
+pub(crate) use fixtures::{exchange_objects, fetch_transfer_import_bytes, run_outer_session};

@@ -131,7 +131,7 @@ impl EpochCoordinator {
                     .unwrap(),
                 image_backend: DockerImageBackend::new(root.join("missing-docker")),
                 persistent_volumes,
-                renewed_writer_proof: None,
+                enable_state: super::EpochEnableState::Done,
                 credential_carrier: None,
                 static_provider_bindings: Vec::new(),
                 physical_epoch: "hepoch_019af584-0000-7abc-8123-456789abcdef".into(),
@@ -543,7 +543,7 @@ impl EpochCoordinator {
             deadline,
         )?;
         if install {
-            self.renewed_writer_proof = Some(proof);
+            self.enable_state = super::EpochEnableState::Pending(proof);
         }
         Ok(())
     }

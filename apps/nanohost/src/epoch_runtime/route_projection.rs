@@ -4,6 +4,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::io::Write;
 use bytes::{Bytes, BytesMut};
@@ -19,6 +20,51 @@ const SANDBOX_INTEGRATION_BINDING_HEADER: &str = "x-openkit-integration-binding"
 const HARNESS_POLL_PATH: &str = "/worker-control/harness/poll";
 const HARNESS_RESULT_PATH: &str = "/worker-control/harness/result";
 
+/// Generation-bound outer H2 request sender gated by the session's monotonic liveness latch
+/// (R2-4 C2). Refuses every new request after the latch trips while allowing already-admitted
+/// streams to finish draining.
+#[derive(Clone)]
+pub struct SessionSender {
+    sender: h2::client::SendRequest<Bytes>,
+    closed: Arc<AtomicBool>,
+}
+
+impl SessionSender {
+    /// Mints one `SessionSender` bound to a session's monotonic liveness latch.
+    /// Called exclusively by `session::nanocore_session` (enforced by static rule).
+    pub fn from_session_parts(
+        sender: h2::client::SendRequest<Bytes>,
+        closed: Arc<AtomicBool>,
+    ) -> Self {
+        Self { sender, closed }
+    }
+
+    /// Returns `true` once the owning session generation's liveness latch has tripped.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Waits for H2 stream capacity ONLY if the owning session generation has not ended.
+    /// Re-checks the latch after `.ready().await` so no new request is admitted after session end.
+    pub async fn ready_for_request(
+        &self,
+    ) -> Result<h2::client::SendRequest<Bytes>, &'static str> {
+        if self.is_closed() {
+            return Err("outer session closed");
+        }
+        let ready = self
+            .sender
+            .clone()
+            .ready()
+            .await
+            .map_err(|_| "outer session connection closed")?;
+        if self.is_closed() {
+            return Err("outer session closed");
+        }
+        Ok(ready)
+    }
+}
+
 /// Cloneable route projection bound to one authoritative outer H2 connection.
 #[derive(Clone)]
 pub struct OuterRouteProjection {
@@ -30,7 +76,7 @@ struct OuterRouteTarget {
     generation: u64,
     authority: String,
     predecessor_fenced: watch::Sender<bool>,
-    sender: h2::client::SendRequest<Bytes>,
+    sender: SessionSender,
     /// Outgoing route permits shared by every nested bridge on this physical session.
     route_permits: [Arc<Semaphore>; 3],
 }
@@ -49,13 +95,8 @@ impl OuterRouteProjection {
     ///
     /// Ignores stale (`generation == 0` or `<= current.generation`) binds without altering or
     /// fencing the active target.
-    pub fn bind(
-        &self,
-        generation: u64,
-        authority: &str,
-        sender: h2::client::SendRequest<Bytes>,
-    ) -> bool {
-        if generation == 0 {
+    pub fn bind(&self, generation: u64, authority: &str, sender: SessionSender) -> bool {
+        if generation == 0 || sender.is_closed() {
             return false;
         }
         let mut bound = false;
@@ -134,6 +175,9 @@ impl OuterRouteProjection {
             .borrow()
             .clone()
             .ok_or("outer route connection unavailable")?;
+        if target.sender.is_closed() {
+            return Err("outer route connection closed");
+        }
         if request.method() != Method::POST {
             send_nested_status(&mut respond, StatusCode::METHOD_NOT_ALLOWED)?;
             return Err("sandbox route method rejected");
@@ -230,7 +274,9 @@ impl OuterRouteProjection {
                         return Err("nested route cancelled");
                     }
                     result = async move {
-                        let mut ready = outer_sender.ready().await
+                        let mut ready = outer_sender
+                            .ready_for_request()
+                            .await
                             .map_err(|_| "outer route connection closed")?;
                         let (outer_response, mut outer_body) = ready
                             .send_request(outer_request, body.is_empty())
@@ -380,4 +426,7 @@ pub fn is_initial_harness_poll(method: &Method, path: &str, headers: &HeaderMap,
             })
         })
 }
+
+#[cfg(test)]
+mod fixtures;
 

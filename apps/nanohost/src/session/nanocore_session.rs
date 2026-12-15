@@ -20,10 +20,10 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use crate::epoch_runtime::MemberFailureSignal;
+use crate::epoch_runtime::{MemberFailureSignal, SessionSender};
 use crate::exec_core::{ExecCtx, ExecDeadline};
 #[cfg(test)]
 use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
@@ -556,6 +556,16 @@ impl VerifiedSessionTransport {
     ) -> CredentialPresentationOutcome {
         select_and_present_credential(paths, context)
     }
+
+    /// Runs read-only credential selection off the session control loop (R2-4 C4).
+    pub fn spawn_select_and_present_credential(
+        paths: SlotPairPaths,
+        context: CredentialSelectionContext,
+    ) -> tokio::sync::oneshot::Receiver<CredentialPresentationOutcome> {
+        crate::exec_core::AttemptRuntime::spawn_epoch_blocking("select-credential", move || {
+            select_and_present_credential(&paths, &context)
+        })
+    }
 }
 
 impl EstablishedOuterSession {
@@ -583,16 +593,16 @@ impl EstablishedOuterSession {
 
     pub async fn exchange_objects(
         authority: &str,
-        sender: &mut h2::client::SendRequest<Bytes>,
+        sender: &SessionSender,
         inventory: &crate::contract::HostObjectInventory,
     ) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
-        exchange_objects(authority, sender, inventory).await
+        exchange_objects_inner(authority, sender, inventory).await
     }
 
     pub async fn fetch_object_build_input(
         ctx: &ExecCtx,
         authority: &str,
-        sender: &mut h2::client::SendRequest<Bytes>,
+        sender: &SessionSender,
         object_id: &str,
         expected_digest: &str,
         expected_byte_length: u64,
@@ -611,7 +621,7 @@ impl EstablishedOuterSession {
     pub async fn fetch_transfer_import_bytes(
         ctx: &ExecCtx,
         authority: &str,
-        sender: &mut h2::client::SendRequest<Bytes>,
+        sender: &SessionSender,
         object_id: &str,
         staging_root: &std::path::Path,
         seal_on_complete: bool,
@@ -630,7 +640,7 @@ impl EstablishedOuterSession {
     pub async fn upload_transfer_export_bytes(
         ctx: &ExecCtx,
         authority: &str,
-        sender: &mut h2::client::SendRequest<Bytes>,
+        sender: &SessionSender,
         object_id: &str,
         max_byte_length: u64,
         result: &RetainedExportResult,
@@ -649,7 +659,7 @@ impl EstablishedOuterSession {
     pub async fn fetch_transfer_collect_checks(
         ctx: &ExecCtx,
         authority: &str,
-        sender: &mut h2::client::SendRequest<Bytes>,
+        sender: &SessionSender,
         object_id: &str,
     ) -> Result<serde_json::Value, &'static str> {
         fetch_transfer_collect_checks_with_ctx(ctx, authority, sender, object_id).await
@@ -658,7 +668,7 @@ impl EstablishedOuterSession {
     pub async fn upload_transfer_collect_candidate(
         ctx: &ExecCtx,
         authority: &str,
-        sender: &mut h2::client::SendRequest<Bytes>,
+        sender: &SessionSender,
         object_id: &str,
         result: &crate::durable_store::WorkspaceCollectDelivery,
     ) -> Result<(), &'static str> {
@@ -1212,17 +1222,10 @@ impl OuterSessionFailure {
         self
     }
 
-    /// Emits one reconnect diagnostic line to `stderr` off the session control loop (U8).
+    /// Emits one reconnect diagnostic line onto the process-owned bounded diagnostic queue without
+    /// blocking or touching `EPOCH_BLOCKING_TX` (R2-4 C3).
     pub fn emit_reconnect_diagnostic_off_loop(&self) {
-        let line = self.to_string();
-        drop(crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
-            "session.reconnect_diag",
-            move || {
-                #[cfg(test)]
-                crate::exec_core::test_points::record_diagnostic_writer_entry();
-                let _ = writeln!(std::io::stderr().lock(), "{line}");
-            },
-        ));
+        enqueue_diagnostic_line(self.to_string());
     }
 }
 
@@ -1336,50 +1339,265 @@ pub fn format_h2_driver_close(result: &Result<(), h2::Error>) -> String {
 }
 
 /// Active authenticated HTTP/2 outer session returned after handshake, admission, and readiness
-/// acknowledgement so the resident control driver can remain independent of I/O waits (U8).
+/// acknowledgement so the resident control driver can remain independent of I/O waits (U8 / R2-4).
 pub struct EstablishedOuterSession {
     pub generation: u64,
-    pub sender: h2::client::SendRequest<Bytes>,
+    sender: h2::client::SendRequest<Bytes>,
     _admission_request: h2::SendStream<Bytes>,
     _admission_response: h2::RecvStream,
     _inspection_lifetime: Option<crate::observe::ConnectionObservation>,
     connection_abort: tokio::task::AbortHandle,
-    close_watch_abort: tokio::task::AbortHandle,
-    close_rx: tokio::sync::oneshot::Receiver<OuterSessionFailure>,
+    liveness: SessionLiveness,
 }
 
-impl Drop for EstablishedOuterSession {
-    /// Aborts the close-watch task on session drop; physical H2 driver lifetime remains bound to
-    /// retained senders or explicit `close(self)` so future cancellation cannot prematurely break
-    /// an already-handed-out route sender.
-    fn drop(&mut self) {
-        self.close_watch_abort.abort();
+/// Process-owned bounded stderr diagnostic queue with one dedicated writer thread (R2-4 C3).
+/// Full-queue writes drop non-blockingly and increment the dropped counter; never uses
+/// `EPOCH_BLOCKING_TX` and never blocks session control or H2 driver teardown.
+struct DiagnosticQueue {
+    tx: std::sync::mpsc::SyncSender<String>,
+    dropped: AtomicUsize,
+    _writer: Option<std::thread::JoinHandle<()>>,
+}
+
+static DIAGNOSTIC_QUEUE: OnceLock<DiagnosticQueue> = OnceLock::new();
+
+fn diagnostic_queue() -> &'static DiagnosticQueue {
+    DIAGNOSTIC_QUEUE.get_or_init(|| {
+        #[cfg(test)]
+        let capacity = crate::exec_core::test_points::diagnostic_queue_capacity();
+        #[cfg(not(test))]
+        let capacity = 64_usize;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(capacity);
+        let writer = crate::exec_core::ExecCtx::spawn_epoch_thread("nanohost-diag-writer", move || {
+            for line in rx {
+                #[cfg(test)]
+                crate::exec_core::test_points::record_diagnostic_writer_entry();
+                let _ = writeln!(std::io::stderr().lock(), "{line}");
+            }
+        })
+        .ok();
+        DiagnosticQueue {
+            tx,
+            dropped: AtomicUsize::new(0),
+            _writer: writer,
+        }
+    })
+}
+
+fn enqueue_diagnostic_line(line: String) {
+    let queue = diagnostic_queue();
+    if queue.tx.try_send(line).is_err() {
+        queue.dropped.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        crate::exec_core::test_points::record_diagnostic_dropped();
     }
 }
 
-impl EstablishedOuterSession {
-    /// Returns a mutable reference to the bounded close-notification channel populated by the
-    /// off-driver close-watch task (U8: driver never polls the H2 connection driver directly).
-    pub fn close_rx_mut(&mut self) -> &mut tokio::sync::oneshot::Receiver<OuterSessionFailure> {
-        &mut self.close_rx
+/// Lock-free monotonic liveness latch shared between one H2 driver, its `EstablishedOuterSession`,
+/// and every `SessionSender` minted for that generation (R2-4 P1 / C1).
+#[derive(Clone)]
+pub struct SessionLiveness {
+    inner: Arc<SessionLivenessInner>,
+}
+
+struct SessionLivenessInner {
+    closed: Arc<AtomicBool>,
+    observation_active: Option<Arc<AtomicBool>>,
+    failure_tx: tokio::sync::watch::Sender<Option<OuterSessionFailure>>,
+}
+
+impl SessionLiveness {
+    fn new(observation_active: Option<Arc<AtomicBool>>) -> Self {
+        let (failure_tx, _) = tokio::sync::watch::channel(None);
+        Self {
+            inner: Arc::new(SessionLivenessInner {
+                closed: Arc::new(AtomicBool::new(false)),
+                observation_active,
+                failure_tx,
+            }),
+        }
     }
 
-    /// Awaits physical HTTP/2 connection closure via the bounded close channel.
-    pub async fn wait_closed(&mut self) -> OuterSessionFailure {
-        match (&mut self.close_rx).await {
-            Ok(failure) => failure,
-            Err(_) => OuterSessionFailure::reconnect(
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn closed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.inner.closed)
+    }
+
+    /// Monotonically trips the latch lock-free: clears observation availability, marks closed,
+    /// and wakes all `wait_closed()` observers (R2-4 P1 / C1).
+    pub fn trip(&self, failure: OuterSessionFailure) {
+        if let Some(active) = &self.inner.observation_active {
+            active.store(false, Ordering::Release);
+        }
+        if !self.inner.closed.swap(true, Ordering::SeqCst) {
+            let _ = self.inner.failure_tx.send(Some(failure));
+        }
+    }
+
+    pub fn closed_failure(&self, generation: u64) -> Option<OuterSessionFailure> {
+        if !self.is_closed() {
+            return None;
+        }
+        Some(
+            self.inner
+                .failure_tx
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| {
+                    OuterSessionFailure::reconnect(
+                        OuterSessionStage::Connect,
+                        OuterSessionOperation::None,
+                        None,
+                        "outer-session physical connection closed",
+                        Some(generation),
+                    )
+                }),
+        )
+    }
+
+    pub async fn wait_closed(&self, generation: u64) -> OuterSessionFailure {
+        let mut rx = self.inner.failure_tx.subscribe();
+        let _ = rx.wait_for(|value| value.is_some()).await;
+        rx.borrow().clone().unwrap_or_else(|| {
+            OuterSessionFailure::reconnect(
                 OuterSessionStage::Connect,
                 OuterSessionOperation::None,
                 None,
                 "outer-session physical connection closed",
-                Some(self.generation),
-            ),
+                Some(generation),
+            )
+        })
+    }
+}
+
+/// Drop-armed H2 driver guard ensuring the latch trips lock-free on the first line after
+/// `connection.await` and on abort/panic, strictly before any diagnostic enqueue (R2-4 P1).
+struct H2DriverLivenessGuard {
+    liveness: SessionLiveness,
+    admitted_generation: Arc<AtomicU64>,
+    reconnect_after: Option<u64>,
+    tripped: bool,
+}
+
+impl H2DriverLivenessGuard {
+    fn new(
+        liveness: SessionLiveness,
+        admitted_generation: Arc<AtomicU64>,
+        reconnect_after: Option<u64>,
+    ) -> Self {
+        Self {
+            liveness,
+            admitted_generation,
+            reconnect_after,
+            tripped: false,
         }
     }
 
-    /// Explicitly stops the HTTP/2 connection driver after dispatch finishes.
+    fn resolved_generation(&self) -> Option<u64> {
+        let generation = self.admitted_generation.load(Ordering::Acquire);
+        (generation != 0).then_some(generation).or(self.reconnect_after)
+    }
+
+    fn finish(mut self, result: &Result<(), h2::Error>) {
+        self.tripped = true;
+        self.liveness.trip(OuterSessionFailure::reconnect(
+            OuterSessionStage::Connect,
+            OuterSessionOperation::None,
+            None,
+            "outer-session physical connection closed",
+            self.resolved_generation(),
+        ));
+        #[cfg(test)]
+        crate::exec_core::test_points::record_h2_driver_exit();
+        #[cfg(test)]
+        crate::exec_core::test_points::record_outer_session_close_sent();
+        enqueue_diagnostic_line(format_h2_driver_close(result));
+    }
+}
+
+impl Drop for H2DriverLivenessGuard {
+    fn drop(&mut self) {
+        if !self.tripped {
+            self.tripped = true;
+            self.liveness.trip(OuterSessionFailure::reconnect(
+                OuterSessionStage::Connect,
+                OuterSessionOperation::None,
+                None,
+                "outer-session physical connection closed",
+                self.resolved_generation(),
+            ));
+            #[cfg(test)]
+            crate::exec_core::test_points::record_h2_driver_exit();
+            #[cfg(test)]
+            crate::exec_core::test_points::record_outer_session_close_sent();
+            enqueue_diagnostic_line(
+                "nanohost physical connection ended: source=driver_task outcome=aborted initiator=local reason=none io=none"
+                    .to_owned(),
+            );
+        }
+    }
+}
+
+impl Drop for EstablishedOuterSession {
+    /// Trips the session liveness latch on drop so no ended generation can admit a new request
+    /// (R2-4 C1/C2), while leaving the physical H2 driver alive so already-admitted streams
+    /// continue draining (`app_replacement_tests.rs`).
+    fn drop(&mut self) {
+        self.liveness.trip(OuterSessionFailure::reconnect(
+            OuterSessionStage::Connect,
+            OuterSessionOperation::None,
+            None,
+            "outer-session ended",
+            Some(self.generation),
+        ));
+    }
+}
+
+impl EstablishedOuterSession {
+    /// Returns `true` once this session generation has ended for any cause.
+    pub fn is_closed(&self) -> bool {
+        self.liveness.is_closed()
+    }
+
+    /// Returns the monotonic liveness latch for this established session.
+    pub fn liveness(&self) -> SessionLiveness {
+        self.liveness.clone()
+    }
+
+    /// Trips the session liveness latch for any non-H2 end cause (HTTP 503, reconnect, failure,
+    /// local close) so no new request is admitted on this generation (R2-4 C1).
+    pub fn trip_closed(&self, failure: OuterSessionFailure) {
+        self.liveness.trip(failure);
+    }
+
+    /// Returns a latch-gated `SessionSender` ONLY while this session is live (R2-4 P3 / C2).
+    pub fn live_session_sender(&self) -> Result<SessionSender, OuterSessionFailure> {
+        if let Some(failure) = self.liveness.closed_failure(self.generation) {
+            return Err(failure);
+        }
+        Ok(SessionSender::from_session_parts(
+            self.sender.clone(),
+            self.liveness.closed_flag(),
+        ))
+    }
+
+    /// Awaits closure on the lock-free monotonic `SessionLiveness` watch (R2-4 P1 / P3).
+    pub async fn wait_closed(&self) -> OuterSessionFailure {
+        self.liveness.wait_closed(self.generation).await
+    }
+
+    /// Explicitly trips the latch and stops the HTTP/2 connection driver.
     pub fn close(self) {
+        self.liveness.trip(OuterSessionFailure::reconnect(
+            OuterSessionStage::Connect,
+            OuterSessionOperation::None,
+            None,
+            "outer-session closed locally",
+            Some(self.generation),
+        ));
         self.connection_abort.abort();
     }
 }
@@ -1409,9 +1627,9 @@ where
     let _inspection_lifetime = inspection
         .as_ref()
         .map(|state| crate::observe::ConnectionObservation::new(Arc::clone(state)));
-    let clear_lost_inspection = _inspection_lifetime
+    let observation_active = _inspection_lifetime
         .as_ref()
-        .map(crate::observe::ConnectionObservation::clear_handle);
+        .map(crate::observe::ConnectionObservation::active_flag);
     if !crate::contract::Contract::is_physical_epoch(physical_epoch) || !crate::contract::Contract::hex_id(receipt_store_id) {
         return Err(OuterSessionFailure::terminal(
             OuterSessionStage::Readiness,
@@ -1918,22 +2136,17 @@ where
             _inspection_lifetime,
         ))
     };
+    let liveness = SessionLiveness::new(observation_active);
+    let driver_guard = H2DriverLivenessGuard::new(
+        liveness.clone(),
+        Arc::clone(&admitted_generation),
+        reconnect_after,
+    );
     let mut connection = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
         "nanocore-h2-driver",
         async move {
             let result = connection.await;
-            #[cfg(test)]
-            crate::exec_core::test_points::record_h2_driver_exit();
-            #[cfg(test)]
-            crate::exec_core::test_points::record_diagnostic_writer_entry();
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "{}",
-                format_h2_driver_close(&result)
-            );
-            if let Some(clear) = clear_lost_inspection {
-                clear();
-            }
+            driver_guard.finish(&result);
             result
         },
     );
@@ -1957,14 +2170,17 @@ where
         result = &mut exchange => match result {
             Ok(established) => established,
             Err(err) => {
+                liveness.trip(err.clone());
                 connection.abort();
                 return Err(err);
             }
         },
         () = startup_timeout => {
-            connection.abort();
             let generation = admitted_generation.load(Ordering::Acquire);
-            return Err(startup_failure().with_reconnect_after((generation != 0).then_some(generation).or(reconnect_after)));
+            let err = startup_failure().with_reconnect_after((generation != 0).then_some(generation).or(reconnect_after));
+            liveness.trip(err.clone());
+            connection.abort();
+            return Err(err);
         },
         result = &mut connection => {
             if let Err(error) = result {
@@ -1975,49 +2191,23 @@ where
                 } else {
                     "unknown"
                 };
-                #[cfg(test)]
-                crate::exec_core::test_points::record_diagnostic_writer_entry();
-                let _ = writeln!(std::io::stderr().lock(), "nanohost physical connection ended: source=driver_task outcome={outcome} initiator=local reason=none io=none");
+                enqueue_diagnostic_line(format!(
+                    "nanohost physical connection ended: source=driver_task outcome={outcome} initiator=local reason=none io=none"
+                ));
             }
             let generation = admitted_generation.load(Ordering::Acquire);
-            return Err(OuterSessionFailure::reconnect(
+            let err = OuterSessionFailure::reconnect(
                 OuterSessionStage::Connect,
                 OuterSessionOperation::None,
                 None,
                 "outer-session physical connection closed",
                 (generation != 0).then_some(generation).or(reconnect_after),
-            ));
+            );
+            liveness.trip(err.clone());
+            return Err(err);
         }
     };
     let connection_abort = connection.abort_handle();
-    let (close_tx, close_rx) = tokio::sync::oneshot::channel();
-    let close_watch_abort = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.close_watch", async move {
-        if let Err(error) = connection.await {
-            let outcome = if error.is_cancelled() {
-                "cancelled"
-            } else if error.is_panic() {
-                "panicked"
-            } else {
-                "unknown"
-            };
-            #[cfg(test)]
-            crate::exec_core::test_points::record_diagnostic_writer_entry();
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "nanohost physical connection ended: source=driver_task outcome={outcome} initiator=local reason=none io=none"
-            );
-        }
-        #[cfg(test)]
-        crate::exec_core::test_points::record_outer_session_close_sent();
-        let _ = close_tx.send(OuterSessionFailure::reconnect(
-            OuterSessionStage::Connect,
-            OuterSessionOperation::None,
-            None,
-            "outer-session physical connection closed",
-            Some(generation),
-        ));
-    })
-    .abort_handle();
     Ok(EstablishedOuterSession {
         generation,
         sender,
@@ -2025,8 +2215,7 @@ where
         _admission_response: admission_response,
         _inspection_lifetime: inspection_lifetime,
         connection_abort,
-        close_watch_abort,
-        close_rx,
+        liveness,
     })
 }
 
@@ -2062,7 +2251,7 @@ where
     D: FnOnce(u64, h2::client::SendRequest<Bytes>) -> F,
     F: Future<Output = Result<(), OuterSessionFailure>>,
 {
-    let mut established =
+    let established =
         establish_outer_session(io, authority, context, presentation, reconnect_after, readiness)
             .await?;
     let generation = established.generation;
@@ -2315,32 +2504,12 @@ async fn poll_effect_command_once(
     }))
 }
 
-/// Exchanges one complete bounded `HostObjectInventory` snapshot under `ExecCtx` (D5).
-pub async fn exchange_objects_with_ctx(
-    ctx: &ExecCtx,
-    authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
-    inventory: &crate::contract::HostObjectInventory,
-) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
-    ctx.run_cancellable(exchange_objects(authority, sender, inventory))
-        .await
-        .map_err(|_| {
-            OuterSessionFailure::reconnect(
-                OuterSessionStage::Poll,
-                OuterSessionOperation::None,
-                None,
-                "object exchange aborted by execution context",
-                None,
-            )
-        })?
-}
-
 /// Exchanges one complete bounded `HostObjectInventory` snapshot for the full `HostDesiredSet`.
 ///
 /// This route is the sole H1 60 s lease renewal on transport revision 5.
-pub async fn exchange_objects(
+async fn exchange_objects_inner(
     authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
+    sender: &SessionSender,
     inventory: &crate::contract::HostObjectInventory,
 ) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
     let body_value = serde_json::to_value(inventory).map_err(|_| {
@@ -2376,7 +2545,7 @@ pub async fn exchange_objects(
                 "object exchange request invalid",
             )
         })?;
-    let mut ready = sender.clone().ready().await.map_err(|_| {
+    let mut ready = sender.ready_for_request().await.map_err(|_| {
         OuterSessionFailure::reconnect(
             OuterSessionStage::Poll,
             OuterSessionOperation::None,
@@ -2489,11 +2658,11 @@ pub async fn exchange_objects(
     Ok((desired, canonical_bytes))
 }
 
-/// Fetches and completely verifies one active `image.build` object's Dockerfile bytes under `ExecCtx` (D5).
+/// Fetches and completely verifies one active `image.build` object's Dockerfile bytes under `ExecCtx` (D5 / R2-4 C2).
 pub async fn fetch_object_build_input_with_ctx(
     ctx: &ExecCtx,
     authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
+    sender: &SessionSender,
     object_id: &str,
     expected_digest: &str,
     expected_byte_length: u64,
@@ -2513,7 +2682,7 @@ pub async fn fetch_object_build_input_with_ctx(
 /// object-addressed byte route `POST /api/nanohost/transport/objects/bytes/build-input`.
 async fn fetch_object_build_input(
     authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
+    sender: &SessionSender,
     object_id: &str,
     expected_digest: &str,
     expected_byte_length: u64,
@@ -2536,8 +2705,7 @@ async fn fetch_object_build_input(
     #[cfg(test)]
     crate::exec_core::test_points::hit_build_input_before_send_async().await;
     let mut ready = sender
-        .clone()
-        .ready()
+        .ready_for_request()
         .await
         .map_err(|_| "image.build input connection closed")?;
     let (response, mut request_body) = ready
@@ -2606,11 +2774,11 @@ async fn fetch_object_build_input(
     String::from_utf8(bytes.to_vec()).map_err(|_| "image.build input UTF-8 invalid")
 }
 
-/// Fetches and completely verifies one active `transfer.import` payload under `ExecCtx` (D5).
+/// Fetches and completely verifies one active `transfer.import` payload under `ExecCtx` (D5 / R2-4 C2).
 pub async fn fetch_transfer_import_bytes_with_ctx(
     ctx: &ExecCtx,
     authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
+    sender: &SessionSender,
     object_id: &str,
     staging_root: &std::path::Path,
     seal_on_complete: bool,
@@ -2632,7 +2800,7 @@ pub async fn fetch_transfer_import_bytes_with_ctx(
 #[cfg(test)]
 async fn fetch_transfer_import_bytes(
     authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
+    sender: &SessionSender,
     object_id: &str,
     staging_root: &std::path::Path,
     seal_on_complete: bool,
@@ -2651,7 +2819,7 @@ async fn fetch_transfer_import_bytes(
 async fn fetch_transfer_import_bytes_inner(
     ctx: Option<&ExecCtx>,
     authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
+    sender: &SessionSender,
     object_id: &str,
     staging_root: &std::path::Path,
     seal_on_complete: bool,
@@ -2673,8 +2841,7 @@ async fn fetch_transfer_import_bytes_inner(
         .body(())
         .map_err(|_| "transfer.import request invalid")?;
     let mut ready = sender
-        .clone()
-        .ready()
+        .ready_for_request()
         .await
         .map_err(|_| "transfer.import connection closed")?;
     let (response, mut request_body) = ready
@@ -2952,11 +3119,11 @@ async fn fetch_transfer_import_bytes_inner(
     ))
 }
 
-/// Streams one exported file payload under `ExecCtx` (D5).
+/// Streams one exported file payload under `ExecCtx` (D5 / R2-4 C2).
 pub async fn upload_transfer_export_bytes_with_ctx(
     ctx: &ExecCtx,
     authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
+    sender: &SessionSender,
     object_id: &str,
     max_byte_length: u64,
     result: &RetainedExportResult,
@@ -2975,7 +3142,7 @@ pub async fn upload_transfer_export_bytes_with_ctx(
 /// Streams one exported file payload under `POST /api/nanohost/transport/objects/bytes/export`.
 async fn upload_transfer_export_bytes(
     authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
+    sender: &SessionSender,
     object_id: &str,
     max_byte_length: u64,
     result: &RetainedExportResult,
@@ -3006,8 +3173,7 @@ async fn upload_transfer_export_bytes(
         .body(())
         .map_err(|_| "transfer.export request invalid")?;
     let mut ready = sender
-        .clone()
-        .ready()
+        .ready_for_request()
         .await
         .map_err(|_| "transfer.export connection closed")?;
     let (response, mut request_body) = ready
@@ -3056,11 +3222,11 @@ async fn upload_transfer_export_bytes(
     Ok(())
 }
 
-/// Fetches ephemeral runtime-env check values under `ExecCtx` (D5).
+/// Fetches ephemeral runtime-env check values under `ExecCtx` (D5 / R2-4 C2).
 pub async fn fetch_transfer_collect_checks_with_ctx(
     ctx: &ExecCtx,
     authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
+    sender: &SessionSender,
     object_id: &str,
 ) -> Result<serde_json::Value, &'static str> {
     ctx.run_cancellable(fetch_transfer_collect_checks(authority, sender, object_id))
@@ -3071,7 +3237,7 @@ pub async fn fetch_transfer_collect_checks_with_ctx(
 /// Fetches ephemeral runtime-env check values under `POST /api/nanohost/transport/objects/bytes/collect-checks` (R6).
 async fn fetch_transfer_collect_checks(
     authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
+    sender: &SessionSender,
     object_id: &str,
 ) -> Result<serde_json::Value, &'static str> {
     const OBJECT_ID_HEADER: &str = "x-openkit-object-id";
@@ -3086,8 +3252,7 @@ async fn fetch_transfer_collect_checks(
         .body(())
         .map_err(|_| "transfer.collect checks request invalid")?;
     let mut ready = sender
-        .clone()
-        .ready()
+        .ready_for_request()
         .await
         .map_err(|_| "transfer.collect checks connection closed")?;
     let (response, mut request_body) = ready
@@ -3121,11 +3286,11 @@ async fn fetch_transfer_collect_checks(
     serde_json::from_slice(&bytes).map_err(|_| "transfer.collect checks JSON invalid")
 }
 
-/// Streams a workspace collection candidate archive bounded solely by `ExecCtx` (D5; no client-local 120s timer).
+/// Streams a workspace collection candidate archive bounded solely by `ExecCtx` (D5 / R2-4 C2).
 pub async fn upload_transfer_collect_candidate_with_ctx(
     ctx: &ExecCtx,
     authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
+    sender: &SessionSender,
     object_id: &str,
     result: &crate::durable_store::WorkspaceCollectDelivery,
 ) -> Result<(), &'static str> {
@@ -3143,7 +3308,7 @@ pub async fn upload_transfer_collect_candidate_with_ctx(
 #[cfg(test)]
 async fn upload_transfer_collect_candidate(
     authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
+    sender: &SessionSender,
     object_id: &str,
     result: &crate::durable_store::WorkspaceCollectDelivery,
 ) -> Result<(), &'static str> {
@@ -3158,7 +3323,7 @@ async fn upload_transfer_collect_candidate(
 async fn upload_transfer_collect_candidate_inner(
     deadline: &ExecDeadline,
     authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
+    sender: &SessionSender,
     object_id: &str,
     result: &crate::durable_store::WorkspaceCollectDelivery,
 ) -> Result<(), &'static str> {
@@ -3185,8 +3350,7 @@ async fn upload_transfer_collect_candidate_inner(
             .body(())
             .map_err(|_| "transfer.collect candidate request invalid")?;
         let mut ready = sender
-            .clone()
-            .ready()
+            .ready_for_request()
             .await
             .map_err(|_| "transfer.collect candidate connection closed")?;
         let (response, mut request_body) = ready
@@ -4311,7 +4475,7 @@ mod tests {
             crossing.extend_from_slice(&material[..3]);
             let tail = material[3..].to_vec();
             let (client_io, server_io) = tokio::io::duplex(65536);
-            let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+            let (sender, connection) = h2::client::handshake(client_io).await.unwrap();
             let driver = tokio::spawn(async move {
                 let _ = connection.await;
             });
@@ -4350,7 +4514,7 @@ mod tests {
             });
             let parsed = fetch_transfer_import_bytes(
                 "http://core:80",
-                &mut sender,
+                &SessionSender::for_test(sender.clone()),
                 &"a".repeat(64),
                 std::env::temp_dir().as_path(),
                 true,
@@ -4517,7 +4681,7 @@ mod tests {
         let bytes = b"exported report bytes";
         let (retained, root) = staged_export(bytes);
         let (client_io, server_io) = tokio::io::duplex(65536);
-        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+        let (sender, connection) = h2::client::handshake(client_io).await.unwrap();
         let driver = tokio::spawn(connection);
         let server = tokio::spawn(async move {
             let mut connection = h2::server::handshake(server_io).await.unwrap();
@@ -4557,7 +4721,7 @@ mod tests {
             std::time::Duration::from_secs(10),
             upload_transfer_export_bytes(
                 "http://nanocore.test",
-                &mut sender,
+                &SessionSender::for_test(sender.clone()),
                 retained.request_id(),
                 1024,
                 &retained,
@@ -4791,7 +4955,7 @@ mod tests {
             cases.into_iter().enumerate()
         {
             let (client_io, server_io) = tokio::io::duplex(65536);
-            let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+            let (sender, connection) = h2::client::handshake(client_io).await.unwrap();
             let driver = tokio::spawn(async move {
                 let _ = connection.await;
             });
@@ -4859,7 +5023,7 @@ mod tests {
             });
             let result = fetch_transfer_import_bytes(
                 "http://core:80",
-                &mut sender,
+                &SessionSender::for_test(sender.clone()),
                 &"a".repeat(64),
                 std::env::temp_dir().as_path(),
                 true,
@@ -5144,7 +5308,7 @@ mod tests {
                 .await
                 .expect("outer client");
             let outer_driver = tokio::spawn(outer_connection);
-            projection.bind(1, "http://core.test", outer_sender);
+            projection.bind(1, "http://core.test", SessionSender::for_test(outer_sender));
             let (nested_client_io, nested_server_io) = tokio::io::duplex(1024 * 1024);
             let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
             let nested_server = tokio::spawn(async move {
@@ -5239,7 +5403,7 @@ mod tests {
             });
             let (outer_sender, outer_connection) = h2::client::handshake(outer_client_io).await.unwrap();
             let outer_driver = tokio::spawn(outer_connection);
-            projection.bind(1, "http://core.test", outer_sender);
+            projection.bind(1, "http://core.test", SessionSender::for_test(outer_sender));
             let mut clients = Vec::new();
             let mut tasks = Vec::new();
             let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -5345,7 +5509,7 @@ mod tests {
             let (outer_sender, outer_connection) = h2::client::handshake(outer_client_io)
                 .await.unwrap();
             let outer_driver = tokio::spawn(outer_connection);
-            projection.bind(1, "http://core.test", outer_sender);
+            projection.bind(1, "http://core.test", SessionSender::for_test(outer_sender));
             let (client_io, server_io) = tokio::io::duplex(64 * 1024);
             let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
             let nested_server = tokio::spawn(async move {
@@ -5448,7 +5612,11 @@ mod tests {
             .await
             .expect("outer client handshake");
         tokio::spawn(outer_connection);
-        projection.bind(1, "http://predecessor.test", outer_sender.clone());
+        projection.bind(
+            1,
+            "http://predecessor.test",
+            SessionSender::for_test(outer_sender.clone()),
+        );
 
         let (nested_client_io, nested_server_io) = tokio::io::duplex(4096);
         let projection_for_route = projection.clone();
@@ -5492,7 +5660,11 @@ mod tests {
             .expect("nested body send");
         outer_seen_rx.await.expect("outer route acceptance");
 
-        projection.bind(2, "http://successor.test", outer_sender);
+        projection.bind(
+            2,
+            "http://successor.test",
+            SessionSender::for_test(outer_sender),
+        );
 
         let route_result =
             tokio::time::timeout(std::time::Duration::from_millis(100), nested_server)
@@ -5511,7 +5683,7 @@ mod tests {
     #[tokio::test]
     async fn wp5_r8_fetches_and_verifies_exact_image_build_input_before_dispatch() {
         let (client_io, server_io) = tokio::io::duplex(5 * 1024 * 1024);
-        let (mut sender, connection) = h2::client::handshake(client_io)
+        let (sender, connection) = h2::client::handshake(client_io)
             .await
             .expect("client handshake");
         let client_driver = tokio::spawn(connection);
@@ -5605,7 +5777,7 @@ mod tests {
         });
         let verified = fetch_object_build_input(
             "http://sandbox-integration:80",
-            &mut sender,
+            &SessionSender::for_test(sender.clone()),
             &request_id,
             &dockerfile_digest,
             dockerfile_bytes.len() as u64,
@@ -5631,7 +5803,7 @@ mod tests {
     async fn wp5_r8_rejects_missing_duplicate_or_invalid_image_build_input_headers() {
         for case in ["missing", "duplicate", "invalid", "truncated"] {
             let (client_io, server_io) = tokio::io::duplex(4096);
-            let (mut sender, connection) = h2::client::handshake(client_io)
+            let (sender, connection) = h2::client::handshake(client_io)
                 .await
                 .expect("client handshake");
             let client_driver = tokio::spawn(connection);
@@ -5694,7 +5866,7 @@ mod tests {
             assert!(
                 fetch_object_build_input(
                     "http://sandbox-integration:80",
-                    &mut sender,
+                    &SessionSender::for_test(sender.clone()),
                     &request_id,
                     &dockerfile_digest,
                     dockerfile.len() as u64,
@@ -5712,7 +5884,7 @@ mod tests {
     /// R8: a byte response is usable only for the exact requested object.
     async fn check_import_reply(case: &'static str) -> Result<RawImportEntry, &'static str> {
         let (client_io, server_io) = tokio::io::duplex(4096);
-        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+        let (sender, connection) = h2::client::handshake(client_io).await.unwrap();
         let driver = tokio::spawn(connection);
         let server = tokio::spawn(async move {
             let mut connection = h2::server::handshake(server_io).await.unwrap();
@@ -5784,7 +5956,7 @@ mod tests {
         });
         let result = fetch_transfer_import_bytes(
             "http://core:80",
-            &mut sender,
+            &SessionSender::for_test(sender.clone()),
             &"a".repeat(64),
             std::env::temp_dir().as_path(),
             true,
@@ -5955,12 +6127,17 @@ mod tests {
                 None,
                 || Ok(None),
             ),
-            |admitted, mut sender| async move {
+            |admitted, sender| async move {
                 assert_eq!(admitted, generation);
                 for seq in 1..=count {
                     let snapshot = inventory(admitted, seq as u64, objects.clone());
                     let (desired, canonical) =
-                        exchange_objects("http://nanocore.test", &mut sender, &snapshot).await?;
+                        exchange_objects_inner(
+                            "http://nanocore.test",
+                            &SessionSender::for_test(sender.clone()),
+                            &snapshot,
+                        )
+                        .await?;
                     assert_eq!(desired.session.connection_generation, generation);
                     assert_eq!(desired.session.physical_epoch, TEST_PHYSICAL_EPOCH);
                     assert_eq!(desired.revision, 1);
@@ -7020,13 +7197,13 @@ mod tests {
         frame: u32,
         bytes: Vec<u8>,
     ) -> (Result<(), &'static str>, CollectObserved) {
-        let (mut sender, driver, server) = collect_transport(script, window, frame).await;
+        let (sender, driver, server) = collect_transport(script, window, frame).await;
         let delivery = candidate_delivery(bytes);
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(8),
             upload_transfer_collect_candidate(
                 "http://nanocore.test",
-                &mut sender,
+                &SessionSender::for_test(sender.clone()),
                 &collect_request_id(),
                 &delivery,
             ),
@@ -7633,7 +7810,7 @@ mod tests {
             let _held = (request, response);
             while connection.accept().await.is_some() {}
         });
-        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+        let (sender, connection) = h2::client::handshake(client_io).await.unwrap();
         let driver = tokio::spawn(async move {
             let _ = connection.await;
         });
@@ -7641,7 +7818,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let result = upload_transfer_collect_candidate(
             "http://nanocore.test",
-            &mut sender,
+            &SessionSender::for_test(sender.clone()),
             &collect_request_id(),
             &delivery,
         )
@@ -7693,11 +7870,11 @@ mod tests {
                 .unwrap();
             assert!(connection.accept().await.transpose().unwrap().is_none());
         });
-        let (mut sender, client) = h2::client::handshake(client_io).await.unwrap();
+        let (sender, client) = h2::client::handshake(client_io).await.unwrap();
         let driver = tokio::spawn(client);
         let checks = fetch_transfer_collect_checks(
             "http://nanocore.test",
-            &mut sender,
+            &SessionSender::for_test(sender.clone()),
             &collect_request_id(),
         )
         .await;
@@ -7755,7 +7932,7 @@ mod tests {
             let _held = (request, response);
             while connection.accept().await.is_some() {}
         });
-        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+        let (sender, connection) = h2::client::handshake(client_io).await.unwrap();
         let driver = tokio::spawn(async move {
             let _ = connection.await;
         });
@@ -7775,7 +7952,7 @@ mod tests {
         let result = upload_transfer_collect_candidate_with_ctx(
             &ctx,
             "http://nanocore.test",
-            &mut sender,
+            &SessionSender::for_test(sender.clone()),
             &collect_request_id(),
             &delivery,
         )
@@ -7800,7 +7977,7 @@ mod tests {
             let _held = (request, response);
             while connection.accept().await.is_some() {}
         });
-        let (mut sender2, connection2) = h2::client::handshake(client_io2).await.unwrap();
+        let (sender2, connection2) = h2::client::handshake(client_io2).await.unwrap();
         let driver2 = tokio::spawn(async move {
             let _ = connection2.await;
         });
@@ -7823,7 +8000,7 @@ mod tests {
         let res2 = upload_transfer_collect_candidate_with_ctx(
             &ctx2,
             "http://nanocore.test",
-            &mut sender2,
+            &SessionSender::for_test(sender2.clone()),
             &collect_request_id(),
             &delivery,
         )

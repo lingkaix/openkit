@@ -16,9 +16,8 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
-#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
@@ -647,6 +646,15 @@ fn harness_bridge_is_live(
         && bootstrap_monitor.is_some_and(WorkerBootstrapMonitor::is_live)
 }
 
+/// Closed Epoch readiness-enable state machine owned by `EpochCoordinator` (R2-4 C6).
+/// Replaces the previous `Option<WriterAbsenceProof>` take/restore slot so a lost or panicked
+/// in-flight commit is never read as `Done` and instead faults the Epoch through the fence path.
+enum EpochEnableState {
+    Pending(WriterAbsenceProof<'static>),
+    InFlight,
+    Done,
+}
+
 /// Owns all child processes in one fresh Runtime Epoch.
 #[allow(dead_code)]
 pub struct EpochCoordinator {
@@ -657,7 +665,7 @@ pub struct EpochCoordinator {
     image_store: ImageStore,
     image_backend: DockerImageBackend,
     persistent_volumes: PersistentVolumeStore,
-    renewed_writer_proof: Option<WriterAbsenceProof<'static>>,
+    enable_state: EpochEnableState,
     #[cfg(test)]
     credential_carrier: Option<super::credential_carrier::CredentialCarrier>,
     #[cfg(test)]
@@ -1345,7 +1353,7 @@ impl EpochCoordinator {
             image_store,
             image_backend,
             persistent_volumes,
-            renewed_writer_proof: Some(renewed_writer_proof),
+            enable_state: EpochEnableState::Pending(renewed_writer_proof),
             #[cfg(test)]
             credential_carrier: None,
             #[cfg(test)]
@@ -1557,28 +1565,57 @@ impl EpochCoordinator {
     }
 
     /// Runs off-loop readiness checks against `SharedReceiptStore` (O1, D6).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn execute_readiness_check_shared(
         input: ReadinessCheckInput,
         receipts: crate::exec_core::SharedReceiptStore,
     ) -> Result<ReadinessCheckOutput, (&'static str, Vec<(String, String)>)> {
+        Self::execute_readiness_check_cancellable(input, receipts, Arc::new(AtomicBool::new(false)))
+            .await
+    }
+
+    /// Runs off-loop readiness checks against `SharedReceiptStore` with inter-stage cancellation
+    /// (R2-4 C4: read-only probes stop at stage boundaries when the session attempt ends).
+    pub async fn execute_readiness_check_cancellable(
+        input: ReadinessCheckInput,
+        receipts: crate::exec_core::SharedReceiptStore,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<ReadinessCheckOutput, (&'static str, Vec<(String, String)>)> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(("Sandbox readiness check cancelled", Vec::new()));
+        }
         // Run async Docker census before blocking-pool checks so reconnect census never waits
         // behind a saturated blocking worker queued on receipt I/O (R5).
         let containers = super::source_projection::observe_readiness_containers(&input.docker_socket)
             .await
             .map_err(|reason| (reason, Vec::new()))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(("Sandbox readiness check cancelled", Vec::new()));
+        }
         let receipts_id = receipts.clone();
+        let cancel_id = Arc::clone(&cancel);
         crate::exec_core::AttemptRuntime::spawn_epoch_blocking("readiness-receipt-identity", move || {
+            if cancel_id.load(Ordering::Acquire) {
+                return Err(std::io::Error::other("readiness cancelled"));
+            }
             receipts_id.check_identity()
         })
         .await
         .map_err(|_| ("Sandbox readiness receipt store unavailable", Vec::new()))?
         .map_err(|_| ("Sandbox readiness receipt store unavailable", Vec::new()))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(("Sandbox readiness check cancelled", Vec::new()));
+        }
         let slot_count = input.slot_count;
         let known = input.known;
         let vault = input.vault;
         let projection = input.projection;
         let persistent_volumes = input.persistent_volumes;
+        let cancel_probe = Arc::clone(&cancel);
         let computed = crate::exec_core::AttemptRuntime::spawn_epoch_blocking("readiness-probe", move || {
+            if cancel_probe.load(Ordering::Acquire) {
+                return Err(("Sandbox readiness check cancelled", Vec::new()));
+            }
             let (root, mounted) = projection
                 .readiness_mounts()
                 .map_err(|reason| (reason, Vec::new()))?;
@@ -1724,11 +1761,18 @@ impl EpochCoordinator {
         .await
         .map_err(|_| ("Sandbox readiness mount owner unavailable", Vec::new()))??;
         let (live_mounts, candidates, has_containers_or_mounts) = computed;
+        if cancel.load(Ordering::Acquire) {
+            return Err(("Sandbox readiness check cancelled", Vec::new()));
+        }
         let confirmed_ids: Vec<String> = if candidates.is_empty() {
             Vec::new()
         } else {
             let receipts_confirm = receipts.clone();
+            let cancel_confirm = Arc::clone(&cancel);
             crate::exec_core::AttemptRuntime::spawn_epoch_blocking("readiness-confirm-creates", move || {
+                if cancel_confirm.load(Ordering::Acquire) {
+                    return Err("readiness cancelled".to_owned());
+                }
                 receipts_confirm.confirm_live_creates(&candidates)
             })
             .await
@@ -1815,20 +1859,25 @@ impl EpochCoordinator {
     /// Settles predecessor writers once, after the successor completes readiness.
     #[cfg(test)]
     fn release_renewed_writers_inner(&mut self) -> Result<(), &'static str> {
-        if let Some(proof) = &self.renewed_writer_proof {
-            if self.monitor.member_failure_signal.is_failed() {
-                return Err("epoch writer renewal readiness unproved");
+        match &self.enable_state {
+            EpochEnableState::Pending(proof) => {
+                if self.monitor.member_failure_signal.is_failed() {
+                    return Err("epoch writer renewal readiness unproved");
+                }
+                self.persistent_volumes.release_writer(proof)?;
+                self.enable_state = EpochEnableState::Done;
+                Ok(())
             }
-            self.persistent_volumes.release_writer(proof)?;
-            self.renewed_writer_proof = None;
+            EpochEnableState::Done => Ok(()),
+            EpochEnableState::InFlight => Err("epoch writer renewal readiness in flight"),
         }
-        Ok(())
     }
 
-    /// Takes narrow off-loop ports for readiness commit (H10 / U8) without sharing or locking
-    /// `EpochCoordinator` with any worker task. Performs only lock-free atomic/non-blocking checks
-    /// on the loop; watched-task lock inspection runs off-loop via the returned `HarnessLivenessProbe`.
-    pub fn take_readiness_commit_ports(
+    /// Transitions `EpochEnableState` for one off-loop readiness commit (`Pending(proof) -> InFlight`
+    /// or `Done -> Done`), returning narrow ports without sharing or locking `EpochCoordinator`
+    /// (R2-4 C6 / H10 / U8). Never treats `InFlight` as `Done`; faults the Epoch if invoked while
+    /// a previous enable is still `InFlight`.
+    pub fn begin_readiness_enable(
         &mut self,
     ) -> Result<
         (
@@ -1851,20 +1900,55 @@ impl EpochCoordinator {
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
+        let proof = match std::mem::replace(&mut self.enable_state, EpochEnableState::InFlight) {
+            EpochEnableState::Pending(proof) => Some(proof),
+            EpochEnableState::Done => {
+                self.enable_state = EpochEnableState::Done;
+                None
+            }
+            EpochEnableState::InFlight => {
+                let fault = self.fault_lost_readiness_enable();
+                return Err(Some(fault));
+            }
+        };
         let liveness_probe = HarnessLivenessProbe {
             harness_tasks: Arc::clone(&self.monitor.harness_tasks),
             fence_tx: self.monitor.fence.clone(),
         };
-        Ok((
-            self.renewed_writer_proof.take(),
-            self.persistent_volumes.clone(),
-            liveness_probe,
-        ))
+        Ok((proof, self.persistent_volumes.clone(), liveness_probe))
     }
 
-    /// Restores an unconsumed renewed writer proof if readiness commit did not complete.
-    pub fn restore_renewed_writer_proof(&mut self, proof: WriterAbsenceProof<'static>) {
-        self.renewed_writer_proof = Some(proof);
+    /// Marks `EpochEnableState` as `Done` ONLY from a verified successful readiness commit (R2-4 C6).
+    pub fn finish_readiness_enable_succeeded(&mut self) {
+        self.enable_state = EpochEnableState::Done;
+    }
+
+    /// Returns an unconsumed proof to `Pending(proof)` after a normal commit error so a successor
+    /// session can safely retry (R2-4 C6: no attach was possible before `Done`).
+    pub fn finish_readiness_enable_failed_with_proof(&mut self, proof: WriterAbsenceProof<'static>) {
+        if matches!(self.enable_state, EpochEnableState::InFlight) {
+            self.enable_state = EpochEnableState::Pending(proof);
+        }
+    }
+
+    /// Returns `true` while a proof-bearing readiness enable is `InFlight` (R2-4 C6).
+    pub fn is_readiness_enable_in_flight(&self) -> bool {
+        matches!(self.enable_state, EpochEnableState::InFlight)
+    }
+
+    /// Faults the Epoch through the existing fence path when an `InFlight` readiness commit panics,
+    /// loses its result, or returns without its proof (R2-4 C6). Never transitions to `Done`.
+    pub fn fault_lost_readiness_enable(&mut self) -> EpochFault {
+        let fault = EpochFault::MemberExited(Some(MemberFailure::new(
+            MemberFailureSubject::Unknown,
+            MemberObservation::ProofUnavailable(MemberProofKind::MonitorDisconnected),
+        )));
+        self.monitor
+            .member_failure_signal
+            .epoch_cancel_token()
+            .invalidate("epoch readiness enable lost");
+        let _ = self.monitor.fence.send(Some(fault.clone()));
+        fault
     }
 
     /// Returns the epoch-retained outer route projection for successor rebinding.

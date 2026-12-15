@@ -63,3 +63,11 @@ pub(crate) async fn fetch_transfer_import_bytes(
     )
     .await
 }
+
+pub(crate) async fn exchange_objects(
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    inventory: &crate::contract::HostObjectInventory,
+) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
+    EstablishedOuterSession::exchange_objects_fixture(authority, sender, inventory).await
+}

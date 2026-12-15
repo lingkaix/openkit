@@ -70,7 +70,7 @@ pub(crate) use openshell_client::{
     WorkerBootstrapRequest, observed_release_identity,
 };
 
-pub(crate) use route_projection::OuterRouteProjection;
+pub(crate) use route_projection::{OuterRouteProjection, SessionSender};
 #[cfg(test)]
 pub(crate) use route_projection::{is_initial_harness_poll, send_h2_bytes};
 

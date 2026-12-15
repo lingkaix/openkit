@@ -11,7 +11,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use bytes::Bytes;
 use serde_json::{Value, json};
 
 use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
@@ -135,7 +134,7 @@ pub trait TransferImportFetcher: Send + Sync {
 #[derive(Clone)]
 pub struct H2TransferImportFetcher {
     pub authority: String,
-    pub sender: h2::client::SendRequest<Bytes>,
+    pub sender: crate::epoch_runtime::SessionSender,
 }
 
 impl TransferImportFetcher for H2TransferImportFetcher {
@@ -147,12 +146,12 @@ impl TransferImportFetcher for H2TransferImportFetcher {
         staging_root: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<(RawImportEntry, Option<Value>), &'static str>> + Send + 'a>> {
         let authority = self.authority.clone();
-        let mut sender = self.sender.clone();
+        let sender = self.sender.clone();
         Box::pin(async move {
             crate::session::EstablishedOuterSession::fetch_transfer_import_bytes(
                 ctx,
                 &authority,
-                &mut sender,
+                &sender,
                 object_id,
                 staging_root,
                 false,
@@ -179,7 +178,7 @@ pub trait TransferExportUploader: Send + Sync {
 #[derive(Clone)]
 pub struct H2TransferExportUploader {
     pub authority: String,
-    pub sender: h2::client::SendRequest<Bytes>,
+    pub sender: crate::epoch_runtime::SessionSender,
 }
 
 impl TransferExportUploader for H2TransferExportUploader {
@@ -191,12 +190,12 @@ impl TransferExportUploader for H2TransferExportUploader {
         retained: &'a RetainedExportResult,
     ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>> {
         let authority = self.authority.clone();
-        let mut sender = self.sender.clone();
+        let sender = self.sender.clone();
         Box::pin(async move {
             crate::session::EstablishedOuterSession::upload_transfer_export_bytes(
                 ctx,
                 &authority,
-                &mut sender,
+                &sender,
                 object_id,
                 max_byte_length,
                 retained,
@@ -495,7 +494,7 @@ impl TransferImportWorkerDeps {
         owner_bridge: super::sandbox_worker::OwnerControlBridge,
         file_staging_root: PathBuf,
         vault: StandingResourceVault,
-        h2_endpoint: Option<(&str, &h2::client::SendRequest<Bytes>)>,
+        h2_endpoint: Option<(&str, &crate::epoch_runtime::SessionSender)>,
     ) -> Self {
         let sandbox_client = Arc::new(OpenShellTransferClient {
             client,
@@ -533,7 +532,7 @@ impl TransferExportWorkerDeps {
         physical_epoch: String,
         docker_socket: PathBuf,
         file_staging_root: PathBuf,
-        h2_endpoint: Option<(&str, &h2::client::SendRequest<Bytes>)>,
+        h2_endpoint: Option<(&str, &crate::epoch_runtime::SessionSender)>,
     ) -> Self {
         let sandbox_client = Arc::new(OpenShellTransferClient {
             client,

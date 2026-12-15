@@ -57,10 +57,23 @@ impl EstablishedOuterSession {
     ) -> Result<(RawImportEntry, Option<serde_json::Value>), &'static str> {
         super::fetch_transfer_import_bytes(
             authority,
-            sender,
+            &crate::epoch_runtime::SessionSender::for_test(sender.clone()),
             object_id,
             staging_root,
             seal_on_complete,
+        )
+        .await
+    }
+
+    pub(crate) async fn exchange_objects_fixture(
+        authority: &str,
+        sender: &mut h2::client::SendRequest<Bytes>,
+        inventory: &crate::contract::HostObjectInventory,
+    ) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
+        super::exchange_objects_inner(
+            authority,
+            &crate::epoch_runtime::SessionSender::for_test(sender.clone()),
+            inventory,
         )
         .await
     }

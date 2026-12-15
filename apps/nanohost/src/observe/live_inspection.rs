@@ -204,19 +204,6 @@ impl InspectionState {
         }
     }
 
-    /// Clears availability only if `expected` is still the active observation token, so a delayed
-    /// off-loop cleanup from an ended generation can never clear a live successor (U8 / R2-6).
-    fn clear_if_active(&self, expected: &Arc<AtomicBool>) {
-        if let Ok(mut current) = self.current.lock()
-            && current
-                .active
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, expected))
-        {
-            Self::advance(&mut current);
-        }
-    }
-
     /// Permanently closes this owner before fencing or teardown.
     pub fn close(&self) {
         if let Ok(mut current) = self.current.lock() {
@@ -292,15 +279,11 @@ impl ConnectionObservation {
         }
     }
 
-    /// Returns a generation-scoped off-loop clear closure for the physical H2 driver task so a
-    /// delayed predecessor driver exit can never clear a live successor admission (U8 / R2-6).
-    pub fn clear_handle(&self) -> Box<dyn FnOnce() + Send> {
-        let state = Arc::clone(&self.state);
-        let expected = Arc::clone(&self.active);
-        Box::new(move || {
-            expected.store(false, Ordering::Release);
-            state.clear_if_active(&expected);
-        })
+    /// Returns the lock-free active flag paired with this connection observation (R2-4 P1 / C3).
+    /// Setting it to `false` immediately makes `InspectionState::snapshot` treat this observation
+    /// as absent without taking any lock or spawning any cleanup task.
+    pub fn active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.active)
     }
 
     /// A transport that ended before readiness cannot republish a stale binding.
@@ -331,16 +314,10 @@ impl ConnectionObservation {
 }
 
 impl Drop for ConnectionObservation {
-    /// Invalidates observation lock-free on the session loop and hands state cleanup to its owner
-    /// off the loop (U8 / R2-6).
+    /// Invalidates observation lock-free on drop (R2-4 C3); readers treat an inactive observation
+    /// as absent and the next `ConnectionObservation::new` replaces it with zero off-loop clear task.
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
-        let state = Arc::clone(&self.state);
-        let expected = Arc::clone(&self.active);
-        drop(crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
-            "inspection.clear",
-            move || state.clear_if_active(&expected),
-        ));
     }
 }
 
