@@ -822,7 +822,7 @@ it('RB04 WB3 no Native build success when the Core decision is missing entirely'
       }
     )
   );
-  expect(f.receipt()).toBeNull();
+  expect(await f.receipt()).toBeNull();
 });
 
 async function pending(f: Fx) {
@@ -840,7 +840,7 @@ async function pending(f: Fx) {
   expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toMatchObject({
     resultDigest: imageDigest,
   });
-  expect(f.receipt()).toBeNull();
+  expect(await f.receipt()).toBeNull();
 }
 
 it('RB05 WB3 the right digest cannot bind a different prepared build input', async () => {
@@ -862,7 +862,7 @@ it('RB05 WB3 the right digest cannot bind a different prepared build input', asy
       }
     )
   );
-  expect(f.receipt()).toBeNull();
+  expect(await f.receipt()).toBeNull();
 });
 
 it('RB18 WB3 complete-handoff must match the pending build input as well as the output', async () => {
@@ -893,12 +893,12 @@ it('RB18 WB3 complete-handoff must match the pending build input as well as the 
   expect(attempts).toBe(1);
   expect(before).toBeDefined();
   expect.soft(done.ok).toBe(false);
-  expect(f.receipt()).toBeNull();
+  expect(await f.receipt()).toBeNull();
   expect.soft(f.object(objectId)?.want).not.toBe('forget');
   expect(f.object(objectId)).toEqual(before);
   await f.sync(2, admitted.revision, status);
   expect(attempts).toBeGreaterThan(1);
-  expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
   expect(f.object(objectId)?.want).toBe('forget');
 }, 15000);
 
@@ -1050,7 +1050,7 @@ it('RB20 WB3 a missing Sync option cannot erase the Native handoff for an admitt
       }
     )
   );
-  expect(f.receipt()).toBeNull();
+  expect(await f.receipt()).toBeNull();
   expect(f.object(objectId)?.want).not.toBe('forget');
 });
 
@@ -1230,7 +1230,7 @@ it.each([0, 1, 2])(
       .soft(counters())
       .toMatchObject({ coreWrites: initial.coreWrites, receiptInserts: initial.receiptInserts });
     expect(snapshot()).toEqual(before);
-    expect(f.receipt()).toBeNull();
+    expect(await f.receipt()).toBeNull();
 
     await settlePreparedNanoHostImage(
       f.core,
@@ -1245,7 +1245,7 @@ it.each([0, 1, 2])(
         },
       }
     );
-    const native = f.receipt();
+    const native = await f.receipt();
     expect(native).toMatchObject({ outcome: { kind: 'success', imageDigest } });
     expect(snapshot()).toEqual(before);
     const written = counters();
@@ -1273,7 +1273,7 @@ it.each([0, 1, 2])(
       receiptInserts: completedCounts.receiptInserts,
     });
     expect(snapshot()).toEqual(first);
-    expect(f.receipt()).toEqual(native);
+    expect(await f.receipt()).toEqual(native);
   },
   15000
 );

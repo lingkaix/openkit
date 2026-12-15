@@ -20,7 +20,6 @@ import { ProviderRegistry } from '../providers/registry.js';
 import { listSchedulerExecutionAttemptsForTurn } from '../runtime/execution-attempt-records.js';
 import { listThreadPendingRequests } from '../runtime/pending-requests.js';
 import { runSchedulerDispatchLoop } from '../runtime/scheduler-dispatch-loop.js';
-import { getWorkerBackendSession } from '../runtime/worker-backend-sessions.js';
 import { getWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
 import * as recoveryOwners from '../runtime/worker-recovery.js';
 import { workerTurnTerminalPublication } from '../runtime/worker-turn-failure.js';
@@ -48,7 +47,7 @@ import {
 } from '../test-support/mode-entry-fixture.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
-import { readAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { readAdmittedBackendSession, readAdmittedTestNanoHost } from './admitted-nanohost.js';
 import { confirmContextDefaults } from './context-defaults.js';
 import { admitTestNativeEnvironmentForRoot } from './native-environment.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
@@ -117,9 +116,7 @@ async function assertNativeTaskAdmission(
         fence_ref: releaseLost ? null : expect.any(String),
       }),
     ]);
-    const backend = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      getWorkerBackendSession({ sqlite }, attempts[0]!.attemptId)
-    );
+    const backend = await readAdmittedBackendSession(coreDb, attempts[0]!.attemptId);
     expect(backend).toMatchObject({
       state: 'cleaned',
       workspaceHandoffState: 'complete',

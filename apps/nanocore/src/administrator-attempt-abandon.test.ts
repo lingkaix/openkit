@@ -207,7 +207,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
     `session:${launchId}`,
     VOLUME_SCOPE,
   ];
-  const attempt = submitTestNanoHostWorkerLease(
+  const attempt = await submitTestNanoHostWorkerLease(
     coreDb,
     admission,
     bindingRef,

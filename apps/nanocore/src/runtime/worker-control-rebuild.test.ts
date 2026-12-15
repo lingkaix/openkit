@@ -250,7 +250,7 @@ async function createRestorableWorkerControlFixture(
   const workerInferenceToken = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
   const workerCapabilityToken = 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC';
 
-  submitTestNanoHostWorkerLease(
+  await submitTestNanoHostWorkerLease(
     coreDb,
     entry,
     sandboxBindingRef,
@@ -644,7 +644,7 @@ async function createClosedPredecessorFixture(
       workspaceId: environmentPackage.scope.workspaceId,
     });
     const [control, inference, capability] = owner.tokens as [string, string, string];
-    submitTestNanoHostWorkerLease(
+    await submitTestNanoHostWorkerLease(
       coreDb,
       entry,
       `lease-binding:restore-isolation-${owner.name}`,

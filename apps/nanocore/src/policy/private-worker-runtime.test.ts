@@ -493,7 +493,7 @@ async function workerFixture() {
     inference: randomBytes(32).toString('base64url'),
   };
   // The original Native submit carries the three route-token hashes (K8 owner).
-  const attempt = submitTestNanoHostWorkerLease(
+  const attempt = await submitTestNanoHostWorkerLease(
     g.coreDb,
     requireSchedulerAdmissionEntry(g.coreDb, queueEntryId),
     binding,

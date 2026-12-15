@@ -215,10 +215,10 @@ it('B01 S4 S8 a conflicting same-sequence Sync cannot publish a Native build rec
   await build(f);
   const first = await f.sync(1, 0);
   expect(first.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'run' }));
-  expect(f.receipt()).toBeNull();
+  expect(await f.receipt()).toBeNull();
   await expect(f.sync(1, first.revision, success({ digest: imageDigest }))).rejects.toThrow();
   expect(f.object(objectId)?.want).toBe('run');
-  expect(f.receipt()).toBeNull();
+  expect(await f.receipt()).toBeNull();
 });
 
 it('B02 A9 image success without a digest rejects the Sync and preserves the acquisition intent', async () => {
@@ -307,7 +307,7 @@ it('B07 S8 an aborted Native image acquisition handoff must not expose Forget or
   const a = await acquire(f);
   const admitted = await a.send();
   const send = () => f.sync(1, admitted.revision, success({ digest: imageDigest }));
-  expect(f.receipt()).toBeNull();
+  expect(await f.receipt()).toBeNull();
   await mutateAdmittedTestNanoHost(f.core, (sqlite) =>
     sqlite.exec(
       "CREATE TRIGGER stop_image BEFORE INSERT ON worker_image_settlements BEGIN SELECT RAISE(ABORT,'U4 handoff fault'); END"
@@ -315,14 +315,14 @@ it('B07 S8 an aborted Native image acquisition handoff must not expose Forget or
   );
   try {
     await expect(send()).rejects.toThrow();
-    expect(f.receipt()).toBeNull();
+    expect(await f.receipt()).toBeNull();
     expect.soft(f.object(objectId)?.want).not.toBe('forget');
   } finally {
     await mutateAdmittedTestNanoHost(f.core, (sqlite) => sqlite.exec('DROP TRIGGER stop_image'));
   }
   const replay = await send();
   expect(replay.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));
-  expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
 });
 
 it('B08 S5 physical object admission never adopts an invented or null Epoch', async () => {
@@ -506,7 +506,7 @@ it('B13 W6 ordinary image exchange must not read the Core SQLite file on the ser
   } finally {
     sql.mockRestore();
   }
-  expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
   expect(reads).toEqual([]);
 });
 
@@ -661,10 +661,10 @@ it('B17 S3 a later report cannot replace the settled acquisition result while Fo
   const admitted = await a.send();
   const first = await f.sync(1, admitted.revision, success({ digest: imageDigest }));
   expect(first.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));
-  expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
   const changed = `sha256:${'f'.repeat(64)}`;
   await f.sync(2, admitted.revision, success({ digest: changed }));
-  expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
   const observed = await f.exchange.waitForImageObject({
     targetId,
     objectId,

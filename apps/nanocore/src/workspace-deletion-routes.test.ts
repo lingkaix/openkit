@@ -774,7 +774,7 @@ it.each([
     const timestamp = new Date().toISOString();
     let retainedPackage: { path: string; bytes: Buffer } | null = null;
     if (blocker === 'scheduler recovery evidence') {
-      const recovery = insertDeletionQuiescenceLease(coreDb, {
+      const recovery = await insertDeletionQuiescenceLease(coreDb, {
         recoveryState: 'needs-evidence',
         status: 'closing',
         suffix: 'deletion_recovery',
@@ -942,7 +942,7 @@ it.each([
   }
 });
 
-function insertDeletionQuiescenceLease(
+async function insertDeletionQuiescenceLease(
   coreDb: ReturnType<typeof openCoreDb>,
   input: {
     launchId?: string;
@@ -974,7 +974,7 @@ function insertDeletionQuiescenceLease(
     requestedAgentId: 'agent_codex_host',
     now: () => timestamp,
   });
-  const attempt = submitTestNanoHostWorkerLease(
+  const attempt = await submitTestNanoHostWorkerLease(
     coreDb,
     entry,
     `sandbox_${input.suffix}`,
@@ -1103,7 +1103,7 @@ it('keeps W5 closed for five cleaned legacy attempts without Workspace generatio
       workspaceId: workspace.id,
     });
     for (const suffix of suffixes) {
-      const recovery = insertDeletionQuiescenceLease(coreDb, {
+      const recovery = await insertDeletionQuiescenceLease(coreDb, {
         recoveryState: 'needs-evidence',
         retainedReleased: true,
         status: 'failed',
@@ -1189,7 +1189,7 @@ it('refuses deletion when one of five failed attempts remains closing without re
     });
     for (const suffix of suffixes) {
       const unproved = suffix === 'sibling_unproved';
-      const recovery = insertDeletionQuiescenceLease(coreDb, {
+      const recovery = await insertDeletionQuiescenceLease(coreDb, {
         recoveryState: 'needs-evidence',
         retainedReleased: !unproved,
         status: 'failed',
@@ -1300,7 +1300,7 @@ it.each([
       ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
       workspaceId: workspace.id,
     });
-    const recovery = insertDeletionQuiescenceLease(coreDb, {
+    const recovery = await insertDeletionQuiescenceLease(coreDb, {
       recoveryState: 'needs-evidence',
       status: fixture.leaseStatus,
       suffix: fixture.suffix,

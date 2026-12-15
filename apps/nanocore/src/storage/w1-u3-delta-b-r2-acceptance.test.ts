@@ -395,7 +395,7 @@ it('BR9 R10: Native does not accept the correct acquisition digest for a differe
     handoffKind: 'image-prepared',
   });
   const evidence = {
-    receipt: !!f.receipt(),
+    receipt: !!(await f.receipt()),
     completed: !!f.object(objectId)?.settlementMeta?.completedNativeHandoff,
   };
   expect(evidence, JSON.stringify(evidence)).toEqual({ receipt: false, completed: false });
@@ -634,7 +634,11 @@ it('BR13 R10: a failed outbox insert rolls back the build decision', async () =>
   const result = await observe(f.sync(1, admitted.revision, success({ digest: imageDigest })));
   f.core.sqlite.exec('DROP TRIGGER miss_outbox');
   const record = f.object(objectId);
-  const evidence = { accepted: result.ok, settled: !!record?.settledAt, native: !!f.receipt() };
+  const evidence = {
+    accepted: result.ok,
+    settled: !!record?.settledAt,
+    native: !!(await f.receipt()),
+  };
   expect(evidence, JSON.stringify(evidence)).toEqual({
     accepted: false,
     settled: false,
@@ -749,7 +753,7 @@ it('BR17 R10: Native refuses a spurious execution on a committed build', async (
     handoffKind: 'image-prepared',
   });
   const evidence = {
-    receipt: !!f.receipt(),
+    receipt: !!(await f.receipt()),
     completed: !!f.object(objectId)?.settlementMeta?.completedNativeHandoff,
   };
   expect(evidence, JSON.stringify(evidence)).toEqual({ receipt: false, completed: false });
@@ -928,7 +932,7 @@ it('C9 control R10: a prepared acquisition cannot lose its original execution at
     objectId,
     handoffKind: 'image-prepared',
   });
-  expect(f.receipt()).toBeFalsy();
+  expect(await f.receipt()).toBeFalsy();
   expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toBeDefined();
   expect(f.object(objectId)?.settlementMeta?.completedNativeHandoff).toBeUndefined();
 });
