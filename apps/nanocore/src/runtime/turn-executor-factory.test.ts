@@ -2249,7 +2249,7 @@ describe('createConfiguredTurnExecutor', () => {
         this: NativeWorker,
         ...args: Parameters<NativeWorker['postMessage']>
       ) {
-        const frame = args[0];
+        const frame = args[0]?.command;
         const tuple = frame?.transition ?? frame?.input;
         if (
           scenario === 'lost T1 ACK' &&
@@ -2262,7 +2262,7 @@ describe('createConfiguredTurnExecutor', () => {
                 item.requestedTurnState === 'Running' && item.record?.id === turnId
             ))
         )
-          requests.set(this, frame.id);
+          requests.set(this, args[0].id);
         return Reflect.apply(post, this, args);
       });
       const replies = vi.spyOn(NativeWorker.prototype, 'emit').mockImplementation(function (
@@ -2270,9 +2270,12 @@ describe('createConfiguredTurnExecutor', () => {
         event,
         ...args
       ) {
-        const reply = args[0];
+        const envelope = args[0];
+        const reply = envelope?.reply;
         if (
           event === 'message' &&
+          envelope?.kind === 'core-write-reply' &&
+          envelope.ack.decisionState === 'COMMITTED' &&
           reply?.status === 'ok' &&
           typeof reply.id === 'number' &&
           requests.get(this) === reply.id &&
@@ -2282,12 +2285,24 @@ describe('createConfiguredTurnExecutor', () => {
           if (committed?.edgeId === 'T1') {
             dropped = true;
             lost.resolve(committed);
+            // Lose the T1 result at delivery. Keep the real attempt identity for readback.
             return emit.call(this, event, {
-              version: reply.version,
-              id: reply.id,
-              status: 'error',
-              code: 'unavailable',
-              commit: 'unknown',
+              ...envelope,
+              outcome: undefined,
+              ack: {
+                ...envelope.ack,
+                decisionState: 'UNKNOWN',
+                productWritten: 'unknown',
+                auditWritten: 'unknown',
+                stages: [],
+              },
+              reply: {
+                version: reply.version,
+                id: reply.id,
+                status: 'error',
+                code: 'unavailable',
+                commit: 'unknown',
+              },
             });
           }
         }
