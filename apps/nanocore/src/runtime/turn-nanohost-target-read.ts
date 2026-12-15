@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+
 import { allocateEntityId } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
 import type { StorageResult } from '../storage/core-write-ports.js';
@@ -33,7 +33,7 @@ interface TurnHarnessSubject {
 }
 
 /** Authority needs the reference declarations and the consumer identity, never supplied values. */
-export function turnCredentialConsumer(pkg: AgentEnvironmentPackage) {
+export function turnCredentialConsumer(pkg: AgentEnvironmentPackagePreview) {
   return {
     scope: pkg.scope,
     snapshotId: pkg.snapshotId,
@@ -127,8 +127,15 @@ export class TurnNanoHostReads {
     ]);
   }
   /** Same exact native binding read used by delivery; no operation is prepared or reserved. */
-  readSteerEvidence(session: TurnHarnessSubject, target: TaskSteerRunTarget, inspectSlot: boolean) {
-    return this.snapshot('nanohost.core-steer', [
+  async readSteerEvidence(
+    session: TurnHarnessSubject,
+    target: TaskSteerRunTarget,
+    inspectSlot: boolean,
+    delivery?: { inputItemId: string; inputDigest: string }
+  ) {
+    const consumer = structuredClone(turnCredentialConsumer(session.environmentPackage));
+    const result = await this.snapshot('nanohost.core-workspace-steer', [
+      target.workspaceId,
       {
         workspaceId: target.workspaceId,
         threadId: target.threadId,
@@ -139,7 +146,17 @@ export class TurnNanoHostReads {
         harnessHandleId: session.harnessHandleId,
       },
       inspectSlot,
+      consumer,
+      delivery ?? null,
     ]);
+    if (
+      !isDeepStrictEqual(consumer, turnCredentialConsumer(session.environmentPackage)) ||
+      result.credentials.some(
+        (value) => value.expiresAt && !(Date.parse(value.expiresAt) > Date.now())
+      )
+    )
+      throw new Error('Steer credential authority changed.');
+    return result;
   }
 }
 

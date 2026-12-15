@@ -1,8 +1,9 @@
 import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, parentPort } from 'node:worker_threads';
-import { readRetainedV1 } from '@openkit/protocol';
+import { readRetainedV1, ThreadSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -167,7 +168,7 @@ import {
   readPendingPairingAuditInDb,
 } from './communication-pairing-native.js';
 import { readWorkerCollectionLoss } from './control-store-input.js';
-import { readProduct } from './control-store-product-records.js';
+import { readProduct, readThreadItemPosition } from './control-store-product-records.js';
 import {
   listWorkspaceExecutionIdsByWorkId,
   readSandboxResidentByBindingRefs,
@@ -271,7 +272,12 @@ import {
 import { userProductQueries } from './user-memory-records.js';
 import { reconstructDurableHarnessSessionSelection } from './work-turn-admission-read.js';
 import { readWorkerFinalEvidenceOrNull } from './worker-control-final-status-codecs.js';
-import { AgentEnvironmentSnapshotReadError } from './workspace-file-records.js';
+import {
+  AgentEnvironmentSnapshotReadError,
+  nativeProductScope,
+  readNativeProduct,
+  readNativeThreadItem,
+} from './workspace-file-records.js';
 
 /** Only this worker can associate an owner query with an executable reader. */
 function requireIdleEvidence<Value>(
@@ -1532,6 +1538,23 @@ function providerExpiry(
   return grant.expiresAt;
 }
 
+function carriageCredentials(core: CoreDb, consumer: CredentialConsumer) {
+  return consumer.credentials.declarations.map((declaration) => {
+    const { grant, reference } = assertCurrentWorkerCredentialAuthority(
+      core,
+      consumer,
+      () => new Date().toISOString(),
+      declaration
+    );
+    return {
+      id: declaration.id,
+      expiresAt: grant.expiresAt,
+      referenceId: reference.referenceId,
+      currentVersion: reference.currentVersion,
+    };
+  });
+}
+
 const pairedQueries = {
   'nanohost.core-handle-evidence': (
     { core, sqlite }: NativeCorePair,
@@ -1873,55 +1896,6 @@ const pairedQueries = {
       epoch: target?.ready && target.predecessorFenced ? target.physicalEpoch : null,
     };
   },
-  'nanohost.core-steer': (
-    pair: NativeCorePair,
-    target: {
-      workspaceId: string;
-      threadId: string;
-      turnId: string;
-      attemptId: string;
-      harnessInstanceId: string;
-      harnessHandleId: string;
-      launchId: string;
-    },
-    inspectSlot: boolean
-  ) => {
-    const { core, sqlite } = pair;
-    const native = submittedAttempt(pair, target.attemptId);
-    const row = drizzle(
-      sqlite
-    ).get(sql`SELECT b.schema_version AS bindingVersion,h.schema_version AS harnessVersion,
-      h.lifecycle_state AS lifecycle,h.drain_state AS drain,
-      h.operation_state AS state,h.result_fingerprint AS fingerprint,
-      CASE WHEN length(CAST(h.result_json AS BLOB))<=65536 THEN h.result_json ELSE NULL END AS result,
-      h.result_json IS NOT NULL AS hasResult
-      FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
-      WHERE b.harness_handle_id=${target.harnessHandleId} AND b.harness_instance_id=${target.harnessInstanceId} AND b.launch_id=${target.launchId}
-        AND b.workspace_id=${target.workspaceId} AND b.thread_id=${target.threadId} AND b.occupied_turn_id=${target.turnId} AND b.occupied_attempt_id=${target.attemptId} AND b.occupied_turn_id IS NOT NULL`) as
-      | {
-          bindingVersion: number;
-          harnessVersion: number;
-          lifecycle: string;
-          drain: string;
-          state: string;
-          fingerprint: string | null;
-          result: string | null;
-          hasResult: number;
-        }
-      | undefined;
-    if (!row) return { native, binding: null };
-    const { result, ...binding } = row;
-    let consumed = false;
-    if (inspectSlot && result && ['idle', 'settled'].includes(binding.state)) {
-      const {
-        consumption: _consumption,
-        consumerContext: _context,
-        ...envelope
-      } = JSON.parse(result);
-      consumed = !!readConsumedNanoHostHarnessResult(core, envelope, { sqlite });
-    }
-    return { native, binding: { ...binding, resultAvailable: !!result, consumed } };
-  },
   'nanohost.core-submitted-attempt': submittedAttempt,
   'nanohost.core-carriage': (
     pair: NativeCorePair,
@@ -2011,20 +1985,7 @@ const pairedQueries = {
       expectedPackageSnapshotId: consumer.snapshotId,
       whenPresent: true,
     });
-    const credentials = consumer.credentials.declarations.map((declaration) => {
-      const { grant, reference } = assertCurrentWorkerCredentialAuthority(
-        core,
-        consumer,
-        () => new Date().toISOString(),
-        declaration
-      );
-      return {
-        id: declaration.id,
-        expiresAt: grant.expiresAt,
-        referenceId: reference.referenceId,
-        currentVersion: reference.currentVersion,
-      };
-    });
+    const credentials = carriageCredentials(core, consumer);
     const providerExpiries = launch.providers.map((binding) =>
       providerExpiry(core, consumer, binding)
     );
@@ -2761,6 +2722,113 @@ type WorkspaceEvidence = NativeCorePair & { workspaceDb: WorkspaceDb };
 // verified read. No second opener, retained connection or membership cache.
 let membershipPeer: WorkspaceDb | undefined;
 const membershipQueries = {
+  'nanohost.core-workspace-steer': (
+    pair: WorkspaceEvidence,
+    workspaceId: string,
+    target: {
+      workspaceId: string;
+      threadId: string;
+      turnId: string;
+      attemptId: string;
+      harnessInstanceId: string;
+      harnessHandleId: string;
+      launchId: string;
+    },
+    inspectSlot: boolean,
+    consumer: CredentialConsumer,
+    delivery: { inputItemId: string; inputDigest: string } | null
+  ) => {
+    const { core, sqlite } = pair;
+    const native = submittedAttempt(pair, target.attemptId);
+    const attempt = requireSchedulerExecutionAttempt(core, target.attemptId);
+    if (
+      workspaceId !== target.workspaceId ||
+      consumer.scope.workspaceId !== workspaceId ||
+      consumer.scope.threadId !== target.threadId ||
+      consumer.scope.turnId !== target.turnId ||
+      consumer.scope.launchId !== target.launchId ||
+      attempt.inputRef !== consumer.snapshotId ||
+      attempt.workspaceId !== workspaceId ||
+      attempt.threadId !== target.threadId ||
+      attempt.turnId !== target.turnId ||
+      attempt.launchId !== target.launchId
+    )
+      throw new Error('Steer lost its original Task lineage.');
+    const credentials = carriageCredentials(core, consumer);
+    const row = drizzle(
+      sqlite
+    ).get(sql`SELECT b.schema_version AS bindingVersion,h.schema_version AS harnessVersion,
+      h.lifecycle_state AS lifecycle,h.drain_state AS drain,
+      h.operation_state AS state,h.result_fingerprint AS fingerprint,
+      CASE WHEN length(CAST(h.result_json AS BLOB))<=65536 THEN h.result_json ELSE NULL END AS result,
+      h.result_json IS NOT NULL AS hasResult
+      FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
+      WHERE b.harness_handle_id=${target.harnessHandleId} AND b.harness_instance_id=${target.harnessInstanceId} AND b.launch_id=${target.launchId}
+        AND b.workspace_id=${target.workspaceId} AND b.thread_id=${target.threadId} AND b.occupied_turn_id=${target.turnId} AND b.occupied_attempt_id=${target.attemptId} AND b.occupied_turn_id IS NOT NULL`) as
+      | {
+          bindingVersion: number;
+          harnessVersion: number;
+          lifecycle: string;
+          drain: string;
+          state: string;
+          fingerprint: string | null;
+          result: string | null;
+          hasResult: number;
+        }
+      | undefined;
+    if (!row) return { native, credentials, binding: null, text: null };
+    const { result, ...binding } = row;
+    let consumed = false;
+    if (inspectSlot && result && ['idle', 'settled'].includes(binding.state)) {
+      const {
+        consumption: _consumption,
+        consumerContext: _context,
+        ...envelope
+      } = JSON.parse(result);
+      consumed = !!readConsumedNanoHostHarnessResult(core, envelope, { sqlite });
+    }
+    let text: string | null = null;
+    if (delivery) {
+      const generation = readWorkspaceLifecycle(core.sqlite, workspaceId)?.generation;
+      if (!generation) throw new Error('Steer Workspace generation is unavailable.');
+      const scope = {
+        ...nativeProductScope(
+          core.dataRoot,
+          { kind: 'workspace' as const, workspaceId },
+          undefined,
+          generation
+        ),
+        sqlite: pair.workspaceDb.sqlite,
+      };
+      const thread = ThreadSchema.parse(
+        readNativeProduct(scope, 'thread', target.threadId)?.record
+      );
+      if (
+        thread.owner.kind !== 'workspace' ||
+        thread.owner.workspaceId !== workspaceId ||
+        thread.id !== target.threadId
+      )
+        throw new Error('Steer Thread owner changed.');
+      const position = readThreadItemPosition(scope.sqlite, target.threadId, delivery.inputItemId);
+      const item =
+        position?.turnId === target.turnId
+          ? readNativeThreadItem(scope, target.threadId, delivery.inputItemId)
+          : undefined;
+      if (
+        item?.type === 'user-message' &&
+        item.turnId === target.turnId &&
+        item.actor.kind === 'user' &&
+        createHash('sha256').update(item.text).digest('hex') === delivery.inputDigest
+      )
+        text = item.text;
+    }
+    return {
+      native,
+      credentials,
+      text,
+      binding: { ...binding, resultAvailable: !!result, consumed },
+    };
+  },
   'nanohost.core-workspace-provider-authority': (
     { core }: WorkspaceEvidence,
     workspaceId: string,

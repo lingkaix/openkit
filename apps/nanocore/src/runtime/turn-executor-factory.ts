@@ -1888,9 +1888,22 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         await pending.steer.control.recheck();
         signal?.throwIfAborted();
         requireCurrentInvocation();
-        const attempt = await this.readSubmittedAttempt(session.attemptId);
+        const target = pending.steer.target;
+        journal.store.assertWorkspacePublicationAcknowledged(target.workspaceId);
+        const {
+          native: attempt,
+          binding,
+          text,
+        } = await this.observations.readSteerEvidence(session, target, false, {
+          inputItemId: target.inputItemId,
+          inputDigest: target.inputDigest,
+        });
+        signal?.throwIfAborted();
+        journal.store.assertWorkspacePublicationAcknowledged(target.workspaceId);
         requireCurrentInvocation();
         if (
+          !binding ||
+          !this.hasQualifiedSteerPin(session) ||
           session.turnStopSettlement ||
           attempt.phase !== 'open' ||
           attempt.recoveryState !== null
@@ -1900,29 +1913,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             'The original Task stopped before steer dispatch.',
             409
           );
-        assertCurrentWorkerCredentialAuthority(this.coreDb, session.environmentPackage);
-        const target = pending.steer.target;
-        const item = journal.store.readThreadTimelineSnapshot(
-          target.workspaceId,
-          target.threadId,
-          (snapshot) =>
-            snapshot.position(target.inputItemId)?.turnId === target.turnId
-              ? snapshot.item(target.inputItemId)
-              : null
-        );
-        if (
-          !item ||
-          item.type !== 'user-message' ||
-          item.turnId !== target.turnId ||
-          item.actor.kind !== 'user' ||
-          createHash('sha256').update(item.text).digest('hex') !== target.inputDigest
-        )
+        if (text === null || createHash('sha256').update(text).digest('hex') !== target.inputDigest)
           throw new OperationError(
             'steer_target_stale',
             'The original steer input is unavailable.',
             409
           );
-        return { ...command, body: { ...command.body, input: item.text } };
+        return { ...command, body: { ...command.body, input: text } };
       } catch (error) {
         if (isWorkerAcknowledgementUnavailable(error)) throw error;
         return await this.refuseUnsentSteer(
@@ -8184,7 +8181,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           ?.nextTurnSequence ?? 0) < 1
       )
         return unavailable;
-      assertCurrentWorkerCredentialAuthority(this.coreDb, session.environmentPackage);
 
       if (
         !binding ||
@@ -8252,13 +8248,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           409
         );
 
-      if (!binding || this.sessions.get(packageSnapshotId) !== session)
+      if (
+        !binding ||
+        !this.hasQualifiedSteerPin(session) ||
+        this.sessions.get(packageSnapshotId) !== session
+      )
         throw new OperationError(
           'steer_target_stale',
           'The exact native work binding is unavailable.',
           409
         );
-      assertCurrentWorkerCredentialAuthority(this.coreDb, session.environmentPackage);
     };
     if (
       session.pendingHarnessOperation ||
