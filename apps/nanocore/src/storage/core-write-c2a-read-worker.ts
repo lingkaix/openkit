@@ -325,6 +325,35 @@ const ownerQueries = {
     backendSession: getWorkerBackendSession({ sqlite }, attemptId),
     accepted: getWorkerControlAcceptedFinalStatus({ sqlite }, lineage),
   }),
+  'nanohost.worker-peers': (sqlite: Database.Database, scope: WorkerControlLineage) => {
+    if (getWorkerControlAcceptedFinalStatus({ sqlite }, scope)) return null;
+    return drizzle(sqlite).all(sql`
+      SELECT peer.harness_handle_id AS bindingId,
+             m.agent_id AS agentId,peer.launch_id AS launchId, peer.workspace_id AS workspaceId,
+             peer.thread_id AS threadId, peer_harness.adapter_id AS runtime
+      FROM harness_residency caller
+      JOIN harness_instance_records caller_harness ON caller_harness.harness_instance_id = caller.harness_instance_id
+      JOIN sandbox_runtime_records physical ON physical.sandbox_runtime_id = caller_harness.sandbox_runtime_id
+      JOIN nanohost_runtime_targets target ON target.target_id = physical.runtime_target_id
+      JOIN harness_instance_records peer_harness ON peer_harness.sandbox_runtime_id = caller_harness.sandbox_runtime_id
+      JOIN harness_handles peer ON peer.harness_instance_id = peer_harness.harness_instance_id
+      JOIN participant_launches m ON m.harness_handle_id=peer.harness_handle_id AND m.launch_id=peer.launch_id
+       AND m.workspace_id=peer.workspace_id AND m.thread_id=peer.thread_id AND m.state='claimed' AND m.sandbox_incarnation=physical.sandbox_runtime_id
+      WHERE caller.workspace_id = ${scope.workspaceId} AND caller.thread_id = ${scope.threadId} AND caller.launch_id = ${scope.launchId}
+        AND caller.occupied_turn_id = ${scope.turnId} AND caller.occupied_turn_id IS NOT NULL AND caller.occupied_attempt_id IS NOT NULL
+        AND target.ready=1 AND target.fresh_empty=1 AND target.predecessor_fenced=1
+        AND target.physical_epoch=physical.origin_physical_epoch
+        AND peer.launch_id <> caller.launch_id
+      ORDER BY peer.harness_handle_id
+    `) as Array<{
+      bindingId: string;
+      agentId: string;
+      launchId: string;
+      workspaceId: string;
+      threadId: string;
+      runtime: string;
+    }>;
+  },
   'nanohost.worker-final': (sqlite: Database.Database, lineage: WorkerControlLineage) =>
     getWorkerControlAcceptedFinalStatus({ sqlite }, lineage),
   'nanohost.worker-duplicate': (
