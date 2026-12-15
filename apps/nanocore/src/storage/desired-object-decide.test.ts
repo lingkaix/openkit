@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { HostObjectStatus } from '@openkit/worker-protocol';
 import { describe, expect, it } from 'vitest';
-import type { CoreWriteReceiptLookupResult } from './core-write-receipts.js';
+
 import {
   type DesiredBoundObligation as Duty,
   decideDesiredObjectTransition,
@@ -14,7 +14,6 @@ import {
 } from './desired-object-decide.js';
 
 type Kind = Row['kind'];
-type CoreWriteReceiptRecord = Extract<CoreWriteReceiptLookupResult, { status: 'match' }>['receipt'];
 
 // Internal decision test. Expectations come from desired-settle S1–S10 and
 // the object exchange contract. No production transition builds a starting row.
@@ -98,7 +97,6 @@ function initial(kind: Kind): State {
     targetId: ready.targetId,
     currentRevision: 17,
     authoritativeReady: ready,
-    existingReceipt: { status: 'absent' },
     existing: null,
   };
 }
@@ -243,7 +241,6 @@ function committedState(state: State, result: Output): State {
     ...state,
     existing: result.nextObject,
     currentRevision: result.nextRevision,
-    existingReceipt: { status: 'absent' },
   };
 }
 
@@ -251,7 +248,6 @@ function noEffects(out: Output) {
   expect(out.stepTransitions).toEqual([]);
   expect(out.allocationTransitions).toEqual([]);
   expect(out.handoffsToStart).toEqual([]);
-  expect(out.receiptsToRecord).toEqual([]);
 }
 
 function decide(state: State, event: Event) {
@@ -322,17 +318,9 @@ function decide(state: State, event: Event) {
       expect(bound.map((o) => o.obligationId)).toContain(answer.obligationId);
     if (answer.outcome.state === 'succeeded') expect(next?.handoff.state).not.toBe('pending');
   }
-  // I6. Compare with the posted key and digest, independently of row contents.
-  if (event.kind !== 'sync-emit' && out.disposition === 'mutated') {
-    expect(out.receiptsToRecord).toContainEqual(
-      expect.objectContaining({
-        originalKey: event.originalKey,
-        inputDigest: event.inputDigest,
-        revision: out.nextRevision,
-      })
-    );
-  }
-  if (out.disposition === 'no-change' || out.disposition === 'exact-replay') {
+  // B-1: receipt, digest conflict and exact replay belong to the outer writer.
+  // The pure decision only describes the requested transition.
+  if (out.disposition === 'no-change') {
     noEffects(out);
     expect(next).toEqual(prior);
     expect(out.nextRevision).toBe(state.currentRevision);
@@ -690,73 +678,31 @@ describe('evidence and original duties', () => {
   });
 });
 
-// A committed decision whose ACK never arrived is visible only through its
-// original receipt. The caller cannot know the resulting revision in advance.
-function lostReply(state: State, event: Keyed) {
+// The four-kind receipt witness lives at the public exchange in w1-u3-delta-b-acceptance.
+function mutation(state: State, event: Keyed) {
   const committed = decide(state, event);
   expect(committed.disposition).toBe('mutated');
-  expect(committed.receiptsToRecord).toMatchObject([{ disposition: 'product-committed' }]);
-  const durable = committedState(state, committed);
-  const receipt: CoreWriteReceiptRecord = {
-    ownerKind: 'core-idempotency-requests',
-    commandName: 'core-write.receipt',
-    requestKey: event.originalKey.key,
-    originalKey: event.originalKey,
-    inputDigest: event.inputDigest,
-    disposition: 'product-committed',
-    revision: committed.nextRevision,
-    stages: [{ stage: 'outer-core-sql', disposition: 'committed', originalKey: event.originalKey }],
-    responseJson: null,
-    createdAt: observedAt,
-    acknowledgedAt: null,
-    expiresAt: null,
-    receiptSeq: 1,
-  };
-  const replay = decide({ ...durable, existingReceipt: { status: 'match', receipt } }, event);
-  expect(replay.disposition).toBe('exact-replay');
-  expect(
-    replay.waiterAnswers.some(
-      (answer) => answer.outcome.state !== committed.nextObject?.stepOutcome.state
-    )
-  ).toBe(false);
-  const changed = { ...event, inputDigest: sha256CanonicalJson({ changed: true }) };
-  const conflict = decide(
-    {
-      ...durable,
-      existingReceipt: {
-        status: 'input-conflict',
-        receipt,
-        expectedDigest: changed.inputDigest,
-        observedDigest: receipt.inputDigest,
-      },
-    },
-    changed
-  );
-  expect(conflict.disposition).toBe('refused');
-  expect(conflict.refusalError?.code).toBe('input_digest_conflict');
-  expect(conflict.nextObject).toEqual(durable.existing);
-  expect(conflict.waiterAnswers).toEqual([]);
-  noEffects(conflict);
   return committed;
 }
 
-describe('adjacent orders, rollback and ACK loss', () => {
+describe('adjacent orders and rollback', () => {
   it.each(kinds)('%s exposure before and after withdrawal', (kind) => {
     const state = stored(kind);
     const cancellation = withdraw(kind);
     const exposed = committedState(state, decide(state, emit));
-    const mayHaveRun = lostReply(exposed, cancellation);
+    const mayHaveRun = mutation(exposed, cancellation);
     expect(mayHaveRun.nextObject?.want).toBe('absent');
     expect(mayHaveRun.stepTransitions).toEqual([]);
-    const cancelled = lostReply(state, cancellation);
+    const cancelled = mutation(state, cancellation);
     const tombstone = decide(committedState(state, cancelled), emit);
     expect(tombstone.nextObject?.want).toBe('forget');
     expect(tombstone.nextObject?.stepOutcome.state).toBe('cancelled');
     expect(tombstone.stepTransitions).toEqual([]);
   });
 
-  it.each(kinds)('%s lost admission reply cannot allocate or admit twice', (kind) => {
-    lostReply(initial(kind), admit(kind));
+  it.each(kinds)('%s admission decides one transition from an empty state', (kind) => {
+    const admitted = mutation(initial(kind), admit(kind));
+    expect(admitted.nextObject).toMatchObject({ kind, objectId: ids[kind], want: 'run' });
   });
 
   it.each([true, false])('unknown before success = %s', (unknownFirst) => {
@@ -765,7 +711,7 @@ describe('adjacent orders, rollback and ACK loss', () => {
     const success = imageSuccess(imageDigest, unknownFirst ? 23 : 22);
     // Rollback discards the output. An identical retry must still produce all work.
     const rolledBack = decide(state, success);
-    const accepted = lostReply(state, success);
+    const accepted = mutation(state, success);
     expect(accepted).toEqual(rolledBack);
     expect(accepted.nextObject?.stepOutcome).toMatchObject({ state: 'succeeded', imageDigest });
     expectStep(accepted, 'image', 'succeeded');
@@ -787,7 +733,7 @@ describe('adjacent orders, rollback and ACK loss', () => {
       state = committedState(state, later);
     }
     const completion = complete('committed', handoff.originalKey, handoff.resultDigest);
-    const finished = lostReply(state, completion);
+    const finished = mutation(state, completion);
     expect(finished.nextObject?.handoff.state).toBe('completed');
     expect(finished.nextObject?.want).toBe('forget');
     expect(finished.waiterAnswers).toContainEqual(

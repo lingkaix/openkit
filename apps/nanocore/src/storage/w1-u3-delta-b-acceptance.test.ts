@@ -43,6 +43,7 @@ import {
 } from './core-write-witness-host.fixture.js';
 import { journal, observe } from './core-write-witness-journal.fixture.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
+import { changeExecutionBinding } from './w1-b-facts.fixture.js';
 
 const makeSpec = (deleteRequestId = 'a'.repeat(64)): HostSandboxObjectSpec => {
   const incarnationId = allocateEntityId('sbxi');
@@ -90,6 +91,93 @@ const image = {
   want: 'run',
   spec: { operation: 'acquire', imageReference: imageDigest },
 } as const;
+
+// B-1: the public writer, not the pure decision, owns the exact receipt and conflict.
+it.each(['image', 'sandbox', 'storage', 'transfer'] as const)(
+  'B-1 R6: a discarded %s admission reply replays the original revision exactly once',
+  async (kind) => {
+    const f = await open();
+    const spec = makeSpec();
+    const objects = {
+      image,
+      sandbox: { id: spec.incarnationId, kind: 'sandbox', want: 'run', spec },
+      storage: {
+        id: objectId,
+        kind: 'storage',
+        want: 'run',
+        spec: { operation: 'inspect', storageRef: 'wst_u4', attachmentGeneration: 1 },
+      },
+      transfer: {
+        id: objectId,
+        kind: 'transfer',
+        want: 'run',
+        spec: {
+          operation: 'export',
+          incarnationId: spec.incarnationId,
+          sandboxId: spec.sandboxId,
+          slot: 'workspace',
+          relativePath: 'out.txt',
+          presence: 'required',
+          purpose: 'terminal',
+          terminalBarrierProved: true,
+          maxByteLength: 1024,
+        },
+      },
+    } as const;
+    const object = objects[kind];
+    const posted: { originalKey: unknown; inputDigest: string }[] = [];
+    onTestFinished(
+      observeCoreWriteEntry((event) => {
+        if (event.kind === 'post' && event.originalKey.key === object.id)
+          posted.push({ originalKey: event.originalKey, inputDigest: event.inputDigest });
+      })
+    );
+    const send = () => f.exchange.upsertDesiredObject(targetId, object);
+    // Vary metadata only: a changed spec would exercise the distinct immutable-spec refusal.
+    const changed = () =>
+      object.kind === 'sandbox'
+        ? f.exchange.upsertDesiredObject(targetId, object, { stopMode: 'idle' })
+        : f.exchange.upsertDesiredObject(targetId, object, null, undefined, physicalEpoch);
+    // Drop only the caller's answer. Obtain the expected revision from durable state.
+    await send();
+    const first = f.object(object.id)!;
+    const receipt = () =>
+      f.core.sqlite
+        .prepare(
+          'SELECT scope_json,input_hash,response_kind,receipt_seq FROM idempotency_requests WHERE request_id=?'
+        )
+        .all(object.id) as {
+        scope_json: string;
+        input_hash: string;
+        response_kind: string;
+        receipt_seq: number;
+      }[];
+    const original = receipt();
+    expect(original).toHaveLength(1);
+    const row = original[0]!;
+    expect(row.response_kind).toBe('product-committed');
+    expect(posted[0]).toEqual({
+      originalKey: JSON.parse(row.scope_json),
+      inputDigest: row.input_hash,
+    });
+    const later = await f.exchange.upsertDesiredObject(targetId, { ...image, id: '9'.repeat(64) });
+    expect(later).toBeGreaterThan(first.desiredRevision);
+    expect(await send()).toBe(first.desiredRevision);
+    expect(posted[1]).toEqual(posted[0]);
+    const conflict = await observe(changed());
+    expect(conflict.ok).toBe(false);
+    if (!conflict.ok) {
+      expect([String(conflict.error), JSON.stringify(conflict.error)].join(' ')).toMatch(
+        /input[-_ ]?conflict/i
+      );
+    }
+    expect(posted[2]?.originalKey).toEqual(posted[0]!.originalKey);
+    expect(posted[2]?.inputDigest).not.toBe(row.input_hash);
+    expect(f.object(object.id)).toStrictEqual(first);
+    expect((await f.exchange.readDesiredSet(targetId)).revision).toBe(later);
+    expect(receipt()).toStrictEqual(original);
+  }
+);
 
 it('UB1 R6: the replay reply limit is in bytes, not JS characters', async () => {
   const f = await host();
@@ -527,15 +615,16 @@ it('UB7 R10: an accepted image.build cannot bypass the handoff by omitting optio
 it('UB8 R10: Native does not accept the correct acquisition digest for a different execution', async () => {
   let forwarded = false;
   const f = await open(async (input) => {
-    expect(input.originalExecution).toBeDefined();
-    forwarded = true;
-    await observe(
-      settlePreparedNanoHostImage(
-        f.core,
-        { state: 'ready', value: f.storage },
-        { ...input, originalExecution: { ...input.originalExecution!, stepId: randomUUID() } }
-      )
+    expect.soft(input).not.toHaveProperty('originalExecution');
+    changeExecutionBinding(f.core.sqlite, objectId, (ref) => {
+      expect(ref).toBeDefined();
+      return { ...ref, stepId: randomUUID() };
+    });
+    const delivery = await observe(
+      settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, input)
     );
+    expect.soft(delivery.ok).toBe(false);
+    forwarded = true;
     throw new Error('stop the original delivery');
   });
   const a = await acquire(f);

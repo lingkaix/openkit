@@ -1,6 +1,5 @@
 import { lstatSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
-import { isDeepStrictEqual } from 'node:util';
 import type { MessagePort } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
@@ -78,10 +77,7 @@ import {
   matchesNativeSandboxStopReceipt,
   readCurrentHostReadyFactsFromNative,
 } from './nanohost-core-reads.js';
-import {
-  readHostNativeHandoffOutboxRow,
-  readNanoHostDesiredObject,
-} from './nanohost-desired-objects-native.js';
+import { readHostNativeHandoffOutboxRow } from './nanohost-desired-objects-native.js';
 import { HOST_TENURE_PREDICATE_REGISTRY } from './nanohost-epoch-invalidation-native.js';
 
 export const ALWAYS_TRUE = (): true => true;
@@ -895,6 +891,11 @@ export function enforceHostTenureInTxHelper(
   activeConnectionState?: {
     readonly activeByTarget: ReadonlyMap<string, HostTenureBinding>;
     readonly revokedIds: ReadonlySet<string>;
+    /** A-3 slot authority table: `HostTenureBinding & { state: 'active' | 'closed' }`; missing, closed, or revoked = refuse. */
+    readonly slots?: ReadonlyMap<
+      string,
+      HostTenureBinding & { readonly state: 'active' | 'closed' }
+    >;
   }
 ): void {
   if (!request.v101) return;
@@ -908,15 +909,7 @@ export function enforceHostTenureInTxHelper(
       `Database opening generation (${owner.openingGeneration}) does not match expected opening generation (${request.v101.expectedOpeningGeneration}).`
     );
   }
-  const rawMutationKey = resolveCoreWriteMutationKey(request);
-  const mutationKey =
-    rawMutationKey === 'core-journal.host-desired-objects.upsert' &&
-    request.operation === 'core-journal' &&
-    request.input.kind === 'host-desired-objects' &&
-    request.input.mutation.kind === 'upsert' &&
-    request.input.mutation.object.want !== 'run'
-      ? 'core-journal.host-desired-objects.advance-want'
-      : rawMutationKey;
+  const mutationKey = resolveCoreWriteMutationKey(request);
   const permission = CORE_WRITE_PERMISSION_TABLE[mutationKey];
   const family = resolveHostAuthorityWriteFamily(request);
   const expected = request.v101.expectedTenure;
@@ -989,17 +982,68 @@ export function enforceHostTenureInTxHelper(
         );
       }
     }
-    if (
-      discipline === 'current-ready-and-connection' &&
-      expected !== null &&
-      activeConnectionState?.revokedIds.has(expected.connectionId)
-    ) {
-      throw new HostTenureCheckRefusalError(
-        'connection_revoked',
-        `Host connection ${expected.connectionId} has been revoked.`
-      );
-    }
-    if (current && activeConnectionState) {
+    if (discipline === 'current-ready-and-connection' && expected !== null) {
+      if (activeConnectionState?.slots !== undefined) {
+        if (activeConnectionState.revokedIds.has(expected.connectionId)) {
+          throw new HostTenureCheckRefusalError(
+            'connection_revoked',
+            `Host connection ${expected.connectionId} has been revoked.`
+          );
+        }
+        const slot = activeConnectionState.slots.get(expected.connectionId);
+        if (!slot) {
+          throw new HostTenureCheckRefusalError(
+            'connection_revoked',
+            `Host connection slot ${expected.connectionId} is missing.`
+          );
+        }
+        if (slot.state === 'closed') {
+          throw new HostTenureCheckRefusalError(
+            'connection_revoked',
+            `Host connection slot ${expected.connectionId} is closed.`
+          );
+        }
+        if (
+          slot.targetId !== expected.targetId ||
+          slot.deploymentId !== expected.deploymentId ||
+          slot.identityId !== expected.identityId ||
+          slot.physicalEpoch !== expected.physicalEpoch ||
+          slot.connectionGeneration !== expected.connectionGeneration ||
+          slot.receiptStoreId !== expected.receiptStoreId ||
+          slot.connectionId !== expected.connectionId
+        ) {
+          throw new HostTenureCheckRefusalError(
+            'tenure_mismatch',
+            `Host connection ${expected.connectionId} binding disagrees with issued slot binding.`
+          );
+        }
+        if (
+          current &&
+          slot.targetId === current.targetId &&
+          slot.connectionGeneration === current.connectionGeneration &&
+          slot.physicalEpoch === current.physicalEpoch
+        ) {
+          current = { ...current, activeConnectionId: slot.connectionId };
+        }
+      } else {
+        if (activeConnectionState?.revokedIds.has(expected.connectionId)) {
+          throw new HostTenureCheckRefusalError(
+            'connection_revoked',
+            `Host connection ${expected.connectionId} has been revoked.`
+          );
+        }
+        if (current && activeConnectionState) {
+          const active = activeConnectionState.activeByTarget.get(current.targetId);
+          if (
+            active &&
+            active.connectionGeneration === current.connectionGeneration &&
+            active.physicalEpoch === current.physicalEpoch
+          ) {
+            current = { ...current, activeConnectionId: active.connectionId };
+          }
+        }
+      }
+    } else if (current && activeConnectionState) {
       const active = activeConnectionState.activeByTarget.get(current.targetId);
       if (
         active &&
@@ -1432,43 +1476,102 @@ function withOptionalPeerRead<Value>(
   }
 }
 
-function readControlExecutionOwnerFromCoreSqlite(
+const CORE_IMAGE_ACQUIRE_DEFINITION = 'core-image-acquire/v1';
+
+/**
+ * B-5: Independently verifies committed Core `control_executions` + `control_execution_steps`
+ * for an `image.acquire` outbox projection (root owner/definition/phase + step operation/requestId/target/terminal state).
+ */
+function verifyCommittedCoreImageAcquireStep(
   coreSqlite: Database.Database,
-  executionId: string
-):
-  | { readonly kind: 'server' }
-  | { readonly kind: 'workspace'; readonly workspaceId: string }
-  | null {
+  input: {
+    readonly executionId: string;
+    readonly stepId: string;
+    readonly requestId: string;
+    readonly targetId: string;
+    readonly expectedOutcome: 'success' | 'failure';
+    readonly acquisitionDecisionDigest: unknown;
+  }
+): boolean {
+  if (
+    typeof input.acquisitionDecisionDigest !== 'string' ||
+    input.acquisitionDecisionDigest.length === 0
+  ) {
+    return false;
+  }
   const orm = drizzle(coreSqlite);
-  const hasTable =
-    orm.get(
-      sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'control_executions'`
-    ) !== undefined;
-  if (!hasTable) return null;
-  const row = orm.get<{ readonly ownerJson: string }>(sql`
-    SELECT owner_json AS ownerJson
+  const rootRow = orm.get<{
+    readonly ownerJson: string;
+    readonly workId: string;
+    readonly definitionVersion: string;
+    readonly phase: string;
+  }>(sql`
+    SELECT owner_json AS ownerJson,
+           work_id AS workId,
+           definition_version AS definitionVersion,
+           phase
     FROM control_executions
-    WHERE id = ${executionId}
+    WHERE id = ${input.executionId}
     LIMIT 1
   `);
-  if (!row) return null;
-  try {
-    const parsed = JSON.parse(row.ownerJson) as Record<string, unknown>;
-    if (parsed.kind === 'server') return { kind: 'server' };
-    if (
-      parsed.kind === 'workspace' &&
-      typeof parsed.workspaceId === 'string' &&
-      parsed.workspaceId.length > 0
-    ) {
-      return { kind: 'workspace', workspaceId: parsed.workspaceId };
-    }
-    return null;
-  } catch {
-    return null;
+  if (!rootRow) return false;
+  if (rootRow.definitionVersion !== CORE_IMAGE_ACQUIRE_DEFINITION || rootRow.phase !== 'closed') {
+    return false;
   }
+  try {
+    const owner = JSON.parse(rootRow.ownerJson) as Record<string, unknown>;
+    if (owner.kind !== 'server') return false;
+  } catch {
+    return false;
+  }
+  const stepRow = orm.get<{
+    readonly state: string;
+    readonly controlJson: string;
+    readonly invocationJson: string;
+  }>(sql`
+    SELECT state,
+           control_json AS controlJson,
+           invocation_json AS invocationJson
+    FROM control_execution_steps
+    WHERE execution_id = ${input.executionId}
+      AND step_id = ${input.stepId}
+    LIMIT 1
+  `);
+  if (!stepRow) return false;
+  const expectedStepState = input.expectedOutcome === 'success' ? 'completed' : 'failed';
+  if (stepRow.state !== expectedStepState) return false;
+  try {
+    const control = JSON.parse(stepRow.controlJson) as {
+      readonly workId?: unknown;
+      readonly target?: { readonly targetId?: unknown } | null;
+      readonly outputRefs?: unknown;
+    };
+    const invocation = JSON.parse(stepRow.invocationJson) as {
+      readonly carriage?: { readonly operation?: unknown; readonly requestId?: unknown } | null;
+    };
+    if (
+      control.workId !== rootRow.workId ||
+      invocation.carriage?.operation !== 'image.acquire' ||
+      invocation.carriage?.requestId !== input.requestId ||
+      typeof control.target?.targetId !== 'string' ||
+      control.target.targetId !== input.targetId ||
+      !Array.isArray(control.outputRefs) ||
+      control.outputRefs.length !== 1 ||
+      control.outputRefs[0] !== input.acquisitionDecisionDigest
+    ) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
 }
 
-/** Verifies Core's committed image handoff before Native records a prepared-image receipt (WB3 / RB04 / RB05). */
+/**
+ * Verifies Core's committed image handoff before Native records a prepared-image receipt (WB3 / RB04 / RB05 / B-5).
+ * Reads committed `host_native_handoff_outbox` + `control_executions` + `control_execution_steps` directly;
+ * takes NO caller `originalExecution` and has NO metadata fallback.
+ */
 export function isCoreCommittedImageHandoffValid(
   openPeerRead: OpenReadOnlyPeerFn,
   dataRoot: string,
@@ -1483,17 +1586,12 @@ export function isCoreCommittedImageHandoffValid(
     readonly outcome:
       | { readonly kind: 'success'; readonly imageDigest: string }
       | { readonly kind: 'failure' };
-  },
-  originalExecution?: {
-    readonly execution: {
-      readonly owner:
-        | { readonly kind: 'server' }
-        | { readonly kind: 'workspace'; readonly workspaceId: string };
-      readonly executionId: string;
-    };
-    readonly stepId: string;
   }
 ): boolean {
+  const expectedDigest =
+    settlement.outcome.kind === 'success'
+      ? settlement.outcome.imageDigest
+      : 'failure:effect_failed';
   const coreCheck = withOptionalPeerRead(openPeerRead, coreDbPath(dataRoot), (coreSqlite) => {
     const outbox = readHostNativeHandoffOutboxRow(
       coreSqlite,
@@ -1501,87 +1599,54 @@ export function isCoreCommittedImageHandoffValid(
       settlement.requestId,
       'image-prepared'
     );
-    const desired = readNanoHostDesiredObject(coreSqlite, targetId, settlement.requestId);
-    const rawExpected =
-      (outbox?.projection?.originalExecutionRef as Record<string, unknown> | undefined) ??
-      (desired?.settlementMeta?.originalExecutionRef as Record<string, unknown> | undefined);
-    const expectedExecutionId =
-      rawExpected &&
-      typeof rawExpected === 'object' &&
-      !Array.isArray(rawExpected) &&
-      typeof rawExpected.executionId === 'string'
-        ? rawExpected.executionId
-        : null;
-    const expectedExecutionOwner =
-      expectedExecutionId !== null
-        ? readControlExecutionOwnerFromCoreSqlite(coreSqlite, expectedExecutionId)
-        : null;
-    return { outbox, desired, expectedExecutionOwner };
-  });
-  // RB04: Fail closed whenever Core decision or desired object is missing or unreadable.
-  if (!coreCheck.ok || coreCheck.value.desired === null) {
-    return false;
-  }
-  const { outbox, desired, expectedExecutionOwner } = coreCheck.value;
-  const expectedDigest =
-    settlement.outcome.kind === 'success'
-      ? settlement.outcome.imageDigest
-      : 'failure:effect_failed';
-  const meta = desired.settlementMeta ?? {};
-  // C9 (A12 / UB8 / BR9 / BR17 / R10): Compare COMPLETE execution identity (`executionId`,
-  // `stepId`, and committed `owner`). When Core has no original execution, a caller-supplied
-  // execution MUST be refused; when Core has one, missing or mismatched owner/execution/step fails closed.
-  const executionMatches = (proj: Record<string, unknown>): boolean => {
-    const rawExpected = proj.originalExecutionRef ?? meta.originalExecutionRef;
-    if (rawExpected === undefined || rawExpected === null) {
-      return originalExecution === undefined;
+    if (outbox === null) return false;
+    if (outbox.originalKey !== settlement.requestId || outbox.resultDigest !== expectedDigest) {
+      return false;
     }
-    if (typeof rawExpected !== 'object' || Array.isArray(rawExpected)) return false;
-    const expectedRef = rawExpected as Record<string, unknown>;
+    const proj = outbox.projection;
     if (
-      typeof expectedRef.executionId !== 'string' ||
-      typeof expectedRef.stepId !== 'string' ||
-      !originalExecution ||
-      expectedExecutionOwner === null
+      proj.requestId !== settlement.requestId ||
+      proj.resultDigest !== expectedDigest ||
+      proj.operation !== settlement.operation ||
+      proj.authoredArtifactId !== settlement.authoredArtifactId ||
+      proj.authoredArtifactVersion !== settlement.authoredArtifactVersion ||
+      proj.authoredContentDigest !== settlement.authoredContentDigest ||
+      proj.inputDigest !== settlement.inputDigest
     ) {
       return false;
     }
-    return (
-      originalExecution.execution.executionId === expectedRef.executionId &&
-      originalExecution.stepId === expectedRef.stepId &&
-      isDeepStrictEqual(originalExecution.execution.owner, expectedExecutionOwner)
-    );
-  };
-  // RB05: Verify FULL committed build/acquire input projection as well as output digest.
-  const projectionMatches = (proj: Record<string, unknown>): boolean =>
-    proj.operation === settlement.operation &&
-    proj.authoredArtifactId === settlement.authoredArtifactId &&
-    proj.authoredArtifactVersion === settlement.authoredArtifactVersion &&
-    proj.authoredContentDigest === settlement.authoredContentDigest &&
-    proj.inputDigest === settlement.inputDigest &&
-    executionMatches(proj);
-  if (outbox !== null) {
-    return (
-      outbox.originalKey === settlement.requestId &&
-      outbox.resultDigest === expectedDigest &&
-      projectionMatches(outbox.projection)
-    );
-  }
-  const matchesHandoff = (candidate: unknown): boolean => {
-    if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    const rawRef = proj.originalExecutionRef;
+    if (settlement.operation === 'image.build') {
+      // B-4 / B-5: Image build has no Core execution step definition; any originalExecutionRef fails closed.
+      return (
+        (rawRef === undefined || rawRef === null) && proj.acquisitionDecisionDigest === undefined
+      );
+    }
+    if (rawRef === undefined || rawRef === null) {
+      return proj.acquisitionDecisionDigest === undefined;
+    }
+    if (typeof rawRef !== 'object' || Array.isArray(rawRef)) return false;
+    const refRecord = rawRef as Record<string, unknown>;
+    const refKeys = Object.keys(refRecord).filter((k) => refRecord[k] !== undefined);
+    if (
+      refKeys.length !== 2 ||
+      typeof refRecord.executionId !== 'string' ||
+      refRecord.executionId.length === 0 ||
+      typeof refRecord.stepId !== 'string' ||
+      refRecord.stepId.length === 0
+    ) {
       return false;
     }
-    const h = candidate as Record<string, unknown>;
-    return (
-      h.handoffKind === 'image-prepared' &&
-      h.originalKey === settlement.requestId &&
-      h.resultDigest === expectedDigest
-    );
-  };
-  return (
-    (matchesHandoff(meta.pendingNativeHandoff) || matchesHandoff(meta.completedNativeHandoff)) &&
-    projectionMatches(meta)
-  );
+    return verifyCommittedCoreImageAcquireStep(coreSqlite, {
+      executionId: refRecord.executionId,
+      stepId: refRecord.stepId,
+      requestId: settlement.requestId,
+      targetId,
+      expectedOutcome: settlement.outcome.kind,
+      acquisitionDecisionDigest: proj.acquisitionDecisionDigest,
+    });
+  });
+  return coreCheck.ok && coreCheck.value;
 }
 
 /** Builds Core-journal hooks for authoritative target epoch and Native handoff receipt verification (WB3 / WB4). */

@@ -1,9 +1,5 @@
 import type { HostObjectStatus } from '@openkit/worker-protocol';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
-import type {
-  CoreWriteReceiptDisposition,
-  CoreWriteReceiptLookupResult,
-} from './core-write-receipts.js';
 
 /** Closed set of Core desired Host object kinds (B-P1..B-P5). */
 type DesiredObjectKind = 'image' | 'sandbox' | 'storage' | 'transfer';
@@ -127,6 +123,11 @@ export interface DesiredObjectRecordState {
   readonly allocationState: DesiredAllocationState;
   readonly obligations: readonly DesiredBoundObligation[];
   readonly lastStatus: HostObjectStatus | null;
+  readonly releaseProved?: boolean | undefined;
+  readonly retainedExactStopProof?: Readonly<Record<string, unknown>> | null | undefined;
+  readonly lastObservedEpoch?: string | null | undefined;
+  readonly lastObservedSeq?: number | null | undefined;
+  readonly lastObservedAttempt?: number | null | undefined;
   readonly refusalRecords: readonly DesiredRefusalRecord[];
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -142,7 +143,6 @@ export interface DesiredObjectDecisionState {
   readonly currentRevision: number;
   readonly existing: DesiredObjectRecordState | null;
   readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
-  readonly existingReceipt: CoreWriteReceiptLookupResult;
 }
 
 /**
@@ -156,6 +156,8 @@ export type DesiredObjectDecideEvent =
       readonly inputDigest: string;
       readonly spec: Readonly<Record<string, unknown>>;
       readonly specDigest: string;
+      readonly initialWant?: DesiredObjectWant | undefined;
+      readonly originEpochId?: string | null | undefined;
       readonly incarnationId?: string | null | undefined;
       readonly createRequestId?: string | null | undefined;
       readonly pinnedReady: DesiredAuthoritativeReadyContext | null;
@@ -188,6 +190,15 @@ export type DesiredObjectDecideEvent =
       readonly appliedDesiredRevision: number;
       readonly status: HostObjectStatus | null;
       readonly requiresPreparedImageHandoff: boolean;
+      readonly awaitsAttachedStorageDelete?: boolean | undefined;
+      readonly sandboxStopHandoffDigest?: string | undefined;
+      readonly contradictoryFinal?:
+        | {
+            readonly reason: string;
+            readonly failedCheck: string;
+            readonly adjudicatedStatus: HostObjectStatus;
+          }
+        | undefined;
       readonly observedAt: string;
     }
   | {
@@ -205,6 +216,12 @@ export type DesiredObjectDecideEvent =
       readonly resultDigest: string;
       readonly receiverDecision: 'committed' | 'refused';
       readonly refusalReason?: string | undefined;
+      readonly observedAt: string;
+    }
+  | {
+      readonly kind: 'record-staged-transfer';
+      readonly originalKey: CoreWriteOriginalKey;
+      readonly inputDigest: string;
       readonly observedAt: string;
     }
   | {
@@ -230,14 +247,6 @@ export interface DesiredAllocationTransition {
   readonly createRequestId: string;
   readonly nextState: Exclude<DesiredAllocationState, 'none' | 'open'>;
   readonly observedAt: string;
-}
-
-/** Deciding receipt row to persist in `idempotency_requests` in the same tx (B-P4, SUP-W1-RECEIPTS-1214). */
-interface DesiredReceiptMutation {
-  readonly originalKey: CoreWriteOriginalKey;
-  readonly inputDigest: string;
-  readonly disposition: CoreWriteReceiptDisposition;
-  readonly revision: number;
 }
 
 /** Downstream cross-store handoff to start ONLY after the Core transaction commits (B-P5). */
@@ -270,12 +279,11 @@ type DesiredDecideRefusalCode =
 
 /** Complete deterministic output of one call to `decideDesiredObjectTransition` (B-P1..B-P5). */
 export interface DesiredObjectDecideOutput {
-  readonly disposition: 'mutated' | 'no-change' | 'exact-replay' | 'refused';
+  readonly disposition: 'mutated' | 'no-change' | 'refused';
   readonly nextRevision: number;
   readonly nextObject: DesiredObjectRecordState | null;
   readonly stepTransitions: readonly DesiredStepTransition[];
   readonly allocationTransitions: readonly DesiredAllocationTransition[];
-  readonly receiptsToRecord: readonly DesiredReceiptMutation[];
   readonly handoffsToStart: readonly DesiredHandoffStart[];
   readonly waiterAnswers: readonly DesiredWaiterAnswer[];
   readonly refusalRecord: DesiredRefusalRecord | null;
@@ -330,7 +338,6 @@ function refusedOutput(
     nextObject: state.existing,
     stepTransitions: [],
     allocationTransitions: [],
-    receiptsToRecord: [],
     handoffsToStart: [],
     waiterAnswers: [],
     refusalRecord: null,
@@ -345,37 +352,9 @@ function noChangeOutput(state: DesiredObjectDecisionState): DesiredObjectDecideO
     nextObject: state.existing,
     stepTransitions: [],
     allocationTransitions: [],
-    receiptsToRecord: [],
     handoffsToStart: [],
     waiterAnswers: [],
     refusalRecord: null,
-  };
-}
-
-function exactReplayOutput(state: DesiredObjectDecisionState): DesiredObjectDecideOutput {
-  return {
-    disposition: 'exact-replay',
-    nextRevision: state.currentRevision,
-    nextObject: state.existing,
-    stepTransitions: [],
-    allocationTransitions: [],
-    receiptsToRecord: [],
-    handoffsToStart: [],
-    waiterAnswers: [],
-    refusalRecord: null,
-  };
-}
-
-function makeReceiptMutation(
-  event: Exclude<DesiredObjectDecideEvent, { readonly kind: 'sync-emit' }>,
-  revision: number,
-  disposition: CoreWriteReceiptDisposition = 'product-committed'
-): DesiredReceiptMutation {
-  return {
-    originalKey: event.originalKey,
-    inputDigest: event.inputDigest,
-    disposition,
-    revision,
   };
 }
 
@@ -448,20 +427,6 @@ export function decideDesiredObjectTransition(
   state: DesiredObjectDecisionState,
   event: DesiredObjectDecideEvent
 ): DesiredObjectDecideOutput {
-  // I6: Keyed events check existing receipt identity/digest independently of mutable row contents.
-  if (event.kind !== 'sync-emit') {
-    if (state.existingReceipt.status === 'input-conflict') {
-      return refusedOutput(
-        state,
-        'input_digest_conflict',
-        `Original key ${event.originalKey.key} already committed with a different input digest.`
-      );
-    }
-    if (state.existingReceipt.status === 'match') {
-      return exactReplayOutput(state);
-    }
-  }
-
   switch (event.kind) {
     case 'admit': {
       if (state.existing !== null) {
@@ -474,35 +439,41 @@ export function decideDesiredObjectTransition(
         }
         return noChangeOutput(state);
       }
-      if (!state.authoritativeReady || !event.pinnedReady) {
-        return refusedOutput(
-          state,
-          'missing_authoritative_epoch',
-          'Admitting a desired object requires an authoritative Ready physical Epoch.'
-        );
+      const initialWant = event.initialWant ?? 'run';
+      if (initialWant === 'run') {
+        if (!state.authoritativeReady || !event.pinnedReady) {
+          return refusedOutput(
+            state,
+            'missing_authoritative_epoch',
+            'Admitting a desired object requires an authoritative Ready physical Epoch.'
+          );
+        }
+        if (
+          event.pinnedReady.targetId !== state.targetId ||
+          state.authoritativeReady.targetId !== state.targetId ||
+          event.pinnedReady.connectionId !== state.authoritativeReady.connectionId ||
+          event.pinnedReady.connectionGeneration !==
+            state.authoritativeReady.connectionGeneration ||
+          event.pinnedReady.deploymentId !== state.authoritativeReady.deploymentId ||
+          event.pinnedReady.identityId !== state.authoritativeReady.identityId ||
+          event.pinnedReady.receiptStoreId !== state.authoritativeReady.receiptStoreId
+        ) {
+          return refusedOutput(
+            state,
+            'connection_mismatch',
+            'Pinned Ready context does not match the current authoritative Ready session.'
+          );
+        }
+        if (event.pinnedReady.physicalEpoch !== state.authoritativeReady.physicalEpoch) {
+          return refusedOutput(
+            state,
+            'epoch_mismatch',
+            `Pinned physicalEpoch ${event.pinnedReady.physicalEpoch} disagrees with authoritative Epoch ${state.authoritativeReady.physicalEpoch}.`
+          );
+        }
       }
-      if (
-        event.pinnedReady.targetId !== state.targetId ||
-        state.authoritativeReady.targetId !== state.targetId ||
-        event.pinnedReady.connectionId !== state.authoritativeReady.connectionId ||
-        event.pinnedReady.connectionGeneration !== state.authoritativeReady.connectionGeneration ||
-        event.pinnedReady.deploymentId !== state.authoritativeReady.deploymentId ||
-        event.pinnedReady.identityId !== state.authoritativeReady.identityId ||
-        event.pinnedReady.receiptStoreId !== state.authoritativeReady.receiptStoreId
-      ) {
-        return refusedOutput(
-          state,
-          'connection_mismatch',
-          'Pinned Ready context does not match the current authoritative Ready session.'
-        );
-      }
-      if (event.pinnedReady.physicalEpoch !== state.authoritativeReady.physicalEpoch) {
-        return refusedOutput(
-          state,
-          'epoch_mismatch',
-          `Pinned physicalEpoch ${event.pinnedReady.physicalEpoch} disagrees with authoritative Epoch ${state.authoritativeReady.physicalEpoch}.`
-        );
-      }
+      const resolvedOriginEpoch =
+        state.authoritativeReady?.physicalEpoch ?? event.originEpochId ?? '';
       if (state.kind === 'sandbox') {
         if (!event.incarnationId || !event.createRequestId) {
           return refusedOutput(
@@ -512,7 +483,9 @@ export function decideDesiredObjectTransition(
           );
         }
         if (
+          initialWant === 'run' &&
           typeof event.spec.originPhysicalEpoch === 'string' &&
+          state.authoritativeReady &&
           event.spec.originPhysicalEpoch !== state.authoritativeReady.physicalEpoch
         ) {
           return refusedOutput(
@@ -536,12 +509,12 @@ export function decideDesiredObjectTransition(
         targetId: state.targetId,
         objectId: state.objectId,
         kind: state.kind,
-        want: 'run',
+        want: initialWant,
         spec: event.spec,
         specDigest: event.specDigest,
         desiredRevision: nextRevision,
         contactLevel: 0,
-        originEpochId: state.authoritativeReady.physicalEpoch,
+        originEpochId: resolvedOriginEpoch,
         incarnationId: event.incarnationId ?? null,
         createRequestId: event.createRequestId ?? null,
         stepOutcome: { state: 'open' },
@@ -549,6 +522,11 @@ export function decideDesiredObjectTransition(
         allocationState: event.admitAllocation ? 'open' : 'none',
         obligations: event.initialObligations.map((obligation) => ({ ...obligation })),
         lastStatus: null,
+        releaseProved: false,
+        retainedExactStopProof: null,
+        lastObservedEpoch: null,
+        lastObservedSeq: null,
+        lastObservedAttempt: null,
         refusalRecords: [],
         createdAt: event.observedAt,
         updatedAt: event.observedAt,
@@ -561,7 +539,6 @@ export function decideDesiredObjectTransition(
         nextObject,
         stepTransitions: [],
         allocationTransitions: [],
-        receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
         handoffsToStart: [],
         waiterAnswers: [],
         refusalRecord: null,
@@ -591,7 +568,6 @@ export function decideDesiredObjectTransition(
         nextObject,
         stepTransitions: [],
         allocationTransitions: [],
-        receiptsToRecord: [],
         handoffsToStart: [],
         waiterAnswers: [],
         refusalRecord: null,
@@ -663,9 +639,10 @@ export function decideDesiredObjectTransition(
           allocationState:
             existing.allocationState === 'open' ? 'closed-cancelled' : existing.allocationState,
           obligations: nextObligations,
+          releaseProved: true,
           updatedAt: event.observedAt,
           settledAt: existing.settledAt ?? event.observedAt,
-          forgottenAt: event.observedAt,
+          forgottenAt: null,
         };
         const waiterAnswers =
           existing.stepOutcome.state === 'open'
@@ -677,7 +654,6 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions,
           allocationTransitions,
-          receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
           handoffsToStart: [],
           waiterAnswers,
           refusalRecord: null,
@@ -704,7 +680,6 @@ export function decideDesiredObjectTransition(
         nextObject,
         stepTransitions: [],
         allocationTransitions: [],
-        receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
         handoffsToStart: [],
         waiterAnswers: [],
         refusalRecord: null,
@@ -766,7 +741,6 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions: [],
           allocationTransitions: [],
-          receiptsToRecord: [makeReceiptMutation(event, state.currentRevision)],
           handoffsToStart: [],
           waiterAnswers: [],
           refusalRecord,
@@ -780,9 +754,17 @@ export function decideDesiredObjectTransition(
         resultDigest: event.resultDigest,
         completedAt: event.observedAt,
       };
+      // B-2 (R8): Exposed object in withdrawn/cleanup/failed/unknown context requires valid release proof
+      // before advancing to `forget`. Normal non-withdrawn success completion proves completion (T:149).
       const hasOpenDuty =
         existing.obligations.some((o) => o.open) || existing.allocationState === 'open';
-      const canForget = !hasOpenDuty;
+      const normalSuccessCompleted =
+        existing.want === 'run' &&
+        existing.stepOutcome.state === 'succeeded' &&
+        existing.releaseProved !== false;
+      const releaseSatisfied =
+        existing.contactLevel === 0 || existing.releaseProved === true || normalSuccessCompleted;
+      const canForget = !hasOpenDuty && releaseSatisfied;
       const nextRevision =
         canForget && existing.want !== 'forget' ? state.currentRevision + 1 : state.currentRevision;
       const nextObject: DesiredObjectRecordState = {
@@ -791,7 +773,8 @@ export function decideDesiredObjectTransition(
         want: canForget ? 'forget' : existing.want,
         desiredRevision:
           canForget && existing.want !== 'forget' ? nextRevision : existing.desiredRevision,
-        forgottenAt: canForget ? (existing.forgottenAt ?? event.observedAt) : existing.forgottenAt,
+        // B-2: Forget decision and tombstone row closure are separate; row closes only after Host omission.
+        forgottenAt: existing.forgottenAt,
         updatedAt: event.observedAt,
       };
       const waiterAnswers =
@@ -809,9 +792,36 @@ export function decideDesiredObjectTransition(
         nextObject,
         stepTransitions: [],
         allocationTransitions: [],
-        receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
         handoffsToStart: [],
         waiterAnswers,
+        refusalRecord: null,
+      };
+    }
+
+    case 'record-staged-transfer': {
+      const existing = state.existing;
+      if (!existing) {
+        return refusedOutput(
+          state,
+          'object_not_found',
+          `Desired object ${state.objectId} not found.`
+        );
+      }
+      if (existing.want === 'forget') {
+        return noChangeOutput(state);
+      }
+      const nextObject: DesiredObjectRecordState = {
+        ...existing,
+        updatedAt: event.observedAt,
+      };
+      return {
+        disposition: 'mutated',
+        nextRevision: state.currentRevision,
+        nextObject,
+        stepTransitions: [],
+        allocationTransitions: [],
+        handoffsToStart: [],
+        waiterAnswers: [],
         refusalRecord: null,
       };
     }
@@ -833,6 +843,13 @@ export function decideDesiredObjectTransition(
           state,
           'epoch_mismatch',
           `Epoch closure for ${event.closedEpochId} does not match object originEpochId ${existing.originEpochId}.`
+        );
+      }
+      if (event.successorEpochId === event.closedEpochId) {
+        return refusedOutput(
+          state,
+          'epoch_mismatch',
+          `Epoch closure requires a distinct successor Epoch (got ${event.successorEpochId}).`
         );
       }
       const nextRevision = state.currentRevision + 1;
@@ -868,9 +885,10 @@ export function decideDesiredObjectTransition(
         allocationState:
           existing.allocationState === 'open' ? 'released' : existing.allocationState,
         obligations: nextObligations,
+        releaseProved: true,
         updatedAt: event.observedAt,
         settledAt: existing.settledAt ?? event.observedAt,
-        forgottenAt: canForget ? event.observedAt : existing.forgottenAt,
+        forgottenAt: existing.forgottenAt,
       };
       const waiterAnswers =
         existing.stepOutcome.state === 'open'
@@ -882,7 +900,6 @@ export function decideDesiredObjectTransition(
         nextObject,
         stepTransitions,
         allocationTransitions,
-        receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
         handoffsToStart: [],
         waiterAnswers,
         refusalRecord: null,
@@ -898,10 +915,44 @@ export function decideDesiredObjectTransition(
           `Desired object ${state.objectId} not found.`
         );
       }
-      if (existing.want === 'forget' || event.status === null) {
+      // B-2: Tombstone row closure happens ONLY after `want === 'forget'` was sent AND
+      // Host applied `desiredRevision` AND Host full inventory omits this object (`status === null`).
+      // Omission alone NEVER proves release for any non-forget object.
+      if (event.status === null) {
+        if (
+          existing.want === 'forget' &&
+          existing.forgottenAt === null &&
+          event.appliedDesiredRevision >= existing.desiredRevision
+        ) {
+          const nextRevision = state.currentRevision + 1;
+          const nextObject: DesiredObjectRecordState = {
+            ...existing,
+            forgottenAt: event.observedAt,
+            updatedAt: event.observedAt,
+          };
+          return {
+            disposition: 'mutated',
+            nextRevision,
+            nextObject,
+            stepTransitions: [],
+            allocationTransitions: [],
+            handoffsToStart: [],
+            waiterAnswers: [],
+            refusalRecord: null,
+          };
+        }
+        return noChangeOutput(state);
+      }
+      if (existing.want === 'forget') {
         return noChangeOutput(state);
       }
       const status = event.status;
+      const attempt = 'attempt' in status ? status.attempt : null;
+      const observedCoords = {
+        lastObservedEpoch: event.syncEpoch,
+        lastObservedSeq: event.syncSeq,
+        lastObservedAttempt: attempt,
+      };
 
       const recordNonProof = (reason: string): DesiredObjectDecideOutput => {
         const refusalRecord: DesiredRefusalRecord = {
@@ -923,7 +974,6 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions: [],
           allocationTransitions: [],
-          receiptsToRecord: [makeReceiptMutation(event, state.currentRevision)],
           handoffsToStart: [],
           waiterAnswers: [],
           refusalRecord,
@@ -932,7 +982,8 @@ export function decideDesiredObjectTransition(
 
       const recordContradictoryFinal = (
         reason: string,
-        failedCheck: string
+        failedCheck: string,
+        adjudicatedStatus?: HostObjectStatus
       ): DesiredObjectDecideOutput => {
         const refusalRecord: DesiredRefusalRecord = {
           objectId: state.objectId,
@@ -977,8 +1028,11 @@ export function decideDesiredObjectTransition(
           allocationState:
             existing.allocationState === 'open' ? 'closed-failed' : existing.allocationState,
           obligations: nextObligations,
+          ...(adjudicatedStatus ? { lastStatus: adjudicatedStatus, ...observedCoords } : {}),
+          releaseProved: false,
           refusalRecords: [...existing.refusalRecords, refusalRecord],
           settledAt: existing.settledAt ?? event.observedAt,
+          forgottenAt: null,
           updatedAt: event.observedAt,
         };
         const waiterAnswers = buildWaiterAnswers(
@@ -993,43 +1047,158 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions,
           allocationTransitions,
-          receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
           handoffsToStart: [],
           waiterAnswers,
           refusalRecord,
         };
       };
 
-      // I4 / B-P2: Outcome lock is absorbing once terminal. Only post-Absent cleanup may advance want -> forget.
-      if (existing.stepOutcome.state !== 'open') {
-        if (
-          status.phase === 'absent' &&
-          existing.want === 'absent' &&
-          existing.handoff.state !== 'pending' &&
-          existing.obligations.every((o) => !o.open) &&
-          existing.allocationState !== 'open'
-        ) {
-          const proof = status.proof;
-          const validAbsent =
-            proof.kind === 'never_started'
-              ? existing.contactLevel < 2 &&
-                event.syncEpoch === existing.originEpochId &&
-                event.appliedDesiredRevision >= existing.desiredRevision
-              : proof.kind === 'exact_stop' &&
-                state.kind === 'sandbox' &&
-                proof.incarnationId === existing.incarnationId &&
-                proof.sandboxId === (existing.spec.sandboxId ?? existing.incarnationId) &&
-                proof.originPhysicalEpoch === existing.originEpochId;
-          if (!validAbsent) {
-            return recordNonProof('invalid_post_settlement_absence_proof');
+      const isValidAbsenceProof = (
+        proof: Extract<HostObjectStatus, { readonly phase: 'absent' }>['proof']
+      ): { readonly ok: true } | { readonly ok: false; readonly reason: string } => {
+        if (proof.kind === 'never_started') {
+          if (existing.contactLevel >= 2) {
+            return { ok: false, reason: 'never_started_after_host_contact' };
           }
-          const nextRevision = state.currentRevision + 1;
+          if (event.syncEpoch !== existing.originEpochId) {
+            return { ok: false, reason: 'never_started_wrong_epoch' };
+          }
+          if (event.appliedDesiredRevision < existing.desiredRevision) {
+            return { ok: false, reason: 'never_started_before_withdrawal_revision' };
+          }
+          if (existing.obligations.some((o) => o.open && o.receiptRequired)) {
+            return { ok: false, reason: 'never_started_cannot_satisfy_required_receipt' };
+          }
+          return { ok: true };
+        }
+        if (proof.kind === 'exact_stop') {
+          if (
+            state.kind !== 'sandbox' ||
+            proof.incarnationId !== existing.incarnationId ||
+            proof.sandboxId !== (existing.spec.sandboxId ?? existing.incarnationId) ||
+            proof.originPhysicalEpoch !== existing.originEpochId ||
+            proof.observingPhysicalEpoch !== event.syncEpoch ||
+            proof.originPhysicalEpoch !== event.syncEpoch
+          ) {
+            return { ok: false, reason: 'exact_stop_identity_or_epoch_mismatch' };
+          }
+          return { ok: true };
+        }
+        if (proof.kind === 'epoch_replacement') {
+          if (
+            proof.originPhysicalEpoch !== existing.originEpochId ||
+            proof.observingPhysicalEpoch !== event.syncEpoch ||
+            proof.observingPhysicalEpoch === proof.originPhysicalEpoch ||
+            proof.fenceRef.length === 0
+          ) {
+            return { ok: false, reason: 'epoch_replacement_mismatch' };
+          }
+          if (existing.obligations.some((o) => o.open && o.receiptRequired)) {
+            return { ok: false, reason: 'epoch_replacement_cannot_satisfy_required_receipt' };
+          }
+          return { ok: true };
+        }
+        if (proof.kind === 'operator_fence') {
+          if (proof.attestationRef.length === 0) {
+            return { ok: false, reason: 'operator_fence_missing_attestation' };
+          }
+          if (existing.obligations.some((o) => o.open && o.receiptRequired)) {
+            return { ok: false, reason: 'operator_fence_cannot_satisfy_required_receipt' };
+          }
+          return { ok: true };
+        }
+        return { ok: false, reason: 'unsupported_absent_proof' };
+      };
+
+      if (event.contradictoryFinal) {
+        return recordContradictoryFinal(
+          event.contradictoryFinal.reason,
+          event.contradictoryFinal.failedCheck,
+          event.contradictoryFinal.adjudicatedStatus
+        );
+      }
+
+      // I4 / B-P2 / B-2: Outcome lock is absorbing once terminal.
+      // Post-settlement absence proof records release evidence without overwriting locked outcome/lastStatus,
+      // can start a late idle-delete handoff, and advances `want -> 'forget'` once no duty/handoff blocks.
+      if (existing.stepOutcome.state !== 'open') {
+        if (status.phase === 'absent' && existing.want === 'absent') {
+          const check = isValidAbsenceProof(status.proof);
+          if (!check.ok) {
+            return recordNonProof(check.reason);
+          }
+          const openIdleDelete = existing.obligations.find(
+            (o) => o.kind === 'idle-delete' && o.open
+          );
+          if (
+            status.proof.kind === 'exact_stop' &&
+            openIdleDelete &&
+            existing.handoff.state !== 'pending' &&
+            event.sandboxStopHandoffDigest
+          ) {
+            const handoffKey = openIdleDelete.occurrenceId ?? state.objectId;
+            const nextHandoff: DesiredHandoffState = {
+              state: 'pending',
+              handoffKind: 'sandbox-runtime',
+              originalKey: handoffKey,
+              resultDigest: event.sandboxStopHandoffDigest,
+            };
+            const allocationTransitions: DesiredAllocationTransition[] =
+              existing.allocationState === 'open' && existing.createRequestId
+                ? [
+                    {
+                      createRequestId: existing.createRequestId,
+                      nextState: 'released',
+                      observedAt: event.observedAt,
+                    },
+                  ]
+                : [];
+            const nextObject: DesiredObjectRecordState = {
+              ...existing,
+              contactLevel: 2,
+              allocationState:
+                existing.allocationState === 'open' ? 'released' : existing.allocationState,
+              handoff: nextHandoff,
+              releaseProved: true,
+              retainedExactStopProof: status.proof,
+              updatedAt: event.observedAt,
+            };
+            return {
+              disposition: 'mutated',
+              nextRevision: state.currentRevision,
+              nextObject,
+              stepTransitions: [],
+              allocationTransitions,
+              handoffsToStart: [
+                {
+                  objectId: state.objectId,
+                  handoffKind: 'sandbox-runtime',
+                  originalKey: handoffKey,
+                  resultDigest: event.sandboxStopHandoffDigest,
+                },
+              ],
+              waiterAnswers: [],
+              refusalRecord: null,
+            };
+          }
+          const hasOpenDuty =
+            existing.obligations.some((o) => o.open) || existing.allocationState === 'open';
+          const canForget =
+            existing.handoff.state !== 'pending' &&
+            !hasOpenDuty &&
+            !event.awaitsAttachedStorageDelete;
+          if (!canForget && existing.releaseProved === true && status.proof.kind !== 'exact_stop') {
+            return noChangeOutput(state);
+          }
+          const nextRevision = canForget ? state.currentRevision + 1 : state.currentRevision;
           const nextObject: DesiredObjectRecordState = {
             ...existing,
-            want: 'forget',
-            desiredRevision: nextRevision,
+            want: canForget ? 'forget' : existing.want,
+            desiredRevision: canForget ? nextRevision : existing.desiredRevision,
             contactLevel: 2,
-            forgottenAt: event.observedAt,
+            releaseProved: true,
+            ...(status.proof.kind === 'exact_stop' ? { retainedExactStopProof: status.proof } : {}),
+            forgottenAt: existing.forgottenAt,
             updatedAt: event.observedAt,
           };
           return {
@@ -1038,7 +1207,6 @@ export function decideDesiredObjectTransition(
             nextObject,
             stepTransitions: [],
             allocationTransitions: [],
-            receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
             handoffsToStart: [],
             waiterAnswers: [],
             refusalRecord: null,
@@ -1052,20 +1220,11 @@ export function decideDesiredObjectTransition(
           return recordNonProof('absent_reported_while_want_run');
         }
         const proof = status.proof;
+        const check = isValidAbsenceProof(proof);
+        if (!check.ok) {
+          return recordNonProof(check.reason);
+        }
         if (proof.kind === 'never_started') {
-          if (existing.contactLevel >= 2) {
-            return recordNonProof('never_started_after_host_contact');
-          }
-          if (event.syncEpoch !== existing.originEpochId) {
-            return recordNonProof('never_started_wrong_epoch');
-          }
-          if (event.appliedDesiredRevision < existing.desiredRevision) {
-            return recordNonProof('never_started_before_withdrawal_revision');
-          }
-          if (existing.obligations.some((o) => o.open && o.receiptRequired)) {
-            return recordNonProof('never_started_cannot_satisfy_required_receipt');
-          }
-          const nextRevision = state.currentRevision + 1;
           const cancelOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
             state: 'cancelled',
             reason: 'never_started',
@@ -1086,18 +1245,22 @@ export function decideDesiredObjectTransition(
                   },
                 ]
               : [];
+          const canForget = existing.handoff.state !== 'pending';
+          const nextRevision = canForget ? state.currentRevision + 1 : state.currentRevision;
           const nextObject: DesiredObjectRecordState = {
             ...existing,
-            want: 'forget',
-            desiredRevision: nextRevision,
+            want: canForget ? 'forget' : 'absent',
+            desiredRevision: canForget ? nextRevision : existing.desiredRevision,
             contactLevel: 2,
             stepOutcome: cancelOutcome,
             allocationState:
               existing.allocationState === 'open' ? 'closed-cancelled' : existing.allocationState,
             obligations: nextObligations,
             lastStatus: status,
+            ...observedCoords,
+            releaseProved: true,
             settledAt: event.observedAt,
-            forgottenAt: event.observedAt,
+            forgottenAt: null,
             updatedAt: event.observedAt,
           };
           return {
@@ -1106,7 +1269,6 @@ export function decideDesiredObjectTransition(
             nextObject,
             stepTransitions,
             allocationTransitions,
-            receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
             handoffsToStart: [],
             waiterAnswers: buildWaiterAnswers(
               state.objectId,
@@ -1118,15 +1280,84 @@ export function decideDesiredObjectTransition(
           };
         }
         if (proof.kind === 'exact_stop') {
-          if (
-            state.kind !== 'sandbox' ||
-            proof.incarnationId !== existing.incarnationId ||
-            proof.sandboxId !== (existing.spec.sandboxId ?? existing.incarnationId) ||
-            proof.originPhysicalEpoch !== existing.originEpochId
-          ) {
-            return recordNonProof('exact_stop_identity_or_epoch_mismatch');
+          const openIdleDelete = existing.obligations.find(
+            (o) => o.kind === 'idle-delete' && o.open
+          );
+          if (openIdleDelete && event.sandboxStopHandoffDigest) {
+            const handoffKey = openIdleDelete.occurrenceId ?? state.objectId;
+            const stopOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
+              state: 'succeeded',
+              settledAt: event.observedAt,
+            };
+            const nextHandoff: DesiredHandoffState = {
+              state: 'pending',
+              handoffKind: 'sandbox-runtime',
+              originalKey: handoffKey,
+              resultDigest: event.sandboxStopHandoffDigest,
+            };
+            const allocationTransitions: DesiredAllocationTransition[] =
+              existing.allocationState === 'open' && existing.createRequestId
+                ? [
+                    {
+                      createRequestId: existing.createRequestId,
+                      nextState: 'released',
+                      observedAt: event.observedAt,
+                    },
+                  ]
+                : [];
+            const nextObject: DesiredObjectRecordState = {
+              ...existing,
+              contactLevel: 2,
+              stepOutcome: stopOutcome,
+              allocationState:
+                existing.allocationState === 'open' ? 'released' : existing.allocationState,
+              handoff: nextHandoff,
+              lastStatus: status,
+              ...observedCoords,
+              releaseProved: true,
+              retainedExactStopProof: proof,
+              settledAt: event.observedAt,
+              forgottenAt: null,
+              updatedAt: event.observedAt,
+            };
+            return {
+              disposition: 'mutated',
+              nextRevision: state.currentRevision,
+              nextObject,
+              stepTransitions: [],
+              allocationTransitions,
+              handoffsToStart: [
+                {
+                  objectId: state.objectId,
+                  handoffKind: 'sandbox-runtime',
+                  originalKey: handoffKey,
+                  resultDigest: event.sandboxStopHandoffDigest,
+                },
+              ],
+              waiterAnswers: [],
+              refusalRecord: null,
+            };
           }
-          const nextRevision = state.currentRevision + 1;
+          if (event.awaitsAttachedStorageDelete) {
+            const nextObject: DesiredObjectRecordState = {
+              ...existing,
+              contactLevel: 2,
+              lastStatus: status,
+              ...observedCoords,
+              retainedExactStopProof: proof,
+              updatedAt: event.observedAt,
+            };
+            return {
+              disposition: 'mutated',
+              nextRevision: state.currentRevision,
+              nextObject,
+              stepTransitions: [],
+              allocationTransitions: [],
+              handoffsToStart: [],
+              waiterAnswers: [],
+              refusalRecord: null,
+            };
+          }
           const stopOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
             state: 'succeeded',
             settledAt: event.observedAt,
@@ -1146,18 +1377,23 @@ export function decideDesiredObjectTransition(
                   },
                 ]
               : [];
+          const canForget = existing.handoff.state !== 'pending';
+          const nextRevision = canForget ? state.currentRevision + 1 : state.currentRevision;
           const nextObject: DesiredObjectRecordState = {
             ...existing,
-            want: 'forget',
-            desiredRevision: nextRevision,
+            want: canForget ? 'forget' : 'absent',
+            desiredRevision: canForget ? nextRevision : existing.desiredRevision,
             contactLevel: 2,
             stepOutcome: stopOutcome,
             allocationState:
               existing.allocationState === 'open' ? 'released' : existing.allocationState,
             obligations: nextObligations,
             lastStatus: status,
+            ...observedCoords,
+            releaseProved: true,
+            retainedExactStopProof: proof,
             settledAt: event.observedAt,
-            forgottenAt: event.observedAt,
+            forgottenAt: null,
             updatedAt: event.observedAt,
           };
           return {
@@ -1166,7 +1402,6 @@ export function decideDesiredObjectTransition(
             nextObject,
             stepTransitions,
             allocationTransitions,
-            receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
             handoffsToStart: [],
             waiterAnswers: buildWaiterAnswers(
               state.objectId,
@@ -1177,12 +1412,63 @@ export function decideDesiredObjectTransition(
             refusalRecord: null,
           };
         }
-        return recordNonProof('unsupported_absent_proof');
+        // epoch_replacement / operator_fence
+        const fenceOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
+          state: 'unknown',
+          reason: proof.kind,
+          settledAt: event.observedAt,
+        };
+        const openBefore = existing.obligations.filter((o) => o.open);
+        const { nextObligations, stepTransitions } = closeOpenObligations(
+          existing.obligations,
+          fenceOutcome
+        );
+        const allocationTransitions: DesiredAllocationTransition[] =
+          existing.allocationState === 'open' && existing.createRequestId
+            ? [
+                {
+                  createRequestId: existing.createRequestId,
+                  nextState: 'released',
+                  observedAt: event.observedAt,
+                },
+              ]
+            : [];
+        const canForget = existing.handoff.state !== 'pending';
+        const nextRevision = canForget ? state.currentRevision + 1 : state.currentRevision;
+        const nextObject: DesiredObjectRecordState = {
+          ...existing,
+          want: canForget ? 'forget' : 'absent',
+          desiredRevision: canForget ? nextRevision : existing.desiredRevision,
+          contactLevel: 2,
+          stepOutcome: fenceOutcome,
+          allocationState:
+            existing.allocationState === 'open' ? 'released' : existing.allocationState,
+          obligations: nextObligations,
+          lastStatus: status,
+          ...observedCoords,
+          releaseProved: true,
+          settledAt: event.observedAt,
+          forgottenAt: null,
+          updatedAt: event.observedAt,
+        };
+        return {
+          disposition: 'mutated',
+          nextRevision,
+          nextObject,
+          stepTransitions,
+          allocationTransitions,
+          handoffsToStart: [],
+          waiterAnswers: buildWaiterAnswers(state.objectId, nextRevision, openBefore, fenceOutcome),
+          refusalRecord: null,
+        };
       }
 
       if (status.phase === 'unknown') {
         const hasOpenAcquire = existing.obligations.some(
           (o) => o.kind === 'image-acquire' && o.open
+        );
+        const hasOpenRetirement = existing.obligations.some(
+          (o) => o.kind === 'retirement-inspection' && o.open
         );
         if (state.kind === 'image' && hasOpenAcquire) {
           if (existing.contactLevel === 2 && stableEqual(existing.lastStatus, status)) {
@@ -1192,6 +1478,7 @@ export function decideDesiredObjectTransition(
             ...existing,
             contactLevel: 2,
             lastStatus: status,
+            ...observedCoords,
             updatedAt: event.observedAt,
           };
           return {
@@ -1200,7 +1487,29 @@ export function decideDesiredObjectTransition(
             nextObject,
             stepTransitions: [],
             allocationTransitions: [],
-            receiptsToRecord: [makeReceiptMutation(event, state.currentRevision)],
+            handoffsToStart: [],
+            waiterAnswers: [],
+            refusalRecord: null,
+          };
+        }
+        if (state.kind === 'sandbox') {
+          if (existing.contactLevel === 2 && stableEqual(existing.lastStatus, status)) {
+            return noChangeOutput(state);
+          }
+          const nextObject: DesiredObjectRecordState = {
+            ...existing,
+            contactLevel: 2,
+            lastStatus: status,
+            ...observedCoords,
+            releaseProved: false,
+            updatedAt: event.observedAt,
+          };
+          return {
+            disposition: 'mutated',
+            nextRevision: state.currentRevision,
+            nextObject,
+            stepTransitions: [],
+            allocationTransitions: [],
             handoffsToStart: [],
             waiterAnswers: [],
             refusalRecord: null,
@@ -1212,6 +1521,39 @@ export function decideDesiredObjectTransition(
             typeof status.what === 'string' && status.what.length > 0 ? status.what : 'unknown',
           settledAt: event.observedAt,
         };
+        if (state.kind === 'storage' && hasOpenRetirement) {
+          const { nextObligations, stepTransitions } = closeOpenObligations(
+            existing.obligations,
+            unknownOutcome
+          );
+          const nextRevision =
+            existing.want === 'run' ? state.currentRevision + 1 : state.currentRevision;
+          const nextObject: DesiredObjectRecordState = {
+            ...existing,
+            want: 'absent',
+            desiredRevision: existing.want === 'run' ? nextRevision : existing.desiredRevision,
+            contactLevel: 2,
+            stepOutcome: unknownOutcome,
+            obligations: nextObligations,
+            lastStatus: status,
+            ...observedCoords,
+            releaseProved: false,
+            settledAt: event.observedAt,
+            forgottenAt: null,
+            updatedAt: event.observedAt,
+          };
+          return {
+            disposition: 'mutated',
+            nextRevision,
+            nextObject,
+            stepTransitions,
+            allocationTransitions: [],
+            handoffsToStart: [],
+            waiterAnswers: [],
+            refusalRecord: null,
+          };
+        }
+        // B-2 (Q2 / R8): `unknown` NEVER discharges to `forget`; hold at `want: 'absent'` until release proof.
         const openBefore = existing.obligations.filter((o) => o.open);
         const { nextObligations, stepTransitions } = closeOpenObligations(
           existing.obligations,
@@ -1227,7 +1569,10 @@ export function decideDesiredObjectTransition(
           stepOutcome: unknownOutcome,
           obligations: nextObligations,
           lastStatus: status,
+          ...observedCoords,
+          releaseProved: false,
           settledAt: event.observedAt,
+          forgottenAt: null,
           updatedAt: event.observedAt,
         };
         return {
@@ -1236,7 +1581,6 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions,
           allocationTransitions: [],
-          receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
           handoffsToStart: [],
           waiterAnswers: buildWaiterAnswers(
             state.objectId,
@@ -1249,6 +1593,7 @@ export function decideDesiredObjectTransition(
       }
 
       if (status.phase === 'succeeded') {
+        const normalNonWithdrawn = existing.want === 'run';
         if (state.kind === 'image') {
           const resultObj =
             'result' in status && isPlainObject(status.result) ? status.result : null;
@@ -1281,7 +1626,12 @@ export function decideDesiredObjectTransition(
               handoff,
               obligations: nextObligations,
               lastStatus: status,
+              ...observedCoords,
+              // B-2 scope note (T:149): normal non-withdrawn build/acquire success proves completion;
+              // withdrawn image stays unproved until release proof.
+              releaseProved: normalNonWithdrawn,
               settledAt: event.observedAt,
+              forgottenAt: null,
               updatedAt: event.observedAt,
             };
             return {
@@ -1290,7 +1640,6 @@ export function decideDesiredObjectTransition(
               nextObject,
               stepTransitions,
               allocationTransitions: [],
-              receiptsToRecord: [makeReceiptMutation(event, state.currentRevision)],
               handoffsToStart: [
                 {
                   objectId: state.objectId,
@@ -1303,17 +1652,21 @@ export function decideDesiredObjectTransition(
               refusalRecord: null,
             };
           }
-          const nextRevision = state.currentRevision + 1;
+          const nextRevision = normalNonWithdrawn
+            ? state.currentRevision + 1
+            : state.currentRevision;
           const nextObject: DesiredObjectRecordState = {
             ...existing,
-            want: 'forget',
-            desiredRevision: nextRevision,
+            want: normalNonWithdrawn ? 'forget' : existing.want,
+            desiredRevision: normalNonWithdrawn ? nextRevision : existing.desiredRevision,
             contactLevel: 2,
             stepOutcome: successOutcome,
             obligations: nextObligations,
             lastStatus: status,
+            ...observedCoords,
+            releaseProved: normalNonWithdrawn,
             settledAt: event.observedAt,
-            forgottenAt: event.observedAt,
+            forgottenAt: null,
             updatedAt: event.observedAt,
           };
           return {
@@ -1322,7 +1675,6 @@ export function decideDesiredObjectTransition(
             nextObject,
             stepTransitions,
             allocationTransitions: [],
-            receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
             handoffsToStart: [],
             waiterAnswers: buildWaiterAnswers(
               state.objectId,
@@ -1381,7 +1733,10 @@ export function decideDesiredObjectTransition(
               existing.allocationState === 'open' ? 'settled-ready' : existing.allocationState,
             obligations: nextObligations,
             lastStatus: status,
+            ...observedCoords,
+            releaseProved: false,
             settledAt: event.observedAt,
+            forgottenAt: null,
             updatedAt: event.observedAt,
           };
           return {
@@ -1390,7 +1745,6 @@ export function decideDesiredObjectTransition(
             nextObject,
             stepTransitions,
             allocationTransitions,
-            receiptsToRecord: [makeReceiptMutation(event, state.currentRevision)],
             handoffsToStart: [],
             waiterAnswers: buildWaiterAnswers(
               state.objectId,
@@ -1402,17 +1756,19 @@ export function decideDesiredObjectTransition(
           };
         }
 
-        const nextRevision = state.currentRevision + 1;
+        const nextRevision = normalNonWithdrawn ? state.currentRevision + 1 : state.currentRevision;
         const nextObject: DesiredObjectRecordState = {
           ...existing,
-          want: 'forget',
-          desiredRevision: nextRevision,
+          want: normalNonWithdrawn ? 'forget' : existing.want,
+          desiredRevision: normalNonWithdrawn ? nextRevision : existing.desiredRevision,
           contactLevel: 2,
           stepOutcome: successOutcome,
           obligations: nextObligations,
           lastStatus: status,
+          ...observedCoords,
+          releaseProved: normalNonWithdrawn,
           settledAt: event.observedAt,
-          forgottenAt: event.observedAt,
+          forgottenAt: null,
           updatedAt: event.observedAt,
         };
         return {
@@ -1421,7 +1777,6 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions,
           allocationTransitions: [],
-          receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
           handoffsToStart: [],
           waiterAnswers: buildWaiterAnswers(
             state.objectId,
@@ -1458,17 +1813,33 @@ export function decideDesiredObjectTransition(
             : [];
         const nextRevision =
           existing.want === 'run' ? state.currentRevision + 1 : state.currentRevision;
+        // B-2 (Q3 / R8): Failed prepared image produces its failure handoff, locks `stepOutcome = failed`,
+        // sets `want = 'absent'`, and NEVER sets `releaseProved = true` (even after handoff completes).
+        const startImageFailureHandoff =
+          state.kind === 'image' && event.requiresPreparedImageHandoff;
+        const nextHandoff: DesiredHandoffState = startImageFailureHandoff
+          ? {
+              state: 'pending',
+              handoffKind: 'image-prepared',
+              originalKey: state.objectId,
+              resultDigest: 'failure:effect_failed',
+            }
+          : existing.handoff;
         const nextObject: DesiredObjectRecordState = {
           ...existing,
           want: 'absent',
           desiredRevision: existing.want === 'run' ? nextRevision : existing.desiredRevision,
           contactLevel: 2,
           stepOutcome: failOutcome,
+          handoff: nextHandoff,
           allocationState:
             existing.allocationState === 'open' ? 'closed-failed' : existing.allocationState,
           obligations: nextObligations,
           lastStatus: status,
+          ...observedCoords,
+          releaseProved: false,
           settledAt: event.observedAt,
+          forgottenAt: null,
           updatedAt: event.observedAt,
         };
         return {
@@ -1477,9 +1848,19 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions,
           allocationTransitions,
-          receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
-          handoffsToStart: [],
-          waiterAnswers: buildWaiterAnswers(state.objectId, nextRevision, openBefore, failOutcome),
+          handoffsToStart: startImageFailureHandoff
+            ? [
+                {
+                  objectId: state.objectId,
+                  handoffKind: 'image-prepared',
+                  originalKey: state.objectId,
+                  resultDigest: 'failure:effect_failed',
+                },
+              ]
+            : [],
+          waiterAnswers: startImageFailureHandoff
+            ? []
+            : buildWaiterAnswers(state.objectId, nextRevision, openBefore, failOutcome),
           refusalRecord: null,
         };
       }
@@ -1492,6 +1873,7 @@ export function decideDesiredObjectTransition(
         ...existing,
         contactLevel: 2,
         lastStatus: status,
+        ...observedCoords,
         updatedAt: event.observedAt,
       };
       return {
@@ -1500,7 +1882,6 @@ export function decideDesiredObjectTransition(
         nextObject,
         stepTransitions: [],
         allocationTransitions: [],
-        receiptsToRecord: [makeReceiptMutation(event, state.currentRevision)],
         handoffsToStart: [],
         waiterAnswers: [],
         refusalRecord: null,

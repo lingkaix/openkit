@@ -139,7 +139,8 @@ function verifyPhysicalFileIdentity(path: string, expectedIdentity: string): boo
   }
 }
 
-function runInVerifiedShortSnapshot<Value>(
+/** Runs a read callback inside a physically verified short read-only WAL snapshot (W6 / D4). */
+export function runInVerifiedShortSnapshot<Value>(
   opening: VerifiedReadOpening,
   expectedOpeningGeneration: OpeningGeneration,
   deadline: BoundedSnapshotReadRequest['deadline'],
