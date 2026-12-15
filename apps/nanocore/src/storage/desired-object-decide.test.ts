@@ -1486,65 +1486,62 @@ describe('per-kind admission and stored metadata', () => {
     };
   }
 
-  it('stored {} refuses with nanohost_object_protocol_fault and writes no row', () => {
-    const protocolFault = expect.objectContaining({
-      name: 'NanoHostDesiredObjectsRefusal',
-      code: 'nanohost_object_protocol_fault',
-    });
-    expect(() => parseStoredDesiredObjectRow(storedImageRow('{}'))).toThrow(protocolFault);
-    expect(() => parseStoredSettlementMetaJson('image', imageSpec, '{}', imageId)).toThrow(
-      protocolFault
-    );
-  });
-
-  it.each([
-    ['sql null', null],
-    [
-      'closed nulls',
-      JSON.stringify({
-        runSentRevision: null,
-        absentSentRevision: null,
-        forgetSentRevision: null,
-        refusedEvidence: [],
-      }),
-    ],
-  ] as const)(
-    'row decode of settlementMetaJson %s completes the pending handoff exactly',
-    (_label, representation) => {
-      const decoded = parseStoredDesiredObjectRow(storedImageRow(representation));
-      expect(decoded.meta).toEqual(imageMeta());
-      expect(parseStoredSettlementMetaJson('image', imageSpec, representation, imageId)).toEqual(
-        decoded.meta
+  it.each(['{}', null] as const)(
+    'stored settlementMetaJson %s refuses with nanohost_object_protocol_fault and writes no row',
+    (representation) => {
+      const protocolFault = expect.objectContaining({
+        name: 'NanoHostDesiredObjectsRefusal',
+        code: 'nanohost_object_protocol_fault',
+      });
+      expect(() => parseStoredDesiredObjectRow(storedImageRow(representation))).toThrow(
+        protocolFault
       );
-      const base = pendingImage([]);
-      const subject = base.subject;
-      if (subject === null) throw new Error('expected pending image');
-      const withMeta = { ...subject, meta: decoded.meta };
-      const state = { ...base, subject: withMeta, activeObjects: [withMeta] };
-      const finished = decide(state, complete('verified'));
-      expect(finished.disposition).toBe('mutated');
-      expect(finished.objectOps).toEqual([
-        expect.objectContaining({
-          kind: 'update',
-          record: expect.objectContaining({
-            want: 'forget',
-            handoff: {
-              state: 'completed',
-              handoffId: pendingOutbox.handoffId,
-              handoffKind: 'image-prepared',
-              originalKey: imageId,
-              resultDigest: imageDigest,
-              completedAt: observedAt,
-            },
-          }),
-        }),
-      ]);
-      expect(finished.outboxOps).toEqual([
-        { kind: 'complete', handoffId: pendingOutbox.handoffId, completedAt: observedAt },
-      ]);
-      expect(finished.stepTransitions).toEqual([]);
+      expect(() =>
+        parseStoredSettlementMetaJson('image', imageSpec, representation, imageId)
+      ).toThrow(protocolFault);
     }
   );
+
+  it('row decode of the closed null settlement object completes the pending handoff exactly', () => {
+    const representation = JSON.stringify({
+      runSentRevision: null,
+      absentSentRevision: null,
+      forgetSentRevision: null,
+      refusedEvidence: [],
+    });
+    const decoded = parseStoredDesiredObjectRow(storedImageRow(representation));
+    expect(decoded.meta).toEqual(imageMeta());
+    expect(parseStoredSettlementMetaJson('image', imageSpec, representation, imageId)).toEqual(
+      decoded.meta
+    );
+    const base = pendingImage([]);
+    const subject = base.subject;
+    if (subject === null) throw new Error('expected pending image');
+    const withMeta = { ...subject, meta: decoded.meta };
+    const state = { ...base, subject: withMeta, activeObjects: [withMeta] };
+    const finished = decide(state, complete('verified'));
+    expect(finished.disposition).toBe('mutated');
+    expect(finished.objectOps).toEqual([
+      expect.objectContaining({
+        kind: 'update',
+        record: expect.objectContaining({
+          want: 'forget',
+          handoff: {
+            state: 'completed',
+            handoffId: pendingOutbox.handoffId,
+            handoffKind: 'image-prepared',
+            originalKey: imageId,
+            resultDigest: imageDigest,
+            completedAt: observedAt,
+          },
+        }),
+      }),
+    ]);
+    expect(finished.outboxOps).toEqual([
+      { kind: 'complete', handoffId: pendingOutbox.handoffId, completedAt: observedAt },
+    ]);
+    expect(finished.stepTransitions).toEqual([]);
+  });
 
   it('omitted settlementMetaJson refuses at row decode', () => {
     const stored = {
