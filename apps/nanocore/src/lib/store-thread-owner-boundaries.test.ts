@@ -90,7 +90,7 @@ describe('canonical work owner and retained storage boundaries', () => {
   it('rejects a Server owner supplied through Workspace Thread audience fields without publishing history', async () => {
     const { store, workspace } = await fixture();
     const threads = store.listThreads(workspace.id);
-    const serverThreads = store.listServerThreads();
+    const serverThreads = await store.listServerThreads();
     await expect(
       store.createThread(workspace.id, 'Wrong owner', undefined, 'conversation', {
         owner: { kind: 'server' },
@@ -98,7 +98,7 @@ describe('canonical work owner and retained storage boundaries', () => {
       } as never)
     ).rejects.toThrow();
     expect(store.listThreads(workspace.id)).toEqual(threads);
-    expect(store.listServerThreads()).toEqual(serverThreads);
+    expect(await store.listServerThreads()).toEqual(serverThreads);
   });
 
   it('publishes explicit owners and reloads both families through the same schema', async () => {
@@ -121,13 +121,13 @@ describe('canonical work owner and retained storage boundaries', () => {
       owner: f.owner,
       items: [item],
     });
-    expect(TurnSchema.parse(reopened.getServerTurnById(f.serverTurn.id))).toMatchObject({
+    expect(TurnSchema.parse(await reopened.getServerTurnById(f.serverTurn.id))).toMatchObject({
       owner: { kind: 'server' },
       items: [serverItem],
     });
     expect(reopened.listThreads(f.workspace.id).map(({ id }) => id)).toEqual([f.thread.id]);
     expect(() => reopened.getTurnById(f.serverTurn.id)).toThrow();
-    expect(() => reopened.getServerTurnById(f.turn.id)).toThrow();
+    await expect(reopened.getServerTurnById(f.turn.id)).rejects.toThrow();
   });
 
   it('refuses foreign owner Items before appending and preserves the accepted owner after reopen', async () => {
@@ -163,7 +163,7 @@ describe('canonical work owner and retained storage boundaries', () => {
     ).rejects.toThrow();
     const reopened = await createTestServerWorkStore(f.dataRoot);
     expect(reopened.getTurnById(f.turn.id).items).toEqual([item]);
-    expect(reopened.getServerTurnById(f.serverTurn.id).items).toEqual([serverItem]);
+    expect((await reopened.getServerTurnById(f.serverTurn.id)).items).toEqual([serverItem]);
   });
 
   for (const invalidOwner of [
@@ -213,7 +213,7 @@ describe('canonical work owner and retained storage boundaries', () => {
         await expect(reopened.createThread(f.workspace.id, 'Must not publish')).rejects.toThrow(
           refusal
         );
-        expect(reopened.getServerTurnById(f.serverTurn.id)).toEqual(f.serverTurn);
+        expect(await reopened.getServerTurnById(f.serverTurn.id)).toEqual(f.serverTurn);
         expect(reopened.getWorkspace(healthy.id)).toEqual(f.store.getWorkspace(healthy.id));
         const added = await reopened.createThread(healthy.id, 'New sibling history');
         expect(new FsStore({ dataRoot: f.dataRoot }).getThread(healthy.id, added.id)).toEqual(
@@ -308,7 +308,7 @@ describe('canonical work owner and retained storage boundaries', () => {
     databases.push(workspaceDb, coreDb);
     const workspaceCalls = listWorkspaceCapabilityCalls(workspaceDb, f.workspace.id);
     const server = await testServerWorkOptions(coreDb);
-    const serverCalls = listServerCapabilityCalls(coreDb, server.serverWorkReader);
+    const serverCalls = await listServerCapabilityCalls(coreDb, server.serverWorkProducts);
     const [retainedWorkspaceCall] = workspaceCalls;
     const [retainedServerCall] = serverCalls;
     // Audit Usage Evidence Records: CapabilityCall has one home in its admitted scope.

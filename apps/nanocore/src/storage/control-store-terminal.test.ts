@@ -772,14 +772,16 @@ describe('complete native terminal owner', () => {
     await expect(store.completeTurn(turn.id, patch)).rejects.toMatchObject({
       code: 'operation_storage_unavailable',
     });
-    expect(store.getServerTurnById(turn.id)).toEqual(turn);
+    expect(await store.getServerTurnById(turn.id)).toEqual(turn);
     expect(progress()).toEqual(initial);
     db.exec('DROP TRIGGER refuse_server_terminal');
     await expect(store.completeTurn(turn.id, patch)).resolves.toMatchObject({
       id: turn.id,
       status: 'completed',
     });
-    expect(store.getServerTurnTranscript(turn.id)).toMatchObject([{ event: 'turn.completed' }]);
+    expect(await store.getServerTurnTranscript(turn.id)).toMatchObject([
+      { event: 'turn.completed' },
+    ]);
   });
 
   it('drains accepted asynchronous terminal preparation in independent Workspace owners before shutdown acknowledgement', async () => {

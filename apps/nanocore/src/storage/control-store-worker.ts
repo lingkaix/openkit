@@ -621,6 +621,7 @@ import {
   ThreadReadItemIdsSchema,
 } from './thread-read-membership-codecs.js';
 import { applyControlThreadReadReceipt } from './thread-read-membership-native.js';
+import { applyUserNotebookStage, UserNotebookStageSchema } from './user-notebook-stage.js';
 import { takeVaultUserHomes } from './vault-home-readers.js';
 import {
   runWithActiveVaultStageContext,
@@ -795,6 +796,7 @@ type WriteCommand = Extract<
       | 'workspace-queue-input'
       | 'resolved-agent-setup'
       | 'scoped-notebook-sql'
+      | 'user-notebook-stage'
       | 'admin-recovery'
       | 'better-auth'
       | 'vault'
@@ -5344,6 +5346,17 @@ const transactionHandlers: {
       result,
     };
   },
+  'user-notebook-stage'(owner, _sqlite, request) {
+    const stage = UserNotebookStageSchema.parse(request.input);
+    const result = applyUserNotebookStage(nativeUserDb(owner, stage.userId), stage);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'user-notebook-stage',
+      result,
+    };
+  },
   'scoped-notebook-sql'(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
     applyScopedNotebookSqlInDb(owner.scopeDb, request.input);
@@ -8792,6 +8805,7 @@ function receive(value: unknown, privateResultPort = false): void {
       value.operation === 'workspace-queue-input' ||
       value.operation === 'resolved-agent-setup' ||
       value.operation === 'scoped-notebook-sql' ||
+      value.operation === 'user-notebook-stage' ||
       value.operation === 'workspace-stage-review' ||
       value.operation === 'workspace-backend-handoff' ||
       value.operation === 'workspace-baseline' ||

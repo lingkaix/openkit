@@ -16,8 +16,12 @@ import {
   commandRequestKey,
   type FsStore,
 } from '../lib/store.js';
+import { OperationError } from '../operation-error.js';
 import type { AppDb } from '../storage/app-db.js';
-import type { CoreDb, UserDb, WorkspaceDb } from '../storage/db.js';
+import { commandRequestOwner } from '../storage/command-request-codecs.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import type { UserScope } from '../storage/user-memory-records.js';
 
 /** Original command facts passed to the existing producer before its single native tuple; the product owner supplies the final response pointer. */
 export type IdempotentCommandReceipt = Readonly<
@@ -109,8 +113,9 @@ interface IdempotentCommandOptions<T> {
   readonly responseId: (result: T) => string;
   /** Producer commits its original native tuple or post-effect receipt before it returns. */
   readonly execute: (receipt: IdempotentCommandReceipt) => Promise<T> | T;
-  /** Explicit original Core or User receipt owner; this connection is used only for reads. */
-  readonly receiptDb?: UserDb | CoreDb;
+  /** User receipts use only scope coordinates. */
+  readonly receiptDb?: UserScope | CoreDb;
+  readonly recheckAdmission?: (() => Promise<void>) | undefined;
   /** Optional original Workspace receipt reader. */
   readonly workspaceDb?: WorkspaceDb;
   /** Optional original App receipt reader; expired App identities still refuse reuse. */
@@ -122,17 +127,54 @@ export async function runIdempotentCommand<T>(options: IdempotentCommandOptions<
     throw new Error('Only conversation.submit may store extra command receipt metadata.');
   const inputHash = commandInputHash(options.input);
   const commandDb = options.receiptDb ?? options.workspaceDb ?? options.appDb;
-  const existingRecord = options.store.getCommandRequest(
-    options.command,
-    options.requestId,
-    options.scope,
-    commandDb
-  );
+  const key = commandRequestKey(options.command, options.requestId, options.scope);
+  const root = options.store.getDataRoot();
+  const owner =
+    options.scope.userId !== undefined || commandDb?.scope === 'user'
+      ? commandRequestOwner(options.scope)
+      : undefined;
+  const user = commandDb?.scope === 'user' ? commandDb : undefined;
+  const dataRoot = user?.dataRoot ?? root;
+  if (
+    user &&
+    (owner?.scope !== 'user' ||
+      owner.userId !== user.userId ||
+      (root !== null && root !== user.dataRoot))
+  )
+    throw new Error('Command receipt User owner changed.');
+  if (owner?.scope === 'user' && commandDb && !user)
+    throw new Error('User command requires its original receipt owner.');
+  const readUser =
+    owner?.scope === 'user' && dataRoot !== null
+      ? async () => {
+          const result = await getControlStoreWorkerClient().readUserSnapshot(
+            dataRoot,
+            owner.userId,
+            'user.command-receipt',
+            [key, new Date().toISOString()]
+          );
+          await options.recheckAdmission?.();
+          if (result.state === 'ready') return result.value;
+          if (result.reason === 'missing') return null;
+          throw new OperationError(
+            'operation_storage_unavailable',
+            'User command receipt is unavailable.',
+            503
+          );
+        }
+      : undefined;
+  const readLocal = () =>
+    options.store.getCommandRequest(
+      options.command,
+      options.requestId,
+      options.scope,
+      commandDb?.scope === 'user' ? undefined : commandDb
+    );
+  const existingRecord = readUser ? null : readLocal();
   if (existingRecord) {
     if (existingRecord.inputHash !== inputHash) throw new IdempotencyKeyConflictError();
     return options.replay(existingRecord);
   }
-  const key = commandRequestKey(options.command, options.requestId, options.scope);
   let inflight = options.inflightCommands.get(options.store);
   if (!inflight) {
     inflight = new Map();
@@ -155,15 +197,18 @@ export async function runIdempotentCommand<T>(options: IdempotentCommandOptions<
     expiresAt: commandRequestExpiresAt(createdAt),
   };
   const promise = (async () => {
+    // Register the in-flight key before the first User snapshot can settle.
+    if (readUser) {
+      const original = await readUser();
+      if (original) {
+        if (original.inputHash !== inputHash) throw new IdempotencyKeyConflictError();
+        return options.replay(original);
+      }
+    }
     const result = await options.execute(receipt);
     if (options.store.getDataRoot() !== null || commandDb !== undefined) {
       // Never backfill a tuple after its native owner returned: this is observation, not publication.
-      const committed = options.store.getCommandRequest(
-        options.command,
-        options.requestId,
-        options.scope,
-        commandDb
-      );
+      const committed = readUser ? await readUser() : readLocal();
       if (!committed)
         throw new Error('Native command returned without its original committed receipt.');
       if (committed.inputHash !== inputHash) throw new IdempotencyKeyConflictError();

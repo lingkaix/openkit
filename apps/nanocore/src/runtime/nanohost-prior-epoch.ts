@@ -1,15 +1,19 @@
 import { isDeepStrictEqual } from 'node:util';
+import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
+import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from '../storage/db.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempts.js';
-import { readCreateReceiptSubject } from './nanohost-create-settlement.js';
+import { readJournalCreateSubject } from './nanohost-create-settlement.js';
 import { workerEnvironmentEffectRequestId } from './nanohost-effect-identity.js';
 import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
+import {
+  getWorkerBackendSession,
+  readNanoHostCreatorForSession,
+  readNanoHostOriginalPlacement,
+} from './worker-backend-session-records.js';
 import { requireStorageInspection } from './worker-environment-runtime-effects.js';
 import { WorkerGovernanceCapacityUnavailableError } from './worker-governance-backend.js';
 import type { WorkerStorageBinding } from './worker-storage-binding-records.js';
-
-/** The Core database handle that the Execution readers below accept. */
-type CoreDbHandle = Parameters<typeof readCreateReceiptSubject>[0];
 
 /** The qualified successor that proves one older-origin resident physically absent. */
 export interface PriorEpochQualification {
@@ -27,60 +31,54 @@ export interface PriorEpochObserver {
   readonly connectionGeneration: number;
 }
 
-/** Reads the applied closure of one origin Epoch from the Native RuntimeTarget owner. */
-export type AppliedEpochFenceReader = (
-  db: CoreDbHandle,
-  placement: {
-    deploymentId: string;
-    runtimeTargetId: string;
-    physicalEpoch: string;
-    minimumGeneration: number;
-  },
-  fenceRef: string | null
-) => {
-  readonly receipt: { readonly receiptDigest: string };
-  readonly coveredGeneration: number;
-} | null;
-
-export interface PriorEpochReads {
-  readonly coreDb: CoreDbHandle;
-  readonly readFence: AppliedEpochFenceReader;
-  readonly readNanoHost: <Value>(
-    read: (owner: { readonly sqlite: CoreDbHandle['sqlite'] }) => Value
-  ) => Value;
-}
-
 /**
  * Reads the qualified replacement for one older-origin resident on its own target.
  * The origin Epoch's closure must cover the resident's Create and precede the observer.
  */
 export function readPriorEpochQualification(
-  reads: PriorEpochReads,
+  {
+    core,
+    sqlite,
+    workspaceDb,
+  }: { core: CoreDb; sqlite: CoreDb['sqlite']; workspaceDb: WorkspaceDb },
+  workspaceId: string,
   creator: WorkerBackendSessionRecord,
   observer: PriorEpochObserver
 ): PriorEpochQualification | null {
+  if (
+    workspaceId !== creator.workspaceId ||
+    workspaceId !== workspaceDb.workspaceId ||
+    !isDeepStrictEqual(getWorkerBackendSession({ sqlite }, creator.attemptId), creator) ||
+    readNanoHostCreatorForSession({ sqlite }, creator)?.attemptId !== creator.attemptId
+  )
+    return null;
   if (
     creator.originPhysicalEpoch === observer.physicalEpoch ||
     creator.runtimeTargetId !== observer.targetId ||
     creator.deploymentId !== observer.deploymentId
   )
     return null;
-  const fence = reads.readFence(
-    reads.coreDb,
+  const fence = readAppliedNanoHostPhysicalEpochFence(
+    core,
     {
       deploymentId: observer.deploymentId,
       runtimeTargetId: observer.targetId,
       physicalEpoch: creator.originPhysicalEpoch,
       minimumGeneration: 1,
     },
-    null
+    null,
+    sqlite
   );
   if (!fence || fence.coveredGeneration >= observer.connectionGeneration) return null;
-  const attempt = requireSchedulerExecutionAttempt(reads.coreDb, creator.attemptId);
+  const attempt = requireSchedulerExecutionAttempt(core, creator.attemptId);
   const { create } =
-    reads.readNanoHost((owner) =>
-      readCreateReceiptSubject(reads.coreDb, attempt, (read) => read(owner.sqlite), observer, true)
-    ) ?? {};
+    readJournalCreateSubject(workspaceDb, attempt, creator, observer, {
+      generation: readWorkspaceLifecycle(core.sqlite, workspaceId)?.generation,
+      original: readNanoHostOriginalPlacement(
+        { sqlite },
+        `worker_backend_sessions:${creator.attemptId}`
+      ),
+    }) ?? {};
   if (!create || create.connectionGeneration > fence.coveredGeneration) return null;
   return {
     fenceRef: fence.receipt.receiptDigest,
@@ -102,7 +100,7 @@ export async function requireReleasedPriorEpochWriter(
   dispatch: StorageInspectDispatch,
   binding: WorkerStorageBinding,
   admission: { readonly sandboxRuntimeId: string; readonly admissionAttemptId: string },
-  assertCurrent: () => void
+  assertCurrent: () => void | Promise<void>
 ): Promise<void> {
   const unproved = () =>
     new WorkerGovernanceCapacityUnavailableError(
@@ -116,6 +114,7 @@ export async function requireReleasedPriorEpochWriter(
   let observed: ReturnType<typeof requireStorageInspection>;
   try {
     if (!dispatch.objectExchange) throw unproved();
+    await assertCurrent();
     observed = requireStorageInspection(
       await dispatch.objectExchange.runStorageObject({
         operation: 'storage.inspect',
@@ -126,17 +125,14 @@ export async function requireReleasedPriorEpochWriter(
           attachmentGeneration: binding.attachmentGeneration,
         },
         // The object exchange admits only with an owner check; this admission must still be current.
-        beforeDelivery: () => {
-          assertCurrent();
-          return assertCurrent;
-        },
+        beforeDelivery: () => assertCurrent,
         signal: AbortSignal.timeout(15_000),
       })
     );
   } catch {
     throw unproved();
   }
-  assertCurrent();
+  await assertCurrent();
   if (
     observed.storageRef !== binding.storageRef ||
     observed.state !== 'available' ||

@@ -79,6 +79,7 @@ export type DesiredHandoffState =
     }
   | {
       readonly state: 'completed';
+      readonly handoffId: string;
       readonly handoffKind: DesiredHandoffKind;
       readonly originalKey: string;
       readonly resultDigest: string;
@@ -2176,6 +2177,12 @@ function decideApplySync(
     }
 
     if (status.phase === 'succeeded') {
+      if (existing.stepOutcome.state === 'failed') {
+        recordNonProof(
+          `Desired object ${existing.objectId} is locked in failed state and cannot transition to succeeded.`
+        );
+        continue;
+      }
       if (existing.meta.runSentRevision === null) {
         recordNonProof(
           `Host reported succeeded for ${existing.objectId} whose Run was never emitted.`
@@ -2194,12 +2201,11 @@ function decideApplySync(
             ? status.result.digest
             : null;
         if (digest === null || !VALID_SHA256_DIGEST.test(digest)) {
-          return refusedOutput(
-            state,
-            'protocol_fault',
-            'nanohost_object_protocol_fault',
-            `Image desired object ${existing.objectId} reported succeeded without a valid sha256 image digest.`
+          recordContradictoryFinal(
+            `Image desired object ${existing.objectId} reported succeeded without a valid sha256 image digest.`,
+            'image.digest'
           );
+          continue;
         }
         const successOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
           state: 'succeeded',
@@ -2769,6 +2775,7 @@ function decideApplySync(
   }
 
   // 6. Close omitted previously-sent `Forget` rows (`forgottenAt = observedAt`) and bump revision when membership changes.
+  const closedBuildDigests = new Set<string>();
   for (const objectId of closableOmittedIds) {
     const row = workingById.get(objectId);
     if (row === undefined || row.forgottenAt !== null) continue;
@@ -2785,7 +2792,25 @@ function decideApplySync(
       row.spec.operation === 'build' &&
       typeof row.spec.dockerfileDigest === 'string'
     ) {
-      blobPruneDigests.push(row.spec.dockerfileDigest);
+      closedBuildDigests.add(row.spec.dockerfileDigest);
+    }
+  }
+  if (closedBuildDigests.size > 0) {
+    const stillReferencedDigests = new Set<string>();
+    for (const row of workingById.values()) {
+      if (
+        row.forgottenAt === null &&
+        row.kind === 'image' &&
+        row.spec.operation === 'build' &&
+        typeof row.spec.dockerfileDigest === 'string'
+      ) {
+        stillReferencedDigests.add(row.spec.dockerfileDigest);
+      }
+    }
+    for (const digest of closedBuildDigests) {
+      if (!stillReferencedDigests.has(digest)) {
+        blobPruneDigests.push(digest);
+      }
     }
   }
 
@@ -2963,14 +2988,43 @@ function decideCompleteHandoff(
   if (existing === null) {
     return noChangeOutput(state, null);
   }
+  if (existing.handoff.state === 'completed') {
+    if (
+      existing.handoff.handoffId === event.handoffId &&
+      existing.handoff.handoffKind === event.handoffKind &&
+      existing.handoff.originalKey === event.originalKey &&
+      existing.handoff.resultDigest === event.resultDigest
+    ) {
+      return noChangeOutput(state, null);
+    }
+    return refusedOutput(
+      state,
+      'handoff_mismatch',
+      'nanohost_object_protocol_fault',
+      `Completed handoff for ${existing.objectId} conflicts with ${event.handoffId}.`
+    );
+  }
   const pendingOutbox = state.pendingOutbox.find((row) => row.handoffId === event.handoffId);
   if (pendingOutbox === undefined || pendingOutbox.state !== 'pending') {
+    if (existing.handoff.state === 'pending') {
+      return refusedOutput(
+        state,
+        'handoff_mismatch',
+        'nanohost_object_protocol_fault',
+        `Pending handoff for ${existing.objectId} does not match ${event.handoffId}.`
+      );
+    }
     return noChangeOutput(state, null);
   }
   if (
+    pendingOutbox.objectId !== existing.objectId ||
     pendingOutbox.handoffKind !== event.handoffKind ||
     pendingOutbox.originalKey !== event.originalKey ||
-    pendingOutbox.resultDigest !== event.resultDigest
+    pendingOutbox.resultDigest !== event.resultDigest ||
+    (existing.handoff.state === 'pending' &&
+      (existing.handoff.handoffKind !== event.handoffKind ||
+        existing.handoff.originalKey !== event.originalKey ||
+        existing.handoff.resultDigest !== event.resultDigest))
   ) {
     return refusedOutput(
       state,
@@ -2990,7 +3044,12 @@ function decideCompleteHandoff(
     return refusedOutput(state, 'handoff_mismatch', 'nanohost_object_protocol_fault', reason);
   }
   if (event.handoffKind === 'image-prepared' && !event.stepTerminalVerified) {
-    return noChangeOutput(state, null);
+    return refusedOutput(
+      state,
+      'handoff_mismatch',
+      'nanohost_object_protocol_fault',
+      `Image handoff ${event.handoffId} cannot complete because the bound Core execution step is not verified terminal.`
+    );
   }
 
   const remainingOtherPending = state.pendingOutbox.some(
@@ -3032,6 +3091,7 @@ function decideCompleteHandoff(
     desiredRevision: nextWant !== existing.want ? nextRevision : existing.desiredRevision,
     handoff: {
       state: 'completed',
+      handoffId: event.handoffId,
       handoffKind: event.handoffKind,
       originalKey: event.originalKey,
       resultDigest: event.resultDigest,

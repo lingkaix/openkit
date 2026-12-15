@@ -817,6 +817,7 @@ export function createGoalCoordinator(options: GoalCoordinatorOptions) {
             },
             readEvidence: (items) =>
               readInternalContextEvidence({
+                memoryUser: null,
                 store,
                 coreDb: options.coreDb!,
                 actor,

@@ -5,11 +5,13 @@ import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { type FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import type { CoreDb, UserDb } from '../storage/db.js';
-import { openInitializedUserReadDb } from '../storage/server-owner-bindings.js';
+import type { CoreDb } from '../storage/db.js';
+import { initializeUserStorage } from '../storage/server-owner-bindings.js';
+import type { MemoryUser } from '../storage/user-memory-records.js';
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import { admitControlMaintenance } from './knowledge-agent-maintenance.js';
 import { scanDailyKnowledgeMaintenance } from './knowledge-maintenance-schedule.js';
+import { readMemoryUser } from './memory-lifecycle.js';
 import {
   prepareUserMemoryMaintenance,
   type UserMemoryMaintenanceDependencies,
@@ -22,7 +24,7 @@ export async function scanUserMemoryMaintenance(input: {
   readonly coreDb: CoreDb;
   readonly runtimeConfigManager: RuntimeConfigManager;
   readonly localUserId?: string;
-  readonly dependencies: (userDb: UserDb) => UserMemoryMaintenanceDependencies;
+  readonly dependencies: (userDb: MemoryUser) => UserMemoryMaintenanceDependencies;
 }): Promise<void> {
   const { store, coreDb } = input;
   const turns = (userId: string) => {
@@ -72,7 +74,7 @@ export async function scanUserMemoryMaintenance(input: {
         })),
     prepare: async ({ ownerScope }, startedAt) => {
       const userId = ownerScope.userId;
-      let userDb: UserDb | undefined;
+
       let admissionAttempted = false;
       try {
         let actor: Actor | undefined;
@@ -80,14 +82,11 @@ export async function scanUserMemoryMaintenance(input: {
         if (!actor || !isCanonicalUserOperationAuthorized(coreDb, actor, 'knowledge.write'))
           throw new Error('Current User maintenance authority is unavailable.');
         await ensureUserQuickChatWorkspace({ coreDb, store, userId });
-        userDb = await openInitializedUserReadDb(
-          getControlStoreWorkerClient(),
-          coreDb.dataRoot,
-          userId
-        );
+        await initializeUserStorage(getControlStoreWorkerClient(), coreDb.dataRoot, userId);
+        const ownedDb = await readMemoryUser(coreDb.dataRoot, userId);
         if (!isCanonicalUserOperationAuthorized(coreDb, actor, 'knowledge.write'))
           throw new Error('Current User maintenance authority is unavailable.');
-        const ownedDb = userDb;
+
         admissionAttempted = true;
         const prepared = await prepareUserMemoryMaintenance(input.dependencies(ownedDb), {
           requestId: uuidv5(
@@ -107,20 +106,13 @@ export async function scanUserMemoryMaintenance(input: {
               await prepared.execute();
             } catch {
               await prepared.fail();
-            } finally {
-              ownedDb.sqlite.close();
             }
           },
           fail: async () => {
-            try {
-              await prepared.fail();
-            } finally {
-              if (ownedDb.sqlite.open) ownedDb.sqlite.close();
-            }
+            await prepared.fail();
           },
         };
       } catch (error) {
-        if (userDb?.sqlite.open) userDb.sqlite.close();
         // A failed acknowledgement can hide a commit. Never admit a replacement Turn on this path.
         if (admissionAttempted) throw error;
         // A missing credential is an inspectable skipped run, never a fabricated session.

@@ -251,7 +251,7 @@ describe('fresh Core and Workspace setup', () => {
         }
       );
       const workspaceThread = await store.createThread(workspace.id, 'Fresh Workspace publication');
-      expect(store.getServerThread(serverThread.id)).toEqual(serverThread);
+      expect(await store.getServerThread(serverThread.id)).toEqual(serverThread);
       expect(store.getThread(workspace.id, workspaceThread.id)).toEqual(workspaceThread);
       expect(store.getWorkspace(workspace.id)).toMatchObject({
         id: workspace.id,

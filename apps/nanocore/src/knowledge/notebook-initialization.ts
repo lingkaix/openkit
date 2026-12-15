@@ -10,6 +10,7 @@ import {
   recordServerAuditEvent,
   recordUserAuditEvent,
 } from '../audit-events.js';
+import type { IdempotentCommandReceipt } from '../runtime/idempotent-command.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
   withCanonicalFileWriteAdmission,
@@ -22,6 +23,7 @@ import {
 } from '../storage/control-store-knowledge.js';
 import type { CoreDb, UserDb, WorkspaceDb } from '../storage/db.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
+import type { UserScope } from '../storage/user-memory-records.js';
 
 import { pageBytesContainCredentialPattern } from './credential-review.js';
 import { DEFAULT_NOTEBOOK_INDEX, KnowledgeNotebook, NotebookError } from './notebook.js';
@@ -148,7 +150,12 @@ export async function initializeWorkspaceNotebook(input: {
 
 /** Retains synchronous isolated or stopped setup; live User/Server publication uses initializeNotebookNative. */
 export function initializeNotebook(
-  input: Parameters<typeof prepareNotebookInitialization>[0]
+  input: Parameters<typeof prepareNotebookInitialization>[0] & {
+    owner:
+      | { kind: 'user'; userDb: UserDb }
+      | { kind: 'server'; coreDb: CoreDb }
+      | { kind: 'workspace'; workspaceDb: WorkspaceDb };
+  }
 ): string {
   const prepared = prepareNotebookInitialization(input);
   const audit = (event: (typeof prepared.audits)[number]) => {
@@ -183,6 +190,7 @@ export function initializeNotebook(
 export async function initializeNotebookNative(
   input: Parameters<typeof prepareNotebookInitialization>[0] & {
     readonly revalidateInfluence?: () => Promise<void>;
+    readonly receipt?: IdempotentCommandReceipt;
   },
   store: Pick<NotebookPublicationDependencies['store'], 'commitScopedNotebookStage'>
 ): Promise<string> {
@@ -202,7 +210,15 @@ export async function initializeNotebookNative(
   if (input.revalidateInfluence) await input.revalidateInfluence();
   revalidate();
   prepared.notebook.publishInitialRevision(prepared.revision);
-  await store.commitScopedNotebookStage(db, { kind: 'audit', event: prepared.audits[1]! });
+  const event = prepared.audits[1]!;
+  if (input.receipt) {
+    const { responseKind, ...record } = input.receipt;
+    await store.commitScopedNotebookStage(db, {
+      kind: 'complete',
+      event,
+      receipt: { ...record, response: { kind: responseKind, id: prepared.revision } },
+    });
+  } else await store.commitScopedNotebookStage(db, { kind: 'audit', event });
   if (input.revalidateInfluence) await input.revalidateInfluence();
   revalidate();
   writeFileAtomic(
@@ -217,7 +233,7 @@ function prepareNotebookInitialization(input: {
   readonly notebookRoot: string;
   readonly owner:
     | { readonly kind: 'workspace'; readonly workspaceDb: WorkspaceDb }
-    | { readonly kind: 'user'; readonly userDb: UserDb }
+    | { readonly kind: 'user'; readonly userDb: UserScope }
     | { readonly kind: 'server'; readonly coreDb: CoreDb };
   readonly initialization: NotebookInitialization;
   readonly files?: Readonly<Record<string, string>>;

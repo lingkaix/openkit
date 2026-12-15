@@ -63,7 +63,7 @@ describe('Turn capture coverage binding', () => {
           })()
         ).rejects.toMatchObject({ code: 'constraint', commit: 'not-committed' });
         expect(collect).not.toHaveBeenCalled();
-        expect(store.getTurnCaptureCoverage(turnId)).toBeNull();
+        expect(await store.getTurnCaptureCoverage(turnId)).toBeNull();
         expect(() => store.getTurnById(turnId)).toThrow('Turn not found');
         expect(store.getThread(workspaceId, thread.id)).toEqual(before);
         expect(db.sqlite.prepare('SELECT id FROM control_turns WHERE id=?').all(turnId)).toEqual(
@@ -83,7 +83,7 @@ describe('Turn capture coverage binding', () => {
       }
       await shutdownControlStoreWorkerClient();
       const reloaded = new FsStore({ dataRoot });
-      expect(reloaded.getTurnCaptureCoverage(turnId)).toBeNull();
+      expect(await reloaded.getTurnCaptureCoverage(turnId)).toBeNull();
       expect(reloaded.getThread(workspaceId, thread.id)).toEqual(before);
     }
   );
@@ -149,7 +149,10 @@ describe('Turn capture coverage binding', () => {
           count: 0,
         });
         expect(store.getTurnById(turn.id)).toEqual(before);
-        expect(store.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'server', value: 'on' });
+        expect(await store.getTurnCaptureCoverage(turn.id)).toEqual({
+          scope: 'server',
+          value: 'on',
+        });
         const bundleId = workObservationBodyBundleId(
           workspaceId,
           thread.id,
@@ -179,7 +182,10 @@ describe('Turn capture coverage binding', () => {
       await shutdownControlStoreWorkerClient();
       const reloaded = new FsStore({ dataRoot });
       expect(reloaded.getTurnById(turn.id)).toEqual(before);
-      expect(reloaded.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'server', value: 'on' });
+      expect(await reloaded.getTurnCaptureCoverage(turn.id)).toEqual({
+        scope: 'server',
+        value: 'on',
+      });
     }
   );
 
@@ -202,7 +208,7 @@ describe('Turn capture coverage binding', () => {
       LOCAL_ACTOR
     );
 
-    expect(store.getTurnCaptureCoverage(turn.id)).toEqual(DEFAULT_CAPTURE_COVERAGE_BINDING);
+    expect(await store.getTurnCaptureCoverage(turn.id)).toEqual(DEFAULT_CAPTURE_COVERAGE_BINDING);
     expect(store.getLiveCaptureCoverage()).toEqual({ scope: 'server', value: 'on' });
   });
 
@@ -226,7 +232,10 @@ describe('Turn capture coverage binding', () => {
       LOCAL_ACTOR
     );
 
-    expect(store.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'workspace', value: 'on' });
+    expect(await store.getTurnCaptureCoverage(turn.id)).toEqual({
+      scope: 'workspace',
+      value: 'on',
+    });
   });
 
   it('keeps a running Turn pair unchanged and does not interrupt when the live switch changes', async () => {
@@ -256,14 +265,14 @@ describe('Turn capture coverage binding', () => {
     store.setLiveCaptureCoverage({ scope: 'server', value: 'on' });
 
     expect(store.getTurnById(turn.id).status).toBe('running');
-    expect(store.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'server', value: 'off' });
+    expect(await store.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'server', value: 'off' });
     const next = await store.createTurn(
       'ws_00000000-0000-7000-8000-000000000001',
       nextThread.id,
       'Next turn sees the new pair',
       LOCAL_ACTOR
     );
-    expect(store.getTurnCaptureCoverage(next.id)).toEqual({ scope: 'server', value: 'on' });
+    expect(await store.getTurnCaptureCoverage(next.id)).toEqual({ scope: 'server', value: 'on' });
     expect(store.getTurnById(turn.id).status).toBe('running');
   });
 
@@ -295,7 +304,7 @@ describe('Turn capture coverage binding', () => {
         'turn.json'
       );
       expect(store.getTurnById(turn.id).items).toEqual([]);
-      expect(store.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'task', value: 'on' });
+      expect(await store.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'task', value: 'on' });
       expect(existsSync(turnPath)).toBe(false);
       const stale = JSON.stringify({ ...turn, captureCoverage: { scope: 'server', value: 'off' } });
       if (projection === 'stale') {
@@ -305,7 +314,10 @@ describe('Turn capture coverage binding', () => {
       store.setLiveCaptureCoverage({ scope: 'server', value: 'off' });
       await shutdownControlStoreWorkerClient();
       const reloaded = new FsStore({ dataRoot });
-      expect(reloaded.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'task', value: 'on' });
+      expect(await reloaded.getTurnCaptureCoverage(turn.id)).toEqual({
+        scope: 'task',
+        value: 'on',
+      });
       expect(reloaded.getTurnById(turn.id).status).toBe('running');
       expect(reloaded.getTurnById(turn.id).items).toEqual([]);
       expect(existsSync(turnPath)).toBe(projection === 'stale');
@@ -336,6 +348,6 @@ describe('Turn capture coverage binding', () => {
       LOCAL_ACTOR
     );
 
-    expect(store.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'server', value: 'on' });
+    expect(await store.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'server', value: 'on' });
   });
 });

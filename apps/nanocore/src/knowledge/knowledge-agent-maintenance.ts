@@ -1166,6 +1166,7 @@ export async function prepareKnowledgeMaintenance(
           ],
           readEvidence: (items) =>
             readInternalContextEvidence({
+              memoryUser: null,
               store,
               coreDb: dependencies.coreDb,
               workspaceId: input.workspaceId,

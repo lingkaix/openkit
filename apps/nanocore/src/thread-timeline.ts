@@ -731,13 +731,14 @@ async function threadTimelineReadSteps(owner: ThreadTimelineReadInput, signal?: 
   }
   owner.store.getThread(input.workspaceId, input.threadId);
   const retained = owner.coreDb
-    ? readThreadReceiptMembership({
+    ? await readThreadReceiptMembership({
         coreDb: owner.coreDb,
         userId: owner.actor.userId,
         workspaceId: input.workspaceId,
         threadId: input.threadId,
       })
     : [];
+  owner.store.getThread(input.workspaceId, input.threadId);
   const addressedAttention = requestAnchor(owner) ?? attention;
   return function* (
     snapshot: ThreadTimelineSnapshot

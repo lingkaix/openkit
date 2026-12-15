@@ -674,13 +674,15 @@ describe('native Store authority and immutable closure', () => {
       { items: [item] }
     );
     expect(result).toMatchObject({ status: 'failed', items: [item] });
-    const events = store.getServerTurnTranscript(turn.id);
+    const events = await store.getServerTurnTranscript(turn.id);
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({
       event: 'turn.completed',
       data: { stopReason: 'error', turn: result },
     });
-    expect((await createTestServerWorkStore(coreDb)).getServerTurnById(turn.id)).toEqual(result);
+    expect(await (await createTestServerWorkStore(coreDb)).getServerTurnById(turn.id)).toEqual(
+      result
+    );
   });
 
   it('rereads SQL and every immutable revision after reopen, without mutable product files', async () => {
@@ -811,12 +813,12 @@ describe('native Store authority and immutable closure', () => {
       event: 'item.created',
       threadId: thread.id,
       turnId: turn.id,
-      data: { type: 'item-created', item: store.getServerItemById(item.id) },
+      data: { type: 'item-created', item: await store.getServerItemById(item.id) },
     });
     store.emitServerTurnEvent(turn.id, event);
     const reopened = await createTestServerWorkStore(coreDb);
-    expect(reopened.getServerItemById(item.id)).toMatchObject({ text: 'Server changed' });
-    expect(reopened.getServerTurnTranscript(turn.id)).toEqual([event]);
+    expect(await reopened.getServerItemById(item.id)).toMatchObject({ text: 'Server changed' });
+    expect(await reopened.getServerTurnTranscript(turn.id)).toEqual([event]);
   });
 
   it.each(['running', 'completed'] as const)(
