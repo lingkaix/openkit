@@ -6,8 +6,11 @@ import {
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import type { z } from 'zod';
+import type {
+  ControlReceiptWriters,
+  ScopedAgentStopOwner,
+} from '../storage/control-product-writer.js';
 import type { WorkspaceDb } from '../storage/db.js';
-import { stopWorkspaceAgent } from '../storage/workspace-agent-transitions.js';
 import {
   beginWorkspaceTaskStop,
   captureTaskWorkspaceObligations,
@@ -44,6 +47,8 @@ export function readTaskThreadGoal(
 export function applyTaskTerminalInTransaction(
   db: Pick<WorkspaceDb, 'sqlite'>,
   turn: z.infer<typeof TurnSchema>,
+  receiptWriters: Pick<ControlReceiptWriters, 'recordDurableOriginalCommitInTransaction'>,
+  agentStopOwner: ScopedAgentStopOwner | undefined,
   workerStop?: StopReason
 ): void {
   if (!db.sqlite.inTransaction || !isSealedTurnTerminal(turn.status))
@@ -56,12 +61,18 @@ export function applyTaskTerminalInTransaction(
         reason: workerStop,
         timestamp: turn.completedAt,
       };
-      beginWorkspaceTaskStop(db.sqlite, task, {
-        ...stop,
-        target: workerStop === 'completed' ? 'Completed' : 'Failed',
-        workspaceObligations: captureTaskWorkspaceObligations(db.sqlite, task),
-      });
-      stopWorkspaceAgent(db.sqlite, undefined, {
+      beginWorkspaceTaskStop(
+        db.sqlite,
+        task,
+        {
+          ...stop,
+          target: workerStop === 'completed' ? 'Completed' : 'Failed',
+          workspaceObligations: captureTaskWorkspaceObligations(db.sqlite, task),
+        },
+        receiptWriters
+      );
+      if (!agentStopOwner) throw new Error('Task closeout requires the Worker Agent stop owner.');
+      agentStopOwner.stopAgent(db.sqlite, {
         ...stop,
         workspaceId: task.workspaceId,
         threadId: task.threadId,

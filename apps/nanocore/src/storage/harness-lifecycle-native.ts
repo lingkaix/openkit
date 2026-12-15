@@ -56,17 +56,27 @@ import {
   settleParticipantRun,
   withdrawOrContradictP3InspectionInTransaction,
 } from './sandbox-participant-native.js';
-import { beginSandboxStopInTransaction } from './sandbox-stop-atomic.js';
+import {
+  beginSandboxStopInTransaction,
+  completeSandboxStopAtomicInTransaction,
+} from './sandbox-stop-atomic.js';
+import { recordSandboxTurnAdmission, recordSandboxTurnSession } from './sandbox-turn-admission.js';
 
-const PARTICIPANT_OWNER: records.NanoHostParticipantOwner = {
-  bindParticipant: bindIdleParticipantInTransaction,
-  settleParticipantRun,
-  joinParticipant: (sqlite, input) => joinSandboxParticipantInTransaction(sqlite, input),
-  closeParticipant: (sqlite, input) => closeSandboxParticipantInTransaction(sqlite, input),
-  withdrawP3Inspection: (sqlite, input) =>
-    withdrawOrContradictP3InspectionInTransaction(sqlite, input),
-  settleP3Operation: (sqlite, input) => settleP3UnknownOperationInTransaction(sqlite, input),
-};
+export const PARTICIPANT_OWNER: records.NanoHostParticipantOwner =
+  Object.freeze<records.NanoHostParticipantOwner>({
+    bindParticipant: bindIdleParticipantInTransaction,
+    settleParticipantRun,
+    joinParticipant: (sqlite, input) => joinSandboxParticipantInTransaction(sqlite, input),
+    closeParticipant: (sqlite, input) => closeSandboxParticipantInTransaction(sqlite, input),
+    withdrawP3Inspection: (sqlite, input) =>
+      withdrawOrContradictP3InspectionInTransaction(sqlite, input),
+    settleP3Operation: (sqlite, input) => settleP3UnknownOperationInTransaction(sqlite, input),
+    beginSandboxStop: (sqlite, input) => beginSandboxStopInTransaction(sqlite, input),
+    completeSandboxStop: (sqlite, input) => completeSandboxStopAtomicInTransaction(sqlite, input),
+    recordTurnAdmission: (sqlite, input, participantId, timestamp) =>
+      recordSandboxTurnAdmission(sqlite, input, participantId, timestamp),
+    recordTurnSession: (sqlite, input) => recordSandboxTurnSession(sqlite, input),
+  });
 
 /** Applies a Harness tuple on the admitted owner. Mixed decisions require the Core binding. */
 export function applyControlHarnessLifecycle(
@@ -212,12 +222,14 @@ export function applyControlHarnessLifecycle(
               ? records.removeNanoHostSandboxRuntimeByBinding(
                   owner,
                   original.sandboxBindingRef,
+                  PARTICIPANT_OWNER,
                   original.proof,
                   readBack
                 )
               : records.removeNanoHostSandboxRuntimeForHarness(
                   owner,
                   original.harnessInstanceId,
+                  PARTICIPANT_OWNER,
                   original.proof,
                   readBack,
                   records.getWorkerBackendSession(owner, first.attemptId)?.sandboxBindingRef
@@ -236,7 +248,7 @@ export function applyControlHarnessLifecycle(
         records.drainNanoHostSandboxAdmission(owner, input);
         return null;
       case 'sandbox.fence':
-        records.fenceNanoHostSandboxRuntime(owner, presentControlFacts(input));
+        records.fenceNanoHostSandboxRuntime(owner, presentControlFacts(input), PARTICIPANT_OWNER);
         return null;
       case 'sandbox.pin-boot-busy':
         pinBusySurvivingSandboxesAtBootInTransaction(owner.sqlite, { timestamp: input.timestamp });
@@ -317,7 +329,7 @@ export function applyControlHarnessLifecycle(
         records.expireNanoHostHarnessQueuedOperation(owner, input, PARTICIPANT_OWNER);
         return null;
       case 'operation.unknown':
-        records.markNanoHostHarnessOperationUnknown(owner, input);
+        records.markNanoHostHarnessOperationUnknown(owner, input, PARTICIPANT_OWNER);
         return null;
     }
   } catch (error) {

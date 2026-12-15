@@ -3428,6 +3428,8 @@ export function applyControlTerminal(
     terminalOwners.task.applyTaskTerminalInTransaction(
       db,
       { ...StoredTurnV1Schema.parse(turn), items: [] },
+      receiptWriters,
+      workOwner,
       execution ? event?.data?.stopReason : undefined
     );
   }

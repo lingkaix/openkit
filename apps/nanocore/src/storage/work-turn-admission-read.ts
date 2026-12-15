@@ -11,9 +11,17 @@ import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
 import { readOriginalTurnRun, readTurnSandboxRun } from './turn-launch-records.js';
 import type { ThreadBindingFact } from './work-lifecycle-native.js';
-import { parseRecordObject } from './work-turn-transition-native.js';
 import { retainedTurnAgent } from './workspace-agent-native.js';
 import { readAdmittedTaskForTurn } from './workspace-task-native.js';
+
+/** Parses one retained work JSON object without importing worker-only transition modules. */
+export function parseRecordObject(json: string): Record<string, unknown> {
+  const parsed = JSON.parse(json) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Retained work record JSON must be an object.');
+  }
+  return parsed as Record<string, unknown>;
+}
 
 /** Uses the admitted Workspace owner when the caller has one, and the raw connection otherwise. */
 function resumeProofSqlite(

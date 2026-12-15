@@ -39,26 +39,27 @@ import {
 } from '../storage/lifecycle-commit-p03.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type { NanoHostWorkspaceCleanupProof } from '../storage/nanohost-recovery-codecs.js';
-import {
-  type bindIdleParticipantInTransaction,
+import type {
+  bindIdleParticipantInTransaction,
   closeSandboxParticipantInTransaction,
-  hasParticipantLaunchOriginalCommit,
-  type JoinSandboxParticipantInput,
-  type settleParticipantRun,
-  withdrawOrContradictP3InspectionInTransaction,
+  JoinSandboxParticipantInput,
+  settleParticipantRun,
 } from '../storage/sandbox-participant-native.js';
-import {
+import type {
   beginSandboxStopInTransaction,
   completeSandboxStopAtomicInTransaction,
 } from '../storage/sandbox-stop-atomic.js';
-import {
-  readIdleParticipantForRun,
-  readOriginalSandboxTurnAdmission,
-  readSandboxTurnAdmission,
+import type {
   recordSandboxTurnAdmission,
   recordSandboxTurnSession,
 } from '../storage/sandbox-turn-admission.js';
 import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
+import {
+  hasParticipantLaunchOriginalCommit,
+  readIdleParticipantForRun,
+  readOriginalSandboxTurnAdmission,
+  readSandboxTurnAdmission,
+} from '../storage/sandbox-turn-admission-reads.js';
 import { readThreadResumeProof } from '../storage/work-turn-admission-read.js';
 
 /** Worker-injected SandboxParticipant & P3 slot owner callbacks (keeps P08 native writers Worker-only). */
@@ -94,6 +95,12 @@ export interface NanoHostParticipantOwner {
       readonly timestamp: string;
     }
   ) => 'settled' | 'replayed';
+  readonly beginSandboxStop: (...args: Parameters<typeof beginSandboxStopInTransaction>) => unknown;
+  readonly completeSandboxStop: (
+    ...args: Parameters<typeof completeSandboxStopAtomicInTransaction>
+  ) => unknown;
+  readonly recordTurnAdmission: (...args: Parameters<typeof recordSandboxTurnAdmission>) => void;
+  readonly recordTurnSession: (...args: Parameters<typeof recordSandboxTurnSession>) => void;
 }
 
 import {
@@ -878,7 +885,8 @@ function releaseHeldSandbox(
   sqlite: Database.Database,
   row: { readonly sandboxRuntimeId?: string; readonly sandboxBindingRef: string },
   proof: NanoHostHeldSandboxRelease | undefined,
-  readBack: HeldReleaseReadback | undefined
+  readBack: HeldReleaseReadback | undefined,
+  participantOwner: NanoHostParticipantOwner
 ): 'released' | 'incomplete' {
   const host = proof?.hostDeleteReceipt;
   if (
@@ -909,7 +917,7 @@ function releaseHeldSandbox(
     return 'incomplete';
   const { requestId, ...stop } = host;
   try {
-    completeSandboxStopAtomicInTransaction(sqlite, {
+    participantOwner.completeSandboxStop(sqlite, {
       sandboxBindingRef: row.sandboxBindingRef,
       ...(row.sandboxRuntimeId ? { sandboxRuntimeId: row.sandboxRuntimeId } : {}),
       originPhysicalEpoch: host.originPhysicalEpoch,
@@ -959,6 +967,7 @@ function releaseHeldSandbox(
 export function removeNanoHostSandboxRuntimeForHarness(
   owner: NanoHostHarnessDb,
   harnessInstanceId: string,
+  participantOwner: NanoHostParticipantOwner,
   proof?: NanoHostHeldSandboxRelease,
   readBack?: HeldReleaseReadback,
   sandboxBindingRef?: string
@@ -978,7 +987,8 @@ export function removeNanoHostSandboxRuntimeForHarness(
     owner.sqlite,
     { sandboxRuntimeId: row.sandboxRuntimeId, sandboxBindingRef },
     proof,
-    readBack
+    readBack,
+    participantOwner
   );
 }
 
@@ -986,11 +996,12 @@ export function removeNanoHostSandboxRuntimeForHarness(
 export function removeNanoHostSandboxRuntimeByBinding(
   owner: NanoHostHarnessDb,
   sandboxBindingRef: string,
+  participantOwner: NanoHostParticipantOwner,
   proof?: NanoHostHeldSandboxRelease,
   readBack?: HeldReleaseReadback
 ): 'released' | 'incomplete' {
   requireIdentity(sandboxBindingRef, 'Sandbox binding');
-  return releaseHeldSandbox(owner.sqlite, { sandboxBindingRef }, proof, readBack);
+  return releaseHeldSandbox(owner.sqlite, { sandboxBindingRef }, proof, readBack, participantOwner);
 }
 
 /**
@@ -1100,7 +1111,8 @@ export function drainNanoHostSandboxAdmission(
 /** Fences one uncertain Sandbox and drains its Harness without changing scheduler capacity. */
 export function fenceNanoHostSandboxRuntime(
   owner: NanoHostHarnessDb,
-  input: FenceNanoHostSandboxRuntimeInput
+  input: FenceNanoHostSandboxRuntimeInput,
+  participantOwner: NanoHostParticipantOwner
 ): void {
   if ((input.harnessBindingRef ? 1 : 0) + (input.sandboxBindingRef ? 1 : 0) !== 1) {
     throw new Error('NanoHost Sandbox fence requires exactly one binding reference.');
@@ -1113,7 +1125,7 @@ export function fenceNanoHostSandboxRuntime(
   }
 
   try {
-    fenceNanoHostSandboxRuntimeInTransaction(owner, input);
+    fenceNanoHostSandboxRuntimeInTransaction(owner, input, participantOwner);
   } catch (error) {
     throw error;
   }
@@ -1679,7 +1691,12 @@ export function queueNanoHostHarnessOperation(
           participantOwner,
           original
         );
-        recordSandboxTurnAdmission(owner.sqlite, original, participantId, input.timestamp);
+        participantOwner.recordTurnAdmission(
+          owner.sqlite,
+          original,
+          participantId,
+          input.timestamp
+        );
         if (!readSandboxTurnAdmission(owner.sqlite, original))
           throw new Error('Participant reservation does not own its unique live harness.');
         return command.sequence;
@@ -2001,13 +2018,14 @@ export function transitionNanoHostParticipantClaims(
   incarnationId: string,
   ids: readonly string[],
   transition: 'seal' | 'dispose',
-  timestamp: string
+  timestamp: string,
+  participantOwner: NanoHostParticipantOwner
 ): void {
   if (!owner.sqlite.inTransaction)
     throw new Error('NanoHost participant transition requires its Native write transaction.');
   const phase = transition === 'seal' ? 'begin' : 'dispose';
   for (const participantId of ids) {
-    closeSandboxParticipantInTransaction(owner.sqlite, {
+    participantOwner.closeParticipant(owner.sqlite, {
       sandboxRuntimeId: incarnationId,
       participantId,
       phase,
@@ -2035,12 +2053,20 @@ export function sealRc2SandboxHarnessIngress(
     /** Exact charged claims selected by the writer from the verified frozen roster. */
     frozenClaimedIds?: readonly string[];
     timestamp: string;
-  }
+  },
+  participantOwner: NanoHostParticipantOwner
 ): void {
   if (!owner.sqlite.inTransaction)
     throw new Error('NanoHost ingress requires its Native write transaction.');
   const seal = (ids: readonly string[]) =>
-    transitionNanoHostParticipantClaims(owner, input.incarnationId, ids, 'seal', input.timestamp);
+    transitionNanoHostParticipantClaims(
+      owner,
+      input.incarnationId,
+      ids,
+      'seal',
+      input.timestamp,
+      participantOwner
+    );
   if (input.frozenClaimedIds) {
     seal(input.frozenClaimedIds);
     return;
@@ -2134,14 +2160,15 @@ export function expireNanoHostSealedInspectionSlot(
   owner: NanoHostHarnessDb,
   claim: Parameters<typeof readNanoHostSealedInspectionSlot>[1],
   expected: NanoHostSealedInspectionSlot,
-  timestamp: string
+  timestamp: string,
+  participantOwner: NanoHostParticipantOwner
 ): void {
   if (
     !owner.sqlite.inTransaction ||
     !isDeepStrictEqual(readNanoHostSealedInspectionSlot(owner, claim), expected)
   )
     throw new Error('NanoHost sealed inspection no longer matches its original no-send proof.');
-  withdrawOrContradictP3InspectionInTransaction(owner.sqlite, {
+  participantOwner.withdrawP3Inspection(owner.sqlite, {
     harnessInstanceId: expected.harnessInstanceId,
     operationId: expected.operationId,
     sequence: expected.sequence,
@@ -2282,7 +2309,11 @@ export function dispatchNanoHostHarnessOperation(
           now,
           admitted?.participantOwner
         );
-      else setHarnessUnknown(owner, harness.harness_instance_id, now);
+      else {
+        if (!admitted?.participantOwner)
+          throw new Error('NanoHost Harness unknown transition requires participant owner.');
+        setHarnessUnknown(owner, harness.harness_instance_id, now, admitted.participantOwner);
+      }
       return null;
     }
     if (
@@ -2477,7 +2508,7 @@ export function expireNanoHostHarnessQueuedOperation(
       );
       return;
     }
-    setHarnessUnknown(owner, harness.harness_instance_id, input.timestamp);
+    setHarnessUnknown(owner, harness.harness_instance_id, input.timestamp, participantOwner);
   } catch (error) {
     throw error;
   }
@@ -2640,7 +2671,7 @@ export function settleNanoHostHarnessOperation(
     }
     const settlementOwner = participantOwner;
     if (input.result.disposition === 'unknown' && harness.operation_state !== 'unknown') {
-      setHarnessUnknown(owner, harness.harness_instance_id, input.timestamp);
+      setHarnessUnknown(owner, harness.harness_instance_id, input.timestamp, participantOwner);
       const unknownOutcome = settlementOwner.settleP3Operation(owner.sqlite, {
         harnessInstanceId: harness.harness_instance_id,
         operationId: input.result.operationId,
@@ -2685,7 +2716,7 @@ export function settleNanoHostHarnessOperation(
         input.result.body.nativeHandleState === 'ready' &&
         typeof digest === 'string'
       )
-        recordSandboxTurnSession(owner.sqlite, {
+        participantOwner.recordTurnSession(owner.sqlite, {
           harnessInstanceId: harness.harness_instance_id,
           bindingId: commandBody.harnessHandleId,
           digest,
@@ -2702,7 +2733,8 @@ export function settleNanoHostHarnessOperation(
 /** Marks one exact dispatched operation unknown and drains the Harness before capacity returns. */
 export function markNanoHostHarnessOperationUnknown(
   owner: NanoHostHarnessDb,
-  input: MarkNanoHostHarnessOperationUnknownInput
+  input: MarkNanoHostHarnessOperationUnknownInput,
+  participantOwner: NanoHostParticipantOwner
 ): void {
   requireSha256(input.operationId, 'Harness operation id');
 
@@ -2711,7 +2743,7 @@ export function markNanoHostHarnessOperationUnknown(
     if (harness.operation_state !== 'dispatched' || harness.operation_id !== input.operationId) {
       throw new Error('NanoHost Harness unknown result does not match a dispatched operation.');
     }
-    setHarnessUnknown(owner, harness.harness_instance_id, input.timestamp);
+    setHarnessUnknown(owner, harness.harness_instance_id, input.timestamp, participantOwner);
   } catch (error) {
     throw error;
   }
@@ -4247,7 +4279,8 @@ function requireHarnessResult(
 function setHarnessUnknown(
   owner: NanoHostHarnessDb,
   harnessInstanceId: string,
-  timestamp: string
+  timestamp: string,
+  participantOwner: NanoHostParticipantOwner
 ): void {
   const harness = requireHarness(owner, harnessInstanceId);
   const warm =
@@ -4257,7 +4290,7 @@ function setHarnessUnknown(
   if (!harness.operation_id || harness.operation_sequence == null) {
     throw new Error('NanoHost Harness unknown cleanup transition changed concurrently.');
   }
-  withdrawOrContradictP3InspectionInTransaction(owner.sqlite, {
+  participantOwner.withdrawP3Inspection(owner.sqlite, {
     harnessInstanceId,
     operationId: harness.operation_id,
     sequence: harness.operation_sequence,
@@ -4274,16 +4307,21 @@ function setHarnessUnknown(
   // An unknown member close stops admission, but no physical cleanup was sent by the close.
   if (warm) drainNanoHostSandboxAdmission(owner, warm);
   else
-    fenceNanoHostSandboxRuntimeInTransaction(owner, {
-      harnessBindingRef: harness.harness_binding_ref,
-      timestamp,
-    });
+    fenceNanoHostSandboxRuntimeInTransaction(
+      owner,
+      {
+        harnessBindingRef: harness.harness_binding_ref,
+        timestamp,
+      },
+      participantOwner
+    );
 }
 
 /** Applies one Sandbox/Harness fence inside the caller's write transaction. */
 function fenceNanoHostSandboxRuntimeInTransaction(
   owner: NanoHostHarnessDb,
-  input: FenceNanoHostSandboxRuntimeInput
+  input: FenceNanoHostSandboxRuntimeInput,
+  participantOwner: NanoHostParticipantOwner
 ): void {
   const sandbox = input.sandboxBindingRef
     ? (owner.sqlite
@@ -4318,7 +4356,7 @@ function fenceNanoHostSandboxRuntimeInTransaction(
     .all(sandbox.sandboxRuntimeId);
   for (const harness of harnesses) readRetainedV1(harness, () => harness);
   // Route Sandbox fence through single owner (S2/S6/S7 -> Stopping + J1), never writing illegal 'failed' (r04, r10).
-  beginSandboxStopInTransaction(owner.sqlite, {
+  participantOwner.beginSandboxStop(owner.sqlite, {
     sandboxRuntimeId: sandbox.sandboxRuntimeId,
     stopRequestId: `stop-fence:${sandbox.sandboxRuntimeId}`,
     timestamp: input.timestamp,

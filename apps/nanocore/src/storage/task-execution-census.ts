@@ -9,7 +9,10 @@ import {
 } from './lifecycle-commit-p03.js';
 import { controlExecutions } from './schema/execution-journal.js';
 
-export { readSandboxTurnAdmission, readSandboxTurnSession } from './sandbox-turn-admission.js';
+export {
+  readSandboxTurnAdmission,
+  readSandboxTurnSession,
+} from './sandbox-turn-admission-reads.js';
 
 /** Reads exact Workspace execution owners named by already-admitted Task Turns. */
 export function readTaskWorkspaceExecutions(sqlite: Database.Database, turnIds: readonly string[]) {

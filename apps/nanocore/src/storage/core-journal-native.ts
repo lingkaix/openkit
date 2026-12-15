@@ -123,6 +123,7 @@ import {
 import {
   claimIdleSandboxDrainRecords,
   expireNanoHostSealedInspectionSlot,
+  type NanoHostParticipantOwner,
   readIdleSandboxHarnesses,
   readNanoHostReadyBindingCleanup,
   sealRc2SandboxHarnessIngress,
@@ -263,7 +264,6 @@ import { StoredEventV1Schema } from './retained-work-events-v1.js';
 import { StoredItemPayloadV1Schema } from './retained-work-items-v1.js';
 import type { NativeRuntimePolicyPublication } from './runtime-policy-publication.js';
 import { readCommittedAllocationByCreateKey } from './sandbox-allocation-read.js';
-import { completeSandboxStopAtomicInTransaction } from './sandbox-stop-atomic.js';
 import { recordContainmentGapInDb } from './security-canary-audit-native.js';
 import type {
   ControlStandaloneAuditInput,
@@ -4827,7 +4827,8 @@ export function applyUndeliveredRefusalSuccessorInDb(
   db: CoreDb,
   native: CoreDb['sqlite'],
   workspace: WorkspaceDb,
-  input: UndeliveredSuccessor
+  input: UndeliveredSuccessor,
+  participantOwner: NanoHostParticipantOwner
 ): void {
   assertControlProductWriter(native);
   const { attempt, session, storage, reservedGeneration } = requireUndeliveredRefusalSuccessor(
@@ -4868,7 +4869,7 @@ export function applyUndeliveredRefusalSuccessorInDb(
   if (input.stage !== 'teardown' || !['cleanup-failed', 'cleanup-pending'].includes(session.state))
     throw new CoreJournalRefusal('Undelivered successor is missing its cleanup hold.');
   // A11: atomically settle Sandbox(Allocating -> Stopped) and Volume(Attached -> Ready) using exact sandboxBindingRef.
-  completeSandboxStopAtomicInTransaction(owner.sqlite, {
+  participantOwner.completeSandboxStop(owner.sqlite, {
     sandboxBindingRef: session.sandboxBindingRef ?? storage.currentSandboxBindingRef ?? '',
     originPhysicalEpoch: session.originPhysicalEpoch,
     workspaceCleanupReadbackVerified: true,
@@ -7090,7 +7091,8 @@ function applyWorkerRetirementCoverage(
       storage: NonNullable<ReturnType<typeof getWorkerStorageBinding>>
     ): WorkerEnvironmentStorageInspection | undefined;
   },
-  observedAt: string
+  observedAt: string,
+  participantOwner: NanoHostParticipantOwner
 ) {
   assertControlProductWriter(db.sqlite);
   const { retirementKey, physicalKey, writer, workspaceId } = coordinate(request);
@@ -7184,7 +7186,7 @@ function applyWorkerRetirementCoverage(
         ? ('inspect_unreadable' as const)
         : ('lost' as const);
     const { requestId: stopRequestId, ...stopReceipt } = proof.stop;
-    completeSandboxStopAtomicInTransaction(db.sqlite, {
+    participantOwner.completeSandboxStop(db.sqlite, {
       sandboxBindingRef: original.sandboxBindingRef,
       sandboxRuntimeId: placement.incarnationId,
       originPhysicalEpoch: original.originPhysicalEpoch,
@@ -7249,7 +7251,8 @@ function applyWorkerRetirementCoverage(
 function sealStoppedSandboxIngress(
   coreDb: CoreDb,
   owner: { sqlite: Database.Database },
-  input: Extract<ControlHarnessLifecycleInput, { kind: 'sandbox.seal-stopped-ingress' }>
+  input: Extract<ControlHarnessLifecycleInput, { kind: 'sandbox.seal-stopped-ingress' }>,
+  participantOwner: NanoHostParticipantOwner
 ): void {
   const attempt = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
   const anchor = getWorkerBackendSession(owner, input.attemptId);
@@ -7449,32 +7452,42 @@ function sealStoppedSandboxIngress(
     !claimIdleSandboxDrainRecords(owner, placement.incarnationId, input.timestamp, true)
   )
     throw new ControlProductPreconditionError();
-  sealRc2SandboxHarnessIngress(owner, {
-    incarnationId: placement.incarnationId,
-    workspaceId: attempt.workspaceId,
-    dbGeneration: placement.dbGeneration,
-    creatorAttemptId: creator.attemptId,
-    launchId: creator.launchId,
-    threadId: creator.threadId,
-    turnId: creator.turnId,
-    placementRef: `worker_backend_sessions:${creator.attemptId}`,
-    storageRef,
-    generation: attachmentGeneration,
-    workSlotRef: binding.currentWorkSlotRef,
-    ...(recorded ? { expectedClaim: recorded.claim } : {}),
-    ...(frozen
-      ? {
-          frozenClaimedIds: frozen.rows
-            .filter((member) => member.state === 'claimed')
-            .map((member) => member.participant_id),
-        }
-      : {}),
-    timestamp: input.timestamp,
-  });
+  sealRc2SandboxHarnessIngress(
+    owner,
+    {
+      incarnationId: placement.incarnationId,
+      workspaceId: attempt.workspaceId,
+      dbGeneration: placement.dbGeneration,
+      creatorAttemptId: creator.attemptId,
+      launchId: creator.launchId,
+      threadId: creator.threadId,
+      turnId: creator.turnId,
+      placementRef: `worker_backend_sessions:${creator.attemptId}`,
+      storageRef,
+      generation: attachmentGeneration,
+      workSlotRef: binding.currentWorkSlotRef,
+      ...(recorded ? { expectedClaim: recorded.claim } : {}),
+      ...(frozen
+        ? {
+            frozenClaimedIds: frozen.rows
+              .filter((member) => member.state === 'claimed')
+              .map((member) => member.participant_id),
+          }
+        : {}),
+      timestamp: input.timestamp,
+    },
+    participantOwner
+  );
   if (input.noSendInspection && recorded) {
     const member = readOriginalWorkerRetirementMemberClaim(owner, anchor);
     if (!member) throw new ControlProductPreconditionError();
-    expireNanoHostSealedInspectionSlot(owner, member, input.noSendInspection, input.timestamp);
+    expireNanoHostSealedInspectionSlot(
+      owner,
+      member,
+      input.noSendInspection,
+      input.timestamp,
+      participantOwner
+    );
   }
 }
 
@@ -7482,7 +7495,8 @@ function sealStoppedSandboxIngress(
 function disposeIdleRetirementMembers(
   core: CoreDb,
   owner: NativeDb,
-  input: Extract<ControlHarnessLifecycleInput, { kind: 'sandbox.dispose-idle-members' }>
+  input: Extract<ControlHarnessLifecycleInput, { kind: 'sandbox.dispose-idle-members' }>,
+  participantOwner: NanoHostParticipantOwner
 ): void {
   const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
   const anchor = getWorkerBackendSession(owner, input.attemptId);
@@ -7576,14 +7590,28 @@ function disposeIdleRetirementMembers(
     if (!qualified) {
       const timestamp = new Date().toISOString();
       const { claimed, retained } = idleRetirementMemberIds(roster.rows);
-      transitionNanoHostParticipantClaims(owner, incarnationId, claimed, 'seal', timestamp);
-      transitionNanoHostParticipantClaims(owner, incarnationId, retained, 'dispose', timestamp);
+      transitionNanoHostParticipantClaims(
+        owner,
+        incarnationId,
+        claimed,
+        'seal',
+        timestamp,
+        participantOwner
+      );
+      transitionNanoHostParticipantClaims(
+        owner,
+        incarnationId,
+        retained,
+        'dispose',
+        timestamp,
+        participantOwner
+      );
       return;
     }
   }
   if (!qualified) return;
   // S13: member disposal (J1/J2), Volume V2 release, and Stopped retention commit atomically.
-  completeSandboxStopAtomicInTransaction(owner.sqlite, {
+  participantOwner.completeSandboxStop(owner.sqlite, {
     sandboxRuntimeId: incarnationId,
     sandboxBindingRef: anchor.sandboxBindingRef,
     workspaceCleanupReadbackVerified: true,
@@ -7622,7 +7650,8 @@ export function applyOriginalNanoHostRetirement(
           >,
           'workspaceCleanupReceipts'
         >;
-      }
+      },
+  participantOwner: NanoHostParticipantOwner
 ): null | false | { readonly storageOutcome?: 'available' | 'lost' | 'inspect_unreadable' } {
   assertControlProductWriter(owner.sqlite);
   switch (input.kind) {
@@ -7745,7 +7774,7 @@ export function applyOriginalNanoHostRetirement(
       return { storageOutcome: 'available' as const };
     }
     case 'sandbox.dispose-idle-members':
-      owner.sqlite.transaction(disposeIdleRetirementMembers)(core, owner, input);
+      owner.sqlite.transaction(disposeIdleRetirementMembers)(core, owner, input, participantOwner);
       return null;
     case 'worker-retirement.cover': {
       const read = () =>
@@ -7824,12 +7853,13 @@ export function applyOriginalNanoHostRetirement(
             return undefined;
           },
         },
-        input.timestamp
+        input.timestamp,
+        participantOwner
       );
       return null;
     }
     case 'sandbox.seal-stopped-ingress':
-      owner.sqlite.transaction(sealStoppedSandboxIngress)(core, owner, input);
+      owner.sqlite.transaction(sealStoppedSandboxIngress)(core, owner, input, participantOwner);
       return null;
   }
 }

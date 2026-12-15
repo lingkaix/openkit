@@ -4,7 +4,7 @@ import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import type { FsStore } from '../lib/store.js';
 import { requireSchedulerAdmissionEntry } from '../scheduler-records.js';
 import type { CoreDb } from '../storage/db.js';
-import { readParticipantRunReservation } from '../storage/sandbox-turn-admission.js';
+import { readParticipantRunReservation } from '../storage/sandbox-turn-admission-reads.js';
 import { readWorkspaceObservationCutoff } from '../storage/work-observations.js';
 import {
   acceptSchedulerExecutionObservation,

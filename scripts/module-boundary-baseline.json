@@ -5039,7 +5039,6 @@
       "apps/nanocore/src/storage/execution-attempt-native.ts|applyControlExecutionAttempt": 1,
       "apps/nanocore/src/storage/execution-attempt-native.ts|controlExecutionAttemptLanes": 1,
       "apps/nanocore/src/storage/harness-lifecycle-codecs.ts|HarnessLifecycleRefusal": 1,
-      "apps/nanocore/src/storage/harness-lifecycle-native.ts|applyControlHarnessLifecycle": 1,
       "apps/nanocore/src/storage/immutable-content.ts|pendingPlanStagePath": 1,
       "apps/nanocore/src/storage/immutable-content.ts|prepareRetainedProductJson": 1,
       "apps/nanocore/src/storage/nanohost-core-reads.ts|createNanoHostCoreReads": 1,
