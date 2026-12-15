@@ -17,6 +17,7 @@ import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { readWorkerImageSettlement } from '../runtime/worker-image-settlements-records.js';
+import { reopenAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import {
   createTestHarnessOnReadySandbox,
@@ -408,6 +409,7 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
     const readOriginal = readThreadBinding({ state: 'ready', value: owner });
     const harnessInstanceId = 'joined-harness';
     const imageDigest = `sha256:${'a'.repeat(64)}`;
+    await reopenAdmittedTestNanoHost(coreDb);
     await createTestHarnessOnReadySandbox(coreDb, owner, {
       adapterId: 'codex',
       adapterVersion: 'fixture',

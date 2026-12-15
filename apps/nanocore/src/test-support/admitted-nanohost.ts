@@ -161,6 +161,25 @@ export async function readAdmittedTestNanoHostSettled<Value>(
   }
 }
 
+/**
+ * Assertion read of one committed NanoHost aggregate.
+ * Opens a separate read-only handle on the NanoHost file, runs the query, and closes it.
+ */
+export function readAdmittedNanoHostAggregate<Row>(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  sql: string
+): Row {
+  const sqlite = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+    readonly: true,
+    fileMustExist: true,
+  });
+  try {
+    return sqlite.prepare(sql).get() as Row;
+  } finally {
+    sqlite.close();
+  }
+}
+
 /** Changes fixture bytes while the test owns an admitted NanoHost opening and has paused its writers. */
 export async function mutateAdmittedTestNanoHost<Value>(
   coreDb: CoreDb,
