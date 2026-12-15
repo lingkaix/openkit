@@ -197,6 +197,48 @@ fn record_matches_key(record: &ReceiptRecord, key: &ReceiptKey, expected_origin_
     }
 }
 
+/// Single role-aware settled-record decoder (Clean Room 3 Rule 7 / F3).
+///
+/// Used by `readback_inner`, `match_committed_admission`, `AcquireRecoveryPermit` (`AlreadySettled`),
+/// `ReceiptIndexSnapshot::lookup`, `SettledRecordIdentity::from_record`, `build_initial_frame`,
+/// and reopen `finish_retired_unlinks`. Rejects pending records (`outcome: None`), Stop records
+/// with `CreateOutcome::EffectFailed`, invalid digests, and unknown operations.
+fn decode_settled_record(record: &ReceiptRecord) -> Result<SettledReceiptEvidence, &'static str> {
+    match record.operation.as_str() {
+        "sandbox.create" => match &record.outcome {
+            Some(outcome) if outcome.is_valid() => {
+                Ok(SettledReceiptEvidence::Create(outcome.clone()))
+            }
+            Some(_) => Err("create receipt outcome invalid"),
+            None => Err("create receipt not settled"),
+        },
+        "sandbox.delete" => {
+            let scope_digest = record
+                .extensions
+                .get("scopeDigest")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            match &record.outcome {
+                Some(outcome @ CreateOutcome::Created { outcome_digest }) if outcome.is_valid() => {
+                    Ok(SettledReceiptEvidence::StopDeleted {
+                        storage_ref: record.storage_ref.clone(),
+                        scope_digest,
+                        attachment_generation: record.attachment_generation,
+                        outcome_digest: outcome_digest.clone(),
+                    })
+                }
+                Some(CreateOutcome::Created { .. }) => Err("stop receipt outcome invalid"),
+                Some(CreateOutcome::EffectFailed { .. }) => {
+                    Err("stop receipt contains invalid effect_failed outcome")
+                }
+                None => Err("stop receipt not settled"),
+            }
+        }
+        _ => Err("receipt operation unknown"),
+    }
+}
+
 /// Exhaustive settled record identity bound into a `ReceiptRetirePermit` at T18 and compared by
 /// exhaustive structural equality on disk reread before unlink (R2-1 B4).
 ///
@@ -222,6 +264,7 @@ pub(super) struct SettledRecordIdentity {
 
 impl SettledRecordIdentity {
     fn from_record(record: ReceiptRecord) -> Option<Self> {
+        decode_settled_record(&record).ok()?;
         let ReceiptRecord {
             schema_version,
             request_id,
@@ -352,8 +395,8 @@ struct VerifiedIdentity {
     _private: (),
 }
 
-/// Proof token minted exclusively by `ReceiptStore::prove_absent(req_id, &VerifiedIdentity)`
-/// confirming staging absence, record absence, non-retirement, and current-pass verified identity (S-2).
+/// Proof token minted exclusively by `ReceiptStoreFrame::resolve_key` on a verified healthy
+/// frame with a live writer (`identity_healthy && !writer_faulted`) and no write in progress (S-2).
 struct AbsentProof {
     _private: (),
 }
@@ -489,26 +532,24 @@ struct SyncedPendingProof {
 }
 
 impl SyncedPendingProof {
-    /// Sole constructor of `SyncedPendingProof` (Clean Room 3 Rule 3):
+    /// Sole constructor of `SyncedPendingProof` (Clean Room 3 Rule 3 / F1):
     /// requires a `SyncedWriteProof` minted by `verify_exact_record` (proving `r1 == r2`),
-    /// `r1.outcome.is_none()`, exact key & current-epoch match, and equality with any committed
-    /// in-memory record.
+    /// a committed in-memory `expected_mem: &ReceiptRecord` (non-`Option`), `outcome.is_none()`,
+    /// exact key & current-epoch match, and 13-field equality with `expected_mem`.
     fn mint(
         record: &ReceiptRecord,
+        expected_mem: &ReceiptRecord,
         key: &ReceiptKey,
         current_physical_epoch: &str,
-        expected_mem: Option<&ReceiptRecord>,
         _exact_proof: &snapshot_view::SyncedWriteProof,
     ) -> Result<Self, &'static str> {
-        if record.outcome.is_some() {
+        if record.outcome.is_some() || expected_mem.outcome.is_some() {
             return Err("recovery_record_already_settled");
         }
         if !record_matches_key(record, key, current_physical_epoch) {
             return Err("recovery_record_key_mismatch");
         }
-        if let Some(mem) = expected_mem
-            && RecordIdentity::of(record) != RecordIdentity::of(mem)
-        {
+        if RecordIdentity::of(record) != RecordIdentity::of(expected_mem) {
             return Err("recovery_record_memory_mismatch");
         }
         Ok(Self { _private: () })
@@ -673,6 +714,7 @@ pub struct RecoveryPermit {
 impl RecoveryPermit {
     fn mint_from_verified_pending(
         key: ReceiptKey,
+        _committed_mem: &ReceiptRecord,
         _proof: SyncedPendingProof,
         owner_guard: OwnerReleaseGuard,
     ) -> Self {
@@ -970,11 +1012,12 @@ impl ReceiptStore {
                 {
                     return Err("create receipt key mismatch".to_owned());
                 }
-                match &previous.outcome {
-                    None => Ok(GuardedReceiptAdmission::PendingInFlight),
-                    Some(outcome) => Ok(GuardedReceiptAdmission::Replay(
-                        SettledReceiptEvidence::Create(outcome.clone()),
-                    )),
+                if previous.outcome.is_none() {
+                    Ok(GuardedReceiptAdmission::PendingInFlight)
+                } else {
+                    decode_settled_record(previous)
+                        .map(GuardedReceiptAdmission::Replay)
+                        .map_err(str::to_owned)
                 }
             }
             ReceiptKey::Stop {
@@ -990,27 +1033,12 @@ impl ReceiptStore {
                 {
                     return Err("stop receipt key mismatch".to_owned());
                 }
-                let scope_digest = previous
-                    .extensions
-                    .get("scopeDigest")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                match &previous.outcome {
-                    None => Ok(GuardedReceiptAdmission::PendingInFlight),
-                    Some(CreateOutcome::Created { outcome_digest }) => {
-                        Ok(GuardedReceiptAdmission::Replay(
-                            SettledReceiptEvidence::StopDeleted {
-                                storage_ref: previous.storage_ref.clone(),
-                                scope_digest,
-                                attachment_generation: previous.attachment_generation,
-                                outcome_digest: outcome_digest.clone(),
-                            },
-                        ))
-                    }
-                    Some(CreateOutcome::EffectFailed { .. }) => {
-                        Err("stop receipt contains invalid effect_failed outcome".to_owned())
-                    }
+                if previous.outcome.is_none() {
+                    Ok(GuardedReceiptAdmission::PendingInFlight)
+                } else {
+                    decode_settled_record(previous)
+                        .map(GuardedReceiptAdmission::Replay)
+                        .map_err(str::to_owned)
                 }
             }
         }
@@ -1166,28 +1194,6 @@ impl ReceiptStore {
         ))
     }
 
-    /// Sole constructor of `AbsentProof` on disk readback: requires current-pass `VerifiedIdentity`,
-    /// valid key syntax, non-retirement, staging absence, and record absence (S-2).
-    fn prove_absent(
-        &self,
-        req_id: &str,
-        _verified: &VerifiedIdentity,
-    ) -> Result<AbsentProof, String> {
-        if !crate::contract::Contract::hex_id(req_id) {
-            return Err("receipt readback key invalid".to_owned());
-        }
-        if self.identity.retired_in_current_epoch.contains(req_id) {
-            return Err("receipt key retired in current epoch".to_owned());
-        }
-        if !matches!(self.fs.is_missing(&self.staging_path(req_id)), Ok(true)) {
-            return Err("receipt has uncommitted staging file".to_owned());
-        }
-        if !matches!(self.fs.is_missing(&self.record_path(req_id)), Ok(true)) {
-            return Err("receipt record present on disk".to_owned());
-        }
-        Ok(AbsentProof { _private: () })
-    }
-
     /// Completes interrupted ACKs before a rollover can discard the committed retirement set
     /// (Clean Room 3 Rule 7): unlinks ONLY a residual that parses as a settled record of that
     /// retired id with no staging file; anything else stays untouched on disk and is quarantined.
@@ -1208,7 +1214,9 @@ impl ReceiptStore {
             }
             match self.read_record(&key) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Ok(record) if record.request_id == key && record.outcome.is_some() => {
+                Ok(record)
+                    if record.request_id == key && decode_settled_record(&record).is_ok() =>
+                {
                     match self.fs.remove_file(&self.record_path(&key)) {
                         Ok(()) => {}
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1332,18 +1340,10 @@ impl ReceiptStore {
                             && next.sandbox_id == committed.sandbox_id
                             && valid_id(&next.storage_ref)
                             && (1..=9_007_199_254_740_991).contains(&next.attachment_generation)
-                            && matches!(
-                                next.outcome.as_ref(),
-                                Some(CreateOutcome::Created { .. })
-                            )
-                            && next.outcome.as_ref().is_some_and(CreateOutcome::is_valid)
+                            && decode_settled_record(&next).is_ok()
                     } else {
                         committed.outcome = next.outcome.clone();
-                        committed == next
-                            && committed
-                                .outcome
-                                .as_ref()
-                                .is_some_and(CreateOutcome::is_valid)
+                        committed == next && decode_settled_record(&next).is_ok()
                     }
                 }
                 _ => false,
@@ -1460,13 +1460,19 @@ impl ReceiptStore {
                 .filter(|key| crate::contract::Contract::hex_id(key))
             {
                 match self.read_record(key) {
-                    Ok(record) => {
+                    Ok(record) if record.outcome.is_none() || decode_settled_record(&record).is_ok() => {
                         if !entries_map.contains_key(key) {
                             entries_map.insert(
                                 key.to_owned(),
                                 snapshot_view::KeyEntry::Committed(Box::new(record)),
                             );
                         }
+                    }
+                    Ok(_) => {
+                        entries_map.insert(
+                            key.to_owned(),
+                            snapshot_view::KeyEntry::Quarantined("invalid_settled_record"),
+                        );
                     }
                     Err(_) => {
                         entries_map.insert(
@@ -1961,22 +1967,7 @@ mod snapshot_view {
             self.finished = true;
         }
 
-        pub(super) fn publish_verified_absent(mut self, _absent: super::AbsentProof) {
-            if let Some(key) = self.affected_key.take() {
-                self.frame.in_progress.remove(&key);
-                self.frame.entries.remove(&key);
-            }
-            self.frame.identity_healthy = true;
-            self.frame.published_version = self.frame.published_version.saturating_add(1);
-            let next = Arc::new(self.frame.clone());
-            #[cfg(test)]
-            super::super::test_points::hit_writer_before_index_publish_blocking();
-            let old = self.root.swap(next);
-            drop(old);
-            #[cfg(test)]
-            super::super::test_points::hit_writer_index_before_driver_copy_blocking();
-            self.finished = true;
-        }
+
 
         pub(super) fn publish_quarantined(
             mut self,
@@ -2031,6 +2022,17 @@ mod snapshot_view {
         let old = root.swap(Arc::new(frame.clone()));
         drop(old);
     }
+
+    /// Publishes a permanently stopped frame on ANY exit of the receipt writer thread (normal
+    /// channel close, test early return, or panic unwind; Clean Room 3 Rule 6 / F2).
+    pub(super) fn publish_writer_stopped(root: &ArcSwap<ReceiptStoreFrame>) {
+        let mut stopped = (**root.load()).clone();
+        stopped.writer_faulted = true;
+        stopped.identity_healthy = false;
+        stopped.published_version = stopped.published_version.saturating_add(1);
+        let old = root.swap(Arc::new(stopped));
+        drop(old);
+    }
 }
 
 use snapshot_view::{ReceiptStoreFrame, ResolvedKey, WriterMutationGuard};
@@ -2069,10 +2071,13 @@ impl ReceiptIndexSnapshot {
             | ResolvedKey::Quarantined(_)
             | ResolvedKey::IdentityUncertain => ("unknown", None),
             ResolvedKey::Retired => ("retired", None),
-            ResolvedKey::Committed(record) if record.outcome.is_some() => {
-                ("settled", Some(record.clone()))
+            ResolvedKey::Committed(record) if record.outcome.is_none() => {
+                ("admitted", Some(record.clone()))
             }
-            ResolvedKey::Committed(record) => ("admitted", Some(record.clone())),
+            ResolvedKey::Committed(record) => match decode_settled_record(record) {
+                Ok(_) => ("settled", Some(record.clone())),
+                Err(_) => ("unknown", None),
+            },
             ResolvedKey::Absent(_) => ("absent", None),
         }
     }
@@ -2089,7 +2094,7 @@ impl ReceiptIndexSnapshot {
         let ResolvedKey::Committed(record) = frame.resolve_key(req_id) else {
             return None;
         };
-        if record.outcome.is_none() || !record_matches_key(record, key, expected_origin_epoch) {
+        if !record_matches_key(record, key, expected_origin_epoch) {
             return None;
         }
         SettledRecordIdentity::from_record(record.clone())
@@ -2253,12 +2258,13 @@ impl ReceiptIndexSnapshot {
                         "create receipt readback key mismatch",
                     ));
                 }
-                Ok(match &record.outcome {
-                    None => ReadbackEvidence::PendingAdmitted,
-                    Some(outcome) => {
-                        ReadbackEvidence::Settled(SettledReceiptEvidence::Create(outcome.clone()))
-                    }
-                })
+                if record.outcome.is_none() {
+                    Ok(ReadbackEvidence::PendingAdmitted)
+                } else {
+                    decode_settled_record(record)
+                        .map(ReadbackEvidence::Settled)
+                        .map_err(ReadbackError::InvalidOutcome)
+                }
             }
             ReceiptKey::Stop {
                 sandbox_id,
@@ -2275,25 +2281,12 @@ impl ReceiptIndexSnapshot {
                         "stop receipt readback key mismatch",
                     ));
                 }
-                let scope_digest = record
-                    .extensions
-                    .get("scopeDigest")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                match &record.outcome {
-                    None => Ok(ReadbackEvidence::PendingAdmitted),
-                    Some(CreateOutcome::Created { outcome_digest }) => Ok(
-                        ReadbackEvidence::Settled(SettledReceiptEvidence::StopDeleted {
-                            storage_ref: record.storage_ref.clone(),
-                            scope_digest,
-                            attachment_generation: record.attachment_generation,
-                            outcome_digest: outcome_digest.clone(),
-                        }),
-                    ),
-                    Some(CreateOutcome::EffectFailed { .. }) => Err(ReadbackError::InvalidOutcome(
-                        "stop receipt contains invalid effect_failed outcome",
-                    )),
+                if record.outcome.is_none() {
+                    Ok(ReadbackEvidence::PendingAdmitted)
+                } else {
+                    decode_settled_record(record)
+                        .map(ReadbackEvidence::Settled)
+                        .map_err(ReadbackError::InvalidOutcome)
                 }
             }
         }
@@ -2460,6 +2453,23 @@ impl SharedReceiptStore {
             tokio::sync::mpsc::unbounded_channel::<ReceiptWriterCmd>();
         let writer_tx_weak = writer_tx.downgrade();
         super::exec_ctx::spawn_epoch_thread("nanohost-receipt-writer", move || {
+            /// RAII exit guard constructed at writer thread start (Clean Room 3 Rule 6 / F2):
+            /// every exit path (normal channel close, test early return, or panic unwind)
+            /// publishes a permanently stopped frame so stale readers never give a definite answer.
+            struct WriterExitGuard {
+                root: Arc<ArcSwap<ReceiptStoreFrame>>,
+            }
+
+            impl Drop for WriterExitGuard {
+                fn drop(&mut self) {
+                    snapshot_view::publish_writer_stopped(&self.root);
+                }
+            }
+
+            let _writer_exit_guard = WriterExitGuard {
+                root: Arc::clone(&writer_root),
+            };
+
             enum SettlePlan {
                 AlreadySettled,
                 Ready {
@@ -2601,40 +2611,6 @@ impl SharedReceiptStore {
                     _ => SettlePlan::Refused(
                         "receipt settlement kind does not match receipt key".to_owned(),
                     ),
-                }
-            }
-
-            fn settled_evidence_from_record(
-                record: &ReceiptRecord,
-                key: &ReceiptKey,
-            ) -> Result<SettledReceiptEvidence, String> {
-                match key {
-                    ReceiptKey::Create { .. } => match &record.outcome {
-                        Some(outcome) => Ok(SettledReceiptEvidence::Create(outcome.clone())),
-                        None => Err("create receipt not settled".to_owned()),
-                    },
-                    ReceiptKey::Stop { .. } => {
-                        let scope_digest = record
-                            .extensions
-                            .get("scopeDigest")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
-                        match &record.outcome {
-                            Some(CreateOutcome::Created { outcome_digest }) => {
-                                Ok(SettledReceiptEvidence::StopDeleted {
-                                    storage_ref: record.storage_ref.clone(),
-                                    scope_digest,
-                                    attachment_generation: record.attachment_generation,
-                                    outcome_digest: outcome_digest.clone(),
-                                })
-                            }
-                            Some(CreateOutcome::EffectFailed { .. }) => Err(
-                                "stop receipt contains invalid effect_failed outcome".to_owned(),
-                            ),
-                            None => Err("stop receipt not settled".to_owned()),
-                        }
-                    }
                 }
             }
 
@@ -3027,52 +3003,66 @@ impl SharedReceiptStore {
                             reply.send(RecoveryReply::Refused(RecoveryRefusal::LiveOwnerActive));
                             continue;
                         }
-                        let expected_mem: Option<ReceiptRecord> =
-                            match writer.frame.resolve_key(&req_id) {
-                                ResolvedKey::InvalidKey => {
-                                    reply.send(RecoveryReply::Refused(RecoveryRefusal::InvalidKey));
-                                    continue;
-                                }
-                                ResolvedKey::InProgress => {
-                                    reply.send(RecoveryReply::Uncertain(
-                                        "receipt key write in progress".to_owned(),
+                        // F1 (Rule 3): Recovery permit is ONLY possible from a committed pending
+                        // in-memory record (`ResolvedKey::Committed(mem)` with `outcome.is_none()`).
+                        // `Quarantined` and `IdentityUncertain` reply `Uncertain` with zero disk calls.
+                        let expected_mem: ReceiptRecord = match writer.frame.resolve_key(&req_id) {
+                            ResolvedKey::InvalidKey => {
+                                reply.send(RecoveryReply::Refused(RecoveryRefusal::InvalidKey));
+                                continue;
+                            }
+                            ResolvedKey::InProgress => {
+                                reply.send(RecoveryReply::Uncertain(
+                                    "receipt key write in progress".to_owned(),
+                                ));
+                                continue;
+                            }
+                            ResolvedKey::Quarantined(reason) => {
+                                reply.send(RecoveryReply::Uncertain(format!(
+                                    "receipt key quarantined: {reason}"
+                                )));
+                                continue;
+                            }
+                            ResolvedKey::IdentityUncertain => {
+                                reply.send(RecoveryReply::Uncertain(
+                                    "receipt store identity uncertain".to_owned(),
+                                ));
+                                continue;
+                            }
+                            ResolvedKey::Retired => {
+                                reply.send(RecoveryReply::Refused(RecoveryRefusal::Retired));
+                                continue;
+                            }
+                            ResolvedKey::Absent(_) => {
+                                reply.send(RecoveryReply::Absent);
+                                continue;
+                            }
+                            ResolvedKey::Committed(mem) => {
+                                if !record_matches_key(
+                                    mem,
+                                    &key,
+                                    writer.frame.current_physical_epoch(),
+                                ) {
+                                    reply.send(RecoveryReply::Refused(
+                                        RecoveryRefusal::KeyMismatch,
                                     ));
                                     continue;
                                 }
-                                ResolvedKey::Retired => {
-                                    reply.send(RecoveryReply::Refused(RecoveryRefusal::Retired));
-                                    continue;
-                                }
-                                ResolvedKey::Absent(_) => {
-                                    reply.send(RecoveryReply::Absent);
-                                    continue;
-                                }
-                                ResolvedKey::Committed(mem) => {
-                                    if !record_matches_key(
-                                        mem,
-                                        &key,
-                                        writer.frame.current_physical_epoch(),
-                                    ) {
-                                        reply.send(RecoveryReply::Refused(
-                                            RecoveryRefusal::KeyMismatch,
-                                        ));
-                                        continue;
-                                    }
-                                    if mem.outcome.is_some() {
-                                        match settled_evidence_from_record(mem, &key) {
-                                            Ok(ev) => reply.send(RecoveryReply::AlreadySettled(ev)),
-                                            Err(err) => reply.send(RecoveryReply::Uncertain(err)),
+                                if mem.outcome.is_some() {
+                                    match decode_settled_record(mem) {
+                                        Ok(ev) => reply.send(RecoveryReply::AlreadySettled(ev)),
+                                        Err(err) => {
+                                            reply.send(RecoveryReply::Uncertain(err.to_owned()))
                                         }
-                                        continue;
                                     }
-                                    Some(mem.clone())
+                                    continue;
                                 }
-                                ResolvedKey::Quarantined(_) | ResolvedKey::IdentityUncertain => {
-                                    None
-                                }
-                            };
+                                mem.clone()
+                            }
+                        };
                         // Rule 1, 2 & 3: Arm write guard BEFORE the first disk call; verify two
-                        // identical disk reads; mint RecoveryPermit strictly from SyncedPendingProof.
+                        // identical disk reads equal to `expected_mem`; mint `RecoveryPermit`
+                        // strictly from `SyncedPendingProof`.
                         let mut guard = WriterMutationGuard::begin_key(
                             &writer.root,
                             &mut writer.frame,
@@ -3113,85 +3103,14 @@ impl SharedReceiptStore {
                             .retired_in_current_epoch
                             .contains(&req_id)
                         {
-                            if expected_mem.is_some() {
-                                guard.publish_quarantined(
-                                    "recovery_retired_contradiction",
-                                    None,
-                                    true,
-                                );
-                                reply.send(RecoveryReply::Uncertain(
-                                    "committed pending receipt retired on disk".to_owned(),
-                                ));
-                                continue;
-                            }
-                            let Ok(post_id) = guard.verify_identity(&writer.store) else {
-                                guard.publish_quarantined(
-                                    "recovery_post_identity_failed",
-                                    None,
-                                    false,
-                                );
-                                reply.send(RecoveryReply::Uncertain(
-                                    "receipt store identity invalid".to_owned(),
-                                ));
-                                continue;
-                            };
-                            match writer.store.verify_synced_retired(&req_id, &post_id) {
-                                Ok(proof) => {
-                                    guard.publish_proved(proof);
-                                    reply.send(RecoveryReply::Refused(RecoveryRefusal::Retired));
-                                }
-                                Err(err) => {
-                                    guard.publish_quarantined(
-                                        "recovery_retired_verify_failed",
-                                        None,
-                                        true,
-                                    );
-                                    reply.send(RecoveryReply::Uncertain(err));
-                                }
-                            }
+                            guard.publish_quarantined("recovery_retired_contradiction", None, true);
+                            reply.send(RecoveryReply::Uncertain(
+                                "committed pending receipt retired on disk".to_owned(),
+                            ));
                             continue;
                         }
                         let r1 = match writer.store.read_record(&req_id) {
                             Ok(record) => record,
-                            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                                if expected_mem.is_some() {
-                                    guard.publish_quarantined(
-                                        "recovery_missing_committed_record",
-                                        None,
-                                        true,
-                                    );
-                                    reply.send(RecoveryReply::Uncertain(
-                                        "committed pending receipt missing on disk".to_owned(),
-                                    ));
-                                    continue;
-                                }
-                                let Ok(post_id) = guard.verify_identity(&writer.store) else {
-                                    guard.publish_quarantined(
-                                        "recovery_post_identity_failed",
-                                        None,
-                                        false,
-                                    );
-                                    reply.send(RecoveryReply::Uncertain(
-                                        "receipt store identity invalid".to_owned(),
-                                    ));
-                                    continue;
-                                };
-                                match writer.store.prove_absent(&req_id, &post_id) {
-                                    Ok(absent_proof) => {
-                                        guard.publish_verified_absent(absent_proof);
-                                        reply.send(RecoveryReply::Absent);
-                                    }
-                                    Err(err) => {
-                                        guard.publish_quarantined(
-                                            "recovery_absent_verify_failed",
-                                            None,
-                                            true,
-                                        );
-                                        reply.send(RecoveryReply::Uncertain(err));
-                                    }
-                                }
-                                continue;
-                            }
                             Err(err) => {
                                 guard.publish_quarantined("recovery_read_failed", None, true);
                                 reply.send(RecoveryReply::Uncertain(format!(
@@ -3217,74 +3136,31 @@ impl SharedReceiptStore {
                                 continue;
                             }
                         };
-                        // Both reads matched identically (`r1 == r2`).
-                        if let Some(mem) = &expected_mem
-                            && RecordIdentity::of(&r1) != RecordIdentity::of(mem)
-                        {
-                            guard.publish_quarantined("recovery_record_memory_mismatch", None, true);
-                            reply.send(RecoveryReply::Uncertain(
-                                "receipt on disk diverged from committed pending record".to_owned(),
-                            ));
-                            continue;
-                        }
-                        if r1.outcome.is_none()
-                            && record_matches_key(
-                                &r1,
-                                &key,
-                                &writer.store.identity.current_physical_epoch,
-                            )
-                        {
-                            let pending_proof = match SyncedPendingProof::mint(
-                                &r1,
-                                &key,
-                                &writer.store.identity.current_physical_epoch,
-                                expected_mem.as_ref(),
-                                &proof,
-                            ) {
-                                Ok(p) => p,
-                                Err(reason) => {
-                                    guard.publish_quarantined(reason, None, true);
-                                    reply.send(RecoveryReply::Uncertain(reason.to_owned()));
-                                    continue;
-                                }
-                            };
-                            guard.publish_proved(proof);
-                            let owner_id = next_owner_id;
-                            next_owner_id = next_owner_id.saturating_add(1);
-                            live_owners.insert(req_id.clone(), owner_id);
-                            let permit = RecoveryPermit::mint_from_verified_pending(
-                                key,
-                                pending_proof,
-                                OwnerReleaseGuard::new(req_id, owner_id, writer_tx_weak.clone()),
-                            );
-                            reply.send(RecoveryReply::Permit(permit));
-                        } else if record_matches_key(
+                        let pending_proof = match SyncedPendingProof::mint(
                             &r1,
+                            &expected_mem,
                             &key,
                             &writer.store.identity.current_physical_epoch,
+                            &proof,
                         ) {
-                            // Previously quarantined/uncertain key proved settled on both reads:
-                            // publish the proved frame and issue NO recovery permit (Rule 3).
-                            match settled_evidence_from_record(&r1, &key) {
-                                Ok(ev) => {
-                                    guard.publish_proved(proof);
-                                    reply.send(RecoveryReply::AlreadySettled(ev));
-                                }
-                                Err(err) => {
-                                    guard.publish_quarantined(
-                                        "recovery_invalid_settled_record",
-                                        None,
-                                        true,
-                                    );
-                                    reply.send(RecoveryReply::Uncertain(err));
-                                }
+                            Ok(p) => p,
+                            Err(reason) => {
+                                guard.publish_quarantined(reason, None, true);
+                                reply.send(RecoveryReply::Uncertain(reason.to_owned()));
+                                continue;
                             }
-                        } else {
-                            // Previously quarantined/uncertain key proved to belong to another
-                            // owner on both reads: publish the proved frame and issue NO permit.
-                            guard.publish_proved(proof);
-                            reply.send(RecoveryReply::Refused(RecoveryRefusal::KeyMismatch));
-                        }
+                        };
+                        guard.publish_proved(proof);
+                        let owner_id = next_owner_id;
+                        next_owner_id = next_owner_id.saturating_add(1);
+                        live_owners.insert(req_id.clone(), owner_id);
+                        let permit = RecoveryPermit::mint_from_verified_pending(
+                            key,
+                            &expected_mem,
+                            pending_proof,
+                            OwnerReleaseGuard::new(req_id, owner_id, writer_tx_weak.clone()),
+                        );
+                        reply.send(RecoveryReply::Permit(permit));
                     }
                     ReceiptWriterCmd::RecordReadiness { generation, reply } => {
                         if generation <= writer.store.identity.last_readiness_generation {
@@ -3354,7 +3230,7 @@ impl SharedReceiptStore {
                             }
                             ResolvedKey::Committed(mem) => {
                                 let expected_record = expected.into_record();
-                                if expected_record.outcome.is_none()
+                                if decode_settled_record(&expected_record).is_err()
                                     || !record_matches_key(
                                         &expected_record,
                                         &key,
