@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { host, targetId } from './core-write-witness-host.fixture.js';
 import { arm, journal, observe, within } from './core-write-witness-journal.fixture.js';
 import { openWorkspaceDb } from './db.js';
@@ -147,8 +148,8 @@ it('UR04 [A1a A3] a persisted Sync reply cannot restore the volatile session cur
     const ended = await within(stop.killed, 5000);
     stop.disarm();
     await other;
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
     await observe(sync(1));
@@ -163,7 +164,7 @@ it('UR04 [A1a A3] a persisted Sync reply cannot restore the volatile session cur
 }, 25000);
 
 it('UR05 [A3] after an unconfirmed Sync the same connection loses live Run permission', async () => {
-  const { h, client, f } = await setup();
+  const { h, f } = await setup();
   h.storage.publicationBarrier!.registerActiveConnection(
     f.admission('live').options.expectedTenure
   );
@@ -175,8 +176,8 @@ it('UR05 [A3] after an unconfirmed Sync the same connection loses live Run permi
     const ended = await within(stop.killed, 5000);
     stop.disarm();
     expect((await sync).ok).toBe(false);
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
     const live = await observe(
@@ -278,7 +279,9 @@ async function statusFixture() {
 
 it('UR09 [A3] two exchange instances share the same physical Sync turn until renewal', async () => {
   const { h, frame } = await statusFixture();
-  await observe(h.exchange.exchange(h.connection, frame(1)));
+  const setup = await observe(h.exchange.exchange(h.connection, frame(1)));
+  expect(setup.ok).toBe(true);
+  const renewalsAtSetup = h.renew.mock.calls.length;
   const second = h.exchangeFor(h.connection, h.readiness);
   const entered = Promise.withResolvers<void>();
   const leave = Promise.withResolvers<void>();
@@ -295,7 +298,7 @@ it('UR09 [A3] two exchange instances share the same physical Sync turn until ren
       delay(600, 'waiting'),
     ]);
     const cursor = (await h.exchange.readHostCensus(targetId))?.lastSync?.seq;
-    const renewed = h.renew.mock.calls.length;
+    const renewed = h.renew.mock.calls.length - renewalsAtSetup;
     leave.resolve();
     expect((await first).ok).toBe(true);
     await next;
@@ -314,6 +317,8 @@ it('UR10 [A5] a worker commit through the typed Core journal wakes an exchange s
   const { h, frame } = await statusFixture();
   const client = getControlStoreWorkerClient();
   const f = journal(h, h.readiness.connectionId);
+  const setup = await observe(h.exchange.exchange(h.connection, frame(1)));
+  expect(setup.ok).toBe(true);
   const controller = new AbortController();
   const wait = () =>
     h.exchange.waitForObjectStatus(
@@ -325,7 +330,6 @@ it('UR10 [A5] a worker commit through the typed Core journal wakes an exchange s
   const pending = observe(wait());
   try {
     await delay(400);
-    await observe(h.exchange.exchange(h.connection, frame(1)));
     const posted = await client.coreJournalClassified(
       f.database,
       {
@@ -423,11 +427,13 @@ it('UR14 [A2ii] retirement inspection copies its input before reading workspaceI
 it('UR15 [A6] cleanup inspection waits for the in-flight Core hold before reading attempt workspace', async () => {
   const h = await host();
   const f = journal(h, h.readiness.connectionId);
-  const reader = getControlStoreWorkerClient().reader;
-  const posted = vi.spyOn(reader, 'readSnapshot');
-  onTestFinished(() => {
-    posted.mockRestore();
-  });
+  const reads: string[] = [];
+  const stopObserving = getCoreWriteTestSeams().observeCoreSnapshot(
+    (read: { readonly queryName: string }) => {
+      reads.push(read.queryName);
+    }
+  );
+  onTestFinished(stopObserving);
   const release = await f.pause();
   const pending = observe(
     h.storage.owner.commitCleanupOnly({
@@ -438,19 +444,23 @@ it('UR15 [A6] cleanup inspection waits for the in-flight Core hold before readin
       observedAt: new Date().toISOString(),
     })
   );
-  const reads = () =>
-    posted.mock.calls.filter(([r]) => r.queryName === 'core.attempt-workspace-id').length;
+  const snapshotReads = () => reads.filter((name) => name === 'core.attempt-workspace-id').length;
   const before = await Promise.race([pending.then(() => 'returned'), delay(500, 'waiting')]);
-  const atHold = reads();
+  const atHold = snapshotReads();
   release();
   await within(pending);
-  expect({ before, atHold, after: reads() }).toEqual({ before: 'waiting', atHold: 0, after: 1 });
+  expect({ before, atHold, after: snapshotReads() }).toEqual({
+    before: 'waiting',
+    atHold: 0,
+    after: 1,
+  });
 });
 
 it('UR16 [A5] an accepted image status wakes its waiter even if the worker stops before the reply', async () => {
   const { h, frame } = await statusFixture();
-  const client = getControlStoreWorkerClient();
   const f = journal(h, h.readiness.connectionId);
+  const setup = await observe(h.exchange.exchange(h.connection, frame(1)));
+  expect(setup.ok).toBe(true);
   const controller = new AbortController();
   const wait = () =>
     h.exchange.waitForObjectStatus(
@@ -461,7 +471,6 @@ it('UR16 [A5] an accepted image status wakes its waiter even if the worker stops
     );
   const pending = observe(wait());
   await delay(400);
-  await observe(h.exchange.exchange(h.connection, frame(1)));
   const stop = arm((s) =>
     s.armKillAfterCommitBeforeReply({
       databaseKey: f.database,
@@ -472,9 +481,9 @@ it('UR16 [A5] an accepted image status wakes its waiter even if the worker stops
   try {
     const sync = observe(h.exchange.exchange(h.connection, frame(2)));
     const ended = await within(stop.killed, 7000);
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
+    await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
     expect((await sync).ok).toBe(false);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 12000,
     });
     // After restart the original reader still names the previous opening.
