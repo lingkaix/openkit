@@ -171,6 +171,15 @@ fn ack_retires_an_older_received_q_before_clearing_on_rollover() {
     let q = create_request_id(&original).unwrap();
     let mut first = fixture.open(EPOCH_1).unwrap();
     first.admit(&q, EPOCH_1, &original).unwrap();
+    first
+        .settle(
+            &q,
+            CreateOutcome::Created {
+                outcome_digest: outcome_digest(&json!("original Create accepted")).unwrap(),
+            },
+        )
+        .unwrap();
+    assert_eq!(first.lookup(&q).0, "settled");
     drop(first);
     let mut second = fixture.open(EPOCH_2).unwrap();
     let create_key = ReceiptKey::Create {
