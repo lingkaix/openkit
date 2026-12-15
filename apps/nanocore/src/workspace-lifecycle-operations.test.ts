@@ -985,6 +985,59 @@ it('W5 refuses an invalid delta without adding a refusal audit to the archived W
   }
 });
 
+// Deliver a truncate on the ordinary checkpoint channel. The archive-only
+// marker must not be necessary to protect the Workspace from a drain.
+async function truncateCheckpoint(database: string) {
+  const client = getControlStoreWorkerClient();
+  const post = Worker.prototype.postMessage;
+  let hits = 0;
+  const probe = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+    this: Worker,
+    frame: unknown,
+    transfer
+  ) {
+    if (
+      isCoreWriteWireCommandEnvelope(frame) &&
+      frame.command.operation === 'checkpoint' &&
+      frame.command.database === database
+    ) {
+      hits++;
+      return post.call(this, { ...frame, command: { ...frame.command, truncate: true } }, transfer);
+    }
+    return post.call(this, frame, transfer);
+  });
+  const outcome = await client
+    .checkpoint(database)
+    .then(
+      () => 'accepted',
+      (error: unknown) => error
+    )
+    .finally(() => probe.mockRestore());
+  expect(hits).toBe(1);
+  return outcome;
+}
+
+it('W5 reports unknown when truncate fails after committing the Agent drain', async () => {
+  const f = await fixture();
+  // This open reader allows the drain to commit but prevents WAL -> DELETE.
+  const db = openWorkspaceDb(f.dataRoot, f.workspaceId);
+  try {
+    const thread = await f.store.createThread(f.workspaceId, 'Idle before drain');
+    const key = sandboxFixture(db.sqlite.name)('idleChatAgent', {
+      workspaceId: f.workspaceId,
+      threadId: thread.id,
+    });
+    expect(readWorkspaceDrainCensus(db)).toContain(`agent:${key}`);
+    const result = await truncateCheckpoint(`workspace:${db.sqlite.name}`);
+    expect(readWorkspaceDrainCensus(db)).not.toContain(`agent:${key}`);
+    expect(stoppedChatAgentScopes(db.sqlite, f.workspaceId)).toHaveLength(1);
+    expect(result).toMatchObject({ commit: 'unknown' });
+  } finally {
+    if (db.sqlite.open) db.sqlite.close();
+    await f.close();
+  }
+});
+
 it('W5 rejects a truncate checkpoint before it can drain an archived Workspace Agent', async () => {
   const f = await fixture();
   const db = openWorkspaceDb(f.dataRoot, f.workspaceId);
@@ -1006,37 +1059,7 @@ it('W5 rejects a truncate checkpoint before it can drain an archived Workspace A
     await archiveWithOpening(f);
     const before = state();
     expect(before.agents).toContain(`agent:${key}`);
-    const post = Worker.prototype.postMessage;
-    let hits = 0;
-    // Deliver a truncate on the ordinary checkpoint channel. The archive-only
-    // marker must not be necessary to protect the Workspace from a drain.
-    const probe = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
-      this: Worker,
-      frame: unknown,
-      transfer
-    ) {
-      if (
-        isCoreWriteWireCommandEnvelope(frame) &&
-        frame.command.operation === 'checkpoint' &&
-        frame.command.database === database
-      ) {
-        hits++;
-        return post.call(
-          this,
-          { ...frame, command: { ...frame.command, truncate: true } },
-          transfer
-        );
-      }
-      return post.call(this, frame, transfer);
-    });
-    const outcome = await client
-      .checkpoint(database)
-      .then(
-        () => 'accepted',
-        (error: unknown) => error
-      )
-      .finally(() => probe.mockRestore());
-    expect(hits).toBe(1);
+    const outcome = await truncateCheckpoint(database);
     const ordinary = await client.checkpoint(database).then(
       () => 'accepted',
       (error: unknown) => error

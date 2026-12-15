@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -157,9 +158,10 @@ function writeReloadableModelCatalog(dataRoot: string): void {
 }
 
 describe('Worker environment App composition', () => {
-  it.each(['acquire', 'build'] as const)(
-    'finishes the original %s want after cold Core restart and Host reconnect',
-    async (operation) => {
+  it.each(['acquire', 'build', 'shutdown'] as const)(
+    'cold Core restart waits for the first Sync or shutdown before resuming the original want (%s)',
+    async (scenario) => {
+      const operation = scenario === 'build' ? 'build' : 'acquire';
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-prepare-reopen-'));
       let coreDb = openCoreDb(dataRoot);
       let host: Awaited<ReturnType<typeof openPreparationHost>> | undefined;
@@ -328,14 +330,46 @@ describe('Worker environment App composition', () => {
               },
             };
           });
+        const restart = new AbortController();
         try {
-          app = compose(host, new AbortController().signal, recovered);
+          app = compose(host, restart.signal, recovered);
         } finally {
           preparationSpy.mockRestore();
         }
         await vi.waitFor(() => expect(waiting).toHaveBeenCalledTimes(1));
         await host.ready();
         expect(await read()).toEqual(pending);
+        if (scenario === 'shutdown') {
+          const signal = waiting.mock.calls[0]?.[0];
+          if (!signal || !resumed) throw new Error('No pending preparation resume.');
+          expect(getEventListeners(signal, 'abort').length).toBeGreaterThan(0);
+          const wait = waiting.mock.results[0]!.value;
+          restart.abort();
+          await expect(wait).rejects.toBe(signal.reason);
+          await expect(resumed).resolves.toBeUndefined();
+          expect(signal.aborted).toBe(true);
+          expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+          // A stale ready callback would try to detach its abort listener on this Sync.
+          const detach = vi.spyOn(signal, 'removeEventListener');
+          try {
+            await host.sync({
+              id,
+              kind: 'image',
+              phase: 'attempting',
+              attempt: 1,
+              step: 'image.acquire',
+              startedAtMs,
+              deadlineMs: startedAtMs + 900000,
+            });
+            expect(detach).not.toHaveBeenCalledWith('abort', expect.any(Function));
+          } finally {
+            detach.mockRestore();
+          }
+          expect(recoveryReads).toEqual([]);
+          expect(readmission).not.toHaveBeenCalled();
+          expect(await read()).toEqual(pending);
+          return;
+        }
         if (operation === 'build') {
           let delivered: Buffer | undefined;
           await objects.fetchBuildInput(
