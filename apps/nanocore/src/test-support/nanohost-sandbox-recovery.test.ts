@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { deriveNanoHostSandboxDeleteRequestId } from '../runtime/nanohost-effect-identity.js';
 import type { NanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
 import {
   executeTurnSandboxObject,
@@ -51,7 +52,7 @@ function defaultEffectResult(request: NanoHostSessionEffectRequest): unknown {
   if (request.kind === 'bridge.open')
     return { accepted: true, integrationReady: true, state: 'open' };
   if (request.kind === 'image.inspect')
-    return { imageDigest: request.input.imageDigest, state: 'inspected' };
+    return { digest: request.input.imageDigest, state: 'inspected' };
   return { state: 'ok' };
 }
 
@@ -129,7 +130,14 @@ function executeCleanup(
     identity: executionIdentity(incarnationId),
     attemptId: ATTEMPT_ID,
     originPhysicalEpoch: PHYSICAL_EPOCH,
-    requestId: `original-${operation}-${incarnationId}`,
+    requestId:
+      operation === 'sandbox.delete'
+        ? deriveNanoHostSandboxDeleteRequestId(
+            executionIdentity(incarnationId),
+            ATTEMPT_ID,
+            incarnationId
+          )
+        : `original-${operation}-${incarnationId}`,
     carriage: {},
   });
 }

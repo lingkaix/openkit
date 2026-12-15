@@ -378,7 +378,25 @@ export function createRealBackedModeledNanoHostExchange(
       activeIdentityId = targetId;
     }
     const resolvedTarget = targetId ?? activeTargetId;
-    if (!allocatedTargets.has(resolvedTarget)) {
+    if (initialEpoch && !readyKeyByTarget.has(resolvedTarget)) {
+      setSessionEpoch(initialEpoch, true);
+    }
+    const desiredReadyKey = `${activePhysicalEpoch}:${connectionGeneration}`;
+    const needsReady = !shared && readyKeyByTarget.get(resolvedTarget) !== desiredReadyKey;
+    const replacing = needsReady && readyKeyByTarget.has(resolvedTarget);
+    if (replacing) {
+      const closed = await transitionAdmittedNanoHostRuntimeTarget(readyStorage, {
+        kind: 'close',
+        targetId: resolvedTarget,
+        closedGeneration: Math.max(1, connectionGeneration - 1),
+        authoritativeGeneration: null,
+        observedAt: new Date().toISOString(),
+      });
+      if (closed.state !== 'ready') {
+        throw new Error(`Modeled NanoHost target close failed: ${closed.state}.`);
+      }
+    }
+    if (!allocatedTargets.has(resolvedTarget) || replacing) {
       const allocated = await transitionAdmittedNanoHostRuntimeTarget(readyStorage, {
         kind: 'allocate',
         targetId: resolvedTarget,
@@ -389,22 +407,12 @@ export function createRealBackedModeledNanoHostExchange(
       if (allocated.state !== 'ready') {
         throw new Error(`Modeled NanoHost target allocation failed: ${allocated.state}.`);
       }
+      if (!shared && allocated.value?.connectionGeneration !== connectionGeneration) {
+        throw new Error('Modeled NanoHost generation differs from its allocation.');
+      }
       allocatedTargets.add(resolvedTarget);
     }
-    if (initialEpoch && !readyKeyByTarget.has(resolvedTarget)) {
-      setSessionEpoch(initialEpoch, true);
-    }
-    const desiredReadyKey = `${activePhysicalEpoch}:${connectionGeneration}`;
-    if (!shared && readyKeyByTarget.get(resolvedTarget) !== desiredReadyKey) {
-      if (readyKeyByTarget.has(resolvedTarget)) {
-        await transitionAdmittedNanoHostRuntimeTarget(readyStorage, {
-          kind: 'close',
-          targetId: resolvedTarget,
-          closedGeneration: Math.max(1, connectionGeneration - 1),
-          authoritativeGeneration: null,
-          observedAt: new Date().toISOString(),
-        });
-      }
+    if (needsReady) {
       const ready = await transitionAdmittedNanoHostRuntimeTarget(readyStorage, {
         kind: 'ready',
         connectionGeneration,

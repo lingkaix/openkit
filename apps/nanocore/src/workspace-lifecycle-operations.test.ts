@@ -959,6 +959,7 @@ it('W5 refuses an invalid delta without adding a refusal audit to the archived W
     posts.length = 0;
     const [database, command] = original;
     if (
+      !('event' in command) ||
       command.event.data.type !== 'item-delta' ||
       command.event.data.deltaKind !== 'indexed-text-delta'
     )
