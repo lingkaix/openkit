@@ -561,7 +561,7 @@ describe('withdrawal', () => {
     }
   );
 
-  it('a forget row does not change', () => {
+  it('a withdrawal of a forget row is refused with zero writes', () => {
     const existing = row({
       objectId: imageId,
       kind: 'image',
@@ -570,7 +570,8 @@ describe('withdrawal', () => {
       forgottenAt: createdAt,
     });
     const out = decide(target(existing), withdraw(imageId));
-    expect(out.disposition).toBe('no-change');
+    expect(out.disposition).toBe('refused');
+    expect(out.refusalError?.code).toBe('protocol_fault');
     expect(out.objectOps).toEqual([]);
   });
 
@@ -2717,7 +2718,12 @@ it('executes kind × want × contact × residue × phase and keeps a locked fail
         const withdrawal = decide(state, withdraw(objectIds[kind]));
         const withdrawn = recordOf(withdrawal, objectIds[kind], subject);
         if (want === 'forget') {
-          if (withdrawal.disposition !== 'no-change' || withdrawal.stepTransitions.length !== 0) {
+          if (
+            withdrawal.disposition !== 'refused' ||
+            withdrawal.refusalError?.code !== 'protocol_fault' ||
+            withdrawal.objectOps.length !== 0 ||
+            withdrawal.stepTransitions.length !== 0
+          ) {
             mismatches.push(`${label}/forget-withdraw`);
           }
         } else if (contact === 0) {

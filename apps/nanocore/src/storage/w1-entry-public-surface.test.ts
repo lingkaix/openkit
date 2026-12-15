@@ -1,4 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs';
+import { join, posix, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import ts from 'typescript6';
 import { expect, it, onTestFinished, vi } from 'vitest';
@@ -508,12 +510,131 @@ it('[A2ii] every public write inspects descriptors in the first frame without in
 
 // SUP-W1-TESTS-A-1215. These are structural checks of W1 Main, not the separate
 // Main read-I/O debt in the rest of the application or the worker's SQL port.
+// This set is closed. The moved reader is not named here.
 const workerOnly = new Set([
   'core-write-c2a-read-worker.ts',
   'core-write-readback-worker.ts',
   'core-write-receipts.ts',
   'core-write-worker-helpers.ts',
 ]);
+
+// Same value reachability as scripts/check-core-write-recut.mjs: a live import
+// or re-export is an edge, a type import is not. A module reached from a Worker
+// root and not from Main is the Worker's.
+const srcRoot = fileURLToPath(new URL('../', import.meta.url));
+const mainRoot = 'index.ts';
+const workerRoots = [
+  'storage/control-store-worker.ts',
+  'storage/core-write-c2a-read-worker.ts',
+  'storage/workspace-backup-worker.ts',
+  'storage/control-store-pending-plan-worker.ts',
+];
+
+function productionPath(path: string) {
+  return !/(?:^|\/)(?:test-support|__tests__|__fixtures__|node_modules)(?:\/|$)|\.(?:test|spec|test-support|fixture|d)\.[cm]?[jt]sx?$/.test(
+    path
+  );
+}
+
+function* productionSources(dir: string): Generator<string> {
+  for (const item of readdirSync(dir, { withFileTypes: true })) {
+    const file = join(dir, item.name);
+    const path = relative(srcRoot, file).split(sep).join('/');
+    if (!productionPath(path)) continue;
+    if (item.isDirectory()) yield* productionSources(file);
+    else if (item.isFile() && /\.[cm]?[jt]sx?$/.test(path)) yield path;
+  }
+}
+
+function runtimeNamed(bindings: ts.NamedImportBindings | ts.NamedExports | undefined) {
+  if (!bindings || ts.isNamespaceImport(bindings) || ts.isNamespaceExport(bindings)) return true;
+  return bindings.elements.length === 0 || bindings.elements.some((element) => !element.isTypeOnly);
+}
+
+function liveSpecifiers(source: ts.SourceFile) {
+  const specs: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isImportDeclaration(node)) {
+      const clause = node.importClause;
+      const live = !clause?.isTypeOnly && (!!clause?.name || runtimeNamed(clause?.namedBindings));
+      if (live && ts.isStringLiteral(node.moduleSpecifier)) specs.push(node.moduleSpecifier.text);
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+      const live = !node.isTypeOnly && runtimeNamed(node.exportClause);
+      if (live && ts.isStringLiteral(node.moduleSpecifier)) specs.push(node.moduleSpecifier.text);
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      !node.isTypeOnly &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      ts.isStringLiteral(node.moduleReference.expression)
+    ) {
+      specs.push(node.moduleReference.expression.text);
+    } else if (
+      ts.isCallExpression(node) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) && node.expression.text === 'require')) &&
+      node.arguments[0] &&
+      ts.isStringLiteral(node.arguments[0])
+    ) {
+      specs.push(node.arguments[0].text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return specs;
+}
+
+function modulePath(from: string, specifier: string, files: Set<string>) {
+  if (!specifier.startsWith('.')) return specifier;
+  const resolved = posix.join(posix.dirname(from), specifier);
+  const base = resolved.replace(/\.[mc]?jsx?$/, '');
+  return (
+    [resolved, `${base}.ts`, `${base}.tsx`, `${base}.mts`, `${base}.cts`, `${base}/index.ts`].find(
+      (candidate) => files.has(candidate)
+    ) ?? `${base}.ts`
+  );
+}
+
+function reachable(edges: Map<string, string[]>, roots: readonly string[]) {
+  const seen = new Set(roots);
+  for (const path of seen) for (const next of edges.get(path) ?? []) seen.add(next);
+  return seen;
+}
+
+let valueEdges: Map<string, string[]> | undefined;
+
+function valueImportEdges() {
+  if (valueEdges) return valueEdges;
+  const files = new Set(productionSources(srcRoot));
+  const edges = new Map<string, string[]>();
+  for (const path of files) {
+    const source = ts.createSourceFile(
+      path,
+      readFileSync(join(srcRoot, path), 'utf8'),
+      ts.ScriptTarget.Latest,
+      true
+    );
+    const deps: string[] = [];
+    for (const specifier of liveSpecifiers(source)) {
+      const target = modulePath(path, specifier, files);
+      if (files.has(target)) deps.push(target);
+    }
+    edges.set(path, deps);
+  }
+  valueEdges = edges;
+  return edges;
+}
+
+function sourcePath(storageRelative: string) {
+  return storageRelative.startsWith('../')
+    ? storageRelative.slice('../'.length)
+    : `storage/${storageRelative}`;
+}
+
+function isValueWorkerOnly(storageRelative: string) {
+  const path = sourcePath(storageRelative);
+  const edges = valueImportEdges();
+  return reachable(edges, workerRoots).has(path) && !reachable(edges, [mainRoot]).has(path);
+}
 
 function mainSources() {
   const storage = new URL('./', import.meta.url);
@@ -523,13 +644,14 @@ function mainSources() {
         file
       ) &&
       !/\.(test|fixture|d)\.ts$/.test(file) &&
-      !workerOnly.has(file)
+      !workerOnly.has(file) &&
+      !isValueWorkerOnly(file)
   );
   return [
     ...modules,
     '../runtime/nanohost-object-exchange.ts',
     '../auth/nanohost-transport-admission.ts',
-  ];
+  ].filter((file) => !isValueWorkerOnly(file));
 }
 
 function sqliteAuthority(path: string, text: string) {
@@ -575,7 +697,12 @@ function sqliteAuthority(path: string, text: string) {
 }
 
 it('[A2iii] W1 Main has no SQLite handle, injected opener or SQLite callback', () => {
+  const reader = 'core-write-reads.ts';
+  // The reader is a Worker by value reachability, not by an allow-list name.
+  expect(workerOnly.has(reader)).toBe(false);
+  expect(isValueWorkerOnly(reader)).toBe(true);
   const modules = mainSources();
+  expect(modules).not.toContain(reader);
   expect(modules).toEqual(
     expect.arrayContaining([
       'control-store-worker-client.ts',
@@ -583,6 +710,22 @@ it('[A2iii] W1 Main has no SQLite handle, injected opener or SQLite callback', (
       'nanohost-transport-owner.ts',
     ])
   );
+  const readerHits = sqliteAuthority(
+    reader,
+    readFileSync(new URL(`./${reader}`, import.meta.url), 'utf8')
+  );
+  expect(readerHits.length).toBeGreaterThan(0);
+  const withMainValueImport = new Map(
+    [...valueImportEdges()].map(([path, deps]) => [path, [...deps]])
+  );
+  const mainDeps = withMainValueImport.get(mainRoot);
+  if (!mainDeps) throw new Error('index.ts is not in the value-import graph');
+  mainDeps.push(sourcePath(reader));
+  const reached = sourcePath(reader);
+  expect(
+    reachable(withMainValueImport, workerRoots).has(reached) &&
+      !reachable(withMainValueImport, [mainRoot]).has(reached)
+  ).toBe(false);
   const hits = modules.flatMap((path) =>
     sqliteAuthority(path, readFileSync(new URL(path, import.meta.url), 'utf8'))
   );

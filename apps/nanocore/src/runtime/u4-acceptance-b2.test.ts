@@ -527,7 +527,7 @@ it('D13 B05 S7 invalid Sandbox failure evidence cannot abort an authenticated in
     })
   ).resolves.toHaveProperty('objects');
   expect(f.object(sandbox)).toMatchObject({
-    want: 'run',
+    want: 'absent',
     lastStatus: { phase: 'failed', cause: 'contradictory_final' },
   });
   expect(step()).toEqual({ phase: 'closed', state: 'failed' });
@@ -741,6 +741,14 @@ it('D20 B02 A9 invalid success cannot finish the image waiter before a corrected
       lastStatus: { phase: 'failed' },
     });
     expect(f.object(sibling)?.want).toBe('forget');
+    // A failed acquisition terminal step is failed with its root closing; only a success closes it.
+    expect(
+      f.core.sqlite
+        .prepare(
+          "SELECT phase, state FROM control_execution_steps JOIN control_executions ON id=execution_id WHERE json_extract(invocation_json, '$.carriage.operation') = 'image.acquire'"
+        )
+        .all()
+    ).toEqual([{ phase: 'closing', state: 'failed' }]);
     expect(await Promise.race([waiter, delay(1000, 'waiting')])).not.toMatchObject({
       ok: true,
       value: { digest: imageDigest },
@@ -751,6 +759,14 @@ it('D20 B02 A9 invalid success cannot finish the image waiter before a corrected
     expect(f.object(objectId)).toMatchObject({
       want: 'absent',
       lastStatus: { phase: 'failed' },
+    });
+    expect(await within(waiter)).toMatchObject({
+      ok: false,
+      error: {
+        status: 500,
+        code: 'effect_failed',
+        message: expect.stringContaining('contradictory_final'),
+      },
     });
   } finally {
     caller.abort();

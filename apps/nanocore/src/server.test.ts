@@ -1161,7 +1161,7 @@ async function recordExportMaterialization(
     now: () => new Date().toISOString(),
   });
   const target = await recordTestNativeRuntimeTarget(coreDb);
-  const journalIntents = prepareWorkerTurnJournalIntents(db, pkg, attempt, {
+  const journalIntents = await prepareWorkerTurnJournalIntents(db, pkg, attempt, {
     backendKind: 'openshell',
     targetId: target.targetId,
     allocationRef: attempt.bindingRef,
@@ -1312,11 +1312,16 @@ class FakeTurnExecutor implements TurnExecutor {
       const target = await recordTestNativeRuntimeTarget(coreDb);
       const at = turn.startedAt!;
       const attempt = requireSchedulerExecutionAttempt(coreDb, context.attemptId);
-      const journalIntents = prepareWorkerTurnJournalIntents(db, environmentPackage, attempt, {
-        backendKind: 'openshell',
-        targetId: target.targetId,
-        allocationRef: attempt.bindingRef,
-      });
+      const journalIntents = await prepareWorkerTurnJournalIntents(
+        db,
+        environmentPackage,
+        attempt,
+        {
+          backendKind: 'openshell',
+          targetId: target.targetId,
+          allocationRef: attempt.bindingRef,
+        }
+      );
       await store.updateTurn(turnId, {}, { journalIntents });
       const backendSession = await recordWorkerBackendSessionMaterializing(coreDb, {
         backendLineage: { imageRef: environmentPackage.runtime.image.ref, kind: 'reference' },
@@ -11002,7 +11007,7 @@ describe('nanocore server', () => {
       });
       const target = await recordTestNativeRuntimeTarget(coreDb);
       // Admit original obligations before the modeled submission; interruption proves no release.
-      const journalIntents = prepareWorkerTurnJournalIntents(
+      const journalIntents = await prepareWorkerTurnJournalIntents(
         workspaceDb,
         environmentPackage,
         attempt,
