@@ -215,6 +215,7 @@ export interface CommandFinalAck {
   readonly auditWritten: boolean | 'unknown';
   readonly exactReplay?: boolean | undefined;
   readonly replyNotRetained?: boolean | undefined;
+  readonly acknowledgedReceiptsCommitted?: boolean | undefined;
   readonly observedAtMs: MonotonicMs;
 }
 

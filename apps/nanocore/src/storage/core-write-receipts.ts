@@ -464,7 +464,7 @@ export function recordDecidingReceiptInTx(
           : { replyNotRetained: true }),
       });
     let candidate = buildMetaJson(includeReplayReply);
-    if (includeReplayReply && candidate.length > 16_384) {
+    if (includeReplayReply && Buffer.byteLength(candidate, 'utf8') > 16_384) {
       includeReplayReply = false;
       candidate = buildMetaJson(false);
     }
