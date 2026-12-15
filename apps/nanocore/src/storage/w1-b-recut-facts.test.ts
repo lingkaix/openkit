@@ -317,11 +317,15 @@ it.each(['generation', 'build', 'no reference', 'same authority'])(
       scope: targetId,
       key: objectId,
     });
+    // The product stores this receipt. Drop it so the next command is not an idempotency replay.
     expect(
       f.db
         .prepare('SELECT request_key FROM idempotency_requests WHERE request_key=?')
         .get(receiptKey)
-    ).toBeUndefined();
+    ).toEqual({ request_key: receiptKey });
+    expect(
+      f.db.prepare('DELETE FROM idempotency_requests WHERE request_key=?').run(receiptKey).changes
+    ).toBe(1);
     if (change === 'same authority') {
       await f.send(input);
       expect(f.object(objectId)?.want).toBe('run');
