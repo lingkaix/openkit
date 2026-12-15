@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, parentPort } from 'node:worker_threads';
-import { readRetainedV1 } from '@openkit/protocol';
+import { nanoHostIncarnationIdFromBackendSessionId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { and, eq, inArray } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -19,18 +19,16 @@ import type { CleanupProjectionInput } from '../runtime/administrator-cleanup-vi
 import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import {
-  readExecutionJournalEndedStep,
+  readExecutionJournalEndedSteps,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
-import { commandInputHash } from '../runtime/idempotent-command.js';
 import {
   deriveNanoHostSandboxDeleteRequestId,
   nanoHostExactDeleteDigest,
-  nanoHostIncarnationIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
 import { readWorkerTerminalFacts, readWorkerTerminalFence } from '../runtime/runtime-evidence.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
@@ -47,7 +45,7 @@ import {
   readPairingChallengeUser,
   readPendingPairingAuditInDb,
 } from './communication-pairing-native.js';
-import { readWorkerCollectionLoss } from './control-store-input.js';
+import { commandInputHash, readWorkerCollectionLoss } from './control-store-input.js';
 import { openControlStoreProductReadHandle, readProduct } from './control-store-product-records.js';
 import { listWorkspaceExecutionIdsByWorkId } from './control-store-read-metadata.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
@@ -68,11 +66,11 @@ import type {
   RetainedReadCut,
 } from './core-write-reads.js';
 import {
-  cleanupWorkspaceStatus,
   membershipQueries,
   nanoHostQueries,
   pairedQueries,
   projectRuntimeCleanupView,
+  readWorkerTerminalInvocation,
   retainedWorkspaceQueries,
   workerRefusalPredecessor,
   workspaceQueries,
@@ -81,6 +79,7 @@ import {
   bindCoreSqlite,
   bindWorkspaceSqlite,
   readWorkspaceLifecycle,
+  readWorkspaceRegistryStatus,
   type WorkspaceDb,
 } from './db.js';
 import {
@@ -99,7 +98,7 @@ import {
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import { workspaceMembers } from './schema/workspace-membership.js';
 import { serverWorkProductQueries } from './server-thread-records.js';
-import { readServerCallUsageIds } from './server-work-call.js';
+import { readServerCallUsageIds, serverWorkLedgerQueries } from './server-work-call.js';
 import { inspectServerWorkContainmentEvidence } from './server-work-evidence.js';
 import {
   isServerWorkPublished,
@@ -164,6 +163,7 @@ const localOwnerQueries = {
       .observationCutoff?.summary,
   'server-work.staged': readStagedServerWork,
   'server-work.local-receipt': readServerWorkLocalReceipt,
+  ...serverWorkLedgerQueries,
   'server-work.usage-ids': readServerCallUsageIds,
   'server-work.published': isServerWorkPublished,
   'server-work.containment': inspectServerWorkContainmentEvidence,
@@ -265,16 +265,7 @@ function workerTurnAdmissionRoot(
     return null;
   }
   const root = workerTurnRoot(db, turnId);
-  const steps = db.sqlite
-    .prepare(
-      `SELECT step_id AS stepId FROM control_execution_steps
-       WHERE execution_id=? AND json_extract(control_json,'$.kind')='terminal-publication' LIMIT 2`
-    )
-    .all(root.ref.executionId) as { stepId: string }[];
-  const terminal =
-    steps.length === 1
-      ? readExecutionJournalInvocation(db, { execution: root.ref, stepId: steps[0]!.stepId })
-      : null;
+  const terminal = readWorkerTerminalInvocation(db, root);
   if (
     root.phase !== 'open' ||
     terminal?.state !== 'cancelled' ||
@@ -312,7 +303,7 @@ function workerTurnJournal(
   if (selection.kind === 'ended') {
     if (selection.executionId !== ref.executionId)
       throw new Error('Worker Turn execution changed.');
-    return { kind: 'ended', steps: endedJournalSteps(db, root) };
+    return { kind: 'ended', steps: readExecutionJournalEndedSteps(db, root) };
   }
   const expected = selection.ref.execution;
   if (
@@ -325,17 +316,6 @@ function workerTurnJournal(
   return selection.kind === 'linked'
     ? { kind: 'linked', links: readExecutionJournalLinkedInspections(db, step) }
     : { kind: 'invocation', invocation: readExecutionJournalInvocation(db, step) };
-}
-
-function endedJournalSteps(db: WorkspaceDb, root: ReturnType<typeof readExecutionJournalRoot>) {
-  const rows = db.sqlite
-    .prepare(
-      "SELECT step_id FROM control_execution_steps WHERE execution_id = ? AND state <> 'intent' ORDER BY ordinal"
-    )
-    .all(root.ref.executionId) as { step_id: string }[];
-  return rows.map(({ step_id }) =>
-    readExecutionJournalEndedStep(db, { execution: root.ref, stepId: step_id }, root)
-  );
 }
 
 /** Project the six original occurrences from a single verified Workspace WAL snapshot. */
@@ -351,7 +331,7 @@ function releaseSteps(
     executionId: executions[0]!.id,
   };
   const root = readExecutionJournalRoot(db, ref);
-  const completed = endedJournalSteps(db, root)
+  const completed = readExecutionJournalEndedSteps(db, root)
     .filter((step) => step.state === 'completed' && step.control.attemptId === attempt.attemptId)
     .map((step) => ({ step, carriage: readExecutionJournalInvocation(db, step.ref).carriage }));
   const proof = (kind: ExecutionStepKind, operation: string) => {
@@ -476,7 +456,7 @@ function executeSnapshot(
         if (
           (lifecycle ? lifecycle.generation : 1) !== selection.generation ||
           (lifecycle?.revision ?? 0) !== selection.revision ||
-          cleanupWorkspaceStatus(coreDb, selection.workspaceId) !== selection.status
+          readWorkspaceRegistryStatus(coreDb, selection.workspaceId) !== selection.status
         )
           return mismatch();
         return runInVerifiedShortSnapshot(

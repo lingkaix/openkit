@@ -56,7 +56,11 @@ import {
 } from '../runtime/workspace-reconciliation-read.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { controlStoreDriverFailure } from './control-store-config.js';
-import { openControlStoreProductReadHandle, readProduct } from './control-store-product-records.js';
+import {
+  openControlStoreProductReadHandle,
+  readProduct,
+  readWorkspaceKind,
+} from './control-store-product-records.js';
 import {
   admitNanoHostWorkerFinalInDb,
   inspectCoreNanoHostRecoveryRelease,
@@ -107,7 +111,6 @@ import { prepareNanoHostRuntimeTargetTransition } from './nanohost-epoch-transit
 import { readNanoHostTerminalPhysicalCleanup } from './nanohost-recovery-native.js';
 import { RuntimeTargetRefusal } from './runtime-target-codecs.js';
 import { WorkerFinalStatusRefusal } from './worker-control-final-status-codecs.js';
-import { WorkspaceSystemRecordSchema } from './workspace-file-records.js';
 
 /** Verified physical opening descriptor bound to a bounded off-Main snapshot reader (W6). */
 export interface VerifiedReadOpening {
@@ -1372,9 +1375,7 @@ export function readWorkerStorageAudience(
   )
     return refused;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const workspace = WorkspaceSystemRecordSchema.parse(
-    readProduct(workspaceDb.sqlite, owner, 'workspace', workspaceId)?.record
-  );
+  const workspace = { kind: readWorkspaceKind(workspaceDb.sqlite, workspaceId) };
   // Include ancestors consulted by visibility and disclosure, without mutable Turn content.
   const threads = new Map<string, readonly (string | null)[]>();
   const readThread = (threadId: string) => {

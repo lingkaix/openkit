@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import {
   KnowledgeManagerDraftedProposalSchema,
@@ -279,10 +280,13 @@ export async function decideUserMemoryProposal(
     proposal.candidateRevision !== request.candidateRevision
   )
     throw new NotebookError('conflict');
-  const currentReviews = () => {
-    const owner = admitMemoryContext(context, 'review.apply');
-    const path = join(owner.notebookRoot, 'reviews', `${proposal.id}.json`);
-    const raw = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : undefined;
+  const reviewPath = () =>
+    join(
+      admitMemoryContext(context, 'review.apply').notebookRoot,
+      'reviews',
+      `${proposal.id}.json`
+    );
+  const checkedReviews = (raw: unknown) => {
     const previous = raw === undefined ? undefined : ReviewFileReader.parse(raw);
     if (
       (previous &&
@@ -291,7 +295,16 @@ export async function decideUserMemoryProposal(
       JSON.stringify(previous?.decisions ?? []) !== JSON.stringify(selected.reviews)
     )
       throw new NotebookError('conflict');
-    return { path, raw, previous };
+    return previous;
+  };
+  const verifyReplay = async () => {
+    const bytes = await readFile(reviewPath(), 'utf8').catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
+        throw new NotebookError('conflict');
+      throw error;
+    });
+    admitMemoryContext(context, 'review.apply');
+    checkedReviews(JSON.parse(bytes));
   };
   const prior = selected.reviews.find((review) => review.requestId === request.requestId);
   if (prior) {
@@ -302,7 +315,7 @@ export async function decideUserMemoryProposal(
         request,
         prior
       );
-      currentReviews();
+      await verifyReplay();
       return { review: prior, notebookRevision: null };
     }
   }
@@ -327,8 +340,11 @@ export async function decideUserMemoryProposal(
       )
     );
   const recordDecision = async () => {
-    const { path, raw, previous } = currentReviews();
-    if (prior) return;
+    if (prior) return verifyReplay();
+    // Keep the final comparison and atomic replacement in the same synchronous turn.
+    const path = reviewPath();
+    const raw = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : undefined;
+    const previous = checkedReviews(raw);
     const next = {
       ownerScope: { kind: 'user', userId: context.userDb.userId },
       proposalId: proposal.id,

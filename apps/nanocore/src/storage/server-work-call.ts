@@ -352,3 +352,11 @@ export async function admitServerWorkCall(input: {
   };
   return { state: 'ready', value: { state: 'admitted', receipt, claimContact } };
 }
+
+/** Reads the ordered Server ledger rows on the admitted Server Work connection. */
+export const serverWorkLedgerQueries = {
+  'server-work.calls': (sqlite: Database.Database) =>
+    sqlite.prepare('SELECT * FROM capability_calls ORDER BY started_at, call_id').all(),
+  'server-work.usage': (sqlite: Database.Database) =>
+    sqlite.prepare('SELECT * FROM usage_records ORDER BY recorded_at, usage_id').all(),
+} as const;
