@@ -2178,14 +2178,13 @@ impl HostControl {
                             storage_ref,
                             attachment_generation,
                         );
-                        if let Some(expected_digest) = self
+                        if let Some(expected) = self
                             .driver_index
-                            .settled_outcome_digest_for_key(&create_key, &origin_physical_epoch)
+                            .settled_record_identity_for_key(&create_key, &origin_physical_epoch)
                         {
                             permits.push(super::receipt_store::ReceiptRetirePermit::mint_from_t18(
                                 create_key,
-                                origin_physical_epoch.clone(),
-                                expected_digest,
+                                expected,
                             ));
                         }
                     }
@@ -2195,14 +2194,13 @@ impl HostControl {
                             sandbox_id,
                             incarnation_id,
                         );
-                        if let Some(expected_digest) = self
+                        if let Some(expected) = self
                             .driver_index
-                            .settled_outcome_digest_for_key(&stop_key, &origin_physical_epoch)
+                            .settled_record_identity_for_key(&stop_key, &origin_physical_epoch)
                         {
                             permits.push(super::receipt_store::ReceiptRetirePermit::mint_from_t18(
                                 stop_key,
-                                origin_physical_epoch,
-                                expected_digest,
+                                expected,
                             ));
                         }
                     }

@@ -76,18 +76,19 @@ impl SharedReceiptStore {
         key: &ReceiptKey,
         expected_origin_epoch: &str,
     ) -> std::io::Result<()> {
-        let expected_outcome_digest = self
+        let Some(expected) = self
             .snapshot()
-            .settled_outcome_digest_for_key(key, expected_origin_epoch)
-            .unwrap_or_default();
+            .settled_record_identity_for_key(key, expected_origin_epoch)
+        else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "receipt is not settled for the requested owner",
+            ));
+        };
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.writer_tx
             .send(ReceiptWriterCmd::Retire {
-                permit: ReceiptRetirePermit::mint_from_t18(
-                    key.clone(),
-                    expected_origin_epoch.to_owned(),
-                    expected_outcome_digest,
-                ),
+                permit: ReceiptRetirePermit::mint_from_t18(key.clone(), expected),
                 reply: WriterReply::Sync(tx),
             })
             .map_err(|_| std::io::Error::other("receipt writer thread unavailable"))?;
