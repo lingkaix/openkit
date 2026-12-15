@@ -50,7 +50,7 @@ import {
 } from '../auth/operation-authorizer.js';
 import { canDiscloseThreadToAudience, isThreadVisible } from '../auth/thread-visibility.js';
 import { cleanupNanoHostPreparation } from '../bootstrap/nanohost-recovery.js';
-import { isScopeAdmitted } from '../bootstrap/readiness.js';
+import { assertScopeAdmitted, isScopeAdmitted } from '../bootstrap/readiness.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { FsStore } from '../lib/store.js';
 import { OperationError } from '../operation-error.js';
@@ -133,10 +133,7 @@ import {
   assertCurrentWorkerCredentialAuthority,
 } from './agent-environment.js';
 import { publishCoreJournal } from './core-journal-owner.js';
-import {
-  readCoreIdleDeleteReceipt,
-  readSandboxReleaseRefusalFence,
-} from './core-journal-records.js';
+import { readSandboxReleaseRefusalFence } from './core-journal-records.js';
 import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
 import { harnessSlotRequest } from './nanohost-harness-records.js';
 import {
@@ -9774,7 +9771,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       input,
       () => creator
     );
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+    const attempt = await this.observations.requirePackageAttempt(identity.packageSnapshotId);
+    if (attempt.attemptId !== attemptId) throw new NanoHostCleanupFencePendingError();
     const tracksPreparation =
       attempt.phase === 'open' &&
       attempt.deadline === null &&
@@ -9808,6 +9806,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           incarnationId: nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId),
           cleanupIncarnation,
           checkSiblings: !!cleanupCarriage,
+          checkPlacement: operation === 'sandbox.create',
           captureReadOnly: !!cleanupCarriage?.captureReadOnly,
           checkClaim: cleanupIncarnation !== null && !cleanupCarriage,
           collectionStorageRef,
@@ -9816,25 +9815,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (!facts || facts.claimed) throw new NanoHostCleanupFencePendingError();
       return facts;
     };
-    const cleanupTarget =
-      cleanupIncarnation === null ? undefined : (await readEffect()).cleanupTarget;
-    const refusalFence = () =>
-      cleanupTarget &&
-      readSandboxReleaseRefusalFence(
-        this.coreDb,
-        cleanupTarget.sandboxBindingRef,
-        identity.runtimeTargetId,
-        originPhysicalEpoch,
-        attemptId
-      );
+    const initialCleanup = cleanupIncarnation === null ? null : await readEffect();
+    const cleanupTarget = initialCleanup?.cleanupTarget;
     const store = this.sharedStore ?? new FsStore({ dataRoot: this.coreDb.dataRoot });
-    const admittedDb =
-      attempt.phase === 'closed' || refusalFence()
+    const workspaceScope =
+      attempt.phase === 'closed' || initialCleanup?.refusalFence
         ? null
-        : borrowAdmittedWorkspaceReadDb(this.coreDb.dataRoot, attempt.workspaceId);
-    const workspaceScope = admittedDb
-      ? { dataRoot: admittedDb.dataRoot, workspaceId: admittedDb.workspaceId }
-      : null;
+        : { dataRoot: this.coreDb.dataRoot, workspaceId: attempt.workspaceId };
+    if (workspaceScope)
+      assertScopeAdmitted(workspaceScope.dataRoot, 'workspace', workspaceScope.workspaceId);
     const deadlineUnixMs = Math.min(
       Date.now() +
         (operation === 'image.acquire' || operation === 'image.build' ? 900_000 : 300_000),
@@ -9890,13 +9879,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     // S6: A late sandbox.delete whose exact_stop was already retained during idle-intent admission
     // settles immediately in Core without dispatching a second delete to NanoHost.
     if (!workspaceScope && operation === NANOHOST_SANDBOX_DELETE_OPERATION) {
-      const preSettled = await reader.readInvocation(ref);
-      if (preSettled.state === 'completed' || preSettled.state === 'failed') {
-        const retainedReceipt = readCoreIdleDeleteReceipt(this.coreDb, preSettled);
-        if (retainedReceipt) {
-          this.idleCleanup.onCommit();
-          return retainedReceipt.result as Record<string, unknown>;
-        }
+      const retained = await this.observations.snapshot('nanohost.core-idle-retained', [
+        request.requestId,
+        attemptId,
+      ]);
+      if (retained) {
+        this.idleCleanup.onCommit();
+        return retained as Record<string, unknown>;
       }
     }
     const effectSignal = AbortSignal.any([
@@ -9960,7 +9949,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             throw new Error('NanoHost wider cleanup capture ownership changed.');
           for (const other of native.siblings) {
             const { anchor, binding } = other;
-            const sibling = requireSchedulerExecutionAttempt(this.coreDb, other.attemptId);
+
             const live = anchor && this.sessions.get(anchor.packageSnapshotId);
 
             // This exact live owner's map removal follows acknowledged session.close. A missing
@@ -9973,12 +9962,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             if (
               !anchor ||
               !isDeepStrictEqual(anchor, collected.get(other.attemptId)) ||
-              sibling.phase !== 'closing' ||
-              sibling.inputRef !== anchor.packageSnapshotId ||
-              sibling.launchId !== anchor.launchId ||
-              sibling.turnId !== anchor.turnId ||
-              sibling.workspaceId !== anchor.workspaceId ||
-              sibling.threadId !== anchor.threadId ||
+              !other.closing ||
               anchor.state !== 'cleaned' ||
               !anchor.physicalCleanedAt ||
               anchor.workspaceHandoffState !== 'complete' ||
@@ -9992,10 +9976,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         }
         if (typeof assertAuthority === 'function')
           assertAuthority(native.liveStorage, native.retainedLaunches);
-        const live = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+        const live = native.attempt;
         if (
           (!cleanup && live.phase !== 'open') ||
-          (workspaceScope ? live.phase === 'closed' : live.phase !== 'closed' && !refusalFence()) ||
+          (workspaceScope
+            ? live.phase === 'closed'
+            : live.phase !== 'closed' && !native.refusalFence) ||
           live.backendId !== attempt.backendId ||
           live.launchId !== attempt.launchId ||
           live.workspaceId !== attempt.workspaceId ||
@@ -10009,7 +9995,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
         if (operation === 'sandbox.create') {
           const pin = native.placement;
-          const workspace = readWorkspaceLifecycle(this.coreDb.sqlite, attempt.workspaceId);
+          const workspace = native.workspace;
           const storage = request.input.storage;
           if (
             !pin ||

@@ -34,6 +34,10 @@ import {
   requireAgentEnvironmentPackageSnapshot,
 } from '../runtime/aep-snapshot-ledger.js';
 import {
+  readCoreIdleDeleteReceipt,
+  readSandboxReleaseRefusalFence,
+} from '../runtime/core-journal-records.js';
+import {
   prepareNativeExecutionEvidence,
   type ReadCheckpointNativeEvidence,
 } from '../runtime/execution-attempt-checkpoint-proof.js';
@@ -1330,6 +1334,33 @@ function submittedAttempt({ core, sqlite }: NativeCorePair, attemptId: string) {
   if (!original) throw new Error('Missing original NanoHost submission.');
   return readNanoHostRecoveryLease(sqlite, original.lease).attempt;
 }
+/** Keep only the original fields compared at fixed-effect admission and delivery. */
+function fixedEffectAttempt(core: CoreDb, attemptId: string) {
+  const {
+    phase,
+    backendId,
+    launchId,
+    workspaceId,
+    threadId,
+    turnId,
+    inputRef,
+    bindingRef,
+    deadline,
+  } = requireSchedulerExecutionAttempt(core, attemptId);
+  return {
+    attemptId,
+    phase,
+    backendId,
+    launchId,
+    workspaceId,
+    threadId,
+    turnId,
+    inputRef,
+    bindingRef,
+    deadline,
+  };
+}
+
 /** A snapshot belongs to the latest admitted attempt for its immutable input. */
 function packageAttemptId(core: CoreDb, packageSnapshotId: string) {
   const row = drizzle(core.sqlite).get<{ attemptId: string }>(sql`
@@ -1529,14 +1560,24 @@ const pairedQueries = {
     !!drizzle(core.sqlite).get(
       sql`SELECT 1 FROM control_executions WHERE id = ${'idle-cleanup:' + requestId}`
     ),
+  'nanohost.core-idle-retained': (
+    { core }: NativeCorePair,
+    requestId: string,
+    attemptId: string
+  ) => {
+    const original = readExecutionJournalInvocation(core, {
+      execution: { owner: { kind: 'server' }, executionId: 'idle-cleanup:' + requestId },
+      stepId: 'effect:' + requestId,
+    });
+    if (original.control.attemptId !== attemptId || original.carriage.requestId !== requestId)
+      throw new Error('Retained idle Delete has a different original owner.');
+    return original.state === 'completed' || original.state === 'failed'
+      ? (readCoreIdleDeleteReceipt(core, original)?.result ?? null)
+      : null;
+  },
   'nanohost.core-package-attempt': ({ core }: NativeCorePair, snapshotId: string) => {
     const id = packageAttemptId(core, snapshotId);
-    if (!id) return null;
-    const { attemptId, phase, bindingRef, workspaceId } = requireSchedulerExecutionAttempt(
-      core,
-      id
-    );
-    return { attemptId, phase, bindingRef, workspaceId };
+    return id ? fixedEffectAttempt(core, id) : null;
   },
   'nanohost.core-backend-epoch': (
     { core, sqlite }: NativeCorePair,
@@ -1827,6 +1868,7 @@ const pairedQueries = {
       cleanupIncarnation: string | null;
       checkSiblings: boolean;
       captureReadOnly: boolean;
+      checkPlacement: boolean;
       checkClaim: boolean;
       collectionStorageRef: string | null;
     }
@@ -1834,7 +1876,7 @@ const pairedQueries = {
     const { core, sqlite } = pair;
     const { attemptId, targetId, originPhysicalEpoch, cleanupIncarnation } = input;
     const db = { sqlite };
-    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    const attempt = fixedEffectAttempt(core, attemptId);
     const session = getWorkerBackendSession(db, attemptId);
     const target = getNanoHostRuntimeTarget(db, targetId);
     if (
@@ -1889,7 +1931,16 @@ const pairedQueries = {
                 AND b.cleanup_state='clean' AND b.occupied_turn_id IS NULL
                 AND b.occupied_attempt_id IS NULL AND h.operation_state IN ('idle','settled')`)
               );
-              return { attemptId: other.attemptId, anchor, binding };
+              const sibling = requireSchedulerExecutionAttempt(core, other.attemptId);
+              const closing =
+                !!anchor &&
+                sibling.phase === 'closing' &&
+                sibling.inputRef === anchor.packageSnapshotId &&
+                sibling.launchId === anchor.launchId &&
+                sibling.turnId === anchor.turnId &&
+                sibling.workspaceId === anchor.workspaceId &&
+                sibling.threadId === anchor.threadId;
+              return { attemptId: other.attemptId, anchor, binding, closing };
             })
         : [];
     const placement = session.originalPlacement;
@@ -1899,6 +1950,19 @@ const pairedQueries = {
       (placement?.attachment.kind === 'attached' ? placement.attachment.storageRef : null);
     return {
       cleanupTarget,
+      attempt,
+      refusalFence:
+        !!cleanupTarget &&
+        !!readSandboxReleaseRefusalFence(
+          core,
+          cleanupTarget.sandboxBindingRef,
+          targetId,
+          originPhysicalEpoch,
+          attemptId
+        ),
+      workspace: input.checkPlacement
+        ? readWorkspaceLifecycle(core.sqlite, attempt.workspaceId)
+        : null,
       siblings,
       anchors,
       placement,
