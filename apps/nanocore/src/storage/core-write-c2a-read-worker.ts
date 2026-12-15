@@ -1769,7 +1769,7 @@ const pairedQueries = {
   'nanohost.core-idle-owner': (
     { core, sqlite }: NativeCorePair,
     snapshotId: string,
-    candidate: Parameters<typeof selectIdleCleanup>[2] | null
+    candidate: Parameters<typeof selectIdleCleanup>[2] | 'journal' | null
   ) => {
     const attemptId = packageAttemptId(core, snapshotId);
     if (!attemptId) throw new Error('Idle cleanup has no admitted package.');
@@ -1797,9 +1797,14 @@ const pairedQueries = {
       anchor,
       refusal,
       workspaceStatus: cleanupWorkspaceStatus(core, anchor.workspaceId),
+      triggerActor:
+        candidate === 'journal'
+          ? requireSchedulerExecutionAttemptAdmissionContext(core, attemptId).triggerActor
+          : null,
       closed: attempt.phase === 'closed' && !!attempt.fenceRef,
     };
-    if (!candidate) return { ...owner, root: null, consumedOperation: null, sameEpoch: false };
+    if (!candidate || candidate === 'journal')
+      return { ...owner, root: null, consumedOperation: null, sameEpoch: false };
     const { ref } = candidate;
     if (ref.execution.owner.kind !== 'server')
       throw new Error('Idle cleanup requires its Core journal.');

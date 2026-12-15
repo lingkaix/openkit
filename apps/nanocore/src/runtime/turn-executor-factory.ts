@@ -53,7 +53,6 @@ import { OperationError } from '../operation-error.js';
 
 import {
   findSchedulerAdmissionForTurn,
-  requireSchedulerExecutionAttemptAdmissionContext,
   type SchedulerWorkerStorageChoice,
 } from '../scheduler-records.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
@@ -69,9 +68,7 @@ import {
   type ControlCoreJournalInput,
   formatIdleDeleteScopeRef,
 } from '../storage/core-journal-codecs.js';
-
 import type { NanoHostCaptureGateInput, StorageResult } from '../storage/core-write-ports.js';
-
 import {
   bindWorkspaceSqlite,
   borrowAdmittedWorkspaceReadDb,
@@ -84,6 +81,7 @@ import {
   ControlStoreWorkerError,
   isControlWorkerCommitUnknown,
 } from '../storage/lifecycle-commit-p03.js';
+import { currentScopeLifetime } from '../storage/main-read-handles.js';
 
 import {
   type NanoHostWorkspaceCleanupProof,
@@ -3583,6 +3581,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               ? (this.cleanupRecoveryResults.get(identity.packageSnapshotId) ??
                 this.createCleanupRecoveryResult(
                   attemptId,
+                  state.closed,
                   identity,
                   durableSandbox?.originPhysicalEpoch ?? anchor?.originPhysicalEpoch
                 ))
@@ -4121,7 +4120,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           async () => {
             if (this.cleanupRecoveryResults.get(identity.packageSnapshotId) !== result) return;
             this.cleanupRecoveryResults.delete(identity.packageSnapshotId);
-            if (!this.coreDb.sqlite.open) return;
+            if (!currentScopeLifetime(this.coreDb)) return;
             await fenceNanoHostSandboxRuntime(this.harnessWriter(), {
               sandboxBindingRef,
               timestamp: new Date().toISOString(),
@@ -9166,10 +9165,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     )
       throw new Error('Core idle cleanup has no admitted physical producer.');
     const resident = await this.findDurableSandboxBinding(identity);
-    const { anchor, refusal, closed, workspaceStatus } = await this.observations.snapshot(
-      'nanohost.core-idle-owner',
-      [identity.packageSnapshotId, null]
-    );
+    const { anchor, refusal, closed, workspaceStatus, triggerActor } =
+      await this.observations.snapshot('nanohost.core-idle-owner', [
+        identity.packageSnapshotId,
+        'journal',
+      ]);
     if (
       (!closed &&
         !(
@@ -9215,14 +9215,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new Error(`Agent environment package snapshot not found: ${anchor.packageSnapshotId}`);
     }
     const environmentPackage: AgentEnvironmentPackage = record.snapshot;
-    const admission = requireSchedulerExecutionAttemptAdmissionContext(this.coreDb, attemptId);
+
     if (
       environmentPackage.scope.workspaceId !== anchor.workspaceId ||
       environmentPackage.scope.threadId !== anchor.threadId ||
       environmentPackage.scope.turnId !== anchor.turnId ||
       environmentPackage.scope.launchId !== anchor.launchId ||
       environmentPackage.snapshotId !== anchor.packageSnapshotId ||
-      !isDeepStrictEqual(environmentPackage.scope.triggerActor, admission.triggerActor)
+      !isDeepStrictEqual(environmentPackage.scope.triggerActor, triggerActor)
     )
       throw new Error('Core idle cleanup immutable package actor or physical lineage conflicts.');
     const creator =
@@ -10156,6 +10156,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** Restores only original cleanup result consumers; retained completion never authorizes contact. */
   private createCleanupRecoveryResult(
     attemptId: string,
+    closed: boolean,
     identity: WorkerGovernanceBackendSessionIdentity,
     originPhysicalEpoch: string | undefined
   ) {
@@ -10170,7 +10171,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       attemptId: attemptId,
       sandboxId: nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId),
     };
-    if (requireSchedulerExecutionAttempt(this.coreDb, attemptId).phase === 'closed') return null;
+    if (closed) return null;
     const deleteOp = 'sandbox.delete' as const;
     const exchange = this.sessionDispatch.objectExchange;
     return this.observations
