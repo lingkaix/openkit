@@ -344,7 +344,11 @@ export async function createRetainedDemoStore(
     artifacts: [],
     turnEvents: turns.map((turn) => [turn.id, retained.getTurnEventsForExport(turn.id)]),
     turnCaptureCoverage: new Map(
-      turns.map((turn) => [turn.id, retained.getTurnCaptureCoverage(turn.id)!])
+      await Promise.all(
+        turns.map(
+          async (turn) => [turn.id, (await retained.getTurnCaptureCoverage(turn.id))!] as const
+        )
+      )
     ),
     ...notebookImportFixture({ workspaceId: workspace.id, knowledge }),
   });

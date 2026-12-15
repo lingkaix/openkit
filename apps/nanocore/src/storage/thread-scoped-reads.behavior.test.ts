@@ -25,6 +25,7 @@ import {
 } from './control-store-worker-client.js';
 import { publishedTurnState, turnRowJson } from './retained-work-metadata-v1.js';
 import { withServerWorkProducer } from './server-work-command.js';
+import { serverWorkProductScope } from './server-work-product-reads.js';
 import * as products from './workspace-file-records.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
@@ -152,7 +153,7 @@ describe('TB1 independent Thread-scoped behavior', () => {
     const second = await store.createServerTurn(thread.id, 'Second', actor, null, {
       startedAt: '2026-11-08T11:00:00.000Z',
     });
-    const scope = store.getServerWorkReadScope();
+    const scope = serverWorkProductScope(dataRoot);
     const before = [...products.readNativeThreadTurnPages(scope, thread.id)].flat();
     await store.updateServerTurn(second.id, { configVersion: 4 });
     await store.completeTurn(second.id, {
@@ -164,8 +165,9 @@ describe('TB1 independent Thread-scoped behavior', () => {
     });
     const retained = products.readNativeProduct(scope, 'turn', pending.id)!;
     const binding = store.getServerWorkBinding()!;
+    const admission = await store.getServerTurnAdmission(pending.id);
     const applied = await withServerWorkProducer(binding, () =>
-      binding.owner.publishTurnProgress!(store.getServerTurnAdmission(pending.id), {
+      binding.owner.publishTurnProgress!(admission, {
         products: [
           {
             kind: 'turn',
@@ -178,15 +180,16 @@ describe('TB1 independent Thread-scoped behavior', () => {
     );
     expect(applied.state).toBe('ready');
     const expected = [first.id, second.id, pending.id];
-    expect(store.listServerThreadTurns(thread.id).map((turn) => turn.id)).toEqual(expected);
+    expect((await store.listServerThreadTurns(thread.id)).map((turn) => turn.id)).toEqual(expected);
     const after = [...products.readNativeThreadTurnPages(scope, thread.id)].flat();
     expect(after.slice(0, 2).map((row) => row.admissionOrder)).toEqual(
       before.map((row) => row.admissionOrder)
     );
     await shutdownTestStoreWorker();
     const reopened = await createTestServerWorkStore(coreDb);
-    expect(reopened.listServerThreadTurns(thread.id).map((turn) => turn.id)).toEqual(expected);
-    expect(reopened.listServerThreadTurns(thread.id)[2]?.startedAt).toBeNull();
+    const reopenedTurns = await reopened.listServerThreadTurns(thread.id);
+    expect(reopenedTurns.map((turn) => turn.id)).toEqual(expected);
+    expect(reopenedTurns[2]?.startedAt).toBeNull();
   });
 
   it('looks up only the supplied Thread Item and refuses other lineage before body disclosure', async () => {

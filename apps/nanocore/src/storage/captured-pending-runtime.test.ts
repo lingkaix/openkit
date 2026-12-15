@@ -450,7 +450,7 @@ async function workerFixture() {
     null,
     { agentId: setup.manifest.id, executorKind: 'worker', status: 'pending' }
   );
-  const coverage = g.store.getTurnCaptureCoverage(turn.id);
+  const coverage = await g.store.getTurnCaptureCoverage(turn.id);
   expect(coverage).toBeDefined();
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb: g.coreDb,

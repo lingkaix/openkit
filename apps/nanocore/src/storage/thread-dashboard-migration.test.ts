@@ -21,6 +21,7 @@ import {
   applyServerOwnerJournal,
   listAppliedNativeMigrationIds,
 } from './migrate.js';
+import { serverWorkProductScope } from './server-work-product-reads.js';
 import { nativeProductScope, readNativeThreadItem } from './workspace-file-records.js';
 
 const roots: string[] = [];
@@ -124,7 +125,7 @@ it.each(['server-work', 'workspace'] as const)(
       else applyNativeScopeMigrations(target, 'workspace');
       expect(target.serialize()).toEqual(before);
       const targetScope = server
-        ? (await createTestServerWorkStore(coreDb)).getServerWorkReadScope()
+        ? serverWorkProductScope(sourceRoot)
         : nativeProductScope(sourceRoot, turn.owner);
       expect(readNativeThreadItem(targetScope, thread.id, large.id)).toEqual(large);
       expect(readNativeThreadItem(targetScope, thread.id, small.id)?.status).toBe('completed');
