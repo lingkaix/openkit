@@ -831,7 +831,7 @@ it('D22 B07 W8 the posted handoff completion remains recoverable after the write
     databaseKey: opening(f.core).databaseKey,
     operation: 'core-journal',
   });
-  const pending = observe(f.sync(3, first.revision));
+  const pending = observe(f.sync(3, first.revision, success({ digest: imageDigest })));
   try {
     await within(end.killed);
     await within(pending);
