@@ -33,7 +33,7 @@ import { createTestServerWorkStore } from '../test-support/server-work-store.js'
 import { shutdownTestStoreWorker } from '../test-support/store.js';
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import { askKnowledgeAgent } from './knowledge-agent.js';
-import { recordMemorySuppression, saveMemoryPage } from './memory-lifecycle.js';
+import { readMemoryUser, recordMemorySuppression, saveMemoryPage } from './memory-lifecycle.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { parseOkfDocument, updateOkfFrontmatter } from './okf.js';
 import {
@@ -148,9 +148,10 @@ async function fixture() {
   };
   const actor = { kind: 'local' as const, userId };
   const runtimeConfigManager = { current: () => snapshot };
+  const memoryUser = await readMemoryUser(dataRoot, userId);
   const writer = {
     coreDb,
-    userDb,
+    userDb: memoryUser,
     store,
     actor,
     runtimeConfigManager,
@@ -169,14 +170,15 @@ async function fixture() {
   });
   const access = {
     coreDb,
-    userDb,
+    userDb: memoryUser,
     store,
     requestActor: actor,
     actor: { kind: 'user' as const, id: userId },
     outputThreadId: timeline.id,
   };
-  const search = (query = 'meridian label ORCHID-TEAL-42') =>
-    retrieveUserMemory({
+  const search = async (query = 'meridian label ORCHID-TEAL-42') => {
+    await admit();
+    return retrieveUserMemory({
       dataRoot,
       workspaceId,
       access,
@@ -184,8 +186,10 @@ async function fixture() {
       query,
       states: ['active'],
     });
-  const ask = () =>
-    askKnowledgeAgent(native, {
+  };
+  const ask = async () => {
+    await admit();
+    return askKnowledgeAgent(native, {
       workspaceId,
       question: 'Which meridian label color should I use?',
       source: 'memory',
@@ -193,11 +197,19 @@ async function fixture() {
       access,
       signal: new AbortController().signal,
     });
+  };
   const proposalContext = {
     ...writer,
     revalidate: (files: Readonly<Record<string, string>>, paths?: readonly string[]) =>
       readScopedNotebookPublicationFacts('user', writer, files, paths),
   };
+  /** Current User evidence for the next operation. The setup connection stays on `userDb`. */
+  async function admit() {
+    const current = await readMemoryUser(dataRoot, userId);
+    writer.userDb = current;
+    access.userDb = current;
+    proposalContext.userDb = current;
+  }
   onTestFinished(async () => {
     await closeRetrievalServices();
     await shutdownTestStoreWorker();
@@ -250,6 +262,7 @@ async function fixture() {
     expect(store.getTurnById(result.turnId).internalExecution).toMatchObject({
       contextStrategy: 'compaction',
     });
+    await admit();
     const selected = await readUserMemoryProposal(proposalContext, result.proposalId!);
     return { result, selected };
   }
@@ -257,6 +270,7 @@ async function fixture() {
   /** Publishes only the exact candidate named by the human decision. */
   async function accept(pending: Awaited<ReturnType<typeof tell>>) {
     const { selected, result } = pending;
+    await admit();
     return decideUserMemoryProposal(proposalContext, {
       requestId: randomUUID(),
       proposalId: result.proposalId!,
@@ -304,6 +318,7 @@ async function fixture() {
     tell,
     accept,
     page,
+    admit,
   };
 }
 
@@ -409,9 +424,11 @@ it('preserves a 524,289-byte private Memory answer through the real operation en
   const f = await fixture();
   initializeScopedNotebook({
     ...f.writer,
+    userDb: f.userDb,
     target: { kind: 'user' },
     initialization: { requestId: randomUUID(), instructionReference: 'test:large-memory-answer' },
   });
+  await f.admit();
   await saveMemoryPage(f.writer, {
     requestId: randomUUID(),
     baseRevision: f.notebook.publishedRevision(),
@@ -500,9 +517,11 @@ it('preserves existing lifecycle and creation time, and changes update time only
   const f = await fixture();
   initializeScopedNotebook({
     ...f.writer,
+    userDb: f.userDb,
     target: { kind: 'user' },
     initialization: { requestId: randomUUID(), instructionReference: 'test:authored-memory' },
   });
+  await f.admit();
   const originalTime = '2024-01-02T03:04:05.000Z';
   const original: Record<string, string> = {};
   for (const [pageId, state] of [
@@ -520,6 +539,7 @@ it('preserves existing lifecycle and creation time, and changes update time only
       },
     });
     original[`${pageId}.md`] = content;
+    await f.admit();
     await saveMemoryPage(f.writer, {
       requestId: randomUUID(),
       baseRevision: f.notebook.publishedRevision(),
@@ -587,9 +607,11 @@ it('answers an actual empty thread-scoped retrieval with uncertainty and no cita
   const f = await fixture();
   initializeScopedNotebook({
     ...f.writer,
+    userDb: f.userDb,
     target: { kind: 'user' },
     initialization: { requestId: randomUUID(), instructionReference: 'test:empty-memory' },
   });
+  await f.admit();
   let step = 0;
   f.createResponses.mockImplementation(async (_provider, request) => {
     if (++step === 1) return call('knowledge.retrieval', { query: 'unknown meridian label color' });
@@ -614,15 +636,18 @@ it.each(['foreign-user', 'wrong-thread', 'revoked-source'] as const)(
     const f = await fixture();
     initializeScopedNotebook({
       ...f.writer,
+      userDb: f.userDb,
       target: { kind: 'user' },
       initialization: { requestId: randomUUID(), instructionReference: 'test:source-admission' },
     });
+    await f.admit();
     const source = await registerUserKnowledgeSource(f.writer, {
       requestId: randomUUID(),
       kind: 'document',
       title: 'Private preference Source',
       content: 'PRIVATE_TELL_ASK_SOURCE_BODY',
     });
+    await f.admit();
     const content = updateOkfFrontmatter({
       path: 'labels.md',
       content: f.page(`source:${source.id}@${source.contentDigest}`, preference, 'active'),
@@ -688,6 +713,7 @@ it.each(['foreign-user', 'wrong-thread', 'revoked-source'] as const)(
       threadId: work.id,
       items,
       strategy: 'compaction' as const,
+      memoryUser: await readMemoryUser(f.dataRoot, f.userId),
       knowledgeProjection: 'selection' as const,
       retrievalContext: { threadId: f.timeline.id },
     };
@@ -735,6 +761,7 @@ it.each(['foreign-user', 'wrong-thread', 'revoked-source'] as const)(
           notebookRevision: exact.revision,
           digest: digest(exact.files['labels.md']!),
         });
+      await f.admit();
       expect(await readUserKnowledgeSource(f.writer, source.id, 'model')).toBeNull();
     }
     let error: unknown;

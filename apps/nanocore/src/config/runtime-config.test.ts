@@ -413,7 +413,11 @@ describe('runtime config loading and reload planning', () => {
     writeServerConfig(dataRoot, '{ invalid unrelated Server');
     writeWorkspaceConfig(dataRoot, sibling, '{ invalid unrelated Workspace');
     writeFileSync(join(dataRoot, 'config', 'agents', 'runtime.agent.jsonc'), '{ invalid Agent');
-    const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, target, () => []);
+    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
+      dataRoot,
+      target,
+      () => []
+    );
     if (frozen.status !== 'frozen') throw new Error('Expected the target freeze.');
     refuseScope(dataRoot, { scope: 'workspace', id: target, check: 'recovery' });
     const after = manager.reloadRecoveredWorkspace(target, frozen);
@@ -469,7 +473,7 @@ describe('runtime config loading and reload planning', () => {
     frozen.release();
   });
 
-  it('retains the exact loaded snapshot when recovered Workspace input is invalid or required input is missing', () => {
+  it('retains the exact loaded snapshot when recovered Workspace input is invalid or required input is missing', async () => {
     const dataRoot = createDataRoot();
     const target = 'ws_00000000-0000-7000-8000-000000000001';
     writeWorkspaceConfig(dataRoot, target, '{"schemaVersion":1,"workspace":{"name":"Before"}}');
@@ -477,7 +481,11 @@ describe('runtime config loading and reload planning', () => {
     writeWorkspaceMcpServers(dataRoot, target, '{"schemaVersion":1,"servers":[]}');
     const manager = createRuntimeConfigManager({ dataRoot });
     const before = manager.current();
-    const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, target, () => []);
+    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
+      dataRoot,
+      target,
+      () => []
+    );
     if (frozen.status !== 'frozen') throw new Error('Expected the target freeze.');
     for (const relativePath of [
       'config/workspace.jsonc',
@@ -497,7 +505,7 @@ describe('runtime config loading and reload planning', () => {
     frozen.release();
   });
 
-  it('removes absent optional target entries only and rejects foreign or stale recovery freezes', () => {
+  it('removes absent optional target entries only and rejects foreign or stale recovery freezes', async () => {
     const dataRoot = createDataRoot();
     const target = 'ws_00000000-0000-7000-8000-000000000001';
     const sibling = 'ws_00000000-0000-7000-8000-000000000002';
@@ -512,8 +520,12 @@ describe('runtime config loading and reload planning', () => {
     }
     const manager = createRuntimeConfigManager({ dataRoot });
     const before = manager.current();
-    const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, target, () => []);
-    const foreign = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
+      dataRoot,
+      target,
+      () => []
+    );
+    const foreign = await getControlStoreWorkerClient().tryFreezeWorkspace(
       join(dataRoot, 'foreign-native-scope'),
       target,
       () => []
@@ -1755,7 +1767,10 @@ describe('runtime config loading and reload planning', () => {
       }
     );
     const admittedRunning = structuredClone(running);
-    expect(store.getTurnCaptureCoverage(running.id)).toEqual({ scope: 'server', value: 'off' });
+    expect(await store.getTurnCaptureCoverage(running.id)).toEqual({
+      scope: 'server',
+      value: 'off',
+    });
     expect(captureCoverageBindingFromOpenKitConfig(manager.current().openKitConfig)).toEqual({
       scope: 'server',
       value: 'off',
@@ -1774,7 +1789,10 @@ describe('runtime config loading and reload planning', () => {
     expect(reloaded.plan.requiresRestart).toEqual([]);
     expect(store.getTurnById(running.id)).toEqual(admittedRunning);
     expect(store.getTurnById(running.id).status).toBe('running');
-    expect(store.getTurnCaptureCoverage(running.id)).toEqual({ scope: 'server', value: 'off' });
+    expect(await store.getTurnCaptureCoverage(running.id)).toEqual({
+      scope: 'server',
+      value: 'off',
+    });
 
     const nextThread = await store.createThread(
       'ws_00000000-0000-7000-8000-000000000001',
@@ -1789,9 +1807,12 @@ describe('runtime config loading and reload planning', () => {
         id: 'usr_00000000-0000-7000-8000-000000000001',
       }
     );
-    expect(store.getTurnCaptureCoverage(next.id)).toEqual({ scope: 'server', value: 'on' });
+    expect(await store.getTurnCaptureCoverage(next.id)).toEqual({ scope: 'server', value: 'on' });
     expect(store.getTurnById(running.id)).toEqual(admittedRunning);
-    expect(store.getTurnCaptureCoverage(running.id)).toEqual({ scope: 'server', value: 'off' });
+    expect(await store.getTurnCaptureCoverage(running.id)).toEqual({
+      scope: 'server',
+      value: 'off',
+    });
   });
 });
 
@@ -1841,7 +1862,7 @@ it('RET-2 reload selects a checked log bound without changing a running Turn cap
       value: 'on',
       nativeLogMaxBytes: 16_777_216,
     });
-    expect(store.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'server', value: 'on' });
+    expect(await store.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'server', value: 'on' });
     const accepted = manager.current();
     writeConfiguredServer(
       dataRoot,
@@ -1921,24 +1942,30 @@ it('snapshots Workspace and Task capture overrides at native admission and prese
     writeFileSync(path, JSON.stringify(config));
     const manager = createRuntimeConfigManager({ dataRoot, captureCoverage: store });
     const first = await store.createTurn(workspaceId, threadId, 'Workspace override', actor);
-    expect(store.getTurnCaptureCoverage(first.id)).toEqual({ scope: 'workspace', value: 'off' });
+    expect(await store.getTurnCaptureCoverage(first.id)).toEqual({
+      scope: 'workspace',
+      value: 'off',
+    });
     await store.completeTurn(first.id, {
       status: 'completed',
       completedAt: new Date().toISOString(),
     });
     const task = await store.createTurn(workspaceId, taskThread.id, 'Task override', actor);
-    expect(store.getTurnCaptureCoverage(task.id)).toEqual({ scope: 'task', value: 'on' });
+    expect(await store.getTurnCaptureCoverage(task.id)).toEqual({ scope: 'task', value: 'on' });
     config.workspace.policy.workDataCapture.value = 'on';
     writeFileSync(path, JSON.stringify(config));
     expect(store.getLiveCaptureCoverage(workspaceId)).toEqual({ scope: 'workspace', value: 'off' });
     expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
     expect(store.getLiveCaptureCoverage(workspaceId)).toEqual({ scope: 'workspace', value: 'on' });
-    expect(store.getTurnCaptureCoverage(first.id)).toEqual({ scope: 'workspace', value: 'off' });
-    expect(new FsStore({ dataRoot }).getTurnCaptureCoverage(first.id)).toEqual({
+    expect(await store.getTurnCaptureCoverage(first.id)).toEqual({
       scope: 'workspace',
       value: 'off',
     });
-    expect(new FsStore({ dataRoot }).getTurnCaptureCoverage(task.id)).toEqual({
+    expect(await new FsStore({ dataRoot }).getTurnCaptureCoverage(first.id)).toEqual({
+      scope: 'workspace',
+      value: 'off',
+    });
+    expect(await new FsStore({ dataRoot }).getTurnCaptureCoverage(task.id)).toEqual({
       scope: 'task',
       value: 'on',
     });

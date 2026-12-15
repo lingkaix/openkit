@@ -17,6 +17,7 @@ import {
   success,
 } from '../test-support/core-write-witness-image.fixture.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
+import { commandInputHash } from './control-store-input.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { targetId } from './core-write-witness-host.fixture.js';
 import { observe } from './core-write-witness-journal.fixture.js';
@@ -74,7 +75,8 @@ async function interrupt(afterNative: boolean, failedBuild = false) {
     throw new Error('stop before Core completion');
   });
   const a = failedBuild ? undefined : await acquire(f);
-  const admitted = a ? await a.send() : await build(f);
+  if (a) await a.send();
+  else await build(f);
   const terminal = failedBuild
     ? {
         id: objectId,
@@ -85,12 +87,22 @@ async function interrupt(afterNative: boolean, failedBuild = false) {
         residue: 'present',
       }
     : success({ digest: imageDigest });
-  await expect(f.sync(1, admitted.revision, terminal)).rejects.toThrow();
+  const emitted = await f.sync(1, 0);
+  expect(deliveries).toHaveLength(0);
+  await expect(f.sync(2, emitted.revision, terminal)).rejects.toThrow(
+    'stop before Core completion'
+  );
   expect(deliveries).toHaveLength(1);
   const input = deliveries[0]!;
   if (a) expect(a.steps()).toMatchObject([{ state: 'completed', work: a.turn.id }]);
   pending(f);
-  expect(f.receipt()).toEqual(afterNative ? input.settlement : null);
+  const settled = await f.storage.owner.readSnapshot('nanohost.image-settlement', {
+    requestId: objectId,
+  });
+  if (settled.state !== 'ready') {
+    throw new Error(`NanoHost image settlement read is ${settled.state}`);
+  }
+  expect(settled.value).toEqual(afterNative ? input.settlement : null);
   return { f, input };
 }
 function completed(f: Session) {
@@ -142,10 +154,25 @@ it.each(projections)(
       // Lose both fields in the outbox alone. The committed desired binding
       // still exists. Neither owner may treat this as a step-free acquire.
       const { originalExecutionRef, acquisitionDecisionDigest, ...unbound } = projection;
-      expect(originalExecutionRef.stepId).toBeTruthy();
-      expect(acquisitionDecisionDigest).toBeTruthy();
-      expect(f.object(objectId)?.settlementMeta).toMatchObject({ originalExecutionRef });
-      expect(JSON.parse(original).acquisitionDecisionDigest).toBe(acquisitionDecisionDigest);
+      const meta = f.object(objectId)?.settlementMeta;
+      const bound = f.core.sqlite
+        .prepare(
+          "SELECT execution_id AS executionId, step_id AS stepId FROM control_execution_steps WHERE json_extract(invocation_json,'$.carriage.requestId')=?"
+        )
+        .get(objectId);
+      expect(originalExecutionRef).toEqual(bound);
+      expect(meta?.originalExecutionRef).toEqual(bound);
+      expect(acquisitionDecisionDigest).toBe(
+        commandInputHash({
+          authoredArtifactId: meta?.authoredArtifactId,
+          authoredArtifactVersion: meta?.authoredArtifactVersion,
+          authoredContentDigest: meta?.authoredContentDigest,
+          inputDigest: meta?.inputDigest,
+          requestId: objectId,
+          operation: meta?.operation,
+          outcome: { kind: 'success', imageDigest },
+        })
+      );
       changed = JSON.stringify(unbound);
     } else {
       const [key, child] = field.split('.');
@@ -158,12 +185,46 @@ it.each(projections)(
     }
     expect(update.run(changed, objectId).changes).toBe(1);
     const before = structuredClone(input);
-    if (afterNative) await observe(pump(f));
-    else {
+    const rawBefore = f.core.sqlite
+      .prepare(
+        'SELECT want, forgotten_at, settlement_meta_json, last_status_json FROM host_desired_objects WHERE object_id=?'
+      )
+      .get(objectId);
+    const outboxBefore = outbox(f);
+    if (afterNative) {
+      const result = await observe(pump(f));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toMatchObject({
+          code: 'precondition',
+          commit: 'not-committed',
+          domain: {
+            reasonCode: 'nanohost_object_protocol_fault',
+            message: expect.stringContaining(
+              field === 'paired outbox binding loss'
+                ? 'projection_json is invalid'
+                : 'disagrees with desired image metadata'
+            ),
+          },
+        });
+      }
+    } else {
       const result = await observe(deliver(f, input));
-      expect.soft(result.ok).toBe(false);
-      expect.soft(f.receipt()).toBeNull();
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toMatchObject({ code: 'recovery_required' });
+      const settled = await f.storage.owner.readSnapshot('nanohost.image-settlement', {
+        requestId: objectId,
+      });
+      expect(settled).toMatchObject({ state: 'ready', value: null });
     }
+    expect(
+      f.core.sqlite
+        .prepare(
+          'SELECT want, forgotten_at, settlement_meta_json, last_status_json FROM host_desired_objects WHERE object_id=?'
+        )
+        .get(objectId)
+    ).toEqual(rawBefore);
+    expect(outbox(f)).toStrictEqual(outboxBefore);
     expect(input).toStrictEqual(before);
     pending(f);
     expect(update.run(original, objectId).changes).toBe(1);

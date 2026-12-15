@@ -141,7 +141,10 @@ export interface RuntimeCredentialWithdrawal {
 export interface TurnExecutor {
   readonly usesSandboxTurnAdmission?: boolean;
   /** Reads actual support/pin and live ownership without preparing an operation or reserving a slot. */
-  readSteerAvailability?(store: FsStore, target: TaskSteerRunTarget): TaskSteerAvailability;
+  readSteerAvailability?(
+    store: FsStore,
+    target: TaskSteerRunTarget
+  ): TaskSteerAvailability | Promise<TaskSteerAvailability>;
   /** Uses the existing private slot for qualified native same-Turn input; absence is unsupported. */
   steerTurn?(store: FsStore, target: TaskSteerTarget, control: TaskSteerControl): Promise<void>;
   /** Existing Vault operations are the sole caller of reference-only binding lifecycle effects. */

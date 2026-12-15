@@ -340,7 +340,7 @@ it('rejects mismatched Knowledge Manager run owners before configuration, curren
     expect(runtimeConfig).not.toHaveBeenCalled();
     expect(assertCurrent).not.toHaveBeenCalled();
     expect(f.store.getTurnById(f.turn.id).status).toBe('running');
-    expect(f.store.getServerTurnById(serverTurn.id).status).toBe('running');
+    expect((await f.store.getServerTurnById(serverTurn.id)).status).toBe('running');
   } finally {
     coreDb.sqlite.close();
     f.workspaceDb.sqlite.close();

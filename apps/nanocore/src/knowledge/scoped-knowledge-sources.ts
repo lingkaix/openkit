@@ -13,7 +13,12 @@ import {
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import { userDbPath } from '../storage/fs-layout.js';
 import type { MemoryUser } from '../storage/user-memory-records.js';
-import { admitMemoryContext, type MemoryContext, type MemoryWriter } from './memory-lifecycle.js';
+import {
+  admitMemoryContext,
+  type MemoryContext,
+  type MemoryWriter,
+  readMemoryUser,
+} from './memory-lifecycle.js';
 import { readMemorySuppressions } from './memory-maintenance.js';
 import { NotebookError } from './notebook.js';
 import {
@@ -269,6 +274,15 @@ export async function registerUserKnowledgeSource(
   if (!parsed.success || Buffer.from(parsed.data.content).toString('utf8') !== parsed.data.content)
     throw new OperationError('invalid_request', 'Invalid literal Source request.', 400);
   const command = parsed.data;
+  // Receipt lookup can cross another publication. Rebind only after that lookup, before
+  // either returning retained bytes or preparing a new capture on the current owner.
+  const currentOwner = async () => {
+    owner(input, 'knowledge.write');
+    const userDb = await readMemoryUser(input.coreDb.dataRoot, input.userDb.userId);
+    const current = { ...input, userDb };
+    owner(current, 'knowledge.write');
+    return current;
+  };
   try {
     return await runIdempotentCommand({
       store: input.store,
@@ -280,18 +294,18 @@ export async function registerUserKnowledgeSource(
       input: { ownerScope: scope.ownerScope, ...command },
       responseKind: 'knowledge_source',
       responseId: (source) => source.id,
-      replay: (receipt) => {
-        const retained = readUserKnowledgeSourceMetadata(input, receipt.response.id);
+      replay: async (receipt) => {
+        const retained = readUserKnowledgeSourceMetadata(await currentOwner(), receipt.response.id);
         if (!retained) unavailable();
         return retained;
       },
       execute: async (receipt) => {
-        pointers(input);
+        const current = await currentOwner();
         const now = new Date().toISOString();
         const pointer = await publishCapturedSource(
           {
             owner: scope,
-            database: { kind: 'user', userDb: input.userDb },
+            database: { kind: 'user', userDb: current.userDb },
             access: {
               coreDb: input.coreDb,
               store: input.store,
@@ -305,7 +319,7 @@ export async function registerUserKnowledgeSource(
             captureChannel: OPERATION,
             receipt,
             revalidatePublication: () => {
-              owner(input, 'knowledge.write');
+              owner(current, 'knowledge.write');
             },
           },
           {

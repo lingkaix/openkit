@@ -6109,7 +6109,6 @@ export function readOriginalPredecessorStopPin(
     connectionGeneration: original.create.connectionGeneration,
   };
   const fence = readAppliedNanoHostPhysicalEpochFence(
-    core,
     {
       deploymentId: predecessor.deploymentId,
       runtimeTargetId: predecessor.targetId,
@@ -6507,17 +6506,17 @@ export function readWorkerRetirementCoverRequest(
         if (
           original.proof.stop.proofKind === 'epoch-fenced' &&
           !(native && readWorkerRetirementCoverage({ sqlite: native }, request)) &&
-          !readAppliedNanoHostPhysicalEpochFence(
-            coreDb,
-            {
-              deploymentId: original.proof.observer.deploymentId,
-              runtimeTargetId: original.proof.observer.targetId,
-              physicalEpoch: original.proof.stop.originPhysicalEpoch,
-              minimumGeneration: census.create.connectionGeneration,
-            },
-            original.proof.fenceRef,
-            native
-          )
+          (!native ||
+            !readAppliedNanoHostPhysicalEpochFence(
+              {
+                deploymentId: original.proof.observer.deploymentId,
+                runtimeTargetId: original.proof.observer.targetId,
+                physicalEpoch: original.proof.stop.originPhysicalEpoch,
+                minimumGeneration: census.create.connectionGeneration,
+              },
+              original.proof.fenceRef,
+              native
+            ))
         )
           return null;
         return request;
@@ -7333,7 +7332,6 @@ function sealStoppedSandboxIngress(
     target.freshEmpty &&
     target.predecessorFenced
       ? readAppliedNanoHostPhysicalEpochFence(
-          coreDb,
           {
             deploymentId: placement.deploymentId,
             runtimeTargetId: placement.targetId,
@@ -7367,7 +7365,6 @@ function sealStoppedSandboxIngress(
         !target.predecessorFenced ||
         stop.observingPhysicalEpoch === stop.originPhysicalEpoch ||
         !readAppliedNanoHostPhysicalEpochFence(
-          coreDb,
           {
             deploymentId: placement.deploymentId,
             runtimeTargetId: placement.targetId,
@@ -7517,7 +7514,6 @@ function disposeIdleRetirementMembers(
   if (qualified) {
     // The qualified replacement is the physical proof; Core read the released writer first.
     const fence = readAppliedNanoHostPhysicalEpochFence(
-      core,
       {
         deploymentId: placement.deploymentId,
         runtimeTargetId: placement.targetId,
@@ -7679,7 +7675,6 @@ export function applyOriginalNanoHostRetirement(
         const fence =
           create &&
           readAppliedNanoHostPhysicalEpochFence(
-            core,
             {
               deploymentId: placement.deploymentId,
               runtimeTargetId: placement.targetId,

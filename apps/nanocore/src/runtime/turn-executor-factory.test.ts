@@ -1701,7 +1701,7 @@ async function retainFixtureOriginalCreate(
 ) {
   const { nanoHostCreateReservationRef } = await import('./execution-journal.js');
   const { pinNanoHostOriginalReservation } = await import('./worker-backend-session-records.js');
-  const { readCreateReceiptSubject } = await import('./nanohost-create-settlement.js');
+  const { requireNanoHostSnapshot } = await import('../storage/nanohost-observation.js');
   const bindingRef = storage.currentSandboxBindingRef!;
   expect(bindingRef).toBe('sandbox-binding-capacity-guard');
   const attempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
@@ -1746,10 +1746,15 @@ async function retainFixtureOriginalCreate(
     control: { ...intent.control, authorityRefs: intent.control.authorityRefs.map((ref) =>
       ref === reservation('prepared') ? reservation('requested') : ref) },
   });
-  const subject = readCreateReceiptSubject(coreDb, attempt, (read) => readAdmittedTestNanoHost(coreDb, read), {
-    identityId: 'identity_capacity_guard', deploymentId: storage.deploymentId, targetId: storage.runtimeTargetId,
-  }, true);
-  expect(subject?.create.requestId).toBe(requestId);
+  const current = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
+  const proof = await requireNanoHostSnapshot(coreDb, 'nanohost.core-workspace-create-proof', [
+    current.workspaceId,
+    current,
+    storage.runtimeTargetId,
+    originPhysicalEpoch,
+    'observe',
+  ]);
+  expect(proof?.subject.create.requestId).toBe(requestId);
 }
 
 /** Attaches a modeled `NanoHostObjectExchange` in-place so late `.effect` overrides still intercept object calls. */

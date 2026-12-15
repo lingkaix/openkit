@@ -10,6 +10,7 @@ import {
 import {
   createNanoHostObjectExchange,
   type NanoHostExchangeReadiness,
+  type NanoHostObjectExchange,
 } from '../runtime/nanohost-object-exchange.js';
 import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import type {
@@ -20,7 +21,6 @@ import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispa
 import { insertWorkerImageSettlementInTransaction } from '../runtime/worker-image-settlements-records.js';
 import type { CoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 import {
   currentAdmittedTestNanoHostStorage,
   mutateAdmittedTestNanoHost,
@@ -142,13 +142,21 @@ export function preparationImagePeer(
     if (!value) throw new Error('Missing admitted image fixture storage.');
     return value;
   };
-  function ready(): NanoHostExchangeReadiness {
-    const read: StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null> =
-      storage().owner.readRuntimeTarget(targetId);
+  let observedTarget: NanoHostRuntimeTargetRecord | null = null;
+  async function loadFixtureTarget(): Promise<void> {
+    const read = await storage().owner.readRuntimeTarget(targetId);
     if (read.state !== 'ready' || read.value === null || read.value.physicalEpoch === null) {
+      observedTarget = null;
       throw new Error('Missing fixture target.');
     }
-    const { identityId, deploymentId, physicalEpoch, connectionGeneration } = read.value;
+    observedTarget = read.value;
+  }
+  function ready(): NanoHostExchangeReadiness {
+    const read = observedTarget;
+    if (read === null || read.physicalEpoch === null) {
+      throw new Error('Missing fixture target.');
+    }
+    const { identityId, deploymentId, physicalEpoch, connectionGeneration } = read;
     return {
       targetId,
       identityId,
@@ -160,6 +168,7 @@ export function preparationImagePeer(
     };
   }
   async function syncInventory() {
+    await loadFixtureTarget();
     const { connectionGeneration, physicalEpoch, receiptStoreId } = ready();
     // The Turn and preparation peers model a single Host. Preserve the running
     // Sandbox and transfers. Image observations come only from this peer.
@@ -200,38 +209,65 @@ export function preparationImagePeer(
     inventory.objects = [status];
     await syncInventory();
   }
-  const objectExchange = createNanoHostObjectExchange({
-    requireExchangeReadiness: ready,
-    readCurrentReadiness: ready,
-    readFallbackTargetId: () => targetId,
-    onHealthySync() {},
-    readNativeStorage: storage,
-    readCoreDb: () => core,
-    createNotEnqueuedError: (_op, _id, message) => new Error(message),
-    async admitCoreImageJournal({ objectId }) {
-      return {
-        originalExecutionRef: { executionId: objectId, stepId: objectId },
-        abandon: async () => {},
-      };
-    },
-    async readSettledPreparedImage(id) {
-      const settled = await storage().owner.readSnapshot('nanohost.image-settlement', {
-        requestId: id,
+  function withFreshTarget(exchange: NanoHostObjectExchange): NanoHostObjectExchange {
+    const next: NanoHostObjectExchange = { ...exchange };
+    const keep = new Set<keyof NanoHostObjectExchange>([
+      'createNodeDriver',
+      'registerStatusConsumer',
+    ]);
+    type ExchangeArgs = readonly (string | number | boolean | object | null | undefined)[];
+    for (const name of Object.keys(next) as Array<keyof NanoHostObjectExchange>) {
+      if (keep.has(name)) continue;
+      const method = next[name];
+      if (typeof method !== 'function') continue;
+      const call = method as (
+        this: NanoHostObjectExchange,
+        ...args: ExchangeArgs
+      ) => Promise<object | number | string | undefined | null>;
+      Object.defineProperty(next, name, {
+        enumerable: true,
+        value: async (...args: ExchangeArgs) => {
+          await loadFixtureTarget();
+          return call.apply(exchange, [...args]);
+        },
       });
-      if (settled.state !== 'ready') throw new Error(`NanoHost fixture read: ${settled.reason}`);
-      return settled.value?.outcome.kind === 'success'
-        ? { digest: settled.value.outcome.imageDigest }
-        : null;
-    },
-    async settlePreparedImage({ objectId, meta, outcome }) {
-      await mutateAdmittedTestNanoHost(core, (sqlite) =>
-        insertWorkerImageSettlementInTransaction(
-          { sqlite },
-          { ...meta, requestId: objectId, outcome }
-        )
-      );
-    },
-  });
+    }
+    return next;
+  }
+  const objectExchange = withFreshTarget(
+    createNanoHostObjectExchange({
+      requireExchangeReadiness: ready,
+      readCurrentReadiness: ready,
+      readFallbackTargetId: () => targetId,
+      onHealthySync() {},
+      readNativeStorage: storage,
+      readCoreDb: () => core,
+      createNotEnqueuedError: (_op, _id, message) => new Error(message),
+      async admitCoreImageJournal({ objectId }) {
+        return {
+          originalExecutionRef: { executionId: objectId, stepId: objectId },
+          abandon: async () => {},
+        };
+      },
+      async readSettledPreparedImage(id) {
+        const settled = await storage().owner.readSnapshot('nanohost.image-settlement', {
+          requestId: id,
+        });
+        if (settled.state !== 'ready') throw new Error(`NanoHost fixture read: ${settled.reason}`);
+        return settled.value?.outcome.kind === 'success'
+          ? { digest: settled.value.outcome.imageDigest }
+          : null;
+      },
+      async settlePreparedImage({ objectId, meta, outcome }) {
+        await mutateAdmittedTestNanoHost(core, (sqlite) =>
+          insertWorkerImageSettlementInTransaction(
+            { sqlite },
+            { ...meta, requestId: objectId, outcome }
+          )
+        );
+      },
+    })
+  );
   const modeled = createModeledNanoHostObjectExchange({ effect });
   const bound = {
     ...objectExchange,

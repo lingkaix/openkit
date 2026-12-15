@@ -190,7 +190,7 @@ async function createRestorableWorkerControlFixture(
   });
   const environmentPackage = AgentEnvironmentPackageSchema.parse(
     await resolveAgentEnvironmentPackage({
-      captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
+      captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
       agentSetup,
       coreDb,
       readNanoHostEnvironment: nanoHost.storage.owner.read,
@@ -563,7 +563,7 @@ async function createClosedPredecessorFixture(
     });
     return AgentEnvironmentPackageSchema.parse(
       await resolveAgentEnvironmentPackage({
-        captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
+        captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
         agentSetup,
         coreDb,
         readNanoHostEnvironment: storage.value.owner.read,

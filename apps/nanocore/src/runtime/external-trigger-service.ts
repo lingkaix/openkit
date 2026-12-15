@@ -103,7 +103,7 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
       return schedule;
     };
     const schedule = await currentSchedule();
-    validatePollSource(input, source, entry, occurrence);
+    await validatePollSource(input, source, entry, occurrence);
     const key = { scheduleId: schedule.id, eventKey: eventKey.data };
     let record = await input.schedules.occurrence(source.workspaceId, key);
     let duplicate = !!record;
@@ -150,7 +150,7 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
       // prove the historical slot, then recheck the caller after all publication waits.
       const original = await readOriginalEventPoll(input.schedules, record);
       await currentSchedule();
-      validatePollSource(input, source, entry, occurrence);
+      await validatePollSource(input, source, entry, occurrence);
       if (
         !original ||
         (original.pollEntry.turnId !== source.turnId &&

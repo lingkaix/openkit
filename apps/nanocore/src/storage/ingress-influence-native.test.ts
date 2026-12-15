@@ -4,6 +4,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
+import type Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
 import { FsStore } from '../lib/store.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
@@ -18,11 +19,13 @@ import {
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
 import { admitTestThreadRun, admitTestWorkerTurn } from '../test-support/thread-session-report.js';
+import { bindServerWorkProductReadHandle } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { openWorkspaceDb } from './db.js';
+import { openServerOwnerReadConnection, openWorkspaceDb } from './db.js';
+import { ServerOwnerAdmissionError } from './migrate.js';
 import { withServerWorkProducer } from './server-work-command.js';
 import { serverWorkProductScope } from './server-work-product-reads.js';
 import {
@@ -30,6 +33,24 @@ import {
   readNativeProduct,
   readNativeTurnHistory,
 } from './workspace-file-records.js';
+
+async function readAdmittedServer<T>(
+  root: string,
+  read: (scope: ReturnType<typeof serverWorkProductScope> & { sqlite: Database }) => T
+): Promise<T> {
+  const placed = serverWorkProductScope(root);
+  const admitted = bindServerWorkProductReadHandle(
+    placed.path,
+    await openServerOwnerReadConnection(root, 'server-work', (identity) => {
+      if (!/^\d+:\d+$/.test(identity)) throw new ServerOwnerAdmissionError('recovery-required');
+    })
+  );
+  try {
+    return read({ ...placed, sqlite: admitted.sqlite });
+  } finally {
+    if (admitted.sqlite.open) admitted.close();
+  }
+}
 
 const roots: string[] = [];
 const timestamp = '2026-11-14T00:44:00.000Z';
@@ -190,11 +211,12 @@ describe('E9 native ingress and monotonic context facts', () => {
         if (turn.owner.kind === 'server') await reopened.createServerItem(input);
         else await reopened.createItem(input);
       }
-      const scope =
-        turn.owner.kind === 'server'
-          ? serverWorkProductScope(root)
-          : nativeProductScope(root, turn.owner);
-      expect(readNativeTurnHistory(scope, turn.id)?.turn).toMatchObject({
+      const scope = turn.owner.kind === 'server' ? undefined : nativeProductScope(root, turn.owner);
+      const history = () =>
+        scope
+          ? readNativeTurnHistory(scope, turn.id)
+          : readAdmittedServer(root, (admitted) => readNativeTurnHistory(admitted, turn.id));
+      expect((await history())?.turn).toMatchObject({
         externallyInfluenced: false,
       });
 
@@ -218,14 +240,14 @@ describe('E9 native ingress and monotonic context facts', () => {
       };
       if (turn.owner.kind === 'server') await reopened.createServerItem(toolResult);
       else await reopened.createItem(toolResult);
-      expect(readNativeTurnHistory(scope, turn.id)?.turn).toMatchObject({
+      expect((await history())?.turn).toMatchObject({
         externallyInfluenced: true,
       });
 
       if (turn.owner.kind === 'server')
         await reopened.updateServerTurn(turn.id, { configVersion: 2 });
       else await reopened.updateTurn(turn.id, { configVersion: 2 });
-      expect(readNativeTurnHistory(scope, turn.id)?.turn).toMatchObject({
+      expect((await history())?.turn).toMatchObject({
         externallyInfluenced: true,
         configVersion: 2,
       });
@@ -236,12 +258,16 @@ describe('E9 native ingress and monotonic context facts', () => {
       } catch {
         // Explicit false is a counterfault; a checked refusal is as safe as retaining true.
       }
-      expect(readNativeTurnHistory(scope, turn.id)?.turn).toMatchObject({
+      expect((await history())?.turn).toMatchObject({
         externallyInfluenced: true,
       });
 
       for (const fault of ['false', 'omitted'] as const) {
-        const previous = readNativeProduct(scope, 'turn', turn.id);
+        const previous = scope
+          ? readNativeProduct(scope, 'turn', turn.id)
+          : await readAdmittedServer(root, (admitted) =>
+              readNativeProduct(admitted, 'turn', turn.id)
+            );
         if (!previous) throw new Error('Native counterfault requires the acknowledged Turn.');
         const record: Record<string, unknown> = { ...previous.record };
         if (fault === 'omitted') delete record.externallyInfluenced;
@@ -265,12 +291,12 @@ describe('E9 native ingress and monotonic context facts', () => {
               binding.owner.publishTurnProgress!(admission, draft)
             );
           } else {
-            await getControlStoreWorkerClient().products(`workspace:${scope.path}`, draft);
+            await getControlStoreWorkerClient().products(`workspace:${scope!.path}`, draft);
           }
         } catch {
           // The observable requirement is retained true, not a private refusal code.
         }
-        expect(readNativeTurnHistory(scope, turn.id)?.turn).toMatchObject({
+        expect((await history())?.turn).toMatchObject({
           externallyInfluenced: true,
         });
       }

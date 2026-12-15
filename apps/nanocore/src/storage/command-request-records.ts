@@ -76,7 +76,7 @@ import {
   readTarget,
   vaultEpochFenceOccurrence,
 } from './nanohost-epoch-invalidation.js';
-import { readNanoHostObservation } from './nanohost-observation-reader.js';
+
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import type { ServerWorkIntent, ServerWorkReceipt } from './server-work-port.js';
 import type { StorageReceiptLookup } from './storage-owner.js';
@@ -230,10 +230,7 @@ export function vaultEpochMayAuthorizeWriter(
       history.closedUpToGeneration < target.generation
     );
   };
-  const host = native
-    ? { state: 'ready' as const, value: read(native) }
-    : readNanoHostObservation(db.dataRoot, read);
-  if (host.state !== 'ready' || !host.value) return false;
+  if (!native || !read(native)) return false;
   const key = storageRequestId(vaultEpochFenceOccurrence(placement));
   if (readKernelRequestRow(db, key)) return false;
   return (
@@ -321,7 +318,6 @@ export function readNanoHostEpochFenceRecord(
 
 /** Reads Host qualification for the exact original Epoch and covered connection generation. */
 export function readAppliedNanoHostPhysicalEpochFence(
-  db: CoreDb,
   placement: {
     deploymentId: string;
     runtimeTargetId: string;
@@ -329,7 +325,7 @@ export function readAppliedNanoHostPhysicalEpochFence(
     minimumGeneration: number;
   },
   fenceRef: string | null,
-  native?: Database.Database
+  native: Database.Database
 ): {
   readonly receipt: { readonly receiptDigest: string };
   readonly coveredGeneration: number;
@@ -337,12 +333,8 @@ export function readAppliedNanoHostPhysicalEpochFence(
 } | null {
   if (!Number.isSafeInteger(placement.minimumGeneration) || placement.minimumGeneration < 1)
     return null;
-  const read = (sqlite: Database.Database) => readNanoHostPhysicalEpochHistory(sqlite, placement);
   try {
-    const observed = native
-      ? { state: 'ready' as const, value: read(native) }
-      : readNanoHostObservation(db.dataRoot, read);
-    const history = observed.state === 'ready' ? observed.value : null;
+    const history = readNanoHostPhysicalEpochHistory(native, placement);
     // C8: the stored qualification digest is bare hex; every fence ref carries the `sha256:` tag.
     const tagged = history?.fenceProofRef ? `sha256:${history.fenceProofRef}` : null;
     return history?.fencedByEpoch &&

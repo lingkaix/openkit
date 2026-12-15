@@ -113,7 +113,7 @@ interface StartProductTurnInput
   readonly stagedInput?: WorkInputRef;
   readonly externalAdmission?: z.infer<typeof ExternalSourceSchema>;
   /** Rechecks current readonly source facts after native open while the source admission remains held. */
-  readonly validateAdmissionSource?: () => void;
+  readonly validateAdmissionSource?: () => void | Promise<void>;
   /** Materialize the isolated event Thread after checking the live poll. */
   readonly prepareEventThread?: () => Promise<void>;
   /**
@@ -450,12 +450,12 @@ export async function startProductTurn(input: StartProductTurnInput) {
         ...(input.externalAdmission ? { external: input.externalAdmission } : {}),
       },
       async (request) => {
+        if (input.validateAdmissionSource) await input.validateAdmissionSource();
         if (input.stagedInput) requireLaunchAuthority();
-        input.validateAdmissionSource?.();
         if (input.prepareEventThread) {
           await input.prepareEventThread();
+          if (input.validateAdmissionSource) await input.validateAdmissionSource();
           requireLaunchAuthority();
-          input.validateAdmissionSource?.();
         }
         input.store.getWorkspace(input.input.workspaceId);
         assertAgentWorkNotPaused(paused());

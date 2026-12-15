@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { operationToolName } from '@openkit/app-api-schemas';
+import Database from 'better-sqlite3';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { listServerCapabilityCalls, listServerUsageRecords } from '../capability/usage-ledger.js';
 import {
@@ -16,7 +17,7 @@ import {
 import { FsStore } from '../lib/store.js';
 import type { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { openCoreDb } from '../storage/db.js';
+import { openCoreDb, serverStoragePath } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { readControlWorkObservations } from '../storage/work-observations.js';
 import { createApp } from '../test-support/app.js';
@@ -171,12 +172,12 @@ it('executes a Server request on the configured role model with its own captured
   const result = await runServerKnowledgeMaintenanceCommand(dependencies, input);
   expect(
     result.outcome,
-    JSON.stringify({ result, calls, turn: store.getServerTurnById(result.turnId).error })
+    JSON.stringify({ result, calls, turn: (await store.getServerTurnById(result.turnId)).error })
   ).toBe('published');
   expect(createResponses).toHaveBeenCalledTimes(3);
   expect(await runServerKnowledgeMaintenanceCommand(dependencies, input)).toEqual(result);
   expect(createResponses).toHaveBeenCalledTimes(3);
-  const turn = store.getServerTurnById(result.turnId);
+  const turn = await store.getServerTurnById(result.turnId);
   expect(turn).toMatchObject({
     owner: { kind: 'server' },
     status: 'completed',
@@ -191,7 +192,7 @@ it('executes a Server request on the configured role model with its own captured
   });
   expect(turn).not.toHaveProperty('workspaceId');
   expect(store.listWorkspaces()).toEqual([]);
-  const ledger = listServerCapabilityCalls(coreDb, storeOptions.serverWorkReader).filter(
+  const ledger = (await listServerCapabilityCalls(coreDb, store.getServerWorkProducts())).filter(
     (call) => call.turnId === turn.id
   );
   expect(ledger).toHaveLength(3);
@@ -205,22 +206,30 @@ it('executes a Server request on the configured role model with its own captured
     )
   ).toBe(true);
   expect(
-    listServerUsageRecords(coreDb, storeOptions.serverWorkReader).filter(
+    (await listServerUsageRecords(coreDb, store.getServerWorkProducts())).filter(
       (usage) => usage.turnId === turn.id
     )
   ).not.toHaveLength(0);
-  expect(
-    readControlWorkObservations(
-      storeOptions.serverWorkReader.sqlite,
-      { kind: 'server' },
-      { threadId: turn.threadId, turnId: turn.id }
-    )
-  ).toContainEqual(
-    expect.objectContaining({
-      type: 'env.bound',
-      payload: expect.objectContaining({ owner: { kind: 'server' } }),
-    })
-  );
+  const observationDb = new Database(serverStoragePath(dataRoot, 'server-work'), {
+    fileMustExist: true,
+    readonly: true,
+  });
+  try {
+    expect(
+      readControlWorkObservations(
+        observationDb,
+        { kind: 'server' },
+        { threadId: turn.threadId, turnId: turn.id }
+      )
+    ).toContainEqual(
+      expect.objectContaining({
+        type: 'env.bound',
+        payload: expect.objectContaining({ owner: { kind: 'server' } }),
+      })
+    );
+  } finally {
+    observationDb.close();
+  }
   const notebook = new KnowledgeNotebook({
     repositoryPath: join(dataRoot, 'server', 'knowledge', 'notebook.git'),
   });
@@ -265,6 +274,6 @@ it('executes a Server request on the configured role model with its own captured
     owner: 'server-work',
     reason: 'disabled',
   });
-  expect(reopened.getServerTurnById(next.id)).toEqual(next);
+  expect(await reopened.getServerTurnById(next.id)).toEqual(next);
   expect(createResponses).toHaveBeenCalledTimes(3);
 }, 60_000);
