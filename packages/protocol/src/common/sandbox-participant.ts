@@ -254,8 +254,8 @@ export interface NanoHostCleanupStopOccurrence {
 /** Claim-specific authority supplied only to the configured physical dispatcher. */
 export interface NanoHostCleanupCarriage {
   readonly target: NanoHostCleanupTarget;
-  readonly admit: (command: NanoHostCleanupCommand) => void;
-  readonly assertCurrent: () => void;
+  readonly admit: (command: NanoHostCleanupCommand) => void | Promise<void>;
+  readonly assertCurrent: () => void | Promise<void>;
   readonly stopOccurrence?: NanoHostCleanupStopOccurrence;
   readonly captureReadOnly?: boolean;
   readonly cleanupOnly?: true;

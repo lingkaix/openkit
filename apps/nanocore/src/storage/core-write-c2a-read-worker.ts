@@ -62,6 +62,7 @@ import {
   readIdleSandboxHarnesses,
   readNanoHostHarnessCloseReceiver,
   readNanoHostPreBindCensus,
+  readNanoHostReadyBindingCleanup,
   readNanoHostThreadHandleLaunch,
   readUnboundNanoHostRetiredResident,
   readWarmClosingParticipant,
@@ -156,6 +157,7 @@ import {
   readNanoHostEpochInvalidation,
 } from './nanohost-epoch-invalidation-native.js';
 import {
+  hasExclusiveNanoHostCleanupOnly,
   readAdmittedNanoHostAttempt,
   readNanoHostCleanupOnly,
   readNanoHostInitialImageDecision,
@@ -163,6 +165,7 @@ import {
   readNanoHostPreparationOccurrence,
   readNanoHostRecoveryLease,
   readRestartUnusedNanoHostPreparation,
+  readUnenqueuedNanoHostCleanup,
 } from './nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import {
@@ -795,7 +798,64 @@ const ownerQueries: typeof localOwnerQueries & typeof serverWorkProductQueries =
 };
 
 type NativeCorePair = { core: CoreDb; sqlite: Database.Database };
+function cleanupObservation(
+  { core, sqlite }: NativeCorePair,
+  attempt: ReturnType<typeof requireSchedulerExecutionAttempt>,
+  unenqueued: import('./nanohost-recovery-codecs.js').NanoHostUnenqueuedTurnStart | null,
+  workspace?: WorkspaceDb
+) {
+  const actual = requireSchedulerExecutionAttempt(core, attempt.attemptId);
+  const original = readNanoHostCleanupOnly(sqlite, actual);
+  const target = original && getNanoHostRuntimeTarget({ sqlite }, original.session.runtimeTargetId);
+  if (
+    !original ||
+    !target ||
+    !target.ready ||
+    !target.freshEmpty ||
+    !target.predecessorFenced ||
+    !target.physicalEpoch ||
+    !isDeepStrictEqual(actual, attempt) ||
+    core.sqlite
+      .prepare(`SELECT 1 FROM scheduler_execution_attempts
+          WHERE attempt_id<>? AND phase<>'closed' AND
+            (turn_id=? OR launch_id=? OR binding_ref=?) LIMIT 1`)
+      .get(attempt.attemptId, attempt.turnId, attempt.launchId, attempt.bindingRef) ||
+    (unenqueued
+      ? !readUnenqueuedNanoHostCleanup(sqlite, actual, original, target, unenqueued)
+      : !workspace && !hasExclusiveNanoHostCleanupOnly(sqlite, original.session))
+  )
+    return null;
+  if (workspace) {
+    if (workspace.workspaceId !== attempt.workspaceId) return null;
+    const pkg = findNamedAgentEnvironmentPackageSnapshot(
+      workspace,
+      actual.workspaceId,
+      original.session.launchId,
+      original.session.packageSnapshotId
+    );
+    if (
+      !pkg ||
+      !readNanoHostReadyBindingCleanup(
+        core,
+        sqlite,
+        workspace,
+        pkg.snapshot,
+        actual,
+        original,
+        target
+      )
+    )
+      return null;
+  }
+  return { ...original, target };
+}
+
 const pairedQueries = {
+  'nanohost.core-cleanup-observation': (
+    pair: NativeCorePair,
+    attempt: Parameters<typeof cleanupObservation>[1],
+    unenqueued: Parameters<typeof cleanupObservation>[2]
+  ) => cleanupObservation(pair, attempt, unenqueued),
   'nanohost.core-close-receiver': (
     { core, sqlite }: NativeCorePair,
     input: Parameters<typeof readNanoHostHarnessCloseReceiver>[1]
@@ -1361,6 +1421,15 @@ const pairedQueries = {
 } as const;
 type WorkspaceEvidence = NativeCorePair & { workspaceDb: WorkspaceDb };
 const workspaceQueries = {
+  'nanohost.core-workspace-cleanup-observation': (
+    evidence: WorkspaceEvidence,
+    workspaceId: string,
+    attempt: Parameters<typeof cleanupObservation>[1],
+    unenqueued: Parameters<typeof cleanupObservation>[2]
+  ) =>
+    workspaceId === attempt.workspaceId
+      ? cleanupObservation(evidence, attempt, unenqueued, evidence.workspaceDb)
+      : null,
   'nanohost.core-workspace-epoch': readPriorEpochQualification,
   'nanohost.core-workspace-slot': (
     { core, sqlite, workspaceDb: workspace }: WorkspaceEvidence,

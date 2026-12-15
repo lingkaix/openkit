@@ -206,7 +206,7 @@ import type {
   ExecutionJournalIntent,
   ExecutionStepJournalReader,
 } from './execution-step-journal.js';
-import { type HarnessLoginContext, requireHarnessLoginBinding } from './harness-login-authority.js';
+import type { HarnessLoginContext } from './harness-login-authority.js';
 import {
   assertCurrentSchedulerRetirementSelection,
   type PreparedHarnessLoginSelection,
@@ -272,10 +272,8 @@ import {
   prepareNanoHostHarnessOperation,
   queueNanoHostHarnessOperation,
   readConsumedNanoHostHarnessResult,
-  readNanoHostHarnessCloseReceiver,
   readNanoHostIdleCloseAuthority,
   readNanoHostPreBindCensus,
-  readUnboundNanoHostRetiredResident,
   readWarmClosingParticipant,
   removeNanoHostSandboxRuntimeByBinding,
   restoreNanoHostSandboxAdmissionIfSafe,
@@ -337,10 +335,8 @@ import type {
 import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
-  matchesNanoHostSandboxBindingIncarnation,
   readNanoHostCreatorForMember,
   readNanoHostCreatorForSession,
-  readNanoHostOriginalPlacementForSandbox,
   type WorkerBackendSessionRecord,
 } from './worker-backend-session-records.js';
 import {
@@ -3400,7 +3396,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): Promise<NanoHostClaimedCleanupResult> {
     const attemptId = this.requireAttemptId(identity.packageSnapshotId);
     const { anchor, creator } = await this.snapshot('nanohost.cleanup-anchor', [attemptId, false]);
-    carriage.assertCurrent();
+    await carriage.assertCurrent();
     if (
       !anchor ||
       !this.matchesDurableBackendSessionIdentity(anchor, identity) ||
@@ -3417,13 +3413,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           creator,
           carriage.target,
         ]));
-      carriage.assertCurrent();
+      await carriage.assertCurrent();
       if (!qualification) throw new NanoHostCleanupFencePendingError();
       const attempt = requireSchedulerExecutionAttempt(this.coreDb, anchor.attemptId);
       if (attempt.fenceRef !== null && attempt.fenceRef !== qualification.fenceRef)
         throw new NanoHostCleanupFencePendingError();
       if (attempt.phase === 'closing') {
-        carriage.assertCurrent();
+        await carriage.assertCurrent();
         await commitClosingSchedulerAttemptFence(
           this.coreDb,
           schedulerExecutionCorrelation(attempt),
@@ -3471,13 +3467,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
   ): Promise<void> {
     const recovery = options?.recovery;
-    recovery?.carriage.assertCurrent();
+    await recovery?.carriage.assertCurrent();
     const attemptId = this.requireAttemptId(identity.packageSnapshotId);
     const { anchor, creator, stopped } = await this.snapshot('nanohost.cleanup-anchor', [
       attemptId,
       !!options?.wholeSandbox,
     ]);
-    recovery?.carriage.assertCurrent();
+    await recovery?.carriage.assertCurrent();
     if (
       this.requireAttemptId(identity.packageSnapshotId) !== attemptId ||
       (anchor && !this.matchesDurableBackendSessionIdentity(anchor, identity))
@@ -3570,7 +3566,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new WorkspaceCaptureRecoveryRequired(
         'Original disposed capture cleanup is unavailable.'
       );
-    recovery?.carriage.assertCurrent();
+    await recovery?.carriage.assertCurrent();
     let retainUnrecordedProof = false;
     try {
       const epoch =

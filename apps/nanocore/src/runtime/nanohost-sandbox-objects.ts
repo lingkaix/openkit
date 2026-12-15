@@ -156,7 +156,7 @@ export async function executeTurnSandboxObject(
       sandboxId: incarnationId,
       ...(input.signal ? { signal: input.signal } : {}),
     });
-    input.cleanupCarriage?.admit({ kind: 'bridge.close', requestId: input.requestId });
+    await input.cleanupCarriage?.admit({ kind: 'bridge.close', requestId: input.requestId });
     return result;
   }
   const result = await objectExchange.stopSandboxObject({
@@ -168,7 +168,7 @@ export async function executeTurnSandboxObject(
     ...(input.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true } : {}),
     ...(input.signal ? { signal: input.signal } : {}),
   });
-  input.cleanupCarriage?.admit({ kind: operation, requestId: input.requestId });
+  await input.cleanupCarriage?.admit({ kind: operation, requestId: input.requestId });
   return result;
 }
 
