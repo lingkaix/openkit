@@ -819,7 +819,7 @@ export type ServerWorkOwnerBinding = ServerWorkCommandBinding['owner'] & {
 };
 
 /** Projects owner-local failures through the existing storage admission outcomes. */
-function serverOwnerUnavailable<Owner extends StorageOwner>(
+function serverOwnerUnavailable<Owner extends StorageOwner | 'user'>(
   owner: Owner,
   error: unknown
 ): StorageUnavailable<Owner> {
@@ -830,6 +830,7 @@ function serverOwnerUnavailable<Owner extends StorageOwner>(
       case 'owner-missing':
         reason = 'missing';
         break;
+      case 'migration_unsupported_user':
       case 'owner-unsupported':
         reason = 'unsupported';
         break;
@@ -3370,8 +3371,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         }
         const initial = pending ?? this.#openings.get(database);
         if (initial) {
+          if (initial.retirement || initial.closing)
+            return { state: 'unavailable', owner, reason: 'busy' };
           if (
-            initial.retirement ||
             !isDeepStrictEqual(initial.command, {
               database,
               path,
@@ -3390,8 +3392,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           opening.path !== path
         )
           throw new ControlStoreWorkerError('precondition', 'not-committed');
-        const generation = opening.openingGeneration;
+        // A supervised restart may already be reopening the acknowledged owner. Join that
+        // exact opening, never post another OPEN or silently accept a replacement file.
         const identity = opening.identity;
+        const deadline = deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS);
+        await this.#entry.awaitSupervised(this.#entry.awaitOpeningHostReattach(opening), {
+          deadline,
+        });
+        const generation = opening.openingGeneration;
         const assertCurrent = () => {
           assertScopeAdmitted(dataRoot, 'user', userId);
           if (
@@ -3413,7 +3421,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           userScope: { dataRoot, userId },
           queryName,
           params,
-          deadline: deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
+          deadline,
         });
         assertCurrent();
         if (result.state !== 'value')
@@ -3427,14 +3435,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         release();
       }
     } catch (error) {
-      return {
-        state: 'unavailable',
-        owner,
-        reason:
-          error instanceof ControlStoreWorkerError && error.code === 'migration_unsupported_user'
-            ? 'unsupported'
-            : 'recovery-required',
-      };
+      if (error instanceof ControlStoreWorkerError && error.code === 'busy')
+        return { state: 'unavailable', owner, reason: 'busy' };
+      return serverOwnerUnavailable(owner, error);
     }
   }
 

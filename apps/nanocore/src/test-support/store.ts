@@ -20,6 +20,7 @@ import {
   type CoreDb,
   openCoreDb,
   openUserDb,
+  openUserReadDb,
   openWorkspaceDb,
   readWorkspaceLifecycle,
   type UserDb,
@@ -358,6 +359,11 @@ export function createTestWorkspaceDb(dataRoot: string, workspaceId: string): Wo
 /** Closes the exact caller-owned fixture handle after native work has drained. */
 export function closeTestCoreDb(coreDb: CoreDb | WorkspaceDb): void {
   if (coreDb.sqlite.open) coreDb.sqlite.close();
+}
+
+/** Opens an existing User file read-only for raw-row evidence. The caller closes it. */
+export function openTestUserReadDb(dataRoot: string, userId: string): UserDb {
+  return openUserReadDb(dataRoot, userId);
 }
 
 /** Opens and migrates a private User fixture without creating identity or authorization facts. */

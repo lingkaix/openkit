@@ -516,7 +516,7 @@ describe('FsStore canonical reload', () => {
     expect(pending.read(requestId)).toMatchObject({ requestId, resolution: null });
     pending.close();
     coreDb.sqlite.close();
-    const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const freeze = await getControlStoreWorkerClient().tryFreezeWorkspace(
       dataRoot,
       workspace.id,
       () => []
@@ -578,13 +578,17 @@ describe('FsStore canonical reload', () => {
     expect(recoveredProjection(store, 'threads', thread.id)).toEqual(thread);
     expect(recoveredProjection(store, 'workspaces', target.id)).toMatchObject({ id: target.id });
     expect(recoveredProjection(store, 'workspaces', sibling.id)).toBeDefined();
-    const stale = getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, target.id, () => []);
-    const foreign = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const stale = await getControlStoreWorkerClient().tryFreezeWorkspace(
+      dataRoot,
+      target.id,
+      () => []
+    );
+    const foreign = await getControlStoreWorkerClient().tryFreezeWorkspace(
       join(dataRoot, 'foreign-native-scope'),
       target.id,
       () => []
     );
-    const wrongTarget = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const wrongTarget = await getControlStoreWorkerClient().tryFreezeWorkspace(
       dataRoot,
       sibling.id,
       () => []
@@ -597,7 +601,11 @@ describe('FsStore canonical reload', () => {
     foreign.release();
     wrongTarget.release();
     await replaceMetadata(dataRoot, target.id, 'control_threads', thread.id, { id: thread.id });
-    const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, target.id, () => []);
+    const freeze = await getControlStoreWorkerClient().tryFreezeWorkspace(
+      dataRoot,
+      target.id,
+      () => []
+    );
     if (freeze.status !== 'frozen') throw new Error('Fixture freeze was refused.');
     onTestFinished(() => freeze.release());
     refuseScope(dataRoot, { scope: 'workspace', id: target.id, check: 'recovery' });
@@ -1844,7 +1852,7 @@ describe('FsStore canonical reload', () => {
           )
       );
     }
-    const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const freeze = await getControlStoreWorkerClient().tryFreezeWorkspace(
       dataRoot,
       secondWorkspace.id,
       () => []
