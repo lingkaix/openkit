@@ -11,11 +11,33 @@ export interface AbsoluteMonotonicDeadline {
 }
 
 /**
+ * Captured at module load before any test timer faking so Main and worker_threads always read one
+ * shared process-wide OS monotonic clock and schedule internal deadline/supervision timers on it (P1).
+ */
+const readRealHrtimeBigint = process.hrtime.bigint.bind(process.hrtime);
+const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
+
+/**
  * Reads the current process-wide monotonic clock in milliseconds.
- * Uses `process.hrtime.bigint()` (rather than per-thread `performance.now()`) so absolute deadlines stay valid across `worker_threads`.
+ * Uses captured `process.hrtime.bigint()` (rather than per-thread `performance.now()` or mutable globals)
+ * so absolute deadlines stay valid across `worker_threads`.
  */
 export function nowMonotonicMs(): MonotonicMs {
-  return (Number(process.hrtime.bigint()) / 1_000_000) as MonotonicMs;
+  return (Number(readRealHrtimeBigint()) / 1_000_000) as MonotonicMs;
+}
+
+/** Schedules an internal monotonic timer on the real OS clock shared with worker_threads (P1). */
+export function scheduleMonotonicTimer(
+  callback: () => void,
+  delayMs: number
+): ReturnType<typeof setTimeout> {
+  return realSetTimeout(callback, delayMs);
+}
+
+/** Cancels a timer scheduled via `scheduleMonotonicTimer`. */
+export function cancelMonotonicTimer(timer: ReturnType<typeof setTimeout> | undefined): void {
+  if (timer !== undefined) realClearTimeout(timer);
 }
 
 /** Constructs an absolute monotonic deadline from a caller-supplied non-negative timeout budget. */

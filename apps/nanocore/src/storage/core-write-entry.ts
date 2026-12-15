@@ -131,10 +131,12 @@ import {
 } from './core-write-test-seams.js';
 import {
   type AbsoluteMonotonicDeadline,
+  cancelMonotonicTimer,
   deadlineFromTimeoutMs,
   hasRemainingTime,
   nowMonotonicMs,
   remainingTimeMs,
+  scheduleMonotonicTimer,
 } from './core-write-time.js';
 import type {
   CoreWriteOperationDisposition,
@@ -1522,7 +1524,7 @@ export function createCoreWriteEntry<
       let onAbort: (() => void) | undefined;
       const cleanup = () => {
         if (timer !== undefined) {
-          clearTimeout(timer);
+          cancelMonotonicTimer(timer);
           timer = undefined;
         }
         if (onAbort && options?.signal) {
@@ -1548,7 +1550,7 @@ export function createCoreWriteEntry<
       }
       if (options?.deadline) {
         const waitMs = Math.max(0, Math.ceil(remainingTimeMs(options.deadline, nowMonotonicMs())));
-        timer = setTimeout(
+        timer = scheduleMonotonicTimer(
           () => finishReject(new ControlStoreWorkerError('busy', 'not-committed')),
           waitMs
         );
@@ -1576,7 +1578,7 @@ export function createCoreWriteEntry<
     entry.detachAbort?.();
     entry.detachConnection?.();
     if (entry.deadlineTimer !== undefined) {
-      clearTimeout(entry.deadlineTimer);
+      cancelMonotonicTimer(entry.deadlineTimer);
       entry.deadlineTimer = undefined;
     }
     if (releaseMaterialBytes) {
@@ -1625,7 +1627,7 @@ export function createCoreWriteEntry<
 
   const fail = (host: WriterHost): void => {
     if (host.supervisionTimer) {
-      clearTimeout(host.supervisionTimer);
+      cancelMonotonicTimer(host.supervisionTimer);
       host.supervisionTimer = undefined;
     }
     if (host.failed) return;
@@ -1944,7 +1946,7 @@ export function createCoreWriteEntry<
       );
       if (!stillHasEarlySettledOnHost && !host.failed) {
         if (host.supervisionTimer) {
-          clearTimeout(host.supervisionTimer);
+          cancelMonotonicTimer(host.supervisionTimer);
           host.supervisionTimer = undefined;
         }
         reconciler.clearLiveHostIsolationOnLateAck(host.index);
@@ -3069,7 +3071,7 @@ export function createCoreWriteEntry<
         const armHostSupervision = () => {
           if (!targetHost.supervisionTimer && !targetHost.failed && !targetHost.terminated) {
             const targetIncarnation = entry.hostIncarnation;
-            targetHost.supervisionTimer = setTimeout(() => {
+            targetHost.supervisionTimer = scheduleMonotonicTimer(() => {
               targetHost.supervisionTimer = undefined;
               if (
                 targetHost.incarnation !== targetIncarnation ||
@@ -3230,7 +3232,10 @@ export function createCoreWriteEntry<
         }
         if (command.operation !== 'shutdown' && command.operation !== 'shutdown-readers') {
           const waitMs = Math.max(0, Math.ceil(remainingTimeMs(deadline, nowMonotonicMs())));
-          const timer = setTimeout(() => settleCallerOnRevokeOrExpiry('expired'), waitMs);
+          const timer = scheduleMonotonicTimer(
+            () => settleCallerOnRevokeOrExpiry('expired'),
+            waitMs
+          );
           timer.unref?.();
           entry.deadlineTimer = timer;
         }
