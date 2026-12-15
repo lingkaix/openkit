@@ -148,9 +148,10 @@ async function fixture() {
   };
   const actor = { kind: 'local' as const, userId };
   const runtimeConfigManager = { current: () => snapshot };
+  const memoryUser = await readMemoryUser(dataRoot, userId);
   const writer = {
     coreDb,
-    userDb,
+    userDb: memoryUser,
     store,
     actor,
     runtimeConfigManager,
@@ -169,7 +170,7 @@ async function fixture() {
   });
   const access = {
     coreDb,
-    userDb,
+    userDb: memoryUser,
     store,
     requestActor: actor,
     actor: { kind: 'user' as const, id: userId },
@@ -204,10 +205,10 @@ async function fixture() {
   };
   /** Current User evidence for the next operation. The setup connection stays on `userDb`. */
   async function admit() {
-    const memoryUser = await readMemoryUser(dataRoot, userId);
-    writer.userDb = memoryUser;
-    access.userDb = memoryUser;
-    proposalContext.userDb = memoryUser;
+    const current = await readMemoryUser(dataRoot, userId);
+    writer.userDb = current;
+    access.userDb = current;
+    proposalContext.userDb = current;
   }
   onTestFinished(async () => {
     await closeRetrievalServices();
