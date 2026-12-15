@@ -697,7 +697,7 @@ if (process.platform === 'linux') {
         'scripts/docker',
         '.github/workflows',
         'bin',
-        'apps/nanohost/src',
+        'apps/nanohost/src/observe',
       ])
         mkdirSync(join(root, directory), { recursive: true });
       writeFileSync(join(root, 'package.json'), '{}');
@@ -725,7 +725,7 @@ if (process.platform === 'linux') {
       for (const name of ['pnpm', 'git'])
         writeFileSync(join(root, 'bin', name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
       writeFileSync(
-        join(root, 'apps/nanohost/src/live_inspection.rs'),
+        join(root, 'apps/nanohost/src/observe/live_inspection.rs'),
         '// exact producer stand-in\n'
       );
       writeFileSync(join(root, 'apps/nanohost/mise.toml'), readFileSync('apps/nanohost/mise.toml'));
@@ -768,10 +768,13 @@ if (process.platform === 'linux') {
       assert.throws(() => rootNodeSuite({ root }), /same-checkout.*override/);
       assert.equal(readFileSync(join(root, 'executed'), 'utf8'), execution);
       delete process.env.P29_TEST_PRODUCER_ROOT;
-      unlinkSync(join(root, 'apps/nanohost/src/live_inspection.rs'));
+      unlinkSync(join(root, 'apps/nanohost/src/observe/live_inspection.rs'));
       assert.throws(() => rootNodeSuite({ root }), /P02.*producer/);
       assert.equal(readFileSync(join(root, 'executed'), 'utf8'), execution);
-      writeFileSync(join(root, 'apps/nanohost/src/live_inspection.rs'), '// producer stand-in\n');
+      writeFileSync(
+        join(root, 'apps/nanohost/src/observe/live_inspection.rs'),
+        '// producer stand-in\n'
+      );
       writeFileSync(join(root, 'bin/rustc'), '#!/bin/sh\necho "rustc 0.0.0 (wrong)"\n', {
         mode: 0o755,
       });
