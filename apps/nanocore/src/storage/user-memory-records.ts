@@ -29,7 +29,12 @@ export function readSourceEvidence(sqlite: Database.Database, workspaceId: strin
       "SELECT resource FROM audit_events WHERE workspace_id IS ? AND action = 'knowledge.source.register'"
     )
     .all(workspaceId) as { resource: string | null }[];
-  return { captures, initialized: notebookInitialized(sqlite, workspaceId) };
+  return {
+    captures,
+    get initialized() {
+      return notebookInitialized(sqlite, workspaceId);
+    },
+  };
 }
 
 /** An admitted Source capture without completion is not permission to repeat that capture. */
@@ -82,7 +87,8 @@ export const userProductQueries = {
     scope: db.scope,
     dataRoot: db.dataRoot,
     userId: db.userId,
-    sourceEvidence: readSourceEvidence(db.sqlite, null),
+    // Resolve the lazy initialization check on the verified User connection before returning.
+    sourceEvidence: { ...readSourceEvidence(db.sqlite, null) },
   }),
   'user.memory-source-prior': (db: UserDb, requestId: string) =>
     readPriorSourceAdmission(db.sqlite, null, requestId),
