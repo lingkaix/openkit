@@ -1,11 +1,12 @@
+/// <reference lib="es2024.sharedmemory" />
 // Test-only SQLite witness: the counter survives rollback, unlike a trigger log table.
 // Only the disposable fixture installs triggers. The real writer and SQLite perform all DML.
 import type Database from 'better-sqlite3';
-import { vi } from 'vitest';
+import { expect, vi } from 'vitest';
 import type { openImageSession } from '../test-support/core-write-witness-image.fixture.js';
 
 export type Session = Awaited<ReturnType<typeof openImageSession>>;
-const attempts = vi.hoisted(() => new Int32Array(new SharedArrayBuffer(4)));
+const attempts = vi.hoisted(() => new Int32Array(new SharedArrayBuffer(8)));
 
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
@@ -24,6 +25,12 @@ vi.mock('node:worker_threads', async (load) => {
             this.function('w1_b_attempt',()=>Atomics.add(counter,0,1)+1);
             seen.add(this);
           }
+          if (Atomics.load(counter,1)===1 && this.inTransaction &&
+              /FROM\\s+\\W?idempotency_requests\\b/i.test(args[0]) &&
+              Atomics.compareExchange(counter,1,1,2)===1) {
+            Atomics.notify(counter,1);
+            if (Atomics.wait(counter,1,2,5000)==='timed-out') throw Error('Ready fixture did not resume');
+          }
           return prepare.apply(this,args);
         };
       }\n`;
@@ -36,6 +43,22 @@ vi.mock('node:worker_threads', async (load) => {
     },
   };
 });
+
+// The Core writer checks live tenure, then looks up the original receipt before
+// admitting a fresh Run. Hold that read, not the earlier connection check.
+export async function atReceiptLookup<T>(send: () => Promise<T>, changeReady: () => void) {
+  Atomics.store(attempts, 1, 1);
+  const result = send();
+  try {
+    await Atomics.waitAsync(attempts, 1, 1, 5000).value;
+    expect(Atomics.load(attempts, 1), 'Core did not reach receipt lookup').toBe(2);
+    changeReady();
+  } finally {
+    Atomics.store(attempts, 1, 0);
+    Atomics.notify(attempts, 1);
+  }
+  return result;
+}
 
 export function countWrites(db: Database.Database, events: readonly string[], skipFirst = false) {
   Atomics.store(attempts, 0, 0);
