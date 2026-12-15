@@ -133,7 +133,7 @@ import {
   assertCurrentWorkerCredentialAuthority,
 } from './agent-environment.js';
 import { publishCoreJournal } from './core-journal-owner.js';
-import { readSandboxReleaseRefusalFence } from './core-journal-records.js';
+
 import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
 import { harnessSlotRequest } from './nanohost-harness-records.js';
 import {
@@ -173,7 +173,6 @@ import {
   hasIdleCleanupExecution,
   nanoHostCreateReservationRef,
   readExecutionJournalInvocation,
-  readExecutionJournalRoot,
 } from './execution-journal.js';
 import {
   ExecutionReconciler,
@@ -3976,24 +3975,20 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const { identity, candidate, originPhysicalEpoch, sandboxBindingRef } = selection;
     // This includes the original first delivery and registered result-only waiters.
     if (this.cleanupRecoveryResults.has(identity.packageSnapshotId)) return;
-    const { attemptId } = await this.observations.requirePackageAttempt(identity.packageSnapshotId);
-    const anchor = await this.observations.snapshot('nanohost.backend-session', { attemptId });
+    const { anchor, refusal, closed } = await this.observations.snapshot(
+      'nanohost.core-idle-owner',
+      [identity.packageSnapshotId, null]
+    );
+    const { attemptId } = anchor;
     if (this.cleanupRecoveryResults.has(identity.packageSnapshotId)) return;
     const resident = await this.findDurableSandboxBinding(identity);
-    const refusal = readSandboxReleaseRefusalFence(
-      this.coreDb,
-      sandboxBindingRef,
-      identity.runtimeTargetId,
-      originPhysicalEpoch,
-      attemptId
-    );
+    if (this.cleanupRecoveryResults.has(identity.packageSnapshotId)) return;
     if (
-      !anchor ||
       !resident ||
       !isDeepStrictEqual(this.durableBackendSessionIdentity(anchor), identity) ||
       resident.sandboxBindingRef !== sandboxBindingRef ||
       resident.originPhysicalEpoch !== originPhysicalEpoch ||
-      (!refusal && requireSchedulerExecutionAttempt(this.coreDb, attemptId).phase !== 'closed')
+      (!refusal && !closed)
     )
       throw new Error('Selected idle cleanup has no exact current resident.');
     const sending = selection.action === 'delete' || selection.action === 'retire-refusal';
@@ -4010,9 +4005,20 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       undefined,
       selection.action === 'release' ? workspaceCleanupReceipts : undefined
     );
-    const root = readExecutionJournalRoot(this.coreDb, candidate.ref.execution);
+    const current = await this.observations.snapshot('nanohost.core-idle-owner', [
+      identity.packageSnapshotId,
+      candidate,
+    ]);
+    const { root, consumedOperation, sameEpoch } = current;
     const originalRefusal = refusal && isDeepStrictEqual(refusal, candidate);
     if (
+      !root ||
+      current.anchor.attemptId !== attemptId ||
+      current.anchor.sandboxBindingRef !== sandboxBindingRef ||
+      current.anchor.originPhysicalEpoch !== originPhysicalEpoch ||
+      !isDeepStrictEqual(this.durableBackendSessionIdentity(current.anchor), identity) ||
+      !isDeepStrictEqual(current.refusal, refusal) ||
+      (!refusal && !current.closed) ||
       root.revision !== candidate.revision ||
       root.definitionVersion !==
         (originalRefusal
@@ -4022,8 +4028,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new Error('Selected idle cleanup revision changed.');
     // A producer can become visible during the capture await; it keeps its original delivery.
     if (this.cleanupRecoveryResults.has(identity.packageSnapshotId)) return;
-    const sameEpoch =
-      (await this.readCurrentPhysicalEpoch(identity.runtimeTargetId)) === originPhysicalEpoch;
     if (selection.action === 'retire-refusal') {
       if (!sameEpoch || !originalRefusal)
         throw new Error('Sandbox release refusal has no original retirement authority.');
@@ -4041,29 +4045,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
       return;
     }
-    if (selection.action === 'delete' || (selection.action === 'release' && sameEpoch)) {
-      const reader = createExecutionStepJournalReader(this.coreDb, { kind: 'server' });
-      const original = await reader.readInvocation(candidate.ref);
-      const linked = await reader.readLinkedInspections(candidate.ref);
-      if (
-        original.state !== 'completed' ||
-        original.carriage.operation !==
-          (selection.action === 'delete' ? 'bridge.close' : 'sandbox.delete') ||
-        original.control.outputRefs.length !== 1 ||
-        !/^sha256:[0-9a-f]{64}$/.test(original.control.outputRefs[0]!) ||
-        !linked.some(
-          ({ inspection }) =>
-            inspection.state === 'completed' &&
-            inspection.control.kind === 'consume-receipt' &&
-            inspection.ref.execution.executionId === candidate.ref.execution.executionId &&
-            inspection.ref.stepId === `${candidate.ref.stepId}:consume` &&
-            inspection.control.operationId === original.carriage.requestId &&
-            isDeepStrictEqual(inspection.control.inputRefs, original.control.outputRefs) &&
-            isDeepStrictEqual(inspection.control.outputRefs, original.control.outputRefs)
-        )
-      )
-        throw new Error('Selected idle cleanup has no exact consumed physical proof.');
-    }
+    if (
+      (selection.action === 'delete' && consumedOperation !== 'bridge.close') ||
+      (selection.action === 'release' &&
+        sameEpoch &&
+        consumedOperation !== NANOHOST_SANDBOX_DELETE_OPERATION)
+    )
+      throw new Error('Selected idle cleanup has no exact consumed physical proof.');
     if (selection.action === 'delete') {
       await this.idleCleanupEffect(
         identity,
@@ -9453,29 +9441,20 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       ].includes(operation)
     )
       throw new Error('Core idle cleanup has no admitted physical producer.');
-    const anchor = await this.observations.snapshot('nanohost.backend-session', { attemptId });
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
     const resident = await this.findDurableSandboxBinding(identity);
-    const refusal =
-      resident &&
-      ['bridge.close', NANOHOST_SANDBOX_DELETE_OPERATION].includes(operation) &&
-      readSandboxReleaseRefusalFence(
-        this.coreDb,
-        resident.sandboxBindingRef,
-        identity.runtimeTargetId,
-        originPhysicalEpoch,
-        attemptId
-      );
+    const { anchor, refusal, closed } = await this.observations.snapshot(
+      'nanohost.core-idle-owner',
+      [identity.packageSnapshotId, null]
+    );
     if (
-      (!refusal && (attempt.phase !== 'closed' || !attempt.fenceRef)) ||
-      !anchor ||
+      (!closed &&
+        !(
+          refusal &&
+          resident?.sandboxBindingRef === anchor.sandboxBindingRef &&
+          ['bridge.close', NANOHOST_SANDBOX_DELETE_OPERATION].includes(operation)
+        )) ||
+      anchor.attemptId !== attemptId ||
       !isDeepStrictEqual(this.durableBackendSessionIdentity(anchor), identity) ||
-      anchor.workspaceId !== attempt.workspaceId ||
-      anchor.threadId !== attempt.threadId ||
-      anchor.turnId !== attempt.turnId ||
-      anchor.launchId !== attempt.launchId ||
-      anchor.packageSnapshotId !== attempt.inputRef ||
-      anchor.sandboxBindingRef !== attempt.bindingRef ||
       anchor.originPhysicalEpoch !== originPhysicalEpoch ||
       (await this.requireCurrentPhysicalEpoch(identity.runtimeTargetId)) !== originPhysicalEpoch
     )

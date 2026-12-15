@@ -34,6 +34,7 @@ import {
   requireAgentEnvironmentPackageSnapshot,
 } from '../runtime/aep-snapshot-ledger.js';
 import {
+  hasCoreIdleCleanupConsumption,
   readCoreIdleDeleteReceipt,
   readSandboxReleaseRefusalFence,
 } from '../runtime/core-journal-records.js';
@@ -1596,6 +1597,61 @@ const pairedQueries = {
       cursor,
       createNanoHostCoreReads(sqlite).listDrainingResidents(cursor, 128)
     ),
+  'nanohost.core-idle-owner': (
+    { core, sqlite }: NativeCorePair,
+    snapshotId: string,
+    candidate: Parameters<typeof selectIdleCleanup>[2] | null
+  ) => {
+    const attemptId = packageAttemptId(core, snapshotId);
+    if (!attemptId) throw new Error('Idle cleanup has no admitted package.');
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    const anchor = getWorkerBackendSession({ sqlite }, attemptId);
+    if (
+      !anchor ||
+      anchor.packageSnapshotId !== snapshotId ||
+      anchor.workspaceId !== attempt.workspaceId ||
+      anchor.threadId !== attempt.threadId ||
+      anchor.turnId !== attempt.turnId ||
+      anchor.launchId !== attempt.launchId ||
+      anchor.sandboxBindingRef !== attempt.bindingRef ||
+      attempt.inputRef !== snapshotId
+    )
+      throw new Error('Idle cleanup lost its exact attempt and resident.');
+    const refusal = readSandboxReleaseRefusalFence(
+      core,
+      anchor.sandboxBindingRef,
+      anchor.runtimeTargetId,
+      anchor.originPhysicalEpoch,
+      attemptId
+    );
+    const owner = { anchor, refusal, closed: attempt.phase === 'closed' && !!attempt.fenceRef };
+    if (!candidate) return { ...owner, root: null, consumedOperation: null, sameEpoch: false };
+    const { ref } = candidate;
+    if (ref.execution.owner.kind !== 'server')
+      throw new Error('Idle cleanup requires its Core journal.');
+    const root = readExecutionJournalRoot(core, ref.execution);
+    const original = readExecutionJournalInvocation(core, ref);
+    if (
+      root.revision !== candidate.revision ||
+      original.control.attemptId !== attemptId ||
+      original.control.target?.targetId !== anchor.runtimeTargetId ||
+      original.carriage.bindingRef !== anchor.sandboxBindingRef
+    )
+      throw new Error('Selected idle cleanup revision or owner changed.');
+    const consumedOperation =
+      original.state === 'completed' &&
+      original.control.outputRefs.length === 1 &&
+      /^sha256:[0-9a-f]{64}$/.test(original.control.outputRefs[0]!) &&
+      hasCoreIdleCleanupConsumption(core, original)
+        ? original.carriage.operation
+        : null;
+    const target = getNanoHostRuntimeTarget({ sqlite }, anchor.runtimeTargetId);
+    const sameEpoch =
+      !!target?.ready &&
+      target.predecessorFenced &&
+      target.physicalEpoch === anchor.originPhysicalEpoch;
+    return { ...owner, root, consumedOperation, sameEpoch };
+  },
   'nanohost.core-idle-selection': (
     { core, sqlite }: NativeCorePair,
     candidate: Parameters<typeof selectIdleCleanup>[2]
