@@ -114,7 +114,7 @@ export interface CreateWorkerEnvironmentPreparationInput {
       operation: ImageBinding['operation'],
       image: RuntimeImage
     ): Pick<ImageBinding, 'spec' | 'dockerfileBody'>;
-    read(objectId: string): DesiredImage | null;
+    read(objectId: string): Promise<DesiredImage | null> | DesiredImage | null;
     admit(
       input: ImageBinding & {
         actor: { kind: 'user'; id: string };
@@ -446,8 +446,8 @@ export function createWorkerEnvironmentPreparation(
     };
   }
 
-  function readBoundImage(binding: ImageBinding) {
-    const row = dependencies.imageObjects!.read(binding.objectId);
+  async function readBoundImage(binding: ImageBinding) {
+    const row = await dependencies.imageObjects!.read(binding.objectId);
 
     if (
       row &&
@@ -913,7 +913,7 @@ export function createWorkerEnvironmentPreparation(
           candidateRef(artifact),
           materializeRuntimeImage(body.declaration)
         );
-        const admitted = readBoundImage(binding);
+        const admitted = await readBoundImage(binding);
         if (admitted) await dependencies.imageObjects.result(admitted);
         throw recoveryRequired('Preparation authority unavailable.');
       }
@@ -1086,7 +1086,7 @@ export function createWorkerEnvironmentPreparation(
   ): Promise<PreparedWorkerEnvironmentImage> {
     const objects = dependencies.imageObjects!;
     const { objectId } = binding;
-    let admitted = readBoundImage(binding);
+    let admitted = await readBoundImage(binding);
     if (!admitted) {
       if (!allowAdmission) throw recoveryRequired('The original image object is missing.');
       if (input.actor.kind !== 'user' || !input.authorize())
@@ -1104,14 +1104,14 @@ export function createWorkerEnvironmentPreparation(
       }
       // A lost acknowledgement proves neither success nor rollback. Nothing
       // below runs until the exact object is visible under the receipt key.
-      admitted = readBoundImage(binding);
+      admitted = await readBoundImage(binding);
       if (!admitted) throw new ImageAdmissionPending('Image admission unconfirmed.', { cause });
     }
     let result: unknown;
     try {
       result = await objects.result(admitted);
     } catch (error) {
-      const current = readBoundImage(binding);
+      const current = await readBoundImage(binding);
       if (current?.lastStatus?.phase === 'failed' && current.settledAt) {
         throw new ImageFailed('Image object failed.', { cause: error });
       }
@@ -1119,7 +1119,7 @@ export function createWorkerEnvironmentPreparation(
     }
     const imageDigest =
       result && typeof result === 'object' && 'digest' in result ? result.digest : undefined;
-    const settled = readBoundImage(binding);
+    const settled = await readBoundImage(binding);
     if (
       !settled?.settledAt ||
       settled.targetId !== admitted.targetId ||

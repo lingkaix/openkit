@@ -433,7 +433,7 @@ function decodeStoredRow(row: typeof hostDesiredObjects.$inferSelect): StoredNan
       `Retained desired object ${row.objectId} spec_json disagrees with its immutable spec_digest.`
     );
   }
-  if (row.kind === 'sandbox') {
+  if (row.kind === 'sandbox' && parsedSpec.untrackedCensus !== true) {
     const parsedSandboxSpec = HostSandboxObjectSpecSchema.safeParse(parsedSpec);
     if (!parsedSandboxSpec.success) {
       throw new NanoHostDesiredObjectsRefusal(
@@ -2212,6 +2212,9 @@ function transitionDesiredObjectStatus(
 
   // Shared S2/S5/S7 `absent` + `never_started` guard for ALL kinds (sandbox, image, storage, transfer).
   if (status.phase === 'absent') {
+    if (meta?.untrackedCensus === true && row.want === 'absent') {
+      return { action: 'discharge' };
+    }
     if (status.proof.kind === 'exact_stop' && row.kind !== 'sandbox') {
       return {
         action: 'non-proof',
@@ -2398,7 +2401,22 @@ export function applyNanoHostDesiredObjectsMutation(
     const specJson = canonicalJsonText(input.object.spec);
     const specDigest = sha256CanonicalJson(input.object.spec);
     if (existing) {
-      // Receipt lookup is the single admission conflict decider (R6 / 00:28Z SUP-ANSWER).
+      if (existing.kind !== input.object.kind || existing.specDigest !== specDigest) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_spec_conflict',
+          `Desired object ${input.object.id} has an immutable spec and cannot be rewritten.`
+        );
+      }
+      if (
+        existing.originEpochId !== null &&
+        input.originEpochId !== undefined &&
+        existing.originEpochId !== resolvedOriginEpochId
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_spec_conflict',
+          `Desired object ${input.object.id} has an immutable origin_epoch_id and cannot be rewritten.`
+        );
+      }
       const nextMetaJson = mergeSettlementMeta(existing.settlementMetaJson, input.settlementMeta);
       const revRow = ensureRevisionRow(orm, input.targetId, observedAt);
       if (input.blob) {
@@ -2839,7 +2857,7 @@ export function applyNanoHostDesiredObjectsMutation(
     newlyContradictoryAbsentIds.size > 0 ||
     newlyTerminalAbsentIds.size > 0 ||
     tombstonesToClose.length > 0;
-  const nextRevision = revisionBumped ? currentRevision + 1 : currentRevision;
+  let nextRevision = revisionBumped ? currentRevision + 1 : currentRevision;
 
   // Execute all prepared Core journal settlements atomically inside this same transaction (S3/S8).
   const coreSettledObjectIds: string[] = [];
@@ -2869,7 +2887,47 @@ export function applyNanoHostDesiredObjectsMutation(
     const row = activeById.get(status.id);
     if (!row) {
       const historical = readNanoHostDesiredObject(sqlite, input.targetId, status.id);
-      if (!historical) untrackedObjects.push(status);
+      if (!historical) {
+        untrackedObjects.push(status);
+        // Contract T25 (record_untracked_census / 00:34Z SUP-ANSWER): persist inspectable Core
+        // evidence for every untracked physical object reported in Host census instead of dropping it.
+        const untrackedSpec = { untrackedCensus: true } as const;
+        const untrackedSpecJson = canonicalJsonText(untrackedSpec);
+        const untrackedSpecDigest = sha256CanonicalJson(untrackedSpec);
+        const untrackedMeta = {
+          untrackedCensus: true,
+          reportedEpoch: inventory.session.physicalEpoch,
+          reportedSeq: inventory.seq,
+          reportedAt: observedAt,
+        } as const;
+        const untrackedRev = nextRevision === currentRevision ? nextRevision + 1 : nextRevision;
+        nextRevision = untrackedRev;
+        anyCoreWrite = true;
+        orm
+          .insert(hostDesiredObjects)
+          .values({
+            targetId: input.targetId,
+            objectId: status.id,
+            schemaVersion: 1,
+            kind: status.kind,
+            want: 'absent',
+            specJson: untrackedSpecJson,
+            specDigest: untrackedSpecDigest,
+            desiredRevision: untrackedRev,
+            everContacted: 2,
+            originEpochId: inventory.session.physicalEpoch,
+            settlementMetaJson: canonicalJsonText(untrackedMeta),
+            createdAt: observedAt,
+            updatedAt: observedAt,
+            lastObservedEpoch: inventory.session.physicalEpoch,
+            lastObservedSeq: inventory.seq,
+            lastObservedAttempt: 'attempt' in status ? (status.attempt ?? null) : null,
+            lastStatusJson: canonicalJsonText(status),
+            settledAt: null,
+            forgottenAt: null,
+          })
+          .run();
+      }
       continue;
     }
     if (frozenIgnoredById.has(status.id)) {

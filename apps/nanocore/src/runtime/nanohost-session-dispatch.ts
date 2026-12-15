@@ -1010,7 +1010,7 @@ export function createNanoHostSessionDispatch(
           );
         }
         const durableInspection = input.coreDb
-          ? await objectExchange.readDesiredObjectAsync?.(
+          ? await objectExchange.readDesiredObject(
               physicalReadiness.runtimeTarget.targetId,
               retirementInspection.requestId
             )

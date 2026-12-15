@@ -7036,7 +7036,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           error instanceof NanoHostEffectNotEnqueuedError &&
           error.operation === 'sandbox.create' &&
           error.requestId === requestId &&
-          !this.sessionDispatch?.objectExchange.readDesiredObject(target.targetId, incarnationId)
+          !(await this.sessionDispatch?.objectExchange.readDesiredObject(
+            target.targetId,
+            incarnationId
+          ))
         ) {
           this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
           await releaseWorkerStorageAttachment(
@@ -10795,15 +10798,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           const incarnationId = nanoHostIncarnationIdFromBackendSessionId(
             identity.backendSessionId
           );
-          const existing = this.sessionDispatch.objectExchange.readDesiredObjectAsync
-            ? await this.sessionDispatch.objectExchange.readDesiredObjectAsync(
-                identity.runtimeTargetId,
-                incarnationId
-              )
-            : this.sessionDispatch.objectExchange.readDesiredObject(
-                identity.runtimeTargetId,
-                incarnationId
-              );
+          const existing = await this.sessionDispatch.objectExchange.readDesiredObject(
+            identity.runtimeTargetId,
+            incarnationId
+          );
           if (existing?.kind === 'sandbox' && existing.want !== 'forget') {
             await this.sessionDispatch.objectExchange.advanceDesiredWant(
               identity.runtimeTargetId,
