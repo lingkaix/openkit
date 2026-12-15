@@ -38,9 +38,7 @@ import type { NanoHostEnvironmentRead } from '../runtime/native-environment.js';
 import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import {
   getWorkerStorageBinding,
-  listWorkerStorageBindings,
   markWorkerStoragePurgePending,
-  selectWorkerStorageBinding,
   settleWorkerStoragePurge,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
@@ -51,7 +49,10 @@ import {
 import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { CoreDb } from '../storage/db.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+import {
+  requireNanoHostObservation,
+  requireNanoHostSnapshot,
+} from '../storage/nanohost-observation.js';
 
 /** Current user and target Workspace supplied to one in-process environment operation. */
 export interface WorkerEnvironmentOperationContext {
@@ -109,12 +110,12 @@ export interface WorkerEnvironmentOperations {
   list(
     context: WorkerEnvironmentOperationContext,
     input: ListWorkerEnvironmentsQuery
-  ): ListWorkerEnvironmentsResponse;
+  ): Promise<ListWorkerEnvironmentsResponse>;
   /** Rechecks one explicit environment selection without reserving or attaching it. */
   select(
     context: WorkerEnvironmentOperationContext,
     input: SelectWorkerEnvironmentRequest
-  ): SelectWorkerEnvironmentResponse;
+  ): Promise<SelectWorkerEnvironmentResponse>;
   /** Returns current Core and host facts for one exact authorized environment. */
   status(
     context: WorkerEnvironmentOperationContext,
@@ -320,17 +321,18 @@ export function createWorkerEnvironmentOperations(
       requireAuthorizedBinding({ sqlite }, workspaceId, storageRef, authorizeContributor)
     );
   return {
-    list(context, input) {
+    async list(context, input) {
+      requireOperationAuthority(dependencies.coreDb, context, false);
+      const candidates = await requireNanoHostSnapshot(
+        dependencies.coreDb,
+        'nanohost.environment-list',
+        [context.workspaceId, context.actor.userId],
+        dependencies.readNanoHost
+      );
       requireOperationAuthority(dependencies.coreDb, context, false);
       const authorizeContributor = contributorAuthorizer(dependencies.store, context);
-      const items = observe((sqlite) =>
-        listWorkerStorageBindings(
-          { sqlite },
-          {
-            authorizeContributor,
-            workspaceId: context.workspaceId,
-          }
-        )
+      const items = candidates.filter((binding) =>
+        binding.contributors.every(authorizeContributor)
       );
       const start = input.after
         ? items.findIndex((binding) => binding.storageRef === input.after) + 1
@@ -346,46 +348,44 @@ export function createWorkerEnvironmentOperations(
       });
     },
 
-    select(context, input) {
+    async select(context, input) {
       requireOperationAuthority(dependencies.coreDb, context, false);
       requireThread(dependencies.store, context.workspaceId, input.threadId, context.actor.userId);
-      const authorizeContributor = contributorAuthorizer(dependencies.store, context);
-      const selected = observe((sqlite) => {
-        const owner = { sqlite };
-        const binding = requireAuthorizedBinding(
-          owner,
-          context.workspaceId,
-          input.storageRef,
-          authorizeContributor
-        );
-        if (binding.layoutDigest !== input.layoutDigest) {
-          throw new WorkerEnvironmentOperationError(
-            'invalid_request',
-            'Worker environment layout does not match the requested layout.'
-          );
-        }
-        try {
-          return selectWorkerStorageBinding(owner, {
+      const selected = await requireNanoHostSnapshot(
+        dependencies.coreDb,
+        'nanohost.environment-selection',
+        [
+          {
             adjudicatedThreadIds: input.adjudicatedThreadIds,
-            authorizeContributor,
             expectedRevision: input.expectedRevision,
             goalId: input.goalId,
-            layout: binding.layout,
             purpose: input.purpose,
             responsibleUserId: context.actor.userId,
             storageRef: input.storageRef,
             taskId: input.taskId,
             threadId: input.threadId,
             workspaceId: context.workspaceId,
-          });
-        } catch (error) {
-          if (error instanceof WorkerStorageBindingError) return error;
-          throw error;
-        }
+          },
+        ],
+        dependencies.readNanoHost
+      );
+      requireOperationAuthority(dependencies.coreDb, context, false);
+      requireThread(dependencies.store, context.workspaceId, input.threadId, context.actor.userId);
+      if (
+        !selected ||
+        !selected.binding.contributors.every(contributorAuthorizer(dependencies.store, context))
+      )
+        throw new WorkerEnvironmentOperationError('not_found', 'Worker environment was not found.');
+      if (selected.binding.layoutDigest !== input.layoutDigest)
+        throw new WorkerEnvironmentOperationError(
+          'invalid_request',
+          'Worker environment layout does not match the requested layout.'
+        );
+      if (selected.refusal)
+        throw new WorkerStorageBindingError(selected.refusal.code, selected.refusal.message);
+      return SelectWorkerEnvironmentResponseSchema.parse({
+        selected: projectBinding(selected.binding),
       });
-      // Only an acknowledged read can carry the selection owner's original refusal.
-      if (selected instanceof WorkerStorageBindingError) throw selected;
-      return SelectWorkerEnvironmentResponseSchema.parse({ selected: projectBinding(selected) });
     },
 
     async status(context, input) {

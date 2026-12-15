@@ -2547,7 +2547,8 @@ export function createCoreWriteEntry<
         if (
           command.operation === 'execution-attempt' &&
           command.input.kind === 'close-without-effects' &&
-          (command.input.cause === 'restart-before-effects' ||
+          (command.input.cause === 'backend-busy' ||
+            command.input.cause === 'restart-before-effects' ||
             command.input.cause === 'observation_limit_reached')
         )
           keys.add(native);

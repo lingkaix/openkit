@@ -33,7 +33,7 @@ export function createTaskConversationOperationImplementations(
   return {
     'conversation.targets': async (input, context) => {
       try {
-        return await dependencies.conversationService!.targets(
+        const catalog = await dependencies.conversationService!.targets(
           store,
           input,
           publicOperationActor(context),
@@ -56,6 +56,8 @@ export function createTaskConversationOperationImplementations(
             );
           }
         );
+        await context.recheckAdmission?.();
+        return catalog;
       } catch (error) {
         if (
           error instanceof HumanAttentionReadError ||

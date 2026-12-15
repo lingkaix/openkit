@@ -36,7 +36,7 @@ import {
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import { readResidentWorker } from '../runtime/nanohost-attempt-records.js';
+import { hasNoWorkerPlacement, readResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import {
   hasNanoHostAttemptPreEffectProof,
   hasNanoHostUnusedFailedStartAnchorProof,
@@ -64,7 +64,10 @@ import { matchesAcceptedWorkerControlSequence } from '../runtime/worker-control-
 import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-settlements-records.js';
 import {
   getWorkerStorageBinding,
+  listWorkerStorageBindings,
+  selectWorkerStorageBinding,
   WorkerStorageBindingError,
+  type WorkerStorageSelectionInput,
 } from '../runtime/worker-storage-binding-records.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
@@ -380,6 +383,39 @@ const ownerQueries = {
       : undefined;
     return { binding, placement };
   },
+  // Thread visibility stays with the calling store. Restrict the candidate set before transfer.
+  'nanohost.environment-list': (sqlite: Database.Database, workspaceId: string, userId: string) =>
+    listWorkerStorageBindings(
+      { sqlite },
+      {
+        workspaceId,
+        authorizeContributor: (c) =>
+          c.workspaceId === workspaceId && c.responsibleUserId === userId,
+      }
+    ),
+  'nanohost.environment-selection': (
+    sqlite: Database.Database,
+    input: Omit<WorkerStorageSelectionInput, 'layout' | 'authorizeContributor'>
+  ) => {
+    const owner = { sqlite };
+    const binding = getWorkerStorageBinding(owner, { storageRef: input.storageRef });
+    if (!binding || binding.workspaceId !== input.workspaceId || binding.state === 'purged')
+      return null;
+    const sameAudience = (c: (typeof binding.contributors)[number]) =>
+      c.workspaceId === input.workspaceId && c.responsibleUserId === input.responsibleUserId;
+    if (!binding.contributors.every(sameAudience)) return null;
+    try {
+      const selected = selectWorkerStorageBinding(owner, {
+        ...input,
+        layout: binding.layout,
+        authorizeContributor: sameAudience,
+      });
+      return { binding: selected, refusal: null };
+    } catch (error) {
+      if (!(error instanceof WorkerStorageBindingError)) throw error;
+      return { binding, refusal: { code: error.code, message: error.message } };
+    }
+  },
   'nanohost.attachment-evidence': (sqlite: Database.Database, storageRef: string) => {
     try {
       return {
@@ -636,6 +672,12 @@ const pairedQueries = {
       native: readNanoHostRecoveryLease(sqlite, original.lease).attempt,
     };
   },
+  'nanohost.core-no-placement': (
+    { core, sqlite }: NativeCorePair,
+    original: ReturnType<typeof requireSchedulerExecutionAttempt>
+  ) =>
+    isDeepStrictEqual(requireSchedulerExecutionAttempt(core, original.attemptId), original) &&
+    hasNoWorkerPlacement(sqlite, original.attemptId),
   'nanohost.core-pre-effect': ({ core, sqlite }: NativeCorePair, attemptId: string) =>
     hasNanoHostAttemptPreEffectProof(core, attemptId, { sqlite }),
   'nanohost.core-task-execution': (
