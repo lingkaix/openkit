@@ -79,6 +79,56 @@ async function openTestStorage() {
   return { coreDb, deploymentId, storage: nativeStorage.value };
 }
 
+/** Registers the live Ready connection the real session admission publishes before a transfer upsert. */
+function admitReadyConnection(
+  storage: Awaited<ReturnType<typeof openTestStorage>>['storage'],
+  readiness: {
+    readonly connectionId: string;
+    readonly targetId: string;
+    readonly identityId: string;
+    readonly deploymentId: string;
+    readonly connectionGeneration: number;
+    readonly physicalEpoch: string;
+    readonly receiptStoreId: string;
+  }
+) {
+  const barrier = storage.publicationBarrier;
+  if (!barrier) throw new Error('Ready Host admission has no publication barrier.');
+  barrier.registerActiveConnection({
+    connectionId: readiness.connectionId,
+    targetId: readiness.targetId,
+    identityId: readiness.identityId,
+    deploymentId: readiness.deploymentId,
+    connectionGeneration: readiness.connectionGeneration,
+    physicalEpoch: readiness.physicalEpoch,
+    receiptStoreId: readiness.receiptStoreId,
+  });
+}
+
+/** Records the Epoch sent bound a Ready session publishes before a Host claims an applied revision. */
+async function publishEpochSentBound(
+  exchange: ReturnType<typeof createNanoHostObjectExchange>,
+  physicalConnection: object
+) {
+  await exchange.exchange(
+    physicalConnection,
+    new TextEncoder().encode(
+      JSON.stringify({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: 1,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 1,
+        appliedRevision: 0,
+        health: { status: 'healthy', ownerReviewLagMs: 5 },
+        objects: [],
+      })
+    )
+  );
+}
+
 function imageSettlement(
   coreDb: ReturnType<typeof createTestCoreDb>,
   storage: Awaited<ReturnType<typeof openTestStorage>>['storage']
@@ -1085,6 +1135,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: storage,
       };
+      admitReadyConnection(storage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: (conn) => {
           if (conn !== physicalConnection) throw new Error('wrong connection');
@@ -1175,6 +1226,7 @@ describe('nanohost desired objects store and exchange', () => {
       expect(fetchedProvider).toEqual(providerBinding);
 
       // Host settles transfer.import -> Core returns result, advances want=forget, and wipes secret buffer.
+      await publishEpochSentBound(exchange, physicalConnection);
       const sync1 = await exchange.exchange(
         physicalConnection,
         new TextEncoder().encode(
@@ -1185,7 +1237,7 @@ describe('nanohost desired objects store and exchange', () => {
               connectionGeneration: 1,
               receiptStoreId: TEST_STORE,
             },
-            seq: 1,
+            seq: 2,
             appliedRevision: 1,
             health: { status: 'healthy', ownerReviewLagMs: 5 },
             objects: [
@@ -1238,6 +1290,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: storage,
       };
+      admitReadyConnection(storage, readiness);
       const head = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
       const previousHead = { tree: '3'.repeat(40), manifest: '4'.repeat(40) };
       const acceptedBase = { tree: '5'.repeat(40), manifest: '6'.repeat(40) };
@@ -1371,6 +1424,7 @@ describe('nanohost desired objects store and exchange', () => {
       );
 
       // Host reports both Succeeded on Sync -> Core merges durable stagingPath and advances want=forget.
+      await publishEpochSentBound(exchange, physicalConnection);
       const sync1 = await exchange.exchange(
         physicalConnection,
         new TextEncoder().encode(
@@ -1381,7 +1435,7 @@ describe('nanohost desired objects store and exchange', () => {
               connectionGeneration: 1,
               receiptStoreId: TEST_STORE,
             },
-            seq: 1,
+            seq: 2,
             appliedRevision: 2,
             health: { status: 'healthy', ownerReviewLagMs: 5 },
             objects: [
