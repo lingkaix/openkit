@@ -951,6 +951,10 @@ async fn r2_05_stop_waits_for_carrier_and_view_in_held_vault() {
 // B4: Forget must retire exactly the settlement observed at Absent. Change the
 // on-disk record only after the Host has accepted that settlement.
 async fn check_t18_reread(key: ReceiptKey, change: impl FnOnce(&mut Value)) {
+    check_t18_staging(key, false, change).await;
+}
+
+async fn check_t18_staging(key: ReceiptKey, fail_stat: bool, change: impl FnOnce(&mut Value)) {
     use crate::boundary_tests::host_u3_cases_b_tests::seed_stop;
     use crate::exec_core::ReadbackEvidence;
 
@@ -990,10 +994,18 @@ async fn check_t18_reread(key: ReceiptKey, change: impl FnOnce(&mut Value)) {
     if changed {
         std::fs::write(&path, &bytes).unwrap();
     }
+    let fault = fail_stat.then(|| {
+        let staging = path.with_file_name(format!(".{q}.tmp"));
+        crate::exec_core::test_points::arm_fail_staging_stat_once(&staging)
+    });
     send(&mut s, 3, vec![sandbox(ID, Forget)]).await;
     s.shared_receipts.check_identity().unwrap();
+    if let Some((_guard, handle)) = fault {
+        assert_eq!(handle.hits(), 1);
+    }
     let state = s.shared_receipts.lookup_receipt(q).0;
     let read = s.shared_receipts.snapshot().readback(&key);
+    assert_eq!(before.lookup(q).0, state);
     if changed {
         assert_eq!(
             (path.is_file(), state, read.is_err()),
@@ -1042,11 +1054,33 @@ async fn r2_01_t18_changed_stop_scope_preserves_digest_and_file() {
     .await;
 }
 
+fn make_pending(record: &mut Value) {
+    assert!(record["outcome"].is_object());
+    record["outcome"] = Value::Null;
+}
+
 #[tokio::test]
 async fn r2_01_t18_pending_stop_cannot_report_settled() {
-    check_t18_reread(t18_stop_key(), |record| {
-        assert!(record["outcome"].is_object());
-        record["outcome"] = Value::Null;
-    })
-    .await;
+    check_t18_reread(t18_stop_key(), make_pending).await;
+}
+
+#[tokio::test]
+async fn r2_01_t18_pending_create_cannot_report_settled() {
+    check_t18_reread(original(), make_pending).await;
+}
+
+#[tokio::test]
+async fn r2_01_t18_staging_stat_error_cannot_report_settled_create() {
+    if run_in_child() {
+        return;
+    }
+    check_t18_staging(original(), true, make_pending).await;
+}
+
+#[tokio::test]
+async fn r2_01_t18_staging_stat_error_cannot_report_settled_stop() {
+    if run_in_child() {
+        return;
+    }
+    check_t18_staging(t18_stop_key(), true, make_pending).await;
 }

@@ -894,3 +894,126 @@ async fn r2_02_recovery_identity_stop_never_ignores_a_third_read_error() {
     }
     check_recovery_identity(stop(), 3).await;
 }
+
+#[derive(Clone, Copy, Debug)]
+enum RecoveryReread {
+    Unchanged,
+    Settled,
+    OtherOwner,
+}
+
+// The first read finds an admitted key. Only a matching pending receipt on
+// the writer's final read can give the caller permission to run recovery.
+async fn check_recovery_reread(key: ReceiptKey, change: RecoveryReread) {
+    use crate::boundary_tests::host_u3_cases_a_tests::OTHER;
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    let dir = root("recovery-reread");
+    let store = writer(&dir);
+    let (ctx, _cancel, _clock) = context();
+    admit_without_settlement(&ctx, &store, key.clone()).await;
+    store.check_identity().unwrap();
+    let request = match &key {
+        ReceiptKey::Create { request_id, .. } => request_id,
+        ReceiptKey::Stop { delete_request_id, .. } => delete_request_id,
+    };
+    let reader = store.snapshot();
+    assert_eq!(reader.lookup(request).0, "admitted");
+    assert_eq!(reader.readback(&key).unwrap(), ReadbackEvidence::PendingAdmitted);
+    let path = dir.0.join("receipts").join(format!("{request}.json"));
+    let entered = AtomicBool::new(false);
+    let (_guard, pause) = points::arm_pause_before_second_record_read(&path);
+    let recover = GuardedMutation::recover_pending_async::<(), _, _>(&ctx, &store, key.clone(), |_| async {
+        entered.store(true, SeqCst);
+        IssueResult::Uncertain {
+            what: "pending".into(),
+            inspection: "check receipt".into(),
+        }
+    });
+    let change_on_disk = async {
+        timeout(LIMIT, pause.wait_arrived()).await.expect("second receipt read");
+        assert_eq!(pause.hits(), 2);
+        let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(record["outcome"].is_null());
+        assert_eq!(record["incarnationId"], ID);
+        match change {
+            RecoveryReread::Unchanged => {}
+            RecoveryReread::Settled => {
+                record["outcome"] = json!({
+                    "kind": "created",
+                    "outcomeDigest": format!("sha256:{}", "c".repeat(64)),
+                });
+                if matches!(key, ReceiptKey::Stop { .. }) {
+                    record["storageRef"] = json!("storage-one");
+                    record["extensions"]["scopeDigest"] = json!(format!("sha256:{}", "b".repeat(64)));
+                }
+            }
+            RecoveryReread::OtherOwner => {
+                record["incarnationId"] = json!(OTHER);
+                if matches!(key, ReceiptKey::Stop { .. }) {
+                    record["attemptId"] = json!(OTHER);
+                }
+            }
+        }
+        if !matches!(change, RecoveryReread::Unchanged) {
+            std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        }
+        pause.release();
+    };
+    let (result, ()) = tokio::join!(recover, change_on_disk);
+    let state = reader.lookup(request).0;
+    let read = reader.readback(&key);
+    assert_eq!(
+        entered.load(SeqCst),
+        matches!(change, RecoveryReread::Unchanged),
+        "callback for {change:?} on {key:?}, lookup {state}, readback {read:?}"
+    );
+    if matches!(change, RecoveryReread::Unchanged) {
+        assert_eq!(state, "admitted");
+        assert_eq!(read.unwrap(), ReadbackEvidence::PendingAdmitted);
+        assert!(matches!(result.kind(), DispositionKind::PendingRecovery { .. }));
+    }
+}
+
+#[tokio::test]
+async fn r2_02_recovery_reread_unchanged_pending_allows_recovery() {
+    if run_in_child() {
+        return;
+    }
+    for key in [create(), stop()] {
+        check_recovery_reread(key, RecoveryReread::Unchanged).await;
+    }
+}
+
+#[tokio::test]
+async fn r2_02_recovery_reread_settled_blocks_create() {
+    if run_in_child() {
+        return;
+    }
+    check_recovery_reread(create(), RecoveryReread::Settled).await;
+}
+
+#[tokio::test]
+async fn r2_02_recovery_reread_settled_blocks_stop() {
+    if run_in_child() {
+        return;
+    }
+    check_recovery_reread(stop(), RecoveryReread::Settled).await;
+}
+
+#[tokio::test]
+async fn r2_02_recovery_reread_other_owner_blocks_create() {
+    if run_in_child() {
+        return;
+    }
+    check_recovery_reread(create(), RecoveryReread::OtherOwner).await;
+}
+
+#[tokio::test]
+async fn r2_02_recovery_reread_other_owner_blocks_stop() {
+    if run_in_child() {
+        return;
+    }
+    check_recovery_reread(stop(), RecoveryReread::OtherOwner).await;
+}
