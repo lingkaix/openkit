@@ -2150,7 +2150,8 @@ pub(crate) fn start(
     assert_eq!(session.control.kernel_exec_id_for(&grant.key), Some(attempt));
     let observed = DispatchedAttempt::from(&grant);
     let spawn = ControlAction::SpawnAttempt { grant, loans };
-    assert!(session.apply_control_actions(vec![spawn], authority, sender).is_ok());
+    let sender = sender.cloned().map(crate::epoch_runtime::SessionSender::for_test);
+    assert!(session.apply_control_actions(vec![spawn], authority, sender.as_ref()).is_ok());
     observed
 }
 

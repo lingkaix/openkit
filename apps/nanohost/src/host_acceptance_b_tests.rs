@@ -282,6 +282,7 @@ async fn import_case(case: ImportCase) -> (Vec<String>, ExecutorOutcome, usize, 
     let (client, server) = tokio::io::duplex(8192);
     let (sender, connection) = h2::client::handshake(client).await.unwrap();
     let driver = tokio::spawn(connection);
+    let sender = crate::epoch_runtime::SessionSender::for_test(sender);
     let (grant, loans) = admit(&mut session, object.clone());
     session.apply_control_actions(vec![ControlAction::SpawnAttempt { grant, loans }],
         Some("http://core:80"), Some(&sender)).unwrap();

@@ -834,7 +834,10 @@ mod transfer_gate {
                         docker_socket: env.docker_socket.clone(),
                     }),
                     fetcher: Some(Arc::new(HeldImport {
-                        fetcher: H2TransferImportFetcher { authority: "http://core:80".into(), sender },
+                        fetcher: H2TransferImportFetcher {
+                            authority: "http://core:80".into(),
+                            sender: crate::epoch_runtime::SessionSender::for_test(sender),
+                        },
                         release: release.clone(), staged: staged.clone(),
                     })),
                     provider_publisher: Some(Arc::new(runtime.owner_bridge.clone())),

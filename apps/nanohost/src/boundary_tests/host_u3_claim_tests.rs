@@ -251,7 +251,8 @@ async fn effect(case: Effect, withdraw: bool) {
         let event = frame(&mut s, revision, desired.clone()).await;
         s.drain_receipt_index_updates();
         let actions = s.control.step(event, s.clock.now());
-        s.apply_control_actions(actions, Some("http://nanocore.test"), Some(sender))
+        let sender = crate::epoch_runtime::SessionSender::for_test(sender.clone());
+        s.apply_control_actions(actions, Some("http://nanocore.test"), Some(&sender))
             .unwrap();
     } else {
         send(&mut s, revision, desired.clone()).await;
