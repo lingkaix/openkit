@@ -558,3 +558,74 @@ async fn r2_04_review_member_end_before_cleanup() {
     assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
     assert!(ended, "still live at 180 ms, ended only after member cleanup");
 }
+
+// Same accepted ACK in both orders. Only the driver's receive moves across
+// the monitored child exit; the peer stays connected throughout the handoff.
+async fn member_end_at_handshake(before_receive: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    if run_in_child() {
+        return;
+    }
+    let tag = if before_receive { "member-before-rx" } else { "member-after-rx" };
+    let dir = root(tag);
+    let receipts = receipt_root(&dir.0);
+    let (mut coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let child = monitored_child(&mut coordinator, &dir.0);
+    let peer = CorePeer::start(|s, _| exchange(s, 1, &[])).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let (guard, receive) = if before_receive {
+        points::arm_handshake_before_recv()
+    } else {
+        points::arm_handshake_after_recv()
+    };
+    let (monitor_guard, cleanup) = points::arm_member_monitor_after_fail();
+    let observer = tokio::spawn(async move {
+        let _guards = (guard, monitor_guard);
+        timeout(LIMIT, receive.wait_arrived()).await.expect("handshake receive");
+        until(|| points::handshake_results_sent_ok() == 1).await;
+        let flag = points::first_session_liveness_closed_flag().unwrap();
+        assert!(!flag.load(SeqCst));
+        assert_eq!(points::member_failure_coordinator_wait_entries(), 0);
+        drop(child);
+        timeout(LIMIT, cleanup.wait_arrived()).await.expect("monitor saw child exit");
+        receive.release();
+        until(|| points::member_failure_coordinator_wait_entries() > 0).await;
+        let at_wait = flag.load(SeqCst);
+        sleep(Duration::from_millis(180)).await;
+        let during = flag.load(SeqCst);
+        cleanup.release();
+        (at_wait, during, flag)
+    });
+    let result = timeout(LIMIT, host.future.as_mut().unwrap().as_mut())
+        .await
+        .expect("terminal result");
+    let (at_wait, during, flag) = observer.await.unwrap();
+    assert!(result.is_err());
+    let identity: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(receipts.join(".store-identity.json")).unwrap(),
+    )
+    .unwrap();
+    let generation = identity["lastReadinessGeneration"].as_u64();
+    let published = points::observed_session_connected_generations();
+    let after = flag.load(SeqCst);
+    println!(
+        "U3 case={tag} ended_at_wait={at_wait} ended_180ms={during} ended_after={after} \
+         lastReadinessGeneration={generation:?} Connected={published:?}"
+    );
+    assert_eq!(
+        (at_wait, during, after, generation, published),
+        (true, true, true, Some(1), Vec::<u64>::new()),
+        "{tag}: end must precede cleanup and the accepted ACK must persist without Connected"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_04_review_member_end_before_handshake_receive() {
+    member_end_at_handshake(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_04_review_member_end_after_handshake_receive() {
+    member_end_at_handshake(false).await;
+}
