@@ -21,7 +21,7 @@ impl SessionSender {
     pub(crate) fn for_test(sender: h2::client::SendRequest<Bytes>) -> Self {
         Self::new(
             sender,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
             crate::exec_core::EpochCancelToken::new(),
         )
     }

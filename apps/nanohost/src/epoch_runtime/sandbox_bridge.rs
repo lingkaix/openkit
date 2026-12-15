@@ -1144,7 +1144,7 @@ mod tests {
                 projection.bind_transport(
                     1,
                     "http://core.test",
-                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                     crate::exec_core::EpochCancelToken::new(),
                     move |request, end_of_stream| {
                         let outer_sender = outer_sender.clone();

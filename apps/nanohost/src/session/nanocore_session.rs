@@ -1439,27 +1439,24 @@ pub struct SessionLiveness {
 
 struct SessionLivenessInner {
     attempt_id: u64,
-    state: AtomicU64,
-    closed: Arc<AtomicBool>,
-    observation_active: Option<Arc<AtomicBool>>,
+    /// Single monotonic state word (R2-4 CR2 Rules 1, 4, 7):
+    /// `LIVENESS_OPEN = 0`, `Published(g) = g`, `LIVENESS_ENDED = u64::MAX`.
+    /// Shared directly with `SessionSender`, `OuterRouteProjection`, and `ConnectionObservation`
+    /// so ONE atomic store `state.store(LIVENESS_ENDED, SeqCst)` makes ended, its exact first
+    /// failure class, sender/route refusal, and inspection inactivity visible together.
+    state: Arc<AtomicU64>,
     epoch_cancel: EpochCancelToken,
     first_failure: OnceLock<OuterSessionFailure>,
     failure_tx: tokio::sync::watch::Sender<Option<OuterSessionFailure>>,
 }
 
 impl SessionLiveness {
-    fn new_for_attempt(
-        attempt_id: u64,
-        epoch_cancel: EpochCancelToken,
-        observation_active: Option<Arc<AtomicBool>>,
-    ) -> Self {
+    fn new_for_attempt(attempt_id: u64, epoch_cancel: EpochCancelToken) -> Self {
         let (failure_tx, _) = tokio::sync::watch::channel(None);
         let liveness = Self {
             inner: Arc::new(SessionLivenessInner {
                 attempt_id,
-                state: AtomicU64::new(LIVENESS_OPEN),
-                closed: Arc::new(AtomicBool::new(false)),
-                observation_active,
+                state: Arc::new(AtomicU64::new(LIVENESS_OPEN)),
                 epoch_cancel: epoch_cancel.clone(),
                 first_failure: OnceLock::new(),
                 failure_tx,
@@ -1468,9 +1465,9 @@ impl SessionLiveness {
         #[cfg(test)]
         {
             let cr2_key = cr2::cr2_next_attempt();
-            cr2::cr2_attach(cr2_key, liveness.closed_flag());
+            cr2::cr2_attach(cr2_key, liveness.state_word());
             crate::exec_core::test_points::record_session_liveness_closed_flag(
-                liveness.closed_flag(),
+                liveness.state_word(),
             );
         }
         // Register-then-check at the Epoch close owner (R2-4 CR2 Rule 1): any monitored child
@@ -1486,12 +1483,12 @@ impl SessionLiveness {
         liveness
     }
 
-    fn new_standalone(observation_active: Option<Arc<AtomicBool>>) -> Self {
+    fn new_standalone() -> Self {
         let attempt_id = NEXT_SESSION_ATTEMPT_ID.fetch_add(1, Ordering::Relaxed);
         let epoch_cancel = MEMBER_FAILURE_WATCH
             .try_with(MemberFailureSignal::epoch_cancel_token)
             .unwrap_or_else(|_| EpochCancelToken::new());
-        Self::new_for_attempt(attempt_id, epoch_cancel, observation_active)
+        Self::new_for_attempt(attempt_id, epoch_cancel)
     }
 
     fn attempt_id(&self) -> u64 {
@@ -1512,8 +1509,10 @@ impl SessionLiveness {
             || self.sync_epoch_cancel_if_invalidated()
     }
 
-    pub fn closed_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.inner.closed)
+    /// Returns the single monotonic `AtomicU64` state word (`LIVENESS_ENDED` = ended) shared
+    /// with `SessionSender`, `OuterRouteProjection`, and `ConnectionObservation` (R2-4 CR2 R7).
+    pub fn state_word(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.inner.state)
     }
 
     fn epoch_cancel(&self) -> EpochCancelToken {
@@ -1522,36 +1521,12 @@ impl SessionLiveness {
 
     /// Monotonically trips the level-triggered latch lock-free (R2-4 CR2 Rules 1, 4, 7):
     /// publishes the FIRST end failure class into `first_failure` BEFORE `state` transitions to
-    /// `LIVENESS_ENDED` (single atomic linearization point shared with `try_publish`), so no
-    /// reader can ever observe ended state without its exact first class; then wakes `failure_tx`.
+    /// `LIVENESS_ENDED` in ONE atomic write, so ended, its exact first class, sender/route
+    /// refusal, and inspection inactivity become visible simultaneously with zero trailing end
+    /// flag stores; then wakes `failure_tx`.
     pub fn trip(&self, failure: OuterSessionFailure) {
         let is_first = self.inner.first_failure.set(failure).is_ok();
         self.inner.state.store(LIVENESS_ENDED, Ordering::SeqCst);
-        #[cfg(test)]
-        if is_first {
-            cr2::hit_session_end_step(0, || {
-                assert!(self.is_closed());
-                assert!(self.closed_failure(1).is_some());
-            });
-        }
-        self.inner.closed.store(true, Ordering::SeqCst);
-        #[cfg(test)]
-        if is_first {
-            cr2::hit_session_end_step(1, || {
-                assert!(self.is_closed());
-                assert!(self.closed_failure(1).is_some());
-            });
-        }
-        if let Some(active) = &self.inner.observation_active {
-            active.store(false, Ordering::Release);
-        }
-        #[cfg(test)]
-        if is_first {
-            cr2::hit_session_end_step(2, || {
-                assert!(self.is_closed());
-                assert!(self.closed_failure(1).is_some());
-            });
-        }
         if is_first {
             let winning = self
                 .inner
@@ -1567,7 +1542,13 @@ impl SessionLiveness {
                     reason,
                     winning.disposition() == OuterSessionDisposition::Terminal,
                 );
-                cr2::cr2_end(cr2::cr2_id(&self.inner.closed));
+                cr2::cr2_end(cr2::cr2_id(&self.inner.state));
+                for step in 0..=2u8 {
+                    cr2::hit_session_end_step(step, || {
+                        assert!(self.is_closed());
+                        assert!(self.closed_failure(1).is_some());
+                    });
+                }
                 cr2::hit_session_end_publish(false, reason);
             }
             self.inner.failure_tx.send_replace(Some(winning));
@@ -1593,7 +1574,7 @@ impl SessionLiveness {
     /// end before or concurrent with subscription is never lost (R2-4 P1).
     pub async fn wait_closed(&self, generation: u64) -> OuterSessionFailure {
         #[cfg(test)]
-        let cr2_key = cr2::cr2_id(&self.inner.closed);
+        let cr2_key = cr2::cr2_id(&self.inner.state);
         #[cfg(test)]
         cr2::cr2_hit(cr2_key, 1, false).await;
         let mut rx = self.inner.failure_tx.subscribe();
@@ -1961,7 +1942,6 @@ impl SessionAttemptOuterHandle {
 /// `EstablishedOuterSession::establish` (zero `task_local!` ACK hooks; R2-4 CR2 Rules 1 & 5).
 pub struct EstablishAttemptContext {
     liveness: SessionLiveness,
-    observation_active: Arc<AtomicBool>,
     admitted: Arc<AtomicBool>,
     h2_driver_abort: Arc<OnceLock<tokio::task::AbortHandle>>,
     readiness_recorder: Option<readiness_ack::ReadinessAckRecorder>,
@@ -1972,7 +1952,6 @@ pub struct EstablishAttemptContext {
 /// and, before admission, aborts handshake and H2 driver handles.
 pub struct SessionAttempt {
     liveness: SessionLiveness,
-    observation_active: Arc<AtomicBool>,
     admitted: Arc<AtomicBool>,
     handshake_abort: Arc<OnceLock<tokio::task::AbortHandle>>,
     h2_driver_abort: Arc<OnceLock<tokio::task::AbortHandle>>,
@@ -1988,11 +1967,9 @@ impl SessionAttempt {
         register_readiness_write: impl FnOnce(readiness_ack::ReadinessWriteSlot) + Send + 'static,
     ) -> Self {
         let attempt_id = NEXT_SESSION_ATTEMPT_ID.fetch_add(1, Ordering::Relaxed);
-        let observation_active = Arc::new(AtomicBool::new(true));
         let liveness = SessionLiveness::new_for_attempt(
             attempt_id,
             member_failure.epoch_cancel_token(),
-            Some(Arc::clone(&observation_active)),
         );
         let readiness_recorder = readiness_ack::ReadinessAckRecorder::new(
             shared_receipts.clone(),
@@ -2001,7 +1978,6 @@ impl SessionAttempt {
         );
         Self {
             liveness,
-            observation_active,
             admitted: Arc::new(AtomicBool::new(false)),
             handshake_abort: Arc::new(OnceLock::new()),
             h2_driver_abort: Arc::new(OnceLock::new()),
@@ -2033,7 +2009,6 @@ impl SessionAttempt {
     {
         let attempt_ctx = EstablishAttemptContext {
             liveness: self.liveness.clone(),
-            observation_active: Arc::clone(&self.observation_active),
             admitted: Arc::clone(&self.admitted),
             h2_driver_abort: Arc::clone(&self.h2_driver_abort),
             readiness_recorder: self.readiness_recorder.take(),
@@ -2140,7 +2115,7 @@ impl Drop for EstablishedOuterSession {
 #[derive(Clone)]
 pub struct SessionSender {
     sender: h2::client::SendRequest<Bytes>,
-    closed: Arc<AtomicBool>,
+    liveness_state: Arc<AtomicU64>,
     epoch_cancel: EpochCancelToken,
 }
 
@@ -2148,20 +2123,21 @@ impl SessionSender {
     /// Private constructor — callable ONLY inside `session::nanocore_session::admit_connected_session`.
     fn new(
         sender: h2::client::SendRequest<Bytes>,
-        closed: Arc<AtomicBool>,
+        liveness_state: Arc<AtomicU64>,
         epoch_cancel: EpochCancelToken,
     ) -> Self {
         Self {
             sender,
-            closed,
+            liveness_state,
             epoch_cancel,
         }
     }
 
-    /// Returns `true` once the owning session generation's liveness latch has tripped OR the
-    /// owning Epoch's member-failure token has invalidated.
+    /// Returns `true` once the owning session generation's single atomic state word is `LIVENESS_ENDED`
+    /// OR the owning Epoch's member-failure token has invalidated (R2-4 CR2 Rule 7).
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || self.epoch_cancel.is_invalidated()
+        self.liveness_state.load(Ordering::SeqCst) == LIVENESS_ENDED
+            || self.epoch_cancel.is_invalidated()
     }
 
     /// Admits one outer H2 request ONLY while the owning session generation is live (R2-4 C2).
@@ -2190,7 +2166,7 @@ impl SessionSender {
     }
 
     /// Binds `route_projection` ONLY while this session sender's monotonic liveness latch is open
-    /// (R2-4 P3 / C2). Raw `h2::client::SendRequest` never leaves `session::nanocore_session`.
+    /// (R2-4 P3 / C2 / CR2 Rule 7). Raw `h2::client::SendRequest` never leaves `session::nanocore_session`.
     pub fn bind_route(
         &self,
         generation: u64,
@@ -2204,7 +2180,7 @@ impl SessionSender {
         route_projection.bind_transport(
             generation,
             authority,
-            Arc::clone(&self.closed),
+            Arc::clone(&self.liveness_state),
             self.epoch_cancel.clone(),
             move |request, end_of_stream| {
                 let sender = sender.clone();
@@ -2268,7 +2244,7 @@ mod session_publish_gate {
                 return Err(failure);
             }
             #[cfg(test)]
-            let cr2_key = super::cr2::cr2_id(&self.liveness.closed_flag());
+            let cr2_key = super::cr2::cr2_id(&self.liveness.state_word());
             #[cfg(test)]
             super::cr2::cr2_hit_sync(cr2_key, 7, false);
             if !try_publish(&self.liveness, self.liveness.attempt_id(), self.generation) {
@@ -2301,7 +2277,7 @@ mod session_publish_gate {
             super::cr2::cr2_hit_sync(cr2_key, 7, true);
             let sender = SessionSender::new(
                 self.sender.clone(),
-                self.liveness.closed_flag(),
+                self.liveness.state_word(),
                 self.liveness.epoch_cancel(),
             );
             Ok((sender, connect_actions))
@@ -2654,10 +2630,12 @@ where
         match attempt {
             Some(ctx) => {
                 let obs = inspection.as_ref().map(|state| {
-                    Arc::new(crate::observe::ConnectionObservation::new_with_active(
-                        Arc::clone(state),
-                        ctx.observation_active,
-                    ))
+                    Arc::new(
+                        crate::observe::ConnectionObservation::new_with_liveness_state(
+                            Arc::clone(state),
+                            ctx.liveness.state_word(),
+                        ),
+                    )
                 });
                 (
                     ctx.liveness,
@@ -2668,11 +2646,15 @@ where
                 )
             }
             None => {
+                let liveness = SessionLiveness::new_standalone();
                 let obs = inspection.as_ref().map(|state| {
-                    Arc::new(crate::observe::ConnectionObservation::new(Arc::clone(state)))
+                    Arc::new(
+                        crate::observe::ConnectionObservation::new_with_liveness_state(
+                            Arc::clone(state),
+                            liveness.state_word(),
+                        ),
+                    )
                 });
-                let obs_active = obs.as_ref().map(|o| o.active_flag());
-                let liveness = SessionLiveness::new_standalone(obs_active);
                 (
                     liveness,
                     obs,
@@ -2793,7 +2775,7 @@ where
     let exchange_generation = Arc::clone(&admitted_generation);
     let (startup_ready, startup_observation) = tokio::sync::oneshot::channel();
     #[cfg(test)]
-    let cr2_key = cr2::cr2_id(&liveness.closed_flag());
+    let cr2_key = cr2::cr2_id(&liveness.state_word());
     let exchange = async move {
         let pre_dispatch = async move {
             let mut sender = sender.ready().await.map_err(|_| {
@@ -3664,7 +3646,7 @@ async fn exchange_objects_inner(
             )
         })?;
     #[cfg(test)]
-    let cr2_key = cr2::cr2_id(&sender.closed);
+    let cr2_key = cr2::cr2_id(&sender.liveness_state);
     #[cfg(test)]
     cr2::cr2_hit(cr2_key, 8, false).await;
     OuterRouteProjection::send_h2_bytes(&mut request_body, Bytes::from(body_text), true)
@@ -5539,7 +5521,7 @@ mod tests {
         projection.bind_transport(
             generation,
             authority,
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
             EpochCancelToken::new(),
             move |request, end_of_stream| {
                 let wrapped = wrapped.clone();

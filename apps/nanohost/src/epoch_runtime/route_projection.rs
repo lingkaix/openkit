@@ -6,7 +6,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::io::Write;
 use bytes::{Bytes, BytesMut};
@@ -42,12 +42,14 @@ pub struct OuterRouteProjection {
     target: Arc<watch::Sender<Option<Arc<OuterRouteTarget>>>>,
 }
 
+const SESSION_LIVENESS_ENDED: u64 = u64::MAX;
+
 /// Current authoritative outer target replaced in place across reconnects.
 struct OuterRouteTarget {
     generation: u64,
     authority: String,
     predecessor_fenced: watch::Sender<bool>,
-    closed: Arc<AtomicBool>,
+    liveness_state: Arc<AtomicU64>,
     epoch_cancel: EpochCancelToken,
     send: Arc<OuterSendFn>,
     /// Outgoing route permits shared by every nested bridge on this physical session.
@@ -56,7 +58,8 @@ struct OuterRouteTarget {
 
 impl OuterRouteTarget {
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || self.epoch_cancel.is_invalidated()
+        self.liveness_state.load(Ordering::SeqCst) == SESSION_LIVENESS_ENDED
+            || self.epoch_cancel.is_invalidated()
     }
 }
 
@@ -79,7 +82,7 @@ impl OuterRouteProjection {
         &self,
         generation: u64,
         authority: &str,
-        closed: Arc<AtomicBool>,
+        liveness_state: Arc<AtomicU64>,
         epoch_cancel: EpochCancelToken,
         send: F,
     ) -> bool
@@ -93,7 +96,10 @@ impl OuterRouteProjection {
             > + Send
             + 'static,
     {
-        if generation == 0 || closed.load(Ordering::Acquire) || epoch_cancel.is_invalidated() {
+        if generation == 0
+            || liveness_state.load(Ordering::SeqCst) == SESSION_LIVENESS_ENDED
+            || epoch_cancel.is_invalidated()
+        {
             return false;
         }
         let send: Arc<OuterSendFn> =
@@ -114,7 +120,7 @@ impl OuterRouteProjection {
                 generation,
                 authority: authority.trim_end_matches('/').to_string(),
                 predecessor_fenced,
-                closed: Arc::clone(&closed),
+                liveness_state: Arc::clone(&liveness_state),
                 epoch_cancel: epoch_cancel.clone(),
                 send: Arc::clone(&send),
                 route_permits: [

@@ -16,7 +16,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener as StdListener};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -126,11 +126,13 @@ struct Binding {
     generation: u64,
 }
 
+const SESSION_LIVENESS_ENDED: u64 = u64::MAX;
+
 /// Mutex scope is only observation-state access, never OS measurement or await.
 struct Current {
     version: u64,
     binding: Option<Binding>,
-    active: Option<Arc<AtomicBool>>,
+    liveness_state: Option<Arc<AtomicU64>>,
 }
 
 /// Read-only projection retained by the real coordinator and its fence monitor.
@@ -170,7 +172,7 @@ impl InspectionState {
             current: Mutex::new(Current {
                 version: 0,
                 binding: None,
-                active: None,
+                liveness_state: None,
             }),
             readiness_inventory,
         }))
@@ -215,7 +217,7 @@ impl InspectionState {
     /// Prevents ABA and refuses a theoretical observation-version overflow.
     fn advance(current: &mut Current, alive: &AtomicBool) {
         current.binding = None;
-        current.active = None;
+        current.liveness_state = None;
         match current.version.checked_add(1) {
             Some(version) => current.version = version,
             None => alive.store(false, Ordering::SeqCst),
@@ -233,9 +235,9 @@ impl InspectionState {
             .map_err(|_| Failure::ConnectionUnavailable)?;
         if !self.alive.load(Ordering::SeqCst)
             || current
-                .active
+                .liveness_state
                 .as_ref()
-                .is_some_and(|active| !active.load(Ordering::Acquire))
+                .is_some_and(|s| s.load(Ordering::SeqCst) == SESSION_LIVENESS_ENDED)
         {
             return Err(Failure::ConnectionUnavailable);
         }
@@ -258,77 +260,61 @@ impl InspectionState {
     }
 }
 
-/// Clears observation on every native-session return or future cancellation without locking on
-/// the session loop (U8 / R2-6).
+/// Observes one native outer-session attempt by reading `SessionLiveness`'s single atomic
+/// `AtomicU64` state word directly without locking on the session loop (U8 / R2-6 / R2-4 CR2 R7).
 pub struct ConnectionObservation {
     state: Arc<InspectionState>,
     version: Option<u64>,
-    active: Arc<AtomicBool>,
+    liveness_state: Arc<AtomicU64>,
 }
 
 impl ConnectionObservation {
-    /// Starts a non-ready attempt; only the native readiness ACK can admit it.
-    pub fn new(state: Arc<InspectionState>) -> Self {
-        let active = Arc::new(AtomicBool::new(state.alive.load(Ordering::SeqCst)));
-        Self::new_with_active(state, active)
-    }
-
-    /// Starts a non-ready attempt bound to a pre-allocated lock-free liveness flag (R2-4 CR2).
-    pub fn new_with_active(state: Arc<InspectionState>, active: Arc<AtomicBool>) -> Self {
-        if !state.alive.load(Ordering::SeqCst) {
-            active.store(false, Ordering::Release);
-        }
+    /// Starts a non-ready attempt reading `SessionLiveness`'s single atomic `AtomicU64` state
+    /// word directly (R2-4 CR2 Rule 7: zero separate `observation_active` store).
+    pub fn new_with_liveness_state(
+        state: Arc<InspectionState>,
+        liveness_state: Arc<AtomicU64>,
+    ) -> Self {
         let version = state.current.lock().ok().map(|mut current| {
             InspectionState::advance(&mut current, &state.alive);
-            current.active = Some(Arc::clone(&active));
+            current.liveness_state = Some(Arc::clone(&liveness_state));
             current.version
         });
         Self {
             state,
             version,
-            active,
+            liveness_state,
         }
-    }
-
-    /// Returns the lock-free active flag paired with this connection observation (R2-4 P1 / C3).
-    /// Setting it to `false` immediately makes `InspectionState::snapshot` treat this observation
-    /// as absent without taking any lock or spawning any cleanup task.
-    pub fn active_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.active)
     }
 
     /// A transport that ended before readiness cannot republish a stale binding.
     pub fn record_admission(&self, identity: &str, deployment: &str, generation: u64) {
-        if !self.state.alive.load(Ordering::SeqCst) || !self.active.load(Ordering::Acquire) {
+        if !self.state.alive.load(Ordering::SeqCst)
+            || self.liveness_state.load(Ordering::SeqCst) == SESSION_LIVENESS_ENDED
+        {
             return;
         }
         if let Ok(mut current) = self.state.current.lock()
             && self.state.alive.load(Ordering::SeqCst)
             && self.version == Some(current.version)
-            && self.active.load(Ordering::Acquire)
+            && self.liveness_state.load(Ordering::SeqCst) != SESSION_LIVENESS_ENDED
             && !identity.is_empty()
             && !deployment.is_empty()
             && generation > 0
             && generation <= 9_007_199_254_740_991
         {
             InspectionState::advance(&mut current, &self.state.alive);
-            if self.state.alive.load(Ordering::SeqCst) && self.active.load(Ordering::Acquire) {
+            if self.state.alive.load(Ordering::SeqCst)
+                && self.liveness_state.load(Ordering::SeqCst) != SESSION_LIVENESS_ENDED
+            {
                 current.binding = Some(Binding {
                     identity: identity.into(),
                     deployment: deployment.into(),
                     generation,
                 });
-                current.active = Some(Arc::clone(&self.active));
+                current.liveness_state = Some(Arc::clone(&self.liveness_state));
             }
         }
-    }
-}
-
-impl Drop for ConnectionObservation {
-    /// Invalidates observation lock-free on drop (R2-4 C3); readers treat an inactive observation
-    /// as absent and the next `ConnectionObservation::new` replaces it with zero off-loop clear task.
-    fn drop(&mut self) {
-        self.active.store(false, Ordering::Release);
     }
 }
 
@@ -526,9 +512,9 @@ async fn write_reply(
                     || guard.binding.is_none()
                     || guard.version != version
                     || guard
-                        .active
+                        .liveness_state
                         .as_ref()
-                        .is_some_and(|active| !active.load(Ordering::Acquire))
+                        .is_some_and(|s| s.load(Ordering::SeqCst) == SESSION_LIVENESS_ENDED)
                 {
                     return Err(Failure::ConnectionUnavailable);
                 }

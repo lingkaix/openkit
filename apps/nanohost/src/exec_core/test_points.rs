@@ -1661,17 +1661,28 @@ pub(crate) fn reset_member_monitor_after_fail_hits() {
     MEMBER_MONITOR_AFTER_FAIL_HITS.store(0, Ordering::SeqCst);
 }
 
-static SESSION_LIVENESS_CLOSED_FLAGS: OnceLock<Mutex<Vec<Arc<AtomicBool>>>> = OnceLock::new();
+/// Read-only view over `SessionLiveness`'s single atomic `AtomicU64` state word (`u64::MAX` = ended).
+#[derive(Clone)]
+pub(crate) struct SessionLivenessClosedView(Arc<std::sync::atomic::AtomicU64>);
 
-pub(crate) fn record_session_liveness_closed_flag(flag: Arc<AtomicBool>) {
+impl SessionLivenessClosedView {
+    pub(crate) fn load(&self, ordering: Ordering) -> bool {
+        self.0.load(ordering) == u64::MAX
+    }
+}
+
+static SESSION_LIVENESS_CLOSED_FLAGS: OnceLock<Mutex<Vec<SessionLivenessClosedView>>> =
+    OnceLock::new();
+
+pub(crate) fn record_session_liveness_closed_flag(state: Arc<std::sync::atomic::AtomicU64>) {
     SESSION_LIVENESS_CLOSED_FLAGS
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(flag);
+        .push(SessionLivenessClosedView(state));
 }
 
-pub(crate) fn first_session_liveness_closed_flag() -> Option<Arc<AtomicBool>> {
+pub(crate) fn first_session_liveness_closed_flag() -> Option<SessionLivenessClosedView> {
     SESSION_LIVENESS_CLOSED_FLAGS
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
@@ -1680,7 +1691,7 @@ pub(crate) fn first_session_liveness_closed_flag() -> Option<Arc<AtomicBool>> {
         .cloned()
 }
 
-pub(crate) fn observed_session_liveness_closed_flags() -> Vec<Arc<AtomicBool>> {
+pub(crate) fn observed_session_liveness_closed_flags() -> Vec<SessionLivenessClosedView> {
     SESSION_LIVENESS_CLOSED_FLAGS
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
@@ -1893,7 +1904,7 @@ static CR2: OnceLock<Cr2> = OnceLock::new();
 #[derive(Default)]
 struct Cr2 {
     key: (usize, u8, bool),
-    closed: OnceLock<Arc<AtomicBool>>,
+    closed: OnceLock<Arc<std::sync::atomic::AtomicU64>>,
     verified: AtomicBool,
     detected: OnceLock<std::time::Instant>,
     member: OnceLock<std::time::Instant>,
@@ -1914,15 +1925,15 @@ fn cr2_target(id: usize) -> Option<&'static Cr2> {
     CR2.get().filter(|probe| probe.key.0 == id)
 }
 
-pub(crate) fn cr2_attach(id: usize, closed: Arc<AtomicBool>) {
+pub(crate) fn cr2_attach(id: usize, state: Arc<std::sync::atomic::AtomicU64>) {
     if let Some(probe) = cr2_target(id) {
-        assert!(probe.closed.set(closed).is_ok());
+        assert!(probe.closed.set(state).is_ok());
     }
 }
 
-pub(crate) fn cr2_id(flag: &Arc<AtomicBool>) -> usize {
+pub(crate) fn cr2_id(state: &Arc<std::sync::atomic::AtomicU64>) -> usize {
     CR2.get()
-        .filter(|probe| probe.closed.get().is_some_and(|f| Arc::ptr_eq(f, flag)))
+        .filter(|probe| probe.closed.get().is_some_and(|s| Arc::ptr_eq(s, state)))
         .map_or(0, |probe| probe.key.0)
 }
 
