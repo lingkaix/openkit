@@ -22,10 +22,7 @@ import { type AuthVariables, createAuthMiddleware } from '../auth/middleware.js'
 import transportRevision from '../auth/nanohost-transport-revision.json' with { type: 'json' };
 import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import { createOpenKitAccessTokenSecret } from '../auth/nanohost-transport-token.js';
-import {
-  enrollNanoHostTransportIdentity,
-  listNanoHostTransportTokenRecords,
-} from '../auth/nanohost-transport-token-store.js';
+import { enrollNanoHostTransportIdentity } from '../auth/nanohost-transport-token-store.js';
 import { evaluateProductAuthorization } from '../auth/operation-authorizer.js';
 import { createAdministrationConfiguration } from '../config/administration-configuration.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
@@ -33,9 +30,9 @@ import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { readAdmittedPolicyDocument } from '../policy/configuration.js';
 import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
-import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
@@ -425,8 +422,7 @@ async function nanoHostFixture() {
       tokenId: allocateEntityId('nhtok'),
       secret: createOpenKitAccessTokenSecret(),
     });
-  const tokens = () =>
-    storage.value.owner.read((sqlite) => listNanoHostTransportTokenRecords({ sqlite }));
+  const tokens = () => storage.value.owner.readSnapshot('nanohost.transport-tokens', {});
   return { f, config, authority, dispatch, storage, slots, enroll, seedToken, tokens };
 }
 
@@ -440,9 +436,9 @@ it('holds public NanoHost enrollment and revoke without preventing current admin
     code: 'nanohost_transport_storage_unavailable',
   });
   expect(readdirSync(slots)).toEqual([]);
-  expect(tokens()).toEqual({ state: 'ready', value: [] });
+  expect(await tokens()).toEqual({ state: 'ready', value: [] });
   const token = await seedToken();
-  const before = tokens();
+  const before = await tokens();
   const list = () =>
     f
       .graph()
@@ -473,14 +469,14 @@ it('holds public NanoHost enrollment and revoke without preventing current admin
   await expect(revoke.json()).resolves.toMatchObject({
     code: 'nanohost_transport_storage_unavailable',
   });
-  expect(tokens()).toEqual(before);
+  expect(await tokens()).toEqual(before);
   expect(readdirSync(slots)).toEqual([]);
 });
 
 it('holds SDK administrator issuance before writing a second NanoHost Token or slot', async () => {
   const { f, tokens, seedToken, slots } = await nanoHostFixture();
   const original = await seedToken();
-  const before = tokens();
+  const before = await tokens();
   const issued = await f.graph().app.request(
     ...operationRequest(
       'nanohost.token-issue',
@@ -495,8 +491,8 @@ it('holds SDK administrator issuance before writing a second NanoHost Token or s
   await expect(issued.json()).resolves.toMatchObject({
     code: 'nanohost_transport_storage_unavailable',
   });
-  expect(tokens()).toEqual(before);
-  expect(JSON.stringify(tokens())).not.toContain(original.secret);
+  expect(await tokens()).toEqual(before);
+  expect(JSON.stringify(await tokens())).not.toContain(original.secret);
   expect(readdirSync(slots)).toEqual([]);
 });
 
@@ -591,8 +587,16 @@ it('closes native NanoHost effect delivery after real Token verification and phy
       })
     ).status
   ).toBe(204);
-  expect(createNanoHostCoreReads(storage.value.owner).readTarget(config.identityId)).toMatchObject({
-    state: 'ready',
+  const v2 = storage.value.v2;
+  if (!v2) throw new Error('Admitted NanoHost snapshot reader is missing.');
+  const readStoredTarget = () =>
+    v2.readNanoHostSnapshot(
+      'nanohost.runtime-target',
+      { targetId: config.identityId },
+      deadlineFromTimeoutMs(10_000)
+    );
+  expect(await readStoredTarget()).toMatchObject({
+    state: 'value',
     value: { connectionGeneration: 1, physicalEpoch, ready: true },
   });
   const path = '/api/nanohost/transport/objects/exchange';
@@ -627,8 +631,8 @@ it('closes native NanoHost effect delivery after real Token verification and phy
   await f.change(document(), 1);
   expect(f.loaded().statements).toEqual([]);
   await authority.closeAllPhysicalConnections();
-  expect(createNanoHostCoreReads(storage.value.owner).readTarget(config.identityId)).toMatchObject({
-    state: 'ready',
+  expect(await readStoredTarget()).toMatchObject({
+    state: 'value',
     value: { connectionGeneration: 1, physicalEpoch, ready: false },
   });
 });

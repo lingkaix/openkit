@@ -22,7 +22,6 @@ import {
   openWorkspaceDb,
 } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
 import { verifyAndMigrateExistingScopedDatabases } from '../storage/workspace-storage-migration.js';
 import {
@@ -988,7 +987,7 @@ describe('closed predecessor restore isolation', () => {
       await expect(
         new ExecutionReconciler({
           coreDb: f.coreDb,
-          nanoHost: createNanoHostCoreReads(f.storage.value.owner),
+          nanoHost: f.storage.value.owner.readSnapshot,
           advanceIdleCleanup,
         }).runOnce()
       ).resolves.toBeUndefined();

@@ -82,7 +82,6 @@ import { ExecutionAttemptRefusal } from '../storage/execution-attempt-codecs.js'
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { publishImmutableProductJson } from '../storage/immutable-content.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import {
   prepareNanoHostCleanupOccurrence,
   readNanoHostPhysicalCleanupReceipt,
@@ -3181,7 +3180,7 @@ describe('persisted execution journal contracts', () => {
     >(async () => {});
     const reconciler = new ExecutionReconciler({
       coreDb: f.db,
-      nanoHost: createNanoHostCoreReads(native.storage.owner),
+      nanoHost: native.storage.owner.readSnapshot,
       advanceIdleCleanup: advance,
     });
     await reconciler.runOnce();
@@ -3380,7 +3379,14 @@ describe('persisted execution journal contracts', () => {
     const read = (command = input) =>
       f.db.sqlite.transaction(() =>
         requireCoreNanoHostMaterializationPreparation(f.db, command, {
-          nanoHost: createNanoHostCoreReads(native.storage.owner),
+          nanoHost: {
+            readTarget(targetId: string) {
+              return {
+                state: 'ready' as const,
+                value: getNanoHostRuntimeTarget({ sqlite: native.sqlite }, targetId),
+              };
+            },
+          },
           readSelectedInput,
         })
       )();
