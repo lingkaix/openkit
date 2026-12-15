@@ -1365,6 +1365,7 @@
             "VerifiedReadOpening",
             "executeBoundedSnapshotRead",
             "executeCaptureGateRead",
+            "isAdmittedWorkerStorageContributorAuthorized",
             "matchesNativeImageSettlementReceipt",
             "matchesNativeSandboxStopReceipt",
             "readCurrentHostReadyFactsFromNative"

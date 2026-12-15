@@ -1429,6 +1429,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         if (!release) throw new ControlStoreWorkerError('busy', 'not-committed');
         leases.push({ owner, workspaceId, release });
       },
+      isWorkspaceGateClosed: (dataRoot, workspaceId) =>
+        this.isScopeClosed(this.workspaceMutations(dataRoot), workspaceId, 'ordinary'),
       retainParentWorkspaceLeases: (parents, leases) => {
         for (const parent of parents as readonly WorkspaceMutationLease[]) {
           if (

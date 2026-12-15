@@ -19,6 +19,7 @@ import {
   HostTransferObjectSpecSchema,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
+import { OperationError } from '../operation-error.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type {
   CoreWriteClassifiedOutcome,
@@ -3752,8 +3753,25 @@ export function createNanoHostObjectExchange(
       importBodyDesc && 'value' in importBodyDesc && importBodyDesc.value instanceof Uint8Array
         ? importBodyDesc.value
         : undefined;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    let combinedController: AbortController | undefined;
+    let onExternalAbort: (() => void) | undefined;
+    let externalSignal: AbortSignal | undefined;
     try {
       request = freezeEntry(request);
+      externalSignal = request.signal;
+      if (request.deliveryDeadlineUnixMs !== undefined) {
+        combinedController = new AbortController();
+        onExternalAbort = () => combinedController?.abort(externalSignal?.reason);
+        if (externalSignal) {
+          if (externalSignal.aborted) combinedController.abort(externalSignal.reason);
+          else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+        const remainingMs = Math.max(0, request.deliveryDeadlineUnixMs - Date.now());
+        deadlineTimer = setTimeout(() => combinedController?.abort(), remainingMs);
+        deadlineTimer.unref?.();
+      }
+      const effectiveSignal = combinedController?.signal ?? externalSignal;
       const admitted = await admitTransferObject(request);
       const existingRecord = await readDesiredObject(admitted.targetId, admitted.objectId);
       if (admitted.status) {
@@ -3776,21 +3794,6 @@ export function createNanoHostObjectExchange(
           );
         }
       }
-
-      let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-      const combinedController =
-        request.deliveryDeadlineUnixMs !== undefined ? new AbortController() : undefined;
-      const onExternalAbort = () => combinedController?.abort(request.signal?.reason);
-      if (combinedController) {
-        if (request.signal) {
-          if (request.signal.aborted) combinedController.abort(request.signal.reason);
-          else request.signal.addEventListener('abort', onExternalAbort, { once: true });
-        }
-        const remainingMs = Math.max(0, request.deliveryDeadlineUnixMs! - Date.now());
-        deadlineTimer = setTimeout(() => combinedController.abort(), remainingMs);
-        deadlineTimer.unref?.();
-      }
-      const effectiveSignal = combinedController?.signal ?? request.signal;
 
       try {
         const status = await waitForObjectStatus(
@@ -3827,18 +3830,25 @@ export function createNanoHostObjectExchange(
         );
       } catch (error) {
         // Wait helper never withdraws the want on abort or wait failure; withdrawal is explicit (R4).
+        if (combinedController?.signal.aborted && !externalSignal?.aborted) {
+          throw new OperationError(
+            'recovery_required',
+            'NanoHost original effect allowance ended; outcome requires inspection.',
+            409
+          );
+        }
         if (effectiveSignal?.aborted) {
           throw new Error('NanoHost original effect allowance ended; outcome requires inspection.');
         }
         throw error;
       } finally {
         releaseEphemeralTransferStream(admitted.objectId);
-        if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
-        if (combinedController && request.signal) {
-          request.signal.removeEventListener('abort', onExternalAbort);
-        }
       }
     } finally {
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+      if (combinedController && externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
       callerImportBody?.fill(0);
     }
   }
