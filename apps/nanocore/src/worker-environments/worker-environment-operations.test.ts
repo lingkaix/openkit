@@ -1882,7 +1882,10 @@ async function reopenPublicWorkerEnvironmentApp(
   if (!dispatch.objectExchange) throw new Error('Purge fixture requires the object exchange.');
   vi.spyOn(dispatch.objectExchange, 'runStorageObject').mockImplementation(async (raw) => {
     const objectCall = raw as {
-      beforeDelivery?: () => () => void;
+      beforeDelivery?: () =>
+        | undefined
+        | (() => void | Promise<void>)
+        | Promise<undefined | (() => void | Promise<void>)>;
       spec: { attachmentGeneration: number; storageRef: string };
       operation: 'storage.inspect' | 'storage.purge';
       objectId: string;
@@ -1896,7 +1899,11 @@ async function reopenPublicWorkerEnvironmentApp(
       kind: objectCall.operation,
       requestId: objectCall.objectId,
     };
-    request.beforeDelivery?.()();
+    const recheck = await request.beforeDelivery?.();
+    if (typeof recheck === 'function') {
+      const checked = recheck();
+      if (checked) await checked;
+    }
     effectCalls.push({
       kind: request.kind,
       attachmentGeneration: request.input.attachmentGeneration,
