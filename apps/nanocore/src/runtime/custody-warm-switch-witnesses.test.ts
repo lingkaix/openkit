@@ -690,7 +690,7 @@ async function observeNextEpoch(
   if (!storage?.v2) throw new Error('Admitted NanoHost storage cannot submit target close.');
   const closeIdentity = {
     originalOccurrenceKey: formatCloseOccurrenceKey({
-      form: 'session-fence',
+      form: 'session-close',
       targetId: original.targetId,
       generation: original.connectionGeneration,
       id: randomUUID(),
