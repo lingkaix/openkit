@@ -25,6 +25,7 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { type CoreDb, openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
+import { controlWorkerReply } from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { registerWorkerInferenceRoutes } from './gateway-routes.js';
@@ -108,7 +109,8 @@ vi.mock('node:worker_threads', async (load) => {
           released = true;
           super.emit(event, ...args);
         };
-        if (event === 'message' && streamWriter.holdReply?.(args[0], release)) return true;
+        const reply = controlWorkerReply(args[0]);
+        if (event === 'message' && reply && streamWriter.holdReply?.(reply, release)) return true;
         return super.emit(event, ...args);
       }
     },
@@ -135,7 +137,6 @@ async function fixture(
   rawSource: 'complete' | 'controlled' = 'complete',
   authority?: {
     resolveTokenBinding: WorkerControlTokenBindingResolver;
-    afterWorkerControlAcknowledgement: WorkerControlGateway['afterWorkerControlAcknowledgement'];
   }
 ) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'worker-inference-diagnostics-'));
@@ -168,9 +169,6 @@ async function fixture(
   });
   const gateway = new WorkerControlGateway({
     resolveTokenBinding: authority?.resolveTokenBinding ?? (() => ({ status: 'accepted' })),
-    ...(authority
-      ? { afterWorkerControlAcknowledgement: authority.afterWorkerControlAcknowledgement }
-      : {}),
   });
   const token = 'B'.repeat(43);
   gateway.registerSession(environmentPackage, {
@@ -318,43 +316,39 @@ async function fixture(
   };
 }
 
-/**
- * Steps faked gateway backoff one second at a time.
- * Synchronous advances avoid waiting on the next delay. setImmediate still delivers native replies.
- * The lone 120s deadline timer is left in place so the pre-commit budget does not expire.
- */
-async function settleFakedBackoff<T>(pending: Promise<T>): Promise<T> {
-  const outcome = pending.then(
-    (value) => ({ ok: true as const, value }),
-    (error: unknown) => ({ ok: false as const, error })
-  );
-  let settled = false;
-  void outcome.finally(() => {
-    settled = true;
-  });
-  let advanced = 0;
-  let maxTimers = 0;
-  const wallDeadline = performance.now() + 8_000;
-  while (!settled && performance.now() < wallDeadline && advanced < 20) {
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-    if (settled) break;
-    maxTimers = Math.max(maxTimers, vi.getTimerCount());
-    if (vi.getTimerCount() < 2) continue;
-    vi.advanceTimersByTime(1_000);
-    advanced += 1;
+/** Advance only a newly armed retry delay, not the request deadline or Worker supervision. */
+async function settleFakedBackoff<T>(start: () => T | Promise<T>): Promise<T> {
+  const timers = vi.spyOn(globalThis, 'setTimeout');
+  try {
+    let settled = false;
+    const outcome = Promise.resolve(start())
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error })
+      )
+      .finally(() => {
+        settled = true;
+      });
+    let seen = 0;
+    let remainingMs = 20_000;
+    const deadline = performance.now() + 8_000;
+    while (!settled && performance.now() < deadline) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      while (!settled && seen < timers.mock.calls.length) {
+        const delay = timers.mock.calls[seen++]?.[1];
+        if (delay !== 1_000 && delay !== 2_000 && delay !== 4_000) continue;
+        if (delay > remainingMs) throw new Error('Gateway backoff exceeded 20 s of virtual time.');
+        remainingMs -= delay;
+        vi.advanceTimersByTime(delay);
+      }
+    }
+    if (!settled) throw new Error('Gateway backoff did not settle under fake timers.');
+    const result = await outcome;
+    if (!result.ok) throw result.error;
+    return result.value;
+  } finally {
+    timers.mockRestore();
   }
-  await new Promise<void>((resolve) => {
-    setImmediate(resolve);
-  });
-  if (!settled)
-    throw new Error(
-      `Gateway backoff did not settle under fake timers. timers=${vi.getTimerCount()} max=${maxTimers} advanced=${advanced}`
-    );
-  const result = await outcome;
-  if (!result.ok) throw result.error;
-  return result.value;
 }
 
 /** Supplies real SSE output before an injected reader failure, without a Provider effect. */
@@ -597,107 +591,125 @@ it('measures stock source progression while Worker response consumption is pause
   }
 });
 
-it.each(['provider admission', 'stream delivery'] as const)(
-  'joins an outstanding serving acknowledgement before inference %s',
-  async (phase) => {
-    const acknowledged = Promise.withResolvers<void>();
-    const joined = Promise.withResolvers<void>();
-    let held = false;
-    const refusedRead = vi.fn();
-    const f = await fixture(true, undefined, true, 'complete', {
-      resolveTokenBinding() {
-        if (held) {
-          refusedRead();
-          throw new WorkerControlGatewayError(
-            'worker_observation_storage_unavailable',
-            'Worker observation storage is unavailable.',
-            503
-          );
-        }
-        return { status: 'accepted' };
-      },
-      async afterWorkerControlAcknowledgement(read) {
-        if (held) {
-          joined.resolve();
-          await acknowledged.promise;
-        }
-        return read();
+// W2: there is no serving-ACK wait. Each submission must prove the current binding.
+function unavailableBinding(): never {
+  throw new WorkerControlGatewayError(
+    'worker_observation_storage_unavailable',
+    'Worker observation storage is unavailable.',
+    503
+  );
+}
+
+it('refuses unavailable inference binding before provider admission or stream delivery', async () => {
+  const resolveTokenBinding = vi.fn(unavailableBinding);
+  const f = await fixture(true, undefined, true, 'complete', { resolveTokenBinding });
+  const response = await f.post(true, 'chat/completions');
+  expect(response.status).toBe(503);
+  expect(await response.json()).toMatchObject({
+    error: { code: 'worker_observation_storage_unavailable', type: 'service_unavailable' },
+  });
+  expect(resolveTokenBinding).toHaveBeenCalled();
+  expect(f.dispatch).not.toHaveBeenCalled();
+  expect(f.onRawOutputStop).not.toHaveBeenCalled();
+});
+
+it('admits a new inference request only after the replacement binding is current', async () => {
+  const current = vi.fn<WorkerControlTokenBindingResolver>(() => ({ status: 'accepted' }));
+  let resolve: WorkerControlTokenBindingResolver = unavailableBinding;
+  const f = await fixture(true, undefined, true, 'complete', {
+    resolveTokenBinding: (input) => resolve(input),
+  });
+  const stale = await f.post(true, 'chat/completions');
+  expect(stale.status).toBe(503);
+  expect(await stale.json()).toMatchObject({
+    error: { code: 'worker_observation_storage_unavailable' },
+  });
+  expect(f.dispatch).not.toHaveBeenCalled();
+  expect(current).not.toHaveBeenCalled();
+
+  resolve = current;
+  f.dispatch.mockImplementation(async (_provider, _request, context: LLMGatewayDispatchContext) => {
+    await context.transport!.finalRequestAdmission!({
+      payload: { messages: [{ role: 'user', content: 'hello' }] },
+      contextWindowTokens: 400_000,
+      outputReserveTokens: 4_096,
+    });
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(
+            'data: {"choices":[{"index":0,"delta":{"content":"hello world"},"finish_reason":null}]}\n\n' +
+              'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+          )
+        );
+        controller.close();
       },
     });
-    const release = () => {
-      held = false;
-      acknowledged.resolve();
-    };
-    const encoder = new TextEncoder();
-    let source!: ReadableStreamDefaultController<Uint8Array>;
-    const emit = (content: string) =>
-      source.enqueue(
-        encoder.encode(
-          `data: ${JSON.stringify({
-            choices: [{ index: 0, delta: { content }, finish_reason: null }],
-          })}\n\n`
-        )
-      );
-    const finish = () => {
-      source.enqueue(
-        encoder.encode(
-          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
-        )
-      );
-      source.close();
-    };
-    f.dispatch.mockImplementation(
-      async (_provider, _request, context: LLMGatewayDispatchContext) => {
-        if (phase === 'provider admission') {
-          held = true;
-          await context.transport!.finalRequestAdmission!({
-            payload: { messages: [{ role: 'user', content: 'hello' }] },
-            contextWindowTokens: 400_000,
-            outputReserveTokens: 4_096,
-          });
-        }
-        return new ReadableStream<Uint8Array>({
-          start(controller) {
-            source = controller;
-            emit('hello');
-            if (phase === 'provider admission') finish();
-          },
-        });
-      }
-    );
+  });
+  const response = await f.post(true, 'chat/completions');
+  expect(response.status).toBe(200);
+  const body = await response.text();
+  expect(current).toHaveBeenCalled();
+  expect(f.dispatch).toHaveBeenCalledTimes(1);
+  expect(body).toContain('hello world');
+  expect(body).toContain('data: [DONE]');
+  expect(body).not.toContain('worker_inference_stream_failed');
+  expect(f.onRawOutputStop).not.toHaveBeenCalled();
+});
 
-    try {
-      const responsePromise = f.post(true, 'chat/completions');
-      const joinedFirst = (completion: Promise<unknown>) =>
-        Promise.race([joined.promise.then(() => true), completion.then(() => false)]);
-      if (phase === 'provider admission') {
-        expect(await joinedFirst(responsePromise)).toBe(true);
-        release();
-      }
-      const response = await responsePromise;
-      expect(response.status).toBe(200);
-      if (phase === 'stream delivery') {
-        held = true;
-        emit(' world');
-        finish();
-      }
-      const body = response.text();
-      if (phase === 'stream delivery') {
-        expect(await joinedFirst(body)).toBe(true);
-        release();
-      }
-      const result = await body;
-      expect(result).toContain('hello');
-      expect(result).toContain('data: [DONE]');
-      expect(result).not.toContain('worker_inference_stream_failed');
-      if (phase === 'stream delivery') expect(result).toContain(' world');
-      expect(refusedRead).not.toHaveBeenCalled();
-      expect(f.onRawOutputStop).not.toHaveBeenCalled();
-    } finally {
-      release();
-    }
+it('rechecks the inference binding after the first streamed chunk before delivering the next', async () => {
+  const switching = vi.fn(unavailableBinding);
+  let resolve: WorkerControlTokenBindingResolver = () => ({ status: 'accepted' });
+  const f = await fixture(true, undefined, true, 'complete', {
+    resolveTokenBinding: (input) => resolve(input),
+  });
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  const chunk = (content: string) =>
+    new TextEncoder().encode(
+      `data: {"choices":[{"index":0,"delta":{"content":"${content}"},"finish_reason":null}]}\n\n`
+    );
+  f.dispatch.mockImplementation(async (_provider, _request, context: LLMGatewayDispatchContext) => {
+    await context.transport!.finalRequestAdmission!({
+      payload: { messages: [{ role: 'user', content: 'hello' }] },
+      contextWindowTokens: 400_000,
+      outputReserveTokens: 4_096,
+    });
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        source = controller;
+        source.enqueue(chunk('before-switch'));
+      },
+    });
+  });
+  const response = await f.post(true, 'chat/completions');
+  expect(response.status).toBe(200);
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  const first = await reader.read();
+  expect(decoder.decode(first.value)).toContain('before-switch');
+  expect(switching).not.toHaveBeenCalled();
+
+  resolve = switching;
+  source.enqueue(chunk('after-switch'));
+  source.close();
+  let tail = '';
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    tail += decoder.decode(next.value);
   }
-);
+  expect(switching).toHaveBeenCalled();
+  expect(f.dispatch).toHaveBeenCalledTimes(1);
+  expect(tail).not.toContain('after-switch');
+  expect(tail).toContain('"code":"worker_observation_storage_unavailable"');
+  expect(tail).toContain('"stopReason":"error"');
+  expect(tail).toContain('data: [DONE]');
+  expect(f.ledgerCalls()[0]).toMatchObject({
+    status: 'failed',
+    errorCode: 'worker_observation_storage_unavailable',
+  });
+  expect(f.onRawOutputStop).not.toHaveBeenCalled();
+});
 
 it('preserves a pre-provider storage refusal after stream preparation normalizes it', async () => {
   let providerAdmission = false;
@@ -711,9 +723,6 @@ it('preserves a pre-provider storage refusal after stream preparation normalizes
           503
         );
       return { status: 'accepted' };
-    },
-    async afterWorkerControlAcknowledgement(read) {
-      return read();
     },
   });
   f.dispatch.mockImplementation(async (_provider, _request, context: LLMGatewayDispatchContext) => {
@@ -1511,7 +1520,7 @@ it('clears observed rejection before a retry with no HTTP evidence', async () =>
     });
   // Native handoffs stay on the real event loop. Only the gateway backoff timers are faked.
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-  const response = await settleFakedBackoff(f.post(false));
+  const response = await settleFakedBackoff(() => f.post(false));
   expect(response.status).toBe(400);
   expect(f.dispatch).toHaveBeenCalledTimes(2);
   expect(warn).toHaveBeenCalledTimes(1);
@@ -1554,7 +1563,7 @@ it('logs only the final exhausted attempt with its observed upstream status', as
   );
   // Native handoffs stay on the real event loop. Only the gateway backoff timers are faked.
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-  const response = await settleFakedBackoff(f.post(false));
+  const response = await settleFakedBackoff(() => f.post(false));
   expect(response.status).toBe(503);
   expect(await response.json()).toMatchObject({
     error: { code: 'gateway_logical_model_unavailable', cause: 'provider_unavailable' },

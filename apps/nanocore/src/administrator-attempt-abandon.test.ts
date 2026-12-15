@@ -55,6 +55,10 @@ import {
   reopenAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from './test-support/agent-environment.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from './test-support/control-native-transport.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
@@ -1365,13 +1369,18 @@ describe('administration.attempt-abandon public route', () => {
         reason: 'recovery-required',
       });
       const close = posts.mock.calls
-        .map(([message]) => message)
-        .find((message) => message.nanoHostRecoveryClose);
+        .map(([message]) => controlWorkerRequest(message))
+        .find(
+          (message) =>
+            message && 'nanoHostRecoveryClose' in message && message.nanoHostRecoveryClose
+        );
       expect(close).toBeDefined();
-      expect(replies.mock.calls).toContainEqual([
+      expect(
+        replies.mock.calls.map(([event, frame]) => [event, controlWorkerReply(frame)])
+      ).toContainEqual([
         'message',
         expect.objectContaining({
-          id: close.id,
+          id: close!.id,
           status: 'error',
           code: 'owner-recovery-required',
           commit: 'not-committed',

@@ -57,6 +57,7 @@ import {
   readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createTestSessionActor } from '../test-support/app.js';
+import { controlWorkerReply } from '../test-support/control-native-transport.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -1026,7 +1027,11 @@ describe('Worker environment operations', () => {
       if (count === 1000) {
         await expect(result).resolves.toMatchObject({
           outcome: 'retained',
-          environment: { contributors: expect.any(Array) },
+          environment: {
+            state: 'purge-pending',
+            revision: expectedRevision + 1,
+            contributors: expect.any(Array),
+          },
         });
         expect((await result).environment?.contributors).toHaveLength(count);
         expect(purgeStorage).toHaveBeenCalledTimes(1);
@@ -1158,7 +1163,8 @@ describe('Worker environment operations', () => {
         },
         purgeDecisions: { ...decisions, markPending },
       });
-      const expectedRevision = baseline.revision + (requestRevision === 'successor' ? 3 : 0);
+      // Reserve and release write once each; activation reuses the initialized target set.
+      const expectedRevision = baseline.revision + (requestRevision === 'successor' ? 2 : 0);
       const request = operations
         .purge(
           { actor: fixture.actor, workspaceId: fixture.workspaceId },
@@ -1176,7 +1182,7 @@ describe('Worker environment operations', () => {
       expect(markPending).toHaveBeenCalledTimes(requestRevision === 'preview' ? 1 : 0);
       expect(successor).toMatchObject({
         state: 'idle',
-        revision: baseline.revision + 3,
+        revision: baseline.revision + 2,
         attachmentGeneration: baseline.attachmentGeneration + 1,
       });
       expect(successor.contributors).toHaveLength(1001);
@@ -1400,13 +1406,13 @@ describe('Worker environment operations', () => {
   });
 
   it.each([
-    ['held', 'unknown', 'unknown'],
-    ['lost', 'unknown', 'unknown'],
-    ['partial', 'unknown', 'unknown'],
-    ['foreign refusal', 'unknown', 'unknown'],
+    ['held', 'retained'],
+    ['lost', 'unknown'],
+    ['partial', 'unknown'],
+    ['foreign refusal', 'unknown'],
   ] as const)(
-    'settles a %s purge through the original reservation and replay',
-    async (mode, outcome, state) => {
+    'keeps a %s purge Deleting through the original reservation and replay',
+    async (mode, outcome) => {
       const dispatch = createProductionNanoHostSessionDispatch({
         sessionAuthority: createNanoHostTransportSessionAuthority(),
       });
@@ -1440,6 +1446,7 @@ describe('Worker environment operations', () => {
       const first = await fixture.operations.purge(context, input);
       expect(first).toMatchObject({
         outcome,
+        environment: { state: 'purge-pending', revision: input.expectedRevision + 1 },
         storageRef: input.storageRef,
         requestId: input.requestId,
       });
@@ -1447,7 +1454,11 @@ describe('Worker environment operations', () => {
         readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
           getWorkerStorageBinding({ sqlite }, input)
         )
-      ).toMatchObject({ state });
+      ).toMatchObject({
+        state: 'purge-pending',
+        revision: input.expectedRevision + 1,
+        purgedAt: null,
+      });
       await expect(fixture.operations.purge(context, input)).resolves.toEqual(first);
       expect(effect).toHaveBeenCalledTimes(1);
     }
@@ -1475,7 +1486,7 @@ describe('Worker environment operations', () => {
       event: string | symbol,
       ...args: unknown[]
     ) {
-      const reply = args[0];
+      const reply: unknown = controlWorkerReply(args[0]);
       if (
         termination === undefined &&
         event === 'message' &&
@@ -1527,7 +1538,7 @@ describe('Worker environment operations', () => {
     expect(purgeCalls).toBe(1);
   });
 
-  it('S4P W5 — reruns both S1 HP28 pending purge inspection outcomes (available to idle and missing/unknown to unknown with purgedAt null) while leaving sibling untouched', async () => {
+  it('S4P W5 — HP28 keeps available storage Deleting, commits V7 on absence and replays the prior receipt without touching its sibling', async () => {
     let inspectOutcome: 'available' | 'missing' | 'unknown' = 'available';
     let inspectCalls = 0;
     let purgeCalls = 0;
@@ -1597,7 +1608,7 @@ describe('Worker environment operations', () => {
     const decisions = admittedWorkerStoragePurgeDecisions(fixture.coreDb, nativeOwner);
     const context = { actor: fixture.actor, workspaceId: fixture.workspaceId };
 
-    // Outcome 1: orphaned purge-pending inspects as available -> returns to idle with purgedAt null.
+    // Presence proves retention, not a transition out of Deleting.
     const pendingAvailable = await decisions.markPending({
       authorizePurge: () => true,
       expectedRevision: fixture.binding.revision,
@@ -1605,29 +1616,25 @@ describe('Worker environment operations', () => {
       storageRef: fixture.binding.storageRef,
     });
     inspectOutcome = 'available';
-    const availableResult = await fixture.operations.purge(context, {
+    const availableRequest = {
       confirmation: `purge-worker-environment:${pendingAvailable.storageRef}:${pendingAvailable.revision}`,
       expectedRevision: pendingAvailable.revision,
       requestId: '00000000-0000-4000-8000-000000000501',
       storageRef: pendingAvailable.storageRef,
-    });
+    };
+    const availableResult = await fixture.operations.purge(context, availableRequest);
     expect(availableResult).toMatchObject({
       outcome: 'retained',
-      environment: { state: 'idle', revision: pendingAvailable.revision + 1 },
+      environment: { state: 'purge-pending', revision: pendingAvailable.revision },
     });
     expect(
       readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
         getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
       )
-    ).toMatchObject({ state: 'idle', purgedAt: null });
+    ).toEqual(pendingAvailable);
 
-    // Outcome 2: orphaned purge-pending inspects as missing -> settles as unknown with purgedAt null.
-    const pendingMissing = await decisions.markPending({
-      authorizePurge: () => true,
-      expectedRevision: pendingAvailable.revision + 1,
-      hasSurvivingReferences: () => false,
-      storageRef: fixture.binding.storageRef,
-    });
+    // A fresh request inspects the same Deleting volume; proof of absence commits V7.
+    const pendingMissing = pendingAvailable;
     inspectOutcome = 'missing';
     const missingResult = await fixture.operations.purge(context, {
       confirmation: `purge-worker-environment:${pendingMissing.storageRef}:${pendingMissing.revision}`,
@@ -1635,16 +1642,21 @@ describe('Worker environment operations', () => {
       requestId: '00000000-0000-4000-8000-000000000502',
       storageRef: pendingMissing.storageRef,
     });
-    expect(missingResult).toMatchObject({
-      outcome: 'unknown',
-      environment: { state: 'unknown', revision: pendingMissing.revision + 1 },
-    });
+    expect(missingResult).toMatchObject({ outcome: 'purged', environment: null });
     expect(
       readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
         getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
       )
-    ).toMatchObject({ state: 'unknown', purgedAt: null });
+    ).toMatchObject({
+      state: 'purged',
+      revision: pendingMissing.revision + 1,
+      purgedAt: expect.any(String),
+    });
 
+    // The original response is independent of the later terminal state.
+    await expect(fixture.operations.purge(context, availableRequest)).resolves.toEqual(
+      availableResult
+    );
     expect(inspectCalls).toBe(2);
     expect(purgeCalls).toBe(0);
     expect(
@@ -1654,7 +1666,7 @@ describe('Worker environment operations', () => {
     ).toEqual(siblingBefore);
   });
 
-  it('settles an uncertain purge as unknown and does not redispatch it', async () => {
+  it('keeps an uncertain purge Deleting and does not redispatch the same request', async () => {
     let purgeCalls = 0;
     const fixture = await createFixture({
       purgeStorage: async () => {
@@ -1673,7 +1685,10 @@ describe('Worker environment operations', () => {
     const first = await fixture.operations.purge(context, input);
     const replayed = await fixture.operations.purge(context, input);
 
-    expect(first).toMatchObject({ outcome: 'unknown', environment: { state: 'unknown' } });
+    expect(first).toMatchObject({
+      outcome: 'unknown',
+      environment: { state: 'purge-pending', revision: input.expectedRevision + 1 },
+    });
     expect(replayed).toEqual(first);
     expect(purgeCalls).toBe(1);
   });
@@ -1727,7 +1742,7 @@ import {
 } from './src/worker-environments/worker-environment-operations.ts';
 
 
-const { cut, dataRoot, actor, workspaceId, storageRef, expectedRevision, requestId } =
+const { cut, dataRoot, actor, workspaceId, storageRef, expectedRevision, requestId, expireDelete } =
   JSON.parse(readFileSync(0, 'utf8'));
 const coreDb = openCoreDb(dataRoot);
 const store = new FsStore({ dataRoot });
@@ -1749,7 +1764,10 @@ const operations = createWorkerEnvironmentOperations({
   purgeDecisions: {
     markPending: async (input) => {
       if (cut === 'before-reservation') await stop(cut);
-      const pending = await baseDecisions.markPending(input);
+      const pending = await baseDecisions.markPending({
+        ...input,
+        ...(expireDelete ? { deleteDeadlineAt: new Date(Date.now() + 1).toISOString() } : {}),
+      });
       if (cut === 'after-reservation-before-send') {
         await stop(cut, { pendingRevision: pending.revision, pendingState: pending.state });
       }
@@ -1964,7 +1982,7 @@ async function reopenPublicWorkerEnvironmentApp(
 }
 
 /** Runs the public purge producer in a child process and stops at the named crash boundary. */
-async function runStoppedPurgeProducer(cut: Hp28ProducerCut) {
+async function runStoppedPurgeProducer(cut: Hp28ProducerCut, expireDelete = false) {
   const seed = await createFixture();
   const { dataRoot } = seed.coreDb;
   cleanupRoots.push(dataRoot);
@@ -1989,6 +2007,7 @@ async function runStoppedPurgeProducer(cut: Hp28ProducerCut) {
     timeout: 60_000,
     input: JSON.stringify({
       cut,
+      expireDelete,
       dataRoot,
       actor,
       workspaceId: seed.workspaceId,
@@ -2033,7 +2052,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     });
   });
 
-  it('recovers a pending purge stopped before Host take via one correlated storage.inspect, zero destructive sends, and retained->idle settlement', async () => {
+  it('recovers a pending purge stopped before Host take via one correlated storage.inspect, zero destructive sends, and no transition out of Deleting', async () => {
     const crashed = await runStoppedPurgeProducer('after-reservation-before-send');
     const pendingRevision = crashed.initialBinding.revision + 1;
     expect(crashed.stopped).toMatchObject({
@@ -2079,7 +2098,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     expect(await staleOldResponse.json()).toMatchObject({ code: 'revision_conflict' });
     expect(reopened.effectCalls).toEqual([]);
 
-    // Fresh confirmation at the pending revision issues one inspect and settles retained -> idle.
+    // An available volume proves retention but does not cancel Deleting.
     const recoveryRequestId = randomUUID();
     const response = await reopened.publicPurge(crashed.workspaceId, {
       storageRef: crashed.initialBinding.storageRef,
@@ -2094,8 +2113,8 @@ describe('HP28 pending Worker environment purge recovery', () => {
       storageRef: crashed.initialBinding.storageRef,
       environment: {
         storageRef: crashed.initialBinding.storageRef,
-        state: 'idle',
-        revision: pendingRevision + 1,
+        state: 'purge-pending',
+        revision: pendingRevision,
       },
     });
     expect(reopened.effectCalls).toEqual([
@@ -2109,8 +2128,8 @@ describe('HP28 pending Worker environment purge recovery', () => {
 
     const settled = reopened.readBinding(crashed.initialBinding.storageRef)!;
     expect(settled).toMatchObject({
-      state: 'idle',
-      revision: pendingRevision + 1,
+      state: 'purge-pending',
+      revision: pendingRevision,
       purgedAt: null,
     });
     expect(
@@ -2119,8 +2138,8 @@ describe('HP28 pending Worker environment purge recovery', () => {
         .filter((receipt) => receipt.requestId === recoveryRequestId)
     ).toHaveLength(1);
 
-    // Retained idle association remains selectable and still blocks Workspace deletion.
-    expect(
+    // A retained Deleting association is fenced and still blocks Workspace deletion.
+    expect(() =>
       reopened.operations.select(
         { actor: crashed.actor, workspaceId: crashed.workspaceId },
         {
@@ -2133,7 +2152,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
           taskId: null,
         }
       )
-    ).toMatchObject({ selected: { storageRef: settled.storageRef, revision: settled.revision } });
+    ).toThrow('Worker storage is fenced.');
     expect(
       readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
         isWorkspaceWorkerStorageProvedAbsent({ sqlite }, crashed.workspaceId)
@@ -2158,7 +2177,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
       hostInspectState: 'missing' as const,
     },
   ]) {
-    it(`recovers a pending purge with ${label} to unknown with null purgedAt and fences selection, retry, and deletion`, async () => {
+    it(`inspects ${label} and keeps only verified erasure out of the deletion census`, async () => {
       const crashed = await runStoppedPurgeProducer(cut);
       const pendingRevision = crashed.initialBinding.revision + 1;
 
@@ -2168,8 +2187,8 @@ describe('HP28 pending Worker environment purge recovery', () => {
           return {
             storageRef: crashed.initialBinding.storageRef,
             state: hostInspectState,
-            scopeDigest: `sha256:${'0'.repeat(64)}`,
-            layoutDigest: `sha256:${'0'.repeat(64)}`,
+            scopeDigest: crashed.initialBinding.scopeDigest,
+            layoutDigest: crashed.initialBinding.layoutDigest,
             attachment: null,
             capacity: { availableBytes: 512, totalBytes: 1024 },
             targets: [],
@@ -2185,15 +2204,18 @@ describe('HP28 pending Worker environment purge recovery', () => {
       });
       expect(response.status).toBe(200);
       const body = (await response.json()) as PurgeWorkerEnvironmentResponse;
+      const erased = hostInspectState === 'missing';
       expect(body).toMatchObject({
-        outcome: 'unknown',
+        outcome: erased ? 'purged' : 'unknown',
         requestId: recoveryRequestId,
         storageRef: crashed.initialBinding.storageRef,
-        environment: {
-          storageRef: crashed.initialBinding.storageRef,
-          state: 'unknown',
-          revision: pendingRevision + 1,
-        },
+        environment: erased
+          ? null
+          : {
+              storageRef: crashed.initialBinding.storageRef,
+              state: 'purge-pending',
+              revision: pendingRevision,
+            },
       });
       expect(reopened.effectCalls).toEqual([
         expect.objectContaining({
@@ -2205,12 +2227,12 @@ describe('HP28 pending Worker environment purge recovery', () => {
 
       const settled = reopened.readBinding(crashed.initialBinding.storageRef)!;
       expect(settled).toMatchObject({
-        state: 'unknown',
-        revision: pendingRevision + 1,
-        purgedAt: null,
+        state: erased ? 'purged' : 'purge-pending',
+        revision: erased ? pendingRevision + 1 : pendingRevision,
+        purgedAt: erased ? expect.any(String) : null,
       });
 
-      // Unknown storage refuses selection, destructive retry at the settled revision, and Workspace deletion.
+      // Neither Deleted nor Deleting permits selection or a second destructive send.
       expect(() =>
         reopened.operations.select(
           { actor: crashed.actor, workspaceId: crashed.workspaceId },
@@ -2224,20 +2246,41 @@ describe('HP28 pending Worker environment purge recovery', () => {
             taskId: null,
           }
         )
-      ).toThrow();
-      const destructiveRetry = await reopened.publicPurge(crashed.workspaceId, {
+      ).toThrow(erased ? 'Worker environment was not found.' : 'Worker storage is fenced.');
+      const replay = await reopened.publicPurge(crashed.workspaceId, {
+        storageRef: settled.storageRef,
+        expectedRevision: pendingRevision,
+        requestId: recoveryRequestId,
+      });
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toEqual(body);
+      expect(reopened.effectCalls).toHaveLength(1);
+      const retry = await reopened.publicPurge(crashed.workspaceId, {
         storageRef: settled.storageRef,
         expectedRevision: settled.revision,
         requestId: randomUUID(),
       });
-      expect(destructiveRetry.status).toBe(409);
-      expect(await destructiveRetry.json()).toMatchObject({ code: 'purge_blocked' });
-      expect(reopened.effectCalls).toHaveLength(1);
+      if (erased) {
+        expect(retry.status).toBe(404);
+        expect(await retry.json()).toMatchObject({ code: 'not_found' });
+        expect(reopened.effectCalls).toHaveLength(1);
+      } else {
+        expect(retry.status).toBe(200);
+        expect(await retry.json()).toMatchObject({
+          outcome: 'unknown',
+          environment: { state: 'purge-pending', revision: pendingRevision },
+        });
+        expect(reopened.effectCalls.map(({ kind }) => kind)).toEqual([
+          'storage.inspect',
+          'storage.inspect',
+        ]);
+      }
+      expect(reopened.readBinding(settled.storageRef)).toEqual(settled);
       expect(
         readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
           isWorkspaceWorkerStorageProvedAbsent({ sqlite }, crashed.workspaceId)
         )
-      ).toBe(false);
+      ).toBe(erased);
     }, 90_000);
   }
 
@@ -2517,11 +2560,17 @@ describe('HP28 pending Worker environment purge recovery', () => {
     const [firstDone, sameKeyDone] = await Promise.all([first, sameKey]);
     expect(firstDone.status).toBe(200);
     expect(sameKeyDone.status).toBe(200);
-    expect(await sameKeyDone.json()).toEqual(await firstDone.json());
+    const firstBody = await firstDone.json();
+    expect(firstBody).toMatchObject({
+      outcome: 'retained',
+      environment: { state: 'purge-pending', revision: pendingRevision },
+    });
+    expect(await sameKeyDone.json()).toEqual(firstBody);
     expect(reopened.effectCalls.length).toBe(inspectCountBefore + 1);
     expect(reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
-      state: 'idle',
-      revision: pendingRevision + 1,
+      state: 'purge-pending',
+      revision: pendingRevision,
+      purgedAt: null,
     });
   }, 90_000);
 
@@ -2533,7 +2582,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     'omitted-inactive-target',
     'duplicate-target-pairs',
   ] as const) {
-    it(`rejects false retention on pending purge recovery for ${defect} and settles unknown`, async () => {
+    it(`rejects false retention on pending purge recovery for ${defect} without retiring the Deleting volume`, async () => {
       const fixture = await createFixture();
       cleanupRoots.push(fixture.coreDb.dataRoot);
       const owner = await attachmentOwner(fixture.coreDb, fixture.workspaceId, fixture.threadId);
@@ -2659,18 +2708,18 @@ describe('HP28 pending Worker environment purge recovery', () => {
       expect(await response.json()).toMatchObject({
         outcome: 'unknown',
         storageRef: pending.storageRef,
-        environment: { state: 'unknown', revision: pending.revision + 1 },
+        environment: { state: 'purge-pending', revision: pending.revision },
       });
       expect(reopened.readBinding(pending.storageRef)).toMatchObject({
-        state: 'unknown',
-        revision: pending.revision + 1,
+        state: 'purge-pending',
+        revision: pending.revision,
         purgedAt: null,
       });
     });
   }
 
-  it('handles partial-commit recovery cuts: inspect-before-CAS, CAS-before-receipt, and receipt-before-reply across reopen', async () => {
-    const crashed = await runStoppedPurgeProducer('after-reservation-before-send');
+  it('handles V8 partial commits: inspect-before-CAS and CAS-before-receipt across reopen', async () => {
+    const crashed = await runStoppedPurgeProducer('after-reservation-before-send', true);
     const pendingRevision = crashed.initialBinding.revision + 1;
 
     // Cut A: inspection returned before CAS committed -> pending remains inspectable at pendingRevision.
@@ -2700,6 +2749,8 @@ describe('HP28 pending Worker environment purge recovery', () => {
         },
       },
     });
+    const expired = firstBoot.readBinding(crashed.initialBinding.storageRef)!;
+    expect(Date.parse(expired.deleteDeadlineAt!)).toBeLessThanOrEqual(Date.now());
     const abortedBeforeCas = await firstBoot.publicPurge(crashed.workspaceId, {
       storageRef: crashed.initialBinding.storageRef,
       expectedRevision: pendingRevision,
@@ -2750,8 +2801,9 @@ describe('HP28 pending Worker environment purge recovery', () => {
     refuseReceipt.mockRestore();
     void publishReceipt;
     expect(secondBoot.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
-      state: 'idle',
+      state: 'unknown',
       revision: pendingRevision + 1,
+      deleteLossReason: 'unresolved_cleanup',
       purgedAt: null,
     });
 
@@ -2764,17 +2816,46 @@ describe('HP28 pending Worker environment purge recovery', () => {
     expect(await staleReplayWithoutReceipt.json()).toMatchObject({ code: 'revision_conflict' });
     expect(secondBoot.effectCalls).toHaveLength(1);
 
-    // Cut C: reserve a fresh pending revision, settle with receipt committed before reply, then replay across Boot with zero effects.
-    const baseDecisions = admittedWorkerStoragePurgeDecisions(
-      secondBoot.coreDb,
-      secondBoot.nativeOwner
-    );
-    const secondPending = await baseDecisions.markPending({
-      authorizePurge: () => true,
-      expectedRevision: pendingRevision + 1,
-      hasSurvivingReferences: () => false,
+    await shutdownControlStoreWorkerClient();
+    secondBoot.coreDb.sqlite.close();
+    const recovered = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor);
+    const retryLost = await recovered.publicPurge(crashed.workspaceId, {
       storageRef: crashed.initialBinding.storageRef,
+      expectedRevision: pendingRevision + 1,
+      requestId: randomUUID(),
     });
+    expect(retryLost.status).toBe(409);
+    expect(await retryLost.json()).toMatchObject({ code: 'purge_blocked' });
+    expect(recovered.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+      state: 'unknown',
+      revision: pendingRevision + 1,
+      deleteLossReason: 'unresolved_cleanup',
+      purgedAt: null,
+    });
+    expect(recovered.effectCalls).toEqual([]);
+  });
+
+  // Cut C cannot reserve the Lost volume again: use a separately admitted Deleting volume.
+  it('replays the committed V8 receipt after reply loss on a fresh volume with zero effects across reopen', async () => {
+    const crashed = await runStoppedPurgeProducer('after-reservation-before-send', true);
+    const secondBoot = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor, {
+      onEffect: () => ({
+        storageRef: crashed.initialBinding.storageRef,
+        state: 'available',
+        scopeDigest: crashed.initialBinding.scopeDigest,
+        layoutDigest: crashed.initialBinding.layoutDigest,
+        attachment: null,
+        capacity: { availableBytes: 512, totalBytes: 1024 },
+        targets: crashed.initialBinding.targets.map(({ target, volumeRef, initialized }) => ({
+          target,
+          volumeRef,
+          initialized,
+        })),
+      }),
+    });
+    const secondPending = secondBoot.readBinding(crashed.initialBinding.storageRef)!;
+    expect(secondPending.state).toBe('purge-pending');
+    expect(Date.parse(secondPending.deleteDeadlineAt!)).toBeLessThanOrEqual(Date.now());
     const completeReceiptKey = randomUUID();
     const settledResponse = await secondBoot.publicPurge(crashed.workspaceId, {
       storageRef: secondPending.storageRef,
@@ -2784,9 +2865,10 @@ describe('HP28 pending Worker environment purge recovery', () => {
     expect(settledResponse.status).toBe(200);
     const settledBody = (await settledResponse.json()) as PurgeWorkerEnvironmentResponse;
     expect(settledBody).toMatchObject({
-      outcome: 'retained',
-      environment: { state: 'idle', revision: secondPending.revision + 1 },
+      outcome: 'unknown',
+      environment: { state: 'unknown', revision: secondPending.revision + 1 },
     });
+    expect(secondBoot.effectCalls.map(({ kind }) => kind)).toEqual(['storage.inspect']);
 
     await shutdownControlStoreWorkerClient();
     secondBoot.coreDb.sqlite.close();
@@ -2801,8 +2883,9 @@ describe('HP28 pending Worker environment purge recovery', () => {
     expect(await replayedAfterBoot.json()).toEqual(settledBody);
     expect(thirdBoot.effectCalls).toEqual([]);
     expect(thirdBoot.readBinding(secondPending.storageRef)).toMatchObject({
-      state: 'idle',
+      state: 'unknown',
       revision: secondPending.revision + 1,
+      deleteLossReason: 'unresolved_cleanup',
       purgedAt: null,
     });
   });

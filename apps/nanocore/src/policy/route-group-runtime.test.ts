@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -31,6 +32,10 @@ import { createOperationEngine } from '../operation-invocation.js';
 import { readAdmittedPolicyDocument } from '../policy/configuration.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import {
@@ -55,7 +60,7 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const request: unknown = args[0];
+        const request: unknown = controlWorkerRequest(args[0]);
         if (
           isRecord(request) &&
           request.operation === 'access-token-verification' &&
@@ -67,7 +72,7 @@ vi.mock('node:worker_threads', async (load) => {
         return super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const reply = args[0];
+        const reply: unknown = controlWorkerReply(args[0]);
         if (
           event === 'message' &&
           isRecord(reply) &&

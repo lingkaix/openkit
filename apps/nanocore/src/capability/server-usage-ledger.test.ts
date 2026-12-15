@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,10 +15,13 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import type { ControlWorkerRequest } from '../storage/control-store-worker-protocol.js';
 import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { withServerWorkProducer } from '../storage/server-work-command.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
 import {
@@ -441,9 +445,9 @@ it('never diagnoses a failure or retries a second Server measurement after an un
     this: Worker,
     ...args: Parameters<Worker['postMessage']>
   ) {
-    const request = args[0] as ControlWorkerRequest;
+    const request = controlWorkerRequest(args[0]);
     if (
-      request.operation === 'server-work-owner' &&
+      request?.operation === 'server-work-owner' &&
       request.mutation.kind === 'settle' &&
       request.mutation.receipt.intent.verb === 'settle-usage'
     )
@@ -456,17 +460,17 @@ it('never diagnoses a failure or retries a second Server measurement after an un
     event: string | symbol,
     ...args: unknown[]
   ) {
-    const reply = args[0] as { id?: number; status?: string; operation?: string } | undefined;
+    const reply = controlWorkerReply(args[0]);
     if (
       !dropped &&
       event === 'message' &&
       settlementId !== undefined &&
       reply?.id === settlementId &&
-      reply.operation === 'server-work-owner' &&
-      reply.status === 'ok'
+      reply.status === 'ok' &&
+      reply.operation === 'server-work-owner'
     ) {
       dropped = true;
-      return emit.call(this, 'message', { ...reply, version: 99 });
+      return emit.call(this, 'message', { ...(args[0] as object), protocolVersion: 99 });
     }
     return emit.apply(this, [event, ...args]);
   });
@@ -483,9 +487,10 @@ it('never diagnoses a failure or retries a second Server measurement after an un
     ).rejects.toThrow();
     expect(dropped).toBe(true);
     expect(
-      posted.mock.calls.filter(
-        ([value]) => value.operation === 'server-work-owner' && value.mutation.kind === 'settle'
-      )
+      posted.mock.calls.filter(([frame]) => {
+        const request = controlWorkerRequest(frame);
+        return request?.operation === 'server-work-owner' && request.mutation.kind === 'settle';
+      })
     ).toHaveLength(1);
     expect(f.readUsage()).toEqual([expect.objectContaining({ quantity: 4 })]);
     expect(f.readCalls()).toEqual([

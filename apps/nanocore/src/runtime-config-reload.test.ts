@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { connect, createServer, type ServerHttp2Session } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { getNanoHostTransportSessionAuthority } from './app.js';
 import transportRevision from './auth/nanohost-transport-revision.json' with { type: 'json' };
@@ -235,24 +236,39 @@ describe('NanoHost restart-required reload fencing', () => {
 
         // Direct callers and public operations must cross the same reload fence.
         if (mode === 'read-failed') {
-          const failure = new Error('Synthetic readiness observation read failed.');
-          // The readiness observation is read on the admitted NanoHost owner's read connection.
-          const observation = nanoHostStorage.value.owner.read((sqlite) => sqlite);
-          if (observation.state !== 'ready')
-            throw new Error('NanoHost fixture read is unavailable.');
-          const prepare = observation.value.prepare.bind(observation.value);
           const targetBeforeReload = readAdmittedTarget(coreDb, host.identityId);
+          // W6: force the actual read worker to reject only this target's snapshot as stale.
+          const post = Worker.prototype.postMessage;
+          let injected = false;
           const readFailure = vi
-            .spyOn(observation.value, 'prepare')
-            .mockImplementation((sql: string) => {
-              if (sql.includes('target_id AS targetId') && sql.includes('WHERE identity_id = ?'))
-                throw failure;
-              return prepare(sql);
+            .spyOn(Worker.prototype, 'postMessage')
+            .mockImplementation(function (this: Worker, frame, transferList) {
+              const request = frame?.request;
+              if (
+                frame?.kind === 'read-snapshot' &&
+                request?.queryName === 'nanohost.runtime-target' &&
+                request.params.targetId === host.identityId
+              ) {
+                injected = true;
+                return post.call(
+                  this,
+                  {
+                    ...frame,
+                    request: {
+                      ...request,
+                      expectedOpeningGeneration: request.expectedOpeningGeneration + 1,
+                    },
+                  },
+                  transferList
+                );
+              }
+              return post.call(this, frame, transferList);
             });
           try {
             await expect(manager.reload({ mode: 'safe' })).rejects.toThrow(
               'NanoHost transport storage is unavailable.'
             );
+            expect(injected).toBe(true);
             expect(authority.mayCarryWork(sessions[0]!)).toBe(false);
             expect(authority.mayCarryWork(sessions[1]!)).toBe(false);
             expect(authority.authoritativeGeneration(host.identityId)).toBeNull();

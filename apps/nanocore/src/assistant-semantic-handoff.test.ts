@@ -66,6 +66,7 @@ import { allocateRetrievalTraceId, readTurnRetrievalTraces } from './storage/ret
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';
 import { createApp } from './test-support/app.js';
 import { confirmContextDefaultsForApp } from './test-support/context-defaults.js';
+import { controlWorkerReply } from './test-support/control-native-transport.js';
 import {
   createDemoWorkspaceForUser,
   seedRetainedPersonalWorkspace,
@@ -177,8 +178,8 @@ vi.mock('node:worker_threads', async (load) => {
         this.readerGate = new Int32Array(gate);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const value = args[0] as { operation?: string; status?: string } | undefined;
-        if (event === 'message' && value?.operation === 'shutdown' && value.status === 'ok') {
+        const value = controlWorkerReply(args[0]);
+        if (event === 'message' && value?.status === 'ok' && value.operation === 'shutdown') {
           if (this.readerGate && Atomics.load(this.readerGate, 0) === 1)
             Atomics.add(this.readerGate, 5, 1);
         }

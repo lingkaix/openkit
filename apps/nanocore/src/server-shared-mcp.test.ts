@@ -52,6 +52,7 @@ import { users } from './storage/schema/index.js';
 import { openAdmittedTestNanoHost } from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';
 import { createApp } from './test-support/app.js';
+import { controlWorkerReply } from './test-support/control-native-transport.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './test-support/local-user.js';
 import { createMcpHttpStub } from './test-support/mcp-http-stub.js';
@@ -1563,7 +1564,7 @@ describe.skipIf(process.platform === 'win32')(
         event: string | symbol,
         ...args: unknown[]
       ) {
-        const reply = args[0] as
+        const reply = controlWorkerReply(args[0]) as
           | {
               operation?: string;
               status?: string;

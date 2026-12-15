@@ -12,6 +12,10 @@ import {
   type AttentionSource,
   enqueueAttentionInDb,
 } from '../notifications/attention.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { createTestCoreDb } from '../test-support/store.js';
 import { sendCommunicationAttention } from './communication-attention.js';
@@ -51,7 +55,7 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const message: unknown = args[0];
+        const message = controlWorkerRequest(args[0]);
         if (isControlWorkerRequest(message)) {
           fault.posts.push(message.operation);
           if (message.operation === 'communication-owner' && message.stage === 'claim-attention') {
@@ -62,7 +66,7 @@ vi.mock('node:worker_threads', async (load) => {
         return super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const reply = args[0];
+        const reply: unknown = controlWorkerReply(args[0]);
         if (
           event === 'message' &&
           isRecord(reply) &&
@@ -81,10 +85,13 @@ vi.mock('node:worker_threads', async (load) => {
         ) {
           if (fault.replyId && isRecord(reply.result.delivery)) {
             args[0] = {
-              ...reply,
-              result: {
-                ...reply.result,
-                delivery: { ...reply.result.delivery, id: fault.replyId },
+              ...(args[0] as object),
+              reply: {
+                ...reply,
+                result: {
+                  ...reply.result,
+                  delivery: { ...reply.result.delivery, id: fault.replyId },
+                },
               },
             };
           }

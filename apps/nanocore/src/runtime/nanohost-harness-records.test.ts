@@ -969,8 +969,8 @@ describe('private NanoHost Harness records', () => {
       // Captured from this owner's real producer at 4a8a9d649; mixed-case names distinguish the old encoding.
       const historical = {
         bytes:
-          '{"adapterId":"codex","bindingCompatibilityKey":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",' +
-          '"launchId":"launch_01a17954-0338-78b0-9e29-db2975371867","harnessHandleId":"agent-session-binding-1",' +
+          '{"adapterId":"codex","agentSessionCompatibilityKey":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",' +
+          '"agentSessionId":"as_01a17954-0338-78b0-9e29-db2975371867","agentSessionRuntimeBindingId":"agent-session-binding-1",' +
           '"capabilityLoopbackCredentialHash":"6c1d63bbdab437c54368cbbd8886a886a79ad977297e265eebf1f5f5f01533b9",' +
           '"effectiveSetupGeneration":1,"inferenceLoopbackCredentialHash":"56d5fa7333f6d747db42c239407e5da4c32f4c79f35d092b134fd35a402d9c5c",' +
           '"nativeEnvironment":{"a":"e\u0301","Z":"\u00e9"},"resume":null,' +

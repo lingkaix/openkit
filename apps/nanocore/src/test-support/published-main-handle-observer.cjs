@@ -333,11 +333,12 @@
       });
     const post = threads.Worker.prototype.postMessage;
     threads.Worker.prototype.postMessage = function (...args) {
-      const request = args[0];
+      const frame = args[0];
+      const request = frame?.kind === 'core-write-command' ? frame.command : undefined;
       if (
         !request ||
         typeof request !== 'object' ||
-        typeof request.id !== 'number' ||
+        typeof frame.id !== 'number' ||
         typeof request.operation !== 'string' ||
         (request.operation !== 'shutdown' && typeof request.database !== 'string')
       )
@@ -358,7 +359,8 @@
       if (!workerIds.has(this)) {
         const worker = ++nextWorker;
         workerIds.set(this, worker);
-        this.on('message', (reply) => {
+        this.on('message', (response) => {
+          const reply = response?.kind === 'core-write-reply' ? response.reply : undefined;
           if (!reply || typeof reply !== 'object' || typeof reply.id !== 'number') return;
           const key = `${worker}:${reply.id}`;
           const original = pending.get(key);
@@ -390,13 +392,13 @@
           closingDatabase: databaseForPhysical(aliasPaths.get(request.database)),
         });
       const worker = workerIds.get(this),
-        key = `${worker}:${request.id}`;
+        key = `${worker}:${frame.id}`;
       if (pending.has(key)) error('duplicate-request', undefined);
       else if (pending.size >= pendingLimit) overflow = true;
       else {
         const original = {
           worker,
-          rpc: request.id,
+          rpc: frame.id,
           scope,
           operation: request.operation,
           publicOrdinal: publicContext.getStore() ?? null,

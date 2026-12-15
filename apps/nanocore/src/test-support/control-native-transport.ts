@@ -2,6 +2,57 @@ import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { Worker as NativeWorker, WorkerOptions } from 'node:worker_threads';
 import { expect, vi } from 'vitest';
+import type {
+  ControlWorkerReply,
+  ControlWorkerRequest,
+} from '../storage/control-store-worker-protocol.js';
+import type {
+  CoreWriteWireCommandEnvelope,
+  CoreWriteWireReplyEnvelope,
+} from '../storage/core-write-ports.js';
+
+/** Observe only ordinary command payloads; lifecycle barriers have a separate protocol. */
+export function controlWorkerRequest(value: unknown): ControlWorkerRequest | undefined {
+  const wire = value as CoreWriteWireCommandEnvelope | undefined;
+  if (wire?.kind !== 'core-write-command') return undefined;
+  return { ...wire.command, version: wire.protocolVersion, id: wire.id } as ControlWorkerRequest;
+}
+
+/** Keep the envelope intact for forwarding, including the real decision ACK. */
+export function controlWorkerReply(value: unknown): ControlWorkerReply | undefined {
+  const wire = value as CoreWriteWireReplyEnvelope | undefined;
+  return wire?.kind === 'core-write-reply' ? (wire.reply as ControlWorkerReply) : undefined;
+}
+
+/** R6 can reattach the same files once and read back, but may not replay a mutation. */
+export function expectOnlyReattachAndReads(posts: readonly unknown[], since: number): void {
+  const opened = new Map<string, Extract<ControlWorkerRequest, { operation: 'open' }>>();
+  for (const frame of posts.slice(0, since)) {
+    const request = controlWorkerRequest(frame);
+    if (request?.operation === 'open') opened.set(request.database, request);
+  }
+  for (const frame of posts.slice(since)) {
+    const request = controlWorkerRequest(frame);
+    if (request?.operation === 'open') {
+      const prior = opened.get(request.database);
+      if (!prior?.openingGeneration)
+        throw new Error('Reattachment did not match an original opening.');
+      expect(request).toEqual({
+        ...prior,
+        id: request.id,
+        create: false,
+        openingGeneration: prior.openingGeneration + 1,
+      });
+      opened.delete(request.database);
+    } else {
+      expect(frame).toMatchObject({
+        kind: expect.stringMatching(
+          /^(read-product-readback|read-register-opening|read-snapshot)$/
+        ),
+      });
+    }
+  }
+}
 
 /** Only current family facts select an ACK; no SQL, callback or response body crosses the wire. */
 type ServerPermissionAckSelection =
@@ -35,8 +86,9 @@ export function nativeCommitWorker(Worker: typeof NativeWorker): typeof NativeWo
       transferList?: readonly import('node:worker_threads').Transferable[]
     ): void {
       const hold = interception.policyAck;
-      if (hold && value && typeof value === 'object') {
-        const request = value as {
+      const command = hold && controlWorkerRequest(value);
+      if (hold && command) {
+        const request = command as {
           id?: number;
           operation?: string;
           database?: string;
@@ -84,7 +136,7 @@ export function nativeCommitWorker(Worker: typeof NativeWorker): typeof NativeWo
     }
     override emit(event: string | symbol, ...args: unknown[]): boolean {
       const selected = this.policyRequest;
-      const value = args[0] as { id?: number; status?: string; operation?: string } | undefined;
+      const value = controlWorkerReply(args[0]);
       if (
         event === 'message' &&
         selected &&
@@ -101,6 +153,11 @@ export function nativeCommitWorker(Worker: typeof NativeWorker): typeof NativeWo
       return super.emit(event, ...args);
     }
     constructor(filename: string | URL, options?: WorkerOptions) {
+      // Only Core writer hosts carry hostIndex. A read-only snapshot COMMIT is not a writer ACK.
+      if (typeof options?.workerData?.hostIndex !== 'number') {
+        super(filename, options);
+        return;
+      }
       const require = createRequire(import.meta.url);
       const prelude = `
         const {workerData, parentPort} = require('node:worker_threads');
@@ -115,9 +172,10 @@ export function nativeCommitWorker(Worker: typeof NativeWorker): typeof NativeWo
         parentPort.on = function(event, listener) {
           if (event !== 'message') return on.call(this, event, listener);
           return on.call(this, event, function(value, ...args) {
-            if (Atomics.load(bootEntropy, 0) === 1 && value?.operation === 'capability' &&
-                value.input?.kind === 'server-permission' &&
-                value.input.stage?.kind === 'boot' && value.input.stage.bootId === 'boot_entropy') {
+            const command = value?.kind === 'core-write-command' ? value.command : undefined;
+            if (Atomics.load(bootEntropy, 0) === 1 && command?.operation === 'capability' &&
+                command.input?.kind === 'server-permission' &&
+                command.input.stage?.kind === 'boot' && command.input.stage.bootId === 'boot_entropy') {
               Atomics.add(bootEntropy, 1, 1);
               selectedBootEntropy = true;
             }

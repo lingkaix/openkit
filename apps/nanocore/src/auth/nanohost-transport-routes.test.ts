@@ -52,6 +52,7 @@ import {
   type CreateAppOptions,
   createAppWithLocalIdentity as createApp,
 } from '../test-support/app.js';
+import { controlWorkerRequest } from '../test-support/control-native-transport.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
 import { sandboxFixture } from '../test-support/sandbox-fixture.js';
@@ -2263,13 +2264,13 @@ describe('NanoHost transport App API safe-sink routes', () => {
         this: Worker,
         ...args: Parameters<Worker['postMessage']>
       ) {
-        const message = args[0] as {
+        const message = controlWorkerRequest(args[0]) as {
           operation?: string;
           mutation?: { kind: string; input: { kind?: string } };
         };
         // The real native enrollment is posted only after the exclusive slot write.
         if (
-          message.operation === 'nanohost-owner' &&
+          message?.operation === 'nanohost-owner' &&
           message.mutation?.kind === 'transport' &&
           message.mutation.input.kind === 'enroll'
         ) {
@@ -2405,13 +2406,14 @@ describe('definition-derived deployment administration cutover', () => {
       .mockImplementation((options) =>
         createAdminReadFixture({
           ...options,
-          async afterNanoHostTransportAcknowledgement(read, signal) {
+          async readNanoHostTargetAsync(id, signal) {
             if (held) {
               queued.resolve(signal);
               await ack.promise;
             }
             signal?.throwIfAborted();
-            return read();
+            if (held) readWhileHeld();
+            return options.readNanoHostTargetAsync!(id, signal);
           },
           readNanoHostTarget: (id) => {
             if (!held) return options.readNanoHostTarget!(id);
@@ -2462,7 +2464,7 @@ describe('definition-derived deployment administration cutover', () => {
         observedAt: '2026-10-03T00:00:03.000Z',
       });
 
-      // Model the admitted read being unavailable until the committing restart transition's ACK.
+      // Hold the real off-Main read at admission, before it takes the restart snapshot.
       // The operation itself still uses the real App admission and stored NanoHost projection.
       held = true;
       const request = new Request(`http://localhost${path}`, init);

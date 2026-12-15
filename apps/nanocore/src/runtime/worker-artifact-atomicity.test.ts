@@ -17,7 +17,7 @@ import {
   commandRequestKey,
   getCommandRequestRecordFromDb,
 } from '../storage/command-request-records.js';
-import { controlStoreFor } from '../storage/control-store.js';
+
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -93,6 +93,7 @@ vi.mock('node:worker_threads', async (load) => {
             ...options,
             eval: true,
             workerData: {
+              ...options?.workerData,
               databaseModule: createRequire(import.meta.url).resolve('better-sqlite3'),
               buffer: native.buffer,
             },
@@ -535,36 +536,38 @@ async function terminalPublication(f: Awaited<ReturnType<typeof fixture>>) {
     span: span(1),
   };
   for (const [index, kind] of (['terminal-publication', 'inspect-cleanup'] as const).entries()) {
-    controlStoreFor(f.workspaceDb.sqlite).write(() =>
-      writeExecutionJournalIntent(f.workspaceDb, {
-        execution,
-        stepId: kind,
-        parentStepId: null,
-        parent: null,
-        inspectedStep: null,
-        carriage: { operation: kind, requestId: randomUUID(), sequence: null, bindingRef: null },
-        control: {
-          definitionVersion: execution.definitionVersion,
-          kind,
-          target: null,
-          workId: f.turn.id,
-          operationId: null,
-          attemptId: null,
-          invocationId: randomUUID(),
-          actor: f.turn.triggerActor,
-          inputRefs: [],
-          outputRefs: [],
-          fingerprint: 'b'.repeat(64),
-          permittingDecisionRef: null,
-          authorityRefs: [],
-          retryDeclarationRef: null,
-          retryPermitted: false,
-          deadlineUnixNano: started + 60_000_000_000n,
-          physicalFenceRefs: [],
-        },
-        span: { ...span(index + 2), parentSpanId: execution.span.spanId },
-      })
-    );
+    f.workspaceDb.sqlite
+      .transaction(() =>
+        writeExecutionJournalIntent(f.workspaceDb, {
+          execution,
+          stepId: kind,
+          parentStepId: null,
+          parent: null,
+          inspectedStep: null,
+          carriage: { operation: kind, requestId: randomUUID(), sequence: null, bindingRef: null },
+          control: {
+            definitionVersion: execution.definitionVersion,
+            kind,
+            target: null,
+            workId: f.turn.id,
+            operationId: null,
+            attemptId: null,
+            invocationId: randomUUID(),
+            actor: f.turn.triggerActor,
+            inputRefs: [],
+            outputRefs: [],
+            fingerprint: 'b'.repeat(64),
+            permittingDecisionRef: null,
+            authorityRefs: [],
+            retryDeclarationRef: null,
+            retryPermitted: false,
+            deadlineUnixNano: started + 60_000_000_000n,
+            physicalFenceRefs: [],
+          },
+          span: { ...span(index + 2), parentSpanId: execution.span.spanId },
+        })
+      )
+      .immediate();
   }
   const root = await createExecutionStepJournalReader(f.workspaceDb, f.turn.owner).readExecution(
     execution.ref

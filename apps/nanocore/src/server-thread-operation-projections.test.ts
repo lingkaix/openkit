@@ -22,6 +22,7 @@ import { getControlStoreWorkerClient } from './storage/control-store-worker-clie
 import { openCoreDb, openWorkspaceDb } from './storage/db.js';
 import { applyMigrations } from './storage/migrate.js';
 import { createApp } from './test-support/app.js';
+import { expectOnlyReattachAndReads } from './test-support/control-native-transport.js';
 import { testGoalDomainProposal } from './test-support/goal-domain.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
@@ -32,6 +33,7 @@ import { createThread, updateThread } from './thread-routes.js';
 const commitBoundary = vi.hoisted(() => ({
   gate: undefined as SharedArrayBuffer | undefined,
   point: 'before' as 'before' | 'after',
+  posts: [] as unknown[],
   workers: [] as NativeWorker[],
 }));
 
@@ -50,6 +52,7 @@ vi.mock('node:worker_threads', async (load) => {
             Database.prototype.exec=function(sql) {
               const held=/^COMMIT$/i.test(sql) && Atomics.load(workerData.gate,0)===1;
               const hold=()=> {
+                Atomics.store(workerData.gate,4,workerData.workerIndex);
                 Atomics.store(workerData.gate,3,this.pragma('synchronous',{simple:true}));
                 Atomics.store(workerData.gate,1,1);
                 Atomics.wait(workerData.gate,2,0);
@@ -67,6 +70,8 @@ vi.mock('node:worker_threads', async (load) => {
             ...options,
             eval: true,
             workerData: {
+              ...options?.workerData,
+              workerIndex: commitBoundary.workers.length,
               databaseModule: createRequire(import.meta.url).resolve('better-sqlite3'),
               gate: new Int32Array(commitBoundary.gate),
               point: commitBoundary.point,
@@ -74,6 +79,10 @@ vi.mock('node:worker_threads', async (load) => {
           });
         } else super(filename, options);
         commitBoundary.workers.push(this);
+      }
+      override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
+        commitBoundary.posts.push(args[0]);
+        return super.postMessage(...args);
       }
     },
   };
@@ -209,6 +218,7 @@ async function productFixture() {
     await getControlStoreWorkerClient().shutdown();
     commitBoundary.gate = undefined;
     commitBoundary.workers = [];
+    commitBoundary.posts = [];
     if (db.sqlite.open) db.sqlite.close();
     if (coreDb.sqlite.open) coreDb.sqlite.close();
     rmSync(dataRoot, { recursive: true, force: true });
@@ -304,7 +314,7 @@ it('rolls back Server maintenance history when its native receipt insert fails',
 });
 
 it('publishes the public event cache and notification only after outer FULL COMMIT', async () => {
-  commitBoundary.gate = new SharedArrayBuffer(16);
+  commitBoundary.gate = new SharedArrayBuffer(5 * Int32Array.BYTES_PER_ELEMENT);
   commitBoundary.point = 'before';
   const gate = new Int32Array(commitBoundary.gate);
   const f = await productFixture();
@@ -354,7 +364,7 @@ it('publishes the public event cache and notification only after outer FULL COMM
 it.each(['before', 'after'] as const)(
   'inspects the original public request after writer loss %s outer COMMIT without replay',
   async (point) => {
-    commitBoundary.gate = new SharedArrayBuffer(16);
+    commitBoundary.gate = new SharedArrayBuffer(5 * Int32Array.BYTES_PER_ELEMENT);
     commitBoundary.point = point;
     const gate = new Int32Array(commitBoundary.gate);
     const f = await productFixture();
@@ -384,12 +394,15 @@ it.each(['before', 'after'] as const)(
     );
     expect(settled).toBe(false);
     expect(Atomics.load(gate, 3)).toBe(2);
-    await commitBoundary.workers.at(-1)!.terminate();
+    const workers = commitBoundary.workers.length;
+    const posts = commitBoundary.posts.length;
+    await commitBoundary.workers[Atomics.load(gate, 4)]!.terminate();
     const outcome = await command;
     expect(outcome.value).toBeUndefined();
     expect(outcome.error).toBeInstanceOf(Error);
     expect(outcome.error).not.toMatchObject({ commit: 'not-committed' });
-    expect(commitBoundary.workers).toHaveLength(1);
+    expectOnlyReattachAndReads(commitBoundary.posts, posts);
+    expect(commitBoundary.workers).toHaveLength(workers + 1);
     await getControlStoreWorkerClient().shutdown();
     f.db.sqlite.close();
     const reopened = new FsStore({ dataRoot: f.dataRoot });
@@ -627,7 +640,7 @@ it.each([
   async (boundary) => {
     const held = boundary === 'before' || boundary === 'after';
     if (held) {
-      commitBoundary.gate = new SharedArrayBuffer(16);
+      commitBoundary.gate = new SharedArrayBuffer(5 * Int32Array.BYTES_PER_ELEMENT);
       commitBoundary.point = boundary;
     }
     const f = await productFixture();

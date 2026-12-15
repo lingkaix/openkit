@@ -14,6 +14,11 @@ import { commandRequestKey, FsStore } from '../lib/store.js';
 import { OperationError } from '../operation-error.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { createApp, createAppWithLocalIdentity } from '../test-support/app.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+  expectOnlyReattachAndReads,
+} from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
@@ -173,14 +178,14 @@ vi.mock('node:worker_threads', async (load) => {
         faults.workers.push(this);
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const message = args[0] as {
+        const message = controlWorkerRequest(args[0]) as {
           operation?: string;
           id?: number;
           content?: ArrayBuffer;
         };
         if (
           faults.holdFailure &&
-          message.operation === 'transition' &&
+          message?.operation === 'transition' &&
           typeof message.id === 'number' &&
           message.content instanceof ArrayBuffer
         ) {
@@ -195,7 +200,7 @@ vi.mock('node:worker_threads', async (load) => {
         return super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const message = args[0] as
+        const message = controlWorkerReply(args[0]) as
           | {
               id?: number;
               status?: string;
@@ -743,10 +748,10 @@ it.each(kinds.flatMap((kind) => ([1, 2] as const).map((stage) => ({ kind, stage 
     release();
     expect((await pending).status).toBeGreaterThanOrEqual(400);
     expect(f.retained()).toEqual(retained);
-    expect(faults.posts).toHaveLength(count);
+    expectOnlyReattachAndReads(faults.posts, count);
     expect((await f.call()).status).toBe(201);
     expect(f.retained()).toEqual(retained);
-    expect(faults.posts).toHaveLength(count);
+    expectOnlyReattachAndReads(faults.posts, count);
     await f.cold();
     expect((await f.call()).status).toBe(201);
     expect(f.retained()).toEqual(retained);

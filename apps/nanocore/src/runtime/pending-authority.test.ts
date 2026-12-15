@@ -27,6 +27,7 @@ import {
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
+import { controlWorkerRequest } from '../test-support/control-native-transport.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { testGoalDomainProposal } from '../test-support/goal-domain.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -379,9 +380,11 @@ for (const operation of ['goal.plan.approve', 'goal.completion.accept'] as const
     let revocation: ReturnType<typeof f.revoke> | undefined;
     vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (value, transfer) {
       post.call(this, value, transfer);
+      const request = controlWorkerRequest(value);
       if (
-        value.operation === 'goal' &&
-        value.input.command.arguments.requestId === f.input.requestId
+        request?.operation === 'goal' &&
+        'command' in request.input &&
+        request.input.command.arguments.requestId === f.input.requestId
       ) {
         revocation = f.revoke();
       }

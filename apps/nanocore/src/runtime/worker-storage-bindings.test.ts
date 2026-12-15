@@ -74,6 +74,7 @@ const lostAllocationReply = vi.hoisted(() => ({
 }));
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
+  const { controlWorkerRequest } = await import('../test-support/control-native-transport.js');
   return {
     ...actual,
     Worker: class extends actual.Worker {
@@ -87,7 +88,8 @@ vi.mock('node:worker_threads', async (load) => {
             const { parentPort, workerData } = require('node:worker_threads');
             const post = parentPort.postMessage;
             const signal = workerData.purgeRaceSignal && new Int32Array(workerData.purgeRaceSignal);
-            parentPort.postMessage = function(value, ...args) {
+            parentPort.postMessage = function(frame, ...args) {
+              const value = frame?.kind === 'core-write-reply' ? frame.reply : undefined;
               if (workerData.lostStorageRef && value?.operation === 'nanohost-owner' &&
                   value.status === 'ok' && value.result?.kind === 'worker-storage-binding' &&
                   value.result.value?.storageRef === workerData.lostStorageRef &&
@@ -101,7 +103,7 @@ vi.mock('node:worker_threads', async (load) => {
                 Atomics.store(signal, 0, 1);
                 Atomics.notify(signal, 0);
               }
-              return post.call(this, value, ...args);
+              return post.call(this, frame, ...args);
             };
           `;
           const entry = options?.eval
@@ -121,7 +123,7 @@ vi.mock('node:worker_threads', async (load) => {
         }
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const message: unknown = args[0];
+        const message: unknown = controlWorkerRequest(args[0]);
         let selected = false;
         if (
           isRecord(message) &&

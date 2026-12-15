@@ -20,6 +20,7 @@ import {
 import { openCoreDb, serverStoragePath } from '../storage/db.js';
 import { coreDbPath, ensureLayout } from '../storage/fs-layout.js';
 import { applyNativeScopeMigrations } from '../storage/migrate.js';
+import { controlWorkerReply } from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { initializeTestCore } from '../test-support/store.js';
 import {
@@ -41,7 +42,7 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const reply = args[0];
+        const reply: unknown = controlWorkerReply(args[0]);
         if (
           reconciliationAck.hold &&
           event === 'message' &&

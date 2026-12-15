@@ -21,6 +21,7 @@ import { createVaultProviderCredentialResolver } from '../providers/vault-creden
 import { ControlStoreWorkerError } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { controlWorkerReply } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { testServerWorkOptions } from '../test-support/server-work-store.js';
 import { openTestNativeWorkspace, shutdownTestStoreWorker } from '../test-support/store.js';
@@ -505,7 +506,7 @@ function holdGatewayVaultReply(kind: 'use-create' | 'audit-insert') {
     event: string | symbol,
     ...args: unknown[]
   ) {
-    const reply = args[0] as
+    const reply = controlWorkerReply(args[0]) as
       | {
           operation?: string;
           status?: string;

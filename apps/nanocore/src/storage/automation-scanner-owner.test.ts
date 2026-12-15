@@ -6,7 +6,12 @@ import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AutomationStore } from '../lib/automation-store.js';
 import { FsStore } from '../lib/store.js';
-import { armCommit, armRollback, releaseCommit } from '../test-support/control-native-transport.js';
+import {
+  armCommit,
+  armRollback,
+  controlWorkerRequest,
+  releaseCommit,
+} from '../test-support/control-native-transport.js';
 
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -236,10 +241,10 @@ it.each(['refusal', 'unknown'] as const)(
     await nextTurn();
     expect(closed).toBe(false);
     if (outcome === 'unknown') {
-      const call = posted.mock.calls.findIndex(
-        ([request]) =>
-          request?.operation === 'automation-scanner' && request.input?.action === 'scan'
-      );
+      const call = posted.mock.calls.findIndex(([frame]) => {
+        const request = controlWorkerRequest(frame);
+        return request?.operation === 'automation-scanner' && request.input?.action === 'scan';
+      });
       if (call < 0) throw new Error('No actual scanner publication was posted.');
       expect(committed).not.toEqual(original);
       expect(

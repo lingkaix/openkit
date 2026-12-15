@@ -2,6 +2,10 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 // openkit-test-platform: posix
 
 import { createHash } from 'node:crypto';
@@ -101,13 +105,14 @@ vi.mock('node:worker_threads', async (load) => {
             const Database = require(workerData.databaseModule);
             const original = Database.prototype.exec;
             let selectedRequest = 0;
-            parentPort.on('message', (request) => {
-              if (request.operation === 'workspace-review-finish' &&
+            parentPort.on('message', (frame) => {
+              const request = frame?.command;
+              if (request?.operation === 'workspace-review-finish' &&
                   request.database === workerData.database &&
                   request.input.workspaceId === workerData.workspaceId &&
                   request.input.reviewId === workerData.reviewId &&
                   request.input.requestId === workerData.requestId &&
-                  request.id === Atomics.load(workerData.gate, 3)) selectedRequest = request.id;
+                  frame.id === Atomics.load(workerData.gate, 3)) selectedRequest = frame.id;
             });
             Database.prototype.exec = function(sql) {
               const result = original.call(this, sql);
@@ -129,6 +134,7 @@ vi.mock('node:worker_threads', async (load) => {
             ...options,
             eval: true,
             workerData: {
+              ...options?.workerData,
               ...target,
               gate: new Int32Array(target.gate),
               databaseModule: require.resolve('better-sqlite3'),
@@ -137,11 +143,12 @@ vi.mock('node:worker_threads', async (load) => {
         } else {
           super(filename, options);
         }
-        this.on('message', (reply) => {
+        this.on('message', (frame) => {
+          const reply = controlWorkerReply(frame);
           const selected = finishInterception.selected;
           if (
             selected?.worker === this &&
-            reply.id === selected.request.id &&
+            reply?.id === selected.request.id &&
             reply.status === 'ok'
           ) {
             selected.replied = true;
@@ -151,13 +158,14 @@ vi.mock('node:worker_threads', async (load) => {
 
       /** Selects only the exact original request; every message still uses the real transport. */
       override postMessage(
-        request: ControlWorkerRequest,
+        frame: unknown,
         transferList?: readonly import('node:worker_threads').Transferable[]
       ): void {
+        const request = controlWorkerRequest(frame);
         const target = finishInterception.target;
         if (
           target &&
-          request.operation === 'workspace-review-finish' &&
+          request?.operation === 'workspace-review-finish' &&
           request.database === target.database &&
           request.input.workspaceId === target.workspaceId &&
           request.input.reviewId === target.reviewId &&
@@ -169,7 +177,7 @@ vi.mock('node:worker_threads', async (load) => {
           finishInterception.selected = { worker: this, request, replied: false };
           Atomics.store(gate, 3, request.id);
         }
-        super.postMessage(request, transferList);
+        super.postMessage(frame, transferList);
       }
     },
   };
