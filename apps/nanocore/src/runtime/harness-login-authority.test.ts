@@ -652,7 +652,11 @@ describe('private Harness Login request authentication', () => {
           consumer: 'codex-login',
         })
       );
-      expect(requireHarnessLoginBinding(f.coreDb, f.context, f.now())).toBe(f.integrationRef);
+      expect(
+        readTestEvidence(f.coreDb, (sqlite) =>
+          requireHarnessLoginBinding(f.coreDb, f.context, f.now(), { sqlite })
+        )
+      ).toBe(f.integrationRef);
       expect(
         (
           await f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`, {
@@ -852,7 +856,11 @@ describe('private Harness Login request authentication', () => {
     expect(f.environmentPackage.schemaVersion).toBe(1);
     expect(f.environmentPackage.llm.mode).toBe('gateway');
     expect(f.environmentPackage.credentials.declarations).toEqual([]);
-    expect(requireHarnessLoginBinding(f.coreDb, f.context, f.now())).toBe(f.integrationRef);
+    expect(
+      readTestEvidence(f.coreDb, (sqlite) =>
+        requireHarnessLoginBinding(f.coreDb, f.context, f.now(), { sqlite })
+      )
+    ).toBe(f.integrationRef);
     await expect(
       authenticateHarnessLoginRequest({
         coreDb: f.coreDb,
@@ -888,7 +896,11 @@ describe('private Harness Login request authentication', () => {
     'enforces the existing 64 KiB body bound %s',
     async (size) => {
       const f = await fixture();
-      expect(requireHarnessLoginBinding(f.coreDb, f.context, f.now())).toBe(f.integrationRef);
+      expect(
+        readTestEvidence(f.coreDb, (sqlite) =>
+          requireHarnessLoginBinding(f.coreDb, f.context, f.now(), { sqlite })
+        )
+      ).toBe(f.integrationRef);
       expect(
         (await f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`)).snapshotId
       ).toBe(f.environmentPackage.snapshotId);
@@ -932,7 +944,11 @@ describe('private Harness Login request authentication', () => {
     'refuses malformed %s without changing lifecycle state',
     async (encoding) => {
       const f = await fixture();
-      expect(requireHarnessLoginBinding(f.coreDb, f.context, f.now())).toBe(f.integrationRef);
+      expect(
+        readTestEvidence(f.coreDb, (sqlite) =>
+          requireHarnessLoginBinding(f.coreDb, f.context, f.now(), { sqlite })
+        )
+      ).toBe(f.integrationRef);
       expect(
         (await f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`)).snapshotId
       ).toBe(f.environmentPackage.snapshotId);
@@ -966,7 +982,11 @@ describe('private Harness Login request authentication', () => {
 
   it('cancels an actually held body read when its request signal aborts', async () => {
     const f = await fixture();
-    expect(requireHarnessLoginBinding(f.coreDb, f.context, f.now())).toBe(f.integrationRef);
+    expect(
+      readTestEvidence(f.coreDb, (sqlite) =>
+        requireHarnessLoginBinding(f.coreDb, f.context, f.now(), { sqlite })
+      )
+    ).toBe(f.integrationRef);
     expect(
       (await f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`)).snapshotId
     ).toBe(f.environmentPackage.snapshotId);
@@ -1054,7 +1074,11 @@ describe('private Harness Login request authentication', () => {
           expect(
             (await f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`)).snapshotId
           ).toBe(f.environmentPackage.snapshotId);
-          expect(requireHarnessLoginBinding(f.coreDb, f.context, f.now())).toBe(f.integrationRef);
+          expect(
+            readTestEvidence(f.coreDb, (sqlite) =>
+              requireHarnessLoginBinding(f.coreDb, f.context, f.now(), { sqlite })
+            )
+          ).toBe(f.integrationRef);
           await f.physical.assertCurrent();
           if (stage === 'entry') {
             const refused = await authenticateHarnessLoginRequest({

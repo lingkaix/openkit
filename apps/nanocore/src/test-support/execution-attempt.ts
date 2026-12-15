@@ -32,11 +32,7 @@ import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-recor
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
-import {
-  currentAdmittedTestNanoHostOwner,
-  readAdmittedTestNanoHost,
-  readStoppedTestNanoHost,
-} from './admitted-nanohost.js';
+import { currentAdmittedTestNanoHostOwner, readStoppedTestNanoHost } from './admitted-nanohost.js';
 
 /**
  * Records the Core-owned preparation tuple for tests below the dispatcher.
@@ -139,11 +135,12 @@ export async function queueTestPreparedHarnessOperation(
  * The actual Core owner validates and retains this opaque external acknowledgement.
  * This double proves no Workspace transaction, native clock or physical delivery.
  * @param coreDb Actual Core owner containing the exact receiver result.
- * @param input Explicit fixture namespace, binding, result selector and observation time.
+ * @param input Exact wire result received by the external consumer, fixture namespace, binding and observation time.
  */
 export async function acknowledgeTestExternalWorkspaceConsumer(
   coreDb: CoreDb,
   input: {
+    readonly result: Parameters<typeof acknowledgeNanoHostHarnessResult>[1]['result'];
     readonly harnessInstanceId: string;
     readonly harnessBindingRef: string;
     readonly workspaceId: string;
@@ -152,18 +149,13 @@ export async function acknowledgeTestExternalWorkspaceConsumer(
   },
   admitted?: AdmittedNanoHostHarnessTurnLifecycle
 ): Promise<void> {
-  const inspect = (sqlite: CoreDb['sqlite']) =>
-    sqlite
-      .prepare(
-        'SELECT result_json AS bytes FROM harness_instance_records WHERE harness_instance_id = ?'
-      )
-      .get(input.harnessInstanceId) as { bytes: string } | undefined;
-  const row = admitted ? readAdmittedTestNanoHost(coreDb, inspect) : inspect(coreDb.sqlite);
-  if (!row?.bytes)
-    throw new Error('External consumer double requires the original retained result.');
-  const result = JSON.parse(row.bytes) as Parameters<
-    typeof acknowledgeNanoHostHarnessResult
-  >[1]['result'];
+  const { result } = input;
+  if (
+    result.harnessInstanceId !== input.harnessInstanceId ||
+    !result.operationId ||
+    typeof result.sequence !== 'number'
+  )
+    throw new Error('External consumer double requires its exact wire result.');
   await acknowledgeNanoHostHarnessResult(
     coreDb,
     {
