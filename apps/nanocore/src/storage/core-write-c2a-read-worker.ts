@@ -10,6 +10,10 @@ import {
   getAttentionForRecipientInDb,
   pageAttentionForRecipientInDb,
 } from '../notifications/attention.js';
+import {
+  type CleanupProjectionInput,
+  projectRuntimeCleanupView,
+} from '../runtime/administrator-cleanup-view.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import {
   readExecutionJournalEndedStep,
@@ -212,11 +216,13 @@ const ownerQueries = {
   'communication.pending-pairing-audit': readPendingPairingAuditInDb,
 } as const;
 
+type NativeCorePair = { core: CoreDb; sqlite: Database.Database };
 const pairedQueries = {
-  'nanohost.core-maintenance-hold': (
-    { core, sqlite }: { core: CoreDb; sqlite: Database.Database },
-    attemptId: string
-  ) => {
+  'nanohost.core-cleanup-view': (
+    { core, sqlite }: NativeCorePair,
+    params: CleanupProjectionInput
+  ) => projectRuntimeCleanupView(core, params, sqlite),
+  'nanohost.core-maintenance-hold': ({ core, sqlite }: NativeCorePair, attemptId: string) => {
     const attempt = requireSchedulerExecutionAttempt(core, attemptId);
     if (attempt.backendId !== 'nanohost' || attempt.phase !== 'closing') return null;
     const evidence = readAdmittedNanoHostAttempt(core, sqlite, attempt);
@@ -321,6 +327,25 @@ function executeSnapshot(
             ]),
           })
         )
+    );
+  }
+  if (request.queryName === 'core.cleanup-view') {
+    const root = opening.dataRoot;
+    if (!root || opening.path !== coreDbPath(root))
+      return { state: 'failed-verification' as const, reason: 'Invalid cleanup binding.' };
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => ({
+        state: 'value',
+        openingGeneration: opening.openingGeneration,
+        readerGeneration,
+        value: projectRuntimeCleanupView(
+          bindCoreSqlite(sqlite, root),
+          request.params as CleanupProjectionInput
+        ),
+      })
     );
   }
   if (request.queryName === 'workspace.release-steps') {
