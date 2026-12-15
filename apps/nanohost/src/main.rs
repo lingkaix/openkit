@@ -2044,7 +2044,13 @@ async fn run_sessions(
                     },
                 );
                 match session_loop
-                    .await_io_result(&member_failure, None, None, None, commit_rx)
+                    .await_io_result(
+                        &member_failure,
+                        None,
+                        None,
+                        Some(established.close_rx_mut()),
+                        commit_rx,
+                    )
                     .await
                 {
                     Ok((Ok(()), _)) => {
@@ -2085,6 +2091,9 @@ async fn run_sessions(
                 let _ = session_loop
                     .handle_tick(Some(authority), Some(&worker_sender))
                     .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
+                if let Ok(closed) = established.close_rx_mut().try_recv() {
+                    return Err(closed.with_reconnect_after(Some(generation)));
+                }
                 #[cfg(test)]
                 exec_core::test_points::record_session_connected_generation(generation);
                 let connect_actions = session_loop.control.step(
