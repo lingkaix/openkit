@@ -1599,6 +1599,10 @@ describe('four-kind exposure, withdrawal and late reports', () => {
     const progressed = recordOf(fresh, objectIds[kind], emittedRow);
     expect(progressed.contactLevel).toBe(emittedRow.contactLevel);
     expect(progressed.want).toBe(emittedRow.want);
+    expect(progressed.obligations).toEqual(emittedRow.obligations);
+    expect(progressed.stepOutcome).toEqual(emittedRow.stepOutcome);
+    expect(progressed.handoff).toEqual(emittedRow.handoff);
+    expect(progressed.allocationState).toBe(emittedRow.allocationState);
     expect(progressed.meta.runSentRevision).toBe(emittedRow.meta.runSentRevision);
     expect(fresh.revisionOp).toMatchObject({
       kind: 'update',
@@ -2547,7 +2551,6 @@ describe('apply driver', () => {
     const { ts, apply } = await loadApply();
     const reads: string[] = [];
     const writers = new Set(['sqlite', 'orm']);
-    const sinkHelpers = new Set(['drizzle', 'runExactChanges', 'upsertNativeHandoffOutboxInTx']);
     function checkInputs(node: import('typescript6').Node) {
       if (
         node.kind === ts.SyntaxKind.ThisKeyword ||
@@ -2562,13 +2565,8 @@ describe('apply driver', () => {
         if (!declared) {
           if (ts.isPropertyAccessExpression(use) && use.expression === node) {
             if (!['insert', 'update', 'delete'].includes(use.name.text)) reads.push(use.getText());
-          } else if (
-            ts.isCallExpression(use) &&
-            ts.isIdentifier(use.expression) &&
-            sinkHelpers.has(use.expression.text) &&
-            use.arguments.some((argument) => argument === node)
-          ) {
-            // Explicit sink construction or a write helper may receive the writer.
+          } else if (ts.isCallExpression(use) && use.getText() === 'drizzle(sqlite)') {
+            // The only allowed non-property use is the explicit sink construction.
           } else {
             reads.push(use.getText());
           }
