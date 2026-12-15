@@ -764,3 +764,133 @@ async fn r2_02_quarantined_settlement_cannot_replay_on_retry() {
         retry.kind()
     );
 }
+
+async fn check_recovery_identity(key: ReceiptKey, fail_from: usize) {
+    use crate::boundary_tests::host_u3_cases_a_tests::OTHER;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    let dir = root("recovery-identity");
+    let store = writer(&dir);
+    let (ctx, _cancel, _clock) = context();
+    let missing_q = "ef".repeat(32);
+    let missing = ReceiptKey::Stop {
+        delete_request_id: missing_q.clone(),
+        sandbox_id: OTHER.into(),
+        incarnation_id: OTHER.into(),
+    };
+    admit_without_settlement(&ctx, &store, key.clone()).await;
+    store.check_identity().unwrap();
+    let before = store.snapshot();
+    assert_eq!(receipt_answers(&store, &key), ("admitted", "admitted"));
+    assert_eq!(receipt_answers(&store, &missing), ("absent", "absent"));
+
+    let entered = AtomicBool::new(false);
+    let (guard, fault) = points::arm_fail_identity_read_from(&dir.0.join("receipts"), fail_from);
+    let result = GuardedMutation::recover_pending_async::<(), _, _>(&ctx, &store, key.clone(), |_| async {
+        entered.store(true, SeqCst);
+        IssueResult::Uncertain {
+            what: "pending".into(),
+            inspection: "check receipt".into(),
+        }
+    })
+    .await;
+    let hits = fault.hits();
+    drop(guard);
+    assert!(matches!(
+        result.kind(),
+        DispositionKind::PendingRecovery { key: Some(pending), .. } if pending == &key
+    ));
+    assert!(hits > 0, "recovery skipped identity verification");
+    // A two-read pass ends before the third fault. It must behave exactly
+    // like a clean recovery. Any actual read failure must block the callback.
+    let clean = fail_from == 0 || (fail_from == 3 && hits == 2);
+    assert_eq!(fault.triggered(), !clean, "identity reads: {hits}");
+    let request = match &key {
+        ReceiptKey::Create { request_id, .. } => request_id,
+        ReceiptKey::Stop { delete_request_id, .. } => delete_request_id,
+    };
+    let called = entered.load(SeqCst);
+    for reader in [before, store.snapshot()] {
+        let lookup = reader.lookup(&missing_q).0;
+        let readback = reader.readback(&missing);
+        if clean {
+            assert_eq!(reader.lookup(request).0, "admitted");
+            assert_eq!(reader.readback(&key).unwrap(), ReadbackEvidence::PendingAdmitted);
+            assert_eq!(fault.failures(), 0);
+            assert!(called);
+            assert_eq!(lookup, "absent");
+            assert_eq!(readback.unwrap(), ReadbackEvidence::Absent);
+        } else {
+            assert!(hits >= fail_from, "only {hits} identity reads");
+            assert_eq!(
+                (called, lookup, readback.is_err()),
+                (false, "unknown", true),
+                "recovery after identity read {fail_from} failed: {readback:?}"
+            );
+            let pending = reader.readback(&key);
+            assert_eq!(
+                (reader.lookup(request).0, pending.is_err()),
+                ("unknown", true),
+                "pending key after identity read {fail_from} failed: {pending:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn r2_02_recovery_identity_controls() {
+    if run_in_child() {
+        return;
+    }
+    for key in [create(), stop()] {
+        check_recovery_identity(key, 0).await;
+    }
+}
+
+#[tokio::test]
+async fn r2_02_recovery_identity_read_1_covers_pending_create() {
+    if run_in_child() {
+        return;
+    }
+    check_recovery_identity(create(), 1).await;
+}
+
+#[tokio::test]
+async fn r2_02_recovery_identity_read_1_covers_pending_stop() {
+    if run_in_child() {
+        return;
+    }
+    check_recovery_identity(stop(), 1).await;
+}
+
+#[tokio::test]
+async fn r2_02_recovery_identity_read_2_blocks_create() {
+    if run_in_child() {
+        return;
+    }
+    check_recovery_identity(create(), 2).await;
+}
+
+#[tokio::test]
+async fn r2_02_recovery_identity_read_2_blocks_stop() {
+    if run_in_child() {
+        return;
+    }
+    check_recovery_identity(stop(), 2).await;
+}
+
+#[tokio::test]
+async fn r2_02_recovery_identity_create_never_ignores_a_third_read_error() {
+    if run_in_child() {
+        return;
+    }
+    check_recovery_identity(create(), 3).await;
+}
+
+#[tokio::test]
+async fn r2_02_recovery_identity_stop_never_ignores_a_third_read_error() {
+    if run_in_child() {
+        return;
+    }
+    check_recovery_identity(stop(), 3).await;
+}
