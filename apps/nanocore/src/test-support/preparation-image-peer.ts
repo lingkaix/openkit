@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { connect, createServer } from 'node:http2';
 import type { HostObjectStatus } from '@openkit/worker-protocol';
@@ -132,7 +133,7 @@ export function preparationImagePeer(
   }) => Promise<{ digest: string }>
 ): NanoHostSessionDispatch {
   const targetId = 'target_local';
-  const peer = {};
+  const peer = { connectionId: randomUUID() };
   const storage = () => {
     const value = currentAdmittedTestNanoHostStorage(core);
     if (!value) throw new Error('Missing admitted image fixture storage.');
@@ -149,6 +150,7 @@ export function preparationImagePeer(
       deploymentId,
       physicalEpoch,
       connectionGeneration,
+      connectionId: peer.connectionId,
       receiptStoreId: 'b'.repeat(64),
     };
   }

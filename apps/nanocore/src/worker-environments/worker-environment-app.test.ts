@@ -304,11 +304,19 @@ describe('Worker environment App composition', () => {
         expect(recovered).toEqual([{ ...handle, threadId }]);
         const objects = host.dispatch.objectExchange;
         const readmission = vi.spyOn(objects, 'admitImageObject');
+        const waiting = vi.spyOn(objects, 'waitForSessionReady');
+        const recoveryReads: string[] = [];
         let resumed: Promise<void> | undefined;
         const createPreparation = preparationOwner.createWorkerEnvironmentPreparation;
         const preparationSpy = vi
           .spyOn(preparationOwner, 'createWorkerEnvironmentPreparation')
           .mockImplementation((input) => {
+            if (!input.imageObjects) throw new Error('Missing recovery image owner.');
+            const readImage = input.imageObjects.read.bind(input.imageObjects);
+            vi.spyOn(input.imageObjects, 'read').mockImplementation((objectId) => {
+              recoveryReads.push(objectId);
+              return readImage(objectId);
+            });
             const service = createPreparation(input);
             const resume = service.resume.bind(service);
             return {
@@ -324,6 +332,7 @@ describe('Worker environment App composition', () => {
         } finally {
           preparationSpy.mockRestore();
         }
+        await vi.waitFor(() => expect(waiting).toHaveBeenCalledTimes(1));
         await host.ready();
         expect(await read()).toEqual(pending);
         if (operation === 'build') {
@@ -343,6 +352,7 @@ describe('Worker environment App composition', () => {
           );
           expect(delivered).toEqual(Buffer.from(dockerfile));
         }
+        const beforeFirstSync = recoveryReads.slice();
         await host.sync({
           id,
           kind: 'image',
@@ -370,6 +380,8 @@ describe('Worker environment App composition', () => {
         });
         expect(await (await invoke('worker-environment.prepare', request)).json()).toEqual(handle);
         expect(readmission).not.toHaveBeenCalled();
+        expect(recoveryReads).toContain(id);
+        expect(beforeFirstSync).toEqual([]);
         expect(store.listArtifacts(workspaceId)).toHaveLength(2);
       } finally {
         stop.abort();
