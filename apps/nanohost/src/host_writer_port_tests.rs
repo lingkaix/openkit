@@ -643,3 +643,42 @@ async fn r2_02_stopped_writer_never_publishes_absence() {
         assert!(reader.readback(&key).is_err());
     }
 }
+
+#[tokio::test]
+async fn r2_01_changed_stop_outcome_is_quarantined_at_retirement() {
+    use crate::boundary_tests::create_receipt_witness_tests::resident;
+    use crate::boundary_tests::host_u3_cases_a_tests::{send, session, status};
+    use crate::boundary_tests::host_u3_cases_b_tests::seed_stop;
+    use crate::boundary_tests::release_recut_tests::sandbox;
+    use crate::contract::HostObjectWant::{Absent, Forget};
+
+    let dir = root("changed-stop");
+    let (_host, mut s) = session(&dir.0);
+    let q = seed_stop(&s.shared_receipts, ID);
+    let path = dir.0.join("receipts").join(format!("{q}.json"));
+    let key = ReceiptKey::Stop {
+        delete_request_id: q.clone(),
+        sandbox_id: ID.into(),
+        incarnation_id: ID.into(),
+    };
+    resident(&mut s, "native-id".into());
+    send(&mut s, 2, vec![sandbox(ID, Absent)]).await;
+    assert_eq!(status(&mut s, ID)["phase"], "absent");
+    assert_eq!(receipt_answers(&s.shared_receipts, &key), ("settled", "settled"));
+
+    // Keep the owner, request and valid Stop shape. Change only the digest
+    // between the accepted proof and the writer's reread at Forget.
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let digest = &mut record["outcome"]["outcomeDigest"];
+    assert_eq!(*digest, format!("sha256:{}", "c".repeat(64)));
+    *digest = serde_json::json!(format!("sha256:{}", "d".repeat(64)));
+    let changed = serde_json::to_vec(&record).unwrap();
+    std::fs::write(&path, &changed).unwrap();
+    send(&mut s, 3, vec![sandbox(ID, Forget)]).await;
+    s.shared_receipts.check_identity().unwrap();
+    let answers = receipt_answers(&s.shared_receipts, &key);
+    assert!(path.is_file(), "changed Stop outcome removed: {answers:?}");
+    assert_eq!(std::fs::read(path).unwrap(), changed);
+    assert_eq!(answers, ("unknown", "unknown"));
+}

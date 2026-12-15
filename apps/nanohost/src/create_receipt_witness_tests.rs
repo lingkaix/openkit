@@ -2511,13 +2511,18 @@ fn acked_q_is_retired_and_a_late_copy_never_reaches_the_provider() {
             let (q, body) = command(&input);
             let receipt = receipts.join(format!("{q}.json"));
             let object = sandbox_object(body, &epoch);
+            let before_late = std::sync::Arc::new(std::sync::OnceLock::new());
             let mut peer = CorePeer::start({
+                let before_late = before_late.clone();
+                let volumes = run.join("volumes");
                 let (object, receipt) = (object.clone(), receipt.clone());
                 let mut revision = 1;
                 move |s, _| {
                     if revision == 1 && settled(s, INCARNATION).is_some() {
                         revision = 2;
                     } else if revision == 2 && s.body["appliedRevision"] == 2 && !receipt.exists() {
+                        let state = test_store(&volumes).inspect("storage-one", 1);
+                        before_late.set(state).unwrap();
                         revision = 3;
                     }
                     let mut entry = object.clone();
@@ -2537,11 +2542,12 @@ fn acked_q_is_retired_and_a_late_copy_never_reaches_the_provider() {
             // D6/B10: the retired key is refused before another admission or provider call.
             assert_eq!(blocked["phase"], "failed");
             assert_eq!(blocked["residue"], "none");
-            assert_eq!(blocked["detail"]["storageEvidence"]["kind"], "not_touched");
-            assert!(
-                blocked["detail"]["cause"].as_str().is_some_and(|cause| cause.contains("admission")),
-                "late copy did not fail at admission: {blocked}"
-            );
+            assert_eq!(blocked["cause"], "receipt_request_id_conflict");
+            assert_eq!(blocked["detail"]["requestId"], q);
+            // T01 rejects before worker admission. Check storage on disk.
+            let after_late = test_store(&run.join("volumes")).inspect("storage-one", 1);
+            assert_eq!(after_late["state"], "available");
+            assert_eq!(before_late.get(), Some(&after_late));
             let identity: Value = serde_json::from_slice(
                 &std::fs::read(receipts.join(".store-identity.json")).unwrap(),
             )
@@ -3023,19 +3029,39 @@ fn check_pending_receipt(
             assert_eq!(prior.spec["createRequestId"], q);
             let mut reader = session_with_store(&host, store.clone());
             let id = prior.id.clone();
-            h::send(&mut reader, 1, vec![prior]).await;
-            h::join(&mut reader).await;
+            let key = crate::exec_core::ReceiptStore::create_key(
+                q.clone(),
+                prior.spec["attemptId"].as_str().unwrap().into(),
+                prior.spec["sandboxId"].as_str().unwrap().into(),
+                id.clone(),
+                prior.spec["storage"]["storageRef"].as_str().unwrap().into(),
+                prior.spec["storage"]["attachmentGeneration"].as_u64().unwrap(),
+            );
+            // B1 keeps an unproven name queued even for a prior-Epoch reader.
+            let snapshot = store.snapshot();
+            let unknown = snapshot.readback(&key).is_err();
+            let event = h::frame(&mut reader, 1, vec![prior]).await;
+            let actions = reader.control.step(event, reader.clock.now());
             let before = h::status(&mut reader, &id);
             pause.release();
             h::join(&mut s).await;
             assert!(on_disk);
+            assert_eq!(observed, "unknown", "lookup during commit");
+            assert!(unknown, "readback gave a definite answer during commit");
+            assert_eq!(before["phase"], "queued", "prior Run during commit");
+            assert_eq!(before["waitsFor"], json!(["receipt_index"]));
+            assert!(!actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. })));
             assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
-            assert_eq!(before["cause"], "prior_epoch_receipt");
-            assert_eq!(
-                (observed, before["detail"]["receiptStatus"].as_str()),
-                ("unknown", Some("unknown")),
-                "prior report during commit"
-            );
+            assert!(matches!(
+                snapshot.readback(&key),
+                Ok(crate::exec_core::ReadbackEvidence::Settled(_))
+            ));
+            let actions = reader.control.step(ControlEvent::Tick, reader.clock.now());
+            reader.apply_control_actions(actions, None, None).unwrap();
+            h::join(&mut reader).await;
+            let after = h::status(&mut reader, &id);
+            assert_eq!(after["cause"], "prior_epoch_receipt");
+            assert_eq!(after["detail"]["receiptStatus"], "settled");
             assert!(ahead, "writer version must precede the disk commit");
         })
     });
@@ -3459,6 +3485,80 @@ fn check_conflict_withdrawal(want: crate::contract::HostObjectWant) {
             s.apply_control_actions(actions, None, None).unwrap();
             s.shared_receipts.check_identity().unwrap();
             assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
+        })
+    });
+}
+
+#[test]
+fn r2_01_current_epoch_waits_for_unpublished_names() {
+    check_unpublished_names(EPOCH);
+}
+
+#[test]
+fn r2_01_prior_epoch_waits_for_unpublished_names() {
+    check_unpublished_names("hepoch_019af583-ffff-7abc-8123-456789abcdef");
+}
+
+fn check_unpublished_names(epoch: &'static str) {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+    use crate::exec_core::test_points as points;
+
+    if h::run_in_child() {
+        return;
+    }
+    witness(move || {
+        Box::pin(async move {
+            let mut premature = Vec::new();
+            for field in ["createRequestId", "deleteRequestId"] {
+                let root = WitnessRoot::new("pending-bind");
+                let run = root.run(1);
+                let receipts = receipt_root(&root.0);
+                let host = witness_coordinator(&receipts, &run);
+                let mut writer = open_session(&run, &receipts, &host);
+                let (q, body) = retained_command(129, 129);
+                let owner: HostDesiredObject =
+                    serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+                let mut other: HostDesiredObject = serde_json::from_value(sandbox_object(
+                    retained_command(130, 130).1, epoch,
+                ))
+                .unwrap();
+                assert_ne!(owner.id, other.id);
+                other.spec[field] = json!(q);
+
+                let (_guard, pause) = points::arm_writer_before_index_publish();
+                h::send(&mut writer, 1, vec![owner.clone()]).await;
+                tokio::time::timeout(h::LIMIT, pause.wait_arrived()).await.unwrap();
+                assert!(receipts.join(format!("{q}.json")).is_file());
+                let store = &writer.shared_receipts;
+                assert_eq!(store.lookup_receipt(&q).0, "unknown");
+                let mut reader = session_with_store(&host, store.clone());
+                let event = h::frame(&mut reader, 1, vec![other.clone()]).await;
+                let initial = reader.control.step(event, reader.clock.now());
+                let waiting = h::status(&mut reader, &other.id);
+                pause.release();
+                h::join(&mut writer).await;
+                assert_eq!(writer.shared_receipts.lookup_receipt(&q).0, "settled");
+
+                let event = h::frame(&mut reader, 2, vec![other.clone(), owner.clone()]).await;
+                let actions = reader.control.step(event, reader.clock.now());
+                let actual = h::status(&mut reader, &owner.id);
+                let refused = h::status(&mut reader, &other.id);
+                if initial.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. }))
+                    || waiting["phase"] != "queued"
+                    || waiting["waitsFor"] != json!(["receipt_index"])
+                    || actual["phase"] != "attempting"
+                {
+                    premature.push((field, waiting["phase"].clone(), actual["cause"].clone()));
+                    continue;
+                }
+                assert_eq!(refused["phase"], "failed");
+                assert_eq!(refused["cause"], "receipt_request_id_conflict");
+                assert_eq!(refused["detail"]["requestId"], q);
+                assert!(!actions.iter().any(|a| matches!(
+                    a, ControlAction::SpawnAttempt { grant, .. } if grant.key.object_id == other.id
+                )));
+            }
+            assert!(premature.is_empty(), "unpublished binding: {premature:?}");
         })
     });
 }
