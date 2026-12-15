@@ -24,6 +24,36 @@ export function controlWorkerReply(value: unknown): ControlWorkerReply | undefin
   return wire?.kind === 'core-write-reply' ? (wire.reply as ControlWorkerReply) : undefined;
 }
 
+/** R6 can reattach the same files once and read back, but may not replay a mutation. */
+export function expectOnlyReattachAndReads(posts: readonly unknown[], since: number): void {
+  const opened = new Map<string, Extract<ControlWorkerRequest, { operation: 'open' }>>();
+  for (const frame of posts.slice(0, since)) {
+    const request = controlWorkerRequest(frame);
+    if (request?.operation === 'open') opened.set(request.database, request);
+  }
+  for (const frame of posts.slice(since)) {
+    const request = controlWorkerRequest(frame);
+    if (request?.operation === 'open') {
+      const prior = opened.get(request.database);
+      if (!prior?.openingGeneration)
+        throw new Error('Reattachment did not match an original opening.');
+      expect(request).toEqual({
+        ...prior,
+        id: request.id,
+        create: false,
+        openingGeneration: prior.openingGeneration + 1,
+      });
+      opened.delete(request.database);
+    } else {
+      expect(frame).toMatchObject({
+        kind: expect.stringMatching(
+          /^(read-product-readback|read-register-opening|read-snapshot)$/
+        ),
+      });
+    }
+  }
+}
+
 /** Only current family facts select an ACK; no SQL, callback or response body crosses the wire. */
 type ServerPermissionAckSelection =
   | { readonly kind: 'policy-write'; readonly requestId: string }

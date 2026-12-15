@@ -16,6 +16,7 @@ import {
 } from '../auth/access-token-store.js';
 import type { BetterAuthServer } from '../auth/middleware.js';
 import { createApp } from '../test-support/app.js';
+import { expectOnlyReattachAndReads } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -490,8 +491,8 @@ it.each([0, 1] as const)(
     const response = await result;
     expect(response.status).toBe(500); // Existing HTTP boundary for an unclassified unknown native error.
     expect(f.commands.filter((command) => command.op === 'start').length).toBe(stage);
-    expect(fault.messages.length).toBe(posts);
-    expect(fault.workers.length).toBe(workers);
+    expectOnlyReattachAndReads(fault.messages, posts);
+    expect(fault.workers).toHaveLength(workers + 1);
     expect(f.rows()).toEqual(prefix);
     expect(await f.coldRows()).toEqual(prefix);
   }
