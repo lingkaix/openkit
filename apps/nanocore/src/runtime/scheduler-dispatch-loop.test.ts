@@ -36,6 +36,7 @@ import {
 import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
 import {
   openAdmittedTestNanoHost,
+  readAdmittedBackendSession,
   readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import {
@@ -4414,13 +4415,8 @@ describe('scheduler dispatch loop', () => {
         )?.phase
       );
       expect(
-        (
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            sqlite
-              .prepare('SELECT state FROM worker_backend_sessions WHERE attempt_id = ?')
-              .get('attempt_00000000-0000-7b13-9b8b-0f01dab3ae69')
-          ) as { state: string }
-        ).state
+        (await readAdmittedBackendSession(coreDb, 'attempt_00000000-0000-7b13-9b8b-0f01dab3ae69'))
+          ?.state
       ).toBe('cleanup-pending');
     } finally {
       coreDb.sqlite.close();
