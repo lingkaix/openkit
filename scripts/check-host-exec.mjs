@@ -503,8 +503,16 @@ function check(file, source, graph, allows = approvals) {
   if (file === 'workers/sandbox_worker.rs') {
     for (const m of text.matchAll(/\brun_create_unwind\s*\(/g)) {
       const args = text.slice(m.index, closing(text, m.index + m[0].length - 1) + 1);
-      if (!/^\s*run_create_unwind\s*\(\s*label\s*,\s*move\s*\|\s*\|\s*self\s*\.\s*execute\s*\(\s*\)\s*\)\s*$/.test(args))
-        flag('SC3', m.index, 'run_create_unwind may only be called by CreateUnwind::run with self.execute()');
+      if (
+        !/^\s*run_create_unwind\s*\(\s*label\s*,\s*move\s*\|\s*\|\s*self\s*\.\s*execute\s*\(\s*\)\s*\)\s*$/.test(
+          args
+        )
+      )
+        flag(
+          'SC3',
+          m.index,
+          'run_create_unwind may only be called by CreateUnwind::run with self.execute()'
+        );
     }
   }
   if (!['exec_core/attempt_runtime.rs', 'main.rs'].includes(file)) {
@@ -533,7 +541,11 @@ function check(file, source, graph, allows = approvals) {
     const paren = m.index + m[0].length - 1;
     const raw = source.slice(m.index, closing(text, paren) + 1);
     if (/"(?:session\.reconnect_diag|inspection\.clear)"/.test(raw))
-      flag('MG4', m.index, 'diagnostic writes and inspection drops must never use EPOCH_BLOCKING_TX');
+      flag(
+        'MG4',
+        m.index,
+        'diagnostic writes and inspection drops must never use EPOCH_BLOCKING_TX'
+      );
   }
   if (file !== 'session/nanocore_session.rs') {
     reject(
@@ -602,9 +614,7 @@ function check(file, source, graph, allows = approvals) {
       const open = m.index + m[0].length - 1;
       const close = closing(text, open);
       outsideAdmit =
-        outsideAdmit.slice(0, open) +
-        ' '.repeat(close - open + 1) +
-        outsideAdmit.slice(close + 1);
+        outsideAdmit.slice(0, open) + ' '.repeat(close - open + 1) + outsideAdmit.slice(close + 1);
     }
     for (const m of outsideAdmit.matchAll(
       /\bSessionSender\s*::\s*new\b|\bConnectedSession\s*\{|\bControlEvent\s*::\s*SessionConnected\b/g
@@ -661,7 +671,9 @@ function check(file, source, graph, allows = approvals) {
     }
   }
   if (file === 'exec_core/exec_ctx.rs') {
-    for (const m of text.matchAll(/\bfn\s+close\s*\(\s*&self\s*,\s*reason\s*:\s*String\s*\)\s*\{/g)) {
+    for (const m of text.matchAll(
+      /\bfn\s+close\s*\(\s*&self\s*,\s*reason\s*:\s*String\s*\)\s*\{/g
+    )) {
       const open = m.index + m[0].length - 1;
       const body = text.slice(open, closing(text, open) + 1);
       const hookAt = body.indexOf('self.session_end_hook');
@@ -675,15 +687,15 @@ function check(file, source, graph, allows = approvals) {
     }
   }
   if (file === 'main.rs') {
-    for (const m of text.matchAll(
-      /\bspawn_epoch_blocking\s*\(\s*"commit-readiness"/g
-    ))
+    for (const m of text.matchAll(/\bspawn_epoch_blocking\s*\(\s*"commit-readiness"/g))
       flag(
         'SC3',
         m.index,
         'bare spawn_epoch_blocking("commit-readiness") is forbidden in main.rs; use EstablishedOuterSession::spawn_commit_readiness'
       );
-    for (const m of text.matchAll(/\bpub\s*\(\s*super\s*\)\s+async\s+fn\s+run_readiness_write\b[^{};]*\{/g)) {
+    for (const m of text.matchAll(
+      /\bpub\s*\(\s*super\s*\)\s+async\s+fn\s+run_readiness_write\b[^{};]*\{/g
+    )) {
       const open = m.index + m[0].length - 1;
       const body = text.slice(open, closing(text, open) + 1);
       for (const bad of body.matchAll(/\brecord_readiness_async\b/g))
@@ -716,9 +728,7 @@ function check(file, source, graph, allows = approvals) {
     for (const m of text.matchAll(/\basync\s+fn\s+run_sessions\b[^{};]*\{/g)) {
       const open = m.index + m[0].length - 1;
       const body = text.slice(open, closing(text, open) + 1);
-      for (const bad of body.matchAll(
-        /\b(?:spawn_epoch_blocking|record_readiness_async)\b/g
-      ))
+      for (const bad of body.matchAll(/\b(?:spawn_epoch_blocking|record_readiness_async)\b/g))
         flag(
           'SC3',
           open + bad.index,
@@ -727,8 +737,7 @@ function check(file, source, graph, allows = approvals) {
       const establishAt = body.indexOf('EstablishedOuterSession::establish(');
       const afterEstablish = establishAt >= 0 ? body.slice(establishAt) : '';
       const sessionEndAt = afterEstablish.indexOf('match session_result');
-      const establishedWindow =
-        sessionEndAt >= 0 ? afterEstablish.slice(0, sessionEndAt) : '';
+      const establishedWindow = sessionEndAt >= 0 ? afterEstablish.slice(0, sessionEndAt) : '';
       const firstAwaitEnd = establishedWindow.indexOf('let established =');
       if (firstAwaitEnd >= 0) {
         const afterHandshakeAwait = establishedWindow.slice(
@@ -778,10 +787,7 @@ function check(file, source, graph, allows = approvals) {
         /\bf\s*\(\s*\)/.test(body)
       )
         flag('SC3', m.index, `direct callback call f() outside invoke_claimed_job in ${fnName}`);
-      if (
-        !allowedLaneRead.has(fnName) &&
-        /(?:\.\s*lane\b|\bBlockingLane\s*::)/.test(body)
-      )
+      if (!allowedLaneRead.has(fnName) && /(?:\.\s*lane\b|\bBlockingLane\s*::)/.test(body))
         flag('SC3', m.index, `lane read outside capacity selection in ${fnName}`);
     }
   }
@@ -816,7 +822,11 @@ function check(file, source, graph, allows = approvals) {
         file === 'observe/resource_summary.rs') &&
       name === 'spawn_epoch_blocking'
     )
-      flag('SC3', m.index, 'spawn_epoch_blocking forbidden in workers, durable_store, or resource_summary');
+      flag(
+        'SC3',
+        m.index,
+        'spawn_epoch_blocking forbidden in workers, durable_store, or resource_summary'
+      );
     if (
       (group === 'workers' || group === 'root') &&
       /^(?:timeout|timeout_at|sleep|sleep_until|interval)$/.test(name) &&
