@@ -381,7 +381,11 @@ function originalConnectionClosePermission<
             'ExactCloseIdentity must carry a valid originalOccurrenceKey and closedGeneration.',
         };
       }
-      if (extractedTargetId !== null && originalKey.scope !== extractedTargetId) {
+      if (
+        extractedTargetId !== null &&
+        originalKey.kind === 'transport-occurrence' &&
+        originalKey.scope !== extractedTargetId
+      ) {
         return {
           ok: false,
           code: 'close_occurrence_mismatch',

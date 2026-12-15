@@ -1734,7 +1734,8 @@ function failureCode(error: unknown, ids: readonly number[] = []): ControlWorker
     error instanceof PreconditionError ||
     error instanceof ControlProductPreconditionError ||
     error instanceof WorkerRawOutputAuthorityError ||
-    error instanceof CoreWriteReceiptConflictError
+    error instanceof CoreWriteReceiptConflictError ||
+    error instanceof HostTenureCheckRefusalError
   )
     return 'precondition';
   const original =
