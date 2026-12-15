@@ -2177,12 +2177,6 @@ function decideApplySync(
     }
 
     if (status.phase === 'succeeded') {
-      if (existing.stepOutcome.state === 'failed') {
-        recordNonProof(
-          `Desired object ${existing.objectId} is locked in failed state and cannot transition to succeeded.`
-        );
-        continue;
-      }
       if (existing.meta.runSentRevision === null) {
         recordNonProof(
           `Host reported succeeded for ${existing.objectId} whose Run was never emitted.`
@@ -2355,20 +2349,15 @@ function decideApplySync(
       if (existing.kind === 'storage') {
         if (existing.spec.operation === 'inspect') {
           if (fact.storageInspectRefusedReason !== null) {
-            return refusedOutput(
-              state,
-              'protocol_fault',
-              'nanohost_object_protocol_fault',
-              fact.storageInspectRefusedReason
-            );
+            recordContradictoryFinal(fact.storageInspectRefusedReason, 'storage.inspect');
+            continue;
           }
           if (fact.sanitizedStorageResult === null) {
-            return refusedOutput(
-              state,
-              'protocol_fault',
-              'nanohost_object_protocol_fault',
-              `Storage inspect ${existing.objectId} reported succeeded with invalid result payload.`
+            recordContradictoryFinal(
+              `Storage inspect ${existing.objectId} reported succeeded with invalid result payload.`,
+              'storage.inspect'
             );
+            continue;
           }
         }
         const successOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
