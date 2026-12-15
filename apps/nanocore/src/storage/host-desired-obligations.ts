@@ -979,6 +979,32 @@ export function createCoreHostObligationHooks(
       return resolveCoreExecutionStepBinding(db, input);
     },
     isBoundCoreExecutionStepTerminal(input) {
+      const desiredRef =
+        input.desiredMeta?.originalExecutionRef !== undefined &&
+        input.desiredMeta?.originalExecutionRef !== null
+          ? input.desiredMeta.originalExecutionRef
+          : null;
+      const projRef =
+        input.meta?.originalExecutionRef !== undefined && input.meta?.originalExecutionRef !== null
+          ? input.meta.originalExecutionRef
+          : null;
+      if (
+        input.desiredMeta !== undefined &&
+        ((desiredRef !== null) !== (projRef !== null) ||
+          (desiredRef !== null && canonicalJsonText(desiredRef) !== canonicalJsonText(projRef)))
+      ) {
+        return false;
+      }
+      const projDigest =
+        typeof input.meta?.acquisitionDecisionDigest === 'string'
+          ? input.meta.acquisitionDecisionDigest
+          : undefined;
+      if (
+        input.pendingAcquisitionDecisionDigest !== undefined &&
+        input.pendingAcquisitionDecisionDigest !== projDigest
+      ) {
+        return false;
+      }
       const binding = resolveCoreExecutionStepBinding(db, {
         kind: input.kind,
         targetId: input.targetId,
@@ -987,7 +1013,26 @@ export function createCoreHostObligationHooks(
         requireOpen: false,
       });
       if (binding.kind === 'none') {
-        return input.meta?.acquisitionDecisionDigest === undefined;
+        if (
+          input.meta?.acquisitionDecisionDigest !== undefined ||
+          input.pendingAcquisitionDecisionDigest !== undefined ||
+          desiredRef !== null
+        ) {
+          return false;
+        }
+        if (input.kind === 'image.acquire') {
+          const committedStep = drizzle(db.sqlite).get(sql`
+            SELECT 1
+            FROM control_execution_steps
+            WHERE json_extract(invocation_json, '$.carriage.operation') = 'image.acquire'
+              AND json_extract(invocation_json, '$.carriage.requestId') = ${input.objectId}
+            LIMIT 1
+          `);
+          if (committedStep !== undefined) {
+            return false;
+          }
+        }
+        return true;
       }
       if (binding.kind === 'invalid') return false;
       const expectedStepState = input.expectedOutcome === 'success' ? 'completed' : 'failed';

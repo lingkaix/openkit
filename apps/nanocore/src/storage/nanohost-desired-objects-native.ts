@@ -170,6 +170,8 @@ export interface HostDesiredSyncObligationHooks {
     readonly targetId: string;
     readonly objectId: string;
     readonly meta: Record<string, unknown> | null;
+    readonly desiredMeta?: Record<string, unknown> | null | undefined;
+    readonly pendingAcquisitionDecisionDigest?: string | undefined;
     readonly expectedOutcome: 'success' | 'failure';
   }): boolean;
   /** B-1: Decision-driven Core obligation step settlement (replaces standalone mutators). */
@@ -3510,6 +3512,33 @@ function reconcileNativeHandoffOutboxInner(
     if (proj.requestId !== input.objectId || proj.resultDigest !== resultDigest) {
       return null;
     }
+    // B-5: Paired outbox loss refusal — missing execution ref or decision digest on EITHER
+    // desired side or committed projection is a refusal, never a skipped comparison.
+    const desiredRef =
+      baseMeta.originalExecutionRef !== undefined && baseMeta.originalExecutionRef !== null
+        ? baseMeta.originalExecutionRef
+        : null;
+    const projRef =
+      proj.originalExecutionRef !== undefined && proj.originalExecutionRef !== null
+        ? proj.originalExecutionRef
+        : null;
+    if (
+      (desiredRef !== null) !== (projRef !== null) ||
+      (desiredRef !== null && canonicalJsonText(desiredRef) !== canonicalJsonText(projRef))
+    ) {
+      return null;
+    }
+    const pendingDigest =
+      typeof pending.acquisitionDecisionDigest === 'string'
+        ? pending.acquisitionDecisionDigest
+        : undefined;
+    const projDigest =
+      typeof proj.acquisitionDecisionDigest === 'string'
+        ? proj.acquisitionDecisionDigest
+        : undefined;
+    if (pendingDigest !== projDigest) {
+      return null;
+    }
     const nativeVerified = obligationHooks?.verifyNativeHandoffReceipt?.({
       targetId: input.targetId,
       objectId: input.objectId,
@@ -3530,6 +3559,8 @@ function reconcileNativeHandoffOutboxInner(
       targetId: input.targetId,
       objectId: input.objectId,
       meta: proj,
+      desiredMeta: baseMeta,
+      pendingAcquisitionDecisionDigest: pendingDigest,
       expectedOutcome,
     });
     if (coreStepVerified !== true) {
