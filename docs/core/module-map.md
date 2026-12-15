@@ -79,7 +79,7 @@ These conditions are identity keys:
 - `rustDirection`: importer and target, for a Rust cross-owner pair whose owner pair is not allowed.
 - `cycleEdges`: importer and target, for a value import inside a strongly connected component of the value-import graph.
 
-`scripts/module-boundary-baseline.json` holds the existing keys as allowances. A new key or a higher count fails. A missing key or a lower count also fails until the baseline shrinks; `--write-baseline` only removes keys or lowers counts. `--seed` writes a baseline only when none exists. The checker prints the four totals for the convergence ratchet.
+`scripts/module-boundary-baseline.json` holds the existing keys as allowances. A new key or a higher count fails. A missing key or a lower count also fails until the baseline shrinks; `--write-baseline` only removes keys or lowers counts. `--seed` writes a baseline only when none exists. The checker prints the four totals as diagnostics.
 
 ## Operations
 

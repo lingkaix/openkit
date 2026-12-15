@@ -186,7 +186,6 @@ import {
   readConsumedIdleDelete,
 } from './execution-reconciler.js';
 import type {
-  ExecutionInvocation,
   ExecutionJournalIntent,
   ExecutionStepJournalReader,
 } from './execution-step-journal.js';
@@ -10159,11 +10158,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const admittedDb =
       attempt.phase === 'closed' || refusalFence()
         ? null
-        : openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, attempt.workspaceId);
+        : borrowAdmittedWorkspaceReadDb(this.coreDb.dataRoot, attempt.workspaceId);
     const workspaceScope = admittedDb
       ? { dataRoot: admittedDb.dataRoot, workspaceId: admittedDb.workspaceId }
       : null;
-    admittedDb?.sqlite.close();
     const deadlineUnixMs = Math.min(
       Date.now() +
         (operation === 'image.acquire' || operation === 'image.build' ? 900_000 : 300_000),
@@ -10421,14 +10419,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           throw new Error('NanoHost Create launch authority was revoked before delivery.');
 
         const db = workspaceScope
-          ? openAdmittedWorkspaceReadDb(workspaceScope.dataRoot, workspaceScope.workspaceId)
+          ? borrowAdmittedWorkspaceReadDb(workspaceScope.dataRoot, workspaceScope.workspaceId)
           : this.coreDb;
-        let current: ExecutionInvocation;
-        try {
-          current = readExecutionJournalInvocation(db, ref);
-        } finally {
-          if (workspaceScope) db.sqlite.close();
-        }
+        const current = readExecutionJournalInvocation(db, ref);
         // The Workspace writer's ACK attests its boot witness. Across threads, hrtime
         // uses the same process monotonic clock. The Main read checks the same durable anchor.
         const expiry = current.control.deadlineUnixNano;

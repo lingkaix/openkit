@@ -5607,6 +5607,7 @@ export function createConversationService({
                         taskDb.sqlite.close();
                       }
                       admit(created);
+                      await publication;
                     },
                   });
                   return { workerSessionId: store.getTurnLineage(worker)?.launchId ?? null };
