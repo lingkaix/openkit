@@ -1067,6 +1067,198 @@ export function readNanoHostDesiredSet(
   };
 }
 
+function isValidStoredDesiredObjectRecordShape(value: unknown, expectedTargetId: string): boolean {
+  if (!isPlainRecord(value)) return false;
+  return (
+    value.targetId === expectedTargetId &&
+    typeof value.objectId === 'string' &&
+    value.objectId.length > 0 &&
+    (value.kind === 'image' ||
+      value.kind === 'sandbox' ||
+      value.kind === 'storage' ||
+      value.kind === 'transfer') &&
+    (value.want === 'run' || value.want === 'absent' || value.want === 'forget') &&
+    isPlainRecord(value.spec) &&
+    typeof value.specDigest === 'string' &&
+    value.specDigest.length > 0 &&
+    typeof value.desiredRevision === 'number' &&
+    Number.isSafeInteger(value.desiredRevision) &&
+    value.desiredRevision >= 0 &&
+    (value.contactLevel === 0 || value.contactLevel === 1 || value.contactLevel === 2) &&
+    typeof value.everContacted === 'boolean' &&
+    typeof value.hostReported === 'boolean' &&
+    typeof value.createdAt === 'string' &&
+    value.createdAt.length > 0 &&
+    typeof value.updatedAt === 'string' &&
+    value.updatedAt.length > 0
+  );
+}
+
+/**
+ * Validates that a persisted worker cursor `replyJson` carries a complete, structurally valid
+ * `apply-sync` reply matching the cursor's coordinates (B-F1). A truncated or partial JSON payload
+ * can never satisfy cursor replay.
+ */
+function parseCompleteApplySyncCursorReply(
+  replyJson: string,
+  expectedTargetId: string,
+  cursor: DesiredWorkerSyncCursor
+): Extract<ControlNanoHostDesiredObjectsResult, { readonly kind: 'apply-sync' }> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(replyJson);
+  } catch {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      'Host Sync worker cursor replyJson is unreadable.'
+    );
+  }
+  if (
+    !isPlainRecord(parsed) ||
+    parsed.kind !== 'apply-sync' ||
+    typeof parsed.revision !== 'number' ||
+    !Number.isSafeInteger(parsed.revision) ||
+    parsed.revision < 0 ||
+    !Array.isArray(parsed.objects) ||
+    !Array.isArray(parsed.records) ||
+    !Array.isArray(parsed.observedUpdates) ||
+    !Array.isArray(parsed.untrackedObjects) ||
+    !Array.isArray(parsed.coreSettledObjectIds) ||
+    !isPlainRecord(parsed.lastSync)
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      'Host Sync worker cursor replyJson is incomplete or corrupt.'
+    );
+  }
+  const lastSync = parsed.lastSync;
+  if (
+    lastSync.epoch !== cursor.epoch ||
+    lastSync.generation !== cursor.generation ||
+    lastSync.seq !== cursor.seq ||
+    lastSync.digest !== cursor.digest
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      'Host Sync worker cursor replyJson lastSync coordinates disagree with the cursor.'
+    );
+  }
+  for (const obj of parsed.objects) {
+    if (!HostDesiredObjectSchema.safeParse(obj).success) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host Sync worker cursor replyJson contains an invalid desired object.'
+      );
+    }
+  }
+  for (const rec of parsed.records) {
+    if (!isValidStoredDesiredObjectRecordShape(rec, expectedTargetId)) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host Sync worker cursor replyJson contains an invalid stored object record.'
+      );
+    }
+  }
+  for (const update of parsed.observedUpdates) {
+    if (
+      !isPlainRecord(update) ||
+      !isValidStoredDesiredObjectRecordShape(update.record, expectedTargetId) ||
+      !HostObjectStatusSchema.safeParse(update.status).success ||
+      typeof update.wasSettled !== 'boolean'
+    ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host Sync worker cursor replyJson contains an invalid observedUpdate entry.'
+      );
+    }
+  }
+  for (const untracked of parsed.untrackedObjects) {
+    if (!HostObjectStatusSchema.safeParse(untracked).success) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host Sync worker cursor replyJson contains an invalid untrackedObject entry.'
+      );
+    }
+  }
+  for (const id of parsed.coreSettledObjectIds) {
+    if (typeof id !== 'string' || id.length === 0) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host Sync worker cursor replyJson contains an invalid coreSettledObjectId.'
+      );
+    }
+  }
+  if (parsed.pendingNativeHandoffs !== undefined) {
+    if (!Array.isArray(parsed.pendingNativeHandoffs)) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host Sync worker cursor replyJson pendingNativeHandoffs is invalid.'
+      );
+    }
+    for (const h of parsed.pendingNativeHandoffs) {
+      if (
+        !isPlainRecord(h) ||
+        typeof h.objectId !== 'string' ||
+        h.objectId.length === 0 ||
+        (h.handoffKind !== 'image-prepared' &&
+          h.handoffKind !== 'sandbox-runtime' &&
+          h.handoffKind !== 'storage-binding') ||
+        typeof h.originalKey !== 'string' ||
+        h.originalKey.length === 0 ||
+        typeof h.resultDigest !== 'string' ||
+        h.resultDigest.length === 0
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_sync_rejected',
+          'Host Sync worker cursor replyJson contains an invalid pendingNativeHandoff entry.'
+        );
+      }
+    }
+  }
+  if (parsed.perObjectRefusals !== undefined) {
+    if (!Array.isArray(parsed.perObjectRefusals)) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host Sync worker cursor replyJson perObjectRefusals is invalid.'
+      );
+    }
+    for (const r of parsed.perObjectRefusals) {
+      if (
+        !isPlainRecord(r) ||
+        typeof r.objectId !== 'string' ||
+        r.objectId.length === 0 ||
+        typeof r.seq !== 'number' ||
+        !Number.isSafeInteger(r.seq) ||
+        (r.disposition !== 'non-proof' && r.disposition !== 'contradictory-final') ||
+        typeof r.reason !== 'string' ||
+        r.reason.length === 0
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_sync_rejected',
+          'Host Sync worker cursor replyJson contains an invalid perObjectRefusal entry.'
+        );
+      }
+    }
+  }
+  return parsed as Extract<ControlNanoHostDesiredObjectsResult, { readonly kind: 'apply-sync' }>;
+}
+
+function readDurableMaxSentRevision(orm: ReturnType<typeof drizzle>, targetId: string): number {
+  const rows = orm
+    .select({ settlementMetaJson: hostDesiredObjects.settlementMetaJson })
+    .from(hostDesiredObjects)
+    .where(eq(hostDesiredObjects.targetId, targetId))
+    .all();
+  let maxSent = 0;
+  for (const row of rows) {
+    const rev = readLastSentRevision(row.settlementMetaJson);
+    if (rev !== null && rev > maxSent) {
+      maxSent = rev;
+    }
+  }
+  return maxSent;
+}
+
 /**
  * Shared Sync envelope validator (S4/S9/B01) used by both read-worker preflight and in-tx `apply-sync`.
  * Verifies monotonic generation/seq, exact canonical digest on repeated seq, appliedRevision bound,
@@ -1075,6 +1267,7 @@ export function readNanoHostDesiredSet(
 function validateHostObjectSyncEnvelope(input: {
   readonly currentRevision: number;
   readonly cursorSentRevision: number | null;
+  readonly durableMaxSentRevision: number;
   readonly lastSync: StoredHostDesiredSyncCoordinates | null;
   readonly activeObjects: ReadonlyArray<{
     readonly objectId: string;
@@ -1092,6 +1285,7 @@ function validateHostObjectSyncEnvelope(input: {
   const {
     currentRevision,
     cursorSentRevision,
+    durableMaxSentRevision,
     lastSync,
     activeObjects,
     inventory,
@@ -1143,6 +1337,12 @@ function validateHostObjectSyncEnvelope(input: {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
       `Host inventory claims appliedRevision ${inventory.appliedRevision} above Core's last sent revision ${cursorSentRevision}.`
+    );
+  }
+  if (inventory.appliedRevision > durableMaxSentRevision) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Host inventory claims appliedRevision ${inventory.appliedRevision} above Core's highest durably sent revision ${durableMaxSentRevision}.`
     );
   }
   const reportedById = new Map<string, HostObjectStatus>();
@@ -3188,32 +3388,11 @@ function applyNanoHostDesiredObjectsMutationInner(
       workerSyncCursor.epoch === inventory.session.physicalEpoch &&
       workerSyncCursor.generation === inventory.session.connectionGeneration
     ) {
-      let parsedCursorReply: Extract<
-        ControlNanoHostDesiredObjectsResult,
-        { readonly kind: 'apply-sync' }
-      >;
-      try {
-        const parsed = JSON.parse(workerSyncCursor.replyJson) as Record<string, unknown>;
-        if (
-          typeof parsed !== 'object' ||
-          parsed === null ||
-          parsed.kind !== 'apply-sync' ||
-          typeof parsed.revision !== 'number' ||
-          !Number.isInteger(parsed.revision) ||
-          parsed.revision < 0
-        ) {
-          throw new Error('non-sync reply');
-        }
-        parsedCursorReply = parsed as Extract<
-          ControlNanoHostDesiredObjectsResult,
-          { readonly kind: 'apply-sync' }
-        >;
-      } catch {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_sync_rejected',
-          'Host Sync worker cursor replyJson is unreadable.'
-        );
-      }
+      const parsedCursorReply = parseCompleteApplySyncCursorReply(
+        workerSyncCursor.replyJson,
+        input.targetId,
+        workerSyncCursor
+      );
       cursorSentRevision = parsedCursorReply.revision;
       if (inventory.seq < workerSyncCursor.seq) {
         throw new NanoHostDesiredObjectsRefusal(
@@ -3235,9 +3414,11 @@ function applyNanoHostDesiredObjectsMutationInner(
       }
     }
   }
+  const durableMaxSentRevision = readDurableMaxSentRevision(orm, input.targetId);
   const { syncDigest, reportedById } = validateHostObjectSyncEnvelope({
     currentRevision,
     cursorSentRevision,
+    durableMaxSentRevision,
     lastSync: existingRevRow
       ? {
           epoch: existingRevRow.lastSyncEpoch,
