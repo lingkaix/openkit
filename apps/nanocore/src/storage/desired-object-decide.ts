@@ -708,11 +708,12 @@ function judgeAbsenceProof(
     if (existing.contactLevel >= 2) {
       return { valid: false, reason: `never_started refused after Host already reported ${id}.` };
     }
-    const absentSent = existing.meta.absentSentRevision;
-    if (absentSent === null || absentSent < existing.desiredRevision) {
+    // checkDesiredObjectStatus already required the Absent stamp for never_started.
+    const absentSent = existing.meta.absentSentRevision!;
+    if (absentSent < existing.desiredRevision) {
       return {
         valid: false,
-        reason: `never_started refused because Absent for ${id} was never sent.`,
+        reason: `never_started refused because Absent revision ${existing.desiredRevision} for ${id} was never sent.`,
       };
     }
     if (report.appliedRevision < absentSent) {
@@ -1106,6 +1107,15 @@ function decideWithdrawRecord(
   observedAt: string,
   replyKind: 'upsert' | 'advance-want'
 ): DesiredObjectDecideOutput {
+  // Exact retries replay their receipt before this decision. A new withdrawal cannot regress Forget.
+  if (existing.want === 'forget') {
+    return refusedOutput(
+      state,
+      'protocol_fault',
+      'nanohost_object_protocol_fault',
+      `Desired object ${existing.objectId} cannot regress want from forget to absent.`
+    );
+  }
   const patchResult = applySandboxWithdrawPatch(existing.meta, sandboxWithdrawPatch);
   if (!patchResult.ok) {
     return refusedOutput(
@@ -1125,15 +1135,6 @@ function decideWithdrawRecord(
       'protocol_fault',
       'nanohost_object_protocol_fault',
       `Explicit obligation ${explicitObligation.obligationId} requires an occurrenceId.`
-    );
-  }
-  if (existing.want === 'forget') {
-    const record = toStoredRecord(existing);
-    return noChangeOutput(
-      state,
-      replyKind === 'upsert'
-        ? { kind: 'upsert', revision: state.targetRevision.revision, record }
-        : { kind: 'advance-want', revision: state.targetRevision.revision, record }
     );
   }
   const mergedObligations =
@@ -2125,10 +2126,9 @@ function decideApplySync(
         observerRecord,
         null
       );
-      // A run-to-completion object withdraws its Run; a standing Sandbox keeps the want its
-      // owner set, so the owner, not a Host contradiction, decides its withdrawal.
-      const nextWant: DesiredObjectWant =
-        existing.want === 'run' && existing.kind !== 'sandbox' ? 'absent' : existing.want;
+      // Withdraw Run as for a failed result. Repeated malformed finals would otherwise
+      // drive the same Sandbox allocation again on every Sync.
+      const nextWant: DesiredObjectWant = existing.want === 'run' ? 'absent' : existing.want;
       const desiredRev = nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision;
       const nextRecord: DesiredObjectRecordState = {
         ...existing,

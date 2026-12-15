@@ -1507,13 +1507,6 @@ function applyNanoHostDesiredObjectsMutationInner(
       observedAt,
     });
     if (input.kind === 'withdraw') {
-      // An exact replay has already returned its receipt. A new Absent cannot regress Forget.
-      if (state.subject?.want === 'forget') {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          `Desired object ${input.objectId} cannot regress want from forget to absent.`
-        );
-      }
       let explicitObligation: DesiredBoundObligation | null = null;
       const sandboxWithdrawPatch = input.withdrawPatch;
       if (
