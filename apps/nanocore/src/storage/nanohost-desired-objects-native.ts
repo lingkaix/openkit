@@ -119,6 +119,21 @@ export interface HostDesiredSyncObligationHooks {
   }): { readonly withdrawn: boolean; readonly want: 'run' | 'absent' | 'forget' | null };
   /** B-1: Reads full authoritative Ready session facts from Native storage inside the worker tx (required; no fallback). */
   readAuthoritativeReadyFacts(targetId: string): DesiredAuthoritativeReadyContext | null;
+  /** B-F6: Verifies a durable predecessor fence in Native `nanohost_physical_epochs` for `epoch_replacement`. */
+  verifyPhysicalEpochReplacementFence?(input: {
+    readonly deploymentId: string;
+    readonly targetId: string;
+    readonly originPhysicalEpoch: string;
+    readonly observingPhysicalEpoch: string;
+    readonly fenceRef: string;
+  }): boolean;
+  /** B-F6: Verifies that an `operator_fence` `attestationRef` resolves to a durable operator attestation. */
+  verifyOperatorFenceAttestation?(input: {
+    readonly deploymentId: string;
+    readonly targetId: string;
+    readonly objectId: string;
+    readonly attestationRef: string;
+  }): boolean;
   /** Verifies that a matching committed Native handoff receipt exists before `complete-handoff` forgets (WB3 / DB07). */
   verifyNativeHandoffReceipt?(input: {
     readonly targetId: string;
@@ -2251,6 +2266,8 @@ interface PreparedSyncReportCheck {
   readonly sandboxStopHandoffDigest?: string | undefined;
   readonly sandboxStopHandoffProjection?: Record<string, unknown> | undefined;
   readonly sanitizedStorageResult?: Record<string, unknown> | undefined;
+  readonly epochReplacementFenceVerified: boolean;
+  readonly operatorFenceAttestationVerified: boolean;
   readonly contradictoryFinal?:
     | {
         readonly reason: string;
@@ -2289,7 +2306,30 @@ function preValidateSyncReport(
   let sandboxStopHandoffDigest: string | undefined;
   let sandboxStopHandoffProjection: Record<string, unknown> | undefined;
   let sanitizedStorageResult: Record<string, unknown> | undefined;
+  let epochReplacementFenceVerified = false;
+  let operatorFenceAttestationVerified = false;
   let contradictoryFinal: PreparedSyncReportCheck['contradictoryFinal'];
+
+  if (status.phase === 'absent' && status.proof.kind === 'epoch_replacement') {
+    epochReplacementFenceVerified =
+      observer !== null &&
+      obligationHooks?.verifyPhysicalEpochReplacementFence?.({
+        deploymentId: observer.deploymentId,
+        targetId: row.targetId,
+        originPhysicalEpoch: status.proof.originPhysicalEpoch,
+        observingPhysicalEpoch: status.proof.observingPhysicalEpoch,
+        fenceRef: status.proof.fenceRef,
+      }) === true;
+  } else if (status.phase === 'absent' && status.proof.kind === 'operator_fence') {
+    operatorFenceAttestationVerified =
+      observer !== null &&
+      obligationHooks?.verifyOperatorFenceAttestation?.({
+        deploymentId: observer.deploymentId,
+        targetId: row.targetId,
+        objectId: row.objectId,
+        attestationRef: status.proof.attestationRef,
+      }) === true;
+  }
 
   if (row.kind === 'image') {
     const isPrepared =
@@ -2510,6 +2550,8 @@ function preValidateSyncReport(
     sandboxStopHandoffDigest,
     sandboxStopHandoffProjection,
     sanitizedStorageResult,
+    epochReplacementFenceVerified,
+    operatorFenceAttestationVerified,
     contradictoryFinal,
   };
 }
@@ -3178,6 +3220,8 @@ function applyNanoHostDesiredObjectsMutationInner(
         observer: observer ? { ...observer } : null,
         sanitizedStorageResult: check.sanitizedStorageResult,
         refusalEpoch: inventory.session.physicalEpoch,
+        epochReplacementFenceVerified: check.epochReplacementFenceVerified,
+        operatorFenceAttestationVerified: check.operatorFenceAttestationVerified,
         contradictoryFinal: check.contradictoryFinal,
         observedAt,
       },

@@ -204,6 +204,8 @@ export type DesiredObjectDecideEvent =
       readonly observer?: Readonly<Record<string, unknown>> | null | undefined;
       readonly sanitizedStorageResult?: Readonly<Record<string, unknown>> | undefined;
       readonly refusalEpoch?: string | null | undefined;
+      readonly epochReplacementFenceVerified?: boolean | undefined;
+      readonly operatorFenceAttestationVerified?: boolean | undefined;
       readonly contradictoryFinal?:
         | {
             readonly reason: string;
@@ -1406,6 +1408,9 @@ function decideDesiredObjectTransitionCore(
           ) {
             return { ok: false, reason: 'epoch_replacement_mismatch' };
           }
+          if (event.epochReplacementFenceVerified !== true) {
+            return { ok: false, reason: 'epoch_replacement_fence_not_verified' };
+          }
           if (existing.obligations.some((o) => o.open && o.receiptRequired)) {
             return { ok: false, reason: 'epoch_replacement_cannot_satisfy_required_receipt' };
           }
@@ -1414,6 +1419,9 @@ function decideDesiredObjectTransitionCore(
         if (proof.kind === 'operator_fence') {
           if (proof.attestationRef.length === 0) {
             return { ok: false, reason: 'operator_fence_missing_attestation' };
+          }
+          if (event.operatorFenceAttestationVerified !== true) {
+            return { ok: false, reason: 'operator_fence_attestation_not_verified' };
           }
           if (existing.obligations.some((o) => o.open && o.receiptRequired)) {
             return { ok: false, reason: 'operator_fence_cannot_satisfy_required_receipt' };

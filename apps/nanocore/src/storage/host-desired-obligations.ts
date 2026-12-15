@@ -198,6 +198,8 @@ export interface CoreHostJournalWriters {
   ) => { readonly state: string } | null | undefined;
   readonly readAuthoritativeReadyFacts: HostDesiredSyncObligationHooks['readAuthoritativeReadyFacts'];
   readonly verifyNativeHandoffReceipt?: HostDesiredSyncObligationHooks['verifyNativeHandoffReceipt'];
+  readonly verifyPhysicalEpochReplacementFence?: HostDesiredSyncObligationHooks['verifyPhysicalEpochReplacementFence'];
+  readonly verifyOperatorFenceAttestation?: HostDesiredSyncObligationHooks['verifyOperatorFenceAttestation'];
 }
 
 /** Settles one open retirement-inspection step and its linked consumption inside the Core tx. */
@@ -958,6 +960,12 @@ export function createCoreHostObligationHooks(
     },
     readAuthoritativeReadyFacts(targetId: string) {
       return writers.readAuthoritativeReadyFacts(targetId);
+    },
+    verifyPhysicalEpochReplacementFence(input) {
+      return writers.verifyPhysicalEpochReplacementFence?.(input) === true;
+    },
+    verifyOperatorFenceAttestation(input) {
+      return writers.verifyOperatorFenceAttestation?.(input) === true;
     },
     ...(writers.verifyNativeHandoffReceipt
       ? {
