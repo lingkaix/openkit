@@ -5,6 +5,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkSessionRules, sessionRuleSamples } from './check-host-session-rules.mjs';
 
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -502,6 +503,7 @@ function check(file, source, graph, allows = approvals) {
       'spawn_sandbox_create is restricted to Sandbox StartObject dispatch'
     );
   }
+  checkSessionRules(file, source, text, closing, imports, flag);
   // R2-4 static rules: lock-free level-triggered SessionLiveness, sealed ConnectedSession /
   // SessionSender admission in session::nanocore_session (raw h2::client::SendRequest never leaves
   // session), bounded diagnostics, and local-writer-only join boundary.
@@ -1068,12 +1070,13 @@ const samples = [
     'fn check(r: &AttemptRuntime) { r.spawn_sandbox_create(g, l, w); }',
     'fn check(r: &AttemptRuntime) { r.spawn(g, l, w); }',
   ],
+  ...sessionRuleSamples,
   // R2-4 static rule red/green samples
   [
     'MG4',
     'session/nanocore_session.rs',
     'fn start() { let _ = spawn_epoch_standing_task("nanocore-h2-driver", async move { let r = c.await; let _ = writeln!(std::io::stderr().lock(), "x"); r }); }',
-    'fn start() { let _ = spawn_epoch_standing_task("nanocore-h2-driver", async move { let r = c.await; guard.finish(&r); r }); }',
+    'fn spawn_guarded_attempt_task() { let _ = spawn_epoch_standing_task("nanocore-h2-driver", async move { let r = c.await; guard.finish(&r); r }); }',
   ],
   [
     'MG4',
