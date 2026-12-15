@@ -5962,9 +5962,9 @@ export function createConversationService({
                   )
                 )
                   throw new TurnStartValidationError(
-                    'workspace_access_denied',
-                    'Workspace access denied.',
-                    403
+                    WORKSPACE_ACCESS_DENIED.code,
+                    WORKSPACE_ACCESS_DENIED.message,
+                    WORKSPACE_ACCESS_DENIED.status
                   );
               },
               gateway: {
