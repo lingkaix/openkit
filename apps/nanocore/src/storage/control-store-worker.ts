@@ -360,6 +360,7 @@ import {
   ControlCoreIdleHarnessConsumptionInputSchema,
   type ControlCoreJournalInput,
   ControlCoreNanoHostFinalInputSchema,
+  ControlNanoHostFirstSubmissionInputSchema,
   CoreJournalRefusal,
   type CoreJournalWorkerHooks,
   isNanoHostResultInput,
@@ -606,7 +607,11 @@ import {
   ControlStandaloneAuditInputSchema,
 } from './standalone-audit-codecs.js';
 import { applyStandaloneAuditInDb } from './standalone-audit-native.js';
-import { readSandboxTurnAdmission, readSandboxTurnSession } from './task-execution-census.js';
+import {
+  readSandboxTurnAdmission,
+  readSandboxTurnSession,
+  readTaskIngressProof,
+} from './task-execution-census.js';
 import {
   THREAD_READ_RECEIPT_INVALID,
   ThreadReadItemIdsSchema,
@@ -2582,6 +2587,7 @@ function applyNanoHostOwnerMutation(
             input.dbGeneration
           )
             throw new ControlProductPreconditionError();
+          if (readTaskIngressProof(sqlite, input)) return { kind: mutation.kind, value: null };
           // This explicit close command, not the poll/result path, rechecks the original Workspace stop.
           return withCurrentPeerRead(
             workspaceDbPath(coreDb.dataRoot, input.workspaceId),
@@ -4774,7 +4780,7 @@ const transactionHandlers: {
         return sqlite
           .transaction(() => {
             const original = inspectNanoHostIdleCloseConsumption(core, input, { sqlite });
-            if (!original) throw new ServerOwnerAdmissionError('recovery-required');
+            if (!original) return undefined;
             const evidence = ControlCoreIdleHarnessConsumptionInputSchema.parse({
               key: original.key,
               consumer: JSON.parse(original.consumer),
@@ -5804,12 +5810,28 @@ const transactionHandlers: {
       id: request.id,
       status: 'ok',
       operation: 'nanohost-first-submission',
-      result: withNanoHostDecisionPeers(owner, request, (core, nanoHost, workspace) =>
-        admitNanoHostFirstSubmissionInDb(core, request.input, {
+      result: withNanoHostDecisionPeers(owner, request, (core, nanoHost, workspace) => {
+        const original = request.input;
+        const session = getWorkerBackendSession({ sqlite: nanoHost }, original.attemptId);
+        const target =
+          session && getNanoHostRuntimeTarget({ sqlite: nanoHost }, session.runtimeTargetId);
+        if (!target?.physicalEpoch || !target.connectionGeneration || !session)
+          throw new ServerOwnerAdmissionError('recovery-required');
+        const input = ControlNanoHostFirstSubmissionInputSchema.parse({
+          ...original,
+          placement: {
+            runtimeTargetId: session.runtimeTargetId,
+            identityId: target.identityId,
+            deploymentId: session.deploymentId,
+            physicalEpoch: session.originPhysicalEpoch,
+            connectionGeneration: target.connectionGeneration,
+          },
+        });
+        return admitNanoHostFirstSubmissionInDb(core, input, {
           nanoHost: { sqlite: nanoHost },
           workspace,
-        })
-      ),
+        });
+      }),
     };
   },
   'nanohost-terminal-release'(owner, _sqlite, request) {

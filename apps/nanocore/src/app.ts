@@ -79,7 +79,6 @@ import {
   type NanoHostTransportSessionAuthority,
 } from './auth/nanohost-transport-session.js';
 import {
-  listNanoHostTransportTokenRecords,
   prepareNanoHostTransportWriter,
   recordNanoHostTransportAudit,
 } from './auth/nanohost-transport-token-store.js';
@@ -222,11 +221,7 @@ import type {
   InflightIdempotentCommand,
 } from './runtime/idempotent-command.js';
 import { bindCreateReceiptRecovery } from './runtime/nanohost-create-settlement.js';
-import {
-  hasQueuedNanoHostHarnessOperation,
-  inspectNanoHostIdleCloseConsumption,
-  isRc2SandboxIngressSealed,
-} from './runtime/nanohost-harness-records.js';
+
 import { buildTurnImageObjectInput } from './runtime/nanohost-image-journal.js';
 import {
   createProductionNanoHostSessionDispatch,
@@ -255,7 +250,7 @@ import {
   createConfiguredWorkerLifecycleRuntime,
 } from './runtime/turn-executor-factory.js';
 import type { TurnExecutor } from './runtime/types.js';
-import { getWorkerBackendSession } from './runtime/worker-backend-session-records.js';
+
 import { readWorkerControlDuplicateReceipt } from './runtime/worker-control-final-status.js';
 import {
   type WorkerControlFinalStatusAcceptedHook,
@@ -322,13 +317,7 @@ import {
 import { DEFAULT_FILE_RESERVE_BYTES } from './storage/file-reserve.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
 import { registerKnowledgePackageRoutes } from './storage/knowledge-package/routes.js';
-import {
-  inspectNanoHostRuntimeTargetTransition,
-  prepareNanoHostRuntimeTargetTransition,
-  readClosedNanoHostEpochCoverage,
-  readNanoHostEpochInvalidation,
-  readPendingNanoHostEpochRetirement,
-} from './storage/nanohost-epoch-invalidation-native.js';
+
 import { bindNanoHostSnapshotReader } from './storage/nanohost-observation-reader.js';
 import {
   type AdmittedNanoHostTransportStorage,
@@ -875,17 +864,6 @@ export async function prepareNanoHostOwner(
       terminalRelease: {
         projectStep: nanoHostTerminalReleaseWorkspaceStep,
       },
-      getWorkerBackendSession,
-      hasQueuedNanoHostHarnessOperation,
-      isRc2SandboxIngressSealed,
-      inspectIdleHarnessClose: (native, input) =>
-        inspectNanoHostIdleCloseConsumption(coreDb, input, native) !== null,
-      inspectNanoHostRuntimeTargetTransition,
-      listNanoHostTransportTokenRecords,
-      prepareNanoHostRuntimeTargetTransition,
-      readClosedNanoHostEpochCoverage,
-      readNanoHostEpochInvalidation,
-      readPendingNanoHostEpochRetirement,
     },
     gate
   );

@@ -21,7 +21,7 @@ import {
   syncCanonicalDirectory,
   writePrivateTextFileExclusive,
 } from '@openkit/storage';
-import type Database from 'better-sqlite3';
+
 import type {
   RecordResolvedAgentSetupInput,
   ResolvedAgentSetupRecord,
@@ -74,10 +74,7 @@ import {
   NANOHOST_TRANSPORT_ADMIN_REFUSAL,
   nanoHostTransportAdminFacts,
 } from '../auth/nanohost-transport-codecs.js';
-import type {
-  listNanoHostTransportTokenRecords,
-  NanoHostTransportTokenRecord,
-} from '../auth/nanohost-transport-token-store.js';
+import type { NanoHostTransportTokenRecord } from '../auth/nanohost-transport-token-store.js';
 import { type DataRootLock, retainDataRootLock } from '../bootstrap/lock.js';
 import { assertScopeAdmitted } from '../bootstrap/readiness.js';
 import type { DiscordChannelOwners } from '../channel-services.js';
@@ -115,14 +112,8 @@ import type {
   AdmittedNanoHostHarnessTurnLifecycle,
   WriteNanoHostIdleSandboxLifecycle,
 } from '../runtime/nanohost-harness.js';
-import type {
-  hasQueuedNanoHostHarnessOperation,
-  isRc2SandboxIngressSealed,
-} from '../runtime/nanohost-harness-records.js';
-import {
-  getNanoHostRuntimeTarget,
-  type NanoHostRuntimeTargetRecord,
-} from '../runtime/nanohost-runtime-target-records.js';
+
+import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import type { ControlPendingCommandResult } from '../runtime/pending-requests.js';
 import { notifySchedulerCapacityRelease } from '../runtime/scheduler-capacity-wake.js';
@@ -130,7 +121,7 @@ import type {
   ProjectWorkerBackendCleanupInput,
   WorkerBackendCleanupProjectionResult,
 } from '../runtime/worker-backend-cleanup-projection.js';
-import type { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
+
 import type { ControlWorkerRejectedEvidence } from '../runtime/worker-control-rejected-evidence-codecs.js';
 import { WorkerImageSettlementConflict } from '../runtime/worker-image-settlements-records.js';
 import {
@@ -233,7 +224,6 @@ import {
 import {
   listWorkspaceExecutionIdsByWorkId,
   openWorkspaceReleaseReadDb,
-  readSandboxResidentByBindingRefs,
   runDeferredSqliteRead,
 } from './control-store-read-metadata.js';
 import type {
@@ -291,12 +281,6 @@ import {
   drainMainScopeReadHandles,
   reserveMainScopeReadAcquisition,
 } from './main-read-handles.js';
-import {
-  readTaskIngressProof,
-  readTaskRetirementAddressesForHarnessClose,
-  readTaskRetirementAddressesForJ2,
-  readTaskRetirementAddressesForSandboxStop,
-} from './task-execution-census.js';
 import { postTaskTerminalWake } from './task-terminal-wake.js';
 
 export { ControlStoreWorkerError } from './control-store-worker-error.js';
@@ -358,7 +342,6 @@ import {
   type ControlNanoHostAttemptAbandonmentInput,
   ControlNanoHostAttemptAbandonmentInputSchema,
   type ControlNanoHostFirstSubmissionInput,
-  ControlNanoHostFirstSubmissionInputSchema,
   type ControlNanoHostFirstSubmissionResult,
   ControlNanoHostPreparationReleaseInputSchema,
   ControlNanoHostReadyBindingPreparationReleaseInputSchema,
@@ -406,17 +389,12 @@ import {
   transitionNanoHostRuntimeTarget,
 } from './nanohost-epoch-invalidation.js';
 import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
-import type {
-  inspectNanoHostRuntimeTargetTransition,
-  readClosedNanoHostEpochCoverage,
-  readNanoHostEpochInvalidation,
-  readPendingNanoHostEpochRetirement,
-} from './nanohost-epoch-invalidation-native.js';
+
 import type {
   NanoHostEpochKernelInput,
   NanoHostEpochKernelReply,
 } from './nanohost-epoch-kernel-codecs.js';
-import type { prepareNanoHostRuntimeTargetTransition } from './nanohost-epoch-transition-prep.js';
+
 import type { NanoHostStore } from './nanohost-port.js';
 import type { NanoHostRecoveryMutation } from './nanohost-recovery-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
@@ -736,19 +714,6 @@ interface NanoHostOwnerReaders {
     readonly projectStep: typeof nanoHostTerminalReleaseWorkspaceStep;
   };
   readonly isEnrollmentAdministrator?: true;
-  readonly listNanoHostTransportTokenRecords: typeof listNanoHostTransportTokenRecords;
-  readonly prepareNanoHostRuntimeTargetTransition: typeof prepareNanoHostRuntimeTargetTransition;
-  readonly readNanoHostEpochInvalidation: typeof readNanoHostEpochInvalidation;
-  readonly readClosedNanoHostEpochCoverage?: typeof readClosedNanoHostEpochCoverage;
-  readonly isRc2SandboxIngressSealed?: typeof isRc2SandboxIngressSealed;
-  readonly inspectNanoHostRuntimeTargetTransition: typeof inspectNanoHostRuntimeTargetTransition;
-  readonly getWorkerBackendSession: typeof getWorkerBackendSession;
-  readonly hasQueuedNanoHostHarnessOperation?: typeof hasQueuedNanoHostHarnessOperation;
-  readonly inspectIdleHarnessClose?: (
-    owner: { readonly sqlite: Database.Database },
-    input: Parameters<AdmittedNanoHostHarnessTurnLifecycle['settle']>[0]
-  ) => boolean;
-  readonly readPendingNanoHostEpochRetirement: typeof readPendingNanoHostEpochRetirement;
 }
 
 /** Serving composition supplies the NanoHost enabled gate. */
@@ -1005,6 +970,7 @@ interface Opening extends CoreWriteEntryOpening {
   communicationBindingPending?: boolean;
   /** Admitted local NanoHost owner binding for the current opening. */
   nanoHostOwnerBinding?: NanoHostOwnerBinding;
+  nanoHostGate?: NanoHostServingGate;
   /** The exact opening ID stays visible to a schema reader until owner retirement or loss. */
   schemaHandoffLifetime?: BigInt64Array<SharedArrayBuffer>;
   verifyRunBoundAccessToken?(
@@ -3593,16 +3559,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       };
       const readRuntimeTarget: NanoHostOwnerBinding['readRuntimeTarget'] = (targetId) =>
         readSnapshot('nanohost.runtime-target', { targetId });
-      // Only the fixed backend format refusal may leave this read as a domain fact.
-      const readBackendSession = (handle: Database.Database, attemptId: string) => {
-        try {
-          return readers.getWorkerBackendSession({ sqlite: handle }, attemptId);
-        } catch (error) {
-          if (error instanceof TypeError && error.message === 'Unsupported retained record format.')
-            return error;
-          throw error;
-        }
-      };
+
       const write = async <Kind extends NanoHostOwnerMutation['kind']>(
         mutation: NanoHostOwnerMutation & { kind: Kind },
         owedClose?: () => boolean
@@ -4222,23 +4179,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         const original = freezeEntry(rawOriginal);
         return onHost0CoreAndNative(async (core, coreOpeningRequestId, nativeIdentity) => {
           const coreKey = core.command.database;
-          const input = readCurrent((handle) => {
-            const session = readers.getWorkerBackendSession({ sqlite: handle }, original.attemptId);
-            const target =
-              session && getNanoHostRuntimeTarget({ sqlite: handle }, session.runtimeTargetId);
-            if (!target?.physicalEpoch || !target.connectionGeneration || !session)
-              throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-            return ControlNanoHostFirstSubmissionInputSchema.parse({
-              ...original,
-              placement: {
-                runtimeTargetId: session.runtimeTargetId,
-                identityId: target.identityId,
-                deploymentId: session.deploymentId,
-                physicalEpoch: session.originPhysicalEpoch,
-                connectionGeneration: target.connectionGeneration,
-              },
-            });
-          });
+          const input = original;
 
           try {
             return await withWorkspaceForAttempt(input.attemptId, async (workspaceIdentity) => {
@@ -4399,9 +4340,13 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         },
         withCarriage: (integrationBindingRef, sandboxBindingRef, handoff) =>
           onHost0WithCore(async (identity) => {
-            const resident = readCurrent((sqlite) =>
-              readSandboxResidentByBindingRefs(sqlite, integrationBindingRef, sandboxBindingRef)
-            );
+            const snapshot = await readSnapshot('nanohost.sandbox-resident', [
+              integrationBindingRef,
+              sandboxBindingRef,
+            ]);
+            if (snapshot.state !== 'ready')
+              throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+            const resident = snapshot.value;
             if (!resident) return handoff(true);
             const executionId = sandboxReleaseRefusalExecutionId(
               resident.targetId,
@@ -4559,16 +4504,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         },
         dispatch: async (rawRequest) => {
           const { sandboxIntegrationBindingRef, sandboxBindingRef, now } = freezeEntry(rawRequest);
-          const hasQueuedOperation = readers.hasQueuedNanoHostHarnessOperation;
-          if (!hasQueuedOperation)
-            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-          // Empty polls leave the Native and Core writers available to their live producers.
-          if (
-            !readCurrent((sqlite) =>
-              hasQueuedOperation({ sqlite }, sandboxIntegrationBindingRef, sandboxBindingRef)
-            )
-          )
-            return null;
+
           const result = await writeHarnessTurn({
             kind: 'operation.dispatch',
             sandboxIntegrationBindingRef,
@@ -4581,25 +4517,19 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         settle: async (rawInput) => {
           const input = freezeEntry(rawInput);
           const original = { ...input, kind: 'operation.settle' } as const;
-          const inspectIdleClose = readers.inspectIdleHarnessClose;
-          const idleAcknowledgedAt =
-            inspectIdleClose && readCurrent((sqlite) => inspectIdleClose({ sqlite }, original))
-              ? await onHost0CoreAndNative(async (core, openingRequestId, ownerIdentity) => {
-                  const reply = await this.#entry.execute({
-                    operation: 'harness-lifecycle',
-                    database: core.command.database,
-                    input: original,
-                    nanoHostAckPeer: { openingRequestId, ownerIdentity },
-                  });
-                  if (
-                    reply.operation !== 'harness-lifecycle' ||
-                    reply.result !== null ||
-                    !reply.idleAcknowledgedAt
-                  )
-                    throw new ControlStoreWorkerError('integrity', 'unknown');
-                  return reply.idleAcknowledgedAt;
-                })
-              : undefined;
+          const idleAcknowledgedAt = await onHost0CoreAndNative(
+            async (core, openingRequestId, ownerIdentity) => {
+              const reply = await this.#entry.execute({
+                operation: 'harness-lifecycle',
+                database: core.command.database,
+                input: original,
+                nanoHostAckPeer: { openingRequestId, ownerIdentity },
+              });
+              if (reply.operation !== 'harness-lifecycle' || reply.result !== null)
+                throw new ControlStoreWorkerError('integrity', 'unknown');
+              return reply.idleAcknowledgedAt;
+            }
+          );
           const result = await writeHarnessTurn({
             ...original,
             timestamp: idleAcknowledgedAt ?? original.timestamp,
@@ -4613,9 +4543,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             // Native has acknowledged the original receipt. Boot covers a missed hint.
             void Promise.resolve()
               .then(async () => {
-                const addresses = read((native) =>
-                  readTaskRetirementAddressesForHarnessClose(native, original.result)
-                );
+                const addresses = await readSnapshot('nanohost.retirement-harness-close', [
+                  original.result,
+                ]);
                 if (addresses.state === 'ready')
                   await Promise.allSettled(
                     addresses.value.map((address) =>
@@ -4644,15 +4574,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           const input = freezeEntry(rawInput);
           await writeHarnessTurn({ ...input, kind: 'sandbox.dispose-idle-members' });
           if (input.priorEpoch) {
-            const addresses = read((native) => {
-              const original = readers.getWorkerBackendSession({ sqlite: native }, input.attemptId);
-              return original?.originalPlacement
-                ? readTaskRetirementAddressesForSandboxStop(
-                    native,
-                    original.originalPlacement.incarnationId
-                  )
-                : [];
-            });
+            const addresses = await readSnapshot('nanohost.retirement-idle-attempt', [
+              input.attemptId,
+            ]);
             if (addresses.state === 'ready')
               void Promise.allSettled(
                 addresses.value.map((address) =>
@@ -4676,10 +4600,13 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         const original = input;
         if (original.kind === 'launching') {
           // Only Harness dispatch can launch. The direct path only diagnoses a definite refusal.
-          const retained = read((handle) => readBackendSession(handle, original.attemptId));
+          const retained = await readSnapshot('nanohost.backend-launch-state', [
+            original.attemptId,
+          ]);
           if (retained.state === 'ready') {
             const session = retained.value;
-            if (session instanceof TypeError) throw session;
+            if (session === 'unsupported')
+              throw new TypeError('Unsupported retained record format.');
             if (session?.state !== 'materialized' || session.workspaceHandoffState !== 'complete')
               throw new BackendSessionRefusal(
                 'execution attempt is not live for worker backend launch.'
@@ -4765,22 +4692,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             );
           });
         },
-        ...(readers.readClosedNanoHostEpochCoverage
-          ? {
-              readCoveredRetirement: async (rawPlacement: NanoHostEpochPlacement) => {
-                const placement = freezeEntry(rawPlacement);
-                return readForTransition(
-                  (handle) => readers.readClosedNanoHostEpochCoverage!(handle, placement),
-                  owedClose
-                );
-              },
-            }
-          : {}),
-        readEpochInvalidation: async (requestId) =>
-          readForTransition(
-            (handle) => readers.readNanoHostEpochInvalidation(handle, requestId),
-            owedClose
-          ),
+        readCoveredRetirement: (placement: NanoHostEpochPlacement) =>
+          readSnapshot('nanohost.epoch-coverage', [placement]),
+        readEpochInvalidation: (requestId) =>
+          readSnapshot('nanohost.epoch-invalidation', [requestId]),
         inspectRuntimeTargetTransition: async (rawOriginal) => {
           const original = freezeEntry(rawOriginal);
           try {
@@ -5120,9 +5035,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               const reference = original.proof?.workspaceCleanupReceipts[0];
               if (!reference) return 'incomplete';
               const attemptId = reference.attemptId;
-              const retained = read((sqlite) =>
-                readers.getWorkerBackendSession({ sqlite }, attemptId)
-              );
+              const retained = await readSnapshot('nanohost.backend-session', { attemptId });
               if (
                 retained.state !== 'ready' ||
                 !retained.value ||
@@ -5147,9 +5060,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 const incarnationId = original.proof.hostDeleteReceipt.incarnationId;
                 void Promise.resolve()
                   .then(async () => {
-                    const addresses = read((native) =>
-                      readTaskRetirementAddressesForSandboxStop(native, incarnationId)
-                    );
+                    const addresses = await readSnapshot('nanohost.retirement-sandbox-stop', [
+                      incarnationId,
+                    ]);
                     if (addresses.state === 'ready')
                       await Promise.allSettled(
                         addresses.value.map((address) =>
@@ -5447,6 +5360,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         },
       };
       opening.nanoHostOwnerBinding = binding.value;
+      opening.nanoHostGate = gate;
       return binding;
     } catch (error) {
       return serverOwnerUnavailable(owner, error);
@@ -7766,7 +7680,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
     const native = `server-owner:${serverStoragePath(dataRoot, 'nanohost')}`;
     const selected = this.#openings.get(native);
-    if (!selected?.acknowledged || selected.readNanoHost?.(() => true).state !== 'ready')
+    if (
+      !selected?.acknowledged ||
+      !selected.nanoHostGate?.enabled() ||
+      selected.retirement ||
+      this.#entry.isOpeningHostFailed(selected)
+    )
       throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
     await this.runOperation(
       async () => {
@@ -7904,12 +7823,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     if (result !== 'true')
       throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
     // The original Native ACK and Workspace closeout are already committed. Boot retries any missed hint.
-    const addresses = this.readAdmittedNanoHost(dataRoot, (native) =>
-      readTaskRetirementAddressesForJ2(
-        native,
-        proof.membership?.originalMemberSet ?? [proof.claim.participantId]
-      )
-    );
+    const addresses = await this.readNanoHostSnapshot(dataRoot, 'nanohost.retirement-j2', [
+      proof.membership?.originalMemberSet ?? [proof.claim.participantId],
+    ]);
     if (addresses.state === 'ready')
       void Promise.allSettled(
         addresses.value.map((address) =>
@@ -8092,12 +8008,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             !workspaceIdentity
           )
             throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-          const seal = this.readAdmittedNanoHost(dataRoot, (sqlite) =>
-            readTaskIngressProof(sqlite, input)
-          );
-          if (seal.state !== 'ready')
-            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-          if (!seal.value) {
+          {
             const nativeIdentity = native.identity;
             const nativeOpeningRequestId = native.openingRequestId;
             this.assertScopeProducerAdmission(nativeDatabase);
@@ -9233,7 +9144,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     >['nativeHandoffOpening'];
     if (
       opening?.acknowledged &&
-      opening.readNanoHost &&
+      opening.nanoHostGate?.enabled() &&
       opening.identity &&
       opening.openingRequestId !== undefined &&
       !opening.retirement &&
@@ -10352,7 +10263,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     this.assertScopeProducerAdmission(database);
     const native = `server-owner:${serverStoragePath(dataRoot, 'nanohost')}`;
     const owner = this.#openings.get(native);
-    if (!owner?.acknowledged || owner.readNanoHost?.(() => true).state !== 'ready')
+    if (
+      !owner?.acknowledged ||
+      !owner.nanoHostGate?.enabled() ||
+      owner.retirement ||
+      this.#entry.isOpeningHostFailed(owner)
+    )
       throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
     const releaseCore = reserveMainScopeReadAcquisition(core.path);
     try {
@@ -10839,12 +10755,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     if (failed?.status === 'rejected') throw failed.reason;
   }
 
-  /** Releases the query-only NanoHost connection before the usual reader drain. */
-  private async closeNanoHostReader(opening: Opening): Promise<void> {
-    const reader = await opening.nanoHostReader?.catch(() => undefined);
-    if (reader?.open) reader.close();
-  }
-
   /** Revokes outstanding schema observations without blocking Native writes. */
   private invalidateSchemaHandoff(opening: Opening | undefined): void {
     if (opening?.schemaHandoffLifetime) Atomics.store(opening.schemaHandoffLifetime, 0, 0n);
@@ -11086,7 +10996,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           );
           await awaitPreCommit(Promise.resolve());
           assertPreCommitLive();
-          await awaitPreCommit(this.closeNanoHostReader(opening));
           closeWorkspaceProductReadHandles(opening.path);
           await awaitPreCommit(drainMainScopeReadHandles([opening.path]));
           // Accepted ACK continuations can create an idle metadata reader before releasing their own.
@@ -11145,7 +11054,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       try {
         await this.drainScopePublications(opening);
         if (opening) {
-          await this.closeNanoHostReader(opening);
           closeWorkspaceProductReadHandles(opening.path);
           await drainMainScopeReadHandles([opening.path]);
           // Accepted ACK continuations can create an idle metadata reader before releasing their own.
@@ -11325,14 +11233,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         }
         // Accepted ACK continuations have finished; release readers before final writer close.
         closeWorkspaceProductReadHandles();
-        for (const opening of this.#openings.values()) {
-        }
-        const readerFailures: unknown[] = [];
-        const localReaders = await Promise.allSettled(
-          [...this.#openings.values()].map((opening) => this.closeNanoHostReader(opening))
-        );
-        for (const result of localReaders)
-          if (result.status === 'rejected') readerFailures.push(result.reason);
         const hostFailures = await this.#entry.shutdownHosts({
           drainMainReaders: (paths) => drainMainScopeReadHandles([...paths]),
           closeWorkspaceReaders: () => closeWorkspaceProductReadHandles(),
@@ -11340,12 +11240,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             failures.push(error);
           },
         });
-        if (readerFailures.length > 0) {
-          throw new AggregateError(
-            [...failures, ...readerFailures],
-            'Control-store reader drain failed.'
-          );
-        }
         if (hostFailures.length > 0 && failures.length === 0) {
           throw new AggregateError(
             [...failures, ...hostFailures],

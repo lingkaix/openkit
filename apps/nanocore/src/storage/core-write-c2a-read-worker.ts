@@ -1,5 +1,8 @@
 import { isMainThread, parentPort } from 'node:worker_threads';
+import type Database from 'better-sqlite3';
+import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import { readPendingPairingAuditInDb } from './communication-pairing-native.js';
+import { readSandboxResidentByBindingRefs } from './control-store-read-metadata.js';
 import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
 import { executeProductReadback } from './core-write-readback-worker.js';
@@ -17,6 +20,10 @@ import {
   runInVerifiedShortSnapshot,
   type VerifiedReadOpening,
 } from './nanohost-core-reads.js';
+import {
+  readClosedNanoHostEpochCoverage,
+  readNanoHostEpochInvalidation,
+} from './nanohost-epoch-invalidation-native.js';
 import { readServerCallUsageIds } from './server-work-call.js';
 import { inspectServerWorkContainmentEvidence } from './server-work-evidence.js';
 import {
@@ -25,9 +32,35 @@ import {
   readServerWorkLocalReceipt,
   readStagedServerWork,
 } from './server-work-intents.js';
+import {
+  readTaskRetirementAddressesForHarnessClose,
+  readTaskRetirementAddressesForJ2,
+  readTaskRetirementAddressesForSandboxStop,
+} from './task-execution-census.js';
 
 /** Only this worker can associate an owner query with an executable reader. */
 const ownerQueries = {
+  'nanohost.sandbox-resident': readSandboxResidentByBindingRefs,
+  'nanohost.epoch-coverage': readClosedNanoHostEpochCoverage,
+  'nanohost.epoch-invalidation': readNanoHostEpochInvalidation,
+  'nanohost.retirement-harness-close': readTaskRetirementAddressesForHarnessClose,
+  'nanohost.retirement-sandbox-stop': readTaskRetirementAddressesForSandboxStop,
+  'nanohost.retirement-j2': readTaskRetirementAddressesForJ2,
+  'nanohost.retirement-idle-attempt': (sqlite: Database.Database, attemptId: string) => {
+    const session = getWorkerBackendSession({ sqlite }, attemptId);
+    return session?.originalPlacement
+      ? readTaskRetirementAddressesForSandboxStop(sqlite, session.originalPlacement.incarnationId)
+      : [];
+  },
+  'nanohost.backend-launch-state': (sqlite: Database.Database, attemptId: string) => {
+    try {
+      return getWorkerBackendSession({ sqlite }, attemptId);
+    } catch (error) {
+      if (error instanceof TypeError && error.message === 'Unsupported retained record format.')
+        return 'unsupported' as const;
+      throw error;
+    }
+  },
   'server-work.intent': readServerWorkIntent,
   'server-work.staged': readStagedServerWork,
   'server-work.local-receipt': readServerWorkLocalReceipt,
@@ -55,7 +88,11 @@ function executeSnapshot(
   if (!Object.hasOwn(ownerQueries, request.queryName))
     return executeBoundedSnapshotRead(opening, request, readerGeneration);
   const name = request.queryName as keyof OwnerQueries;
-  const owner = name.startsWith('communication.') ? 'communication' : 'server-work';
+  const owner = name.startsWith('communication.')
+    ? 'communication'
+    : name.startsWith('nanohost.')
+      ? 'nanohost'
+      : 'server-work';
   return runInVerifiedShortSnapshot<OwnerReadQueries[keyof OwnerQueries]['result']>(
     opening,
     request.expectedOpeningGeneration,
