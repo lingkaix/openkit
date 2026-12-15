@@ -2125,10 +2125,9 @@ function decideApplySync(
         observerRecord,
         null
       );
-      // A run-to-completion object withdraws its Run; a standing Sandbox keeps the want its
-      // owner set, so the owner, not a Host contradiction, decides its withdrawal.
-      const nextWant: DesiredObjectWant =
-        existing.want === 'run' && existing.kind !== 'sandbox' ? 'absent' : existing.want;
+      // Withdraw Run as for a failed result. Repeated malformed finals would otherwise
+      // drive the same Sandbox allocation again on every Sync.
+      const nextWant: DesiredObjectWant = existing.want === 'run' ? 'absent' : existing.want;
       const desiredRev = nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision;
       const nextRecord: DesiredObjectRecordState = {
         ...existing,
