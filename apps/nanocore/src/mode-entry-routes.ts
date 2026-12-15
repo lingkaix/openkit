@@ -1254,20 +1254,27 @@ async function recoverReplayWorkerCheckpoint(
 ): Promise<void> {
   const { coreDb, workspaceDb } = owners;
   const { workspaceId, threadId, turnId } = lineage;
-  const checkpoint = readTaskCheckpointProof(() =>
-    getWorkerCheckpoint(workspaceDb, workspaceId, threadId, turnId)
-  );
+  const readCheckpoint = () => getWorkerCheckpoint(workspaceDb, workspaceId, threadId, turnId);
+  const original = readTaskCheckpointProof(readCheckpoint);
+  if (!original) return;
+  const neverSubmitted = await hasTaskCheckpointNeverSubmittedProof({
+    ...owners,
+    checkpoint: original,
+  });
+  // A peer can collect the checkpoint during the Native read. Replay still verifies the terminal receipt.
+  const checkpoint = readTaskCheckpointProof(readCheckpoint);
   if (!checkpoint) return;
-  const input = { ...owners, checkpoint };
+  if (!isDeepStrictEqual(checkpoint, original))
+    throw directTaskModeRecoveryError('The Task checkpoint changed before terminal repair.');
   if (
-    (await hasTaskCheckpointNeverSubmittedProof(input)) ||
+    neverSubmitted ||
     readTaskCheckpointProof(() =>
       listSchedulerExecutionAttemptsForTurn(coreDb, checkpoint).some(
         (attempt) => attempt.terminalCause === 'restart-before-effects'
       )
     )
   )
-    await classifyDirectTaskCheckpointAfterSchedulerRecovery(input);
+    await classifyDirectTaskCheckpointAfterSchedulerRecovery({ ...owners, checkpoint });
 }
 
 type TaskCheckpointRepairResults = {
