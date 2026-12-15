@@ -31,6 +31,7 @@ import {
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
+  admittedTestNanoHostRead,
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -129,7 +130,7 @@ function admittedActivationStorage(coreDb: CoreDb) {
     return current;
   };
   return {
-    readNanoHost: (query) => owner().read(query),
+    readNanoHost: admittedTestNanoHostRead(coreDb),
     admitImageEnvironment: (candidate, measurement) =>
       owner().workerImage({
         kind: 'environment',
