@@ -2546,6 +2546,10 @@ export function createCoreWriteEntry<
       ]);
       return { decisionCell: plan.stages[0]!.cell, stagePlan: plan };
     }
+    if (command.operation === 'schema-application') {
+      const plan = createMultiStageDecisionPlan(['history-publication', 'workspace-sql']);
+      return { decisionCell: plan.stages[0]!.cell, stagePlan: plan };
+    }
     const cell = createCommandDecisionCell();
     if (command.operation === 'open') {
       return {
