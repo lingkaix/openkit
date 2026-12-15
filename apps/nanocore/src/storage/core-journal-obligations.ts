@@ -409,14 +409,28 @@ export function abandonCoreImageWithDecision(
 }
 
 /** Builds the frozen worker-only desired-object and obligation bridge for Core journal handlers. */
-export function createCoreJournalDesiredBridge(): CoreJournalDesiredBridge {
+export function createCoreJournalDesiredBridge(
+  workerSyncCursorByTarget?: ReadonlyMap<
+    string,
+    {
+      readonly epoch: string;
+      readonly generation: number;
+      readonly seq: number;
+      readonly digest: string;
+      readonly replyJson: string;
+    }
+  >
+): CoreJournalDesiredBridge {
   return Object.freeze<CoreJournalDesiredBridge>({
     applyDesiredObjectsMutation: (sqlite, rawInput, obligationHooks, observedAt) =>
       applyNanoHostDesiredObjectsMutation(
         sqlite,
         rawInput,
         obligationHooks as HostDesiredSyncObligationHooks | undefined,
-        observedAt
+        observedAt,
+        rawInput.kind === 'apply-sync' && workerSyncCursorByTarget !== undefined
+          ? (workerSyncCursorByTarget.get(rawInput.targetId) ?? null)
+          : undefined
       ),
     readDesiredObject: readNanoHostDesiredObject,
     reconcileOutbox: (sqlite, input, obligationHooks) =>

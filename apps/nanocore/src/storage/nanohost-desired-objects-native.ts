@@ -2264,7 +2264,14 @@ export function applyNanoHostDesiredObjectsMutation(
   sqlite: Database.Database,
   rawInput: ControlNanoHostDesiredObjectsInput,
   obligationHooks?: HostDesiredSyncObligationHooks,
-  rawObservedAt?: string
+  rawObservedAt?: string,
+  workerSyncCursor?: {
+    readonly epoch: string;
+    readonly generation: number;
+    readonly seq: number;
+    readonly digest: string;
+    readonly replyJson: string;
+  } | null
 ): ControlNanoHostDesiredObjectsResult {
   assertControlProductWriter(sqlite);
   const input = ControlNanoHostDesiredObjectsInputSchema.parse(rawInput);
@@ -2701,6 +2708,55 @@ export function applyNanoHostDesiredObjectsMutation(
     decodeStoredRow(row);
   }
   const activeById = new Map(activeRows.map((row) => [row.objectId, row]));
+  // K6 (A10+A11, R9): Enforce authoritative Core worker Sync cursor inside this single transaction.
+  if (workerSyncCursor === null) {
+    if (
+      existingRevRow &&
+      existingRevRow.lastSyncEpoch === inventory.session.physicalEpoch &&
+      existingRevRow.lastSyncGeneration === inventory.session.connectionGeneration &&
+      existingRevRow.lastSyncSeq !== null
+    ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host Sync cursor was lost across worker restart; a new Ready session is required before continuing Sync.'
+      );
+    }
+  } else if (workerSyncCursor !== undefined) {
+    if (inventory.session.connectionGeneration < workerSyncCursor.generation) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host inventory carries a stale connection generation.'
+      );
+    }
+    if (
+      workerSyncCursor.epoch === inventory.session.physicalEpoch &&
+      workerSyncCursor.generation === inventory.session.connectionGeneration
+    ) {
+      const incomingDigest = sha256CanonicalJson(inventory);
+      if (inventory.seq < workerSyncCursor.seq) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_sync_rejected',
+          'Host inventory sequence regressed behind accepted session cursor.'
+        );
+      }
+      if (inventory.seq === workerSyncCursor.seq) {
+        if (incomingDigest !== workerSyncCursor.digest) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_sync_rejected',
+            'Host inventory repeated a sequence number with different content.'
+          );
+        }
+        const replayed = JSON.parse(workerSyncCursor.replyJson) as Extract<
+          ControlNanoHostDesiredObjectsResult,
+          { readonly kind: 'apply-sync' }
+        >;
+        return {
+          ...replayed,
+          exactCursorReplay: true,
+        };
+      }
+    }
+  }
   const { syncDigest, reportedById } = validateHostObjectSyncEnvelope({
     currentRevision,
     lastSync: existingRevRow
