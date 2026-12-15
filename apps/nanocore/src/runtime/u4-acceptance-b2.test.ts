@@ -214,8 +214,7 @@ it('D02 B07 S8 pending acquisition cannot be displaced by a later unknown', asyn
 });
 
 it('D03 B06 S4 advancing a live Sandbox cannot invent an idle-delete obligation', async () => {
-  const f = await open();
-  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  const { f, spec, sandboxId: sandbox } = await allocationRequest();
   await f.exchange.admitSandboxObject({ spec });
   await f.sync(1, 0);
   const before = f.object(sandbox);
@@ -261,20 +260,39 @@ it('D05 B04 W1 Turn allocation retains its journal obligation across an admissio
 });
 
 it('D06 B21 W5 delayed Sandbox withdrawal cannot adopt a successor Ready', async () => {
-  const f = await open();
-  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  const { f, spec, sandboxId: sandbox } = await allocationRequest();
   await f.exchange.admitSandboxObject({ spec });
   await f.sync(1, 0);
-  const reader = f.storage.v2!.client.reader;
-  const read = reader.readSnapshot.bind(reader);
+  const owner = f.storage;
+  const v2 = owner.v2;
+  if (!v2) throw new Error('Missing admitted storage reader');
   const entered = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
-  const hook = vi.spyOn(reader, 'readSnapshot').mockImplementationOnce(async (request, signal) => {
-    const result = await read(request, signal);
-    entered.resolve();
-    await resume.promise;
-    return result;
-  });
+  let held = false;
+  const wrapped = {
+    ...v2,
+    readCoreSnapshot: async (
+      ...args: Parameters<typeof v2.readCoreSnapshot>
+    ): ReturnType<typeof v2.readCoreSnapshot> => {
+      const result = await v2.readCoreSnapshot(...args);
+      const [name, key] = args;
+      if (
+        !held &&
+        name === 'nanohost.desired-object' &&
+        typeof key === 'object' &&
+        key !== null &&
+        'objectKey' in key &&
+        key.objectKey === sandbox
+      ) {
+        held = true;
+        Object.defineProperty(owner, 'v2', { value: v2, configurable: true });
+        entered.resolve();
+        await resume.promise;
+      }
+      return result;
+    },
+  };
+  Object.defineProperty(owner, 'v2', { value: wrapped, configurable: true });
   const admission = observe(f.exchange.withdrawSandboxObject({ incarnationId: sandbox, spec }));
   try {
     await within(entered.promise);
@@ -295,7 +313,7 @@ it('D06 B21 W5 delayed Sandbox withdrawal cannot adopt a successor Ready', async
     expect(f.authority.mayCarryWork(f.peer.physical)).toBe(false);
     expect(f.target()).toMatchObject({ ready: true, connectionGeneration: 2 });
   } finally {
-    hook.mockRestore();
+    Object.defineProperty(owner, 'v2', { value: v2, configurable: true });
     resume.resolve();
   }
   expect.soft(await within(admission)).toMatchObject({ ok: false });
@@ -495,11 +513,10 @@ it('D12 B10 W8 existing Run does not prove a rolled-back upsert withdrawal', asy
 });
 
 it('D13 B05 S7 invalid Sandbox failure evidence cannot abort an authenticated inventory', async () => {
-  const f = await open();
-  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
-  const admitted = await f.exchange.admitSandboxObject({ spec });
+  const { f, sandboxId: sandbox } = await allocation();
+  const sent = await f.sync(1, 0);
   await expect(
-    f.sync(1, admitted.revision, {
+    f.sync(2, sent.revision, {
       id: sandbox,
       kind: 'sandbox',
       phase: 'failed',
@@ -590,8 +607,7 @@ it('D14 B14 W7 capacity inspection must await an in-flight Ready before reading 
 });
 
 it('D15 B15 FORMAT-02 a retained Sandbox origin in conflict with its digested spec cannot be emitted', async () => {
-  const f = await open();
-  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  const { f, spec, sandboxId: sandbox } = await allocationRequest();
   await f.exchange.admitSandboxObject({ spec });
   expect(f.object(sandbox)).toMatchObject({ originEpochId: physicalEpoch, contactLevel: 0 });
   const db = f.core.sqlite;
@@ -887,8 +903,7 @@ it('D23 B11 W8 a committed Sync receipt survives cursor loss; coordinates alone 
 }, 20000);
 
 it('D24 B10 W8 repeating a committed advance key with different metadata cannot reuse its receipt', async () => {
-  const f = await open();
-  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  const { f, spec, sandboxId: sandbox } = await allocationRequest();
   await f.exchange.admitSandboxObject({ spec });
   await f.sync(1, 0);
   const port = vi.spyOn(Worker.prototype, 'postMessage');
@@ -915,7 +930,7 @@ it('D24 B10 W8 repeating a committed advance key with different metadata cannot 
         kind: 'host-desired-objects',
         mutation: {
           kind: 'advance-want',
-          advanceRequestId: post!.originalKey.key,
+          advanceRequestId: original.advanceRequestId,
           targetId,
           objectId: sandbox,
           want: 'absent',
@@ -932,8 +947,7 @@ it('D24 B10 W8 repeating a committed advance key with different metadata cannot 
 });
 
 it('D25 B10 W8 a caller metadata patch cannot assert that another aborted advance completed', async () => {
-  const f = await open();
-  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  const { f, spec, sandboxId: sandbox } = await allocationRequest();
   await f.exchange.admitSandboxObject({ spec });
   await f.sync(1, 0);
   const port = vi.spyOn(Worker.prototype, 'postMessage');
