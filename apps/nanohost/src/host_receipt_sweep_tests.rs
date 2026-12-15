@@ -462,3 +462,6 @@ mod memory;
 
 #[path = "host_receipt_proof_tests.rs"]
 mod proof;
+
+#[path = "host_receipt_exit_order_tests.rs"]
+mod exit_order;

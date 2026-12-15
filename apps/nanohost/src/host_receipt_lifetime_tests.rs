@@ -3,17 +3,21 @@ use super::*;
 use crate::exec_core::{ReceiptStore, SharedReceiptStore, StorageEvidence};
 use std::path::Path;
 
-async fn reopen(dir: &Path, epoch: &str) -> SharedReceiptStore {
+pub(super) fn try_open(dir: &Path, epoch: &str) -> std::io::Result<ReceiptStore> {
     let inputs = crate::tests::loopback_session_inputs(dir, "http://127.0.0.1:1");
+    ReceiptStore::open(
+        &dir.join("receipts"),
+        &dir.join("volume"),
+        &inputs.rebuild_marker,
+        &inputs.selection_context,
+        epoch,
+    )
+}
+
+pub(super) async fn reopen(dir: &Path, epoch: &str) -> SharedReceiptStore {
     let disk = timeout(LIMIT, async {
         loop {
-            match ReceiptStore::open(
-                &dir.join("receipts"),
-                &dir.join("volume"),
-                &inputs.rebuild_marker,
-                &inputs.selection_context,
-                epoch,
-            ) {
+            match try_open(dir, epoch) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     tokio::task::yield_now().await;
                 }
@@ -33,13 +37,22 @@ pub(super) async fn successor_admits(
     key: &ReceiptKey,
 ) -> bool {
     let next = reopen(dir, epoch).await;
+    admit_successor(dir, reader, &next, key).await;
+    uncertain(reader, key)
+}
+
+pub(super) async fn admit_successor(
+    dir: &Path,
+    reader: &ReceiptIndexSnapshot,
+    next: &SharedReceiptStore,
+    key: &ReceiptKey,
+) {
     assert_eq!(reader.instance_id(), next.snapshot().instance_id());
     let (ctx, _cancel, _clock) = context();
-    admit_without_settlement(&ctx, &next, key.clone()).await;
+    admit_without_settlement(&ctx, next, key.clone()).await;
     next.check_identity().unwrap();
-    assert_eq!(receipt_answers(&next, key), ("admitted", "admitted"));
+    assert_eq!(receipt_answers(next, key), ("admitted", "admitted"));
     assert!(dir.join("receipts").join(format!("{}.json", request(key))).is_file());
-    uncertain(reader, key)
 }
 
 async fn old_reader_after_end(stop_after_admit: bool) {
