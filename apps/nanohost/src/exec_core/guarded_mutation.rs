@@ -444,7 +444,7 @@ impl GuardedMutation {
                     None,
                 );
             }
-            Ok(ReadbackEvidence::PendingAdmitted) => {}
+            Ok(ReadbackEvidence::PendingAdmitted) | Err(ReadbackError::IdentityUncertain) => {}
             Err(err) => {
                 return MutationDisposition::pending_recovery(
                     Some(key),

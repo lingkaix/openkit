@@ -1760,6 +1760,18 @@ mod snapshot_view {
         Absent(super::AbsentProof),
     }
 
+    /// Key resolution returned ONLY after `WriterState::resolve_key_with_prologue` has proved
+    /// `identity_healthy == true` (SUP-HOST-RECEIPT-R3-FIX1-1215 F1): no `IdentityUncertain`
+    /// variant exists, so per-command `IdentityUncertain` branches are impossible by type.
+    pub(super) enum HealthyResolvedKey<'a> {
+        InvalidKey,
+        InProgress,
+        Quarantined(&'static str),
+        Retired,
+        Committed(&'a ReceiptRecord),
+        Absent(super::AbsentProof),
+    }
+
     /// Immutable frame published onto the single shared `ArcSwap` root by the writer thread.
     #[derive(Clone)]
     pub(super) struct ReceiptStoreFrame {
@@ -1832,6 +1844,22 @@ mod snapshot_view {
                 Some(KeyEntry::Retired) => ResolvedKey::Retired,
                 Some(KeyEntry::Committed(record)) => ResolvedKey::Committed(record),
                 None => ResolvedKey::Absent(super::AbsentProof { _private: () }),
+            }
+        }
+
+        pub(super) fn is_identity_healthy(&self) -> bool {
+            self.identity_healthy && !self.writer_faulted
+        }
+
+        pub(super) fn resolve_key_healthy(&self, key: &str) -> Option<HealthyResolvedKey<'_>> {
+            match self.resolve_key(key) {
+                ResolvedKey::IdentityUncertain => None,
+                ResolvedKey::InvalidKey => Some(HealthyResolvedKey::InvalidKey),
+                ResolvedKey::InProgress => Some(HealthyResolvedKey::InProgress),
+                ResolvedKey::Quarantined(r) => Some(HealthyResolvedKey::Quarantined(r)),
+                ResolvedKey::Retired => Some(HealthyResolvedKey::Retired),
+                ResolvedKey::Committed(rec) => Some(HealthyResolvedKey::Committed(rec)),
+                ResolvedKey::Absent(proof) => Some(HealthyResolvedKey::Absent(proof)),
             }
         }
     }
@@ -2035,7 +2063,7 @@ mod snapshot_view {
     }
 }
 
-use snapshot_view::{ReceiptStoreFrame, ResolvedKey, WriterMutationGuard};
+use snapshot_view::{HealthyResolvedKey, ReceiptStoreFrame, ResolvedKey, WriterMutationGuard};
 
 /// Read-only handle onto the single shared `ArcSwap<ReceiptStoreFrame>` root published by the
 /// dedicated receipt writer thread (R2-2 Part A / U8 / U9).
@@ -2633,6 +2661,38 @@ impl SharedReceiptStore {
                         }
                     }
                 }
+
+                /// ONE shared prologue for every key-level writer command (admit, settle, recover,
+                /// retire; SUP-HOST-RECEIPT-R3-FIX1-1215 F1): when identity is unhealthy, proves
+                /// identity under `WriterMutationGuard::begin_identity` with `check_identity`;
+                /// `Ok` restores `identity_healthy = true` and resolves the unmasked frame entry,
+                /// `Err` keeps `identity_healthy = false` and returns `Err`.
+                fn resolve_key_with_prologue(
+                    &mut self,
+                    req_id: &str,
+                ) -> io::Result<HealthyResolvedKey<'_>> {
+                    if !self.frame.is_identity_healthy() {
+                        let mut guard =
+                            WriterMutationGuard::begin_identity(&self.root, &mut self.frame);
+                        let res = guard.verify_identity(&self.store).and_then(|verified| {
+                            self.store
+                                .verify_synced_identity(&verified)
+                                .map_err(io::Error::other)
+                        });
+                        match res {
+                            Ok(proof) => {
+                                guard.publish_proved(proof);
+                            }
+                            Err(err) => {
+                                guard.publish_identity_fault(self.store.identity.clone());
+                                return Err(err);
+                            }
+                        }
+                    }
+                    self.frame
+                        .resolve_key_healthy(req_id)
+                        .ok_or_else(|| io::Error::other("receipt store identity uncertain"))
+                }
             }
 
             let mut writer = WriterState {
@@ -2681,38 +2741,42 @@ impl SharedReceiptStore {
                             reply.send(AdmitReply::RefusedPreDisk(AdmitRefusal::InvalidKey));
                             continue;
                         };
-                        match writer.frame.resolve_key(&req_id) {
-                            ResolvedKey::InvalidKey => {
-                                reply.send(AdmitReply::RefusedPreDisk(AdmitRefusal::InvalidKey));
-                                continue;
-                            }
-                            ResolvedKey::Retired => {
-                                reply.send(AdmitReply::RefusedPreDisk(AdmitRefusal::Retired));
-                                continue;
-                            }
-                            ResolvedKey::Quarantined(reason) => {
-                                reply.send(AdmitReply::Uncertain(format!(
-                                    "receipt key quarantined: {reason}"
-                                )));
-                                continue;
-                            }
-                            ResolvedKey::IdentityUncertain => {
+                        let current_epoch = writer.frame.current_physical_epoch().to_owned();
+                        let resolved = match writer.resolve_key_with_prologue(&req_id) {
+                            Ok(r) => r,
+                            Err(_) => {
                                 reply.send(AdmitReply::Uncertain(
                                     "receipt store identity uncertain".to_owned(),
                                 ));
                                 continue;
                             }
-                            ResolvedKey::InProgress => {
+                        };
+                        match resolved {
+                            HealthyResolvedKey::InvalidKey => {
+                                reply.send(AdmitReply::RefusedPreDisk(AdmitRefusal::InvalidKey));
+                                continue;
+                            }
+                            HealthyResolvedKey::Retired => {
+                                reply.send(AdmitReply::RefusedPreDisk(AdmitRefusal::Retired));
+                                continue;
+                            }
+                            HealthyResolvedKey::Quarantined(reason) => {
+                                reply.send(AdmitReply::Uncertain(format!(
+                                    "receipt key quarantined: {reason}"
+                                )));
+                                continue;
+                            }
+                            HealthyResolvedKey::InProgress => {
                                 reply.send(AdmitReply::Uncertain(
                                     "receipt key write in progress".to_owned(),
                                 ));
                                 continue;
                             }
-                            ResolvedKey::Committed(existing) => {
+                            HealthyResolvedKey::Committed(existing) => {
                                 match ReceiptStore::match_committed_admission(
                                     existing,
                                     &key,
-                                    writer.frame.current_physical_epoch(),
+                                    &current_epoch,
                                 ) {
                                     Ok(GuardedReceiptAdmission::PendingInFlight) => {
                                         reply.send(AdmitReply::PendingInFlight);
@@ -2728,7 +2792,7 @@ impl SharedReceiptStore {
                                 }
                                 continue;
                             }
-                            ResolvedKey::Absent(_) => {}
+                            HealthyResolvedKey::Absent(_) => {}
                         }
                         // Rule 1: Arm write guard BEFORE the first disk call; quarantine is the
                         // ONLY error exit from here on.
@@ -2869,50 +2933,53 @@ impl SharedReceiptStore {
                             }
                         };
                         // Rule 1: Pure-memory pre-check (zero disk calls).
-                        let (expected_pending, expected_settled) =
-                            match writer.frame.resolve_key(&req_id) {
-                                ResolvedKey::Quarantined(reason) => {
-                                    reply.send(SettleReply::Uncertain(format!(
-                                        "receipt key quarantined: {reason}"
-                                    )));
-                                    continue;
-                                }
-                                ResolvedKey::IdentityUncertain => {
-                                    reply.send(SettleReply::Uncertain(
-                                        "receipt store identity uncertain".to_owned(),
-                                    ));
-                                    continue;
-                                }
-                                ResolvedKey::InProgress => {
-                                    reply.send(SettleReply::Uncertain(
-                                        "receipt key write in progress".to_owned(),
-                                    ));
-                                    continue;
-                                }
-                                ResolvedKey::InvalidKey => {
-                                    reply.send(SettleReply::Refused(
-                                        "receipt settlement key invalid".to_owned(),
-                                    ));
-                                    continue;
-                                }
-                                ResolvedKey::Retired => {
-                                    reply.send(SettleReply::Refused(
-                                        "receipt key already retired".to_owned(),
-                                    ));
-                                    continue;
-                                }
-                                ResolvedKey::Absent(_) => {
-                                    reply.send(SettleReply::Refused(
-                                        "receipt absent before settlement".to_owned(),
-                                    ));
-                                    continue;
-                                }
-                                ResolvedKey::Committed(mem) => match plan_settle_in_memory(
-                                    mem,
-                                    &key,
-                                    settlement,
-                                    writer.frame.current_physical_epoch(),
-                                ) {
+                        let current_epoch = writer.frame.current_physical_epoch().to_owned();
+                        let resolved = match writer.resolve_key_with_prologue(&req_id) {
+                            Ok(r) => r,
+                            Err(_) => {
+                                reply.send(SettleReply::Uncertain(
+                                    "receipt store identity uncertain".to_owned(),
+                                ));
+                                continue;
+                            }
+                        };
+                        let (expected_pending, expected_settled) = match resolved {
+                            HealthyResolvedKey::Quarantined(reason) => {
+                                reply.send(SettleReply::Uncertain(format!(
+                                    "receipt key quarantined: {reason}"
+                                )));
+                                continue;
+                            }
+                            HealthyResolvedKey::InProgress => {
+                                reply.send(SettleReply::Uncertain(
+                                    "receipt key write in progress".to_owned(),
+                                ));
+                                continue;
+                            }
+                            HealthyResolvedKey::InvalidKey => {
+                                reply.send(SettleReply::Refused(
+                                    "receipt settlement key invalid".to_owned(),
+                                ));
+                                continue;
+                            }
+                            HealthyResolvedKey::Retired => {
+                                reply.send(SettleReply::Refused(
+                                    "receipt key already retired".to_owned(),
+                                ));
+                                continue;
+                            }
+                            HealthyResolvedKey::Absent(_) => {
+                                reply.send(SettleReply::Refused(
+                                    "receipt absent before settlement".to_owned(),
+                                ));
+                                continue;
+                            }
+                            HealthyResolvedKey::Committed(mem) => match plan_settle_in_memory(
+                                mem,
+                                &key,
+                                settlement,
+                                &current_epoch,
+                            ) {
                                     SettlePlan::AlreadySettled => {
                                         reply.send(SettleReply::Settled);
                                         continue;
@@ -3003,46 +3070,47 @@ impl SharedReceiptStore {
                             reply.send(RecoveryReply::Refused(RecoveryRefusal::LiveOwnerActive));
                             continue;
                         }
-                        // F1 (Rule 3): Recovery permit is ONLY possible from a committed pending
-                        // in-memory record (`ResolvedKey::Committed(mem)` with `outcome.is_none()`).
-                        // `Quarantined` and `IdentityUncertain` reply `Uncertain` with zero disk calls.
-                        let expected_mem: ReceiptRecord = match writer.frame.resolve_key(&req_id) {
-                            ResolvedKey::InvalidKey => {
-                                reply.send(RecoveryReply::Refused(RecoveryRefusal::InvalidKey));
-                                continue;
-                            }
-                            ResolvedKey::InProgress => {
-                                reply.send(RecoveryReply::Uncertain(
-                                    "receipt key write in progress".to_owned(),
-                                ));
-                                continue;
-                            }
-                            ResolvedKey::Quarantined(reason) => {
-                                reply.send(RecoveryReply::Uncertain(format!(
-                                    "receipt key quarantined: {reason}"
-                                )));
-                                continue;
-                            }
-                            ResolvedKey::IdentityUncertain => {
+                        // F1 (Rule 3): Shared identity prologue unmasks the committed frame entry;
+                        // Recovery permit is ONLY possible from `HealthyResolvedKey::Committed(mem)`
+                        // with `outcome.is_none()`. `Quarantined` replies `Uncertain` with zero
+                        // per-key disk calls; settled `Committed(mem)` replies `AlreadySettled`.
+                        let current_epoch = writer.frame.current_physical_epoch().to_owned();
+                        let resolved = match writer.resolve_key_with_prologue(&req_id) {
+                            Ok(r) => r,
+                            Err(_) => {
                                 reply.send(RecoveryReply::Uncertain(
                                     "receipt store identity uncertain".to_owned(),
                                 ));
                                 continue;
                             }
-                            ResolvedKey::Retired => {
+                        };
+                        let expected_mem: ReceiptRecord = match resolved {
+                            HealthyResolvedKey::InvalidKey => {
+                                reply.send(RecoveryReply::Refused(RecoveryRefusal::InvalidKey));
+                                continue;
+                            }
+                            HealthyResolvedKey::InProgress => {
+                                reply.send(RecoveryReply::Uncertain(
+                                    "receipt key write in progress".to_owned(),
+                                ));
+                                continue;
+                            }
+                            HealthyResolvedKey::Quarantined(reason) => {
+                                reply.send(RecoveryReply::Uncertain(format!(
+                                    "receipt key quarantined: {reason}"
+                                )));
+                                continue;
+                            }
+                            HealthyResolvedKey::Retired => {
                                 reply.send(RecoveryReply::Refused(RecoveryRefusal::Retired));
                                 continue;
                             }
-                            ResolvedKey::Absent(_) => {
+                            HealthyResolvedKey::Absent(_) => {
                                 reply.send(RecoveryReply::Absent);
                                 continue;
                             }
-                            ResolvedKey::Committed(mem) => {
-                                if !record_matches_key(
-                                    mem,
-                                    &key,
-                                    writer.frame.current_physical_epoch(),
-                                ) {
+                            HealthyResolvedKey::Committed(mem) => {
+                                if !record_matches_key(mem, &key, &current_epoch) {
                                     reply.send(RecoveryReply::Refused(
                                         RecoveryRefusal::KeyMismatch,
                                     ));
@@ -3201,34 +3269,37 @@ impl SharedReceiptStore {
                             )));
                             continue;
                         }
-                        let expected_record = match writer.frame.resolve_key(&req_id) {
-                            ResolvedKey::Retired => {
-                                reply.send(Ok(()));
-                                continue;
-                            }
-                            ResolvedKey::Quarantined(reason) => {
-                                reply.send(Err(io::Error::other(format!(
-                                    "receipt key quarantined: {reason}"
-                                ))));
-                                continue;
-                            }
-                            ResolvedKey::IdentityUncertain => {
+                        let resolved = match writer.resolve_key_with_prologue(&req_id) {
+                            Ok(r) => r,
+                            Err(_) => {
                                 reply.send(Err(io::Error::other(
                                     "receipt store identity uncertain",
                                 )));
                                 continue;
                             }
-                            ResolvedKey::InProgress => {
+                        };
+                        let expected_record = match resolved {
+                            HealthyResolvedKey::Retired => {
+                                reply.send(Ok(()));
+                                continue;
+                            }
+                            HealthyResolvedKey::Quarantined(reason) => {
+                                reply.send(Err(io::Error::other(format!(
+                                    "receipt key quarantined: {reason}"
+                                ))));
+                                continue;
+                            }
+                            HealthyResolvedKey::InProgress => {
                                 reply.send(Err(io::Error::other(
                                     "receipt key write in progress",
                                 )));
                                 continue;
                             }
-                            ResolvedKey::InvalidKey | ResolvedKey::Absent(_) => {
+                            HealthyResolvedKey::InvalidKey | HealthyResolvedKey::Absent(_) => {
                                 reply.send(Err(invalid()));
                                 continue;
                             }
-                            ResolvedKey::Committed(mem) => {
+                            HealthyResolvedKey::Committed(mem) => {
                                 let expected_record = expected.into_record();
                                 if decode_settled_record(&expected_record).is_err()
                                     || !record_matches_key(
@@ -3339,19 +3410,6 @@ impl SharedReceiptStore {
     /// Returns the store pin for authenticated readiness from the shared root.
     pub fn instance_id(&self) -> Result<String, String> {
         Ok(self.index.instance_id())
-    }
-
-    /// Advances the readiness attestation synchronously on the dedicated writer thread.
-    pub fn record_readiness(&self, generation: u64) -> io::Result<()> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.writer_tx
-            .send(ReceiptWriterCmd::RecordReadiness {
-                generation,
-                reply: WriterReply::Sync(tx),
-            })
-            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?;
-        rx.recv()
-            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?
     }
 
     /// Advances the readiness attestation asynchronously on the dedicated writer thread (H-P6).

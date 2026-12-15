@@ -119,6 +119,20 @@ impl SharedReceiptStore {
             .map_err(|_| std::io::Error::other("receipt writer thread unavailable"))?
     }
 
+    /// Private test-only sync readiness helper for `receipt_store/unit_tests.rs`
+    /// (deleted from production `SharedReceiptStore` per session clean room 2 Rule 5).
+    pub(super) fn record_readiness(&self, generation: u64) -> io::Result<()> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.writer_tx
+            .send(ReceiptWriterCmd::RecordReadiness {
+                generation,
+                reply: WriterReply::Sync(tx),
+            })
+            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?;
+        rx.recv()
+            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?
+    }
+
     /// Private test-only helper for `receipt_store/unit_tests.rs` (deleted from prod per R3).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn is_settled_unmaterialized_create(
