@@ -1944,10 +1944,14 @@ export function createNanoHostObjectExchange(
         readonly objects?: readonly HostDesiredObject[];
       };
       notifyWaiters(completed.record.targetId, completed.record);
-      finalRevision = completed.revision;
       if (completed.objects) {
-        // DB20 / UB13: Only apply the completed handoff's own projection change to the Sync reply;
-        // never emit a late-admitted sibling Run that apply-sync did not durably mark contacted.
+        // DB20 / DB20b / UB13: Only apply the completed handoff's own projection change to the
+        // Sync reply; never emit a late-admitted sibling Run that apply-sync did not durably mark
+        // contacted, and keep finalRevision coherent when an uncontacted sibling was omitted.
+        const emittedIds = new Set(finalObjects.map((entry) => entry.id));
+        const hasOmittedSibling = completed.objects.some(
+          (entry) => entry.id !== completed.record.objectId && !emittedIds.has(entry.id)
+        );
         const updatedObject = completed.objects.find(
           (entry) => entry.id === completed.record.objectId
         );
@@ -1963,6 +1967,11 @@ export function createNanoHostObjectExchange(
         } else {
           finalObjects = finalObjects.filter((entry) => entry.id !== completed.record.objectId);
         }
+        if (!hasOmittedSibling) {
+          finalRevision = completed.revision;
+        }
+      } else {
+        finalRevision = completed.revision;
       }
       recordById.set(completed.record.objectId, completed.record);
       notifiedRecordsById.set(completed.record.objectId, completed.record);
