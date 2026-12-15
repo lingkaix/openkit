@@ -303,7 +303,8 @@ type DesiredDecideRefusalCode =
   | 'missing_occurrence_id'
   | 'object_not_found'
   | 'already_forgotten'
-  | 'handoff_mismatch';
+  | 'handoff_mismatch'
+  | 'stale_sent_revision';
 
 /** Complete deterministic output of one call to `decideDesiredObjectTransition` (B-P1..B-P5). */
 export interface DesiredObjectDecideOutput {
@@ -785,6 +786,16 @@ function decideDesiredObjectTransitionCore(
           `Desired object ${state.objectId} not found.`
         );
       }
+      if (
+        event.sentRevision !== undefined &&
+        (!Number.isSafeInteger(event.sentRevision) || event.sentRevision < existing.desiredRevision)
+      ) {
+        return refusedOutput(
+          state,
+          'stale_sent_revision',
+          `Sync emission revision ${String(event.sentRevision)} is older than desiredRevision ${existing.desiredRevision}.`
+        );
+      }
       const nextContactLevel: DesiredContactLevel =
         existing.contactLevel === 0 ? 1 : existing.contactLevel;
       const shouldRecordForgetSent =
@@ -797,7 +808,7 @@ function decideDesiredObjectTransitionCore(
         return noChangeOutput(state);
       }
       const nextForgetSentRevision = shouldRecordForgetSent
-        ? Math.max(existing.desiredRevision, event.sentRevision!)
+        ? event.sentRevision
         : existing.forgetSentRevision;
       const nextObject: DesiredObjectRecordState = {
         ...existing,
