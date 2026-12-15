@@ -5,6 +5,7 @@ import { createServer, type Http2ServerRequest } from 'node:http2';
 import { createInterface } from 'node:readline';
 import { serve } from '@hono/node-server';
 import { allocateEntityId } from '@openkit/protocol';
+import type Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import type { AuthVariables } from '../auth/middleware.js';
 import { registerNanoHostTransportAdmissionRoutes } from '../auth/nanohost-transport-admission.js';
@@ -26,11 +27,7 @@ import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
-import {
-  openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
-  reopenAdmittedTestNanoHost,
-} from './admitted-nanohost.js';
+import { openAdmittedTestNanoHost, reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
 import { testNanoHostParticipantOwner } from './nanohost-harness.js';
 import { createTestHarnessOnReadySandbox } from './sandbox-volume-fixture.js';
 
@@ -154,7 +151,6 @@ app.use('/worker-control/harness/poll', async (context, next) => {
 });
 registerNanoHostTransportAdmissionRoutes({
   app,
-  coreDb,
   nativeStorage,
   sessionAuthority: authority,
 });
@@ -170,14 +166,15 @@ registerNanoHostSessionSemanticRoutes({
     async dispatch(query) {
       // This fixture carries only idle polls. Use the original binding and queue
       // lookup on the admitted reader, which refuses any actual dispatch write.
-      const observed = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      const observed = nativeStorage.value.owner.read((sqlite: Database.Database) =>
         dispatchNanoHostHarnessOperation(coreDb, query, {
           owner: { sqlite },
           participantOwner: testNanoHostParticipantOwner,
         })
       );
-      assert.equal(observed, null, 'the resident Harness has no queued work');
-      return observed;
+      assert.equal(observed.state, 'ready');
+      assert.equal(observed.value, null, 'the resident Harness has no queued work');
+      return observed.value;
     },
     async settle() {
       throw new Error('The idle Harness fixture does not settle operations.');

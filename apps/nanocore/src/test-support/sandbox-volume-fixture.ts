@@ -19,13 +19,14 @@ export async function readTestNanoHostSandboxOriginEpoch(
   sandboxRuntimeId: string
 ): Promise<unknown> {
   const target = await storage.owner.readSnapshot('nanohost.runtime-target', {});
-  if (target.state !== 'ready' || !target.value)
-    throw new Error('Test NanoHost reader unavailable.');
+  if (target.state !== 'ready') throw new Error('Test NanoHost reader unavailable.');
+  if (!target.value) throw new Error('Test NanoHost runtime target is absent.');
   const rows = await storage.owner.readSnapshot('nanohost.sandbox-runtime-records', {
     targetId: target.value.targetId,
   });
   if (rows.state !== 'ready') throw new Error('Test NanoHost reader unavailable.');
-  return rows.value?.find((row) => row.incarnationId === sandboxRuntimeId)?.physicalEpoch;
+  if (!rows.value) throw new Error('Test NanoHost sandbox records are absent.');
+  return rows.value.find((row) => row.incarnationId === sandboxRuntimeId)?.physicalEpoch;
 }
 
 /** Stages the Online Host projection of an admitted nonempty same-Epoch census. */

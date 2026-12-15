@@ -11,7 +11,6 @@ import {
   createNanoHostObjectExchange,
   type NanoHostExchangeReadiness,
 } from '../runtime/nanohost-object-exchange.js';
-import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import type {
   NanoHostSessionDispatch,
   NanoHostSessionEffectRequest,
@@ -141,30 +140,28 @@ export function preparationImagePeer(
     if (!value) throw new Error('Missing admitted image fixture storage.');
     return value;
   };
-  let cachedTarget: NanoHostRuntimeTargetRecord | undefined;
-  async function refreshTarget() {
-    const current = await storage().owner.readRuntimeTarget?.(targetId);
-    if (!current || current.state !== 'ready' || !current.value?.physicalEpoch) {
+  function ready(): NanoHostExchangeReadiness {
+    const read: unknown = storage().owner.readRuntimeTarget?.(targetId);
+    if (
+      !read ||
+      typeof read !== 'object' ||
+      read instanceof Promise ||
+      !('state' in read) ||
+      read.state !== 'ready' ||
+      !('value' in read) ||
+      !read.value ||
+      typeof read.value !== 'object' ||
+      !('physicalEpoch' in read.value) ||
+      typeof read.value.physicalEpoch !== 'string'
+    ) {
       throw new Error('Missing fixture target.');
     }
-    cachedTarget = current.value;
-    return current.value;
-  }
-  function withFreshTarget<T extends object>(exchange: T): T {
-    return new Proxy(exchange, {
-      get(target, property, receiver) {
-        const value = Reflect.get(target, property, receiver);
-        if (typeof value !== 'function' || property === 'registerStatusConsumer') {
-          return typeof value === 'function' ? value.bind(target) : value;
-        }
-        return (...args: unknown[]) =>
-          refreshTarget().then(() => Reflect.apply(value, target, args));
-      },
-    });
-  }
-  function ready(): NanoHostExchangeReadiness {
-    const current = cachedTarget;
-    if (!current?.physicalEpoch) throw new Error('Missing fixture target.');
+    const current = read.value as {
+      identityId: string;
+      deploymentId: string;
+      physicalEpoch: string;
+      connectionGeneration: number;
+    };
     const { identityId, deploymentId, physicalEpoch, connectionGeneration } = current;
     return {
       targetId,
@@ -177,7 +174,6 @@ export function preparationImagePeer(
     };
   }
   async function syncInventory() {
-    await refreshTarget();
     const { connectionGeneration, physicalEpoch, receiptStoreId } = ready();
     // The Turn and preparation peers model a single Host. Preserve the running
     // Sandbox and transfers. Image observations come only from this peer.
@@ -310,7 +306,7 @@ export function preparationImagePeer(
     },
   };
   return {
-    objectExchange: withFreshTarget(bound),
+    objectExchange: bound,
     syncInventory,
     async route() {
       throw new Error('Unexpected semantic route.');

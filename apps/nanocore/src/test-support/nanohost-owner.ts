@@ -13,6 +13,10 @@ import type {
   ControlNanoHostTransportInput,
   ControlNanoHostTransportResult,
 } from '../auth/nanohost-transport-codecs.js';
+import {
+  getNanoHostTransportTokenRecord,
+  isNanoHostTransportIdentityActive,
+} from '../auth/nanohost-transport-token-store.js';
 import { isRc2SandboxIngressSealed } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
@@ -229,16 +233,52 @@ export function openNanoHostTestOwner(): NanoHostFixtureOwner {
     kernel,
     owner: {
       readSnapshot: async (queryName, params) => {
-        if (queryName === 'nanohost.ingress-sealed') {
+        const name = queryName as string;
+        if (name === 'nanohost.available') {
+          return reader.open
+            ? ready(true)
+            : { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+        }
+        if (name === 'nanohost.transport-identity') {
+          const [identityId, deploymentId] = params as readonly [string, string];
+          return ready(
+            isNanoHostTransportIdentityActive({ sqlite: reader }, identityId, deploymentId)
+          );
+        }
+        if (name === 'nanohost.transport-delivery') {
+          const [tokenId] = params as readonly [string];
+          const token = getNanoHostTransportTokenRecord({ sqlite: reader }, tokenId);
+          if (
+            !token ||
+            !isNanoHostTransportIdentityActive(
+              { sqlite: reader },
+              token.ownerNanoHostIdentityId,
+              token.deploymentId
+            )
+          )
+            return ready(null);
+          const row = reader
+            .prepare(
+              'SELECT COUNT(*) AS count FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
+            )
+            .get(token.ownerNanoHostIdentityId, token.deploymentId) as { count: number };
+          return ready({ token, issuanceGeneration: row.count });
+        }
+        if (name === 'nanohost.ingress-sealed') {
           const sealed = params as { readonly incarnationId: string };
           return ready(isRc2SandboxIngressSealed({ sqlite: reader }, sealed.incarnationId));
         }
-        if (queryName === 'nanohost.runtime-target') {
+        if (name === 'nanohost.runtime-target') {
           const target = params as { readonly targetId?: string };
-          if (!target.targetId) {
-            return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
-          }
-          return ready(getNanoHostRuntimeTarget({ sqlite: reader }, target.targetId));
+          if (target.targetId)
+            return ready(getNanoHostRuntimeTarget({ sqlite: reader }, target.targetId));
+          const rows = reader
+            .prepare('SELECT target_id AS targetId FROM nanohost_runtime_targets LIMIT 2')
+            .all() as { targetId: string }[];
+          if (rows.length === 0) return ready(null);
+          if (rows.length > 1)
+            return { state: 'unavailable', owner: 'nanohost', reason: 'corrupt' };
+          return ready(getNanoHostRuntimeTarget({ sqlite: reader }, rows[0]!.targetId));
         }
         return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
       },
