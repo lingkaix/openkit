@@ -144,7 +144,6 @@ import {
   runIdempotentCommand,
 } from './runtime/idempotent-command.js';
 import { listResidentWorkers, observeResidentWorker } from './runtime/nanohost-attempt-records.js';
-import { hasNanoHostAttemptPreEffectProof } from './runtime/nanohost-attempt-recovery.js';
 import { TurnStartValidationError } from './runtime/orchestrator.js';
 import { PendingRequestCommandError } from './runtime/pending-request-error.js';
 import {
@@ -217,7 +216,6 @@ import {
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
 import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
-import { readTaskNativeExecution } from './storage/task-execution-census.js';
 
 import {
   ObservationCollectionStoppedError,
@@ -1943,6 +1941,11 @@ async function recoverSessionlessTaskAdmission(input: {
   readonly requestInputHash: string;
 }): Promise<StartTaskModeResponse> {
   const { checkpoint } = input;
+  const nativeExecution = await getControlStoreWorkerClient().readNanoHostSnapshot(
+    input.coreDb.dataRoot,
+    'nanohost.core-task-execution',
+    [{ workspaceId: input.workspaceId, threadId: input.threadId, turnId: input.turnId }]
+  );
   const entries = input.coreDb.sqlite
     .prepare('SELECT queue_entry_id AS id FROM scheduler_admission_entries WHERE turn_id = ?')
     .all(input.turnId) as { id: string }[];
@@ -2074,22 +2077,14 @@ async function recoverSessionlessTaskAdmission(input: {
     .prepare(`SELECT 1 FROM scheduler_execution_attempts
       WHERE turn_id = ? AND (workspace_id <> ? OR thread_id <> ?) LIMIT 1`)
     .get(input.turnId, input.workspaceId, input.threadId);
-  const nativeExecution = getControlStoreWorkerClient().readAdmittedNanoHost(
-    input.coreDb.dataRoot,
-    (sqlite) =>
-      readTaskNativeExecution(
-        sqlite,
-        input.turnId,
-        () =>
-          attempt === undefined ||
-          hasNanoHostAttemptPreEffectProof(input.coreDb, attempt.attemptId, { sqlite })
-      )
-  );
-  if (nativeExecution.state !== 'ready')
+  if (
+    nativeExecution.state !== 'ready' ||
+    !isDeepStrictEqual(nativeExecution.value.attempt, attempt)
+  )
     throw directTaskModeRecoveryError('The sessionless Task NanoHost evidence is unavailable.');
   if (
     foreignExecution ||
-    nativeExecution.value ||
+    nativeExecution.value.effects ||
     listExportableAgentEnvironmentPackageSnapshots(input.workspaceDb, input.workspaceId).some(
       (record) => record.turnId === input.turnId
     )
