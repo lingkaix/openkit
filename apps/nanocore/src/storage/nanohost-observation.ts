@@ -1,8 +1,12 @@
 import { OperationError } from '../operation-error.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
-import { freezeEntry, freezePlainEntryValue } from './core-write-command.js';
 import type { TargetPublicationBarrier } from './core-write-ports.js';
-import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-ports.js';
+import {
+  type AbsoluteMonotonicDeadline,
+  deadlineFromTimeoutMs,
+  freezeEntry,
+  freezePlainEntryValue,
+} from './core-write-ports.js';
 import type {
   AsyncReadResult,
   CoreWriteReadQueryMap,

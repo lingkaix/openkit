@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
-import { lstat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   MEMORY_OPERATION_DEFINITIONS,
@@ -29,6 +28,7 @@ import {
   listMemoryPages,
   type MemoryWriter,
   memoryPageFacts,
+  memoryPathExists,
   readMemoryPage,
   readMemoryUser,
   saveMemoryPage,
@@ -129,8 +129,7 @@ function createFreshMemory(writer: MemoryWriter, input: OperationInput<'memory.c
     responseId: (result) => result.notebookRevision,
     replay: (receipt) => project(receipt.response.id),
     execute: async (receipt) => {
-      if (lstatSync(owner.notebookRoot, { throwIfNoEntry: false }))
-        throw new NotebookError('conflict');
+      if (await memoryPathExists(owner.notebookRoot)) throw new NotebookError('conflict');
       await assertFreshMemory(writer.coreDb.dataRoot, writer.userDb.userId);
       admitMemoryContext(writer, 'knowledge.write');
       if (lstatSync(owner.notebookRoot, { throwIfNoEntry: false }))
@@ -231,16 +230,17 @@ export function createMemoryOperationImplementations(
       const { userId } = actor;
       const client = getControlStoreWorkerClient();
       const path = userDbPath(dataRoot, userId);
-      const existed = lstatSync(path, { throwIfNoEntry: false });
+      const existed = await memoryPathExists(path);
       const ready = await client.readUserSnapshot(dataRoot, userId, 'user.readiness', []);
       if (ready.state === 'unavailable' && ready.reason === 'missing') {
         await context.recheckAdmission?.();
+        const appeared = await memoryPathExists(path);
         const owner = resolveScopedNotebookOwner({ coreDb, actor, target });
         // A retained KB binding also proves established storage when both data families are lost.
         if (
           !initialize ||
           existed ||
-          lstatSync(path, { throwIfNoEntry: false }) ||
+          appeared ||
           lstatSync(owner.notebookRoot, { throwIfNoEntry: false }) ||
           lstatSync(join(dirname(owner.notebookRoot), 'sources'), { throwIfNoEntry: false })
         )
@@ -275,7 +275,10 @@ export function createMemoryOperationImplementations(
       };
       if (initialize === 'query') {
         const owner = admitMemoryContext(writer);
-        if (!lstatSync(owner.notebookRoot, { throwIfNoEntry: false })) {
+        const exists = await memoryPathExists(owner.notebookRoot);
+        await context.recheckAdmission?.();
+        admitMemoryContext(writer);
+        if (!exists) {
           // The existing initialization Audit distinguishes first use from lost established pages.
           await assertFreshMemory(userDb.dataRoot, userDb.userId);
           await context.recheckAdmission?.();
@@ -300,11 +303,7 @@ export function createMemoryOperationImplementations(
       const result = await run(writer);
       if (notebookOperationWritingContext(context).sourceTurnId) {
         const root = admitMemoryContext(writer).notebookRoot;
-        const repository = await lstat(join(root, 'notebook.git')).catch((error: unknown) => {
-          if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
-          throw error;
-        });
-        if (repository)
+        if (await memoryPathExists(join(root, 'notebook.git')))
           await receiveNotebookOperationDisclosure(
             context,
             store,

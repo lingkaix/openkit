@@ -252,6 +252,7 @@ import {
 import type { TurnExecutor } from './runtime/types.js';
 
 import {
+  projectWorkerBinding,
   type WorkerControlFinalStatusAcceptedHook,
   WorkerControlGateway,
   WorkerControlGatewayError,
@@ -316,7 +317,6 @@ import {
   createTargetPublicationBarrier,
   registerOwnerPublicationBarrier,
 } from './storage/nanohost-transport-owner.js';
-import { projectWorkerBinding } from './storage/nanohost-worker-binding.js';
 import { initializeUserStorage } from './storage/server-owner-bindings.js';
 import {
   type ServerWorkCommandBinding,

@@ -15,19 +15,32 @@ import {
   NANOHOST_TRANSPORT_ADMIN_REFUSAL,
   type NanoHostTransportTokenRow,
   nanoHostTransportAdminFacts,
-  readNanoHostTransportTokenRecord,
 } from './nanohost-transport-codecs.js';
 import {
   evaluateNanoHostTransportTokenUsability,
   NANOHOST_TRANSPORT_TOKEN_SCOPE,
   NANOHOST_TRANSPORT_TOKEN_TYPE,
 } from './nanohost-transport-token.js';
-import type {
-  NanoHostTransportTokenRecord,
-  VerifiedNanoHostTransportTokenRecord,
+import {
+  getNanoHostTransportTokenRecord,
+  type NanoHostTransportTokenRecord,
+  type VerifiedNanoHostTransportTokenRecord,
 } from './nanohost-transport-token-store.js';
 
 export { isNanoHostTransportAuditInput } from './nanohost-physical-connections.js';
+
+/** Counts all issuances for the selected identity and deployment in the delivery snapshot. */
+export function readNanoHostIssuanceGeneration(
+  sqlite: Database.Database,
+  token: NanoHostTransportTokenRecord
+): number {
+  const row = sqlite
+    .prepare(
+      'SELECT COUNT(*) AS count FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
+    )
+    .get(token.ownerNanoHostIdentityId, token.deploymentId) as { count: number };
+  return row.count;
+}
 
 /** Applies one original credential tuple or separate Audit stage in the existing native savepoint. */
 export function applyControlNanoHostTransport(
@@ -188,7 +201,7 @@ function createNanoHostTransportTokenRecord(
       input.responsibleServerAdminActorId
     );
 
-  const record = getNanoHostTransportTokenRecord(sqlite, tokenId);
+  const record = getNanoHostTransportTokenRecord({ sqlite }, tokenId);
   if (!record) {
     throw new Error(`NanoHost transport token record was not created: ${tokenId}`);
   }
@@ -306,7 +319,7 @@ function verifyNanoHostTransportTokenRecord(
     )
     .run(lastUsedAt, options.channel ?? null, options.source ?? null, row.token_id);
 
-  return getNanoHostTransportTokenRecord(sqlite, row.token_id);
+  return getNanoHostTransportTokenRecord({ sqlite }, row.token_id);
 }
 
 function revokeNanoHostTransportTokenRecord(
@@ -323,7 +336,7 @@ function revokeNanoHostTransportTokenRecord(
     )
     .run(now, tokenId);
 
-  return getNanoHostTransportTokenRecord(sqlite, tokenId);
+  return getNanoHostTransportTokenRecord({ sqlite }, tokenId);
 }
 
 function rotateNanoHostTransportTokenRecord(
@@ -331,7 +344,7 @@ function rotateNanoHostTransportTokenRecord(
   tokenId: string,
   input: Extract<ControlNanoHostTransportInput, { kind: 'rotate' }>
 ): { record: NanoHostTransportTokenRecord; rotatedRecord: NanoHostTransportTokenRecord } | null {
-  const current = getNanoHostTransportTokenRecord(sqlite, tokenId);
+  const current = getNanoHostTransportTokenRecord({ sqlite }, tokenId);
   const now = input.now ?? new Date();
 
   if (
@@ -369,7 +382,7 @@ function rotateNanoHostTransportTokenRecord(
       predecessorTokenId: current.tokenId,
       responsibleServerAdminActorId: current.responsibleServerAdminActorId,
     });
-    const rotatedRecord = getNanoHostTransportTokenRecord(sqlite, tokenId);
+    const rotatedRecord = getNanoHostTransportTokenRecord({ sqlite }, tokenId);
 
     if (!rotatedRecord) {
       throw new Error(`NanoHost transport token record was not rotated: ${tokenId}`);
@@ -427,23 +440,12 @@ function decommissionNanoHostIntegrationIdentity(
   }
 }
 
-function getNanoHostTransportTokenRecord(
-  sqlite: Database.Database,
-  tokenId: string
-): NanoHostTransportTokenRecord | null {
-  const row = sqlite
-    .prepare('SELECT * FROM nanohost_transport_tokens WHERE token_id = ?')
-    .get(tokenId) as NanoHostTransportTokenRow | undefined;
-
-  return row ? readNanoHostTransportTokenRecord(row) : null;
-}
-
 function completeNanoHostTransportTokenCutover(
   sqlite: Database.Database,
   predecessorTokenId: string,
   options: { now?: Date | undefined } = {}
 ): NanoHostTransportTokenRecord | null {
-  const current = getNanoHostTransportTokenRecord(sqlite, predecessorTokenId);
+  const current = getNanoHostTransportTokenRecord({ sqlite }, predecessorTokenId);
   if (!current) {
     return null;
   }
@@ -457,7 +459,7 @@ function completeNanoHostTransportTokenCutover(
     )
     .run(now, predecessorTokenId);
 
-  return getNanoHostTransportTokenRecord(sqlite, predecessorTokenId);
+  return getNanoHostTransportTokenRecord({ sqlite }, predecessorTokenId);
 }
 
 function abortNanoHostTransportTokenRotation(
@@ -471,8 +473,8 @@ function abortNanoHostTransportTokenRotation(
   predecessor: NanoHostTransportTokenRecord;
   successor: NanoHostTransportTokenRecord;
 } | null {
-  const predecessor = getNanoHostTransportTokenRecord(sqlite, input.predecessorTokenId);
-  const successor = getNanoHostTransportTokenRecord(sqlite, input.successorTokenId);
+  const predecessor = getNanoHostTransportTokenRecord({ sqlite }, input.predecessorTokenId);
+  const successor = getNanoHostTransportTokenRecord({ sqlite }, input.successorTokenId);
   if (!predecessor || !successor) {
     return null;
   }
@@ -488,8 +490,8 @@ function abortNanoHostTransportTokenRotation(
       )
       .run(input.predecessorTokenId);
 
-    const restored = getNanoHostTransportTokenRecord(sqlite, input.predecessorTokenId);
-    const revokedSuccessor = getNanoHostTransportTokenRecord(sqlite, input.successorTokenId);
+    const restored = getNanoHostTransportTokenRecord({ sqlite }, input.predecessorTokenId);
+    const revokedSuccessor = getNanoHostTransportTokenRecord({ sqlite }, input.successorTokenId);
     if (!restored || !revokedSuccessor) {
       throw new Error('NanoHost transport rotation abort failed to update token records.');
     }
@@ -529,7 +531,7 @@ function recordNanoHostTransportLifecycleAuditEvent(
       );
     const predecessor = record.predecessorTokenId
       ? native
-        ? getNanoHostTransportTokenRecord(native.sqlite, record.predecessorTokenId)
+        ? getNanoHostTransportTokenRecord(native, record.predecessorTokenId)
         : abortPredecessor
       : null;
     recordServerAuditEvent({
