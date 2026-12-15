@@ -1132,6 +1132,7 @@ type ControlStorePort = Pick<
   | 'migrateServerOwner'
   | 'bindNanoHostOwner'
   | 'readNanoHostSnapshot'
+  | 'readServerWorkSnapshot'
   | 'readCoreSnapshotAtRoot'
   | 'readWorkspaceSnapshotAtRoot'
   | 'nanoHostEpochKernel'
@@ -3310,6 +3311,43 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
 
   readonly readWorkspaceSnapshotAtRoot = this.#entry.readWorkspaceSnapshotAtRoot;
   readonly readNanoHostSnapshot = this.#entry.readNanoHostSnapshot;
+
+  /** Only the existing acknowledged Server-work owner may serve a product snapshot. */
+  async readServerWorkSnapshot<
+    Name extends Extract<keyof CoreWriteReadQueryMap, `server-work.${string}`>,
+  >(
+    dataRoot: string,
+    name: Name,
+    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+  ): Promise<StorageResult<'server-work', CoreWriteReadQueryMap[Name]['result']>> {
+    const owner = 'server-work';
+    try {
+      params = freezeEntry(params);
+      if (
+        typeof dataRoot !== 'string' ||
+        typeof name !== 'string' ||
+        !name.startsWith('server-work.')
+      )
+        throw new ServerOwnerAdmissionError('recovery-required');
+      const path = serverStoragePath(dataRoot, owner);
+      const opening = this.#openings.get(`server-owner:${path}`);
+      if (
+        !opening?.acknowledged ||
+        opening.path !== path ||
+        opening.command.serverOwner?.owner !== owner ||
+        opening.command.dataRoot !== dataRoot
+      )
+        throw new ServerOwnerAdmissionError('recovery-required');
+      const generation = opening.openingGeneration;
+      const available = () =>
+        !this.#stopping &&
+        !this.#entry.isOpeningHostFailed(opening) &&
+        opening.openingGeneration === generation;
+      return await this.#entry.ownerSnapshot(owner, opening, available)(name, params);
+    } catch (error) {
+      return serverOwnerUnavailable(owner, error);
+    }
+  }
 
   /** Binds gated NanoHost methods through existing-only admission and one acknowledged opening. */
   async bindNanoHostOwner(
