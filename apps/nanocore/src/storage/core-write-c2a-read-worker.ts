@@ -35,6 +35,7 @@ import { readWorkerControlDuplicateReceipt } from '../runtime/worker-control-fin
 import type { WorkerControlLineage } from '../runtime/worker-control-gateway.js';
 import { listWorkerControlRejectedEvidenceForWorkspace } from '../runtime/worker-control-rejected-evidence.js';
 import { matchesAcceptedWorkerControlSequence } from '../runtime/worker-control-sequences.js';
+import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-settlements-records.js';
 import {
   getWorkerStorageBinding,
   WorkerStorageBindingError,
@@ -147,6 +148,60 @@ const ownerQueries = {
     page: Parameters<typeof pageAttentionForRecipientInDb>[2]
   ) => pageAttentionForRecipientInDb(sqlite, userId, page, () => true),
   'nanohost.available': (_db: Database.Database) => true,
+  'nanohost.image-environment': (
+    sqlite: Database.Database,
+    input: {
+      readonly imageDigest: string | null;
+      readonly inputDigest: string;
+      readonly mode: 'defaults' | 'audience';
+    }
+  ) => {
+    let digest = input.imageDigest;
+    if (!digest) {
+      const matches = drizzle(sqlite).all<{ imageDigest: string }>(
+        sql`SELECT DISTINCT image_digest AS imageDigest FROM worker_image_settlements WHERE input_digest=${input.inputDigest} AND outcome='success' AND native_environment_json IS NOT NULL LIMIT 2`
+      );
+      if (matches.length === 1) digest = matches[0]!.imageDigest;
+    }
+    const defaults = digest ? readAdmittedWorkerImageEnvironment({ sqlite }, digest) : null;
+    const rows =
+      !defaults || input.mode !== 'audience'
+        ? []
+        : (drizzle(
+            sqlite
+          ).all(sql`SELECT b.schema_version AS schemaVersion, h.schema_version AS harnessSchemaVersion, b.workspace_id AS workspaceId, b.thread_id AS threadId, b.participant_state AS participantState, b.cleanup_state AS cleanupState, h.lifecycle_state AS harnessState, s.lifecycle_state AS sandboxState, t.ready AS targetReady, t.physical_epoch AS physicalEpoch, s.origin_physical_epoch AS originEpoch,
+        b.native_environment_json AS environment, b.native_environment_applied AS applied FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id LEFT JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id WHERE b.native_environment_json IS NOT NULL`) as {
+            schemaVersion: unknown;
+            harnessSchemaVersion: unknown;
+            workspaceId: string;
+            threadId: string;
+            participantState: string | null;
+            cleanupState: string;
+            harnessState: string;
+            sandboxState: string | null;
+            targetReady: number | null;
+            physicalEpoch: string | null;
+            originEpoch: string | null;
+            environment: string;
+            applied: number;
+          }[]);
+
+    return { defaults, rows };
+  },
+  'nanohost.simulator-target': (sqlite: Database.Database) => {
+    const rows = drizzle(sqlite).all<{ targetId: string }>(
+      sql`SELECT target_id AS targetId FROM nanohost_runtime_targets WHERE ready=1 AND fresh_empty=1 AND predecessor_fenced=1 LIMIT 2`
+    );
+    return rows.length === 1 ? rows[0]! : null;
+  },
+  'nanohost.simulator-final': (
+    sqlite: Database.Database,
+    attemptId: string,
+    lineage: WorkerControlLineage
+  ) => ({
+    backendSession: getWorkerBackendSession({ sqlite }, attemptId),
+    accepted: getWorkerControlAcceptedFinalStatus({ sqlite }, lineage),
+  }),
   'nanohost.worker-final': (sqlite: Database.Database, lineage: WorkerControlLineage) =>
     getWorkerControlAcceptedFinalStatus({ sqlite }, lineage),
   'nanohost.worker-duplicate': (

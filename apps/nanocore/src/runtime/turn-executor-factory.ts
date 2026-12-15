@@ -715,7 +715,9 @@ function createNanoHostWorkerLifecycleRuntime(
       readConfiguredWorkerProviderAccessShape(readRuntimeConfig?.().gatewayConfig, profileId));
   const nanoHostOwner = nanoHostRecovery?.owner;
   const readNanoHostEnvironment: NanoHostEnvironmentRead | undefined = nanoHostOwner
-    ? (read) => (nanoHostOwner.state === 'ready' ? nanoHostOwner.value.read(read) : nanoHostOwner)
+    ? nanoHostOwner.state === 'ready'
+      ? nanoHostOwner.value.readSnapshot
+      : async () => nanoHostOwner
     : undefined;
   const canBindAppDependencies =
     !policyInterception && !goalTaskPolicy && env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR !== '1';

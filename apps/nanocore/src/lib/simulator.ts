@@ -67,7 +67,6 @@ import type {
 } from '../runtime/types.js';
 import { projectWorkerBackendCleanup } from '../runtime/worker-backend-cleanup-projection.js';
 import {
-  getWorkerBackendSession,
   type WorkerBackendSessionRecord,
   workerBackendImageIdentity,
   workerBackendLineageFromRuntimeImage,
@@ -78,7 +77,6 @@ import {
   transitionWorkerBackendSessionState,
 } from '../runtime/worker-backend-sessions.js';
 import { getWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
-import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-records.js';
 import { createLocalSimulatorCredentialCheckValues } from '../runtime/worker-credential-guard.js';
 import {
   acceptPreparedWorkerTurnContextPackage,
@@ -113,7 +111,6 @@ import {
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker, resolveDataRootPath } from '../storage/fs-layout.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { readWorkObservationTurnBinding } from '../storage/work-observations.js';
 import { hintTaskRetirement } from '../storage/workspace-task-native.js';
 import {
@@ -319,7 +316,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       launchId: input.freshLaunchId,
       currentResident: null,
       replacementRequired: false,
-      sessionCompatibilityKey: compatibilityKeyFor(input.freshLaunchId),
+      sessionCompatibilityKey: await compatibilityKeyFor(input.freshLaunchId),
     };
   }
   /** Confirms the frozen launch tuple before dispatch. */
@@ -391,7 +388,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       prepared.replacementRequired ||
       prepared.currentResident !== null ||
       prepared.launchId !== preparation.freshLaunchId ||
-      compatibilityKeyFor(prepared.launchId) !== prepared.sessionCompatibilityKey
+      (await compatibilityKeyFor(prepared.launchId)) !== prepared.sessionCompatibilityKey
     ) {
       throw new TurnStartValidationError(
         'recovery_required',
@@ -527,7 +524,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       );
     }
     if (context.sessionCompatibilityKey) {
-      const launchCompatibilityKey = resolveSessionCompatibilityKey({
+      const launchCompatibilityKey = await resolveSessionCompatibilityKey({
         launchId: launchId,
         agentSetup: context.agentSetup,
         backend: { kind: 'openshell' },
@@ -647,8 +644,6 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       const environmentBackend = { kind: 'openshell' } as const;
       const resolvedEnvironmentPackage = captureCoverage
         ? await resolveAgentEnvironmentPackage({
-            readNanoHostEnvironment: (query) =>
-              getControlStoreWorkerClient().readAdmittedNanoHost(this.coreDb!.dataRoot, query),
             captureCoverage,
             launchId,
             agentSetup: context.agentSetup,
@@ -708,14 +703,15 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         manifest.profiles?.[0]?.id ??
         null;
 
+      const core = this.coreDb;
       const journalIntents =
-        workspaceDb && this.coreDb
-          ? (() => {
+        workspaceDb && core
+          ? await (async () => {
               if (!environmentPackage || !context.attemptId)
                 throw new Error('Simulator journal requires its original package and attempt.');
-              const target = requireNanoHostObservation(this.coreDb, readSimulatorRuntimeTarget);
+              const target = await readSimulatorRuntimeTarget(core);
               if (!target) throw new Error('Simulator journal RuntimeTarget is unavailable.');
-              const attempt = requireSchedulerExecutionAttempt(this.coreDb, context.attemptId);
+              const attempt = requireSchedulerExecutionAttempt(core, context.attemptId);
               return prepareWorkerTurnJournalIntents(workspaceDb, environmentPackage, attempt, {
                 backendKind: 'openshell',
                 targetId: target.targetId,
@@ -759,7 +755,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
           environmentPackage.runtime.image,
           environmentPackage.runtime.environment?.imageDigest
         );
-        const runtimeTarget = requireNanoHostObservation(this.coreDb, readSimulatorRuntimeTarget);
+        const runtimeTarget = await readSimulatorRuntimeTarget(this.coreDb);
         if (!runtimeTarget) {
           throw new Error('Internal self-check scheduler RuntimeTarget is unavailable.');
         }
@@ -1069,10 +1065,11 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         this.coreDb,
         session.attemptId
       ).requestId;
-      const { accepted, backendSession } = requireNanoHostObservation(this.coreDb, (sqlite) => ({
-        backendSession: getWorkerBackendSession({ sqlite }, session.attemptId),
-        accepted: getWorkerControlAcceptedFinalStatus(
-          { sqlite },
+      const final = await getControlStoreWorkerClient().readNanoHostSnapshot(
+        this.coreDb.dataRoot,
+        'nanohost.simulator-final',
+        [
+          session.attemptId,
           {
             launchId: session.launchId,
             packageSnapshotId: session.packageSnapshotId,
@@ -1080,9 +1077,11 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
             threadId: session.threadId,
             turnId: session.turnId,
             workspaceId: session.workspaceId,
-          }
-        ),
-      }));
+          },
+        ]
+      );
+      if (final.state !== 'ready') throw new Error('Simulator completion storage unavailable.');
+      const { accepted, backendSession } = final.value;
       // Exact retained output and complete cleanup keep this closeout bound to the original attempt.
       if (
         !isDeepStrictEqual(backendSession, session) ||
@@ -1781,13 +1780,12 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
 }
 
 /** The self-check still uses its one acknowledged synthetic target on the Native file. */
-function readSimulatorRuntimeTarget(
-  sqlite: CoreDb['sqlite']
-): { readonly targetId: string } | undefined {
-  const rows = sqlite
-    .prepare(
-      'SELECT target_id AS targetId FROM nanohost_runtime_targets WHERE ready=1 AND fresh_empty=1 AND predecessor_fenced=1 LIMIT 2'
-    )
-    .all() as { readonly targetId: string }[];
-  return rows.length === 1 ? rows[0] : undefined;
+async function readSimulatorRuntimeTarget(core: CoreDb) {
+  const result = await getControlStoreWorkerClient().readNanoHostSnapshot(
+    core.dataRoot,
+    'nanohost.simulator-target',
+    []
+  );
+  if (result.state !== 'ready') throw new Error('Simulator RuntimeTarget storage unavailable.');
+  return result.value;
 }

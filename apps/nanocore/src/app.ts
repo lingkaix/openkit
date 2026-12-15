@@ -1070,8 +1070,10 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     reason: 'missing',
   } as const;
   const nanoHostStorage = options.nanoHostStorage ?? missingNanoHostStorage;
-  const readNanoHostEnvironment: AdmittedNanoHostTransportStorage['owner']['read'] =
-    nanoHostStorage.state === 'ready' ? nanoHostStorage.value.owner.read : () => nanoHostStorage;
+  const readNanoHostEnvironment: AdmittedNanoHostTransportStorage['owner']['readSnapshot'] =
+    nanoHostStorage.state === 'ready'
+      ? nanoHostStorage.value.owner.readSnapshot
+      : async () => nanoHostStorage;
   if (options.automationStore && options.automationStore.coreDb !== options.coreDb)
     throw new Error(
       'Recurring schedules require the application Core database and Workspace mutation fence.'
