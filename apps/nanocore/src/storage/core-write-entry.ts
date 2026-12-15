@@ -306,9 +306,16 @@ interface CoreWriteEntryExecuteArgs<TRecovery = unknown> {
   readonly callOptions?: CoreWriteCallOptions | undefined;
 }
 
-interface PendingEntry<TRecovery = unknown> {
+interface CommandFootprint {
   /** Primary write and every peer read; acquired as one ticket only when posted. */
   readonly databases: ReadonlySet<string>;
+  readonly lifecycleOnly?: string;
+  /** Opaque Turn search includes negative Workspace lookups and new directory entries. */
+  readonly workspacePrefix?: string;
+}
+
+interface PendingEntry<TRecovery = unknown> extends CommandFootprint {
+  settlement?: PromiseWithResolvers<void>;
   waitingForPeer?: boolean;
   readonly counted: boolean;
   readonly host: WriterHost;
@@ -857,9 +864,12 @@ export function createCoreWriteEntry<
 
   const ticketConflictsWithTargets = (
     ticket: CoreWriteDatabaseHold<TRecovery>,
-    targetDatabases: ReadonlySet<string> | undefined
+    targetDatabases: ReadonlySet<string> | undefined,
+    workspacePrefix?: string
   ): boolean => {
     if (targetDatabases === undefined || ticket.databases === undefined) return true;
+    if (workspacePrefix && [...ticket.databases].some((key) => key.startsWith(workspacePrefix)))
+      return true;
     for (const db of targetDatabases) {
       if (ticket.databases.has(db)) return true;
     }
@@ -932,7 +942,9 @@ export function createCoreWriteEntry<
         ticket.state !== 'draining' ||
         !ticket.drain ||
         [...pending.values()].some(
-          (entry) => entry.posted && ticketConflictsWithTargets(ticket, entry.databases)
+          (entry) =>
+            entry.posted &&
+            ticketConflictsWithTargets(ticket, entry.databases, entry.workspacePrefix)
         ) ||
         hasInFlightReadsForTicket(ticket)
       )
@@ -1833,6 +1845,7 @@ export function createCoreWriteEntry<
     const entry = pending.get(id);
     if (entry === undefined) return;
     pending.delete(id);
+    entry.settlement?.resolve();
     releasePiggybackedReceiptAcks(entry, false);
     entry.productPublication?.detach();
     entry.detachAbort?.();
@@ -1966,6 +1979,28 @@ export function createCoreWriteEntry<
     let decision: 'admitted' | 'no-space' | 'unavailable' | 'precondition' = 'admitted';
     const reserved: NativeCapacityReservation[] = [];
     try {
+      if (entry.command.operation === 'schema-application') {
+        // Promotion and the predecessor snapshot are one Main turn. Later conflicting
+        // posts wait for this slot. Another optimistic preparer owns no exclusion yet.
+        const earlier = [...pending.values()].filter((other) => conflicts(entry, other));
+        if (earlier.length) {
+          await awaitSupervised(
+            Promise.all(
+              earlier.map((other) => {
+                other.settlement ??= Promise.withResolvers<void>();
+                return other.settlement.promise;
+              })
+            ),
+            { deadline: entry.deadline }
+          );
+          if (
+            pending.get(forecast.id) !== entry ||
+            deps.openings.get(forecast.database) !== opening ||
+            host.failed
+          )
+            throw new ControlStoreWorkerError('unavailable', 'not-committed');
+        }
+      }
       if (!schemaApplicationFactsCurrent(entry))
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       if (entry.command.operation === 'open' && opening.command.physicalScope) {
@@ -2511,16 +2546,15 @@ export function createCoreWriteEntry<
   const commandDatabases = (
     command: ControlWorkerCommand,
     opening: TOpening | undefined
-  ): ReadonlySet<string> => {
+  ): CommandFootprint => {
     const keys = new Set<string>();
-    if (!('database' in command)) return keys;
+    if (!('database' in command)) return { databases: keys };
     keys.add(command.database);
     const root = opening?.command.dataRoot;
-    if (!root || command.operation === 'open' || command.operation === 'close') return keys;
+    if (!root || command.operation === 'open' || command.operation === 'close')
+      return { databases: keys };
     const core = `core:${coreDbPath(root)}`;
     const native = `server-owner:${serverStoragePath(root, 'nanohost')}`;
-    // The Workspace lifecycle predicate reads Core even when the payload names no peers.
-    if (opening.command.initialize === 'workspace') keys.add(core);
     if (
       ('nanoHostPeers' in command && command.nanoHostPeers) ||
       ('nanoHostFinalGuard' in command && command.nanoHostFinalGuard)
@@ -2569,8 +2603,9 @@ export function createCoreWriteEntry<
         break;
       }
       case 'schema-application':
+        keys.add(core);
         if (command.nativeHandoffOpening) keys.add(native);
-        break;
+        return { databases: keys, workspacePrefix: `workspace:${join(root, 'workspaces')}/` };
       case 'backend-session':
       case 'execution-attempt':
         if (
@@ -2595,7 +2630,50 @@ export function createCoreWriteEntry<
         throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
       keys.add(peer.command.database);
     }
-    return keys;
+    // Keep Core on the ticket even when only its lifecycle predicate is observed.
+    if (opening.command.initialize === 'workspace' && !keys.has(core)) {
+      keys.add(core);
+      return { databases: keys, lifecycleOnly: core };
+    }
+    return { databases: keys };
+  };
+
+  const readsWrite = (reader: CommandFootprint, writer: ControlWorkerCommand): boolean => {
+    if (!('database' in writer)) return false;
+    if (reader.lifecycleOnly === writer.database) {
+      // Registry initialization, recovery and lifecycle SQL are the writers of the
+      // predicate in enforceWorkspaceLifecycleInTxHelper. General SQL stays opaque.
+      return (
+        writer.operation === 'open' ||
+        writer.operation === 'close' ||
+        writer.operation === 'write' ||
+        writer.operation === 'private-workspace' ||
+        writer.operation === 'recovery-target-registration' ||
+        writer.operation === 'recovery-target-preparation'
+      );
+    }
+    return (
+      reader.databases.has(writer.database) ||
+      (reader.workspacePrefix !== undefined && writer.database.startsWith(reader.workspacePrefix))
+    );
+  };
+
+  const conflicts = (entry: PendingEntry<TRecovery>, other: PendingEntry<TRecovery>): boolean => {
+    if (
+      !other.posted ||
+      other === entry ||
+      !('database' in other.command) ||
+      !('database' in entry.command)
+    )
+      return false;
+    if (
+      (entry.command.operation === 'schema-application' && !entry.physicalForecasted) ||
+      (other.command.operation === 'schema-application' && !other.physicalForecasted)
+    )
+      return false;
+    // A single writer orders its own SQL. Separate openings can share a host.
+    if (entry.command.database === other.command.database) return false;
+    return readsWrite(entry, other.command) || readsWrite(other, entry.command);
   };
 
   const postingAllowed = (entry: PendingEntry<TRecovery>): boolean => {
@@ -2603,6 +2681,15 @@ export function createCoreWriteEntry<
     if (posted || !ready || hasRootBackupHold() || entry.host.failed) return false;
     entry.waitingForPeer = false;
     if (!('database' in command)) return true;
+    if (
+      entry.workspacePrefix &&
+      [...backupTickets.values()].some(
+        (ticket) =>
+          (ticket.state === 'draining' || ticket.state === 'held') &&
+          ticketConflictsWithTargets(ticket, entry.databases, entry.workspacePrefix)
+      )
+    )
+      return false;
     for (const key of entry.databases) {
       const hold = activeDatabaseHold(key);
       if (!hold) continue;
@@ -2616,8 +2703,7 @@ export function createCoreWriteEntry<
     }
     // Commands sharing a writer run serially. Across writers, stable peer reads exclude writes.
     for (const other of pending.values()) {
-      if (!other.posted || other.host === entry.host || !('database' in other.command)) continue;
-      if (entry.databases.has(other.command.database) || other.databases.has(command.database)) {
+      if (conflicts(entry, other)) {
         entry.waitingForPeer = true;
         return false;
       }
@@ -3297,9 +3383,9 @@ export function createCoreWriteEntry<
         originalKey,
         payload: requestPayload,
       });
-      const databases = commandDatabases(command, opening);
+      const footprint = commandDatabases(command, opening);
       let admittedRequest = request;
-      if (hasConflictingBackupTicket([...databases]) || ready !== undefined) {
+      if (hasConflictingBackupTicket([...footprint.databases]) || ready !== undefined) {
         try {
           admittedRequest = structuredClone(request, {
             transfer: 'content' in request && request.content ? [request.content] : [],
@@ -3392,7 +3478,7 @@ export function createCoreWriteEntry<
           host: targetHost,
           hostIncarnation: targetHost.incarnation,
           command: admittedRequest,
-          databases,
+          ...footprint,
           request: admittedRequest,
           ...(recovery !== undefined ? { recovery } : {}),
           posted: false,
@@ -4508,7 +4594,10 @@ export function createCoreWriteEntry<
         deps.suspendNanoHostJournalReceivers();
       }
       for (const entry of pending.values()) {
-        if (entry.checkingPost && ticketConflictsWithTargets(ticket, entry.databases)) {
+        if (
+          entry.checkingPost &&
+          ticketConflictsWithTargets(ticket, entry.databases, entry.workspacePrefix)
+        ) {
           entry.checkingPost.obsolete = true;
         }
       }

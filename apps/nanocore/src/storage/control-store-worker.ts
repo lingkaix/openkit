@@ -732,8 +732,7 @@ const CORE_WRITE_COMMIT_STAGE_INVENTORY: Readonly<Record<CoreWriteCommitStageKin
     'app-candidate-commit': 'control-store-worker.ts:maintainDatabase(app-kernel:candidate)',
     'app-final-file-replace': 'control-store-worker.ts:maintainDatabase(app-kernel:file-replace)',
     migration: 'control-store-worker.ts:openDatabase(provision/migrate)',
-    'history-publication':
-      'control-store-worker.ts:flush(preparedSchemaApplication.publishHistory)',
+    'history-publication': 'control-store-worker.ts:flush(prepared.publishHistory)',
     'policy-state': 'runtime-policy-publication.ts:applyRuntimePolicyPublicationWithDecision',
     'refusal-audit': 'control-store-worker.ts:flush(protocolAudit/transportAudit)',
     'nanohost-native-sql':
@@ -4324,7 +4323,6 @@ const transactionHandlers: {
   'schema-application'(owner, sqlite, request) {
     if (!request.preparedSchemaApplication || owner.scopeDb?.scope !== 'workspace')
       throw new ControlProductPreconditionError();
-    request.preparedSchemaApplication.revalidate();
     apply(sqlite, request.preparedSchemaApplication.statements);
     if (request.preparedSchemaApplication.receiptRecord) {
       insertWorkspaceCommandRequestRowInTx(
@@ -6461,90 +6459,6 @@ function flush(owner: OwnedDatabase): void {
       return;
     }
   }
-  // Forecast admission may have yielded. A stale read set here is a definite refusal,
-  // before deciding history publication. Do not yield again through the SQL cut.
-  if (request.preparedSchemaApplication && !request.refusal && !request.predecessorFailed) {
-    try {
-      request.preparedSchemaApplication.validateInputs();
-    } catch (error) {
-      const domain = domainRefusal(request.operation, error, request);
-      request.refusal = domain
-        ? { ...failure(request.id, 'precondition'), domain }
-        : failure(request.id, failureCode(error, [request.id]));
-    }
-  }
-  if (request.preparedSchemaApplication && !request.refusal && !request.predecessorFailed) {
-    if (request.v101) {
-      const v101 = request.v101;
-      const historyCell = v101.stagePlan
-        ? stageCellFor(v101, 'history-publication')
-        : v101.decisionCell;
-      const decision = tryWorkerDecide(historyCell);
-      if (!decision.won || !hasRemainingTime(v101.deadline)) {
-        if (decision.won) {
-          sealDecisionFinal(historyCell, 'DECIDING', 'NOT_COMMITTED');
-        } else if (
-          decision.observed.generation === historyCell.generation &&
-          decision.observed.state === 'REVOKED'
-        ) {
-          sealDecisionFinal(historyCell, 'REVOKED', 'NOT_COMMITTED');
-        }
-        v101.stages.push({
-          stage: 'history-publication',
-          disposition: 'proved-not-committed',
-          originalKey: v101.originalKey,
-        });
-        v101.decisionState = 'NOT_COMMITTED';
-        v101.productWritten = false;
-        v101.auditWritten = false;
-        v101.classifiedOutcome = buildCandidateClassifiedOutcome({
-          v101,
-          provedNotStarted: true,
-          reason: decision.won ? 'expired' : 'revoked',
-          auditWritten: false,
-        });
-        request.refusal = failure(request.id, 'precondition', 'not-committed');
-      } else {
-        try {
-          request.preparedSchemaApplication.publishHistory();
-          sealDecisionFinal(historyCell, 'DECIDING', 'COMMITTED');
-          v101.stages.push({
-            stage: 'history-publication',
-            disposition: 'committed',
-            originalKey: v101.originalKey,
-          });
-        } catch (error) {
-          sealDecisionFinal(historyCell, 'DECIDING', 'UNKNOWN');
-          v101.stages.push({
-            stage: 'history-publication',
-            disposition: 'unknown',
-            originalKey: v101.originalKey,
-          });
-          v101.decisionState = 'UNKNOWN';
-          v101.productWritten = 'unknown';
-          // Once publication begins a failure cannot attest a not-committed domain refusal.
-          request.refusal = failure(request.id, failureCode(error, [request.id]), 'unknown');
-          v101.classifiedOutcome = buildCandidateClassifiedOutcome({
-            v101,
-            provedNotStarted: false,
-            error,
-            auditWritten: false,
-          });
-          refuseSuccessors(owner, request);
-        }
-      }
-    } else {
-      try {
-        request.preparedSchemaApplication.publishHistory();
-      } catch (error) {
-        const domain = domainRefusal(request.operation, error, request);
-        request.refusal = domain
-          ? { ...failure(request.id, 'precondition'), domain }
-          : failure(request.id, failureCode(error, [request.id]));
-        refuseSuccessors(owner, request);
-      }
-    }
-  }
   const publications = (request.preparedPublications ?? []).map(
     (path) => [path, owner.publications.get(path)] as const
   );
@@ -6873,6 +6787,36 @@ function flush(owner: OwnedDatabase): void {
             }
           }
         }
+        if (request.preparedSchemaApplication) {
+          // The forecast granted the full exclusion set. Recheck after BEGIN IMMEDIATE
+          // and receipt lookup, before history or even a piggybacked receipt write.
+          const prepared = request.preparedSchemaApplication;
+          prepared.validateInputs();
+          const historyCell = stageCellFor(v101, 'history-publication');
+          const decision = tryWorkerDecide(historyCell);
+          if (!decision.won || !hasRemainingTime(v101.deadline)) {
+            if (decision.won) sealDecisionFinal(historyCell, 'DECIDING', 'NOT_COMMITTED');
+            throw new ControlProductPreconditionError();
+          }
+          try {
+            prepared.publishHistory();
+          } catch (error) {
+            // SQL rollback cannot undo a partially published history.
+            sealDecisionFinal(historyCell, 'DECIDING', 'UNKNOWN');
+            v101.stages.push({
+              stage: 'history-publication',
+              disposition: 'unknown',
+              originalKey: v101.originalKey,
+            });
+            throw error;
+          }
+          sealDecisionFinal(historyCell, 'DECIDING', 'COMMITTED');
+          v101.stages.push({
+            stage: 'history-publication',
+            disposition: 'committed',
+            originalKey: v101.originalKey,
+          });
+        }
         if (
           ackOwnerKind !== null &&
           !isApplySync &&
@@ -6949,6 +6893,17 @@ function flush(owner: OwnedDatabase): void {
       };
     }
 
+    if (
+      request.preparedSchemaApplication &&
+      !v101.stages.some(({ stage }) => stage === 'history-publication')
+    ) {
+      finalizeCellPreDecidingNotCommitted(stageCellFor(v101, 'history-publication'));
+      v101.stages.push({
+        stage: 'history-publication',
+        disposition: 'proved-not-committed',
+        originalKey: v101.originalKey,
+      });
+    }
     v101.stages.push(txResult.stageOutcome);
     const { earlierCommitted, earlierUnknown } = summarizeEarlierStages(v101.stages);
 
