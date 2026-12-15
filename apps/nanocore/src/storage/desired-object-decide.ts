@@ -156,6 +156,8 @@ export interface DesiredObjectDecisionState {
   readonly historicalObjectIds: readonly string[];
   readonly pendingOutbox: readonly ParsedStoredOutboxRow[];
   readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
+  /** Dockerfile digests that active desired rows of other targets reference (whole-database blob references). */
+  readonly blobDigestsReferencedElsewhere: readonly string[];
 }
 
 /** Per-object fact-table evidence loaded before `apply-sync` decide (zero pre-adjudicated decisions). */
@@ -885,6 +887,26 @@ function exactStopConflict(
 }
 
 /**
+ * A success that names another request (a storage inspect result for another storageRef) is not
+ * evidence about this object at all: a per-object non-proof, not a contradiction. Returns the
+ * reason, or `null` when the success is about this object.
+ */
+function successInapplicable(
+  existing: DesiredObjectRecordState,
+  status: Extract<HostObjectStatus, { readonly phase: 'succeeded' }>
+): string | null {
+  if (
+    existing.kind === 'storage' &&
+    existing.spec.operation === 'inspect' &&
+    typeof status.result.storageRef === 'string' &&
+    status.result.storageRef !== existing.spec.storageRef
+  ) {
+    return `Storage inspect ${existing.objectId} result names storageRef ${status.result.storageRef}, not the requested ${String(existing.spec.storageRef)}.`;
+  }
+  return null;
+}
+
+/**
  * The one check whether a reported success is valid evidence for this object and its request
  * (image digest, storage inspect result bound to the requested storageRef, transfer staging).
  * Returns the contradiction, or `null` when the success stands.
@@ -1324,6 +1346,80 @@ function decideWithdrawRecord(
   };
 }
 
+/**
+ * K5 (A-10): Which immutable settlement field a repeated admission would change, or `null`.
+ * A field the caller omits (parsed as null or false) is not a change; a supplied field must equal
+ * the stored one. On Absent the Sandbox withdrawal fields belong to the withdrawal patch instead.
+ */
+function immutableMetaConflict(
+  existing: StoredSettlementMeta,
+  caller: StoredSettlementMeta,
+  want: DesiredObjectWant
+): string | null {
+  if (existing.metaKind !== caller.metaKind) return 'metadata kind';
+  if (existing.metaKind === 'image-prepared' && caller.metaKind === 'image-prepared') {
+    if (
+      existing.operation !== caller.operation ||
+      existing.authoredArtifactId !== caller.authoredArtifactId ||
+      existing.authoredArtifactVersion !== caller.authoredArtifactVersion ||
+      existing.authoredContentDigest !== caller.authoredContentDigest ||
+      existing.inputDigest !== caller.inputDigest ||
+      existing.requiresNativeImageHandoff !== caller.requiresNativeImageHandoff
+    ) {
+      return 'prepared image identity';
+    }
+    if (
+      caller.originalExecutionRef !== null &&
+      !stableEqual(caller.originalExecutionRef, existing.originalExecutionRef)
+    ) {
+      return 'originalExecutionRef';
+    }
+    return null;
+  }
+  if (existing.metaKind === 'sandbox' && caller.metaKind === 'sandbox') {
+    if (
+      (caller.originalExecutionRef !== null &&
+        !stableEqual(caller.originalExecutionRef, existing.originalExecutionRef)) ||
+      (caller.attemptId !== null && caller.attemptId !== existing.attemptId) ||
+      (caller.createRequestId !== null && caller.createRequestId !== existing.createRequestId)
+    ) {
+      return 'Sandbox allocation identity';
+    }
+    if (
+      want === 'run' &&
+      ((caller.stopMode !== null && caller.stopMode !== existing.stopMode) ||
+        (caller.idleDeleteReceiptRequired && !existing.idleDeleteReceiptRequired) ||
+        (caller.bridgeCloseObligationRegistered && !existing.bridgeCloseObligationRegistered) ||
+        (caller.deleteObligationRegistered && !existing.deleteObligationRegistered))
+    ) {
+      return 'Sandbox withdrawal fields on Run';
+    }
+    return null;
+  }
+  if (existing.metaKind === 'storage' && caller.metaKind === 'storage') {
+    if (
+      (caller.retirementInspection && !existing.retirementInspection) ||
+      (caller.writerHold !== null && !stableEqual(caller.writerHold, existing.writerHold))
+    ) {
+      return 'storage metadata';
+    }
+    return null;
+  }
+  if (existing.metaKind === 'transfer' && caller.metaKind === 'transfer') {
+    for (const [stored, supplied] of [
+      [existing.stagedExport, caller.stagedExport],
+      [existing.stagedCollect, caller.stagedCollect],
+    ] as const) {
+      if (supplied === null) continue;
+      if (stored !== null ? !stableEqual(stored, supplied) : want !== 'run') {
+        return 'transfer staging';
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
 function decideAdmit(
   state: DesiredObjectDecisionState,
   event: Extract<DesiredObjectDecideEvent, { readonly kind: 'admit' }>
@@ -1380,6 +1476,16 @@ function decideAdmit(
         `Desired object ${object.id} has an immutable origin_epoch_id and cannot be rewritten.`
       );
     }
+    // K5 (A-10): a repeated upsert, Run or Absent, must match the stored immutable metadata.
+    const metaConflict = immutableMetaConflict(existing.meta, event.callerMeta, object.want);
+    if (metaConflict !== null) {
+      return refusedOutput(
+        state,
+        'spec_digest_mismatch',
+        'nanohost_object_spec_conflict',
+        `Desired object ${object.id} immutable settlement metadata conflicts with existing row (${metaConflict}).`
+      );
+    }
     if (object.want === 'run') {
       if (existing.want !== 'run' || existing.forgottenAt !== null) {
         return refusedOutput(
@@ -1389,21 +1495,6 @@ function decideAdmit(
           `Desired object ${object.id} want (${existing.want}) cannot regress to run.`
         );
       }
-      // Verify caller metadata does not conflict with immutable stored metadata.
-      const existingImmutable = {
-        ...existing.meta,
-        runSentRevision: null,
-        absentSentRevision: null,
-        forgetSentRevision: null,
-        refusedEvidence: [],
-      };
-      const callerImmutable = {
-        ...event.callerMeta,
-        runSentRevision: null,
-        absentSentRevision: null,
-        forgetSentRevision: null,
-        refusedEvidence: [],
-      };
       // Allow staging a transfer via upsert on an existing unsettled transfer Run row.
       if (existing.meta.metaKind === 'transfer' && event.callerMeta.metaKind === 'transfer') {
         const wantsStageExport = event.callerMeta.stagedExport !== null;
@@ -1444,20 +1535,6 @@ function decideAdmit(
             },
           };
         }
-      }
-      // Allow re-admitting sandbox with null caller meta when allocation already populated meta, or exact match.
-      const isCompatibleSandboxReplay =
-        existing.meta.metaKind === 'sandbox' &&
-        event.callerMeta.metaKind === 'sandbox' &&
-        (event.callerMeta.originalExecutionRef === null ||
-          stableEqual(event.callerMeta.originalExecutionRef, existing.meta.originalExecutionRef));
-      if (!isCompatibleSandboxReplay && !stableEqual(existingImmutable, callerImmutable)) {
-        return refusedOutput(
-          state,
-          'spec_digest_mismatch',
-          'nanohost_object_spec_conflict',
-          `Desired object ${object.id} immutable settlement metadata conflicts with existing row.`
-        );
       }
       const record = toStoredRecord(existing);
       const reply: DesiredDecideReply =
@@ -2142,7 +2219,10 @@ function decideApplySync(
         observerRecord,
         null
       );
-      const nextWant: DesiredObjectWant = existing.want === 'run' ? 'absent' : existing.want;
+      // A run-to-completion object withdraws its Run; a standing Sandbox keeps the want its
+      // owner set, so the owner, not a Host contradiction, decides its withdrawal.
+      const nextWant: DesiredObjectWant =
+        existing.want === 'run' && existing.kind !== 'sandbox' ? 'absent' : existing.want;
       const desiredRev = nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision;
       const nextRecord: DesiredObjectRecordState = {
         ...existing,
@@ -2301,6 +2381,11 @@ function decideApplySync(
       }
       if (existing.kind === 'sandbox') {
         recordNonProof(`Standing Sandbox ${existing.objectId} cannot report phase succeeded.`);
+        continue;
+      }
+      const inapplicable = successInapplicable(existing, status);
+      if (inapplicable !== null) {
+        recordNonProof(inapplicable);
         continue;
       }
       const contradiction = successContradiction(existing, status, fact);
@@ -2557,7 +2642,8 @@ function decideApplySync(
     }
   }
   if (closedBuildDigests.size > 0) {
-    const stillReferencedDigests = new Set<string>();
+    // K5 (A-1): a blob stays while any active row of any target references it.
+    const stillReferencedDigests = new Set<string>(state.blobDigestsReferencedElsewhere);
     for (const row of workingById.values()) {
       if (
         row.forgottenAt === null &&
@@ -2604,7 +2690,9 @@ function decideApplySync(
 
   const emittedRecords: StoredNanoHostDesiredObject[] = [];
   for (const row of remainingActive) {
-    const nextContactLevel: DesiredContactLevel = row.contactLevel === 0 ? 1 : row.contactLevel;
+    // A Forget sent for an object the Host never saw exposes nothing (contact stays 0).
+    const nextContactLevel: DesiredContactLevel =
+      row.contactLevel === 0 && row.want !== 'forget' ? 1 : row.contactLevel;
     const nextRunSent =
       row.want === 'run' &&
       (row.meta.runSentRevision === null || row.meta.runSentRevision < row.desiredRevision)
