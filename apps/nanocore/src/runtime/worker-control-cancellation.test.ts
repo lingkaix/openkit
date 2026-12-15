@@ -135,7 +135,7 @@ async function createFixture() {
     workspaceId: workspaceIdForOwner(turn.owner),
   });
   const { deploymentId } = readDataRootLayoutMarker(dataRoot);
-  submitTestNanoHostWorkerLease(
+  await submitTestNanoHostWorkerLease(
     coreDb,
     entry,
     BINDING,

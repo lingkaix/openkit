@@ -344,7 +344,7 @@ async function createDurableWorkerControlLease(
     workspaceId: lineage.workspaceId,
   });
   // The original Native submission carries the three route-token hashes (K8 owner).
-  const submittedAttempt = submitTestNanoHostWorkerLease(
+  const submittedAttempt = await submitTestNanoHostWorkerLease(
     coreDb,
     requireSchedulerAdmissionEntry(coreDb, `queue_${suffix}`),
     binding,
@@ -3615,7 +3615,7 @@ describe('worker control routes', () => {
         workspaceId: lineage.workspaceId,
       });
       // The original Native submit carries the three route-token hashes (K8 owner).
-      const submittedAttempt = submitTestNanoHostWorkerLease(
+      const submittedAttempt = await submitTestNanoHostWorkerLease(
         coreDb,
         requireSchedulerAdmissionEntry(coreDb, 'queue_supply_refresh'),
         'lease-binding:lease_supply_refresh',
@@ -4383,7 +4383,7 @@ describe('worker control routes', () => {
         workspaceId: lineage.workspaceId,
       });
       // The original Native submit carries the three route-token hashes (K8 owner).
-      const submittedAttempt = submitTestNanoHostWorkerLease(
+      const submittedAttempt = await submitTestNanoHostWorkerLease(
         coreDb,
         requireSchedulerAdmissionEntry(coreDb, 'queue_rebuild'),
         'lease-binding:lease_rebuild',

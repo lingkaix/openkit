@@ -3382,48 +3382,18 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             })
           )
             throw new ControlStoreWorkerError('precondition', 'not-committed');
-          if (!initial.acknowledged) await initial.promise;
         } else await this.open({ database, path, create: false, initialize: 'user' });
         const opening = initial ?? this.#openings.get(database);
-        if (
-          !opening?.identity ||
-          !opening.acknowledged ||
-          opening.command.initialize !== 'user' ||
-          opening.path !== path
-        )
+        if (!opening || opening.path !== path)
           throw new ControlStoreWorkerError('precondition', 'not-committed');
-        // A supervised restart may already be reopening the acknowledged owner. Join that
-        // exact opening, never post another OPEN or silently accept a replacement file.
-        const identity = opening.identity;
-        const deadline = deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS);
-        await this.#entry.awaitSupervised(this.#entry.awaitOpeningHostReattach(opening), {
-          deadline,
-        });
-        const generation = opening.openingGeneration;
-        const assertCurrent = () => {
-          assertScopeAdmitted(dataRoot, 'user', userId);
-          if (
-            this.#stopping ||
-            opening.retirement ||
-            opening.closing ||
-            opening.identity !== identity ||
-            opening.openingGeneration !== generation ||
-            this.#openings.get(database) !== opening ||
-            !opening.acknowledged
-          )
-            throw new ControlStoreWorkerError('precondition', 'not-committed');
-        };
-        assertCurrent();
-        const result = await this.#entry.reader.readSnapshot({
+        const result = await this.#entry.readUserSnapshot(opening, {
           commandClass: 'read',
           databaseKey: database,
-          expectedOpeningGeneration: generation,
           userScope: { dataRoot, userId },
           queryName,
           params,
-          deadline,
+          deadline: deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
         });
-        assertCurrent();
         if (result.state !== 'value')
           return {
             state: 'unavailable',
@@ -11136,6 +11106,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           await drainMainScopeReadHandles([opening.path]);
           // Accepted ACK continuations can create an idle metadata reader before releasing their own.
           closeWorkspaceProductReadHandles(opening.path);
+          while (opening.inFlightReads.size) await Promise.allSettled([...opening.inFlightReads]);
         }
         const reply = await this.#entry.execute(
           { operation: 'recovery-seal', database },

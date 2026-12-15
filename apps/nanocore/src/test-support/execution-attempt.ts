@@ -24,10 +24,19 @@ import {
   prepareNanoHostHarnessOperation,
   queueNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness.js';
+import {
+  harnessSlotRequest,
+  readNanoHostHarnessSlot,
+} from '../runtime/nanohost-harness-records.js';
 import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
-import { readAdmittedTestNanoHost, readStoppedTestNanoHost } from './admitted-nanohost.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
+import {
+  currentAdmittedTestNanoHostOwner,
+  readAdmittedTestNanoHost,
+  readStoppedTestNanoHost,
+} from './admitted-nanohost.js';
 
 /**
  * Records the Core-owned preparation tuple for tests below the dispatcher.
@@ -84,6 +93,30 @@ export function recordTestExecutionAttempt(
 }
 
 /**
+ * Prepares one Harness operation through the named paired Core/Native slot read.
+ * Credential-generating test seams stay local to the caller and never cross the read boundary.
+ * @param coreDb Actual Core owner used by the scenario.
+ * @param input Explicit command input and optional credential draws.
+ * @returns The pure preparation for the acknowledged slot.
+ */
+export async function prepareTestNanoHostHarnessOperation(
+  coreDb: CoreDb,
+  input: PrepareNanoHostHarnessOperationInput
+): Promise<PreparedNanoHostHarnessOperation> {
+  const request = harnessSlotRequest(input);
+  const admitted = currentAdmittedTestNanoHostOwner(coreDb);
+  const slot = admitted
+    ? await requireNanoHostSnapshot(
+        coreDb,
+        'nanohost.core-harness-slot',
+        [request],
+        admitted.readSnapshot
+      )
+    : readNanoHostHarnessSlot(coreDb, { sqlite: coreDb.sqlite }, request);
+  return prepareNanoHostHarnessOperation({ ...input, body: request.body }, slot);
+}
+
+/**
  * Prepares and queues real Core Harness state for owner-module tests only.
  * This helper supplies no native delivery authority or Workspace consumer acknowledgement.
  * @param coreDb Actual Core owner used by the scenario.
@@ -97,7 +130,7 @@ export async function queueTestPreparedHarnessOperation(
   },
   admitted?: AdmittedNanoHostHarnessTurnLifecycle
 ): Promise<number> {
-  const prepared = input.prepared ?? prepareNanoHostHarnessOperation(coreDb, input);
+  const prepared = input.prepared ?? (await prepareTestNanoHostHarnessOperation(coreDb, input));
   return await queueNanoHostHarnessOperation(coreDb, { ...input, prepared }, admitted);
 }
 

@@ -1013,13 +1013,7 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
   });
   if (ready.state !== 'ready' || !ready.value) throw new Error('W1 target readiness failed.');
   const target = ready.value;
-  const admitted = await native.value.owner.readRuntimeTarget(target.targetId);
-  if (admitted.state !== 'ready') {
-    throw new Error(
-      `W1 target snapshot: ${admitted.state === 'unavailable' ? admitted.reason : admitted.state}`
-    );
-  }
-  const attempt = submitTestNanoHostWorkerLease(
+  const attempt = await submitTestNanoHostWorkerLease(
     coreDb,
     admission,
     `w1-binding-${randomUUID()}`,
@@ -1033,7 +1027,6 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
     {
       nativePath: serverStoragePath(dataRoot, 'nanohost'),
       readyTarget: target,
-      admittedTarget: admitted.value,
     }
   );
   const { lease } = readRetainedNanoHostSubmission(coreDb, attempt.attemptId)!;

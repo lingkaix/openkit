@@ -219,7 +219,7 @@ async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
     ctl: randomBytes(32).toString('base64url'),
     inf: randomBytes(32).toString('base64url'),
   };
-  const attempt = submitTestNanoHostWorkerLease(
+  const attempt = await submitTestNanoHostWorkerLease(
     f.coreDb,
     entry,
     bindingRef,

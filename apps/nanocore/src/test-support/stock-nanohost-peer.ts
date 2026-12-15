@@ -19,7 +19,6 @@ import {
 import { readCoreIdleDeleteReceipt } from '../runtime/core-journal-records.js';
 import { readExecutionJournalInvocation } from '../runtime/execution-journal.js';
 import type { NanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   createNanoHostSessionDispatch,
   type NanoHostSessionDispatch,
@@ -36,7 +35,8 @@ import type { CoreDb } from '../storage/db.js';
 import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import {
   currentAdmittedTestNanoHostStorage,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
+  readTestEvidence,
 } from './admitted-nanohost.js';
 import { createRealBackedModeledNanoHostExchange } from './modeled-nanohost-exchange.js';
 import { testNanoHostReadiness } from './nanohost-readiness.js';
@@ -218,7 +218,7 @@ export async function withStockNanoHostStopPeer<T>(
     if (predecessor) {
       sessionAuthority.fencePredecessor(predecessor.identityId, predecessor.connectionGeneration);
     }
-    const sequence = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+    const sequence = readTestEvidence(coreDb, (sqlite) => {
       const h2Max = sqlite
         .prepare(`SELECT MAX(json_extract(intent_json, '$.hostSequence')) FROM lifecycle_original_commits
           WHERE object_name='Host' AND edge_id='H2'
@@ -582,9 +582,9 @@ export function withStockIdleDeleteReception(
       stepId: `effect:${deleteRequestId}`,
     });
     if (readCoreIdleDeleteReceipt(coreDb, original)) return outcome;
-    const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      getNanoHostRuntimeTarget({ sqlite }, original.control.target!.targetId)
-    );
+    const target = await readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', {
+      targetId: original.control.target!.targetId,
+    });
     if (!target?.physicalEpoch)
       throw new Error('The fixture has no matching idle Delete observer.');
     const physicalEpoch = target.physicalEpoch;
@@ -691,7 +691,7 @@ export function createStockDetachedWriterHost(coreDb: CoreDb) {
       const proof = stockExactStopProof(request.input, physicalEpoch);
       const incarnationId = request.input.incarnationId;
       if (typeof incarnationId !== 'string') return proof;
-      const writer = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+      const writer = readTestEvidence(coreDb, (sqlite) => {
         const sandboxBindingRef = sqlite
           .prepare(
             'SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'

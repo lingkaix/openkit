@@ -23,8 +23,7 @@ import { assertArtifactReviewPublication } from '../artifact-reviews.js';
 import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import { searchPdfSourceSnapshot } from '../context/pdf-source-representation.js';
-import { createWorkerContextPackageAuthorityReader } from '../context/worker-context-authorities.js';
-import { readWorkerContextPackageTrace } from '../context/worker-context-package.js';
+import { readCurrentWorkerContextTrace } from '../context/worker-context-authorities.js';
 import {
   readWorkerSourceSnapshot,
   resolveCurrentWorkerSource,
@@ -481,7 +480,7 @@ async function searchSource(
       query: { mode: parsed.data.mode, query: parsed.data.query, limit: parsed.data.limit },
       ...(input.signal ? { signal: input.signal } : {}),
     });
-    selected.assertCurrent();
+    await selected.assertCurrent();
     return sourceToolResult({ ...projection });
   } catch {
     return sourceToolResult({
@@ -526,7 +525,7 @@ async function viewSource(
       crop: parsed.data.crop,
       signal: input.signal,
     });
-    selected.assertCurrent();
+    await selected.assertCurrent();
     if (view.status === 'unavailable') return sourceToolResult({ ...view });
     const { bytes, ...metadata } = view;
     const result: {
@@ -545,7 +544,7 @@ async function viewSource(
     if (Buffer.byteLength(JSON.stringify(result), 'utf8') > 512 * 1024)
       return sourceToolResult({ status: 'unavailable', reason: 'resource_limited' });
     input.signal?.throwIfAborted();
-    selected.assertCurrent();
+    await selected.assertCurrent();
     return result;
   } catch {
     return sourceToolResult({
@@ -574,7 +573,7 @@ async function readSource(
       cursor: parsed.data.cursor,
       signal: input.signal,
     });
-    selected.assertCurrent();
+    await selected.assertCurrent();
   } catch {
     projection = {
       status: 'unavailable',
@@ -849,17 +848,20 @@ async function submitArtifact(
       ...(input.signal ? { signal: input.signal } : {}),
     });
     const readContextTrace = () =>
-      readWorkerContextPackageTrace({
-        authorities: createWorkerContextPackageAuthorityReader({ coreDb, store, workspaceDb }),
+      readCurrentWorkerContextTrace({
+        coreDb,
+        store,
+        workspaceDb,
         workspaceId: scope.workspaceId,
         threadId: scope.threadId,
         turnId: scope.turnId,
         workspaceRoot: resolveDataRootPath(workspaceDb.dataRoot, 'workspaces', scope.workspaceId),
       });
-    let contextPackageTrace: ReturnType<typeof readContextTrace> | undefined;
+    let contextPackageTrace: Awaited<ReturnType<typeof readContextTrace>> | undefined;
     if (metadata.materialProposal) {
       input.signal?.throwIfAborted();
-      contextPackageTrace = readContextTrace();
+      contextPackageTrace = await readContextTrace();
+      input.signal?.throwIfAborted();
     }
     const prepared = prepareWorkerArtifact({
       store,

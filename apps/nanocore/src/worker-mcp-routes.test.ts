@@ -8974,7 +8974,7 @@ async function createMcpCommitFixture(
     ) {
       await openTestNativeWorkspace(db);
       // Closing the gate after the open keeps the test's own setup outside the closure.
-      beforeRequest?.();
+      await Promise.resolve(beforeRequest?.());
       const response = await app.request(
         `/api/worker-capabilities/mcp/${kind === 'echo' ? 'echo' : 'openkit-work'}`,
         {
@@ -9951,8 +9951,8 @@ describe('MCP Workspace mutation gate outcome', () => {
   it.each([
     {
       closure: 'live capture',
-      close: (dataRoot: string, workspaceId: string) =>
-        getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, workspaceId, () => []),
+      close: async (dataRoot: string, workspaceId: string) =>
+        await getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, workspaceId, () => []),
       expected: { code: 'worker_observation_storage_unavailable', status: 503 },
     },
     {

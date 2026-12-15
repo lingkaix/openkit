@@ -120,7 +120,7 @@ async function submitJournalLease(
     inputRef: schedulerFixtureInput(lineage.workspaceId, lineage.turnId, input.text),
     workspaceId: lineage.workspaceId,
   });
-  submitTestNanoHostWorkerLease(
+  await submitTestNanoHostWorkerLease(
     coreDb,
     entry,
     input.binding,

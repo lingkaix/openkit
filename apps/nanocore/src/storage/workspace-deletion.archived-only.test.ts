@@ -81,7 +81,7 @@ it.each(['begin', 'complete'] as const)(
         productOwner: core.owner,
         contentMount: core.contentMount,
       });
-      const freeze = client.tryFreezeWorkspace(dataRoot, workspaceId, () => []);
+      const freeze = await client.tryFreezeWorkspace(dataRoot, workspaceId, () => []);
       if (freeze.status !== 'frozen') throw new Error('Expected a Workspace freeze.');
       try {
         await expect(client.workspaceDeletion(database, input, freeze)).rejects.toMatchObject({

@@ -39,10 +39,13 @@ import {
 import { projectWorkspaceCatalogExport } from '../catalog/catalog-portability.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
-import { createWorkerContextPackageAuthorityReader } from '../context/worker-context-authorities.js';
+import {
+  createWorkerContextPackageAuthorityStepReader,
+  withWorkerContextHandoffs,
+} from '../context/worker-context-authorities.js';
 import {
   parseWorkerContextPackageTrace,
-  verifyPortableWorkerContextPackageTrace,
+  verifyPortableWorkerContextPackageTraceSteps,
 } from '../context/worker-context-package.js';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import { listExportableGenerativePresentations } from '../generative-ui/commands.js';
@@ -533,7 +536,8 @@ export async function recordVerifiedWorkspaceExportUsage(
 }
 
 /** Publishes and verifies export bytes inside the existing synchronous capacity section. */
-function createVerifiedWorkspaceExportFiles({
+async function createVerifiedWorkspaceExportFiles({
+  fileAdmission,
   authorityUserId,
   coreDb,
   dataRoot,
@@ -544,6 +548,7 @@ function createVerifiedWorkspaceExportFiles({
   workspaceId,
 }: {
   readonly authorityUserId: string;
+  readonly fileAdmission: FileStorageAdmission;
   readonly coreDb: CoreDb | undefined;
   readonly dataRoot: string;
   /** Exact durable deletion request that grants only its recovery export authority. */
@@ -619,8 +624,7 @@ function createVerifiedWorkspaceExportFiles({
   const workspacesRoot = join(exportsRoot, 'workspaces');
   const workspaceExportsRoot = join(workspacesRoot, workspaceId);
   assertCanonicalDirectory(exportsRoot);
-  resolvePortableDirectory(exportsRoot, ['workspaces'], true);
-  resolvePortableDirectory(workspacesRoot, [workspaceId], true);
+
   const exportRoot = join(workspaceExportsRoot, exportId);
   const turnObservations = new Map<string, string>();
   const turnObservationTruncations = new Map<string, ObservationTruncation>();
@@ -780,119 +784,132 @@ function createVerifiedWorkspaceExportFiles({
     }
     const workerContextDb = repositoryWorkspaceDb(workspaceId);
     try {
-      const authorities = createWorkerContextPackageAuthorityReader({
-        coreDb,
-        store,
-        workspaceDb: workerContextDb,
-      });
-      for (const [, trace] of workerContextTraces) {
-        verifyPortableWorkerContextPackageTrace({
-          authorities: {
-            ...authorities,
-            // Historical validation must consume the same canonical records that export serializes.
-            readTurn: (requestedWorkspaceId, threadId, turnId) => {
-              const turn = canonicalTurns.get(turnId);
-              return requestedWorkspaceId === workspaceId && turn?.threadId === threadId
-                ? turn
-                : null;
-            },
-            readThreadItems: (requestedWorkspaceId, threadId) =>
-              requestedWorkspaceId === workspaceId
-                ? turns.filter((turn) => turn.threadId === threadId).flatMap((turn) => turn.items)
-                : [],
-          },
-          trace,
-          workspaceRoot,
+      await withWorkerContextHandoffs(coreDb.dataRoot, function* (readNativeBackendHandoff) {
+        const authorities = createWorkerContextPackageAuthorityStepReader({
+          coreDb,
+          store,
+          workspaceDb: workerContextDb,
+          readNativeBackendHandoff,
         });
-      }
+        for (const [, trace] of workerContextTraces) {
+          yield* verifyPortableWorkerContextPackageTraceSteps({
+            authorities: {
+              ...authorities,
+              // Historical validation must consume the same canonical records that export serializes.
+              *readTurn(requestedWorkspaceId, threadId, turnId) {
+                yield;
+                const turn = canonicalTurns.get(turnId);
+                return requestedWorkspaceId === workspaceId && turn?.threadId === threadId
+                  ? turn
+                  : null;
+              },
+              *readThreadItems(requestedWorkspaceId, threadId) {
+                yield;
+                return requestedWorkspaceId === workspaceId
+                  ? turns.filter((turn) => turn.threadId === threadId).flatMap((turn) => turn.items)
+                  : [];
+              },
+            },
+            trace,
+            workspaceRoot,
+          });
+        }
+      });
     } finally {
       workerContextDb.sqlite.close();
     }
   }
+  if (deletionRecoveryContext)
+    assertWorkspaceDeletionRecoveryExportAuthority(deletionRecoveryContext);
   const lightApps = listExportableLightAppFamilies(dataRoot, workspaceId);
-  const exported = writeWorkspaceExportTree({
-    sourceWorkspaceRoot: join(dataRoot, 'workspaces', workspaceId),
-    ...('knowledgeSelection' in workspaceRowFamilies
-      ? { sourceNotebookSelection: workspaceRowFamilies.knowledgeSelection }
-      : {}),
-    ...(deletionRecoveryContext ? { deletionRecoveryContext } : {}),
-    exportRoot,
-    exportId,
-    sourceDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
-    createdAt: new Date().toISOString(),
-    workspace,
-    threads,
-    turns,
-    knowledge: store.listKnowledge(workspaceId),
-    knowledgeSources: store.listKnowledgeSources(workspaceId),
-    itemRevisions: canonicalItemRevisions,
-    artifacts: store.listArtifacts(workspaceId),
-    artifactReviews: workspaceRowFamilies.artifactReviews,
-    evaluationCandidateSets: workspaceRowFamilies.evaluationCandidateSets,
-    threadMaterialBindings: workspaceRowFamilies.workspaceMaterialRows.bindings,
-    workspaceMaterialRevisions: workspaceRowFamilies.workspaceMaterialRows.revisions,
-    workspaceMaterials: workspaceRowFamilies.workspaceMaterialRows.materials,
-    turnEvents: turns.map((turn) => [turn.id, readWorkspaceTurnEvents(scope, turn)]),
-    portableFileState,
-    recurringHistory,
-    ...(dataSourceCatalog ? { dataSourceCatalog } : {}),
-    agentResourceCatalog: projectWorkspaceCatalogExport(dataRoot, workspaceId),
-    auditEvents: [...workspaceRowFamilies.auditEvents, ...lightApps.auditEvents],
-    agentEnvironmentPackageSnapshots: workspaceRowFamilies.agentEnvironmentPackageSnapshots,
-    capabilityCalls: workspaceRowFamilies.capabilityCalls,
-    evidenceBundles: workspaceRowFamilies.evidenceBundles,
-    vaultInjectionPlans: workspaceVaultInjectionPlans,
-    vaultInjectionReceipts: coreDb
-      ? listExportableVaultInjectionReceipts(
-          coreDb,
-          workspaceVaultInjectionPlans.map((plan) => plan.planId)
-        )
-      : [],
-    mcpToolSchemaSnapshots: workspaceRowFamilies.mcpToolSchemaSnapshots,
-    permissionDecisions: workspaceRowFamilies.permissionDecisions,
-    resolvedAgentSetups: workspaceRowFamilies.resolvedAgentSetups,
-    runtimeEvidence: workspaceRowFamilies.runtimeEvidence,
-    runtimeProvenanceIndexes,
-    restrictedEvidenceFiles,
-    turnObservations,
-    turnObservationTruncations,
-    turnCaptureCoverage,
-    stagedWorkspaceReviews: workspaceRowFamilies.workspaceSyncRecords.stagedReviews,
-    usageRecords: workspaceRowFamilies.usageRecords,
-    vaultUseRecords: workspaceRowFamilies.vaultUseRecords,
-    goalState: workspaceRowFamilies.goalState,
-    workerCheckpoints: workspaceRowFamilies.workerCheckpoints,
-    workspaceApplyPlans: workspaceRowFamilies.workspaceApplyPlans,
-    workspaceApplyResults: workspaceRowFamilies.workspaceApplyResults,
-    workspaceReconciliationRecords: workspaceRowFamilies.workspaceReconciliationRecords,
-    workspaceQuarantineRecords: workspaceRowFamilies.workspaceQuarantineRecords,
-    backendWorkspaceHandles: workspaceRowFamilies.workspaceSyncRecords.backendWorkspaceHandles,
-    workerOutputManifests: workspaceRowFamilies.workspaceSyncRecords.workerOutputManifests,
-    workspaceChangeSets: workspaceRowFamilies.workspaceSyncRecords.changeSets,
-    workspaceInputSnapshots: workspaceRowFamilies.workspaceSyncRecords.inputSnapshots,
-    workspaceMaterializationRecords:
-      workspaceRowFamilies.workspaceSyncRecords.materializationRecords,
-    vaultGrants: workspaceVaultGrants,
-    vaultReferences: coreDb
-      ? listWorkspaceVaultReferences(coreDb, workspaceId).map((reference) => ({
-          sourceReferenceId: reference.referenceId,
-          displayName: reference.displayName,
-          secretKind: reference.secretKind,
-          backendKind: reference.backendKind,
-          createdAt: reference.createdAt,
-          updatedAt: reference.updatedAt,
-        }))
-      : [],
-    ...(() => {
-      const generativePresentations = workspaceRowFamilies.generativePresentations;
-      assertExportableGenerativePresentations(store, workspaceId, generativePresentations);
-      return {
-        lightApps: lightApps.apps,
-        lightAppDefinitions: lightApps.definitions,
-        lightAppRecords: lightApps.records,
-        generativePresentations,
-      };
-    })(),
+  const exported = withCanonicalFileWriteAdmission(fileAdmission, () => {
+    assertCanonicalDirectory(exportsRoot);
+    resolvePortableDirectory(exportsRoot, ['workspaces'], true);
+    resolvePortableDirectory(workspacesRoot, [workspaceId], true);
+    return writeWorkspaceExportTree({
+      sourceWorkspaceRoot: join(dataRoot, 'workspaces', workspaceId),
+      ...('knowledgeSelection' in workspaceRowFamilies
+        ? { sourceNotebookSelection: workspaceRowFamilies.knowledgeSelection }
+        : {}),
+      ...(deletionRecoveryContext ? { deletionRecoveryContext } : {}),
+      exportRoot,
+      exportId,
+      sourceDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+      createdAt: new Date().toISOString(),
+      workspace,
+      threads,
+      turns,
+      knowledge: store.listKnowledge(workspaceId),
+      knowledgeSources: store.listKnowledgeSources(workspaceId),
+      itemRevisions: canonicalItemRevisions,
+      artifacts: store.listArtifacts(workspaceId),
+      artifactReviews: workspaceRowFamilies.artifactReviews,
+      evaluationCandidateSets: workspaceRowFamilies.evaluationCandidateSets,
+      threadMaterialBindings: workspaceRowFamilies.workspaceMaterialRows.bindings,
+      workspaceMaterialRevisions: workspaceRowFamilies.workspaceMaterialRows.revisions,
+      workspaceMaterials: workspaceRowFamilies.workspaceMaterialRows.materials,
+      turnEvents: turns.map((turn) => [turn.id, readWorkspaceTurnEvents(scope, turn)]),
+      portableFileState,
+      recurringHistory,
+      ...(dataSourceCatalog ? { dataSourceCatalog } : {}),
+      agentResourceCatalog: projectWorkspaceCatalogExport(dataRoot, workspaceId),
+      auditEvents: [...workspaceRowFamilies.auditEvents, ...lightApps.auditEvents],
+      agentEnvironmentPackageSnapshots: workspaceRowFamilies.agentEnvironmentPackageSnapshots,
+      capabilityCalls: workspaceRowFamilies.capabilityCalls,
+      evidenceBundles: workspaceRowFamilies.evidenceBundles,
+      vaultInjectionPlans: workspaceVaultInjectionPlans,
+      vaultInjectionReceipts: coreDb
+        ? listExportableVaultInjectionReceipts(
+            coreDb,
+            workspaceVaultInjectionPlans.map((plan) => plan.planId)
+          )
+        : [],
+      mcpToolSchemaSnapshots: workspaceRowFamilies.mcpToolSchemaSnapshots,
+      permissionDecisions: workspaceRowFamilies.permissionDecisions,
+      resolvedAgentSetups: workspaceRowFamilies.resolvedAgentSetups,
+      runtimeEvidence: workspaceRowFamilies.runtimeEvidence,
+      runtimeProvenanceIndexes,
+      restrictedEvidenceFiles,
+      turnObservations,
+      turnObservationTruncations,
+      turnCaptureCoverage,
+      stagedWorkspaceReviews: workspaceRowFamilies.workspaceSyncRecords.stagedReviews,
+      usageRecords: workspaceRowFamilies.usageRecords,
+      vaultUseRecords: workspaceRowFamilies.vaultUseRecords,
+      goalState: workspaceRowFamilies.goalState,
+      workerCheckpoints: workspaceRowFamilies.workerCheckpoints,
+      workspaceApplyPlans: workspaceRowFamilies.workspaceApplyPlans,
+      workspaceApplyResults: workspaceRowFamilies.workspaceApplyResults,
+      workspaceReconciliationRecords: workspaceRowFamilies.workspaceReconciliationRecords,
+      workspaceQuarantineRecords: workspaceRowFamilies.workspaceQuarantineRecords,
+      backendWorkspaceHandles: workspaceRowFamilies.workspaceSyncRecords.backendWorkspaceHandles,
+      workerOutputManifests: workspaceRowFamilies.workspaceSyncRecords.workerOutputManifests,
+      workspaceChangeSets: workspaceRowFamilies.workspaceSyncRecords.changeSets,
+      workspaceInputSnapshots: workspaceRowFamilies.workspaceSyncRecords.inputSnapshots,
+      workspaceMaterializationRecords:
+        workspaceRowFamilies.workspaceSyncRecords.materializationRecords,
+      vaultGrants: workspaceVaultGrants,
+      vaultReferences: coreDb
+        ? listWorkspaceVaultReferences(coreDb, workspaceId).map((reference) => ({
+            sourceReferenceId: reference.referenceId,
+            displayName: reference.displayName,
+            secretKind: reference.secretKind,
+            backendKind: reference.backendKind,
+            createdAt: reference.createdAt,
+            updatedAt: reference.updatedAt,
+          }))
+        : [],
+      ...(() => {
+        const generativePresentations = workspaceRowFamilies.generativePresentations;
+        assertExportableGenerativePresentations(store, workspaceId, generativePresentations);
+        return {
+          lightApps: lightApps.apps,
+          lightAppDefinitions: lightApps.definitions,
+          lightAppRecords: lightApps.records,
+          generativePresentations,
+        };
+      })(),
+    });
   });
   const fileCount = exported.checkedFiles.length;
   const totalBytes = exported.manifest.contentInventory.reduce(
@@ -921,9 +938,7 @@ export async function createVerifiedWorkspaceExport(
     readonly authorityActor?: ActorRef;
   }
 ) {
-  const exported = withCanonicalFileWriteAdmission(input.fileAdmission, () =>
-    createVerifiedWorkspaceExportFiles(input)
-  );
+  const exported = await createVerifiedWorkspaceExportFiles(input);
   if (input.coreDb) {
     const workspaceDb = input.repositoryWorkspaceDb(input.workspaceId);
     try {

@@ -536,7 +536,7 @@ export async function interruptProductTurn(input: {
       currentTurn.error?.code === 'provider_call_aborted'
     ) {
       if (error instanceof TurnStartValidationError && error.code === 'turn_not_interruptible') {
-        const receipts = store.listCommandRequests();
+        const receipts = store.listCommandRequests(workspaceId);
         const hasSubmitReceipt = receipts.some(
           (receipt) =>
             receipt.command === 'conversation.submit' &&
@@ -582,7 +582,7 @@ export async function interruptProductTurn(input: {
 }
 
 /** Reads the owner-scoped product Turn and nullable verified Context Package evidence; unavailable evidence never repairs history. */
-export function readTurn(
+export async function readTurn(
   store: FsStore,
   coreDb: CoreDb | undefined,
   repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb,
@@ -596,7 +596,7 @@ export function readTurn(
     let workspaceDb: WorkspaceDb | null = null;
     try {
       workspaceDb = repositoryWorkspaceDb(workspaceId);
-      contextPackageDigest = readStrictWorkerContextPackageDigest({
+      contextPackageDigest = await readStrictWorkerContextPackageDigest({
         coreDb,
         store,
         threadId,

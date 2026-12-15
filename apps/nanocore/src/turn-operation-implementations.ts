@@ -75,7 +75,7 @@ export function createTurnOperationImplementations(
     },
     'turn.read': async (input, context) => {
       try {
-        const detail = readTurn(
+        const detail = await readTurn(
           dependencies.store!,
           dependencies.coreDb,
           dependencies.repositoryWorkspaceDb!,
@@ -83,7 +83,7 @@ export function createTurnOperationImplementations(
         );
         const preparation =
           context.kind === 'public'
-            ? dependencies.workerEnvironmentServices?.observe?.(
+            ? await dependencies.workerEnvironmentServices?.observe?.(
                 publicOperationActor(context),
                 input,
                 detail

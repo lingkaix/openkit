@@ -33,7 +33,7 @@ it('refuses Task closeout provenance after the Workspace deletion freeze without
       initialize: 'workspace',
       productOwner: { kind: 'workspace', workspaceId: WORKSPACE_ID },
     });
-    const frozen = client.tryFreezeWorkspace(dataRoot, WORKSPACE_ID, () => []);
+    const frozen = await client.tryFreezeWorkspace(dataRoot, WORKSPACE_ID, () => []);
     expect(frozen.status).toBe('frozen');
     if (frozen.status !== 'frozen') throw new Error('Expected the Workspace deletion freeze.');
     releaseFreeze = frozen.release;

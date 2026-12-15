@@ -258,7 +258,7 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
       cause: 'effect_failed',
       residue: 'none',
     });
-    expect(f.receipt()).toMatchObject({
+    expect(await f.receipt()).toMatchObject({
       requestId: objectId,
       outcome: { kind: 'failure', failureCode: 'effect_failed' },
     });

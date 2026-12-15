@@ -4,7 +4,6 @@ import { expect } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
-import { readWorkerImageSettlement } from '../runtime/worker-image-settlements.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
   inventory,
@@ -16,7 +15,7 @@ import {
   observeHostLeaseRenewals,
   transport,
 } from '../storage/core-write-witness-transport.fixture.js';
-import { readAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { readAdmittedNanoHostNamed } from './admitted-nanohost.js';
 import { ensureLocalUser } from './local-user.js';
 import { testNanoHostReadiness } from './nanohost-readiness.js';
 import { createTestServerThread, createTestServerWorkStore } from './server-work-store.js';
@@ -78,7 +77,7 @@ export async function openImageSession(
       )
     );
   const receipt = () =>
-    readAdmittedTestNanoHost(f.core, (sqlite) => readWorkerImageSettlement({ sqlite }, objectId));
+    readAdmittedNanoHostNamed(f.core, 'nanohost.image-settlement', { requestId: objectId });
   return { ...f, dispatch, peer, exchange, sync, receipt };
 }
 type Fx = Awaited<ReturnType<typeof openImageSession>>;
@@ -152,21 +151,21 @@ export async function openRejectedSyncSession() {
   const renewals = observeHostLeaseRenewals(ttl);
   const f = await openImageSession(undefined, ttl);
   expect(renewals()).toBeGreaterThan(0);
-  const snapshot = () => [
+  const snapshot = async () => [
     f.core.sqlite.prepare('SELECT * FROM host_desired_revisions').all(),
     f.core.sqlite.prepare('SELECT * FROM host_desired_objects').all(),
     f.core.sqlite.prepare('SELECT * FROM host_native_handoff_outbox').all(),
     f.core.sqlite.prepare('SELECT * FROM control_execution_steps').all(),
-    f.receipt(),
+    await f.receipt(),
     renewals(),
   ];
   async function rejectSync(seq: number, revision: number, ...objects: unknown[]) {
-    const before = snapshot();
+    const before = await snapshot();
     await expect(f.sync(seq, revision, ...objects)).rejects.toMatchObject({
       status: 409,
       code: 'nanohost_object_protocol_fault',
     });
-    expect(snapshot()).toEqual(before);
+    expect(await snapshot()).toEqual(before);
   }
   return { ...f, rejectSync, renewals };
 }

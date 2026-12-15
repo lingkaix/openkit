@@ -27,7 +27,10 @@ import {
   createTestAgentSetup,
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
-import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
+import {
+  prepareTestNanoHostHarnessOperation,
+  recordTestExecutionAttempt,
+} from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import {
   dispatchNanoHostHarnessOperation,
@@ -69,11 +72,7 @@ import {
   type HarnessLoginContext,
   requireHarnessLoginBinding,
 } from './harness-login-authority.js';
-import {
-  fenceNanoHostSandboxRuntime,
-  openNanoHostHarnessHandle,
-  prepareNanoHostHarnessOperation,
-} from './nanohost-harness.js';
+import { fenceNanoHostSandboxRuntime, openNanoHostHarnessHandle } from './nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
 import type { NanoHostHarnessLoginPhysical } from './nanohost-session-dispatch.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
@@ -304,7 +303,7 @@ async function fixture(
   if (!planner || !('planSession' in planner) || typeof planner.planSession !== 'function')
     throw new Error('Auth fixture lacks its NanoHost session planner.');
   await recordWorkerBackendSessionMaterializing(coreDb, {
-    identity: planner.planSession(environmentPackage),
+    identity: await planner.planSession(environmentPackage),
     backendVersion: null,
     backendLineage: workerBackendLineageFromRuntimeImage(environmentPackage.runtime.image),
     lineage: environmentPackage.scope,
@@ -390,7 +389,7 @@ async function fixture(
     contextPackageId: 'auth-fixture-context',
     deadline: attempt.deadline!,
   };
-  const prepared = prepareNanoHostHarnessOperation(coreDb, {
+  const prepared = await prepareTestNanoHostHarnessOperation(coreDb, {
     body,
     harnessInstanceId,
     operation: 'turn.start',

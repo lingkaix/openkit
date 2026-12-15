@@ -276,7 +276,7 @@ async function fixture(lostAck = false) {
     interception.gate = new SharedArrayBuffer(12);
     interception.path = scope.path;
   }
-  const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(
+  const freeze = await getControlStoreWorkerClient().tryFreezeWorkspace(
     coreDb.dataRoot,
     workspaceId,
     () => []

@@ -18,7 +18,7 @@ export async function viewWorkerSourceSnapshot(input: {
   readonly workspaceRoot: string;
   readonly source: WorkerContextPackageSourceFile;
   readonly currentSource?: WorkerContextPackageSourceFileInput | undefined;
-  readonly assertCurrent: () => void;
+  readonly assertCurrent: () => void | Promise<void>;
   readonly admission: FileStorageAdmission;
   readonly page?: number | undefined;
   readonly crop?: VisionCrop | undefined;
@@ -26,7 +26,7 @@ export async function viewWorkerSourceSnapshot(input: {
 }): Promise<VisionViewResult> {
   try {
     input.signal?.throwIfAborted();
-    input.assertCurrent();
+    await input.assertCurrent();
     const temporaryRoot = join(dirname(input.workspaceRoot), '.staging');
     const directory = input.admission.reserve({
       stagingBytes: 65_536n,
@@ -60,7 +60,7 @@ export async function viewWorkerSourceSnapshot(input: {
       },
     });
     input.signal?.throwIfAborted();
-    input.assertCurrent();
+    await input.assertCurrent();
     return result;
   } catch {
     return { status: 'unavailable', reason: input.signal?.aborted ? 'cancelled' : 'unavailable' };

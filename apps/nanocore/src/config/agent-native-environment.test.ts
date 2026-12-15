@@ -10,8 +10,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
 import { registerOperationJsonRoutes } from '../operation-json-routes.js';
 import {
+  harnessSlotRequest,
   openNanoHostHarnessHandle,
   prepareNanoHostHarnessOperation,
+  readNanoHostHarnessSlot,
 } from '../runtime/nanohost-harness-records.js';
 import {
   admitWorkerImageEnvironment,
@@ -94,7 +96,7 @@ async function fixture() {
   const native = openNanoHostTestOwner();
   const service = createAgentNativeEnvironmentService({
     coreDb: db,
-    readNanoHost: native.storage.owner.read,
+    readNanoHost: native.storage.owner.readSnapshot,
     store,
     manager,
     filesForActor: () => files,
@@ -136,7 +138,7 @@ async function fixture() {
 describe('Agent public native environment administration', () => {
   it('refuses unadmitted defaults and actors without current administrator authority', async () => {
     const f = await fixture();
-    expect(() => f.service.view(actor, f.fileId)).toThrow(
+    await expect(f.service.view(actor, f.fileId)).rejects.toThrow(
       expect.objectContaining({
         code: 'worker_environment_preparation_required',
         status: 409,
@@ -145,10 +147,10 @@ describe('Agent public native environment administration', () => {
       })
     );
     await f.admit();
-    expect(() =>
+    await expect(
       f.service.view({ kind: 'session', userId: testEntityId('usr', 'foreign') }, f.fileId)
-    ).toThrow();
-    expect(f.service.view(actor, f.fileId)).toMatchObject({
+    ).rejects.toThrow();
+    expect(await f.service.view(actor, f.fileId)).toMatchObject({
       defaults: values,
       desired: { values: { DEFAULT: 'image', EMPTY: '' } },
       managedNames: ['HOME'],
@@ -225,7 +227,7 @@ describe('Agent public native environment administration', () => {
       timestamp: now,
     } as const;
     sandboxFixture(f.native.sqlite.name)('register', { runtimes: [runtime] });
-    const environment = f.service.view(actor, f.fileId).desired;
+    const environment = (await f.service.view(actor, f.fileId)).desired;
     expect(() =>
       f.native.setup((sqlite) =>
         openNanoHostHarnessHandle(
@@ -285,7 +287,7 @@ describe('Agent public native environment administration', () => {
         },
       });
     }
-    expect(f.service.view(actor, f.fileId).applied).toEqual([
+    expect((await f.service.view(actor, f.fileId)).applied).toEqual([
       {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         threadId: thread.id,
@@ -305,22 +307,23 @@ describe('Agent public native environment administration', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     };
     for (const nativeEnvironment of [undefined, { DEFAULT: 'wrong', EMPTY: '' }])
-      expect(() =>
-        prepareNanoHostHarnessOperation(
-          f.db,
-          {
-            harnessInstanceId: 'harness-native',
-            operation: 'session.open',
-            body: { ...body, ...(nativeEnvironment ? { nativeEnvironment } : {}) },
-            timestamp: now,
-          },
-          { sqlite: f.native.sqlite }
-        )
-      ).toThrow('exact binding');
+      expect(() => {
+        const input = {
+          harnessInstanceId: 'harness-native',
+          operation: 'session.open' as const,
+          body: { ...body, ...(nativeEnvironment ? { nativeEnvironment } : {}) },
+          timestamp: now,
+        };
+        const request = harnessSlotRequest(input);
+        return prepareNanoHostHarnessOperation(
+          { ...input, body: request.body },
+          readNanoHostHarnessSlot(f.db, { sqlite: f.native.sqlite }, request)
+        );
+      }).toThrow('exact binding');
     f.native.setup((sqlite) =>
       sqlite.prepare('UPDATE harness_handles SET native_environment_applied = 1').run()
     );
-    expect(f.service.view(actor, f.fileId).applied).toEqual([
+    expect((await f.service.view(actor, f.fileId)).applied).toEqual([
       {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         threadId: thread.id,
@@ -332,7 +335,7 @@ describe('Agent public native environment administration', () => {
     f.native.setup((sqlite) =>
       sqlite.prepare("UPDATE sandbox_runtime_records SET lifecycle_state = 'stopped'").run()
     );
-    expect(f.service.view(actor, f.fileId).applied[0]).toMatchObject({
+    expect((await f.service.view(actor, f.fileId)).applied[0]).toMatchObject({
       state: 'unknown',
       environment: null,
       matchesDesired: false,
@@ -343,7 +346,7 @@ describe('Agent public native environment administration', () => {
     f.native.setup((sqlite) =>
       sqlite.prepare('UPDATE nanohost_runtime_targets SET ready = 0').run()
     );
-    expect(f.service.view(actor, f.fileId).applied[0]).toMatchObject({
+    expect((await f.service.view(actor, f.fileId)).applied[0]).toMatchObject({
       state: 'unknown',
       environment: null,
       matchesDesired: false,
@@ -353,7 +356,7 @@ describe('Agent public native environment administration', () => {
         .prepare('UPDATE nanohost_runtime_targets SET ready = 1, physical_epoch = ?')
         .run('b'.repeat(64))
     );
-    expect(f.service.view(actor, f.fileId).applied[0]).toMatchObject({
+    expect((await f.service.view(actor, f.fileId)).applied[0]).toMatchObject({
       state: 'unknown',
       environment: null,
       matchesDesired: false,
@@ -366,7 +369,7 @@ describe('Agent public native environment administration', () => {
     f.native.setup((sqlite) =>
       sqlite.prepare("UPDATE harness_handles SET cleanup_state = 'unknown'").run()
     );
-    expect(f.service.view(actor, f.fileId).applied).toEqual([
+    expect((await f.service.view(actor, f.fileId)).applied).toEqual([
       {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         threadId: thread.id,
@@ -383,7 +386,9 @@ describe('Agent public native environment administration', () => {
         .run(thread.id)
     );
     const retained = f.native.sqlite.serialize();
-    expect(() => f.service.view(actor, f.fileId)).toThrow('Unsupported retained record format.');
+    await expect(f.service.view(actor, f.fileId)).rejects.toThrow(
+      'Unsupported retained record format.'
+    );
     expect(f.native.sqlite.serialize().equals(retained)).toBe(true);
   });
 

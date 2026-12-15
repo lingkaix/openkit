@@ -434,7 +434,7 @@ async function recordWorkerRetryLease(
       }
     };
     if (storage) {
-      submitTestNanoHostWorkerLease(
+      await submitTestNanoHostWorkerLease(
         coreDb,
         entry,
         bindingRef,

@@ -485,7 +485,7 @@ it('preserves every Core row on frozen, stale-revision and audit-failed definiti
   await prohibitMainWrites(f.workspaceDb);
   f.setTime(sealedAt);
   const before = allRows(f);
-  const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(
+  const freeze = await getControlStoreWorkerClient().tryFreezeWorkspace(
     f.db.dataRoot,
     definition.workspaceId,
     () => []

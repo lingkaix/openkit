@@ -156,6 +156,8 @@ export interface DesiredObjectDecisionState {
   readonly historicalObjectIds: readonly string[];
   readonly pendingOutbox: readonly ParsedStoredOutboxRow[];
   readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
+  /** Dockerfile digests that active desired rows of other targets reference (whole-database blob references). */
+  readonly blobDigestsReferencedElsewhere: readonly string[];
 }
 
 /** Per-object fact-table evidence loaded before `apply-sync` decide (zero pre-adjudicated decisions). */
@@ -167,7 +169,6 @@ interface DesiredSyncReportFact {
   readonly sanitizedStorageResult: Readonly<Record<string, unknown>> | null;
   readonly sandboxStopHandoffDigest: string | null;
   readonly sandboxStopHandoffProjection: Readonly<Record<string, unknown>> | null;
-  readonly awaitsAttachedStorageDelete: boolean;
 }
 
 /** Closed 5-variant event union for the single pure decider (B-R1, B-R2). Zero optional or undefined fields. */
@@ -609,15 +610,48 @@ function buildContradictoryFailedStatus(
 function isValidCreateStorageEvidence(value: unknown): boolean {
   const validKinds = new Set(['not_touched', 'prior_available', 'detached_available', 'unusable']);
   if (typeof value === 'string') return validKinds.has(value);
-  if (isPlainObject(value)) {
-    const kind = typeof value.state === 'string' ? value.state : value.kind;
-    return typeof kind === 'string' && validKinds.has(kind);
-  }
-  return false;
+  return isPlainObject(value) && typeof value.kind === 'string' && validKinds.has(value.kind);
 }
 
-function closeOpenObligations(
+/** What ended an object's open work: the one input to obligation discharge (B-R3). */
+type DischargeCause =
+  | 'local-cancel'
+  | 'never_started'
+  | 'fence'
+  | 'exact_stop'
+  | 'succeeded'
+  | 'failed'
+  | 'unknown'
+  | 'contradictory'
+  | 'idle-delete-receipt';
+
+/**
+ * B-R3: The one rule for which open obligation a cause discharges. A receipt-required obligation
+ * closes only by its own receipt (the reported result of a retirement inspection, or the Native
+ * idle-delete receipt), or by a local cancel of an object the Host never saw. Failure,
+ * contradiction, never_started, a fence or an exact stop never stand in for a receipt.
+ */
+function obligationDischargedBy(
+  obligation: DesiredBoundObligation,
+  cause: DischargeCause
+): boolean {
+  if (!obligation.open) return false;
+  if (cause === 'idle-delete-receipt') return obligation.kind === 'idle-delete';
+  if (!obligation.receiptRequired || cause === 'local-cancel') return true;
+  return (
+    obligation.kind === 'retirement-inspection' &&
+    (cause === 'succeeded' || cause === 'failed' || cause === 'unknown')
+  );
+}
+
+/** B-R3: Whether an open obligation still waits for a receipt. */
+function hasOpenReceiptObligation(obligations: readonly DesiredBoundObligation[]): boolean {
+  return obligations.some((item) => item.open && item.receiptRequired);
+}
+
+function dischargeObligations(
   obligations: readonly DesiredBoundObligation[],
+  cause: Exclude<DischargeCause, 'idle-delete-receipt'>,
   outcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }>,
   observer: Readonly<Record<string, unknown>> | null,
   sanitizedStorageResult: Readonly<Record<string, unknown>> | null
@@ -628,7 +662,7 @@ function closeOpenObligations(
   const nextObligations: DesiredBoundObligation[] = [];
   const stepTransitions: DesiredStepTransition[] = [];
   for (const item of obligations) {
-    if (item.open) {
+    if (obligationDischargedBy(item, cause)) {
       nextObligations.push({ ...item, open: false });
       stepTransitions.push({
         obligationId: item.obligationId,
@@ -644,30 +678,320 @@ function closeOpenObligations(
   return { nextObligations, stepTransitions };
 }
 
+type DesiredAbsenceProof = Extract<HostObjectStatus, { readonly phase: 'absent' }>['proof'];
+
+type AbsenceProofVerdict =
+  | {
+      readonly valid: true;
+      readonly cause: 'never_started' | 'fence' | 'exact_stop';
+      readonly outcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }>;
+      readonly allocation: 'closed-cancelled' | 'released';
+    }
+  | { readonly valid: false; readonly reason: string };
+
 /**
- * Single unified B-2 / B-R3 Forget discharge predicate used by BOTH `apply-sync` and `complete-handoff`.
+ * B-R3: The one decider for whether a reported absence proof is valid for this object, this
+ * Epoch and its open obligations. Every report path that can release an object calls it.
  */
-function canDischargeToForget(input: {
-  readonly kind: DesiredObjectKind;
-  readonly want: DesiredObjectWant;
-  readonly lastStatus: HostObjectStatus | null;
-  readonly obligations: readonly DesiredBoundObligation[];
-  readonly hasPendingHandoff: boolean;
-  readonly releaseProofVerified: boolean;
-  readonly awaitsAttachedStorageDelete: boolean;
-}): boolean {
-  if (input.hasPendingHandoff) return false;
-  if (input.awaitsAttachedStorageDelete) return false;
-  if (input.obligations.some((o) => o.open)) return false;
+function judgeAbsenceProof(
+  existing: DesiredObjectRecordState,
+  proof: DesiredAbsenceProof,
+  report: {
+    readonly sessionEpoch: string;
+    readonly appliedRevision: number;
+    readonly fact: DesiredSyncReportFact | null;
+    readonly observedAt: string;
+  }
+): AbsenceProofVerdict {
+  const id = existing.objectId;
+  if (existing.want === 'run') {
+    return { valid: false, reason: `Host reported absent for ${id} while its want is run.` };
+  }
+  const receiptOpen = hasOpenReceiptObligation(existing.obligations);
+  if (proof.kind === 'never_started') {
+    if (existing.contactLevel >= 2) {
+      return { valid: false, reason: `never_started refused after Host already reported ${id}.` };
+    }
+    if (existing.originEpochId === null || existing.originEpochId !== report.sessionEpoch) {
+      return {
+        valid: false,
+        reason: `never_started from Epoch ${report.sessionEpoch} cannot prove ${id} never started in its origin Epoch ${String(existing.originEpochId)}.`,
+      };
+    }
+    const absentSent = existing.meta.absentSentRevision;
+    if (absentSent === null || absentSent < existing.desiredRevision) {
+      return {
+        valid: false,
+        reason: `never_started refused because Absent for ${id} was never sent.`,
+      };
+    }
+    if (report.appliedRevision < absentSent) {
+      return {
+        valid: false,
+        reason: `never_started refused because appliedRevision ${report.appliedRevision} does not cover absentSentRevision ${absentSent}.`,
+      };
+    }
+    if (receiptOpen) {
+      return {
+        valid: false,
+        reason: `never_started cannot satisfy the receipt that ${id} still owes.`,
+      };
+    }
+    return {
+      valid: true,
+      cause: 'never_started',
+      outcome: { state: 'cancelled', reason: 'never_started', settledAt: report.observedAt },
+      allocation: 'closed-cancelled',
+    };
+  }
+  if (proof.kind === 'exact_stop') {
+    if (existing.kind !== 'sandbox' || existing.meta.metaKind !== 'sandbox') {
+      return {
+        valid: false,
+        reason: `exact stop proof cannot discharge ${existing.kind} object ${id}.`,
+      };
+    }
+    return {
+      valid: true,
+      cause: 'exact_stop',
+      outcome: { state: 'succeeded', imageDigest: null, settledAt: report.observedAt },
+      allocation: 'released',
+    };
+  }
+  const verified =
+    proof.kind === 'epoch_replacement'
+      ? report.fact !== null &&
+        report.fact.epochReplacementFenceVerified &&
+        existing.originEpochId !== null &&
+        proof.originPhysicalEpoch === existing.originEpochId &&
+        proof.observingPhysicalEpoch === report.sessionEpoch &&
+        proof.observingPhysicalEpoch !== proof.originPhysicalEpoch
+      : report.fact !== null && report.fact.operatorFenceAttestationVerified;
+  if (!verified) {
+    return { valid: false, reason: `Host ${proof.kind} proof for ${id} is unverified.` };
+  }
+  if (receiptOpen) {
+    return {
+      valid: false,
+      reason: `${proof.kind} cannot satisfy the receipt that ${id} still owes.`,
+    };
+  }
+  return {
+    valid: true,
+    cause: 'fence',
+    outcome: { state: 'unknown', reason: proof.kind, settledAt: report.observedAt },
+    allocation: 'released',
+  };
+}
+
+/**
+ * B-R3: Retained release evidence of a stored row: an absence proof that `judgeAbsenceProof`
+ * accepted when it was recorded, or a retained Sandbox exact stop, or an object the Host never saw.
+ */
+function retainedReleaseEvidence(record: DesiredObjectRecordState): boolean {
+  return (
+    record.contactLevel === 0 ||
+    (record.lastStatus !== null && record.lastStatus.phase === 'absent') ||
+    (record.meta.metaKind === 'sandbox' && record.meta.retainedExactStopProof !== null)
+  );
+}
+
+/**
+ * B-R3: A Sandbox whose registered delete covers attached storage, whose stop proof carries no
+ * writer observation, and that has no idle-delete receipt to cover it, still waits for the
+ * storage delete before Forget.
+ */
+function awaitsAttachedStorageDelete(record: DesiredObjectRecordState): boolean {
+  return (
+    record.kind === 'sandbox' &&
+    record.meta.metaKind === 'sandbox' &&
+    record.meta.deleteObligationRegistered &&
+    record.meta.retainedExactStopProof !== null &&
+    Object.keys(record.meta.retainedExactStopProof.writerObservation).length === 0 &&
+    isPlainObject(record.spec.storage) &&
+    !record.obligations.some((item) => item.kind === 'idle-delete')
+  );
+}
+
+/**
+ * B-R3: The one Forget decider, used by every path that can move an object to Forget
+ * (withdrawal, Host report, handoff completion). A contacted object needs release evidence
+ * (a proof accepted in this report, or retained evidence), no open obligation, no open
+ * allocation, no pending handoff and no awaited storage delete. A non-withdrawn
+ * run-to-completion object that succeeded is the positive case that needs no release proof.
+ */
+function canDischargeToForget(
+  record: DesiredObjectRecordState,
+  hasPendingHandoff: boolean,
+  releaseProvedNow: boolean
+): boolean {
+  if (hasPendingHandoff) return false;
+  if (awaitsAttachedStorageDelete(record)) return false;
+  if (record.obligations.some((o) => o.open)) return false;
+  if (record.allocationState === 'open') return false;
   if (
-    input.want === 'run' &&
-    (input.kind === 'image' || input.kind === 'storage' || input.kind === 'transfer') &&
-    input.lastStatus !== null &&
-    input.lastStatus.phase === 'succeeded'
+    record.want === 'run' &&
+    (record.kind === 'image' || record.kind === 'storage' || record.kind === 'transfer') &&
+    record.lastStatus !== null &&
+    record.lastStatus.phase === 'succeeded'
   ) {
     return true;
   }
-  return input.releaseProofVerified;
+  return record.want !== 'run' && (releaseProvedNow || retainedReleaseEvidence(record));
+}
+
+/**
+ * Class 2 (SUP-W1-B-SIBLING-ISOLATION-1215): a Sandbox stop proof that names another
+ * incarnation, another Sandbox, another Epoch, an invalid writer observation, or a Sandbox without
+ * a valid delete request contradicts Core's durable facts. Returns the reason, or `null`.
+ */
+function exactStopConflict(
+  existing: DesiredObjectRecordState,
+  proof: Extract<DesiredAbsenceProof, { readonly kind: 'exact_stop' }>,
+  sessionEpoch: string
+): string | null {
+  const spec = existing.spec;
+  if (
+    proof.incarnationId !== existing.objectId ||
+    proof.incarnationId !== spec.incarnationId ||
+    proof.sandboxId !== spec.sandboxId ||
+    proof.observingPhysicalEpoch !== sessionEpoch ||
+    proof.originPhysicalEpoch !== spec.originPhysicalEpoch ||
+    (existing.originEpochId !== null && proof.originPhysicalEpoch !== existing.originEpochId) ||
+    proof.originPhysicalEpoch !== sessionEpoch
+  ) {
+    return `Host Sandbox exact_stop proof (${proof.incarnationId}) conflicts with original incarnation or authenticated readiness for ${existing.objectId}.`;
+  }
+  if (Object.keys(proof.writerObservation).length > 0) {
+    const parsedObs = SandboxStoppedWriterObservationSchema.safeParse(proof.writerObservation);
+    if (!parsedObs.success) {
+      return `Host Sandbox ${existing.objectId} exact_stop proof carries an invalid writerObservation.`;
+    }
+    if (
+      isPlainObject(spec.storage) &&
+      parsedObs.data.state === 'detached' &&
+      (parsedObs.data.storageRef !== spec.storage.storageRef ||
+        parsedObs.data.scopeDigest !== spec.storage.scopeDigest ||
+        parsedObs.data.attachmentGeneration !== spec.storage.attachmentGeneration)
+    ) {
+      return `Host Sandbox ${existing.objectId} exact_stop detached writerObservation disagrees with spec.storage.`;
+    }
+  }
+  if (
+    typeof spec.deleteRequestId !== 'string' ||
+    !VALID_HEX_REQUEST_ID.test(spec.deleteRequestId)
+  ) {
+    return `Host Sandbox ${existing.objectId} exact_stop requires a valid 64-hex deleteRequestId.`;
+  }
+  return null;
+}
+
+/**
+ * A success that names another request (a storage inspect result for another storageRef) is not
+ * evidence about this object at all: a per-object non-proof, not a contradiction. Returns the
+ * reason, or `null` when the success is about this object.
+ */
+function successInapplicable(
+  existing: DesiredObjectRecordState,
+  status: Extract<HostObjectStatus, { readonly phase: 'succeeded' }>
+): string | null {
+  if (
+    existing.kind === 'storage' &&
+    existing.spec.operation === 'inspect' &&
+    typeof status.result.storageRef === 'string' &&
+    status.result.storageRef !== existing.spec.storageRef
+  ) {
+    return `Storage inspect ${existing.objectId} result names storageRef ${status.result.storageRef}, not the requested ${String(existing.spec.storageRef)}.`;
+  }
+  return null;
+}
+
+/**
+ * The one check whether a reported success is valid evidence for this object and its request
+ * (image digest, storage inspect result bound to the requested storageRef, transfer staging).
+ * Returns the contradiction, or `null` when the success stands.
+ */
+function successContradiction(
+  existing: DesiredObjectRecordState,
+  status: Extract<HostObjectStatus, { readonly phase: 'succeeded' }>,
+  fact: DesiredSyncReportFact | null
+): { readonly reason: string; readonly failedCheck: string } | null {
+  const id = existing.objectId;
+  if (existing.kind === 'image') {
+    const digest = typeof status.result.digest === 'string' ? status.result.digest : null;
+    if (digest === null || !VALID_SHA256_DIGEST.test(digest)) {
+      return {
+        reason: `Image desired object ${id} reported succeeded without a valid sha256 image digest.`,
+        failedCheck: 'image.digest',
+      };
+    }
+    return null;
+  }
+  if (existing.kind === 'storage') {
+    if (existing.spec.operation !== 'inspect') return null;
+    if (fact !== null && fact.storageInspectRefusedReason !== null) {
+      return { reason: fact.storageInspectRefusedReason, failedCheck: 'storage.inspect' };
+    }
+    if (fact === null || fact.sanitizedStorageResult === null) {
+      return {
+        reason: `Storage inspect ${id} reported succeeded with invalid result payload.`,
+        failedCheck: 'storage.inspect',
+      };
+    }
+    if (fact.sanitizedStorageResult.storageRef !== existing.spec.storageRef) {
+      return {
+        reason: `Storage inspect ${id} result names storageRef ${String(fact.sanitizedStorageResult.storageRef)}, not the requested ${String(existing.spec.storageRef)}.`,
+        failedCheck: 'storage.inspect.storageRef',
+      };
+    }
+    return null;
+  }
+  if (existing.kind === 'transfer' && existing.meta.metaKind === 'transfer') {
+    const result = status.result;
+    const sha = typeof result.sha256 === 'string' ? result.sha256 : null;
+    if (existing.spec.operation === 'export' && result.state === 'exported') {
+      const staged = existing.meta.stagedExport;
+      const validExport =
+        staged !== null &&
+        sha !== null &&
+        VALID_SHA256_DIGEST.test(sha) &&
+        staged.byteLength === result.byteLength &&
+        staged.sha256 === sha &&
+        staged.relativePath !== null &&
+        staged.relativePath === existing.spec.relativePath &&
+        staged.slot !== null &&
+        staged.slot === existing.spec.slot;
+      if (!validExport) {
+        return {
+          reason: `Transfer export ${id} claimed exported without matching staged digest, relativePath and slot.`,
+          failedCheck: 'transfer.stagedExport',
+        };
+      }
+      return null;
+    }
+    if (result.state === 'exported' && (sha === null || !VALID_SHA256_DIGEST.test(sha))) {
+      return {
+        reason: `Transfer ${id} claimed exported without a valid sha256.`,
+        failedCheck: 'transfer.result.sha256',
+      };
+    }
+    if (existing.spec.operation === 'collect' && result.outcome === 'candidate') {
+      const staged = existing.meta.stagedCollect;
+      const validCollect =
+        staged !== null &&
+        sha !== null &&
+        VALID_SHA256_DIGEST.test(sha) &&
+        staged.byteLength === result.byteLength &&
+        staged.sha256 === sha;
+      if (!validCollect) {
+        return {
+          reason: `Transfer collect ${id} claimed candidate without matching staged archive digest.`,
+          failedCheck: 'transfer.stagedCollect',
+        };
+      }
+    }
+  }
+  return null;
 }
 
 function applySandboxWithdrawPatch(
@@ -884,39 +1208,49 @@ function decideWithdrawRecord(
       ? [...existing.obligations, explicitObligation]
       : existing.obligations;
 
-  // S2: Mark-0 withdrawal (never exposed to Host and no pending handoff) settles immediately to `forget` and cancels open duties.
-  if (existing.contactLevel === 0 && existing.handoff.state !== 'pending') {
+  // S2: Mark-0 withdrawal: the Host never saw the object, so a local cancel discharges its
+  // duties and the one Forget decider releases it without a Host proof.
+  const cancelOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> =
+    existing.stepOutcome.state === 'open'
+      ? { state: 'cancelled', reason: 'withdrawn before exposure', settledAt: observedAt }
+      : existing.stepOutcome;
+  const localCancel = dischargeObligations(
+    mergedObligations,
+    'local-cancel',
+    cancelOutcome,
+    null,
+    null
+  );
+  const createRequestIdForCancel =
+    existing.kind === 'sandbox' && typeof existing.spec.createRequestId === 'string'
+      ? existing.spec.createRequestId
+      : null;
+  const cancelCandidate: DesiredObjectRecordState = {
+    ...existing,
+    want: 'absent',
+    meta: patchResult.meta,
+    stepOutcome: cancelOutcome,
+    allocationState:
+      existing.allocationState === 'open' ? 'closed-cancelled' : existing.allocationState,
+    obligations: localCancel.nextObligations,
+    updatedAt: observedAt,
+    settledAt: existing.settledAt !== null ? existing.settledAt : observedAt,
+    forgottenAt: null,
+  };
+  if (
+    existing.contactLevel === 0 &&
+    canDischargeToForget(cancelCandidate, existing.handoff.state === 'pending', false)
+  ) {
     const nextRevision = state.targetRevision.revision + 1;
-    const cancelOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> =
-      existing.stepOutcome.state === 'open'
-        ? { state: 'cancelled', reason: 'withdrawn before exposure', settledAt: observedAt }
-        : existing.stepOutcome;
-    const { nextObligations, stepTransitions } = closeOpenObligations(
-      mergedObligations,
-      cancelOutcome,
-      null,
-      null
-    );
-    const createRequestId =
-      existing.kind === 'sandbox' && typeof existing.spec.createRequestId === 'string'
-        ? existing.spec.createRequestId
-        : null;
+    const stepTransitions = localCancel.stepTransitions;
     const allocationTransitions: DesiredAllocationTransition[] =
-      existing.allocationState === 'open' && createRequestId !== null
-        ? [{ createRequestId, nextState: 'closed-cancelled', observedAt }]
+      existing.allocationState === 'open' && createRequestIdForCancel !== null
+        ? [{ createRequestId: createRequestIdForCancel, nextState: 'closed-cancelled', observedAt }]
         : [];
     const nextRecord: DesiredObjectRecordState = {
-      ...existing,
+      ...cancelCandidate,
       want: 'forget',
       desiredRevision: nextRevision,
-      meta: patchResult.meta,
-      stepOutcome: cancelOutcome,
-      allocationState:
-        existing.allocationState === 'open' ? 'closed-cancelled' : existing.allocationState,
-      obligations: nextObligations,
-      updatedAt: observedAt,
-      settledAt: existing.settledAt !== null ? existing.settledAt : observedAt,
-      forgottenAt: null,
     };
     const stored = toStoredRecord(nextRecord);
     return {
@@ -1012,6 +1346,80 @@ function decideWithdrawRecord(
   };
 }
 
+/**
+ * K5 (A-10): Which immutable settlement field a repeated admission would change, or `null`.
+ * A field the caller omits (parsed as null or false) is not a change; a supplied field must equal
+ * the stored one. On Absent the Sandbox withdrawal fields belong to the withdrawal patch instead.
+ */
+function immutableMetaConflict(
+  existing: StoredSettlementMeta,
+  caller: StoredSettlementMeta,
+  want: DesiredObjectWant
+): string | null {
+  if (existing.metaKind !== caller.metaKind) return 'metadata kind';
+  if (existing.metaKind === 'image-prepared' && caller.metaKind === 'image-prepared') {
+    if (
+      existing.operation !== caller.operation ||
+      existing.authoredArtifactId !== caller.authoredArtifactId ||
+      existing.authoredArtifactVersion !== caller.authoredArtifactVersion ||
+      existing.authoredContentDigest !== caller.authoredContentDigest ||
+      existing.inputDigest !== caller.inputDigest ||
+      existing.requiresNativeImageHandoff !== caller.requiresNativeImageHandoff
+    ) {
+      return 'prepared image identity';
+    }
+    if (
+      caller.originalExecutionRef !== null &&
+      !stableEqual(caller.originalExecutionRef, existing.originalExecutionRef)
+    ) {
+      return 'originalExecutionRef';
+    }
+    return null;
+  }
+  if (existing.metaKind === 'sandbox' && caller.metaKind === 'sandbox') {
+    if (
+      (caller.originalExecutionRef !== null &&
+        !stableEqual(caller.originalExecutionRef, existing.originalExecutionRef)) ||
+      (caller.attemptId !== null && caller.attemptId !== existing.attemptId) ||
+      (caller.createRequestId !== null && caller.createRequestId !== existing.createRequestId)
+    ) {
+      return 'Sandbox allocation identity';
+    }
+    if (
+      want === 'run' &&
+      ((caller.stopMode !== null && caller.stopMode !== existing.stopMode) ||
+        (caller.idleDeleteReceiptRequired && !existing.idleDeleteReceiptRequired) ||
+        (caller.bridgeCloseObligationRegistered && !existing.bridgeCloseObligationRegistered) ||
+        (caller.deleteObligationRegistered && !existing.deleteObligationRegistered))
+    ) {
+      return 'Sandbox withdrawal fields on Run';
+    }
+    return null;
+  }
+  if (existing.metaKind === 'storage' && caller.metaKind === 'storage') {
+    if (
+      (caller.retirementInspection && !existing.retirementInspection) ||
+      (caller.writerHold !== null && !stableEqual(caller.writerHold, existing.writerHold))
+    ) {
+      return 'storage metadata';
+    }
+    return null;
+  }
+  if (existing.metaKind === 'transfer' && caller.metaKind === 'transfer') {
+    for (const [stored, supplied] of [
+      [existing.stagedExport, caller.stagedExport],
+      [existing.stagedCollect, caller.stagedCollect],
+    ] as const) {
+      if (supplied === null) continue;
+      if (stored !== null ? !stableEqual(stored, supplied) : want !== 'run') {
+        return 'transfer staging';
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
 function decideAdmit(
   state: DesiredObjectDecisionState,
   event: Extract<DesiredObjectDecideEvent, { readonly kind: 'admit' }>
@@ -1068,6 +1476,16 @@ function decideAdmit(
         `Desired object ${object.id} has an immutable origin_epoch_id and cannot be rewritten.`
       );
     }
+    // K5 (A-10): a repeated upsert, Run or Absent, must match the stored immutable metadata.
+    const metaConflict = immutableMetaConflict(existing.meta, event.callerMeta, object.want);
+    if (metaConflict !== null) {
+      return refusedOutput(
+        state,
+        'spec_digest_mismatch',
+        'nanohost_object_spec_conflict',
+        `Desired object ${object.id} immutable settlement metadata conflicts with existing row (${metaConflict}).`
+      );
+    }
     if (object.want === 'run') {
       if (existing.want !== 'run' || existing.forgottenAt !== null) {
         return refusedOutput(
@@ -1077,21 +1495,6 @@ function decideAdmit(
           `Desired object ${object.id} want (${existing.want}) cannot regress to run.`
         );
       }
-      // Verify caller metadata does not conflict with immutable stored metadata.
-      const existingImmutable = {
-        ...existing.meta,
-        runSentRevision: null,
-        absentSentRevision: null,
-        forgetSentRevision: null,
-        refusedEvidence: [],
-      };
-      const callerImmutable = {
-        ...event.callerMeta,
-        runSentRevision: null,
-        absentSentRevision: null,
-        forgetSentRevision: null,
-        refusedEvidence: [],
-      };
       // Allow staging a transfer via upsert on an existing unsettled transfer Run row.
       if (existing.meta.metaKind === 'transfer' && event.callerMeta.metaKind === 'transfer') {
         const wantsStageExport = event.callerMeta.stagedExport !== null;
@@ -1132,20 +1535,6 @@ function decideAdmit(
             },
           };
         }
-      }
-      // Allow re-admitting sandbox with null caller meta when allocation already populated meta, or exact match.
-      const isCompatibleSandboxReplay =
-        existing.meta.metaKind === 'sandbox' &&
-        event.callerMeta.metaKind === 'sandbox' &&
-        (event.callerMeta.originalExecutionRef === null ||
-          stableEqual(event.callerMeta.originalExecutionRef, existing.meta.originalExecutionRef));
-      if (!isCompatibleSandboxReplay && !stableEqual(existingImmutable, callerImmutable)) {
-        return refusedOutput(
-          state,
-          'spec_digest_mismatch',
-          'nanohost_object_spec_conflict',
-          `Desired object ${object.id} immutable settlement metadata conflicts with existing row.`
-        );
       }
       const record = toStoredRecord(existing);
       const reply: DesiredDecideReply =
@@ -1623,87 +2012,30 @@ function decideApplySync(
       }
       continue;
     }
-    const fact: DesiredSyncReportFact = Object.hasOwn(
+    // A Forget row has left the desired set; a late report about it changes nothing.
+    if (existing.want === 'forget') {
+      continue;
+    }
+    // Class 2 (SUP-W1-B-SIBLING-ISOLATION-1215): a stop proof naming another object's durable
+    // identity contradicts Core facts whatever the exposure level; the whole exchange refuses.
+    if (
+      existing.kind === 'sandbox' &&
+      status.phase === 'absent' &&
+      status.proof.kind === 'exact_stop'
+    ) {
+      const conflict = exactStopConflict(existing, status.proof, inventory.session.physicalEpoch);
+      if (conflict !== null) {
+        return refusedOutput(state, 'protocol_fault', 'nanohost_object_protocol_fault', conflict);
+      }
+    }
+    const fact: DesiredSyncReportFact | null = Object.hasOwn(
       event.reportFactsByObjectId,
       existing.objectId
     )
       ? event.reportFactsByObjectId[existing.objectId]!
-      : {
-          epochReplacementFenceVerified: false,
-          operatorFenceAttestationVerified: false,
-          acquisitionDecisionDigest: null,
-          storageInspectRefusedReason: null,
-          sanitizedStorageResult: null,
-          sandboxStopHandoffDigest: null,
-          sandboxStopHandoffProjection: null,
-          awaitsAttachedStorageDelete: false,
-        };
-
-    // Ignore stale per-object sequence reports on the same Epoch.
-    if (
-      existing.lastObservedEpoch === inventory.session.physicalEpoch &&
-      existing.lastObservedSeq !== null &&
-      inventory.seq < existing.lastObservedSeq
-    ) {
-      continue;
-    }
+      : null;
 
     const observedAttempt = attemptOfStatus(status);
-    // Reject attempt regression on the same Epoch as non-proof.
-    if (
-      existing.lastObservedEpoch === inventory.session.physicalEpoch &&
-      existing.lastObservedAttempt !== null &&
-      observedAttempt !== null &&
-      observedAttempt < existing.lastObservedAttempt
-    ) {
-      const reason = `Host reported regressed attempt ${observedAttempt} < ${existing.lastObservedAttempt} for ${existing.objectId}.`;
-      const nextMeta = appendRefusalEntry(existing.meta, {
-        seq: inventory.seq,
-        epoch: inventory.session.physicalEpoch,
-        reason,
-      });
-      if (nextMeta !== existing.meta) {
-        workingById.set(existing.objectId, { ...existing, meta: nextMeta, updatedAt: observedAt });
-        mutatedIds.add(existing.objectId);
-      }
-      perObjectRefusals.push({
-        objectId: existing.objectId,
-        seq: inventory.seq,
-        disposition: 'non-proof',
-        reason,
-      });
-      continue;
-    }
-
-    // Reject reports for objects that were never emitted in any Sync (contactLevel === 0).
-    if (existing.contactLevel === 0) {
-      const reason = `Host reported status ${status.phase} for unemitted desired object ${existing.objectId}.`;
-      const nextMeta = appendRefusalEntry(existing.meta, {
-        seq: inventory.seq,
-        epoch: inventory.session.physicalEpoch,
-        reason,
-      });
-      if (nextMeta !== existing.meta) {
-        workingById.set(existing.objectId, { ...existing, meta: nextMeta, updatedAt: observedAt });
-        mutatedIds.add(existing.objectId);
-      }
-      perObjectRefusals.push({
-        objectId: existing.objectId,
-        seq: inventory.seq,
-        disposition: 'non-proof',
-        reason,
-      });
-      continue;
-    }
-
-    const wasSettled = existing.settledAt !== null;
-    const observedCoords = {
-      lastObservedEpoch: inventory.session.physicalEpoch,
-      lastObservedSeq: inventory.seq,
-      lastObservedAttempt:
-        observedAttempt !== null ? observedAttempt : existing.lastObservedAttempt,
-    };
-
     const recordNonProof = (reason: string): void => {
       const nextMeta = appendRefusalEntry(existing.meta, {
         seq: inventory.seq,
@@ -1722,41 +2054,46 @@ function decideApplySync(
       });
     };
 
-    const recordContradictoryFinal = (reason: string, failedCheck: string): void => {
-      const adjudicated = buildContradictoryFailedStatus(status, reason);
-      const failOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
-        state: 'failed',
-        owner: 'core',
-        reason,
-        failedCheck,
-        settledAt: observedAt,
-      };
-      const { nextObligations, stepTransitions: closedSteps } = closeOpenObligations(
-        existing.obligations,
-        failOutcome,
-        observer !== null ? { ...observer } : null,
-        null
+    // Reject attempt regression on the same Epoch as non-proof.
+    if (
+      existing.lastObservedEpoch === inventory.session.physicalEpoch &&
+      existing.lastObservedAttempt !== null &&
+      observedAttempt !== null &&
+      observedAttempt < existing.lastObservedAttempt
+    ) {
+      recordNonProof(
+        `Host reported regressed attempt ${observedAttempt} < ${existing.lastObservedAttempt} for ${existing.objectId}.`
       );
-      const nextWant: DesiredObjectWant = existing.want === 'run' ? 'absent' : existing.want;
-      const desiredRev = nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision;
-      const nextMeta = appendRefusalEntry(existing.meta, {
-        seq: inventory.seq,
-        epoch: inventory.session.physicalEpoch,
-        reason,
-      });
-      const nextRecord: DesiredObjectRecordState = {
-        ...existing,
-        want: nextWant,
-        desiredRevision: desiredRev,
-        contactLevel: 2,
-        meta: nextMeta,
-        stepOutcome: existing.stepOutcome.state === 'open' ? failOutcome : existing.stepOutcome,
-        obligations: nextObligations,
-        lastStatus: existing.stepOutcome.state === 'open' ? adjudicated : existing.lastStatus,
-        ...observedCoords,
-        settledAt: existing.settledAt !== null ? existing.settledAt : observedAt,
-        updatedAt: observedAt,
-      };
+      continue;
+    }
+
+    // Reject reports for objects that were never emitted in any Sync (contactLevel === 0).
+    if (existing.contactLevel === 0) {
+      recordNonProof(
+        `Host reported status ${status.phase} for unemitted desired object ${existing.objectId}.`
+      );
+      continue;
+    }
+
+    const wasSettled = existing.settledAt !== null;
+    const observedCoords = {
+      lastObservedEpoch: inventory.session.physicalEpoch,
+      lastObservedSeq: inventory.seq,
+      lastObservedAttempt:
+        observedAttempt !== null ? observedAttempt : existing.lastObservedAttempt,
+    };
+    const observerRecord = observer !== null ? { ...observer } : null;
+    const createRequestId =
+      existing.kind === 'sandbox' && typeof existing.spec.createRequestId === 'string'
+        ? existing.spec.createRequestId
+        : null;
+
+    const commitRecord = (
+      nextRecord: DesiredObjectRecordState,
+      closedSteps: readonly DesiredStepTransition[],
+      allocationNext: DesiredAllocationTransition['nextState'] | null,
+      reportedStatus: HostObjectStatus
+    ): void => {
       workingById.set(existing.objectId, nextRecord);
       mutatedIds.add(existing.objectId);
       for (const st of closedSteps) {
@@ -1771,401 +2108,262 @@ function decideApplySync(
           transition: st,
         });
       }
-      if (closedSteps.length > 0) coreSettledObjectIds.push(existing.objectId);
+      let allocationClosed = false;
+      if (
+        allocationNext !== null &&
+        existing.allocationState === 'open' &&
+        createRequestId !== null
+      ) {
+        const at: DesiredAllocationTransition = {
+          createRequestId,
+          nextState: allocationNext,
+          observedAt,
+        };
+        allocationTransitions.push(at);
+        journalAllocationOps.push({
+          targetId: nextRecord.targetId,
+          incarnationId: nextRecord.objectId,
+          transition: at,
+        });
+        allocationClosed = true;
+      }
+      if (closedSteps.length > 0 || allocationClosed) {
+        coreSettledObjectIds.push(existing.objectId);
+      }
+      observedUpdates.push({
+        record: toStoredRecord(nextRecord),
+        status: nextRecord.lastStatus !== null ? nextRecord.lastStatus : reportedStatus,
+        wasSettled,
+      });
+    };
+
+    const nextAllocationState = (
+      allocationNext: DesiredAllocationTransition['nextState']
+    ): DesiredAllocationState =>
+      existing.allocationState === 'open' ? allocationNext : existing.allocationState;
+
+    /** Starts the failure handoff of a prepared image once (B-2): a failed build hands off its failure. */
+    const startImageHandoff = (resultDigest: string): DesiredHandoffState | 'refused' => {
+      if (existing.kind !== 'image' || existing.meta.metaKind !== 'image-prepared') {
+        return existing.handoff;
+      }
+      const handoffId = `${state.targetId}:${existing.objectId}:image-prepared`;
+      if (existingPendingOutboxById.has(handoffId) || existing.handoff.state !== 'none') {
+        return existing.handoff;
+      }
+      const digest = fact !== null ? fact.acquisitionDecisionDigest : null;
+      if ((existing.meta.originalExecutionRef !== null) !== (digest !== null)) {
+        return 'refused';
+      }
+      const projection: Record<string, unknown> = {
+        operation: existing.meta.operation,
+        authoredArtifactId: existing.meta.authoredArtifactId,
+        authoredArtifactVersion: existing.meta.authoredArtifactVersion,
+        authoredContentDigest: existing.meta.authoredContentDigest,
+        inputDigest: existing.meta.inputDigest,
+        requestId: existing.objectId,
+        resultDigest,
+        originalExecutionRef: existing.meta.originalExecutionRef,
+        acquisitionDecisionDigest: digest,
+      };
+      outboxOps.push({
+        kind: 'insert',
+        handoffId,
+        targetId: state.targetId,
+        objectId: existing.objectId,
+        handoffKind: 'image-prepared',
+        originalKey: existing.objectId,
+        resultDigest,
+        projection,
+        createdAt: observedAt,
+      });
+      startedPendingHandoffs.push({
+        objectId: existing.objectId,
+        handoffKind: 'image-prepared',
+        originalKey: existing.objectId,
+        resultDigest,
+        acquisitionDecisionDigest: digest,
+      });
+      return {
+        state: 'pending',
+        handoffKind: 'image-prepared',
+        originalKey: existing.objectId,
+        resultDigest,
+      };
+    };
+
+    const halfPresentRefusal = (): DesiredObjectDecideOutput =>
+      refusedOutput(
+        state,
+        'protocol_fault',
+        'nanohost_object_protocol_fault',
+        `Prepared image ${existing.objectId} handoff binding pair (originalExecutionRef, acquisitionDecisionDigest) is half-present.`
+      );
+
+    /** Class 3 contradictory final: lock this object failed, keep its receipt duty, siblings commit. */
+    const recordContradictoryFinal = (reason: string, failedCheck: string): 'ok' | 'refused' => {
+      const adjudicated = buildContradictoryFailedStatus(status, reason);
+      const failOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
+        state: 'failed',
+        owner: 'core',
+        reason,
+        failedCheck,
+        settledAt: observedAt,
+      };
+      const nextHandoff = startImageHandoff('failure:effect_failed');
+      if (nextHandoff === 'refused') return 'refused';
+      const { nextObligations, stepTransitions: closedSteps } = dischargeObligations(
+        existing.obligations,
+        'contradictory',
+        failOutcome,
+        observerRecord,
+        null
+      );
+      // A run-to-completion object withdraws its Run; a standing Sandbox keeps the want its
+      // owner set, so the owner, not a Host contradiction, decides its withdrawal.
+      const nextWant: DesiredObjectWant =
+        existing.want === 'run' && existing.kind !== 'sandbox' ? 'absent' : existing.want;
+      const desiredRev = nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision;
+      const nextRecord: DesiredObjectRecordState = {
+        ...existing,
+        want: nextWant,
+        desiredRevision: desiredRev,
+        contactLevel: 2,
+        meta: appendRefusalEntry(existing.meta, {
+          seq: inventory.seq,
+          epoch: inventory.session.physicalEpoch,
+          reason,
+        }),
+        stepOutcome: failOutcome,
+        handoff: nextHandoff,
+        allocationState: nextAllocationState('closed-failed'),
+        obligations: nextObligations,
+        lastStatus: adjudicated,
+        ...observedCoords,
+        settledAt:
+          existing.settledAt !== null
+            ? existing.settledAt
+            : nextHandoff.state === 'pending'
+              ? null
+              : observedAt,
+        updatedAt: observedAt,
+      };
+      commitRecord(nextRecord, closedSteps, 'closed-failed', adjudicated);
       perObjectRefusals.push({
         objectId: existing.objectId,
         seq: inventory.seq,
         disposition: 'contradictory-final',
         reason,
       });
-      observedUpdates.push({
-        record: toStoredRecord(nextRecord),
-        status: nextRecord.lastStatus !== null ? nextRecord.lastStatus : adjudicated,
-        wasSettled,
-      });
+      return 'ok';
     };
 
-    // Handle `absent` proofs (including post-failure / post-success release proof).
     if (status.phase === 'absent') {
-      const proof = status.proof;
-      if (proof.kind === 'never_started') {
-        const hasOpenIdleDelete = existing.obligations.some(
-          (o) => o.kind === 'idle-delete' && o.open
-        );
-        const validNeverStarted =
-          existing.want !== 'run' &&
-          existing.contactLevel < 2 &&
-          !hasOpenIdleDelete &&
-          existing.meta.absentSentRevision !== null &&
-          existing.meta.absentSentRevision >= existing.desiredRevision &&
-          inventory.appliedRevision >= existing.meta.absentSentRevision;
-        if (!validNeverStarted) {
-          recordNonProof(
-            hasOpenIdleDelete
-              ? `never_started refused while idle-delete obligation is open for ${existing.objectId}.`
-              : existing.contactLevel >= 2
-                ? `never_started refused after Host already reported ${existing.objectId}.`
-                : `never_started refused because appliedRevision ${inventory.appliedRevision} does not cover absentSentRevision ${String(existing.meta.absentSentRevision)}.`
-          );
-          continue;
-        }
-        const cancelOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> =
-          existing.stepOutcome.state === 'open'
-            ? { state: 'cancelled', reason: 'never_started', settledAt: observedAt }
-            : existing.stepOutcome;
-        const { nextObligations, stepTransitions: closedSteps } = closeOpenObligations(
-          existing.obligations.filter((o) => !o.receiptRequired),
-          cancelOutcome,
-          observer !== null ? { ...observer } : null,
-          null
-        );
-        // Receipt-required obligations (like idle-delete) are NOT discharged by never_started.
-        const remainingReceiptObligations = existing.obligations.filter((o) => o.receiptRequired);
-        const allObligations = [...nextObligations, ...remainingReceiptObligations];
-        const createRequestId =
-          existing.kind === 'sandbox' && typeof existing.spec.createRequestId === 'string'
-            ? existing.spec.createRequestId
-            : null;
-        const allocTransitions: DesiredAllocationTransition[] =
-          existing.allocationState === 'open' && createRequestId !== null
-            ? [{ createRequestId, nextState: 'closed-cancelled', observedAt }]
-            : [];
-        const hasPending = existing.handoff.state === 'pending';
-        const forgettable = canDischargeToForget({
-          kind: existing.kind,
-          want: existing.want,
-          lastStatus: status,
-          obligations: allObligations,
-          hasPendingHandoff: hasPending,
-          releaseProofVerified: true,
-          awaitsAttachedStorageDelete: false,
-        });
-        const nextWant: DesiredObjectWant = forgettable ? 'forget' : existing.want;
-        const desiredRev =
-          nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision;
-        const nextRecord: DesiredObjectRecordState = {
-          ...existing,
-          want: nextWant,
-          desiredRevision: desiredRev,
-          contactLevel: 2,
-          stepOutcome: cancelOutcome,
-          allocationState:
-            existing.allocationState === 'open' ? 'closed-cancelled' : existing.allocationState,
-          obligations: allObligations,
-          lastStatus: existing.stepOutcome.state === 'open' ? status : existing.lastStatus,
-          ...observedCoords,
-          settledAt:
-            existing.settledAt !== null ? existing.settledAt : hasPending ? null : observedAt,
-          updatedAt: observedAt,
-        };
-        workingById.set(existing.objectId, nextRecord);
-        mutatedIds.add(existing.objectId);
-        for (const st of closedSteps) {
-          stepTransitions.push(st);
-          journalStepOps.push({
-            objectId: nextRecord.objectId,
-            targetId: nextRecord.targetId,
-            kind: nextRecord.kind,
-            spec: nextRecord.spec,
-            meta: nextRecord.meta,
-            observedAt,
-            transition: st,
-          });
-        }
-        for (const at of allocTransitions) {
-          allocationTransitions.push(at);
-          journalAllocationOps.push({
-            targetId: nextRecord.targetId,
-            incarnationId: nextRecord.objectId,
-            transition: at,
-          });
-        }
-        if (closedSteps.length > 0 || allocTransitions.length > 0) {
-          coreSettledObjectIds.push(existing.objectId);
-        }
-        observedUpdates.push({
-          record: toStoredRecord(nextRecord),
-          status: nextRecord.lastStatus !== null ? nextRecord.lastStatus : status,
-          wasSettled,
-        });
+      const verdict = judgeAbsenceProof(existing, status.proof, {
+        sessionEpoch: inventory.session.physicalEpoch,
+        appliedRevision: inventory.appliedRevision,
+        fact,
+        observedAt,
+      });
+      if (!verdict.valid) {
+        recordNonProof(verdict.reason);
         continue;
       }
-
-      if (proof.kind === 'exact_stop') {
-        if (existing.kind !== 'sandbox' || existing.meta.metaKind !== 'sandbox') {
-          recordNonProof(
-            `exact stop proof cannot discharge ${existing.kind} object ${existing.objectId}.`
-          );
-          continue;
-        }
-        const spec = existing.spec;
-        if (
-          proof.incarnationId !== existing.objectId ||
-          proof.incarnationId !== spec.incarnationId ||
-          proof.sandboxId !== spec.sandboxId ||
-          proof.observingPhysicalEpoch !== inventory.session.physicalEpoch ||
-          proof.originPhysicalEpoch !== spec.originPhysicalEpoch ||
-          (existing.originEpochId !== null &&
-            proof.originPhysicalEpoch !== existing.originEpochId) ||
-          proof.originPhysicalEpoch !== inventory.session.physicalEpoch
-        ) {
-          return refusedOutput(
-            state,
-            'protocol_fault',
-            'nanohost_object_protocol_fault',
-            `Host Sandbox exact_stop proof (${proof.incarnationId}) conflicts with original incarnation or authenticated readiness for ${existing.objectId}.`
-          );
-        }
-        const hasWriterObservation = Object.keys(proof.writerObservation).length > 0;
-        if (hasWriterObservation) {
-          const parsedObs = SandboxStoppedWriterObservationSchema.safeParse(
-            proof.writerObservation
-          );
-          if (!parsedObs.success) {
-            return refusedOutput(
-              state,
-              'protocol_fault',
-              'nanohost_object_protocol_fault',
-              `Host Sandbox ${existing.objectId} exact_stop proof carries an invalid writerObservation.`
-            );
-          }
-          if (
-            isPlainObject(spec.storage) &&
-            parsedObs.data.state === 'detached' &&
-            (parsedObs.data.storageRef !== spec.storage.storageRef ||
-              parsedObs.data.scopeDigest !== spec.storage.scopeDigest ||
-              parsedObs.data.attachmentGeneration !== spec.storage.attachmentGeneration)
-          ) {
-            return refusedOutput(
-              state,
-              'protocol_fault',
-              'nanohost_object_protocol_fault',
-              `Host Sandbox ${existing.objectId} exact_stop detached writerObservation disagrees with spec.storage.`
-            );
-          }
-        }
-        const deleteRequestId =
-          typeof spec.deleteRequestId === 'string' ? spec.deleteRequestId : null;
-        if (deleteRequestId === null || !VALID_HEX_REQUEST_ID.test(deleteRequestId)) {
-          return refusedOutput(
-            state,
-            'protocol_fault',
-            'nanohost_object_protocol_fault',
-            `Host Sandbox ${existing.objectId} exact_stop requires a valid 64-hex deleteRequestId.`
-          );
-        }
-        const retainedProof = {
-          kind: 'exact_stop' as const,
-          incarnationId: proof.incarnationId,
-          sandboxId: proof.sandboxId,
-          originPhysicalEpoch: proof.originPhysicalEpoch,
-          observingPhysicalEpoch: proof.observingPhysicalEpoch,
-          writerObservation: proof.writerObservation,
-          resourceSummary:
-            'resourceSummary' in proof && isPlainObject(proof.resourceSummary)
-              ? proof.resourceSummary
-              : null,
-        };
-        const nextMeta: StoredSettlementMeta = {
+      const locked = existing.stepOutcome.state !== 'open';
+      const nextOutcome = locked ? existing.stepOutcome : verdict.outcome;
+      const { nextObligations, stepTransitions: closedSteps } = dischargeObligations(
+        existing.obligations,
+        verdict.cause,
+        locked ? (existing.stepOutcome as typeof verdict.outcome) : verdict.outcome,
+        observerRecord,
+        null
+      );
+      let nextMeta = existing.meta;
+      let nextHandoff = existing.handoff;
+      if (status.proof.kind === 'exact_stop' && existing.meta.metaKind === 'sandbox') {
+        const proof = status.proof;
+        nextMeta = {
           ...existing.meta,
-          retainedExactStopProof: retainedProof,
+          retainedExactStopProof: {
+            kind: 'exact_stop',
+            incarnationId: proof.incarnationId,
+            sandboxId: proof.sandboxId,
+            originPhysicalEpoch: proof.originPhysicalEpoch,
+            observingPhysicalEpoch: proof.observingPhysicalEpoch,
+            writerObservation: proof.writerObservation,
+            resourceSummary:
+              'resourceSummary' in proof && isPlainObject(proof.resourceSummary)
+                ? proof.resourceSummary
+                : null,
+          },
         };
-        const hasOpenIdleDelete = existing.obligations.some(
-          (o) => o.kind === 'idle-delete' && o.open
-        );
-        let nextHandoff = existing.handoff;
+        const openIdle = nextObligations.find((o) => o.kind === 'idle-delete' && o.open);
+        const deleteRequestId =
+          typeof existing.spec.deleteRequestId === 'string' ? existing.spec.deleteRequestId : null;
+        const handoffId = `${state.targetId}:${existing.objectId}:sandbox-runtime`;
         if (
-          hasOpenIdleDelete &&
+          openIdle !== undefined &&
+          deleteRequestId !== null &&
+          fact !== null &&
           fact.sandboxStopHandoffDigest !== null &&
-          fact.sandboxStopHandoffProjection !== null
+          fact.sandboxStopHandoffProjection !== null &&
+          !existingPendingOutboxById.has(handoffId) &&
+          existing.handoff.state === 'none'
         ) {
-          const handoffId = `${state.targetId}:${existing.objectId}:sandbox-runtime`;
-          if (!existingPendingOutboxById.has(handoffId) && existing.handoff.state !== 'completed') {
-            outboxOps.push({
-              kind: 'insert',
-              handoffId,
-              targetId: state.targetId,
-              objectId: existing.objectId,
-              handoffKind: 'sandbox-runtime',
-              originalKey: deleteRequestId,
-              resultDigest: fact.sandboxStopHandoffDigest,
-              projection: fact.sandboxStopHandoffProjection,
-              createdAt: observedAt,
-            });
-            startedPendingHandoffs.push({
-              objectId: existing.objectId,
-              handoffKind: 'sandbox-runtime',
-              originalKey: deleteRequestId,
-              resultDigest: fact.sandboxStopHandoffDigest,
-              acquisitionDecisionDigest: null,
-            });
-            nextHandoff = {
-              state: 'pending',
-              handoffKind: 'sandbox-runtime',
-              originalKey: deleteRequestId,
-              resultDigest: fact.sandboxStopHandoffDigest,
-            };
-          }
-        }
-        const createRequestId =
-          typeof spec.createRequestId === 'string' ? spec.createRequestId : null;
-        const allocTransitions: DesiredAllocationTransition[] =
-          existing.allocationState === 'open' && createRequestId !== null
-            ? [{ createRequestId, nextState: 'released', observedAt }]
-            : [];
-        const hasPending = nextHandoff.state === 'pending';
-        const forgettable = canDischargeToForget({
-          kind: existing.kind,
-          want: existing.want,
-          lastStatus: existing.stepOutcome.state === 'open' ? status : existing.lastStatus,
-          obligations: existing.obligations,
-          hasPendingHandoff: hasPending,
-          releaseProofVerified: true,
-          awaitsAttachedStorageDelete: fact.awaitsAttachedStorageDelete,
-        });
-        const nextWant: DesiredObjectWant = forgettable
-          ? 'forget'
-          : existing.want === 'run'
-            ? 'absent'
-            : existing.want;
-        const desiredRev =
-          nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision;
-        const nextOutcome: DesiredStepOutcome =
-          existing.stepOutcome.state === 'open'
-            ? { state: 'succeeded', imageDigest: null, settledAt: observedAt }
-            : existing.stepOutcome;
-        const nextRecord: DesiredObjectRecordState = {
-          ...existing,
-          want: nextWant,
-          desiredRevision: desiredRev,
-          contactLevel: 2,
-          meta: nextMeta,
-          stepOutcome: nextOutcome,
-          handoff: nextHandoff,
-          allocationState:
-            existing.allocationState === 'open' ? 'released' : existing.allocationState,
-          lastStatus: existing.stepOutcome.state === 'open' ? status : existing.lastStatus,
-          ...observedCoords,
-          settledAt:
-            existing.settledAt !== null ? existing.settledAt : hasPending ? null : observedAt,
-          updatedAt: observedAt,
-        };
-        workingById.set(existing.objectId, nextRecord);
-        mutatedIds.add(existing.objectId);
-        for (const at of allocTransitions) {
-          allocationTransitions.push(at);
-          journalAllocationOps.push({
-            targetId: nextRecord.targetId,
-            incarnationId: nextRecord.objectId,
-            transition: at,
+          outboxOps.push({
+            kind: 'insert',
+            handoffId,
+            targetId: state.targetId,
+            objectId: existing.objectId,
+            handoffKind: 'sandbox-runtime',
+            originalKey: deleteRequestId,
+            resultDigest: fact.sandboxStopHandoffDigest,
+            projection: fact.sandboxStopHandoffProjection,
+            createdAt: observedAt,
           });
+          startedPendingHandoffs.push({
+            objectId: existing.objectId,
+            handoffKind: 'sandbox-runtime',
+            originalKey: deleteRequestId,
+            resultDigest: fact.sandboxStopHandoffDigest,
+            acquisitionDecisionDigest: null,
+          });
+          nextHandoff = {
+            state: 'pending',
+            handoffKind: 'sandbox-runtime',
+            originalKey: deleteRequestId,
+            resultDigest: fact.sandboxStopHandoffDigest,
+          };
         }
-        if (allocTransitions.length > 0) coreSettledObjectIds.push(existing.objectId);
-        observedUpdates.push({
-          record: toStoredRecord(nextRecord),
-          status: nextRecord.lastStatus !== null ? nextRecord.lastStatus : status,
-          wasSettled,
-        });
-        continue;
       }
-
-      if (proof.kind === 'epoch_replacement' || proof.kind === 'operator_fence') {
-        const verified =
-          proof.kind === 'epoch_replacement'
-            ? fact.epochReplacementFenceVerified &&
-              existing.originEpochId !== null &&
-              proof.originPhysicalEpoch === existing.originEpochId &&
-              proof.observingPhysicalEpoch === inventory.session.physicalEpoch &&
-              proof.observingPhysicalEpoch !== proof.originPhysicalEpoch
-            : fact.operatorFenceAttestationVerified;
-        if (!verified) {
-          recordNonProof(`Host ${proof.kind} proof for ${existing.objectId} is unverified.`);
-          continue;
-        }
-        const fenceOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> =
-          existing.stepOutcome.state === 'open'
-            ? { state: 'unknown', reason: proof.kind, settledAt: observedAt }
-            : existing.stepOutcome;
-        const { nextObligations, stepTransitions: closedSteps } = closeOpenObligations(
-          existing.obligations,
-          fenceOutcome,
-          observer !== null ? { ...observer } : null,
-          null
-        );
-        const createRequestId =
-          existing.kind === 'sandbox' && typeof existing.spec.createRequestId === 'string'
-            ? existing.spec.createRequestId
-            : null;
-        const allocTransitions: DesiredAllocationTransition[] =
-          existing.allocationState === 'open' && createRequestId !== null
-            ? [{ createRequestId, nextState: 'released', observedAt }]
-            : [];
-        const hasPending = existing.handoff.state === 'pending';
-        const forgettable = canDischargeToForget({
-          kind: existing.kind,
-          want: existing.want,
-          lastStatus: status,
-          obligations: nextObligations,
-          hasPendingHandoff: hasPending,
-          releaseProofVerified: true,
-          awaitsAttachedStorageDelete: false,
-        });
-        const nextWant: DesiredObjectWant = forgettable
-          ? 'forget'
-          : existing.want === 'run'
-            ? 'absent'
-            : existing.want;
-        const desiredRev =
-          nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision;
-        const nextRecord: DesiredObjectRecordState = {
-          ...existing,
-          want: nextWant,
-          desiredRevision: desiredRev,
-          contactLevel: 2,
-          stepOutcome: fenceOutcome,
-          allocationState:
-            existing.allocationState === 'open' ? 'released' : existing.allocationState,
-          obligations: nextObligations,
-          lastStatus: existing.stepOutcome.state === 'open' ? status : existing.lastStatus,
-          ...observedCoords,
-          settledAt:
-            existing.settledAt !== null ? existing.settledAt : hasPending ? null : observedAt,
-          updatedAt: observedAt,
-        };
-        workingById.set(existing.objectId, nextRecord);
-        mutatedIds.add(existing.objectId);
-        for (const st of closedSteps) {
-          stepTransitions.push(st);
-          journalStepOps.push({
-            objectId: nextRecord.objectId,
-            targetId: nextRecord.targetId,
-            kind: nextRecord.kind,
-            spec: nextRecord.spec,
-            meta: nextRecord.meta,
-            observedAt,
-            transition: st,
-          });
-        }
-        for (const at of allocTransitions) {
-          allocationTransitions.push(at);
-          journalAllocationOps.push({
-            targetId: nextRecord.targetId,
-            incarnationId: nextRecord.objectId,
-            transition: at,
-          });
-        }
-        if (closedSteps.length > 0 || allocTransitions.length > 0) {
-          coreSettledObjectIds.push(existing.objectId);
-        }
-        observedUpdates.push({
-          record: toStoredRecord(nextRecord),
-          status: nextRecord.lastStatus !== null ? nextRecord.lastStatus : status,
-          wasSettled,
-        });
-        continue;
-      }
-
-      recordNonProof(`Unsupported absent proof kind for ${existing.objectId}.`);
+      const hasPending = nextHandoff.state === 'pending';
+      // A locked outcome keeps its status; a prepared image whose handoff is still pending
+      // records the accepted proof as its status (the outcome stays derived from the outbox).
+      const keepsLockedStatus =
+        locked && !(existing.meta.metaKind === 'image-prepared' && hasPending);
+      const candidate: DesiredObjectRecordState = {
+        ...existing,
+        contactLevel: 2,
+        meta: nextMeta,
+        stepOutcome: nextOutcome,
+        handoff: nextHandoff,
+        allocationState: nextAllocationState(verdict.allocation),
+        obligations: nextObligations,
+        lastStatus: keepsLockedStatus ? existing.lastStatus : status,
+        ...observedCoords,
+        settledAt:
+          existing.settledAt !== null ? existing.settledAt : hasPending ? null : observedAt,
+        updatedAt: observedAt,
+      };
+      const nextWant: DesiredObjectWant = canDischargeToForget(candidate, hasPending, true)
+        ? 'forget'
+        : existing.want;
+      const nextRecord: DesiredObjectRecordState = {
+        ...candidate,
+        want: nextWant,
+        desiredRevision: nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision,
+      };
+      commitRecord(nextRecord, closedSteps, verdict.allocation, status);
       continue;
     }
 
@@ -2185,319 +2383,102 @@ function decideApplySync(
         recordNonProof(`Standing Sandbox ${existing.objectId} cannot report phase succeeded.`);
         continue;
       }
-      if (existing.kind === 'image') {
-        const digest =
-          'result' in status &&
-          isPlainObject(status.result) &&
-          typeof status.result.digest === 'string'
+      const inapplicable = successInapplicable(existing, status);
+      if (inapplicable !== null) {
+        recordNonProof(inapplicable);
+        continue;
+      }
+      const contradiction = successContradiction(existing, status, fact);
+      if (contradiction !== null) {
+        if (
+          recordContradictoryFinal(contradiction.reason, contradiction.failedCheck) === 'refused'
+        ) {
+          return halfPresentRefusal();
+        }
+        continue;
+      }
+      const successOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
+        state: 'succeeded',
+        imageDigest:
+          existing.kind === 'image' && typeof status.result.digest === 'string'
             ? status.result.digest
-            : null;
-        if (digest === null || !VALID_SHA256_DIGEST.test(digest)) {
-          recordContradictoryFinal(
-            `Image desired object ${existing.objectId} reported succeeded without a valid sha256 image digest.`,
-            'image.digest'
-          );
-          continue;
-        }
-        const successOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
-          state: 'succeeded',
-          imageDigest: digest,
-          settledAt: observedAt,
-        };
-        const { nextObligations, stepTransitions: closedSteps } = closeOpenObligations(
-          existing.obligations,
-          successOutcome,
-          observer !== null ? { ...observer } : null,
-          null
-        );
-        const isPrepared = existing.meta.metaKind === 'image-prepared';
-        if (isPrepared && existing.meta.metaKind === 'image-prepared') {
-          const handoffId = `${state.targetId}:${existing.objectId}:image-prepared`;
-          if (!existingPendingOutboxById.has(handoffId) && existing.handoff.state !== 'completed') {
-            const hasRef = existing.meta.originalExecutionRef !== null;
-            const hasDigest = fact.acquisitionDecisionDigest !== null;
-            if (hasRef !== hasDigest) {
-              return refusedOutput(
-                state,
-                'protocol_fault',
-                'nanohost_object_protocol_fault',
-                `Prepared image ${existing.objectId} handoff binding pair (originalExecutionRef, acquisitionDecisionDigest) is half-present.`
-              );
-            }
-            const projection: Record<string, unknown> =
-              existing.meta.originalExecutionRef !== null && fact.acquisitionDecisionDigest !== null
-                ? {
-                    operation: existing.meta.operation,
-                    authoredArtifactId: existing.meta.authoredArtifactId,
-                    authoredArtifactVersion: existing.meta.authoredArtifactVersion,
-                    authoredContentDigest: existing.meta.authoredContentDigest,
-                    inputDigest: existing.meta.inputDigest,
-                    requestId: existing.objectId,
-                    resultDigest: digest,
-                    originalExecutionRef: existing.meta.originalExecutionRef,
-                    acquisitionDecisionDigest: fact.acquisitionDecisionDigest,
-                  }
-                : {
-                    operation: existing.meta.operation,
-                    authoredArtifactId: existing.meta.authoredArtifactId,
-                    authoredArtifactVersion: existing.meta.authoredArtifactVersion,
-                    authoredContentDigest: existing.meta.authoredContentDigest,
-                    inputDigest: existing.meta.inputDigest,
-                    requestId: existing.objectId,
-                    resultDigest: digest,
-                    originalExecutionRef: null,
-                    acquisitionDecisionDigest: null,
-                  };
-            outboxOps.push({
-              kind: 'insert',
-              handoffId,
-              targetId: state.targetId,
-              objectId: existing.objectId,
-              handoffKind: 'image-prepared',
-              originalKey: existing.objectId,
-              resultDigest: digest,
-              projection,
-              createdAt: observedAt,
-            });
-            startedPendingHandoffs.push({
-              objectId: existing.objectId,
-              handoffKind: 'image-prepared',
-              originalKey: existing.objectId,
-              resultDigest: digest,
-              acquisitionDecisionDigest: fact.acquisitionDecisionDigest,
-            });
-          }
-          const nextRecord: DesiredObjectRecordState = {
-            ...existing,
-            contactLevel: 2,
-            stepOutcome: successOutcome,
-            handoff: {
-              state: 'pending',
-              handoffKind: 'image-prepared',
-              originalKey: existing.objectId,
-              resultDigest: digest,
-            },
-            obligations: nextObligations,
-            lastStatus: status,
-            ...observedCoords,
-            settledAt: null,
-            updatedAt: observedAt,
-          };
-          workingById.set(existing.objectId, nextRecord);
-          mutatedIds.add(existing.objectId);
-          for (const st of closedSteps) {
-            stepTransitions.push(st);
-            journalStepOps.push({
-              objectId: nextRecord.objectId,
-              targetId: nextRecord.targetId,
-              kind: nextRecord.kind,
-              spec: nextRecord.spec,
-              meta: nextRecord.meta,
-              observedAt,
-              transition: st,
-            });
-          }
-          if (closedSteps.length > 0) coreSettledObjectIds.push(existing.objectId);
-          observedUpdates.push({ record: toStoredRecord(nextRecord), status, wasSettled });
-          continue;
-        }
-        const forgettable = canDischargeToForget({
-          kind: existing.kind,
-          want: existing.want,
-          lastStatus: status,
-          obligations: nextObligations,
-          hasPendingHandoff: false,
-          releaseProofVerified: false,
-          awaitsAttachedStorageDelete: false,
-        });
-        const nextWant: DesiredObjectWant = forgettable ? 'forget' : existing.want;
-        const desiredRev =
-          nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision;
-        const nextRecord: DesiredObjectRecordState = {
-          ...existing,
+            : null,
+        settledAt: observedAt,
+      };
+      const nextHandoff =
+        existing.kind === 'image' && typeof status.result.digest === 'string'
+          ? startImageHandoff(status.result.digest)
+          : existing.handoff;
+      if (nextHandoff === 'refused') return halfPresentRefusal();
+      const { nextObligations, stepTransitions: closedSteps } = dischargeObligations(
+        existing.obligations,
+        'succeeded',
+        successOutcome,
+        observerRecord,
+        existing.kind === 'storage' && fact !== null ? fact.sanitizedStorageResult : null
+      );
+      const hasPending = nextHandoff.state === 'pending';
+      const candidate: DesiredObjectRecordState = {
+        ...existing,
+        contactLevel: 2,
+        stepOutcome: successOutcome,
+        handoff: nextHandoff,
+        obligations: nextObligations,
+        lastStatus: status,
+        ...observedCoords,
+        settledAt: hasPending ? null : observedAt,
+        updatedAt: observedAt,
+      };
+      const nextWant: DesiredObjectWant = canDischargeToForget(candidate, hasPending, false)
+        ? 'forget'
+        : existing.want;
+      commitRecord(
+        {
+          ...candidate,
           want: nextWant,
-          desiredRevision: desiredRev,
-          contactLevel: 2,
-          stepOutcome: successOutcome,
-          obligations: nextObligations,
-          lastStatus: status,
-          ...observedCoords,
-          settledAt: observedAt,
-          updatedAt: observedAt,
-        };
-        workingById.set(existing.objectId, nextRecord);
-        mutatedIds.add(existing.objectId);
-        for (const st of closedSteps) {
-          stepTransitions.push(st);
-          journalStepOps.push({
-            objectId: nextRecord.objectId,
-            targetId: nextRecord.targetId,
-            kind: nextRecord.kind,
-            spec: nextRecord.spec,
-            meta: nextRecord.meta,
-            observedAt,
-            transition: st,
-          });
-        }
-        if (closedSteps.length > 0) coreSettledObjectIds.push(existing.objectId);
-        observedUpdates.push({ record: toStoredRecord(nextRecord), status, wasSettled });
-        continue;
-      }
-
-      if (existing.kind === 'storage') {
-        if (existing.spec.operation === 'inspect') {
-          if (fact.storageInspectRefusedReason !== null) {
-            recordContradictoryFinal(fact.storageInspectRefusedReason, 'storage.inspect');
-            continue;
-          }
-          if (fact.sanitizedStorageResult === null) {
-            recordContradictoryFinal(
-              `Storage inspect ${existing.objectId} reported succeeded with invalid result payload.`,
-              'storage.inspect'
-            );
-            continue;
-          }
-        }
-        const successOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
-          state: 'succeeded',
-          imageDigest: null,
-          settledAt: observedAt,
-        };
-        const { nextObligations, stepTransitions: closedSteps } = closeOpenObligations(
-          existing.obligations,
-          successOutcome,
-          observer !== null ? { ...observer } : null,
-          fact.sanitizedStorageResult
-        );
-        const forgettable = canDischargeToForget({
-          kind: existing.kind,
-          want: existing.want,
-          lastStatus: status,
-          obligations: nextObligations,
-          hasPendingHandoff: false,
-          releaseProofVerified: false,
-          awaitsAttachedStorageDelete: false,
-        });
-        const nextWant: DesiredObjectWant = forgettable ? 'forget' : existing.want;
-        const desiredRev =
-          nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision;
-        const nextRecord: DesiredObjectRecordState = {
-          ...existing,
-          want: nextWant,
-          desiredRevision: desiredRev,
-          contactLevel: 2,
-          stepOutcome: successOutcome,
-          obligations: nextObligations,
-          lastStatus: status,
-          ...observedCoords,
-          settledAt: observedAt,
-          updatedAt: observedAt,
-        };
-        workingById.set(existing.objectId, nextRecord);
-        mutatedIds.add(existing.objectId);
-        for (const st of closedSteps) {
-          stepTransitions.push(st);
-          journalStepOps.push({
-            objectId: nextRecord.objectId,
-            targetId: nextRecord.targetId,
-            kind: nextRecord.kind,
-            spec: nextRecord.spec,
-            meta: nextRecord.meta,
-            observedAt,
-            transition: st,
-          });
-        }
-        if (closedSteps.length > 0) coreSettledObjectIds.push(existing.objectId);
-        observedUpdates.push({ record: toStoredRecord(nextRecord), status, wasSettled });
-        continue;
-      }
-
-      if (existing.kind === 'transfer' && existing.meta.metaKind === 'transfer') {
-        const resultObj = 'result' in status && isPlainObject(status.result) ? status.result : {};
-        if (existing.spec.operation === 'export' && resultObj.state === 'exported') {
-          const staged = existing.meta.stagedExport;
-          const validExport =
-            staged !== null &&
-            typeof resultObj.sha256 === 'string' &&
-            VALID_SHA256_DIGEST.test(resultObj.sha256) &&
-            staged.byteLength === resultObj.byteLength &&
-            staged.sha256 === resultObj.sha256 &&
-            (staged.relativePath === null || staged.relativePath === existing.spec.relativePath) &&
-            (staged.slot === null || staged.slot === existing.spec.slot);
-          if (!validExport) {
-            recordContradictoryFinal(
-              `Transfer export ${existing.objectId} claimed exported without matching staged digest.`,
-              'transfer.stagedExport'
-            );
-            continue;
-          }
-        } else if (existing.spec.operation === 'collect' && resultObj.outcome === 'candidate') {
-          const staged = existing.meta.stagedCollect;
-          const validCollect =
-            staged !== null &&
-            typeof resultObj.sha256 === 'string' &&
-            VALID_SHA256_DIGEST.test(resultObj.sha256) &&
-            staged.byteLength === resultObj.byteLength &&
-            staged.sha256 === resultObj.sha256;
-          if (!validCollect) {
-            recordContradictoryFinal(
-              `Transfer collect ${existing.objectId} claimed candidate without matching staged archive digest.`,
-              'transfer.stagedCollect'
-            );
-            continue;
-          }
-        }
-        const successOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
-          state: 'succeeded',
-          imageDigest: null,
-          settledAt: observedAt,
-        };
-        const forgettable = canDischargeToForget({
-          kind: existing.kind,
-          want: existing.want,
-          lastStatus: status,
-          obligations: existing.obligations,
-          hasPendingHandoff: false,
-          releaseProofVerified: false,
-          awaitsAttachedStorageDelete: false,
-        });
-        const nextWant: DesiredObjectWant = forgettable ? 'forget' : existing.want;
-        const desiredRev =
-          nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision;
-        const nextRecord: DesiredObjectRecordState = {
-          ...existing,
-          want: nextWant,
-          desiredRevision: desiredRev,
-          contactLevel: 2,
-          stepOutcome: successOutcome,
-          lastStatus: status,
-          ...observedCoords,
-          settledAt: observedAt,
-          updatedAt: observedAt,
-        };
-        workingById.set(existing.objectId, nextRecord);
-        mutatedIds.add(existing.objectId);
-        observedUpdates.push({ record: toStoredRecord(nextRecord), status, wasSettled });
-        continue;
-      }
+          desiredRevision:
+            nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision,
+        },
+        closedSteps,
+        null,
+        status
+      );
+      continue;
     }
 
     if (status.phase === 'failed') {
-      if (existing.kind === 'sandbox') {
-        const detail = 'detail' in status && isPlainObject(status.detail) ? status.detail : null;
+      // A failed inspection that cannot be the owed retirement receipt is a contradiction:
+      // the object locks failed and keeps the receipt it still owes.
+      if (
+        existing.kind === 'storage' &&
+        fact !== null &&
+        fact.storageInspectRefusedReason !== null
+      ) {
         if (
-          detail !== null &&
-          detail.failureCode === 'effect_failed' &&
-          typeof detail.outcomeDigest === 'string' &&
-          detail.storageEvidence !== undefined &&
-          !isValidCreateStorageEvidence(detail.storageEvidence)
+          recordContradictoryFinal(fact.storageInspectRefusedReason, 'storage.inspect') ===
+          'refused'
         ) {
+          return halfPresentRefusal();
+        }
+        continue;
+      }
+      if (
+        existing.kind === 'sandbox' &&
+        isPlainObject(status.detail) &&
+        status.detail.failureCode === 'effect_failed' &&
+        typeof status.detail.outcomeDigest === 'string' &&
+        status.detail.storageEvidence !== undefined &&
+        !isValidCreateStorageEvidence(status.detail.storageEvidence)
+      ) {
+        if (
           recordContradictoryFinal(
             `NanoHost Create failure storage evidence for ${existing.objectId} is invalid.`,
             'sandbox.detail.storageEvidence'
-          );
-          continue;
+          ) === 'refused'
+        ) {
+          return halfPresentRefusal();
         }
+        continue;
       }
       const failOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
         state: 'failed',
@@ -2506,132 +2487,32 @@ function decideApplySync(
         failedCheck: null,
         settledAt: observedAt,
       };
-      const { nextObligations, stepTransitions: closedSteps } = closeOpenObligations(
-        existing.obligations.filter((o) => !o.receiptRequired),
+      const nextHandoff = startImageHandoff('failure:effect_failed');
+      if (nextHandoff === 'refused') return halfPresentRefusal();
+      const { nextObligations, stepTransitions: closedSteps } = dischargeObligations(
+        existing.obligations,
+        'failed',
         failOutcome,
-        observer !== null ? { ...observer } : null,
+        observerRecord,
         null
       );
-      const allObligations = [
-        ...nextObligations,
-        ...existing.obligations.filter((o) => o.receiptRequired),
-      ];
-      const createRequestId =
-        existing.kind === 'sandbox' && typeof existing.spec.createRequestId === 'string'
-          ? existing.spec.createRequestId
-          : null;
-      const allocTransitions: DesiredAllocationTransition[] =
-        existing.allocationState === 'open' && createRequestId !== null
-          ? [{ createRequestId, nextState: 'closed-failed', observedAt }]
-          : [];
-      let nextHandoff = existing.handoff;
-      if (existing.kind === 'image' && existing.meta.metaKind === 'image-prepared') {
-        const handoffId = `${state.targetId}:${existing.objectId}:image-prepared`;
-        if (!existingPendingOutboxById.has(handoffId) && existing.handoff.state !== 'completed') {
-          const hasRef = existing.meta.originalExecutionRef !== null;
-          const hasDigest = fact.acquisitionDecisionDigest !== null;
-          if (hasRef !== hasDigest) {
-            return refusedOutput(
-              state,
-              'protocol_fault',
-              'nanohost_object_protocol_fault',
-              `Prepared image ${existing.objectId} failure handoff binding pair (originalExecutionRef, acquisitionDecisionDigest) is half-present.`
-            );
-          }
-          const projection: Record<string, unknown> =
-            existing.meta.originalExecutionRef !== null && fact.acquisitionDecisionDigest !== null
-              ? {
-                  operation: existing.meta.operation,
-                  authoredArtifactId: existing.meta.authoredArtifactId,
-                  authoredArtifactVersion: existing.meta.authoredArtifactVersion,
-                  authoredContentDigest: existing.meta.authoredContentDigest,
-                  inputDigest: existing.meta.inputDigest,
-                  requestId: existing.objectId,
-                  resultDigest: 'failure:effect_failed',
-                  originalExecutionRef: existing.meta.originalExecutionRef,
-                  acquisitionDecisionDigest: fact.acquisitionDecisionDigest,
-                }
-              : {
-                  operation: existing.meta.operation,
-                  authoredArtifactId: existing.meta.authoredArtifactId,
-                  authoredArtifactVersion: existing.meta.authoredArtifactVersion,
-                  authoredContentDigest: existing.meta.authoredContentDigest,
-                  inputDigest: existing.meta.inputDigest,
-                  requestId: existing.objectId,
-                  resultDigest: 'failure:effect_failed',
-                  originalExecutionRef: null,
-                  acquisitionDecisionDigest: null,
-                };
-          outboxOps.push({
-            kind: 'insert',
-            handoffId,
-            targetId: state.targetId,
-            objectId: existing.objectId,
-            handoffKind: 'image-prepared',
-            originalKey: existing.objectId,
-            resultDigest: 'failure:effect_failed',
-            projection,
-            createdAt: observedAt,
-          });
-          startedPendingHandoffs.push({
-            objectId: existing.objectId,
-            handoffKind: 'image-prepared',
-            originalKey: existing.objectId,
-            resultDigest: 'failure:effect_failed',
-            acquisitionDecisionDigest: fact.acquisitionDecisionDigest,
-          });
-        }
-        nextHandoff = {
-          state: 'pending',
-          handoffKind: 'image-prepared',
-          originalKey: existing.objectId,
-          resultDigest: 'failure:effect_failed',
-        };
-      }
       // B-2: Failed NEVER discharges to Forget without independent release proof; advance `run -> absent`.
       const nextWant: DesiredObjectWant = existing.want === 'run' ? 'absent' : existing.want;
-      const desiredRev = nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision;
       const nextRecord: DesiredObjectRecordState = {
         ...existing,
         want: nextWant,
-        desiredRevision: desiredRev,
+        desiredRevision: nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision,
         contactLevel: 2,
         stepOutcome: failOutcome,
         handoff: nextHandoff,
-        allocationState:
-          existing.allocationState === 'open' ? 'closed-failed' : existing.allocationState,
-        obligations: allObligations,
+        allocationState: nextAllocationState('closed-failed'),
+        obligations: nextObligations,
         lastStatus: status,
         ...observedCoords,
         settledAt: nextHandoff.state === 'pending' ? null : observedAt,
         updatedAt: observedAt,
       };
-      workingById.set(existing.objectId, nextRecord);
-      mutatedIds.add(existing.objectId);
-      for (const st of closedSteps) {
-        stepTransitions.push(st);
-        journalStepOps.push({
-          objectId: nextRecord.objectId,
-          targetId: nextRecord.targetId,
-          kind: nextRecord.kind,
-          spec: nextRecord.spec,
-          meta: nextRecord.meta,
-          observedAt,
-          transition: st,
-        });
-      }
-      for (const at of allocTransitions) {
-        allocationTransitions.push(at);
-        journalAllocationOps.push({
-          targetId: nextRecord.targetId,
-          incarnationId: nextRecord.objectId,
-          transition: at,
-        });
-      }
-      if (closedSteps.length > 0 || allocTransitions.length > 0) {
-        coreSettledObjectIds.push(existing.objectId);
-      }
-      observedUpdates.push({ record: toStoredRecord(nextRecord), status, wasSettled });
+      commitRecord(nextRecord, closedSteps, 'closed-failed', status);
       continue;
     }
 
@@ -2641,16 +2522,18 @@ function decideApplySync(
         if (existing.contactLevel === 2 && stableEqual(existing.lastStatus, status)) {
           continue;
         }
-        const nextRecord: DesiredObjectRecordState = {
-          ...existing,
-          contactLevel: 2,
-          lastStatus: status,
-          ...observedCoords,
-          updatedAt: observedAt,
-        };
-        workingById.set(existing.objectId, nextRecord);
-        mutatedIds.add(existing.objectId);
-        observedUpdates.push({ record: toStoredRecord(nextRecord), status, wasSettled });
+        commitRecord(
+          {
+            ...existing,
+            contactLevel: 2,
+            lastStatus: status,
+            ...observedCoords,
+            updatedAt: observedAt,
+          },
+          [],
+          null,
+          status
+        );
         continue;
       }
       const unknownOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
@@ -2658,43 +2541,33 @@ function decideApplySync(
         reason: status.what.length > 0 ? status.what : 'unknown',
         settledAt: observedAt,
       };
-      const { nextObligations, stepTransitions: closedSteps } = closeOpenObligations(
+      const { nextObligations, stepTransitions: closedSteps } = dischargeObligations(
         existing.obligations,
+        'unknown',
         unknownOutcome,
-        observer !== null ? { ...observer } : null,
+        observerRecord,
         null
       );
       // B-2: `unknown` NEVER discharges to `forget`; hold at `want: 'absent'`.
       const nextWant: DesiredObjectWant = existing.want === 'run' ? 'absent' : existing.want;
-      const desiredRev = nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision;
-      const nextRecord: DesiredObjectRecordState = {
-        ...existing,
-        want: nextWant,
-        desiredRevision: desiredRev,
-        contactLevel: 2,
-        stepOutcome: unknownOutcome,
-        obligations: nextObligations,
-        lastStatus: status,
-        ...observedCoords,
-        settledAt: observedAt,
-        updatedAt: observedAt,
-      };
-      workingById.set(existing.objectId, nextRecord);
-      mutatedIds.add(existing.objectId);
-      for (const st of closedSteps) {
-        stepTransitions.push(st);
-        journalStepOps.push({
-          objectId: nextRecord.objectId,
-          targetId: nextRecord.targetId,
-          kind: nextRecord.kind,
-          spec: nextRecord.spec,
-          meta: nextRecord.meta,
-          observedAt,
-          transition: st,
-        });
-      }
-      if (closedSteps.length > 0) coreSettledObjectIds.push(existing.objectId);
-      observedUpdates.push({ record: toStoredRecord(nextRecord), status, wasSettled });
+      commitRecord(
+        {
+          ...existing,
+          want: nextWant,
+          desiredRevision:
+            nextWant !== existing.want ? bumpRevisionOnce() : existing.desiredRevision,
+          contactLevel: 2,
+          stepOutcome: unknownOutcome,
+          obligations: nextObligations,
+          lastStatus: status,
+          ...observedCoords,
+          settledAt: observedAt,
+          updatedAt: observedAt,
+        },
+        closedSteps,
+        null,
+        status
+      );
       continue;
     }
 
@@ -2709,39 +2582,23 @@ function decideApplySync(
         recordNonProof(`Non-sandbox object ${existing.objectId} cannot report phase running.`);
         continue;
       }
-      const createRequestId =
-        typeof existing.spec.createRequestId === 'string' ? existing.spec.createRequestId : null;
-      const allocTransitions: DesiredAllocationTransition[] =
-        existing.allocationState === 'open' && createRequestId !== null
-          ? [{ createRequestId, nextState: 'settled-ready', observedAt }]
-          : [];
-      if (
-        existing.contactLevel === 2 &&
-        stableEqual(existing.lastStatus, status) &&
-        allocTransitions.length === 0
-      ) {
+      const opensReady = existing.allocationState === 'open' && createRequestId !== null;
+      if (existing.contactLevel === 2 && stableEqual(existing.lastStatus, status) && !opensReady) {
         continue;
       }
-      const nextRecord: DesiredObjectRecordState = {
-        ...existing,
-        contactLevel: 2,
-        allocationState:
-          existing.allocationState === 'open' ? 'settled-ready' : existing.allocationState,
-        lastStatus: status,
-        ...observedCoords,
-        updatedAt: observedAt,
-      };
-      workingById.set(existing.objectId, nextRecord);
-      mutatedIds.add(existing.objectId);
-      for (const at of allocTransitions) {
-        allocationTransitions.push(at);
-        journalAllocationOps.push({
-          targetId: nextRecord.targetId,
-          incarnationId: nextRecord.objectId,
-          transition: at,
-        });
-      }
-      observedUpdates.push({ record: toStoredRecord(nextRecord), status, wasSettled });
+      commitRecord(
+        {
+          ...existing,
+          contactLevel: 2,
+          allocationState: nextAllocationState('settled-ready'),
+          lastStatus: status,
+          ...observedCoords,
+          updatedAt: observedAt,
+        },
+        [],
+        'settled-ready',
+        status
+      );
       continue;
     }
 
@@ -2749,16 +2606,18 @@ function decideApplySync(
     if (existing.contactLevel === 2 && stableEqual(existing.lastStatus, status)) {
       continue;
     }
-    const nextRecord: DesiredObjectRecordState = {
-      ...existing,
-      contactLevel: 2,
-      lastStatus: status,
-      ...observedCoords,
-      updatedAt: observedAt,
-    };
-    workingById.set(existing.objectId, nextRecord);
-    mutatedIds.add(existing.objectId);
-    observedUpdates.push({ record: toStoredRecord(nextRecord), status, wasSettled });
+    commitRecord(
+      {
+        ...existing,
+        contactLevel: 2,
+        lastStatus: status,
+        ...observedCoords,
+        updatedAt: observedAt,
+      },
+      [],
+      null,
+      status
+    );
   }
 
   // 6. Close omitted previously-sent `Forget` rows (`forgottenAt = observedAt`) and bump revision when membership changes.
@@ -2783,7 +2642,8 @@ function decideApplySync(
     }
   }
   if (closedBuildDigests.size > 0) {
-    const stillReferencedDigests = new Set<string>();
+    // K5 (A-1): a blob stays while any active row of any target references it.
+    const stillReferencedDigests = new Set<string>(state.blobDigestsReferencedElsewhere);
     for (const row of workingById.values()) {
       if (
         row.forgottenAt === null &&
@@ -2830,7 +2690,9 @@ function decideApplySync(
 
   const emittedRecords: StoredNanoHostDesiredObject[] = [];
   for (const row of remainingActive) {
-    const nextContactLevel: DesiredContactLevel = row.contactLevel === 0 ? 1 : row.contactLevel;
+    // A Forget sent for an object the Host never saw exposes nothing (contact stays 0).
+    const nextContactLevel: DesiredContactLevel =
+      row.contactLevel === 0 && row.want !== 'forget' ? 1 : row.contactLevel;
     const nextRunSent =
       row.want === 'run' &&
       (row.meta.runSentRevision === null || row.meta.runSentRevision < row.desiredRevision)
@@ -3047,35 +2909,11 @@ function decideCompleteHandoff(
   );
   const nextObligations = event.idleDeleteClosed
     ? existing.obligations.map((o) =>
-        o.kind === 'idle-delete' && o.open ? { ...o, open: false } : o
+        obligationDischargedBy(o, 'idle-delete-receipt') ? { ...o, open: false } : o
       )
     : existing.obligations;
-  const releaseProofVerified =
-    (existing.lastStatus !== null && existing.lastStatus.phase === 'absent') ||
-    (existing.meta.metaKind === 'sandbox' && existing.meta.retainedExactStopProof !== null);
-  const awaitsAttachedStorageDelete =
-    existing.meta.metaKind === 'sandbox' &&
-    existing.meta.deleteObligationRegistered &&
-    existing.meta.retainedExactStopProof !== null &&
-    Object.keys(existing.meta.retainedExactStopProof.writerObservation).length === 0 &&
-    isPlainObject(existing.spec.storage) &&
-    !existing.obligations.some((o) => o.kind === 'idle-delete');
-  const forgettable = canDischargeToForget({
-    kind: existing.kind,
-    want: existing.want,
-    lastStatus: existing.lastStatus,
-    obligations: nextObligations,
-    hasPendingHandoff: remainingOtherPending,
-    releaseProofVerified,
-    awaitsAttachedStorageDelete,
-  });
-  const nextWant: DesiredObjectWant = forgettable ? 'forget' : existing.want;
-  const nextRevision =
-    nextWant !== existing.want ? state.targetRevision.revision + 1 : state.targetRevision.revision;
-  const nextRecord: DesiredObjectRecordState = {
+  const completedRecord: DesiredObjectRecordState = {
     ...existing,
-    want: nextWant,
-    desiredRevision: nextWant !== existing.want ? nextRevision : existing.desiredRevision,
     handoff: {
       state: 'completed',
       handoffId: event.handoffId,
@@ -3087,6 +2925,15 @@ function decideCompleteHandoff(
     obligations: nextObligations,
     settledAt: existing.settledAt !== null ? existing.settledAt : event.observedAt,
     updatedAt: event.observedAt,
+  };
+  const forgettable = canDischargeToForget(completedRecord, remainingOtherPending, false);
+  const nextWant: DesiredObjectWant = forgettable ? 'forget' : existing.want;
+  const nextRevision =
+    nextWant !== existing.want ? state.targetRevision.revision + 1 : state.targetRevision.revision;
+  const nextRecord: DesiredObjectRecordState = {
+    ...completedRecord,
+    want: nextWant,
+    desiredRevision: nextWant !== existing.want ? nextRevision : existing.desiredRevision,
   };
   return {
     disposition: 'mutated',

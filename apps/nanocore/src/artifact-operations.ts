@@ -36,8 +36,7 @@ import {
   isWorkspaceOperationAuthorized,
 } from './auth/operation-authorizer.js';
 import { isArtifactVisible } from './auth/thread-visibility.js';
-import { createWorkerContextPackageAuthorityReader } from './context/worker-context-authorities.js';
-import { readWorkerContextPackageTrace } from './context/worker-context-package.js';
+import { readCurrentWorkerContextTrace } from './context/worker-context-authorities.js';
 import { type CommandRequestRecord, type FsStore, StoreRecordNotFoundError } from './lib/store.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
 import type { FamilyImplementations } from './operation-contract.js';
@@ -704,7 +703,7 @@ export function createArtifactOperationImplementations(
                 );
               }
               if (review.materialProposal !== null) {
-                assertArtifactReviewProposalTrace(coreDb, store, workspaceDb, review);
+                await assertArtifactReviewProposalTrace(coreDb, store, workspaceDb, review);
               }
               if (
                 store
@@ -843,7 +842,7 @@ export function createArtifactOperationImplementations(
               const review = getArtifactReview(workspaceDb, artifactId, artifactVersion);
               const artifact = requireCurrentReviewedArtifact(store, review);
               if (input.decision === 'accepted' && review.materialProposal !== null) {
-                assertArtifactReviewProposalTrace(coreDb, store, workspaceDb, review);
+                await assertArtifactReviewProposalTrace(coreDb, store, workspaceDb, review);
               }
               const command = ControlReviewCommandInputSchema.parse({
                 mode: 'decide',
@@ -973,12 +972,12 @@ function requireCurrentReviewedArtifact(
  * @param review Review whose immutable proposal must be present exactly once.
  * @throws ArtifactAuthorityError when strict trace proof is absent or contradictory.
  */
-function assertArtifactReviewProposalTrace(
+async function assertArtifactReviewProposalTrace(
   coreDb: CoreDb | undefined,
   store: FsStore,
   workspaceDb: WorkspaceDb,
   review: ArtifactReviewView
-): void {
+): Promise<void> {
   if (
     !coreDb ||
     !review.sourceThreadId ||
@@ -989,8 +988,10 @@ function assertArtifactReviewProposalTrace(
   }
   try {
     const proposal = review.materialProposal;
-    const trace = readWorkerContextPackageTrace({
-      authorities: createWorkerContextPackageAuthorityReader({ coreDb, store, workspaceDb }),
+    const trace = await readCurrentWorkerContextTrace({
+      coreDb,
+      store,
+      workspaceDb,
       workspaceId: review.workspaceId,
       threadId: review.sourceThreadId,
       turnId: review.sourceTurnId,
