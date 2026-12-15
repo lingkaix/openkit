@@ -945,6 +945,10 @@ export function createCoreWriteEntry<
   const workspacePeerQueries = {
     'nanohost.core-workspace-unknown-image': true,
     'nanohost.core-workspace-provenance': true,
+    'nanohost.core-workspace-carriage': true,
+    'nanohost.core-workspace-provider-authority': true,
+    'nanohost.core-workspace-provider-effect': true,
+    'nanohost.core-workspace-member-close': true,
     'nanohost.core-workspace-release-proof': true,
     'nanohost.core-workspace-create-proof': true,
     'nanohost.core-workspace-cleanup-create': true,

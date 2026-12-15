@@ -1,15 +1,23 @@
 import { Buffer } from 'node:buffer';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, parentPort } from 'node:worker_threads';
 import { readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   getNanoHostTransportTokenRecord,
   isNanoHostTransportIdentityActive,
 } from '../auth/nanohost-transport-token-store.js';
-import { DeploymentAdminRequiredError } from '../auth/operation-authorizer.js';
+import {
+  currentWorkerLineageWorkspaceAuthority,
+  DeploymentAdminRequiredError,
+} from '../auth/operation-authorizer.js';
+import {
+  registerWorkspaceMembershipReader,
+  workspaceMemberReadColumns,
+} from '../auth/workspace-membership-context.js';
 import {
   getAttentionForRecipientInDb,
   pageAttentionForRecipientInDb,
@@ -66,6 +74,7 @@ import {
 } from '../runtime/execution-reconciler.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
 import { readHarnessLoginBinding } from '../runtime/harness-login-authority.js';
+import { assertCurrentSchedulerRetirementSelection } from '../runtime/harness-login-selection.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import { hasNoWorkerPlacement, readResidentWorker } from '../runtime/nanohost-attempt-records.js';
@@ -107,6 +116,7 @@ import {
   requireNanoHostPhysicalEpoch,
   requireStoredNanoHostPhysicalEpoch,
 } from '../runtime/nanohost-runtime-target-records.js';
+import type { WorkerProviderCredentialBinding } from '../runtime/provider-credential-binding.js';
 import type { RuntimeCredentialWithdrawal } from '../runtime/types.js';
 import {
   getWorkerBackendSession,
@@ -126,6 +136,7 @@ import { planWorkerControlRestore } from '../runtime/worker-control-rebuild.js';
 import { listWorkerControlAcceptedEvents } from '../runtime/worker-control-records.js';
 import { listWorkerControlRejectedEvidenceForWorkspace } from '../runtime/worker-control-rejected-evidence.js';
 import { matchesAcceptedWorkerControlSequence } from '../runtime/worker-control-sequences.js';
+import { assertCurrentWorkerCredentialAuthority } from '../runtime/worker-credential-authority.js';
 import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-settlements-records.js';
 import {
   getWorkerStorageBinding,
@@ -139,7 +150,10 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
-import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
+import {
+  getVaultInjectionReceipt,
+  listVaultInjectionReceipts,
+} from '../vault-injection-receipts.js';
 import {
   getCommandRequestRecordFromDb,
   readAppliedNanoHostPhysicalEpochFence,
@@ -183,7 +197,13 @@ import {
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from './db.js';
-import { coreDbPath, serverStoragePath, userDbPath, workspaceDbPath } from './fs-layout.js';
+import {
+  coreDbPath,
+  serverStoragePath,
+  userDbPath,
+  workspaceDbPath,
+  workspaceGenerationPath,
+} from './fs-layout.js';
 import {
   readActiveParticipantLaunchesWithJoinCommit,
   readDurableOriginalCommitByKey,
@@ -228,6 +248,7 @@ import {
   readSandboxTurnAdmission,
   releasedPreT1Bind,
 } from './sandbox-turn-admission-reads.js';
+import { workspaceMembers } from './schema/workspace-membership.js';
 import { serverWorkProductQueries } from './server-thread-records.js';
 import { readServerCallUsageIds } from './server-work-call.js';
 import { inspectServerWorkContainmentEvidence } from './server-work-evidence.js';
@@ -1468,6 +1489,49 @@ function releaseProof(
   }
   return physical;
 }
+type CredentialConsumer = Parameters<typeof assertCurrentWorkerCredentialAuthority>[1];
+
+/** Verify persisted Provider authority in the same snapshot as the calling launch or delivery. */
+function providerExpiry(
+  core: CoreDb,
+  consumer: CredentialConsumer,
+  binding: WorkerProviderCredentialBinding
+) {
+  const declaration = consumer.credentials.declarations.find(
+    (value) => value.id === binding.declarationId
+  );
+  if (!declaration || declaration.visibility !== 'sandbox-provider')
+    throw new Error('Provider declaration is unavailable.');
+  const { grant, reference } = assertCurrentWorkerCredentialAuthority(
+    core,
+    consumer,
+    () => new Date().toISOString(),
+    declaration
+  );
+  const plan = getVaultInjectionPlan(core, binding.planId);
+  if (
+    grant.grantId !== binding.grantId ||
+    reference.referenceId !== binding.vaultReferenceId ||
+    reference.currentVersion !== binding.materialVersion ||
+    !plan ||
+    plan.status !== 'active' ||
+    plan.grantId !== binding.grantId ||
+    plan.packageSnapshotId !== consumer.snapshotId ||
+    plan.injectionVisibility !== 'backend-provider' ||
+    plan.targetEnvVarName !== binding.credentialKey ||
+    !currentWorkerLineageWorkspaceAuthority(
+      core,
+      { ...consumer.scope, packageSnapshotId: consumer.snapshotId },
+      'network.egress',
+      true
+    )
+  )
+    throw new Error(
+      'Provider supply has no current exact grant, generation and network authority.'
+    );
+  return grant.expiresAt;
+}
+
 const pairedQueries = {
   'nanohost.core-handle-evidence': (
     { core, sqlite }: NativeCorePair,
@@ -1870,6 +1934,9 @@ const pairedQueries = {
       launchId: unknown;
       original: Parameters<typeof readSandboxTurnAdmission>[1] | null;
       launch: {
+        attemptId: string;
+        consumer: CredentialConsumer;
+        providers: readonly WorkerProviderCredentialBinding[];
         workspaceId: string;
         incarnationId: string;
         sandboxBindingRef: string;
@@ -1926,10 +1993,48 @@ const pairedQueries = {
       )
     )
       throw new Error('NanoHost carriage requires the original rc2 participant claim.');
+    if (!('workspaceDb' in pair) || !pair.workspaceDb)
+      throw new Error('Launch requires its Workspace.');
+    const { consumer, attemptId } = launch;
+    const attempt = fixedEffectAttempt(core, attemptId);
+    if (
+      attempt.inputRef !== consumer.snapshotId ||
+      attempt.workspaceId !== launch.workspaceId ||
+      attempt.launchId !== launch.launchId ||
+      consumer.scope.launchId !== launch.launchId ||
+      consumer.scope.workspaceId !== launch.workspaceId
+    )
+      throw new Error('NanoHost launch lost its original admission.');
+    assertCurrentSchedulerRetirementSelection(core, {
+      attemptId,
+      stage: 'carriage',
+      expectedPackageSnapshotId: consumer.snapshotId,
+      whenPresent: true,
+    });
+    const credentials = consumer.credentials.declarations.map((declaration) => {
+      const { grant, reference } = assertCurrentWorkerCredentialAuthority(
+        core,
+        consumer,
+        () => new Date().toISOString(),
+        declaration
+      );
+      return {
+        id: declaration.id,
+        expiresAt: grant.expiresAt,
+        referenceId: reference.referenceId,
+        currentVersion: reference.currentVersion,
+      };
+    });
+    const providerExpiries = launch.providers.map((binding) =>
+      providerExpiry(core, consumer, binding)
+    );
     return {
       proof,
       currentBinding,
       admission: {
+        attempt,
+        credentials,
+        providerExpiries,
         resident: residentLaunches(sqlite, launch.sandboxBindingRef).includes(launch.launchId),
         storage: getWorkerStorageBinding({ sqlite }, { storageRef: launch.storageRef }),
         native: launch.submittedId ? submittedAttempt(pair, launch.submittedId) : null,
@@ -2651,7 +2756,84 @@ const pairedQueries = {
   },
 } as const;
 type WorkspaceEvidence = NativeCorePair & { workspaceDb: WorkspaceDb };
+
+// The synchronous authorizer may consult only the Workspace already pinned by this
+// verified read. No second opener, retained connection or membership cache.
+let membershipPeer: WorkspaceDb | undefined;
+const membershipQueries = {
+  'nanohost.core-workspace-provider-authority': (
+    { core }: WorkspaceEvidence,
+    workspaceId: string,
+    consumer: CredentialConsumer,
+    bindings: readonly WorkerProviderCredentialBinding[],
+    requireReceipt: boolean
+  ) =>
+    bindings.map((binding) => {
+      if (workspaceId !== consumer.scope.workspaceId)
+        throw new Error('Provider Workspace changed.');
+      const expiresAt = providerExpiry(core, consumer, binding);
+      if (requireReceipt) {
+        const receipt = getVaultInjectionReceipt(core, binding.receiptId);
+        if (
+          !receipt ||
+          receipt.revocationStatus !== 'active' ||
+          receipt.planId !== binding.planId ||
+          receipt.grantId !== binding.grantId ||
+          receipt.launchId !== consumer.scope.launchId
+        )
+          throw new Error('Provider canonical receipt is incomplete.');
+      }
+      return expiresAt;
+    }),
+  'nanohost.core-workspace-provider-effect': (
+    pair: WorkspaceEvidence,
+    workspaceId: string,
+    subject: Parameters<(typeof pairedQueries)['nanohost.core-fixed-effect']>[1],
+    consumer: CredentialConsumer,
+    binding: WorkerProviderCredentialBinding
+  ) => {
+    if (
+      consumer.snapshotId !== subject.packageSnapshotId ||
+      consumer.scope.workspaceId !== workspaceId
+    )
+      throw new Error('Provider effect belongs to a different package.');
+    const facts = pairedQueries['nanohost.core-fixed-effect'](pair, subject);
+    if (
+      !facts ||
+      facts.attempt.workspaceId !== workspaceId ||
+      facts.attempt.launchId !== consumer.scope.launchId
+    )
+      throw new Error('Provider delivery no longer has its original attempt.');
+    return { facts, expiresAt: providerExpiry(pair.core, consumer, binding) };
+  },
+  'nanohost.core-workspace-carriage': (
+    pair: WorkspaceEvidence,
+    workspaceId: string,
+    input: Parameters<(typeof pairedQueries)['nanohost.core-carriage']>[1]
+  ) => {
+    if (input.launch?.workspaceId !== workspaceId) throw new Error('Missing launch Workspace.');
+    return pairedQueries['nanohost.core-carriage'](pair, input);
+  },
+  'nanohost.core-workspace-member-close': (
+    pair: WorkspaceEvidence,
+    workspaceId: string,
+    input: Parameters<typeof readNanoHostIdleCloseAuthority>[1],
+    operationId: string,
+    sequence: number,
+    successorAttemptId: string
+  ) => {
+    // B09 eligibility can lapse after the Native member seal; a lapse drains A.
+    assertCurrentSchedulerRetirementSelection(pair.core, {
+      attemptId: successorAttemptId,
+      stage: 'seal',
+      warmHandoff: true,
+      expectedWorkspaceId: workspaceId,
+    });
+    return pairedQueries['nanohost.core-dispatched-close'](pair, input, operationId, sequence);
+  },
+};
 const workspaceQueries = {
+  ...membershipQueries,
   'nanohost.core-workspace-unknown-image': (
     { core, sqlite, workspaceDb }: WorkspaceEvidence,
     workspaceId: string,
@@ -3171,7 +3353,17 @@ function executeSnapshot(
               workspacePeer,
               workspacePeer.openingGeneration,
               request.deadline,
-              (workspace) => execute(bindWorkspaceSqlite(workspace, root, workspaceId))
+              (workspace) => {
+                const db = bindWorkspaceSqlite(workspace, root, workspaceId);
+                if (!Object.hasOwn(membershipQueries, request.queryName)) return execute(db);
+                if (membershipPeer) throw new Error('Nested Workspace authority observation.');
+                membershipPeer = db;
+                try {
+                  return execute(db);
+                } finally {
+                  membershipPeer = undefined;
+                }
+              }
             );
           }
         )
@@ -3561,6 +3753,45 @@ export function createCoreWriteReadWorkerState(
 // Run as dedicated off-Main read worker only when launched as a worker thread entrypoint.
 if (!isMainThread && parentPort !== null) {
   const port = parentPort;
+  registerWorkspaceMembershipReader({
+    readWorkspaceSnapshot(dataRoot, workspaceId, generation, selection) {
+      const peer = membershipPeer;
+      const keys = selection?.memberUserIds;
+      if (
+        !peer ||
+        peer.dataRoot !== dataRoot ||
+        peer.workspaceId !== workspaceId ||
+        peer.sqlite.name !==
+          workspaceGenerationPath(
+            join(dataRoot, 'workspaces', workspaceId),
+            workspaceId,
+            generation
+          ) ||
+        !selection ||
+        !keys?.length ||
+        keys.length > 2 ||
+        selection.listMembers ||
+        selection.listInvitations ||
+        selection.invitationId !== undefined ||
+        selection.inviteeUserId !== undefined
+      )
+        return null;
+      const members = drizzle(peer.sqlite)
+        .select(workspaceMemberReadColumns)
+        .from(workspaceMembers)
+        .where(
+          and(
+            eq(workspaceMembers.workspaceId, workspaceId),
+            inArray(workspaceMembers.userId, [...keys])
+          )
+        )
+        .all();
+      return { dataRoot, workspaceId, generation, members, invitations: [] };
+    },
+    closeHandle() {
+      /* The enclosing verified snapshot owns the handle. */
+    },
+  });
   const state = createCoreWriteReadWorkerState();
   port.on('message', (value: CoreWriteReadWorkerRequest) => {
     const reply = state.handleMessage(value);

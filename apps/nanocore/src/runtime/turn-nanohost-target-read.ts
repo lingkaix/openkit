@@ -1,5 +1,6 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
-
 import { OperationError } from '../operation-error.js';
 import type { StorageResult } from '../storage/core-write-ports.js';
 import {
@@ -14,6 +15,10 @@ import {
 } from '../storage/nanohost-transport-owner.js';
 import type { AgentEnvironmentPackagePreview } from './agent-environment.js';
 import type { InspectNanoHostHarnessContinuityInput } from './nanohost-harness-records.js';
+import type {
+  WorkerProviderAccessShapeReader,
+  WorkerProviderCredentialBinding,
+} from './provider-credential-binding.js';
 import type { TaskSteerRunTarget } from './types.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from './worker-governance-backend.js';
@@ -25,6 +30,38 @@ interface TurnHarnessSubject {
   readonly attemptId: string;
   readonly harnessHandleId: string;
   readonly harnessInstanceId: string;
+}
+
+/** Authority needs the reference declarations and the consumer identity, never supplied values. */
+export function turnCredentialConsumer(pkg: AgentEnvironmentPackage) {
+  return {
+    scope: pkg.scope,
+    snapshotId: pkg.snapshotId,
+    agent: { agentId: pkg.agent.agentId },
+    credentials: pkg.credentials,
+  };
+}
+
+/** Recheck the live profile and expiry after the durable observation, including at enqueue. */
+export function assertProviderDelivery(
+  bindings: readonly WorkerProviderCredentialBinding[],
+  expiries: readonly (string | null)[],
+  readShape: WorkerProviderAccessShapeReader | undefined
+) {
+  if (
+    bindings.length !== expiries.length ||
+    bindings.some((binding, index) => {
+      const expiry = expiries[index];
+      return (
+        expiry === undefined ||
+        (expiry !== null && !(Date.parse(expiry) > Date.now())) ||
+        (readShape && !isDeepStrictEqual(readShape(binding.profileId), binding.accessShape))
+      );
+    })
+  )
+    throw new Error(
+      'Provider supply has no current exact grant, generation and network authority.'
+    );
 }
 
 /** Read the named, verified snapshots for this Turn. Never substitute the root for a refused owner. */

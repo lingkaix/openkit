@@ -45,7 +45,6 @@ import { ArtifactAuthorityError } from '../artifact-authority.js';
 import {
   currentScheduledTurnWorkspaceAuthority,
   currentSchedulerAdmissionWorkspaceAuthority,
-  currentWorkerLineageWorkspaceAuthority,
   readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
 import { canDiscloseThreadToAudience, isThreadVisible } from '../auth/thread-visibility.js';
@@ -137,11 +136,13 @@ import { publishCoreJournal } from './core-journal-owner.js';
 import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
 import { harnessSlotRequest } from './nanohost-harness-records.js';
 import {
+  assertProviderDelivery,
   collectionIdentityFromBinding,
   packageWorkerStorageWorkSlotRef,
   planNanoHostSessionAsyncHelper,
   readTurnNanoHostRuntimeTarget,
   TurnNanoHostReads,
+  turnCredentialConsumer,
   waitForNanoHostTargetPublicationHelper,
 } from './turn-nanohost-target-read.js';
 
@@ -184,7 +185,6 @@ import type {
 } from './execution-step-journal.js';
 import type { HarnessLoginContext } from './harness-login-authority.js';
 import {
-  assertCurrentSchedulerRetirementSelection,
   type PreparedHarnessLoginSelection,
   readHarnessLoginDeparture,
   readHarnessLoginThread,
@@ -1535,28 +1535,28 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           ]))
         )
           throw new Error('NanoHost member close no longer matches the sealed original.');
-        const { currentReceipt, dispatched } = await this.observations.snapshot(
-          'nanohost.core-dispatched-close',
-          [
-            {
-              harnessInstanceId: command.harnessInstanceId,
-              harnessBindingRef: session.harnessBindingRef,
-              launchId: session.environmentPackage.scope.launchId,
-              harnessHandleId: session.harnessHandleId,
-            },
-            command.operationId,
-            command.sequence,
-          ]
-        );
+        const closeSubject = {
+          harnessInstanceId: command.harnessInstanceId,
+          harnessBindingRef: session.harnessBindingRef,
+          launchId: session.environmentPackage.scope.launchId,
+          harnessHandleId: session.harnessHandleId,
+        };
+        const { currentReceipt, dispatched } =
+          idleClose.memberHandoff && idleClose.successorAttemptId
+            ? await this.observations.snapshot('nanohost.core-workspace-member-close', [
+                session.environmentPackage.scope.workspaceId,
+                closeSubject,
+                command.operationId,
+                command.sequence,
+                idleClose.successorAttemptId,
+              ])
+            : await this.observations.snapshot('nanohost.core-dispatched-close', [
+                closeSubject,
+                command.operationId,
+                command.sequence,
+              ]);
         signal?.throwIfAborted();
-        // B09 eligibility can lapse after the Native member seal; a lapse drains A.
-        if (idleClose.memberHandoff && idleClose.successorAttemptId) {
-          assertCurrentSchedulerRetirementSelection(this.coreDb, {
-            attemptId: idleClose.successorAttemptId,
-            stage: 'seal',
-            warmHandoff: true,
-          });
-        }
+
         if (idleClose.memberHandoff && pending.closeDeparture?.expectedReferenceId)
           throw new Error('NanoHost credential exposure requires physical retirement (M7).');
 
@@ -1678,35 +1678,45 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (!child.carriage.bindingRef)
         throw new Error('NanoHost command has no original Harness binding.');
       const run = session?.runAdmission;
-      const { proof, currentBinding, admission } = await this.observations.snapshot(
-        'nanohost.core-carriage',
-        [
-          {
-            harnessInstanceId: command.harnessInstanceId,
-            bindingRef: child.carriage.bindingRef,
-            operationId: command.operationId,
-            sequence: command.sequence,
-            harnessHandleId: prepared.command.body.harnessHandleId,
-            launchId: prepared.command.body.launchId,
-            original: run && (mayLaunch || pending.requiresTurnAdmission) ? run.original : null,
-            launch:
-              session && mayLaunch
-                ? {
-                    workspaceId: session.environmentPackage.scope.workspaceId,
-                    incarnationId: session.sharedHarness.sandbox.sandboxRuntimeId,
-                    sandboxBindingRef: session.sharedHarness.sandbox.sandboxBindingRef,
-                    storageRef: session.sharedHarness.sandbox.workerStorageBinding.storageRef,
-                    launchId: session.environmentPackage.scope.launchId,
-                    bindingId: session.harnessHandleId,
-                    ...(command.operation === 'session.open'
-                      ? { originalLaunchRef: command.operationId }
-                      : {}),
-                    submittedId: command.operation === 'turn.start' ? session.attemptId : null,
-                  }
-                : null,
-          },
-        ]
-      );
+      const launchFacts =
+        session && mayLaunch
+          ? structuredClone({
+              attemptId: session.attemptId,
+              consumer: turnCredentialConsumer(session.environmentPackage),
+              providers: session.providerBindings,
+            })
+          : null;
+      const subject = {
+        harnessInstanceId: command.harnessInstanceId,
+        bindingRef: child.carriage.bindingRef,
+        operationId: command.operationId,
+        sequence: command.sequence,
+        harnessHandleId: prepared.command.body.harnessHandleId,
+        launchId: prepared.command.body.launchId,
+        original: run && (mayLaunch || pending.requiresTurnAdmission) ? run.original : null,
+        launch:
+          session && launchFacts
+            ? {
+                ...launchFacts,
+                workspaceId: session.environmentPackage.scope.workspaceId,
+                incarnationId: session.sharedHarness.sandbox.sandboxRuntimeId,
+                sandboxBindingRef: session.sharedHarness.sandbox.sandboxBindingRef,
+                storageRef: session.sharedHarness.sandbox.workerStorageBinding.storageRef,
+                launchId: session.environmentPackage.scope.launchId,
+                bindingId: session.harnessHandleId,
+                ...(command.operation === 'session.open'
+                  ? { originalLaunchRef: command.operationId }
+                  : {}),
+                submittedId: command.operation === 'turn.start' ? session.attemptId : null,
+              }
+            : null,
+      };
+      const { proof, currentBinding, admission } = subject.launch
+        ? await this.observations.snapshot('nanohost.core-workspace-carriage', [
+            subject.launch.workspaceId,
+            subject,
+          ])
+        : await this.observations.snapshot('nanohost.core-carriage', [subject]);
       signal?.throwIfAborted();
       requireCurrentInvocation();
       if (session?.runAdmission !== run)
@@ -1716,27 +1726,27 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         run.assertRunning(proof.participantId);
       }
       if (session && mayLaunch) {
-        const workspace = readWorkspaceLifecycle(
-          this.coreDb.sqlite,
-          session.environmentPackage.scope.workspaceId
-        );
         if (
           !admission?.resident ||
-          workspace?.state !== 'active' ||
-          workspace.generation !== admission.generation
+          !launchFacts ||
+          launchFacts.attemptId !== session.attemptId ||
+          !isDeepStrictEqual(
+            launchFacts.consumer,
+            turnCredentialConsumer(session.environmentPackage)
+          ) ||
+          !isDeepStrictEqual(launchFacts.providers, session.providerBindings)
         )
           throw new WorkerGovernanceCapacityUnavailableError(
             'NanoHost rc2 has no free AgentSession participant place.'
           );
         collectionIdentityFromBinding(session, 'baseline', admission.storage);
         const { environmentPackage } = session;
-        assertCurrentWorkerCredentialAuthority(this.coreDb, environmentPackage);
-        assertCurrentSchedulerRetirementSelection(this.coreDb, {
-          attemptId: session.attemptId,
-          stage: 'carriage',
-          expectedPackageSnapshotId: environmentPackage.snapshotId,
-          whenPresent: true,
-        });
+        if (
+          admission.credentials.some(
+            (value) => value.expiresAt && !(Date.parse(value.expiresAt) > Date.now())
+          )
+        )
+          throw new Error('NanoHost launch credential expired during carriage.');
         for (const declaration of environmentPackage.credentials.declarations) {
           if (declaration.visibility !== 'runtime-env' && declaration.visibility !== 'runtime-file')
             continue;
@@ -1747,21 +1757,20 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 ? item.targetEnvVarName === declaration.targetEnvVarName
                 : item.targetPath === declaration.targetPath)
           );
-          const { reference } = assertCurrentWorkerCredentialAuthority(
-            this.coreDb,
-            environmentPackage,
-            () => new Date().toISOString(),
-            declaration
-          );
+          const reference = admission.credentials.find((value) => value.id === declaration.id);
+          if (!reference) throw new Error('NanoHost launch credential is unavailable.');
           if (
             carried?.vaultReferenceId !== reference.referenceId ||
             carried.materialVersion !== reference.currentVersion
           )
             throw new Error('NanoHost launch credential material changed before carriage.');
         }
-        for (const binding of session.providerBindings)
-          this.assertProviderBindingAuthority(environmentPackage, binding);
-        const attempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
+        assertProviderDelivery(
+          session.providerBindings,
+          admission.providerExpiries,
+          this.readProviderAccessShape
+        );
+        const attempt = admission.attempt;
         if (
           session.turnStopSettlement !== null ||
           attempt.phase !== 'open' ||
@@ -5990,8 +5999,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       // Raw Provider values remain forbidden; only the governed reference-only path is enabled.
       throw new Error('NanoHost Provider credential materialization is not supported.', { cause });
     }
-    for (const binding of providerBindings)
-      this.assertProviderBindingAuthority(environmentPackage, binding);
+    await this.assertProviderBindingAuthority(environmentPackage, providerBindings);
     const runtimeCredentialValues = nanoHostRuntimeEnvironment(context.runtimeEnvCredentials ?? []);
     const runtimeCredentialBindings = nanoHostRuntimeCredentialBindings(
       context.runtimeFileCredentials ?? [],
@@ -6975,7 +6983,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): Promise<void> {
     const session = this.requireSession(materialization.packageSnapshotId);
     const beforeRun = admitSandboxTurn ? { workspaceDb, admit: admitSandboxTurn } : undefined;
-    this.assertProviderProtection(session);
+    await this.assertProviderProtection(session);
     await this.workspaceCollectionIdentity(session, 'baseline');
     const storage = await this.observations.snapshot('nanohost.sandbox-storage', [
       session.sharedHarness.sandbox.sandboxBindingRef,
@@ -7353,70 +7361,53 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   };
 
   /** Current Core facts stay conjunctive with placement proof and configuration identity. */
-  private assertProviderBindingAuthority(
+  private async assertProviderBindingAuthority(
     environmentPackage: AgentEnvironmentPackage,
-    binding: WorkerProviderCredentialBinding
+    bindings: readonly WorkerProviderCredentialBinding[],
+    requireReceipt = false
   ) {
-    const declaration = environmentPackage.credentials.declarations.find(
-      (value) => value.id === binding.declarationId
-    );
-    if (!declaration || declaration.visibility !== 'sandbox-provider')
-      throw new Error('Provider declaration is unavailable.');
-    const current = assertCurrentWorkerCredentialAuthority(
-      this.coreDb,
-      environmentPackage,
-      () => new Date().toISOString(),
-      declaration
-    );
-    const plan = getVaultInjectionPlan(this.coreDb, binding.planId);
-    if (
-      current.reference.referenceId !== binding.vaultReferenceId ||
-      current.reference.currentVersion !== binding.materialVersion ||
-      !plan ||
-      plan.status !== 'active' ||
-      plan.grantId !== binding.grantId ||
-      plan.packageSnapshotId !== environmentPackage.snapshotId ||
-      plan.injectionVisibility !== 'backend-provider' ||
-      plan.targetEnvVarName !== binding.credentialKey ||
-      (this.readProviderAccessShape &&
-        !isDeepStrictEqual(this.readProviderAccessShape(binding.profileId), binding.accessShape)) ||
-      !currentWorkerLineageWorkspaceAuthority(
-        this.coreDb,
-        { ...environmentPackage.scope, packageSnapshotId: environmentPackage.snapshotId },
-        'network.egress',
-        true
+    const consumer = turnCredentialConsumer(environmentPackage);
+    const pinned = structuredClone({ consumer, bindings });
+    const expiries = bindings.length
+      ? await this.observations.snapshot('nanohost.core-workspace-provider-authority', [
+          consumer.scope.workspaceId,
+          consumer,
+          bindings,
+          requireReceipt,
+        ])
+      : [];
+    const assertCurrent = () => {
+      if (
+        !isDeepStrictEqual(pinned.consumer, turnCredentialConsumer(environmentPackage)) ||
+        !isDeepStrictEqual(pinned.bindings, bindings)
       )
-    ) {
-      throw new Error(
-        'Provider supply has no current exact grant, generation and network authority.'
-      );
-    }
-    return current;
+        throw new Error('Provider binding changed during inspection.');
+      assertProviderDelivery(bindings, expiries, this.readProviderAccessShape);
+    };
+    assertCurrent();
+    return { assertCurrent, expiresAt: expiries[0] };
   }
 
   /** Both preparation and submit independently refuse missing or stale Provider completion. */
-  private assertProviderProtection(session: NanoHostBackendTurnSession): void {
+  private async assertProviderProtection(session: NanoHostBackendTurnSession) {
+    const bindings = session.providerBindings;
+    await this.assertProviderBindingAuthority(session.environmentPackage, bindings, true);
+    if (
+      session.providerBindings !== bindings ||
+      this.sessions.get(session.environmentPackage.snapshotId) !== session
+    )
+      throw new Error('Provider session changed during inspection.');
     requireWorkerProviderBindings(
       session.environmentPackage,
       session.providerBindings,
       this.readProviderAccessShape
     );
     for (const binding of session.providerBindings) {
-      this.assertProviderBindingAuthority(session.environmentPackage, binding);
       const proofs = session.providerProtections.filter(
         (proof) => proof.planId === binding.planId && proof.receiptId === binding.receiptId
       );
       if (proofs.length !== 1) throw new Error('Provider protection is incomplete.');
       requireWorkerProviderProtection(binding, proofs[0]);
-      const receipt = getVaultInjectionReceipt(this.coreDb, binding.receiptId);
-      if (
-        !receipt ||
-        receipt.revocationStatus !== 'active' ||
-        receipt.planId !== binding.planId ||
-        receipt.grantId !== binding.grantId ||
-        receipt.launchId !== session.environmentPackage.scope.launchId
-      )
-        throw new Error('Provider canonical receipt is incomplete.');
     }
   }
 
@@ -7454,7 +7445,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     )
       throw new Error('Inspect the original Provider receipt; delivery will not replay.');
     await recheckAuthority();
-    const current = this.assertProviderBindingAuthority(session.environmentPackage, binding);
+    const current = await this.assertProviderBindingAuthority(session.environmentPackage, [
+      binding,
+    ]);
     const body = Buffer.from(credentialValue, 'utf8');
     if (body.length === 0 || body.length > 1024 * 1024)
       throw new Error('Provider content bound is invalid.');
@@ -7475,7 +7468,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           session.environmentPackage
         ),
       },
-      ...(current.grant.expiresAt ? { expiresAtMs: Date.parse(current.grant.expiresAt) } : {}),
+      ...(current.expiresAt ? { expiresAtMs: Date.parse(current.expiresAt) } : {}),
     });
     const imported = await this.effect(
       session.identity,
@@ -7500,13 +7493,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       undefined,
       async () => {
         await recheckAuthority();
-        return () => {
-          this.assertProviderBindingAuthority(session.environmentPackage, binding);
-        };
+        return current.assertCurrent;
       }
     );
     await recheckAuthority();
-    this.assertProviderBindingAuthority(session.environmentPackage, binding);
+    await this.assertProviderBindingAuthority(session.environmentPackage, [binding]);
+    if (
+      this.sessions.get(packageSnapshotId) !== session ||
+      !session.providerBindings.includes(binding)
+    )
+      throw new Error('Provider session changed before protection delivery.');
     const proof = requireWorkerProviderProtection(binding, imported.providerProtection);
     session.providerProtections.push(proof);
     return proof;
@@ -7868,7 +7864,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     )
       throw new Error('Native submit has no current exact attempt authority.');
     const session = this.requireSession(input.inputRef!);
-    this.assertProviderProtection(session);
+    await this.assertProviderProtection(session);
     const credentialReceipts = requireExecutionCredentialReceipts(
       input.credentialBindings ?? [],
       session.credentialReceipts
@@ -9775,23 +9771,57 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         throw new Error('Workspace collection requires its original storage reference.');
       collectionStorageRef = request.input.storageRef;
     }
+    const providerIntent =
+      operation === 'reference.import' && request.input.providerBinding !== undefined
+        ? WorkerProviderEffectIntentSchema.parse(request.input.providerBinding)
+        : null;
     const readEffect = async () => {
-      const facts = await this.observations.snapshot('nanohost.core-fixed-effect', [
-        {
-          attemptId,
-          backendId: this.id,
-          targetId: identity.runtimeTargetId,
-          originPhysicalEpoch,
-          packageSnapshotId: identity.packageSnapshotId,
-          incarnationId: nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId),
-          cleanupIncarnation,
-          checkSiblings: !!cleanupCarriage,
-          checkPlacement: operation === 'sandbox.create',
-          captureReadOnly: !!cleanupCarriage?.captureReadOnly,
-          checkClaim: cleanupIncarnation !== null && !cleanupCarriage,
-          collectionStorageRef,
-        },
-      ]);
+      const subject = {
+        attemptId,
+        backendId: this.id,
+        targetId: identity.runtimeTargetId,
+        originPhysicalEpoch,
+        packageSnapshotId: identity.packageSnapshotId,
+        incarnationId: nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId),
+        cleanupIncarnation,
+        checkSiblings: !!cleanupCarriage,
+        checkPlacement: operation === 'sandbox.create',
+        captureReadOnly: !!cleanupCarriage?.captureReadOnly,
+        checkClaim: cleanupIncarnation !== null && !cleanupCarriage,
+        collectionStorageRef,
+      };
+      // The final storage wait must not separate Provider revocation from the Native proof.
+      if (providerIntent) {
+        const session = this.requireSession(identity.packageSnapshotId);
+        const binding = session.providerBindings.find(
+          (value) =>
+            value.planId === providerIntent.planId && value.receiptId === providerIntent.receiptId
+        );
+        if (
+          !binding ||
+          session.attemptId !== attemptId ||
+          binding.materialVersion !== providerIntent.materialVersion
+        )
+          throw new Error('Provider delivery has no original binding.');
+        const checked = await this.observations.snapshot(
+          'nanohost.core-workspace-provider-effect',
+          [
+            session.environmentPackage.scope.workspaceId,
+            subject,
+            turnCredentialConsumer(session.environmentPackage),
+            binding,
+          ]
+        );
+        if (
+          this.sessions.get(identity.packageSnapshotId) !== session ||
+          !session.providerBindings.includes(binding)
+        )
+          throw new Error('Provider session changed before delivery.');
+        assertProviderDelivery([binding], [checked.expiresAt], this.readProviderAccessShape);
+        if (checked.facts.claimed) throw new NanoHostCleanupFencePendingError();
+        return checked.facts;
+      }
+      const facts = await this.observations.snapshot('nanohost.core-fixed-effect', [subject]);
       if (!facts || facts.claimed) throw new NanoHostCleanupFencePendingError();
       return facts;
     };
