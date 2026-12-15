@@ -170,7 +170,6 @@ import { DeterministicAgentPreparationError } from './agent-preparation-error.js
 import {
   assertLaunchPackageMatchesRetirementSelection,
   buildSchedulerRetirementSelection,
-  readReleasedSandboxRefusalPredecessor,
 } from './execution-attempt-records.js';
 import {
   acceptSchedulerExecutionObservation,
@@ -184,6 +183,7 @@ import {
   markSchedulerExecutionAttemptClosing,
   readRefusedWorkerSubmission,
   readWorkerAttemptStatus,
+  readWorkerRefusalPredecessorId,
   recordSchedulerExecutionOperation,
   requireSchedulerExecutionAttempt,
   requireSchedulerExecutionAttemptAsync,
@@ -2288,72 +2288,52 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     successorLaunchId: string | undefined
   ) {
     if (turn.status !== 'running' || !this.coreDb || !attemptId) return null;
-    const core = this.coreDb;
-    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
-    if (attempt.phase !== 'open' || attempt.turnId !== turn.id) return null;
-    const predecessor = readReleasedSandboxRefusalPredecessor(core, attempt, attemptId);
-    if (!predecessor) return null;
+    const workspaceId = workspaceIdForOwner(turn.owner);
+    const { threadId, id: turnId } = turn;
+    const priorId = await readWorkerRefusalPredecessorId(this.coreDb, attemptId);
+    if (!priorId) return null;
+    // Read the predecessor, original T1 and retained Volume in one registered cut.
+    const evidence = await requireNanoHostSnapshot(
+      this.coreDb,
+      'nanohost.core-workspace-refusal-anchor',
+      [workspaceId, threadId, turnId, attemptId],
+      this.readNanoHostEnvironment
+    );
+    const { predecessor, launch, anchor, hold, original } = evidence;
+    if (predecessor.attemptId !== priorId) throw new Error('Release-refusal predecessor changed.');
     if (!successorLaunchId || !isEntityId('launch', successorLaunchId)) {
       throw new Error('Release-refusal successor requires a valid new launch identity.');
     }
-    const scope = {
-      workspaceId: workspaceIdForOwner(turn.owner),
-      threadId: turn.threadId,
-      turnId: turn.id,
-    };
-    const run = readPublishedTurnRun(workspaceDbPath(core.dataRoot, scope.workspaceId), scope);
-    if (!run || run.reservation.attemptId !== predecessor.attemptId)
-      throw new Error('No original refusal admission.');
-    if (successorLaunchId === run.launch.launchId || successorLaunchId === predecessor.launchId) {
+    if (successorLaunchId === launch.launchId || successorLaunchId === predecessor.launchId) {
       throw new Error(
         'Participant run reservation cannot reuse a release-refusal predecessor launch identity.'
       );
     }
-    const storage = run.launch.retainedStorage;
-    const { anchor, hold } = await requireNanoHostSnapshot(
-      core,
-      'nanohost.refusal-anchor',
-      [predecessor.attemptId, storage?.storageRef ?? null],
-      this.readNanoHostEnvironment
-    );
-    if (
-      !isDeepStrictEqual(attempt, requireSchedulerExecutionAttempt(core, attemptId)) ||
-      !isDeepStrictEqual(
-        predecessor,
-        readReleasedSandboxRefusalPredecessor(core, attempt, attemptId)
-      ) ||
-      !isDeepStrictEqual(
-        run,
-        readPublishedTurnRun(workspaceDbPath(core.dataRoot, scope.workspaceId), scope)
-      )
-    )
-      throw new Error('Release-refusal admission changed.');
+    const storage = launch.retainedStorage;
     if (
       !anchor ||
       anchor.state !== 'cleaned' ||
       !anchor.physicalCleanedAt ||
-      anchor.launchId !== run.launch.launchId ||
-      anchor.packageSnapshotId !== run.launch.packageSnapshotId ||
-      predecessor.launchId !== run.launch.launchId ||
+      anchor.launchId !== launch.launchId ||
+      anchor.packageSnapshotId !== launch.packageSnapshotId ||
+      predecessor.launchId !== launch.launchId ||
       !predecessor.fenceRef ||
-      anchor.threadId !== turn.threadId ||
-      anchor.turnId !== turn.id ||
-      anchor.workspaceId !== scope.workspaceId ||
+      anchor.threadId !== threadId ||
+      anchor.turnId !== turnId ||
+      anchor.workspaceId !== workspaceId ||
       !storage ||
       hold?.state !== 'idle' ||
       hold.workspaceId !== anchor.workspaceId ||
       hold.runtimeTargetId !== anchor.runtimeTargetId ||
       hold.deploymentId !== anchor.deploymentId ||
       !hold.contributors.some(
-        ({ threadId, workSlotRef, attachmentGeneration }) =>
-          threadId === scope.threadId &&
+        ({ threadId: contributor, workSlotRef, attachmentGeneration }) =>
+          contributor === threadId &&
           workSlotRef === storage.workSlotRef &&
           attachmentGeneration === hold.attachmentGeneration
       )
     )
       throw new Error('Released predecessor has no exact original Volume and AgentSession.');
-    const admission = requireSchedulerExecutionAttemptAdmissionContext(core, attemptId);
-    const original = admission.workerStorageChoice;
     const workerStorageChoice: SchedulerWorkerStorageChoice = {
       kind: 'selected',
       storageRef: storage.storageRef,
@@ -2368,7 +2348,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     };
     return {
       predecessor,
-      predecessorLaunchId: run.launch.launchId,
+      predecessorLaunchId: launch.launchId,
       launchId: successorLaunchId,
       packageSnapshotId: `aepsnap_${turn.id}_${successorLaunchId}_${attemptId}`,
       workerStorageChoice,

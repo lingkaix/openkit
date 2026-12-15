@@ -37,6 +37,7 @@ async function readAttemptEvidence<
     | 'core.scheduler-attempt'
     | 'core.worker-failure-close'
     | 'core.worker-attempt-status'
+    | 'core.worker-refusal-predecessor'
     | 'core.worker-refused-submission',
 >(db: CoreDb, attemptId: string, query: Query) {
   const opening = currentScopeLifetime(db, true);
@@ -68,6 +69,11 @@ export async function readWorkerFailureCloseAsync(db: CoreDb, attemptId: string)
 /** Observe final-intake exclusion with the original Scheduler disposition. */
 export function readWorkerAttemptStatus(db: CoreDb, attemptId: string) {
   return readAttemptEvidence(db, attemptId, 'core.worker-attempt-status');
+}
+
+/** Discover a refusal without requiring a Native opening for an ordinary Turn. */
+export function readWorkerRefusalPredecessorId(db: CoreDb, attemptId: string) {
+  return readAttemptEvidence(db, attemptId, 'core.worker-refusal-predecessor');
 }
 
 /** A prior preparation operation cannot substitute for a retained submission. */

@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
+import { auditEventFromRow } from '../audit-events.js';
 import type { UserDb } from './db.js';
 
 /** Native User identity only. A database connection never travels with it. */
@@ -98,12 +98,12 @@ export const userProductQueries = {
     )
       throw new Error('Unknown User Notebook operation.');
     return readNotebookAdmissionRows(db.sqlite, null, requestId, action).map(
-      (row) => readAuditEventRowV1(row).notebookAdmission
+      (row) => auditEventFromRow(row).notebookAdmission
     );
   },
   'user.memory-proposal-decisions': (db: UserDb, requestId: string, proposalId: string) =>
     readProposalDecisionRows(db.sqlite, requestId, proposalId).map((row) => {
-      const { category, outcome, actor } = readAuditEventRowV1(row);
+      const { category, outcome, actor } = auditEventFromRow(row);
       return { category, outcome, actor };
     }),
 } as const;

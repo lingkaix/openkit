@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { KnowledgeNotebookAdmissionSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
+import { auditEventFromRow } from '../audit-events.js';
 import {
   assertControlProductWriter,
   ControlProductPreconditionError,
@@ -40,7 +40,7 @@ function checkRevision(
     AND outcome = 'succeeded' ORDER BY rowid DESC LIMIT 1`)
     .get();
   const head = last
-    ? KnowledgeNotebookAdmissionSchema.parse(readAuditEventRowV1(last).notebookAdmission)
+    ? KnowledgeNotebookAdmissionSchema.parse(auditEventFromRow(last).notebookAdmission)
     : null;
   if (head) requireFact(head.ownerScope.kind === 'user' && head.ownerScope.userId === db.userId);
   if (input.kind === 'initialize') {
@@ -60,7 +60,7 @@ function checkRevision(
   );
   requireFact(
     admitted.some((row) => {
-      const prior = readAuditEventRowV1(row);
+      const prior = auditEventFromRow(row);
       return (
         prior.resource === event.resource && isDeepStrictEqual(prior.notebookAdmission, evidence)
       );

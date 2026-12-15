@@ -10,14 +10,13 @@ import {
   verifyObjectFactGate,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import { prepareAuditEvent } from '../audit-events.js';
+import { auditEventFromRow, prepareAuditEvent } from '../audit-events.js';
 import type {
   CommandRequestScope,
   FsStore,
   KnowledgeProposalRecord,
   KnowledgeProposalReviewRecord,
 } from '../lib/store.js';
-import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import {
   commandInputHash,
   IdempotencyKeyConflictError,
@@ -173,14 +172,14 @@ export function assertNotebookProposalDecisionEvidence(
 
 function decodeAudit(row: unknown) {
   try {
-    return readAuditEventRowV1(row);
+    return auditEventFromRow(row);
   } catch {
     throw new NotebookError('recovery_required');
   }
 }
 
 function verifyDecisionRows(
-  rows: Pick<ReturnType<typeof readAuditEventRowV1>, 'category' | 'outcome' | 'actor'>[],
+  rows: Pick<ReturnType<typeof auditEventFromRow>, 'category' | 'outcome' | 'actor'>[],
   review?: Pick<KnowledgeProposalReviewRecord, 'actor'>
 ): void {
   if (!review && rows.length === 0) return;

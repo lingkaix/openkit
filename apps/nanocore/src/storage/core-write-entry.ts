@@ -968,6 +968,7 @@ export function createCoreWriteEntry<
   } as const;
   const workspacePeerQueries = {
     ...retainedPeerQueries,
+    'nanohost.core-workspace-refusal-anchor': true,
     'nanohost.core-workspace-unknown-image': true,
     'nanohost.core-workspace-provenance': true,
     'nanohost.core-workspace-carriage': true,
