@@ -1092,7 +1092,6 @@ function isControlCapacityCommand(command: ControlWorkerCommand): boolean {
 
 // Physical host disposal never releases a logical Workspace exclusion.
 const workspaceMutationOwners = new Map<string, WorkspaceMutationScope>();
-type UserQuery = Extract<keyof CoreWriteReadQueryMap, `user.${string}`>;
 
 // The public port is closed: adding a class method does not grant callers a new operation.
 type ControlStorePort = Pick<
@@ -1421,6 +1420,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     readPhysicalDatabaseIdentity,
     nanoHostStoreDescriptor,
     serverOwnerUnavailable,
+    reserveScopeReadAcquisition: reserveMainScopeReadAcquisition,
+    runUserOperation: (resource, operation) =>
+      this.runOperation(operation, undefined, undefined, undefined, undefined, undefined, resource),
     openServerOwner: async (dataRoot, descriptor) => {
       const result = await this.openServerOwner(dataRoot, descriptor);
       return result as StorageResult<'nanohost', unknown>;
@@ -3335,118 +3337,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   readonly readWorkspaceSnapshotAtRoot = this.#entry.readWorkspaceSnapshotAtRoot;
   readonly readNanoHostSnapshot = this.#entry.readNanoHostSnapshot;
 
-  /** Join the original User OPEN. Absence is distinct from an uncertain or retired opening. */
-  async readUserSnapshot<Name extends UserQuery>(
-    dataRoot: string,
-    userId: string,
-    queryName: Name,
-    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
-  ): Promise<StorageResult<'user', CoreWriteReadQueryMap[Name]['result']>> {
-    const owner = 'user';
-    try {
-      params = freezeEntry(params);
-      if (
-        typeof dataRoot !== 'string' ||
-        typeof userId !== 'string' ||
-        typeof queryName !== 'string' ||
-        !queryName.startsWith('user.')
-      )
-        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-      assertScopeAdmitted(dataRoot, 'user', userId);
-      const path = userDbPath(dataRoot, userId);
-      const database = `user:${path}`;
-      const pending = this.#openings.get(database);
-      const release = reserveMainScopeReadAcquisition(path);
-      try {
-        if (!pending) {
-          if (
-            !(await stat(path).catch((error: NodeJS.ErrnoException) => {
-              if (error.code === 'ENOENT') return undefined;
-              throw error;
-            }))
-          ) {
-            if (!this.#openings.has(database))
-              return { state: 'unavailable', owner, reason: 'missing' };
-          }
-        }
-        const initial = pending ?? this.#openings.get(database);
-        if (initial) {
-          if (initial.retirement || initial.closing)
-            return { state: 'unavailable', owner, reason: 'busy' };
-          if (
-            !isDeepStrictEqual(initial.command, {
-              database,
-              path,
-              create: initial.command.create,
-              initialize: 'user',
-            })
-          )
-            throw new ControlStoreWorkerError('precondition', 'not-committed');
-        } else await this.open({ database, path, create: false, initialize: 'user' });
-        const opening = initial ?? this.#openings.get(database);
-        if (!opening || opening.path !== path)
-          throw new ControlStoreWorkerError('precondition', 'not-committed');
-        const result = await this.#entry.readUserSnapshot(opening, {
-          commandClass: 'read',
-          databaseKey: database,
-          userScope: { dataRoot, userId },
-          queryName,
-          params,
-          deadline: deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
-        });
-        if (result.state !== 'value')
-          return {
-            state: 'unavailable',
-            owner,
-            reason: result.state === 'failed-verification' ? 'corrupt' : 'recovery-required',
-          };
-        return { state: 'ready', value: result.value };
-      } finally {
-        release();
-      }
-    } catch (error) {
-      if (error instanceof ControlStoreWorkerError && error.code === 'busy')
-        return { state: 'unavailable', owner, reason: 'busy' };
-      return serverOwnerUnavailable(owner, error);
-    }
-  }
-
-  /** Only the existing acknowledged Server-work owner may serve a product snapshot. */
-  async readServerWorkSnapshot<
-    Name extends Extract<keyof CoreWriteReadQueryMap, `server-work.${string}`>,
-  >(
-    dataRoot: string,
-    name: Name,
-    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
-  ): Promise<StorageResult<'server-work', CoreWriteReadQueryMap[Name]['result']>> {
-    const owner = 'server-work';
-    try {
-      params = freezeEntry(params);
-      if (
-        typeof dataRoot !== 'string' ||
-        typeof name !== 'string' ||
-        !name.startsWith('server-work.')
-      )
-        throw new ServerOwnerAdmissionError('recovery-required');
-      const path = serverStoragePath(dataRoot, owner);
-      const opening = this.#openings.get(`server-owner:${path}`);
-      if (
-        !opening?.acknowledged ||
-        opening.path !== path ||
-        opening.command.serverOwner?.owner !== owner ||
-        opening.command.dataRoot !== dataRoot
-      )
-        throw new ServerOwnerAdmissionError('recovery-required');
-      const generation = opening.openingGeneration;
-      const available = () =>
-        !this.#stopping &&
-        !this.#entry.isOpeningHostFailed(opening) &&
-        opening.openingGeneration === generation;
-      return await this.#entry.ownerSnapshot(owner, opening, available)(name, params);
-    } catch (error) {
-      return serverOwnerUnavailable(owner, error);
-    }
-  }
+  readonly readUserSnapshot = this.#entry.readUserSnapshot;
+  readonly readServerWorkSnapshot = this.#entry.readServerWorkSnapshot;
 
   /** Binds gated NanoHost methods through existing-only admission and one acknowledged opening. */
   async bindNanoHostOwner(
@@ -8901,38 +8793,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     );
   }
 
-  /** One User journal stage, with the receipt and its Audit in the same deciding transaction. */
-  async userNotebookStage(
-    dataRoot: string,
-    input: import('./user-notebook-stage.js').UserNotebookStage
-  ): Promise<null> {
-    input = freezeEntry(input);
-    assertScopeAdmitted(dataRoot, 'user', input.userId);
-    const path = userDbPath(dataRoot, input.userId);
-    const database = `user:${path}`;
-    const command = { database, path, create: false, initialize: 'user' as const };
-    return this.runOperation(
-      async () => {
-        await this.open(command);
-        assertScopeAdmitted(dataRoot, 'user', input.userId);
-        const reply = await this.#entry.execute({
-          operation: 'user-notebook-stage',
-          database,
-          input,
-        });
-        if (reply.operation !== 'user-notebook-stage' || reply.result !== null)
-          throw new ControlStoreWorkerError('invalid-request', 'unknown');
-        return null;
-      },
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      command
-    );
-  }
-
+  readonly userNotebookStage = this.#entry.userNotebookStage;
   /** Publishes only the original Server Notebook Audit; command receipts use transition. */
   async scopedNotebookSql(database: string, input: ControlScopedNotebookSqlInput): Promise<void> {
     input = freezeEntry(input);
