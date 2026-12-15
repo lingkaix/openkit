@@ -343,15 +343,23 @@ function restorePersistedStepOutcome(
       settledAt: existing.settledAt,
     };
   }
+  if (existing.everContacted === 0) {
+    return {
+      state: 'cancelled',
+      reason: 'withdrawn before exposure',
+      settledAt: existing.settledAt,
+    };
+  }
   return {
-    state: 'cancelled',
+    state: 'unknown',
     reason: 'settled_without_host_status',
     settledAt: existing.settledAt,
   };
 }
 
-/** B-1: Faithfully loads real persisted state for `decideDesiredObjectTransition` (no fabricated Ready or `settledAt -> succeeded`). */
+/** B-1 / B-F7: Faithfully loads real persisted state (including real outbox rows) for `decideDesiredObjectTransition`. */
 function loadDesiredObjectDecisionState(input: {
+  readonly orm: ReturnType<typeof drizzle>;
   readonly targetId: string;
   readonly objectId: string;
   readonly kind: 'image' | 'sandbox' | 'storage' | 'transfer';
@@ -460,32 +468,35 @@ function loadDesiredObjectDecisionState(input: {
       targetId: existing.targetId,
       incarnationId: existing.objectId,
     }) === true;
-  const pendingHandoff = isPlainRecord(meta?.pendingNativeHandoff)
-    ? meta.pendingNativeHandoff
-    : null;
-  const completedHandoff = isPlainRecord(meta?.completedNativeHandoff)
-    ? meta.completedNativeHandoff
-    : null;
-  const handoff: DesiredHandoffState = pendingHandoff
+  // B-F7: Load pending/completed handoff duties from the authoritative `host_native_handoff_outbox` table,
+  // never relying only on the `settlement_meta_json` mirror copy.
+  const outboxRows = input.orm
+    .select()
+    .from(hostNativeHandoffOutbox)
+    .where(
+      and(
+        eq(hostNativeHandoffOutbox.targetId, existing.targetId),
+        eq(hostNativeHandoffOutbox.objectId, existing.objectId)
+      )
+    )
+    .all();
+  const realPendingOutbox = outboxRows.find((r) => r.completedAt === null) ?? null;
+  const realCompletedOutbox =
+    realPendingOutbox === null ? (outboxRows.find((r) => r.completedAt !== null) ?? null) : null;
+  const handoff: DesiredHandoffState = realPendingOutbox
     ? {
         state: 'pending',
-        handoffKind: pendingHandoff.handoffKind as
-          | 'image-prepared'
-          | 'sandbox-runtime'
-          | 'storage-binding',
-        originalKey: String(pendingHandoff.originalKey ?? ''),
-        resultDigest: String(pendingHandoff.resultDigest ?? ''),
+        handoffKind: realPendingOutbox.handoffKind,
+        originalKey: realPendingOutbox.originalKey,
+        resultDigest: realPendingOutbox.resultDigest,
       }
-    : completedHandoff
+    : realCompletedOutbox
       ? {
           state: 'completed',
-          handoffKind: completedHandoff.handoffKind as
-            | 'image-prepared'
-            | 'sandbox-runtime'
-            | 'storage-binding',
-          originalKey: String(completedHandoff.originalKey ?? ''),
-          resultDigest: String(completedHandoff.resultDigest ?? ''),
-          completedAt: String(completedHandoff.completedAt ?? existing.updatedAt),
+          handoffKind: realCompletedOutbox.handoffKind,
+          originalKey: realCompletedOutbox.originalKey,
+          resultDigest: realCompletedOutbox.resultDigest,
+          completedAt: realCompletedOutbox.completedAt!,
         }
       : { state: 'none' };
   const lastStatus = existing.lastStatusJson
@@ -495,10 +506,8 @@ function loadDesiredObjectDecisionState(input: {
   const retainedExactStopProof = isPlainRecord(meta?.retainedExactStopProof)
     ? meta.retainedExactStopProof
     : null;
-  const releaseProved =
-    meta?.releaseProved === true ||
-    retainedExactStopProof !== null ||
-    (existing.want === 'forget' && existing.settledAt !== null);
+  // B-F7: A Forget timestamp NEVER implies releaseProved; only durable release evidence sets it.
+  const releaseProved = meta?.releaseProved === true || retainedExactStopProof !== null;
   const existingRefusals = Array.isArray(meta?.refusedEvidence)
     ? (meta.refusedEvidence as Array<Record<string, unknown>>).flatMap((item) =>
         typeof item.seq === 'number' && typeof item.reason === 'string'
@@ -783,17 +792,27 @@ function commitDesiredObjectBatchInTx(
             res.refusedReason
           );
         }
-        if (res?.settled) coreSettled = true;
+        if (res?.settled !== true) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            `Bound Core obligation ${transition.obligationKind} (${transition.obligationId}) could not be settled.`
+          );
+        }
+        coreSettled = true;
       }
       for (const allocation of decision.allocationTransitions) {
-        if (
-          obligationHooks?.applyAllocationTransition?.({
-            targetId: next.targetId,
-            incarnationId: next.objectId,
-            transition: allocation,
-          })
-        ) {
+        const settledAlloc = obligationHooks?.applyAllocationTransition?.({
+          targetId: next.targetId,
+          incarnationId: next.objectId,
+          transition: allocation,
+        });
+        if (settledAlloc) {
           coreSettled = true;
+        } else if (allocation.nextState !== 'settled-ready') {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            `Bound Core sandbox allocation ${allocation.createRequestId} could not be closed (${allocation.nextState}).`
+          );
         }
       }
     }
@@ -2678,6 +2697,7 @@ function applyNanoHostDesiredObjectsMutationInner(
       let nextRevision = revRow.revision;
       if (object.want === 'absent' || (metaChanged && existing.kind === 'transfer')) {
         const state = loadDesiredObjectDecisionState({
+          orm,
           targetId,
           objectId: object.id,
           kind: existing.kind,
@@ -2752,6 +2772,7 @@ function applyNanoHostDesiredObjectsMutationInner(
     const revRow = ensureRevisionRow(orm, targetId, observedAt);
     const admitSpec = object.spec as Record<string, unknown>;
     const admitState = loadDesiredObjectDecisionState({
+      orm,
       targetId,
       objectId: object.id,
       kind: object.kind,
@@ -2896,6 +2917,7 @@ function applyNanoHostDesiredObjectsMutationInner(
     );
     const revRow = ensureRevisionRow(orm, input.targetId, observedAt);
     const state = loadDesiredObjectDecisionState({
+      orm,
       targetId: input.targetId,
       objectId: input.objectId,
       kind: existing.kind,
@@ -3193,6 +3215,7 @@ function applyNanoHostDesiredObjectsMutationInner(
   for (const check of preparedReports) {
     reportedCheckById.set(check.row.objectId, check);
     const state = loadDesiredObjectDecisionState({
+      orm,
       targetId: input.targetId,
       objectId: check.row.objectId,
       kind: check.row.kind,
@@ -3238,6 +3261,7 @@ function applyNanoHostDesiredObjectsMutationInner(
     ) {
       syncEntries.push({
         state: loadDesiredObjectDecisionState({
+          orm,
           targetId: input.targetId,
           objectId: row.objectId,
           kind: row.kind,
@@ -3394,6 +3418,7 @@ function applyNanoHostDesiredObjectsMutationInner(
         .get()!;
       emitEntries.push({
         state: loadDesiredObjectDecisionState({
+          orm,
           targetId: input.targetId,
           objectId: row.objectId,
           kind: freshRow.kind,
@@ -3734,6 +3759,7 @@ function reconcileNativeHandoffOutboxInner(
   };
   const revRow = ensureRevisionRow(orm, input.targetId, completedAt);
   const state = loadDesiredObjectDecisionState({
+    orm,
     targetId: input.targetId,
     objectId: input.objectId,
     kind: existing.kind,
