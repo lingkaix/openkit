@@ -16,11 +16,18 @@ import {
   openCommunicationDiscordChannel,
 } from '../channels/discord-owner.js';
 import { OperationError } from '../operation-error-core.js';
+import { readCommunicationDisclosure } from './communication-disclosure-native.js';
 import {
   type CommunicationDiscordWrites,
   createCommunicationDiscord,
   type WithPairingAuthority,
 } from './communication-discord.js';
+import { readChannelInboundProof } from './communication-inbound-native.js';
+import {
+  readCommunicationBinding,
+  readCommunicationBindingForAccount,
+  readPairingChallengeUser,
+} from './communication-pairing-native.js';
 import type { ChannelInboundState } from './communication-port.js';
 import {
   applyCommunicationWriterCommand,
@@ -213,10 +220,44 @@ function fixture(
   const withProducerDrain = vi.fn<
     NonNullable<Parameters<typeof createCommunicationDiscord>[0]['retention']>['withProducerDrain']
   >(async (post) => post());
+  const unavailable = {
+    state: 'unavailable' as const,
+    owner: 'communication' as const,
+    reason: 'recovery-required' as const,
+  };
+  const readSnapshot = async (name: string, params: readonly unknown[]) => {
+    if (!sqlite.open) return unavailable;
+    switch (name) {
+      case 'communication.binding':
+        return ready(readCommunicationBinding(sqlite, String(params[0])));
+      case 'communication.account':
+        return ready(readCommunicationBindingForAccount(sqlite, String(params[0])));
+      case 'communication.challenge-user':
+        return ready(readPairingChallengeUser(sqlite, String(params[0]), Number(params[1])));
+      case 'communication.disclosure':
+        return ready(
+          readCommunicationDisclosure(
+            sqlite,
+            params[0] as Parameters<typeof readCommunicationDisclosure>[1],
+            Number(params[1])
+          )
+        );
+      case 'communication.inbound-proof':
+        return ready(
+          readChannelInboundProof(
+            sqlite,
+            params[0] as Parameters<typeof readChannelInboundProof>[1],
+            params[1] as Parameters<typeof readChannelInboundProof>[2]
+          )
+        );
+      default:
+        return unavailable;
+    }
+  };
   const createOwner = () =>
     createCommunicationDiscord({
       status: () => ({ state: 'ready', owner: 'communication' }),
-      read: (run) => ready(run(sqlite)),
+      readSnapshot,
       writer,
       withAuthority,
       pairingAuditReady: () => {},
@@ -398,7 +439,7 @@ function fixture(
     },
     unbind: async (userId: string) => {
       const actor = user(userId);
-      const binding = channel.binding(actor)!;
+      const binding = (await channel.binding(actor))!;
       return communication.unbindCredential({ actor, bindingRevision: binding.revision });
     },
     restart: () => {
