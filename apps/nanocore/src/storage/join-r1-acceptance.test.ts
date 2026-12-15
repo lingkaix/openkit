@@ -13,6 +13,7 @@
  * - Main node:fs.readFileSync (syncBuiltinESMExports) and an independent Worker clock.
  * Fixture and report-delay technique follow join-session-plan.test.ts (P1/P4/P6).
  */
+
 import fs, { mkdtempSync, rmSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -68,6 +69,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import { arm, observe, within } from './core-write-witness-journal.fixture.js';
 import { openCoreDb, openWorkspaceDb, openWorkspaceReadDb } from './db.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
@@ -813,3 +815,71 @@ it('A4: all AEP snapshot reads under concurrent Vault and report load keep p99 <
   expect.soft(p99, 'JOIN p99 (ms)').toBeLessThanOrEqual(20);
   expect(p999, 'JOIN p99.9 (ms)').toBeLessThanOrEqual(50);
 }, 240000);
+
+it('A4 sibling: successor launch waits for the prior session report during Vault load', async () => {
+  const f = await fixture();
+  const client = getControlStoreWorkerClient();
+  const saved = vi.spyOn(client, 'journal');
+  await f.first();
+  const report = saved.mock.calls.find(([, value]) => value.kind === 'record-sandbox-turn-session');
+  saved.mockRestore();
+  if (!report) throw new Error('Initial Turn did not publish its session.');
+  f.changeImage();
+  const next = await f.publish('overlapping-report');
+  const owner = currentAdmittedTestNanoHostStorage(f.coreDb)!.owner;
+  const inspect = owner.admitRetirementInspection.bind(owner);
+  const reached = Promise.withResolvers<void>();
+  const go = Promise.withResolvers<void>();
+  const probe = vi
+    .spyOn(owner, 'admitRetirementInspection')
+    .mockImplementationOnce(async (input) => {
+      reached.resolve();
+      await go.promise;
+      return inspect(input);
+    });
+  const launch = observe(f.start(next));
+  try {
+    await within(reached.promise, 15000);
+    // Replay the actual preceding report. Its journal call takes the Core hold.
+    const pause = arm((s) => s.pauseWorkerAt('before-dequeue', { operation: 'journal' }));
+    const original = observe(client.journal(...report));
+    const overlap = async () => {
+      try {
+        const event = await within(pause.reached, 8000);
+        expect(event.operation).toBe('journal');
+        const vault = observe(
+          client.vault(f.coreDb, 'reference-create', {
+            referenceId: testEntityId('vault', 'overlapping-report'),
+            ownerScope: 'workspace',
+            workspaceId,
+            displayName: 'JOIN control-loop load',
+            secretKind: 'github-token',
+            backendKind: 'encrypted-file',
+            backendLocator: 'synthetic-join-overlap',
+          })
+        );
+        go.resolve();
+        // Allow an immediate busy rejection to propagate while the report remains paused.
+        const early = await Promise.race([
+          observe(probe.mock.results[0]!.value),
+          new Promise<null>((resolve) => setImmediate(() => resolve(null))),
+        ]);
+        return { early, vault };
+      } finally {
+        pause.release();
+        pause.disarm();
+      }
+    };
+    const { early, vault } = await overlap();
+    const [replayed, written, launched] = await Promise.all([original, vault, launch]);
+    expect(probe).toHaveBeenCalled();
+    expect(replayed.ok).toBe(true);
+    expect(written.ok).toBe(true);
+    expect.soft(early).toBeNull();
+    if (!launched.ok) throw launched.error;
+    expect(launched.value.reservation.attemptId).toBe(next.attemptId);
+  } finally {
+    go.resolve();
+    probe.mockRestore();
+  }
+}, 45000);
