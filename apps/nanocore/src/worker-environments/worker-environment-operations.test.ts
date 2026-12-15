@@ -57,6 +57,7 @@ import {
   readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createTestSessionActor } from '../test-support/app.js';
+import { controlWorkerReply } from '../test-support/control-native-transport.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -1475,7 +1476,7 @@ describe('Worker environment operations', () => {
       event: string | symbol,
       ...args: unknown[]
     ) {
-      const reply = args[0];
+      const reply: unknown = controlWorkerReply(args[0]);
       if (
         termination === undefined &&
         event === 'message' &&
