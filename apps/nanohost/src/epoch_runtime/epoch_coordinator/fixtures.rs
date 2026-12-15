@@ -421,6 +421,23 @@ impl EpochCoordinator {
         );
     }
 
+    /// Transfers a real monitored child and live `InspectionState` directly to the shipping Epoch
+    /// monitor without dropping an older monitor holding the same `InspectionState`.
+    #[allow(dead_code)]
+    pub(crate) fn fixture_invalidation_reports_with_inspection(
+        &mut self,
+        marker: PathBuf,
+        child: Child,
+        inspection: Arc<crate::observe::InspectionState>,
+    ) {
+        self.monitor = EpochMemberMonitor::start_with_namespaces(
+            vec![child],
+            None,
+            marker,
+            Some(inspection),
+        );
+    }
+
     /// Installs an InspectionState so a transport-only fixture can report live Sandboxes across reconnect.
     pub(crate) fn fixture_attach_inspection_state(
         &mut self,
@@ -509,16 +526,6 @@ impl EpochCoordinator {
             storage_mounts,
             worker_bootstrap,
         )
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn export_file(
-        &mut self,
-        request: &FileEffectRequest,
-        terminal_barrier_proved: bool,
-        final_status: bool,
-    ) -> Result<Option<RetainedExportResult>, &'static str> {
-        self.export_file_inner(request, terminal_barrier_proved, final_status)
     }
 
     // Boundary-test fixture helpers for the six Epoch scenarios in boundary_tests/epoch_scenario_tests.rs.
