@@ -82,8 +82,8 @@ export async function rebuildWorkerControlGatewaySessions(
         held.push({ ...ownerOf(lease), causeCode: 'package-unreadable' });
         continue;
       }
-      assertRestoredPackageLineage(pkg.value, lease, admission);
-      inputs.push({ ...session, environmentPackage: pkg.value });
+      assertRestoredPackageLineage(pkg.value.snapshot, lease, admission);
+      inputs.push({ ...session, environmentPackage: pkg.value.snapshot });
     }
     if (observed.value.length) {
       const current = await read('nanohost.core-control-restore', []);

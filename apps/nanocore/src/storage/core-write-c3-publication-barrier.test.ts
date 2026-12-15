@@ -1,18 +1,14 @@
 import { EventEmitter } from 'node:events';
-import { describe, expect, it, vi } from 'vitest';
+import { resolve } from 'node:path';
+import { describe, expect, it } from 'vitest';
 import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
 import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
+import type { AdmittedNanoHostOwnerV2 } from './core-write-ports.js';
 import type { TargetPublicationDiagnostic } from './core-write-publication.js';
-import type {
-  AsyncReadResult,
-  BoundedSnapshotReader,
-  BoundedSnapshotReadRequest,
-  CoreWriteReadQueryMap,
-  CoreWriteReadQueryName,
-} from './core-write-reads.js';
+import type { CoreWriteReadQueryMap } from './core-write-reads.js';
 import type { HostTenureBinding } from './core-write-tenure.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { requireNanoHostObservationAsync, unwrapAsyncReadResult } from './nanohost-observation.js';
@@ -24,22 +20,6 @@ import { createTargetPublicationBarrier } from './nanohost-transport-owner.js';
 
 const OPENING_GEN = 1 as OpeningGeneration;
 const READER_GEN = 1 as ReaderGeneration;
-
-function createMockBoundedReader(
-  handler: <Name extends CoreWriteReadQueryName>(
-    request: BoundedSnapshotReadRequest<Name>
-  ) => Promise<AsyncReadResult<CoreWriteReadQueryMap[Name]['result']>>
-): BoundedSnapshotReader {
-  return {
-    readSnapshot: handler,
-    readCaptureGate: vi.fn(async () => ({
-      state: 'value' as const,
-      value: [],
-      openingGeneration: OPENING_GEN,
-      readerGeneration: READER_GEN,
-    })),
-  };
-}
 
 describe('Core Write C3 TargetPublicationBarrier and async observation', () => {
   it('waits for active publication and releases waiters once published without blocking successors', async () => {
@@ -184,59 +164,61 @@ describe('Core Write C3 TargetPublicationBarrier and async observation', () => {
     expect(revokedIds).toEqual([]);
   });
 
-  it('reads off-Main snapshots via BoundedSnapshotReader and unwraps AsyncReadResult exhaustively', async () => {
-    const reader = createMockBoundedReader(async (request) => {
-      if (request.queryName === 'nanohost.runtime-target') {
-        const targetId = request.params.targetId;
-        if (targetId === 'missing') {
+  it('reads off-Main snapshots via the issued named reader and unwraps AsyncReadResult exhaustively', async () => {
+    const dataRoot = '/tmp/data-root';
+    const issued: Pick<AdmittedNanoHostOwnerV2, 'readNanoHostSnapshot'> = {
+      readNanoHostSnapshot: async (queryName, params) => {
+        if (queryName === 'nanohost.runtime-target') {
+          const targetId = params.targetId;
+          if (targetId === 'missing') {
+            return {
+              state: 'proved-absent',
+              openingGeneration: OPENING_GEN,
+              readerGeneration: READER_GEN,
+            };
+          }
+          if (targetId === 'timeout') {
+            return {
+              state: 'unavailable',
+              kind: 'busy-timeout',
+              reason: 'pool_exhausted',
+            };
+          }
           return {
-            state: 'proved-absent',
+            state: 'value',
+            value: {
+              targetId: targetId ?? 'target-ok',
+              identityId: 'nh-1',
+              deploymentId: 'deploy-1',
+              connectionGeneration: 4,
+              authoritativeGeneration: 4,
+              physicalEpoch: 'epoch-4',
+              receiptStoreId: 'store-4',
+              hostSequence: 1,
+              ready: true,
+              status: 'ready',
+              observedAt: '2026-12-14T00:00:00.000Z',
+              updatedAt: '2026-12-14T00:00:00.000Z',
+            } as unknown as CoreWriteReadQueryMap['nanohost.runtime-target']['result'],
             openingGeneration: OPENING_GEN,
             readerGeneration: READER_GEN,
           };
         }
-        if (targetId === 'timeout') {
-          return {
-            state: 'unavailable',
-            kind: 'busy-timeout',
-            reason: 'pool_exhausted',
-          };
-        }
         return {
-          state: 'value',
-          value: {
-            targetId: targetId ?? 'target-ok',
-            identityId: 'nh-1',
-            deploymentId: 'deploy-1',
-            connectionGeneration: 4,
-            authoritativeGeneration: 4,
-            physicalEpoch: 'epoch-4',
-            receiptStoreId: 'store-4',
-            hostSequence: 1,
-            ready: true,
-            status: 'ready',
-            observedAt: '2026-12-14T00:00:00.000Z',
-            updatedAt: '2026-12-14T00:00:00.000Z',
-          } as unknown as CoreWriteReadQueryMap['nanohost.runtime-target']['result'],
+          state: 'proved-absent',
           openingGeneration: OPENING_GEN,
           readerGeneration: READER_GEN,
         };
-      }
-      return {
-        state: 'proved-absent',
-        openingGeneration: OPENING_GEN,
-        readerGeneration: READER_GEN,
-      };
-    });
+      },
+    };
 
-    const unbind = bindNanoHostSnapshotReader(reader, (dataRoot) => ({
-      databaseKey: `nanohost:${dataRoot}`,
-      openingGeneration: OPENING_GEN,
-    }));
+    const unbind = bindNanoHostSnapshotReader((requestedRoot) =>
+      resolve(requestedRoot) === resolve(dataRoot) ? issued : null
+    );
 
     try {
       const present = await readNanoHostObservationAsync(
-        '/tmp/data-root',
+        dataRoot,
         'nanohost.runtime-target',
         { targetId: 'target-ok' },
         { deadline: deadlineFromTimeoutMs(5_000) }
@@ -245,7 +227,7 @@ describe('Core Write C3 TargetPublicationBarrier and async observation', () => {
       expect(unwrapAsyncReadResult(present)?.targetId).toBe('target-ok');
 
       const absent = await readNanoHostObservationAsync(
-        '/tmp/data-root',
+        dataRoot,
         'nanohost.runtime-target',
         { targetId: 'missing' },
         { deadline: deadlineFromTimeoutMs(5_000) }
@@ -255,7 +237,7 @@ describe('Core Write C3 TargetPublicationBarrier and async observation', () => {
       const barrier = createTargetPublicationBarrier({ owner: 'test-barrier' });
       const token = barrier.beginPublication('target-ok', 'occ-read', 'allocating');
       const readPromise = requireNanoHostObservationAsync(
-        { dataRoot: '/tmp/data-root' },
+        { dataRoot },
         'nanohost.runtime-target',
         { targetId: 'target-ok' },
         {
@@ -269,7 +251,7 @@ describe('Core Write C3 TargetPublicationBarrier and async observation', () => {
 
       await expect(
         requireNanoHostObservationAsync(
-          { dataRoot: '/tmp/data-root' },
+          { dataRoot },
           'nanohost.runtime-target',
           { targetId: 'timeout' },
           { deadline: deadlineFromTimeoutMs(5_000) }

@@ -6471,7 +6471,18 @@ function flush(owner: OwnedDatabase): void {
       return;
     }
   }
-  // The Schema barrier does not yield between publication and the deciding transaction.
+  // Forecast admission may have yielded. A stale read set here is a definite refusal,
+  // before deciding history publication. Do not yield again through the SQL cut.
+  if (request.preparedSchemaApplication && !request.refusal && !request.predecessorFailed) {
+    try {
+      request.preparedSchemaApplication.validateInputs();
+    } catch (error) {
+      const domain = domainRefusal(request.operation, error, request);
+      request.refusal = domain
+        ? { ...failure(request.id, 'precondition'), domain }
+        : failure(request.id, failureCode(error, [request.id]));
+    }
+  }
   if (request.preparedSchemaApplication && !request.refusal && !request.predecessorFailed) {
     if (request.v101) {
       const v101 = request.v101;
@@ -6521,14 +6532,11 @@ function flush(owner: OwnedDatabase): void {
           });
           v101.decisionState = 'UNKNOWN';
           v101.productWritten = 'unknown';
-          const domain = domainRefusal(request.operation, error, request);
-          request.refusal = domain
-            ? { ...failure(request.id, 'precondition', 'unknown'), domain }
-            : failure(request.id, failureCode(error, [request.id]), 'unknown');
+          // Once publication begins a failure cannot attest a not-committed domain refusal.
+          request.refusal = failure(request.id, failureCode(error, [request.id]), 'unknown');
           v101.classifiedOutcome = buildCandidateClassifiedOutcome({
             v101,
             provedNotStarted: false,
-            domain,
             error,
             auditWritten: false,
           });

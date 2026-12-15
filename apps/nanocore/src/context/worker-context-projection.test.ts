@@ -32,15 +32,20 @@ import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestStore } from '../test-support/store.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import { createWorkerContextPackageAuthorityReader } from './worker-context-authorities.js';
+import {
+  createWorkerContextPackageAuthorityReader,
+  createWorkerContextPackageAuthorityStepReader,
+} from './worker-context-authorities.js';
 import {
   buildWorkerContextPackageWorkspaceInput,
   createWorkerContextPackageFiles,
   createWorkerContextPackagePolicyDigest,
   createWorkerContextPackageTrace,
   readPortableWorkerContextPackageTrace,
+  readPortableWorkerContextPackageTraceSteps,
   readWorkerContextPackageTrace,
   type WorkerContextPackageAuthorityReader,
+  type WorkerContextPackageAuthorityStepReader,
   type WorkerContextPackageTrace,
   writeWorkerContextPackageFiles,
   writeWorkerContextPackageTrace,
@@ -71,8 +76,40 @@ vi.mock('./worker-context-package.js', async (importOriginal) => {
   return {
     ...actual,
     readWorkerContextPackageTrace: vi.fn(actual.readWorkerContextPackageTrace),
+    readPortableWorkerContextPackageTraceSteps: vi.fn(
+      actual.readPortableWorkerContextPackageTraceSteps
+    ),
   };
 });
+
+/** Adapts the fixture's synchronous owners to the async projection reader. */
+function stepAuthorities(
+  authorities: WorkerContextPackageAuthorityReader
+): WorkerContextPackageAuthorityStepReader {
+  const adapt = <Args extends readonly unknown[], Result>(read: (...args: Args) => Result) =>
+    function* adapted(...args: Args): Generator<void, Result, void> {
+      yield;
+      return read(...args);
+    };
+  return {
+    get readAssistantTaskHandoffSource() {
+      const read = authorities.readAssistantTaskHandoffSource;
+      return read ? adapt(read.bind(authorities)) : undefined;
+    },
+    readAdmission: adapt(authorities.readAdmission.bind(authorities)),
+    readAgentEnvironmentPackage: adapt(authorities.readAgentEnvironmentPackage.bind(authorities)),
+    readBackendHandoff: adapt(authorities.readBackendHandoff.bind(authorities)),
+    readMaterialRevision: adapt(authorities.readMaterialRevision.bind(authorities)),
+    readThreadItems: adapt(authorities.readThreadItems.bind(authorities)),
+    readThreadParent: adapt(authorities.readThreadParent.bind(authorities)),
+    readTurn: adapt(authorities.readTurn.bind(authorities)),
+    readWorkspaceImportedFrom: adapt(authorities.readWorkspaceImportedFrom.bind(authorities)),
+    readWorkspaceInputSnapshot: adapt(authorities.readWorkspaceInputSnapshot.bind(authorities)),
+    readWorkspaceMaterializationRecord: adapt(
+      authorities.readWorkspaceMaterializationRecord.bind(authorities)
+    ),
+  };
+}
 
 /** Builds the trace fields consumed by the pure read projector. */
 function trace(
@@ -271,9 +308,7 @@ describe('worker Context Package read projection', () => {
           workspaceRoot,
         }).trace.materialSelections
       ).toMatchObject([{ materialId: material.materialId, revisionId: material.revisionId }]);
-      // The ordinary root consumes these same controlled synchronous owner callbacks.
-      // Assistant provenance remains absent, as in the original authority fixture.
-      vi.mocked(createWorkerContextPackageAuthorityReader).mockReturnValue(authorities);
+      // The ordinary root consumes these same controlled owners through the async reader.
       const input = {
         coreDb,
         workspaceDb,
@@ -285,24 +320,27 @@ describe('worker Context Package read projection', () => {
         lastWorkerSeenRevisionId: material.revisionId,
         currentTurnRevisionId: material.revisionId,
       };
-      expect
-        .soft(() => expect(projectThreadMaterialContext(input)).toEqual(expected))
-        .not.toThrow();
-      expect(createWorkerContextPackageAuthorityReader).toHaveBeenCalledWith(input);
+      vi.mocked(createWorkerContextPackageAuthorityStepReader).mockReturnValue(
+        stepAuthorities(authorities)
+      );
+      await expect(projectThreadMaterialContext(input)).resolves.toEqual(expected);
+      expect(createWorkerContextPackageAuthorityStepReader).toHaveBeenCalledWith(
+        expect.objectContaining(input)
+      );
       const manifestPath = join(turnRoot, 'context-package/package.json');
       const originalBytes = readFileSync(manifestPath);
       chmodSync(manifestPath, 0o600);
       writeFileSync(manifestPath, Buffer.concat([originalBytes, Buffer.from('\n')]));
-      expect(() => projectThreadMaterialContext(input)).toThrow(
+      await expect(projectThreadMaterialContext(input)).rejects.toThrow(
         'Worker Context Package verification failed: owner=worker-context-projection; check=readPortableWorkerContextPackageTrace; stage=thread-material-read.'
       );
       // A failure at an earlier owner must name that observed check, not the later reader.
-      vi.mocked(createWorkerContextPackageAuthorityReader).mockImplementation(() => {
+      vi.mocked(createWorkerContextPackageAuthorityStepReader).mockImplementation(() => {
         throw new Error('Private authority failure at /private/source with source-content.');
       });
       let refusal: unknown;
       try {
-        projectThreadMaterialContext(input);
+        await projectThreadMaterialContext(input);
       } catch (error) {
         refusal = error;
       }
@@ -315,6 +353,7 @@ describe('worker Context Package read projection', () => {
       expect(String(refusal)).not.toMatch(/private|source-content/);
     } finally {
       vi.mocked(createWorkerContextPackageAuthorityReader).mockRestore();
+      vi.mocked(createWorkerContextPackageAuthorityStepReader).mockRestore();
       workspaceDb.sqlite.close();
       coreDb.sqlite.close();
       await shutdownControlStoreWorkerClient();
@@ -449,7 +488,7 @@ describe('worker Context Package read projection', () => {
           });
         }
 
-        expect(() =>
+        await expect(
           projectThreadMaterialContext({
             coreDb,
             store,
@@ -457,7 +496,7 @@ describe('worker Context Package read projection', () => {
             threadId: thread.id,
             materialId: 'mat_00000000-0000-780b-aa01-5f7fb6dd4093',
           })
-        ).toThrow(
+        ).rejects.toThrow(
           'An accepted worker Turn or admitted scheduler entry lacks its Context Package trace.'
         );
       } finally {
@@ -497,7 +536,9 @@ describe('thread taskInputs projection', () => {
   afterEach(async () => {
     await shutdownControlStoreWorkerClient();
     vi.mocked(createWorkerContextPackageAuthorityReader).mockRestore();
+    vi.mocked(createWorkerContextPackageAuthorityStepReader).mockRestore();
     vi.mocked(readWorkerContextPackageTrace).mockRestore();
+    vi.mocked(readPortableWorkerContextPackageTraceSteps).mockRestore();
   });
 
   it.each(['An ordinary human instruction.', '{"tone":"Concise"}'])(
@@ -529,11 +570,12 @@ describe('thread taskInputs projection', () => {
           completedAt: turn.startedAt,
         });
         vi.mocked(readWorkerContextPackageTrace).mockClear();
+        vi.mocked(readPortableWorkerContextPackageTraceSteps).mockClear();
         expect(
-          projectThreadTaskInputs({ coreDb, store, threadId: thread.id, workspaceDb })
+          await projectThreadTaskInputs({ coreDb, store, threadId: thread.id, workspaceDb })
         ).toEqual([]);
         expect(store.listThreadItems(workspaceId, thread.id)).toContainEqual(item);
-        expect(readWorkerContextPackageTrace).not.toHaveBeenCalled();
+        expect(readPortableWorkerContextPackageTraceSteps).not.toHaveBeenCalled();
       } finally {
         closeWorkspaceProductReadHandles();
         workspaceDb.sqlite.close();
@@ -599,32 +641,47 @@ describe('thread taskInputs projection', () => {
     const authorities = createWorkerContextPackageAuthorityReader(input);
 
     try {
-      vi.mocked(createWorkerContextPackageAuthorityReader).mockReturnValue(authorities);
-      vi.mocked(readWorkerContextPackageTrace).mockReturnValue({
-        workerRequestItemId: item.id,
-        workerRequestDigest: `sha256:${createHash('sha256').update(requestText).digest('hex')}`,
-      } as WorkerContextPackageTrace);
+      vi.mocked(createWorkerContextPackageAuthorityStepReader).mockReturnValue(
+        authorities as never
+      );
+      const verified = (digest: string) =>
+        function* verifiedTrace() {
+          yield;
+          return {
+            trace: {
+              workerRequestItemId: item.id,
+              workerRequestDigest: digest,
+            } as WorkerContextPackageTrace,
+            verification: 'strict' as const,
+          };
+        };
+      vi.mocked(readPortableWorkerContextPackageTraceSteps).mockImplementation(
+        verified(`sha256:${createHash('sha256').update(requestText).digest('hex')}`)
+      );
 
-      expect(projectThreadTaskInputs(input)).toEqual([
+      expect(await projectThreadTaskInputs(input)).toEqual([
         { itemId: item.id, objective: 'Implement the bounded dashboard projection.' },
       ]);
-      expect(createWorkerContextPackageAuthorityReader).toHaveBeenCalledWith(input);
-      expect(readWorkerContextPackageTrace).toHaveBeenCalledWith({
-        authorities,
-        threadId: thread.id,
-        turnId: turn.id,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        workspaceRoot: resolveDataRootPath(
-          dataRoot,
-          'workspaces',
-          'ws_00000000-0000-7000-8000-000000000001'
-        ),
-      });
-      vi.mocked(readWorkerContextPackageTrace).mockReturnValue({
-        workerRequestItemId: item.id,
-        workerRequestDigest: `sha256:${createHash('sha256').update(otherText).digest('hex')}`,
-      } as WorkerContextPackageTrace);
-      expect(projectThreadTaskInputs(input)).toEqual([]);
+      expect(createWorkerContextPackageAuthorityStepReader).toHaveBeenCalledWith(
+        expect.objectContaining(input)
+      );
+      expect(readPortableWorkerContextPackageTraceSteps).toHaveBeenCalledWith(
+        expect.objectContaining({
+          authorities,
+          threadId: thread.id,
+          turnId: turn.id,
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          workspaceRoot: resolveDataRootPath(
+            dataRoot,
+            'workspaces',
+            'ws_00000000-0000-7000-8000-000000000001'
+          ),
+        })
+      );
+      vi.mocked(readPortableWorkerContextPackageTraceSteps).mockImplementation(
+        verified(`sha256:${createHash('sha256').update(otherText).digest('hex')}`)
+      );
+      expect(await projectThreadTaskInputs(input)).toEqual([]);
     } finally {
       workspaceDb.sqlite.close();
       coreDb.sqlite.close();
@@ -672,24 +729,30 @@ describe('thread taskInputs projection', () => {
     const authorities = createWorkerContextPackageAuthorityReader(input);
 
     try {
-      vi.mocked(createWorkerContextPackageAuthorityReader).mockReturnValue(authorities);
-      vi.mocked(readWorkerContextPackageTrace).mockImplementation(() => {
+      vi.mocked(createWorkerContextPackageAuthorityStepReader).mockReturnValue(
+        authorities as never
+      );
+      vi.mocked(readPortableWorkerContextPackageTraceSteps).mockImplementation(() => {
         throw new Error('Worker Context Package trace is unavailable.');
       });
 
-      expect(projectThreadTaskInputs(input)).toEqual([]);
-      expect(createWorkerContextPackageAuthorityReader).toHaveBeenCalledWith(input);
-      expect(readWorkerContextPackageTrace).toHaveBeenCalledWith({
-        authorities,
-        threadId: thread.id,
-        turnId: turn.id,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        workspaceRoot: resolveDataRootPath(
-          dataRoot,
-          'workspaces',
-          'ws_00000000-0000-7000-8000-000000000001'
-        ),
-      });
+      expect(await projectThreadTaskInputs(input)).toEqual([]);
+      expect(createWorkerContextPackageAuthorityStepReader).toHaveBeenCalledWith(
+        expect.objectContaining(input)
+      );
+      expect(readPortableWorkerContextPackageTraceSteps).toHaveBeenCalledWith(
+        expect.objectContaining({
+          authorities,
+          threadId: thread.id,
+          turnId: turn.id,
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          workspaceRoot: resolveDataRootPath(
+            dataRoot,
+            'workspaces',
+            'ws_00000000-0000-7000-8000-000000000001'
+          ),
+        })
+      );
       expect(store.listThreadItems('ws_00000000-0000-7000-8000-000000000001', thread.id)).toEqual([
         expect.objectContaining({
           id: 'it_00000000-0000-75e6-8332-7e496922d8d5',
@@ -805,7 +868,7 @@ it.each(['authority', 'thread-projection'] as const)(
       if (route === 'thread-projection') {
         // The original ordinary root must retain this admitted row and refuse its absent trace.
         try {
-          readVerifiedThreadWorkerContextTraces({
+          await readVerifiedThreadWorkerContextTraces({
             coreDb,
             store,
             workspaceDb: workspaceDb!,

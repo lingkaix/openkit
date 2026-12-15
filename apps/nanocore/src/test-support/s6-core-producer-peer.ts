@@ -20,7 +20,6 @@ import {
   type OperationOutput,
 } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
-import type Database from 'better-sqlite3';
 import {
   createApp,
   getNanoHostTransportSessionAuthority,
@@ -33,6 +32,7 @@ import {
 } from '../runtime/nanohost-session-dispatch.js';
 import { listWorkerBackendSessions } from '../runtime/worker-backend-session-records.js';
 import { readDataRootDeploymentId } from '../storage/db.js';
+import { readTestEvidence } from './admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
 import { admitTestNativeEnvironmentForRoot } from './native-environment.js';
 import { operationRequest } from './operation-request.js';
@@ -330,12 +330,11 @@ async function readObservation() {
     { workspaceId: workspace.id }
   );
   assert.equal(storageBindings.state, 'ready');
-  const sessions = nativeStorage.value.owner.read((sqlite: Database.Database) =>
+  const backendSessions = readTestEvidence(coreDb, (sqlite) =>
     listWorkerBackendSessions({ sqlite })
   );
-  assert.equal(sessions.state, 'ready');
   return {
-    backendSessions: sessions.value,
+    backendSessions,
     storageBindings: storageBindings.value,
     runtimeTarget: runtimeTarget.value,
   };

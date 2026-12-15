@@ -24,7 +24,8 @@ import { applyMigrations } from '../storage/migrate.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
+  readTestEvidence,
   seedAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -50,7 +51,6 @@ import {
   setTestNanoHostSandboxSlots,
 } from '../test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-import { readAdmittedTestNanoHostRefusing } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { EXECUTION_ATTEMPT_BUDGET_MS } from './execution-attempt-records.js';
 import {
@@ -81,7 +81,6 @@ import {
   readNanoHostHarnessSlot,
   requireNanoHostLoginRemoval,
 } from './nanohost-harness-records.js';
-import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import { recordWorkerBackendSessionMaterializing } from './worker-backend-sessions.js';
 import { writeWorkerControlAcceptedRecord } from './worker-control-records.js';
 
@@ -102,7 +101,7 @@ async function expectHarnessPreparationRefusal(
   reason: string
 ) {
   expect(() =>
-    readAdmittedTestNanoHostRefusing(coreDb, (sqlite) => {
+    readTestEvidence(coreDb, (sqlite) => {
       const request = harnessSlotRequest(input);
       return prepareNanoHostHarnessOperation(
         { ...input, body: request.body },
@@ -182,7 +181,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
           timestamp: now,
         })
       ).toBe('settled');
-      const receipt = readAdmittedTestNanoHost(db, (sqlite) =>
+      const receipt = readTestEvidence(db, (sqlite) =>
         sqlite
           .prepare(
             "SELECT result_json AS bytes, result_fingerprint AS fingerprint FROM harness_instance_records WHERE harness_instance_id = 'harness-1'"
@@ -212,7 +211,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
       expect.soft(successor !== null).toBe(false);
       expect
         .soft(
-          readAdmittedTestNanoHost(db, (sqlite) =>
+          readTestEvidence(db, (sqlite) =>
             sqlite
               .prepare(
                 "SELECT result_json AS bytes, result_fingerprint AS fingerprint FROM harness_instance_records WHERE harness_instance_id = 'harness-1'"
@@ -271,7 +270,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
             timestamp: now,
           })
         ).toBe('settled');
-        const stored = readAdmittedTestNanoHost(db, (sqlite) =>
+        const stored = readTestEvidence(db, (sqlite) =>
           sqlite
             .prepare('SELECT result_json, result_fingerprint FROM harness_instance_records')
             .get()
@@ -292,7 +291,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
           })
         ).resolves.toBe('replayed');
         expect(
-          readAdmittedTestNanoHost(db, (sqlite) =>
+          readTestEvidence(db, (sqlite) =>
             sqlite.prepare('SELECT result_json FROM harness_instance_records').get()
           )
         ).toEqual({ result_json: stored.result_json });
@@ -330,7 +329,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
         operationId: command.operationId,
         timestamp: now,
       });
-      const before = readAdmittedTestNanoHost(db, (sqlite) =>
+      const before = readTestEvidence(db, (sqlite) =>
         sqlite
           .prepare("SELECT * FROM harness_residency WHERE harness_instance_id = 'harness-1'")
           .all()
@@ -404,14 +403,14 @@ describe('Workspace invocation deadline and exclusion controls', () => {
       ).toBe('settled');
       expect(harnessOperation(db)).toEqual({ operation: 'turn.interrupt', state: 'unknown' });
       expect(
-        readAdmittedTestNanoHost(db, (sqlite) =>
+        readTestEvidence(db, (sqlite) =>
           sqlite
             .prepare("SELECT * FROM harness_residency WHERE harness_instance_id = 'harness-1'")
             .all()
         )
       ).toEqual(before);
       expect(
-        readAdmittedTestNanoHost(db, (sqlite) =>
+        readTestEvidence(db, (sqlite) =>
           sqlite
             .prepare(
               "SELECT active_turn_count AS count FROM harness_instance_records WHERE harness_instance_id = 'harness-1'"
@@ -420,7 +419,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
         )
       ).toEqual({ count: 1 });
       expect(
-        readAdmittedTestNanoHost(db, (sqlite) =>
+        readTestEvidence(db, (sqlite) =>
           sqlite
             .prepare(
               "SELECT native_handle_state AS state FROM harness_handles WHERE harness_instance_id = 'journal-sibling-harness'"
@@ -453,7 +452,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
         operationId: command.operationId,
         timestamp: now,
       });
-      const before = readAdmittedTestNanoHost(db, (sqlite) =>
+      const before = readTestEvidence(db, (sqlite) =>
         sqlite.prepare('SELECT * FROM harness_residency').all()
       );
       expect(before).toHaveLength(1);
@@ -480,12 +479,10 @@ describe('Workspace invocation deadline and exclusion controls', () => {
       ).toBe('settled');
       expect(harnessOperation(db)).toEqual({ operation: 'turn.interrupt', state: 'settled' });
       expect(
-        readAdmittedTestNanoHost(db, (sqlite) =>
-          sqlite.prepare('SELECT * FROM harness_residency').all()
-        )
+        readTestEvidence(db, (sqlite) => sqlite.prepare('SELECT * FROM harness_residency').all())
       ).toEqual(before);
       expect(
-        readAdmittedTestNanoHost(db, (sqlite) =>
+        readTestEvidence(db, (sqlite) =>
           sqlite.prepare('SELECT active_turn_count AS count FROM harness_instance_records').get()
         )
       ).toEqual({ count: 1 });
@@ -508,7 +505,7 @@ describe('private NanoHost Harness records', () => {
       );
       try {
         const read = () =>
-          readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+          readTestEvidence(coreDb, (sqlite) => ({
             sandbox: sqlite
               .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id=?')
               .get(sandboxRuntimeId),
@@ -590,7 +587,7 @@ describe('private NanoHost Harness records', () => {
         timestamp: now,
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               `SELECT lifecycle_state AS lifecycleState, health_state AS healthState,
@@ -606,7 +603,7 @@ describe('private NanoHost Harness records', () => {
         lifecycleState: 'closing',
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               `SELECT harness_instance_id AS harnessInstanceId, lifecycle_state AS lifecycleState,
@@ -621,17 +618,17 @@ describe('private NanoHost Harness records', () => {
       // S7 keeps the original reservation until the physical result is proved.
       await removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-2');
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
         )
       ).toEqual({ count: 1 });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
         )
       ).toEqual({ count: 2 });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM harness_handles').get()
         )
       ).toEqual({ count: 2 });
@@ -642,12 +639,12 @@ describe('private NanoHost Harness records', () => {
         'sandbox-binding-1'
       );
       expect(
-        readAdmittedTestNanoHost(removalDb, (sqlite) =>
+        readTestEvidence(removalDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
         )
       ).toEqual({ count: 1 });
       expect(
-        readAdmittedTestNanoHost(removalDb, (sqlite) =>
+        readTestEvidence(removalDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
         )
       ).toEqual({ count: 1 });
@@ -672,21 +669,23 @@ describe('private NanoHost Harness records', () => {
         sandboxIntegrationBindingRef: 'integration-binding-1',
       });
       expect(command).not.toBeNull();
+      const result = {
+        body: { childState: 'running', state: 'interrupted' },
+        disposition: 'succeeded' as const,
+        harnessInstanceId: command!.harnessInstanceId,
+        operationId: command!.operationId,
+        schemaVersion: 2 as const,
+        sequence: command!.sequence,
+      };
       expect(
         await settleNanoHostHarnessOperation(coreDb, {
-          result: {
-            body: { childState: 'running', state: 'interrupted' },
-            disposition: 'succeeded',
-            harnessInstanceId: command!.harnessInstanceId,
-            operationId: command!.operationId,
-            schemaVersion: 2,
-            sequence: command!.sequence,
-          },
+          result,
           sandboxIntegrationBindingRef: 'integration-binding-1',
           timestamp: now,
         })
       ).toBe('settled');
       await acknowledgeTestExternalWorkspaceConsumer(coreDb, {
+        result,
         harnessBindingRef: 'harness-binding-1',
         harnessInstanceId: 'harness-1',
         timestamp: now,
@@ -742,7 +741,7 @@ describe('private NanoHost Harness records', () => {
       });
       expect(harnessOperation(expiryDb)).toEqual({ operation: 'harness.drain', state: 'unknown' });
       expect(
-        readAdmittedTestNanoHost(expiryDb, (sqlite) =>
+        readTestEvidence(expiryDb, (sqlite) =>
           sqlite
             .prepare(
               `SELECT lifecycle_state AS lifecycleState, drain_state AS drainState
@@ -783,7 +782,7 @@ describe('private NanoHost Harness records', () => {
           timestamp: now,
         };
         expect(await settleNanoHostHarnessOperation(core, predecessor)).toBe('settled');
-        await consumeFixtureWorkspaceResult(core);
+        await consumeFixtureWorkspaceResult(core, predecessor.result);
         const inspection = {
           body: {
             launchId: testEntityId('launch', 'agent-session-1'),
@@ -903,7 +902,7 @@ describe('private NanoHost Harness records', () => {
       await shutdownControlStoreWorkerClient();
       // A fresh worker generation needs its Core opening as well as the Native owner.
       await openAdmittedTestNanoHost(coreDb);
-      const retained = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      const retained = readTestEvidence(coreDb, (sqlite) =>
         sqlite
           .prepare(
             `SELECT operation_id AS operationId, operation_sequence AS sequence, operation_state AS operationState,
@@ -926,7 +925,7 @@ describe('private NanoHost Harness records', () => {
         })
       ).toBe('replayed');
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               `SELECT operation_id AS operationId, operation_sequence AS sequence, operation_state AS operationState,
@@ -1006,7 +1005,7 @@ describe('private NanoHost Harness records', () => {
           .run(historical.bytes, historical.fingerprint, historical.operationId);
       });
       const readCommand = () =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               `SELECT command_body_json AS bytes, command_fingerprint AS fingerprint,
@@ -1073,7 +1072,7 @@ describe('private NanoHost Harness records', () => {
           timestamp: now,
         });
       expect(await settle()).toBe('settled');
-      const receipt = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      const receipt = readTestEvidence(coreDb, (sqlite) =>
         sqlite
           .prepare(
             'SELECT result_json AS bytes, result_fingerprint AS fingerprint FROM harness_instance_records'
@@ -1084,7 +1083,7 @@ describe('private NanoHost Harness records', () => {
       coreDb = openCoreDb(root);
       expect(await settle()).toBe('replayed');
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               'SELECT result_json AS bytes, result_fingerprint AS fingerprint FROM harness_instance_records'
@@ -1203,7 +1202,7 @@ describe('private NanoHost Harness records', () => {
         'Unsupported retained record format.'
       );
       expect(() =>
-        readAdmittedTestNanoHostRefusing(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           readNanoHostThreadHandleLaunch(
             { sqlite },
             {
@@ -1269,22 +1268,23 @@ describe('private NanoHost Harness records', () => {
             now: () => now,
           }))!;
           expect(sequence).toBe(command.sequence);
+          const result = {
+            schemaVersion: 2 as const,
+            harnessInstanceId: 'harness-1',
+            operationId: command.operationId,
+            sequence: command.sequence,
+            disposition: 'succeeded' as const,
+            body: { state: 'started', nativeHandleState: 'pending', nativeHandleDigest: null },
+          };
           await settleNanoHostHarnessOperation(coreDb, {
             sandboxIntegrationBindingRef: 'integration-binding-1',
             timestamp: now,
-            result: {
-              schemaVersion: 2,
-              harnessInstanceId: 'harness-1',
-              operationId: command.operationId,
-              sequence: command.sequence,
-              disposition: 'succeeded',
-              body: { state: 'started', nativeHandleState: 'pending', nativeHandleDigest: null },
-            },
+            result,
           });
-          await consumeFixtureWorkspaceResult(coreDb, index);
+          await consumeFixtureWorkspaceResult(coreDb, result, index);
         }
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite.prepare('SELECT active_turn_count AS count FROM harness_instance_records').get()
           )
         ).toEqual({ count: bound });
@@ -1299,21 +1299,22 @@ describe('private NanoHost Harness records', () => {
           sandboxIntegrationBindingRef: 'integration-binding-1',
           now: () => now,
         }))!;
+        const result = {
+          schemaVersion: 2 as const,
+          harnessInstanceId: 'harness-1',
+          operationId: interrupted.operationId,
+          sequence: interrupted.sequence,
+          disposition: 'succeeded' as const,
+          body: { state: 'interrupted' },
+        };
         await settleNanoHostHarnessOperation(coreDb, {
           sandboxIntegrationBindingRef: 'integration-binding-1',
           timestamp: now,
-          result: {
-            schemaVersion: 2,
-            harnessInstanceId: 'harness-1',
-            operationId: interrupted.operationId,
-            sequence: interrupted.sequence,
-            disposition: 'succeeded',
-            body: { state: 'interrupted' },
-          },
+          result,
         });
-        await consumeFixtureWorkspaceResult(coreDb);
+        await consumeFixtureWorkspaceResult(coreDb, result);
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite.prepare('SELECT active_turn_count AS count FROM harness_instance_records').get()
           )
         ).toEqual({ count: bound });
@@ -1349,12 +1350,12 @@ describe('private NanoHost Harness records', () => {
           },
         });
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite.prepare('SELECT active_turn_count AS count FROM harness_instance_records').get()
           )
         ).toEqual({ count: bound - 1 });
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 'SELECT COUNT(*) AS count FROM harness_residency WHERE occupied_turn_id IS NOT NULL'
@@ -1363,7 +1364,7 @@ describe('private NanoHost Harness records', () => {
           )
         ).toEqual({ count: bound - 1 });
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 'SELECT occupied_attempt_id AS attempt FROM harness_residency WHERE launch_id = ?'
@@ -1435,12 +1436,12 @@ describe('private NanoHost Harness records', () => {
         launchId: testEntityId('launch', 'agent-session-1'),
         threadId: testEntityId('th', 'thread-1'),
       };
-      expect(() => inspectNanoHostHarnessContinuity(coreDb, active)).toThrow();
+      expect(() => inspectFixtureHarnessContinuity(coreDb, active)).toThrow();
       await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
         sqlite.exec('UPDATE harness_instance_records SET active_turn_count = 1');
       });
       expect(
-        inspectNanoHostHarnessContinuity(coreDb, {
+        inspectFixtureHarnessContinuity(coreDb, {
           ...scope,
           sessionCompatibilityKey: `sha256:${'b'.repeat(64)}`,
         })
@@ -1530,7 +1531,7 @@ describe('private NanoHost Harness records', () => {
         },
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare('SELECT SUM(active_turn_count) AS active FROM harness_instance_records')
             .get()
@@ -1577,7 +1578,7 @@ describe('private NanoHost Harness records', () => {
         : [];
       expect(rows).toHaveLength(1);
       const attemptId = rows[0]!.attempt_id;
-      const started = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      const started = readTestEvidence(coreDb, (sqlite) =>
         sqlite
           .prepare(
             "SELECT command_body_json AS body FROM harness_instance_records WHERE operation = 'turn.start'"
@@ -1589,7 +1590,7 @@ describe('private NanoHost Harness records', () => {
         turnId: testEntityId('tu', 'turn-1'),
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(`SELECT occupied_attempt_id AS currentAttemptId,
         occupied_turn_id AS currentTurnId, participant_state AS participantState
@@ -1616,12 +1617,12 @@ describe('private NanoHost Harness records', () => {
         turnId: testEntityId('tu', 'turn-1'),
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
         )
       ).toEqual({ count: 1 });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
         )
       ).toEqual({ count: 1 });
@@ -1734,7 +1735,7 @@ describe('private NanoHost Harness records', () => {
           },
         })
       ).resolves.toBe('settled');
-      const stored = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      const stored = readTestEvidence(coreDb, (sqlite) =>
         sqlite.prepare('SELECT result_json, result_fingerprint FROM harness_instance_records').get()
       ) as { result_json: string; result_fingerprint: string };
       expect(JSON.parse(stored.result_json)).toEqual(result);
@@ -1775,7 +1776,7 @@ describe('private NanoHost Harness records', () => {
       }
 
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               'SELECT adapter_id AS adapterId, harness_compatibility_key AS harnessCompatibilityKey FROM harness_instance_records ORDER BY adapter_id'
@@ -1788,7 +1789,7 @@ describe('private NanoHost Harness records', () => {
         { adapterId: 'pi', harnessCompatibilityKey: 'd'.repeat(64) },
       ]);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               'SELECT adapter_id AS adapterId, capabilities_json AS capabilities FROM harness_instance_records ORDER BY adapter_id'
@@ -1802,12 +1803,12 @@ describe('private NanoHost Harness records', () => {
         { adapterId: 'pi', capabilities: '[]' },
       ]);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
         )
       ).toEqual({ count: 1 });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(`SELECT COUNT(h.harness_instance_id) AS count,
           s.max_harnesses AS maxHarnesses FROM sandbox_runtime_records s
@@ -1817,7 +1818,7 @@ describe('private NanoHost Harness records', () => {
         )
       ).toEqual({ count: 3, maxHarnesses: 8 });
       const readyTarget = () =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(`SELECT ready, fresh_empty AS freshEmpty,
         predecessor_fenced AS predecessorFenced, physical_epoch AS physicalEpoch
@@ -1836,7 +1837,7 @@ describe('private NanoHost Harness records', () => {
         originPhysicalEpoch: physicalEpoch,
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(`SELECT lifecycle_state AS lifecycleState,
         health_state AS healthState, drain_state AS drainState, cleanup_state AS cleanupState
@@ -1939,7 +1940,7 @@ describe('private NanoHost Harness records', () => {
         })
       ).toBeNull();
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               'SELECT operation_state AS operationState, lifecycle_state AS lifecycleState FROM harness_instance_records WHERE harness_instance_id = ?'
@@ -1993,7 +1994,7 @@ describe('private NanoHost Harness records', () => {
         commit: 'not-committed',
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
         )
       ).toEqual({ count: 0 });
@@ -2035,14 +2036,14 @@ describe('private NanoHost Harness records', () => {
         workspaceId: testEntityId('ws', 'workspace-1'),
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare('SELECT schema_version AS schemaVersion FROM harness_instance_records')
             .get()
         )
       ).toEqual({ schemaVersion: 1 });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT schema_version AS schemaVersion FROM harness_handles').get()
         )
       ).toEqual({ schemaVersion: 1 });
@@ -2050,7 +2051,7 @@ describe('private NanoHost Harness records', () => {
       joinFixtureParticipant(coreDb, 1, 'harness-1');
       expect(() => joinFixtureParticipant(coreDb, 2, 'harness-1', 1)).toThrow(/resident claim/);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           readNanoHostThreadHandleLaunch(
             { sqlite },
             {
@@ -2061,7 +2062,7 @@ describe('private NanoHost Harness records', () => {
         )
       ).toEqual({ launchId: testEntityId('launch', 'agent-session-1') });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           readNanoHostThreadHandleLaunch(
             { sqlite },
             {
@@ -2073,7 +2074,7 @@ describe('private NanoHost Harness records', () => {
       ).toBeNull();
       expect
         .soft(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare('SELECT launch_id FROM harness_handles WHERE harness_handle_id = ?')
               .get('agent-session-binding-same-thread')
@@ -2094,7 +2095,7 @@ describe('private NanoHost Harness records', () => {
       ).resolves.toBeUndefined();
 
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('sandbox_runtime_records', 'harness_instance_records', 'harness_handles') ORDER BY name"
@@ -2107,7 +2108,7 @@ describe('private NanoHost Harness records', () => {
         { name: 'sandbox_runtime_records' },
       ]);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               'SELECT open_session_count AS openSessionCount, max_active_turns AS maxActiveTurns FROM harness_instance_records'
@@ -2116,7 +2117,7 @@ describe('private NanoHost Harness records', () => {
         )
       ).toEqual({ maxActiveTurns: 20, openSessionCount: 2 });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               'SELECT launch_id AS launchId, native_handle_state AS nativeHandleState FROM harness_handles ORDER BY launch_id'
@@ -2194,19 +2195,20 @@ describe('private NanoHost Harness records', () => {
         const started = await dispatchNanoHostHarnessOperation(coreDb, {
           sandboxIntegrationBindingRef: 'integration-binding-1',
         });
+        const result = {
+          body: { nativeHandleDigest: null, nativeHandleState: 'pending', state: 'started' },
+          disposition: 'succeeded' as const,
+          harnessInstanceId: 'harness-1',
+          operationId: started!.operationId,
+          schemaVersion: 2 as const,
+          sequence: 0,
+        };
         await settleNanoHostHarnessOperation(coreDb, {
           sandboxIntegrationBindingRef: 'integration-binding-1',
-          result: {
-            body: { nativeHandleDigest: null, nativeHandleState: 'pending', state: 'started' },
-            disposition: 'succeeded',
-            harnessInstanceId: 'harness-1',
-            operationId: started!.operationId,
-            schemaVersion: 2,
-            sequence: 0,
-          },
+          result,
           timestamp: now,
         });
-        await consumeFixtureWorkspaceResult(coreDb);
+        await consumeFixtureWorkspaceResult(coreDb, result);
         await queueNanoHostHarnessOperation(coreDb, {
           body: {
             launchId: testEntityId('launch', 'agent-session-1'),
@@ -2238,7 +2240,7 @@ describe('private NanoHost Harness records', () => {
           timestamp: now,
         });
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 `SELECT launch_id AS launchId, participant_state AS participantState,
@@ -2258,7 +2260,7 @@ describe('private NanoHost Harness records', () => {
         });
         expect(() => joinFixtureParticipant(coreDb, 2, 'harness-1', 1)).toThrow(/resident claim/);
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             readNanoHostThreadHandleLaunch(
               { sqlite },
               {
@@ -2280,7 +2282,7 @@ describe('private NanoHost Harness records', () => {
           workspaceId: testEntityId('ws', 'workspace-1'),
         });
         expect(() =>
-          readAdmittedTestNanoHostRefusing(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             readNanoHostThreadHandleLaunch(
               { sqlite },
               {
@@ -2402,7 +2404,7 @@ describe('private NanoHost Harness records', () => {
         for (const token of [workerControlToken, inferenceToken, capabilityToken])
           expect(JSON.stringify(attempt)).not.toContain(token);
         const durableHarness = JSON.stringify(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite.prepare('SELECT * FROM harness_instance_records').get()
           )
         );
@@ -2495,7 +2497,7 @@ describe('private NanoHost Harness records', () => {
           result,
           timestamp: now,
         });
-        const receipt = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        const receipt = readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT result_json FROM harness_instance_records').get()
         ) as { result_json: string };
         expect(JSON.parse(receipt.result_json)).toEqual(result);
@@ -2507,7 +2509,7 @@ describe('private NanoHost Harness records', () => {
           })
         ).rejects.toThrow(/conflict|replay|result/i);
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 'SELECT next_sequence AS nextSequence, operation_state AS operationState FROM harness_instance_records'
@@ -2534,7 +2536,7 @@ describe('private NanoHost Harness records', () => {
         });
         expect(inspect).toBeNull();
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite.prepare('SELECT result_json FROM harness_instance_records').get()
           )
         ).toEqual(receipt);
@@ -2613,14 +2615,14 @@ describe('private NanoHost Harness records', () => {
       await expect(settle()).resolves.toBe('settled');
 
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare('SELECT launch_id AS launchId FROM harness_handles ORDER BY launch_id')
             .all()
         )
       ).toEqual([{ launchId: testEntityId('launch', 'agent-session-2') }]);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               `SELECT open_session_count AS openSessionCount, drain_state AS drainState,
@@ -2630,7 +2632,7 @@ describe('private NanoHost Harness records', () => {
         )
       ).toEqual({ drainState: 'accepting', lifecycleState: 'open', openSessionCount: 1 });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               `SELECT lifecycle_state AS lifecycleState, health_state AS healthState,
@@ -2645,17 +2647,17 @@ describe('private NanoHost Harness records', () => {
         lifecycleState: 'open',
       });
       // DX Physical Receipt Consumption: idle close consumes through Core, without a Turn.
-      expect(readConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
-      const retained = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
+      const retained = readTestEvidence(coreDb, (sqlite) =>
         sqlite.prepare('SELECT result_json, result_fingerprint FROM harness_instance_records').get()
       ) as { result_json: string; result_fingerprint: string };
       const root = coreDb.dataRoot;
       coreDb.sqlite.close();
       coreDb = openCoreDb(root);
-      expect(readConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
+      expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
       expect(await settle()).toBe('replayed');
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           readNanoHostThreadHandleLaunch(
             { sqlite },
             {
@@ -2670,9 +2672,7 @@ describe('private NanoHost Harness records', () => {
         threadId: testEntityId('th', 'thread-2'),
       };
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          readNanoHostThreadHandleLaunch({ sqlite }, sibling)
-        )
+        readTestEvidence(coreDb, (sqlite) => readNanoHostThreadHandleLaunch({ sqlite }, sibling))
       ).toEqual({
         launchId: testEntityId('launch', 'agent-session-2'),
       });
@@ -2691,7 +2691,7 @@ describe('private NanoHost Harness records', () => {
         incoming: Parameters<typeof readConsumedNanoHostHarnessResult>[1] = result
       ) => {
         try {
-          return readConsumedNanoHostHarnessResult(coreDb, incoming) !== null;
+          return readFixtureConsumedNanoHostHarnessResult(coreDb, incoming) !== null;
         } catch {
           return false;
         }
@@ -2714,9 +2714,7 @@ describe('private NanoHost Harness records', () => {
       await writeFault(receipt, '0'.repeat(64));
       expect(consumed()).toBe(false);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          readNanoHostThreadHandleLaunch({ sqlite }, sibling)
-        )
+        readTestEvidence(coreDb, (sqlite) => readNanoHostThreadHandleLaunch({ sqlite }, sibling))
       ).toEqual({
         launchId: testEntityId('launch', 'agent-session-2'),
       });
@@ -2774,7 +2772,7 @@ describe('private NanoHost Harness records', () => {
             timestamp: now,
           })
         ).toBe('settled');
-        const stored = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        const stored = readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare('SELECT result_json, result_fingerprint FROM harness_instance_records')
             .get()
@@ -2807,7 +2805,7 @@ describe('private NanoHost Harness records', () => {
             threadId: testEntityId('th', `thread-${closedSession}`),
           });
         }
-        expect(readConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(
+        expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(
           closedSession === 2
         );
         expect(stored.result_fingerprint).toBe(
@@ -2832,7 +2830,7 @@ describe('private NanoHost Harness records', () => {
         ).toBe('replayed');
         expect(
           (
-            readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            readTestEvidence(coreDb, (sqlite) =>
               sqlite.prepare('SELECT result_json FROM harness_instance_records').get()
             ) as {
               result_json: string;
@@ -2864,7 +2862,7 @@ describe('private NanoHost Harness records', () => {
           })
         ).rejects.toThrow(/replay|conflict/);
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 `SELECT active_turn_count AS activeTurnCount, open_session_count AS openSessionCount,
@@ -2878,7 +2876,7 @@ describe('private NanoHost Harness records', () => {
           operationState: 'settled',
         });
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 `SELECT launch_id AS launchId, occupied_turn_id AS currentTurnId,
@@ -2938,7 +2936,7 @@ describe('private NanoHost Harness records', () => {
           timestamp: now,
         });
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 `SELECT active_turn_count AS activeTurnCount, open_session_count AS openSessionCount
@@ -2949,7 +2947,7 @@ describe('private NanoHost Harness records', () => {
         ).toEqual({ activeTurnCount: 1, openSessionCount: 1 });
         // cleanup_required fences admission without releasing the Turn. Unknown already drains.
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 `SELECT drain_state AS drainState, lifecycle_state AS lifecycleState
@@ -2959,7 +2957,7 @@ describe('private NanoHost Harness records', () => {
           )
         ).toEqual({ drainState: 'draining', lifecycleState: 'failed' });
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 `SELECT occupied_turn_id AS currentTurnId, occupied_attempt_id AS currentAttemptId
@@ -3038,21 +3036,22 @@ describe('private NanoHost Harness records', () => {
       const command = await dispatchNanoHostHarnessOperation(coreDb, {
         sandboxIntegrationBindingRef: 'integration-binding-1',
       });
+      const result = {
+        body: resultBody,
+        disposition: 'succeeded' as const,
+        harnessInstanceId: 'harness-1',
+        operationId: command!.operationId,
+        schemaVersion: 2 as const,
+        sequence: command!.sequence,
+      };
       expect(
         await settleNanoHostHarnessOperation(coreDb, {
           sandboxIntegrationBindingRef: 'integration-binding-1',
-          result: {
-            body: resultBody,
-            disposition: 'succeeded',
-            harnessInstanceId: 'harness-1',
-            operationId: command!.operationId,
-            schemaVersion: 2,
-            sequence: command!.sequence,
-          },
+          result,
           timestamp: now,
         })
       ).toBe('settled');
-      if (operation === 'turn.interrupt') await consumeFixtureWorkspaceResult(coreDb);
+      if (operation === 'turn.interrupt') await consumeFixtureWorkspaceResult(coreDb, result);
     };
     try {
       if (interruptFirst) {
@@ -3080,7 +3079,7 @@ describe('private NanoHost Harness records', () => {
         );
       }
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               `SELECT h.active_turn_count AS active, b.participant_state AS participantState,
@@ -3092,7 +3091,7 @@ describe('private NanoHost Harness records', () => {
         )
       ).toEqual(expected);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(`SELECT h.open_session_count AS openSessions,
         b.inference_loopback_credential_digest AS inferenceDigest,
@@ -3249,7 +3248,7 @@ describe('private NanoHost Harness records', () => {
             timestamp: now,
           });
         expect(await settle(body)).toBe('settled');
-        const consumption = await consumeFixtureWorkspaceResult(coreDb);
+        const consumption = await consumeFixtureWorkspaceResult(coreDb, result);
         expect(consumption).toMatchObject({
           operationId: command.operationId,
           sequence: command.sequence,
@@ -3456,7 +3455,7 @@ describe('private NanoHost Harness records', () => {
           timestamp: now,
         });
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 `SELECT operation AS operation, operation_id AS operationId,
@@ -3499,7 +3498,7 @@ describe('private NanoHost Harness records', () => {
         else expect(await replay()).toBe('replayed');
         expect(serializeFixtureAuthority(coreDb).equals(before)).toBe(true);
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 `SELECT operation AS operation, operation_id AS operationId,
@@ -3587,7 +3586,7 @@ describe('private NanoHost Harness records', () => {
       });
 
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               `SELECT open_session_count AS openSessionCount, drain_state AS drainState,
@@ -3603,7 +3602,7 @@ describe('private NanoHost Harness records', () => {
         operationState: 'unknown',
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               `SELECT lifecycle_state AS lifecycleState, health_state AS healthState,
@@ -3618,7 +3617,7 @@ describe('private NanoHost Harness records', () => {
         lifecycleState: 'closing',
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare('SELECT launch_id AS launchId FROM harness_handles ORDER BY launch_id')
             .all()
@@ -3637,7 +3636,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      const sandboxColumns = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      const sandboxColumns = readTestEvidence(coreDb, (sqlite) =>
         sqlite.prepare('PRAGMA table_info(sandbox_runtime_records)').all()
       ) as { name: string; notnull: number }[];
       expect(sandboxColumns.map((column) => column.name)).not.toContain('pinned_goal_id');
@@ -3704,24 +3703,25 @@ describe('private NanoHost Harness records', () => {
       expect(sessionOpenCommand?.body).not.toHaveProperty('goalId');
       expect(sessionOpenCommand?.body).not.toHaveProperty('pin');
       expect(sessionOpenCommand?.body).not.toHaveProperty('pinnedGoalId');
+      const result = {
+        body: {
+          maxActiveTurns: 20,
+          nativeHandleDigest: null,
+          nativeHandleState: 'pending',
+          state: 'open',
+        },
+        disposition: 'succeeded' as const,
+        harnessInstanceId: 'harness-1',
+        operationId: sessionOpenCommand!.operationId,
+        schemaVersion: 2 as const,
+        sequence: 0,
+      };
       await settleNanoHostHarnessOperation(coreDb, {
         sandboxIntegrationBindingRef: 'integration-binding-1',
-        result: {
-          body: {
-            maxActiveTurns: 20,
-            nativeHandleDigest: null,
-            nativeHandleState: 'pending',
-            state: 'open',
-          },
-          disposition: 'succeeded',
-          harnessInstanceId: 'harness-1',
-          operationId: sessionOpenCommand!.operationId,
-          schemaVersion: 2,
-          sequence: 0,
-        },
+        result,
         timestamp: now,
       });
-      await consumeFixtureWorkspaceResult(coreDb);
+      await consumeFixtureWorkspaceResult(coreDb, result);
 
       await seedSubmittedAttempt(coreDb);
       const turnStartBody = {
@@ -3746,7 +3746,7 @@ describe('private NanoHost Harness records', () => {
       });
       const queuedTurnStart = JSON.parse(
         (
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare('SELECT command_body_json AS commandBodyJson FROM harness_instance_records')
               .get()
@@ -3799,7 +3799,7 @@ describe('private NanoHost Harness records', () => {
       expect(draws).toEqual([]);
       const digest = (credential: string) =>
         createHash('sha256').update(credential, 'utf8').digest('hex');
-      const durable = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      const durable = readTestEvidence(coreDb, (sqlite) =>
         sqlite
           .prepare(
             `SELECT h.command_body_json AS commandBody,
@@ -4029,7 +4029,7 @@ describe('private NanoHost Harness records', () => {
       await recordFinalStatus(coreDb, 'completed', 'completed');
       expect(harnessOperation(coreDb)).toEqual({ operation: 'turn.interrupt', state: 'queued' });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
         )
       ).toEqual({ count: 1 });
@@ -4070,7 +4070,7 @@ describe('private NanoHost Harness records', () => {
         workspaceId: testEntityId('ws', 'workspace-1'),
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               'SELECT image_digest AS imageDigest FROM harness_handles WHERE harness_handle_id = ?'
@@ -4080,12 +4080,12 @@ describe('private NanoHost Harness records', () => {
       ).toEqual({ imageDigest });
       stopFixtureSandbox(coreDb);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM harness_handles').get()
         )
       ).toEqual({ count: 0 });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-1')
         )
       ).toBe(imageDigest);
@@ -4136,7 +4136,7 @@ describe('private NanoHost Harness records', () => {
         workspaceId: testEntityId('ws', 'workspace-1'),
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               `SELECT harness_handle_id AS bindingId, image_digest AS imageDigest
@@ -4150,17 +4150,17 @@ describe('private NanoHost Harness records', () => {
       ]);
       stopFixtureSandbox(coreDb);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM harness_handles').get()
         )
       ).toEqual({ count: 0 });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-1')
         )
       ).toBe(imageDigest);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-2')
         )
       ).toBe(imageDigest);
@@ -4229,17 +4229,17 @@ describe('private NanoHost Harness records', () => {
         })
       ).resolves.toBeUndefined();
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
         )
       ).toEqual({ count: 2 });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM harness_handles').get()
         )
       ).toEqual({ count: 1 });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               'SELECT image_digest AS imageDigest FROM harness_handles WHERE harness_handle_id = ?'
@@ -4248,12 +4248,12 @@ describe('private NanoHost Harness records', () => {
         )
       ).toEqual({ imageDigest: digestB });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-1')
         )
       ).toBe(digestB);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           listNanoHostMeasuredHarnessIdentities({ sqlite }, 'agent-session-binding-1')
         )
       ).toEqual([digestA, digestB]);
@@ -4323,21 +4323,21 @@ describe('private NanoHost Harness records', () => {
         workspaceId: testEntityId('ws', 'workspace-1'),
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-1')
         )
       ).toBe(digestA);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-2')
         )
       ).toBe(digestB);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-1')
         )
       ).not.toBe(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-2')
         )
       );
@@ -4384,12 +4384,42 @@ function interruptBody(): Readonly<Record<string, unknown>> {
   };
 }
 
+/** Reads Harness continuity as assertion-only Native evidence. */
+function inspectFixtureHarnessContinuity(
+  coreDb: ReturnType<typeof openCoreDb>,
+  input: Parameters<typeof inspectNanoHostHarnessContinuity>[1]
+) {
+  return readTestEvidence(coreDb, (sqlite) =>
+    inspectNanoHostHarnessContinuity(coreDb, input, { sqlite })
+  );
+}
+
+/** Reads consumed Harness provenance as assertion-only Native evidence. */
+function readFixtureConsumedNanoHostHarnessResult(
+  coreDb: ReturnType<typeof openCoreDb>,
+  result: Parameters<typeof readConsumedNanoHostHarnessResult>[1]
+) {
+  return readTestEvidence(coreDb, (sqlite) =>
+    readConsumedNanoHostHarnessResult(coreDb, result, { sqlite })
+  );
+}
+
+/** Reads the pre-close Harness receiver as assertion-only Native evidence. */
+function readFixtureHarnessCloseReceiver(
+  coreDb: ReturnType<typeof openCoreDb>,
+  receiver: Parameters<typeof readNanoHostHarnessCloseReceiver>[1]
+) {
+  return readTestEvidence(coreDb, (sqlite) =>
+    readNanoHostHarnessCloseReceiver({ sqlite }, receiver)
+  );
+}
+
 /** Reads the single Harness operation slot used by interrupt compare-and-set checks. */
 function harnessOperation(coreDb: ReturnType<typeof openCoreDb>): {
   operation: string;
   state: string;
 } {
-  const row = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+  const row = readTestEvidence(coreDb, (sqlite) =>
     sqlite
       .prepare(
         'SELECT operation, operation_state AS state FROM harness_instance_records WHERE harness_instance_id = ?'
@@ -4546,19 +4576,20 @@ async function openActiveTurnDb(
     sandboxIntegrationBindingRef: 'integration-binding-1',
     now: () => now,
   });
+  const result = {
+    body: { nativeHandleDigest: null, nativeHandleState: 'pending', state: 'started' },
+    disposition: 'succeeded' as const,
+    harnessInstanceId: 'harness-1',
+    operationId: command!.operationId,
+    schemaVersion: 2 as const,
+    sequence: 0,
+  };
   await settleNanoHostHarnessOperation(coreDb, {
     sandboxIntegrationBindingRef: 'integration-binding-1',
-    result: {
-      body: { nativeHandleDigest: null, nativeHandleState: 'pending', state: 'started' },
-      disposition: 'succeeded',
-      harnessInstanceId: 'harness-1',
-      operationId: command!.operationId,
-      schemaVersion: 2,
-      sequence: 0,
-    },
+    result,
     timestamp: now,
   });
-  await consumeFixtureWorkspaceResult(coreDb);
+  await consumeFixtureWorkspaceResult(coreDb, result);
   return coreDb;
 }
 
@@ -4638,9 +4669,9 @@ async function seedSubmittedAttempt(
     observedAt: now,
   });
   await seedTestNanoHostCompletedWorkspaceHandoff(coreDb, attempt.attemptId);
-  const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-    getNanoHostRuntimeTarget({ sqlite }, 'nanohost-a1')
-  );
+  const target = await readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', {
+    targetId: 'nanohost-a1',
+  });
   if (!target) throw new Error('Submitted fixture requires its exact Native RuntimeTarget.');
   retainPreparedTestNanoHostSubmission(coreDb, {
     admission: entry,
@@ -4692,7 +4723,7 @@ function joinFixtureParticipant(
 /** Combines the exact bytes of the two files that now hold the original witness. */
 function serializeFixtureAuthority(coreDb: ReturnType<typeof openCoreDb>): Buffer {
   const core = coreDb.sqlite.serialize();
-  const native = readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.serialize());
+  const native = readTestEvidence(coreDb, (sqlite) => sqlite.serialize());
   const lengths = Buffer.alloc(16);
   lengths.writeBigUInt64LE(BigInt(core.length));
   lengths.writeBigUInt64LE(BigInt(native.length), 8);
@@ -4717,7 +4748,7 @@ async function seedRuntimeTarget(coreDb: ReturnType<typeof openCoreDb>) {
 
 /** Reads the exact native journal tuple independently of the production projection reader. */
 function readFixtureWorkspaceConsumption(coreDb: ReturnType<typeof openCoreDb>) {
-  const harness = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+  const harness = readTestEvidence(coreDb, (sqlite) =>
     sqlite
       .prepare(`SELECT harness_binding_ref, result_json, result_fingerprint
       FROM harness_instance_records WHERE harness_instance_id = 'harness-1'`)
@@ -4767,8 +4798,13 @@ function readFixtureWorkspaceConsumption(coreDb: ReturnType<typeof openCoreDb>) 
 }
 
 /** Explicit external consumer double for the known Core fixture namespace only. */
-async function consumeFixtureWorkspaceResult(coreDb: ReturnType<typeof openCoreDb>, turnIndex = 1) {
+async function consumeFixtureWorkspaceResult(
+  coreDb: ReturnType<typeof openCoreDb>,
+  result: Parameters<typeof acknowledgeTestExternalWorkspaceConsumer>[1]['result'],
+  turnIndex = 1
+) {
   await acknowledgeTestExternalWorkspaceConsumer(coreDb, {
+    result,
     harnessInstanceId: 'harness-1',
     harnessBindingRef: 'harness-binding-1',
     workspaceId: testEntityId('ws', 'workspace-1'),
@@ -4779,20 +4815,22 @@ async function consumeFixtureWorkspaceResult(coreDb: ReturnType<typeof openCoreD
 }
 
 /** Reads the original close at its fixture clock through the acknowledged read-only Native peer. */
-function requireFixtureLoginRemoval(
+async function requireFixtureLoginRemoval(
   coreDb: ReturnType<typeof openCoreDb>,
   original: Omit<
     Parameters<typeof requireNanoHostLoginRemoval>[1],
     'runtimeTargetId' | 'physicalEpoch' | 'connectionGeneration' | 'deadline'
   >
 ) {
+  const target = await readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', {
+    targetId: 'nanohost-a1',
+  });
+  if (!target?.physicalEpoch) throw new Error('Login removal fixture has no admitted target.');
   vi.useFakeTimers({ toFake: ['Date'] });
   try {
     vi.setSystemTime(now);
-    return readAdmittedTestNanoHost(coreDb, (sqlite) => {
-      const target = getNanoHostRuntimeTarget({ sqlite }, 'nanohost-a1');
-      if (!target?.physicalEpoch) throw new Error('Login removal fixture has no admitted target.');
-      return requireNanoHostLoginRemoval(
+    return readTestEvidence(coreDb, (sqlite) =>
+      requireNanoHostLoginRemoval(
         coreDb,
         {
           ...original,
@@ -4802,8 +4840,8 @@ function requireFixtureLoginRemoval(
           deadline: submissionDeadline,
         },
         { sqlite }
-      );
-    });
+      )
+    );
   } finally {
     vi.useRealTimers();
   }
@@ -4822,7 +4860,7 @@ describe('private Login removal Core receipt boundary', () => {
         launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
       };
-      expect(readNanoHostHarnessCloseReceiver(coreDb, receiver)).toEqual({
+      expect(readFixtureHarnessCloseReceiver(coreDb, receiver)).toEqual({
         workspaceId: testEntityId('ws', 'workspace-1'),
         threadId: testEntityId('th', 'thread-1'),
       });
@@ -4865,16 +4903,14 @@ describe('private Login removal Core receipt boundary', () => {
         completedAt: settlement.timestamp,
       };
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          readNanoHostThreadHandleLaunch({ sqlite }, removal)
-        )
+        readTestEvidence(coreDb, (sqlite) => readNanoHostThreadHandleLaunch({ sqlite }, removal))
       ).toBeNull();
-      expect(() => readNanoHostHarnessCloseReceiver(coreDb, receiver)).toThrow();
-      expect(readConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(false);
-      expect(() => requireFixtureLoginRemoval(coreDb, removal)).toThrow();
-      await consumeFixtureWorkspaceResult(coreDb);
-      expect(readConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
-      expect(readConsumedNanoHostHarnessResult(coreDb, result)).toEqual({
+      expect(() => readFixtureHarnessCloseReceiver(coreDb, receiver)).toThrow();
+      expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(false);
+      await expect(requireFixtureLoginRemoval(coreDb, removal)).rejects.toThrow();
+      await consumeFixtureWorkspaceResult(coreDb, result);
+      expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
+      expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result)).toEqual({
         operations: ['session.close'],
         receiver: { workspaceId: removal.workspaceId, threadId: removal.threadId },
         close: {
@@ -4882,30 +4918,30 @@ describe('private Login removal Core receipt boundary', () => {
           harnessHandleId: removal.harnessHandleId,
         },
       });
-      expect(requireFixtureLoginRemoval(coreDb, removal)).toBe(settlement.timestamp);
-      expect(() =>
+      expect(await requireFixtureLoginRemoval(coreDb, removal)).toBe(settlement.timestamp);
+      await expect(
         requireFixtureLoginRemoval(coreDb, {
           ...removal,
           workspaceId: testEntityId('ws', 'workspace-2'),
         })
-      ).toThrow();
-      expect(() =>
+      ).rejects.toThrow();
+      await expect(
         requireFixtureLoginRemoval(coreDb, {
           ...removal,
           threadId: testEntityId('th', 'thread-2'),
         })
-      ).toThrow();
-      expect(() =>
+      ).rejects.toThrow();
+      await expect(
         requireFixtureLoginRemoval(coreDb, {
           ...removal,
           sequence: command.sequence + 1,
         })
-      ).toThrow();
+      ).rejects.toThrow();
       await drainNanoHostHarnessAdmission(await fixtureHarnessWriter(coreDb), {
         harnessBindingRef: 'harness-binding-1',
         timestamp: '2098-08-21T00:00:01.000Z',
       });
-      expect(() => requireFixtureLoginRemoval(coreDb, removal)).toThrow();
+      await expect(requireFixtureLoginRemoval(coreDb, removal)).rejects.toThrow();
     } finally {
       coreDb.sqlite.close();
     }
@@ -4952,13 +4988,11 @@ describe('private Login removal Core receipt boundary', () => {
         sequence: command.sequence,
         completedAt: settlement.timestamp,
       };
-      expect(readConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
+      expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          readNanoHostThreadHandleLaunch({ sqlite }, removal)
-        )
+        readTestEvidence(coreDb, (sqlite) => readNanoHostThreadHandleLaunch({ sqlite }, removal))
       ).toBeNull();
-      expect(requireFixtureLoginRemoval(coreDb, removal)).toBe(settlement.timestamp);
+      expect(await requireFixtureLoginRemoval(coreDb, removal)).toBe(settlement.timestamp);
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'b'.repeat(64),
         launchId: testEntityId('launch', 'agent-session-2'),
@@ -4970,11 +5004,10 @@ describe('private Login removal Core receipt boundary', () => {
         workspaceId: removal.workspaceId,
       });
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          readNanoHostThreadHandleLaunch({ sqlite }, removal)
-        )?.launchId
+        readTestEvidence(coreDb, (sqlite) => readNanoHostThreadHandleLaunch({ sqlite }, removal))
+          ?.launchId
       ).toBe(testEntityId('launch', 'agent-session-2'));
-      expect(() => requireFixtureLoginRemoval(coreDb, removal)).toThrow();
+      await expect(requireFixtureLoginRemoval(coreDb, removal)).rejects.toThrow();
     } finally {
       coreDb.sqlite.close();
     }
@@ -5046,26 +5079,28 @@ describe('ORACLE S5 Harness consumption authority', () => {
           completedAt: now,
         };
         expect(
-          readAdmittedTestNanoHost(db, (sqlite) =>
-            readNanoHostThreadHandleLaunch({ sqlite }, removal)
-          )
+          readTestEvidence(db, (sqlite) => readNanoHostThreadHandleLaunch({ sqlite }, removal))
         ).toBeNull();
         db.sqlite.close();
         db = openCoreDb(root);
-        expect(readConsumedNanoHostHarnessResult(db, result) !== null).toBe(expectedConsumed);
+        expect(readFixtureConsumedNanoHostHarnessResult(db, result) !== null).toBe(
+          expectedConsumed
+        );
         if (expectedConsumed) {
-          expect(requireFixtureLoginRemoval(db, removal)).toBe(now);
-          expect(() =>
+          expect(await requireFixtureLoginRemoval(db, removal)).toBe(now);
+          await expect(
             requireFixtureLoginRemoval(db, { ...removal, sequence: command.sequence + 1 })
-          ).toThrow();
-          expect(() =>
+          ).rejects.toThrow();
+          await expect(
             requireFixtureLoginRemoval(db, { ...removal, threadId: testEntityId('th', 'foreign') })
-          ).toThrow();
+          ).rejects.toThrow();
         } else {
-          expect(() => requireFixtureLoginRemoval(db, removal)).toThrow();
+          await expect(requireFixtureLoginRemoval(db, removal)).rejects.toThrow();
         }
         expect(await settleNanoHostHarnessOperation(db, settlement)).toBe('replayed');
-        expect(readConsumedNanoHostHarnessResult(db, result) !== null).toBe(expectedConsumed);
+        expect(readFixtureConsumedNanoHostHarnessResult(db, result) !== null).toBe(
+          expectedConsumed
+        );
       } finally {
         if (db.sqlite.open) db.sqlite.close();
       }
@@ -5103,7 +5138,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
         timestamp: now,
       };
       await settleNanoHostHarnessOperation(db, settlement);
-      expect(readConsumedNanoHostHarnessResult(db, result)).not.toBeNull();
+      expect(readFixtureConsumedNanoHostHarnessResult(db, result)).not.toBeNull();
       const readAcknowledgements = () =>
         db.sqlite
           .prepare(
@@ -5150,7 +5185,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
         timestamp: now,
       });
       const readOriginal = () =>
-        readAdmittedTestNanoHost(db, (sqlite) =>
+        readTestEvidence(db, (sqlite) =>
           sqlite
             .prepare(
               'SELECT result_json,result_fingerprint FROM harness_instance_records WHERE harness_instance_id=?'
@@ -5158,18 +5193,20 @@ describe('ORACLE S5 Harness consumption authority', () => {
             .get(command.harnessInstanceId)
         );
       const original = readOriginal();
-      expect(readConsumedNanoHostHarnessResult(db, result)).toBeNull();
+      expect(readFixtureConsumedNanoHostHarnessResult(db, result)).toBeNull();
       // This existing double represents only the external Workspace ACK, not its transaction.
       await acknowledgeTestExternalWorkspaceConsumer(db, {
+        result,
         harnessInstanceId: command.harnessInstanceId,
         harnessBindingRef: 'harness-binding-1',
         workspaceId: testEntityId('ws', 'workspace-1'),
         turnId: testEntityId('tu', 'turn-1'),
         timestamp: now,
       });
-      expect(readConsumedNanoHostHarnessResult(db, result)).not.toBeNull();
+      expect(readFixtureConsumedNanoHostHarnessResult(db, result)).not.toBeNull();
       expect(readOriginal()).toEqual(original);
       await acknowledgeTestExternalWorkspaceConsumer(db, {
+        result,
         harnessInstanceId: command.harnessInstanceId,
         harnessBindingRef: 'harness-binding-1',
         workspaceId: testEntityId('ws', 'workspace-1'),
@@ -5224,12 +5261,14 @@ describe('ORACLE S5 Harness consumption authority', () => {
 
       const nativeOwner = await fixtureHarnessWriter(db);
       const storageA = stopFixtureSandbox(db);
-      const readVolume = () =>
-        readAdmittedTestNanoHost(
-          db,
-          (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: storageA.storageRef })!
-        );
-      const releasedA = readVolume();
+      const readVolume = async () => {
+        const row = await readAdmittedNanoHostNamed(db, 'nanohost.storage-binding-by-ref', {
+          storageRef: storageA.storageRef,
+        });
+        if (!row) throw new Error('Fixture Volume binding is missing.');
+        return row;
+      };
+      const releasedA = await readVolume();
       expect(releasedA.state).toBe('idle');
 
       // Reuse the Host slot and Volume. Each Sandbox owns its integration address.
@@ -5266,7 +5305,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
         timestamp: now,
         workspaceId,
       });
-      const storageB = readVolume();
+      const storageB = await readVolume();
       expect(storageB).toMatchObject({
         state: 'attached',
         currentSandboxBindingRef: 'sandbox-binding-2',
@@ -5292,7 +5331,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
       expect(commandB.harnessInstanceId).toBe('harness-2');
 
       const snapshotB = () =>
-        readAdmittedTestNanoHost(db, (sqlite) => ({
+        readTestEvidence(db, (sqlite) => ({
           sandboxes: sqlite
             .prepare('SELECT * FROM sandbox_runtime_records ORDER BY sandbox_runtime_id')
             .all(),

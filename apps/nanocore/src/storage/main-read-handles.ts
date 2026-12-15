@@ -9,7 +9,7 @@ type BoundScope = CoreDb | WorkspaceDb | UserDb;
 type ScopeLifetime = Readonly<{ path: string; generation: number }>;
 let nextLifetimeGeneration = 0;
 const scopeLifetimes = new WeakMap<
-  BoundScope,
+  object,
   {
     connection: BoundScope['sqlite'];
     scope: BoundScope['scope'];
@@ -33,18 +33,18 @@ export function registerScopeLifetime<T extends BoundScope>(db: T): T {
 }
 
 /** A process-local handle lifetime is not a writer opening. Never grant a path from a structural copy. */
-export function currentScopeLifetime(
-  db: BoundScope,
-  requireIdle = false
-): ScopeLifetime | undefined {
+export function currentScopeLifetime(db: object, requireIdle = false): ScopeLifetime | undefined {
   const binding = scopeLifetimes.get(db);
+  if (!binding) return undefined;
+  // The Workspace ORM is lazy. Inspect only the issued identity fields, without running getters.
   if (
-    !binding ||
-    binding.scope !== db.scope ||
-    binding.root !== db.dataRoot ||
-    (db.scope === 'workspace' && binding.id !== db.workspaceId) ||
-    (db.scope === 'user' && binding.id !== db.userId) ||
-    binding.connection !== db.sqlite ||
+    binding.scope !== Object.getOwnPropertyDescriptor(db, 'scope')?.value ||
+    binding.root !== Object.getOwnPropertyDescriptor(db, 'dataRoot')?.value ||
+    (binding.scope === 'workspace' &&
+      binding.id !== Object.getOwnPropertyDescriptor(db, 'workspaceId')?.value) ||
+    (binding.scope === 'user' &&
+      binding.id !== Object.getOwnPropertyDescriptor(db, 'userId')?.value) ||
+    binding.connection !== Object.getOwnPropertyDescriptor(db, 'sqlite')?.value ||
     !binding.connection.open ||
     (requireIdle && binding.connection.inTransaction)
   )

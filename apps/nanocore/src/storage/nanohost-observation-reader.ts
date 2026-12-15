@@ -1,5 +1,5 @@
-import type Database from 'better-sqlite3';
-import type { AdmittedNanoHostOwnerV2, StorageResult } from './core-write-ports.js';
+import { freezeCallOptions, freezePlainEntryValue } from './core-write-command.js';
+import type { AdmittedNanoHostOwnerV2 } from './core-write-ports.js';
 import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-ports.js';
 import type {
   AsyncReadResult,
@@ -9,20 +9,9 @@ import type {
 
 const DEFAULT_SNAPSHOT_READ_TIMEOUT_MS = 10_000;
 
-type NanoHostRead = <Value>(
-  dataRoot: string,
-  query: (sqlite: Database.Database) => Value
-) => StorageResult<'nanohost', Value>;
-
 type NanoHostSnapshotBinding = (
   dataRoot: string
 ) => Pick<AdmittedNanoHostOwnerV2, 'readNanoHostSnapshot'> | null;
-
-let readCurrentOpening: NanoHostRead = () => ({
-  state: 'unavailable',
-  owner: 'nanohost',
-  reason: 'missing',
-});
 
 let snapshotBinding: NanoHostSnapshotBinding | null = null;
 
@@ -47,6 +36,8 @@ export async function readNanoHostObservationAsync<QueryName extends CoreWriteRe
     readonly signal?: AbortSignal;
   }
 ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>> {
+  params = freezePlainEntryValue(params);
+  options = freezeCallOptions(options);
   const binding = snapshotBinding;
   if (!binding) {
     return {
@@ -68,20 +59,5 @@ export async function readNanoHostObservationAsync<QueryName extends CoreWriteRe
     params,
     options?.deadline ?? deadlineFromTimeoutMs(DEFAULT_SNAPSHOT_READ_TIMEOUT_MS),
     options?.signal
-  );
-}
-
-/** Supplies the live opening lookup without making retained projections depend on the Worker client. */
-export function bindNanoHostObservationReader(read: NanoHostRead): void {
-  readCurrentOpening = read;
-}
-
-/** Resolves each read against the currently acknowledged opening for this Data Root. */
-export function readNanoHostObservation<Value>(
-  dataRoot: string,
-  query: (sqlite: Database.Database) => Value
-): StorageResult<'nanohost', Value> {
-  return readCurrentOpening(dataRoot, (sqlite) =>
-    sqlite.transaction(() => query(sqlite)).deferred()
   );
 }

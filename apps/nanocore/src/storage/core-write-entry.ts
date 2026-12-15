@@ -1103,7 +1103,7 @@ export function createCoreWriteEntry<
       flight.promise.then(release, release);
       const dispatch = async () => {
         try {
-          return await (input.kind === 'snapshot'
+          const result = await (input.kind === 'snapshot'
             ? readWorkerClient.readSnapshot(input.opening, input.request, signal, bindings)
             : input.kind === 'capture-gate'
               ? readWorkerClient.readCaptureGate(input.opening, input.request, signal)
@@ -1118,6 +1118,27 @@ export function createCoreWriteEntry<
                   attemptStartedAtMs: input.attemptStartedAtMs,
                   deadline: input.deadline,
                 }));
+          // A result belongs to the exact registered opening set, not a successor on the same path.
+          if (
+            input.kind === 'snapshot' &&
+            !transient &&
+            (!opening ||
+              deps.openings.get(trackKey) !== opening ||
+              opening.openingGeneration !== input.opening.openingGeneration ||
+              opening.identity !== input.opening.identity ||
+              peers.some(
+                (peer, index) =>
+                  deps.openings.get(peer.command.database) !== peer ||
+                  peer.openingGeneration !== bindings[index]!.openingGeneration ||
+                  peer.identity !== bindings[index]!.identity
+              ))
+          )
+            return {
+              state: 'unavailable',
+              kind: 'opening-mismatch',
+              reason: 'Snapshot opening changed before delivery.',
+            };
+          return result;
         } finally {
           if (transient)
             await readWorkerClient.drainAndUnregisterOpening(
@@ -4306,7 +4327,7 @@ export function createCoreWriteEntry<
           deadline: AbsoluteMonotonicDeadline,
           signal?: AbortSignal
         ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>> => {
-          params = freezeEntry(params);
+          params = freezePlainEntryValue(params);
           const current = deps.openings.get(coreDatabase);
           if (current !== boundCore || current.identity !== coreIdentity) {
             return { state: 'unavailable', kind: 'opening-mismatch', reason: 'Core file changed.' };
@@ -4329,7 +4350,7 @@ export function createCoreWriteEntry<
           deadline: AbsoluteMonotonicDeadline,
           signal?: AbortSignal
         ) => {
-          params = freezeEntry(params);
+          params = freezePlainEntryValue(params);
           const liveSnapshotOpening = resolveLiveNanoHostOpening();
           if (!liveSnapshotOpening)
             return Promise.resolve({
@@ -4669,7 +4690,7 @@ export function createCoreWriteEntry<
       params: Readonly<CoreWriteReadQueryMap[Name]['params']>
     ): Promise<StorageResult<Owner, CoreWriteReadQueryMap[Name]['result']>> => {
       try {
-        params = freezeEntry(params);
+        params = freezePlainEntryValue(params);
         if (
           !identity ||
           identity !== opening.identity ||
@@ -4764,7 +4785,7 @@ export function createCoreWriteEntry<
     ): Promise<StorageResult<'user', CoreWriteReadQueryMap[Name]['result']>> {
       const owner = 'user';
       try {
-        params = freezeEntry(params);
+        params = freezePlainEntryValue(params);
         if (
           typeof dataRoot !== 'string' ||
           typeof userId !== 'string' ||
@@ -4840,7 +4861,7 @@ export function createCoreWriteEntry<
     ): Promise<StorageResult<'server-work', CoreWriteReadQueryMap[Name]['result']>> {
       const owner = 'server-work';
       try {
-        params = freezeEntry(params);
+        params = freezePlainEntryValue(params);
         if (
           typeof dataRoot !== 'string' ||
           typeof name !== 'string' ||
@@ -5020,7 +5041,7 @@ export function createCoreWriteEntry<
       queryName: Name,
       params: Readonly<CoreWriteReadQueryMap[Name]['params']>
     ) {
-      params = freezeEntry(params);
+      params = freezePlainEntryValue(params);
       const deadline = deadlineFromTimeoutMs(5_000);
       if (snapshotOwner(queryName) !== 'workspace')
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
@@ -5040,7 +5061,7 @@ export function createCoreWriteEntry<
       params: Readonly<CoreWriteReadQueryMap[Name]['params']>,
       signal?: AbortSignal
     ): Promise<StorageResult<'nanohost', CoreWriteReadQueryMap[Name]['result']>> {
-      params = freezeEntry(params);
+      params = freezePlainEntryValue(params);
       const key = `server-owner:${serverStoragePath(resolve(dataRoot), 'nanohost')}`;
       const owner = deps.openings.get(key)?.nanoHostOwnerBinding;
       if (!owner) return { state: 'unavailable', owner: 'nanohost', reason: 'missing' };
@@ -5071,7 +5092,7 @@ export function createCoreWriteEntry<
       };
     },
     readCoreSnapshotAtRoot: async (dataRoot, queryName, params, timeoutMs = 10_000) => {
-      params = freezeEntry(params);
+      params = freezePlainEntryValue(params);
       if (snapshotOwner(queryName) !== 'core')
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
       const corePath = coreDbPath(dataRoot);

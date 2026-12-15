@@ -22,6 +22,7 @@ import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import {
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHostSettled,
+  readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -190,10 +191,12 @@ describe('Harness delivery localization through real Core and shim owners', () =
       const storage = await openAdmittedTestNanoHost(coreDb);
       const { owner } = storage.value;
       const harnessLifecycle = owner.harnessTurnLifecycle;
-      const readHarness = (columns: string) =>
-        readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+      const readHarness = async (columns: string) => {
+        await readAdmittedTestNanoHostSettled(coreDb, () => undefined);
+        return readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare(`SELECT ${columns} FROM harness_instance_records`).get()
         );
+      };
       const preparedOperations = new Map<string, PreparedNanoHostHarnessOperation>();
       // Core transport owns the queued identity; the outside admission owner retains its wire body.
       const queueOperation = async (input: PrepareNanoHostHarnessOperationInput) => {
@@ -329,10 +332,11 @@ describe('Harness delivery localization through real Core and shim owners', () =
           return wireCommand;
         },
         // Model the outside Workspace consumer; this suite proves Core/shim diagnostics, not native execution.
-        harnessResultSettled: async () =>
+        harnessResultSettled: async (result) =>
           await acknowledgeTestExternalWorkspaceConsumer(
             coreDb,
             {
+              result,
               harnessInstanceId: 'diag-harness',
               harnessBindingRef: 'diag-harness-binding',
               workspaceId: testEntityId('ws', 'diag-workspace'),
@@ -659,14 +663,16 @@ describe('Harness delivery localization through real Core and shim owners', () =
           harnessSequence: 0,
           timestamp: now,
         });
-        const routeBinding = () =>
-          readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+        const routeBinding = async () => {
+          await readAdmittedTestNanoHostSettled(coreDb, () => undefined);
+          return readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 'SELECT worker_route_binding_json AS routeBinding FROM worker_backend_sessions WHERE attempt_id = ?'
               )
               .get(attemptId)
           );
+        };
         const queuedCommand = await queueOperation({
           harnessInstanceId: 'diag-harness',
           operation: 'turn.start',

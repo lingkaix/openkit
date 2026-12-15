@@ -76,6 +76,7 @@ import {
 import {
   ControlPhysicalForecastDecisionSchema,
   ControlSchemaApplicationRefusalSchema,
+  type ControlWorkerRequest,
   isControlWorkerRequest,
 } from './control-store-worker-protocol.js';
 import { type CoreDb, openWorkspaceDb, openWorkspaceReadDb } from './db.js';
@@ -254,27 +255,42 @@ vi.mock('node:worker_threads', async (load) => {
           const sqlFaultGate=new Int32Array(workerData.schemaSqlFaultGate);
           const post=parentPort.postMessage.bind(parentPort);
           let forecast;
+          const v101Command=value=> value && value.kind==='core-write-command' &&
+            value.operation==='schema-application' ? value : undefined;
+          const v101Reply=value=> value && value.kind==='core-write-reply' && value.reply
+            ? value.reply : undefined;
+          const v101Forecast=value=> {
+            const message=value && value.kind==='core-write-original-slot' ? value.message : undefined;
+            return message && message.slotKind==='forecast' ? message : undefined;
+          };
           parentPort.on('message',value=> {
             const mode=Atomics.load(preparationGate,0);
-            if((mode===1 || mode===2) && value && value.operation==='schema-application') {
+            const command=v101Command(value);
+            if((mode===1 || mode===2) && command) {
               if(mode===2) {
-                if(earlyWinnerId===undefined) earlyWinnerId=value.id;
-                else if(earlyLoserId===undefined && value.id!==earlyWinnerId) {
-                  earlyLoserId=value.id;
+                if(earlyWinnerId===undefined) earlyWinnerId=command.id;
+                else if(earlyLoserId===undefined && command.id!==earlyWinnerId) {
+                  earlyLoserId=command.id;
                 }
               }
-              preparationId=value.id;
-              preparationDatabase=value.database.startsWith('workspace:')
-                ? value.database.slice('workspace:'.length) : undefined;
+              preparationId=command.id;
+              const database=typeof command.database==='string' ? command.database
+                : command.command && command.command.database;
+              preparationDatabase=typeof database==='string' && database.startsWith('workspace:')
+                ? database.slice('workspace:'.length) : undefined;
               targetHeadSelected=false;
             }
           });
           parentPort.postMessage=function(value,...args) {
-            if(value && value.id===preparationId &&
-              (value.status==='physical-forecast' || value.status==='error' || value.status==='ok'))
+            const forecastSlot=v101Forecast(value);
+            const reply=v101Reply(value);
+            const id=forecastSlot ? forecastSlot.id : reply && reply.id;
+            const status=forecastSlot ? 'physical-forecast' : reply && reply.status;
+            if(id===preparationId &&
+              (status==='physical-forecast' || status==='error' || status==='ok'))
               preparationId=undefined;
-            if((Atomics.load(gate,0)===1 || Atomics.load(sqlFaultGate,0)===1) &&
-              value && value.status==='physical-forecast') forecast=value;
+            if((Atomics.load(gate,0)===1 || Atomics.load(sqlFaultGate,0)===1) && forecastSlot)
+              forecast=forecastSlot;
             return post(value,...args);
           };
           // Observe only a genuine targeted SQLite trigger failure; execute the original
@@ -385,7 +401,31 @@ vi.mock('node:worker_threads', async (load) => {
         this.emit = ((event: string | symbol, ...args: unknown[]) => {
           const value = args[0];
           if (event === 'message' && value !== null && typeof value === 'object') {
-            const row = value as Record<string, unknown>;
+            const frame = value as Record<string, unknown>;
+            const reply =
+              frame.kind === 'core-write-reply' &&
+              frame.reply !== null &&
+              typeof frame.reply === 'object'
+                ? (frame.reply as Record<string, unknown>)
+                : undefined;
+            const slot =
+              frame.kind === 'core-write-original-slot' &&
+              frame.message !== null &&
+              typeof frame.message === 'object'
+                ? (frame.message as Record<string, unknown>)
+                : undefined;
+            // The held forecast, the dropped ACK and the SQL observation read this view.
+            // emit() below still forwards the original v101 frame.
+            const row: Record<string, unknown> =
+              reply ??
+              (slot?.slotKind === 'forecast'
+                ? {
+                    status: 'physical-forecast',
+                    id: slot.id,
+                    database: slot.database,
+                    files: slot.files,
+                  }
+                : frame);
             if (
               schemaFreshness.disclosurePath !== undefined &&
               row.status === 'error' &&
@@ -544,8 +584,37 @@ vi.mock('node:worker_threads', async (load) => {
         const postMessage = this.postMessage.bind(this);
         this.postMessage = ((...args: Parameters<native.Worker['postMessage']>) => {
           const value = args[0];
+          let viewed: unknown = value;
           if (value !== null && typeof value === 'object') {
-            const row = value as Record<string, unknown>;
+            const frame = value as Record<string, unknown>;
+            const command =
+              frame.kind === 'core-write-command' &&
+              frame.command !== null &&
+              typeof frame.command === 'object'
+                ? ({
+                    ...(frame.command as Record<string, unknown>),
+                    version: frame.protocolVersion,
+                    id: frame.id,
+                  } as Record<string, unknown>)
+                : undefined;
+            const slot =
+              frame.kind === 'core-write-original-slot' &&
+              frame.message !== null &&
+              typeof frame.message === 'object'
+                ? (frame.message as Record<string, unknown>)
+                : undefined;
+            const decision =
+              slot?.slotKind === 'forecast-decision'
+                ? {
+                    version: frame.protocolVersion,
+                    id: slot.id,
+                    database: slot.database,
+                    operation: 'physical-forecast',
+                    decision: slot.decision,
+                  }
+                : undefined;
+            const row = (decision ?? command ?? frame) as Record<string, unknown>;
+            viewed = row;
             if (
               schemaFreshness.phase !== 'idle' &&
               row.database === schemaFreshness.database &&
@@ -574,13 +643,33 @@ vi.mock('node:worker_threads', async (load) => {
               }
             }
           }
-          if (schemaFreshness.holdPost?.(value, () => postMessage(...args))) return;
+          // Held POST sees the admitted command or forecast decision. forward posts the v101 frame.
+          if (schemaFreshness.holdPost?.(viewed, () => postMessage(...args))) return;
           return postMessage(...args);
         }) as native.Worker['postMessage'];
       }
     },
   };
 });
+
+/** The held write carries a typed Workspace command receipt. The worker owns the receipt SQL. */
+function isHeldWorkspaceReceipt(
+  value: unknown,
+  requestId: string
+): value is Extract<ControlWorkerRequest, { operation: 'write' }> {
+  if (
+    !isControlWorkerRequest(value) ||
+    value.operation !== 'write' ||
+    value.database !== schemaFreshness.database
+  )
+    return false;
+  const action = value.receiptAction;
+  return (
+    action !== undefined &&
+    action.kind === 'workspace-command-receipt' &&
+    action.record.requestId === requestId
+  );
+}
 
 it('applies only a reviewed complete schema report and respects an existing external freeze', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'schema-application-'));
@@ -2304,16 +2393,7 @@ it('commits a real foreground accepted Review during schema preparation with no 
       Atomics.notify(new Int32Array(schemaFreshness.preparationGate), 1);
       return true;
     }
-    if (
-      isControlWorkerRequest(value) &&
-      value.operation === 'write' &&
-      value.database === schemaFreshness.database &&
-      value.statements.some(
-        (row) =>
-          row.sql.includes('INSERT INTO idempotency_requests') &&
-          row.parameters.includes(decision.requestId)
-      )
-    ) {
+    if (isHeldWorkspaceReceipt(value, decision.requestId)) {
       reviewNativeId = value.id;
       forwardReview = forward;
       reached();
@@ -2649,16 +2729,7 @@ it('keeps a typed pre-promotion schema refusal local to its original request', a
   const history = schemaHistoryBytes(historyRoot);
   const rearm = schemaFreshness.holdPost!;
   schemaFreshness.holdPost = (value, forward) => {
-    if (
-      isControlWorkerRequest(value) &&
-      value.operation === 'write' &&
-      value.database === schemaFreshness.database &&
-      value.statements.some(
-        (row) =>
-          row.sql.includes('INSERT INTO idempotency_requests') &&
-          row.parameters.includes(decision.requestId)
-      )
-    ) {
+    if (isHeldWorkspaceReceipt(value, decision.requestId)) {
       reviewId = value.id;
       forwardReview = forward;
       reached();
@@ -3922,17 +3993,7 @@ it('refuses an actual pending Notebook publication validated under the prior Sch
   Atomics.store(new Int32Array(schemaFreshness.commitGate), 0, 0);
   Atomics.store(new Int32Array(schemaFreshness.sqlFaultGate), 0, 0);
   schemaFreshness.holdPost = (value, forward) => {
-    if (
-      !isControlWorkerRequest(value) ||
-      value.operation !== 'write' ||
-      value.database !== schemaFreshness.database ||
-      !value.statements.some(
-        (row) =>
-          row.sql.includes('INSERT INTO idempotency_requests') &&
-          row.parameters.includes(pendingRequestId)
-      )
-    )
-      return false;
+    if (!isHeldWorkspaceReceipt(value, pendingRequestId)) return false;
     pendingPosts += 1;
     if (resumePending) return false;
     const cas = value.statements.find((row) => row.sql.includes('UPDATE knowledge_notebook_heads'));

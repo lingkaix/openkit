@@ -14,7 +14,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Worker as NativeWorker } from 'node:worker_threads';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -70,6 +70,16 @@ const fault = vi.hoisted(() => ({
   reached: undefined as undefined | (() => void),
   holdOpenAck: false,
   userOpenIds: new Set<number>(),
+  userOpens: [] as Array<{ id: number; create: boolean; supervisor: boolean }>,
+  snapshotPosts: 0,
+  readerEvents: [] as Array<{
+    kind: 'opened' | 'closed';
+    readonly: boolean;
+    queryOnly: number;
+    order: number;
+  }>,
+  order: 0,
+  note: undefined as undefined | (() => number),
   heldOpen: undefined as NativeWorker | undefined,
   userHost: undefined as NativeWorker | undefined,
   ackReached: undefined as undefined | (() => void),
@@ -148,8 +158,91 @@ vi.mock('node:worker_threads', async (load) => {
       private booted = false;
       private queued: Array<Parameters<NativeWorker['postMessage']>> = [];
       private instrumented = false;
+      private replaying = false;
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
-        if (!String(filename).includes('control-store-worker')) {
+        const name = String(filename);
+        if (name.includes('core-write-c2a-read-worker')) {
+          const entry = name.startsWith('file:') ? name : pathToFileURL(name).href;
+          const reader = `
+          (async () => {
+            const { parentPort, workerData } = require('node:worker_threads');
+            const { createRequire } = require('node:module');
+            const load = createRequire(workerData.requireFrom);
+            const Original = load('better-sqlite3');
+            const gate = new Int32Array(workerData.gate);
+            const userPath = workerData.userPath;
+            const seen = new WeakSet();
+            const challenged = new WeakSet();
+            const nativeClose = Original.prototype.close;
+            Original.prototype.close = function (...args) {
+              const selected = this.name === userPath && seen.has(this);
+              const result = nativeClose.apply(this, args);
+              if (selected)
+                parentPort.postMessage({
+                  coldUserFixture: 'reader-closed',
+                  readonly: this.readonly === true,
+                });
+              return result;
+            };
+            const prepare = Original.prototype.prepare;
+            Original.prototype.prepare = function (...args) {
+              if (this.name === userPath) {
+                const readonly = this.readonly === true;
+                let queryOnly = -1;
+                try { queryOnly = Number(this.pragma('query_only', { simple: true })); } catch (error) {}
+                if (!seen.has(this)) {
+                  seen.add(this);
+                  parentPort.postMessage({
+                    coldUserFixture: 'reader-opened',
+                    readonly,
+                    queryOnly,
+                  });
+                }
+                if (
+                  gate.length > 2 &&
+                  Atomics.load(gate, 2) === 1 &&
+                  (readonly || queryOnly === 1) &&
+                  !challenged.has(this)
+                ) {
+                  challenged.add(this);
+                  let code = 'NO_ERROR';
+                  try {
+                    this.exec('SAVEPOINT cold_current_user_read_challenge');
+                    Reflect.apply(prepare, this, [
+                      'DELETE FROM __drizzle_migrations WHERE id = (SELECT id FROM __drizzle_migrations ORDER BY id LIMIT 1)',
+                    ]).run();
+                    code = 'WROTE';
+                  } catch (error) {
+                    code = error && error.code ? String(error.code) : 'UNCLASSIFIED';
+                  } finally {
+                    try { this.exec('ROLLBACK TO cold_current_user_read_challenge'); } catch (error) {}
+                    try { this.exec('RELEASE cold_current_user_read_challenge'); } catch (error) {}
+                  }
+                  parentPort.postMessage({
+                    coldUserFixture: 'reader-challenge',
+                    readonly,
+                    queryOnly,
+                    code,
+                  });
+                }
+              }
+              return Reflect.apply(prepare, this, args);
+            };
+            await import(workerData.entry);
+          })().catch(error => { setImmediate(() => { throw error; }); });`;
+          super(reader, {
+            ...options,
+            eval: true,
+            workerData: {
+              requireFrom: fileURLToPath(new URL('../../package.json', import.meta.url)),
+              entry,
+              gate: fault.gate,
+              userPath: fault.userPath,
+            },
+          });
+          return;
+        }
+        if (!name.includes('control-store-worker')) {
           super(filename, options);
           return;
         }
@@ -170,42 +263,7 @@ vi.mock('node:worker_threads', async (load) => {
             }
           });
           const prepare = Original.prototype.prepare;
-          const challenged = new WeakSet();
           Original.prototype.prepare = function (...args) {
-            if (
-              selectedPaths.has(this.name) &&
-              gate.length > 2 &&
-              Atomics.load(gate, 2) === 1 &&
-              !challenged.has(this)
-            ) {
-              const readonly = this.readonly === true;
-              let queryOnly = -1;
-              try {
-                queryOnly = Number(this.pragma('query_only', { simple: true }));
-              } catch (error) {}
-              if (readonly || queryOnly === 1) {
-              challenged.add(this);
-              let code = 'NO_ERROR';
-              try {
-                this.exec('SAVEPOINT cold_current_user_read_challenge');
-                Reflect.apply(prepare, this, [
-                  'DELETE FROM __drizzle_migrations WHERE id = (SELECT id FROM __drizzle_migrations ORDER BY id LIMIT 1)',
-                ]).run();
-                code = 'WROTE';
-              } catch (error) {
-                code = error && error.code ? String(error.code) : 'UNCLASSIFIED';
-              } finally {
-                try { this.exec('ROLLBACK TO cold_current_user_read_challenge'); } catch (error) {}
-                try { this.exec('RELEASE cold_current_user_read_challenge'); } catch (error) {}
-              }
-              parentPort.postMessage({
-                coldUserFixture: 'reader-challenge',
-                readonly,
-                queryOnly,
-                code,
-              });
-              }
-            }
             // Count and hold the real writable User owner before migration SQL, not its readonly preflight.
             if (selectedPaths.has(this.name) && this.readonly === false && !seen.has(this)) {
               seen.add(this);
@@ -233,18 +291,37 @@ vi.mock('node:worker_threads', async (load) => {
         this.instrumented = true;
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
+        if (!this.replaying) {
+          const request = observedWorkerCommand(args[0]);
+          const frame = args[0] as { kind?: string; request?: { queryName?: string } };
+          if (
+            frame?.kind === 'read-snapshot' &&
+            String(frame.request?.queryName ?? '').startsWith('user.')
+          )
+            fault.snapshotPosts++;
+          if (
+            request?.operation === 'open' &&
+            request.path === fault.userPath &&
+            typeof request.id === 'number'
+          ) {
+            fault.userOpenIds.add(request.id);
+            const stack = new Error().stack ?? '';
+            fault.userOpens.push({
+              id: request.id,
+              create: request.create === true,
+              supervisor:
+                stack.includes('executeInternal') &&
+                stack.includes('core-write-entry.ts') &&
+                !stack.includes('readUserSnapshot') &&
+                !stack.includes('control-store-worker-client.ts'),
+            });
+          }
+          fault.observeNative?.('posted', this, request);
+        }
         if (this.instrumented && !this.booted) {
           this.queued.push(args);
           return;
         }
-        const request = observedWorkerCommand(args[0]);
-        if (
-          request?.operation === 'open' &&
-          request.path === fault.userPath &&
-          typeof request.id === 'number'
-        )
-          fault.userOpenIds.add(request.id);
-        fault.observeNative?.('posted', this, request);
         super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
@@ -272,6 +349,18 @@ vi.mock('node:worker_threads', async (load) => {
             };
             return true;
           }
+          if (
+            signal.coldUserFixture === 'reader-opened' ||
+            signal.coldUserFixture === 'reader-closed'
+          ) {
+            const row = signal as { readonly?: boolean; queryOnly?: number };
+            fault.readerEvents.push({
+              kind: signal.coldUserFixture === 'reader-opened' ? 'opened' : 'closed',
+              readonly: row.readonly === true,
+              queryOnly: Number(row.queryOnly ?? -1),
+              order: fault.note?.() ?? ++fault.order,
+            });
+          }
           if (signal.coldUserFixture === 'opened') {
             fault.nativeOpened++;
             fault.userHost = this;
@@ -279,7 +368,9 @@ vi.mock('node:worker_threads', async (load) => {
           if (signal.coldUserFixture === 'before-DDL') fault.reached?.();
           if (signal.coldUserFixture === 'booted') {
             this.booted = true;
+            this.replaying = true;
             for (const args of this.queued.splice(0)) this.postMessage(...args);
+            this.replaying = false;
           }
           return true;
         }
@@ -324,6 +415,11 @@ afterEach(async () => {
   fault.reached = undefined;
   fault.holdOpenAck = false;
   fault.userOpenIds.clear();
+  fault.userOpens = [];
+  fault.snapshotPosts = 0;
+  fault.readerEvents = [];
+  fault.order = 0;
+  fault.note = undefined;
   fault.heldOpen = undefined;
   fault.userHost = undefined;
   fault.ackReached = undefined;
@@ -532,6 +628,8 @@ it('races two public owners against the pending first User creation', async () =
   expect(fault.userOpenIds.size).toBe(1);
   expect(fault.createdOnMain).toBe(0);
   expect(fault.sqlErrors).toEqual([]);
+  expect(fault.handles).toEqual([]);
+  expect(fault.snapshotPosts).toBe(0);
   const originalActor = operationContract.publicOperationActor;
   vi.spyOn(operationContract, 'publicOperationActor').mockImplementation((...args) => {
     const actor = originalActor(...args);
@@ -543,6 +641,8 @@ it('races two public owners against the pending first User creation', async () =
   await secondEntered.promise;
   expect(fault.userOpenIds.size).toBe(1);
   expect(fault.nativeOpened).toBe(1);
+  expect(fault.handles).toEqual([]);
+  expect(fault.snapshotPosts).toBe(0);
   Atomics.store(gate, 1, 1);
   Atomics.notify(gate, 1);
   expect(await first).toEqual({
@@ -826,7 +926,7 @@ it('keeps acknowledged User receipts readable after their native host later dies
   });
   const host = fault.userHost;
   expect(host).toBeDefined();
-  const count = fault.userOpenIds.size,
+  const opensBefore = fault.userOpens.length,
     inode = statSync(fault.userPath).ino;
   await host!.terminate();
   fault.fence = true;
@@ -840,7 +940,10 @@ it('keeps acknowledged User receipts readable after their native host later dies
   expect(
     navigation.body.items.find((row: { thread: { id: string } }) => row.thread.id === f.thread.id)
   ).toMatchObject({ unreadCount: 0 });
-  expect(fault.userOpenIds.size).toBe(count);
+  const added = fault.userOpens.slice(opensBefore);
+  expect(added).toHaveLength(1);
+  expect(added[0]).toMatchObject({ create: false, supervisor: true });
+  expect(added.every((row) => row.create === false)).toBe(true);
   expect(statSync(fault.userPath).ino).toBe(inode);
   expect(fault.createdOnMain).toBe(0);
   expect(fault.sqlErrors).toEqual([]);
@@ -898,6 +1001,7 @@ it('acknowledges the existing native User owner before returning a cold current 
   const database = `user:${fault.userPath}`;
   const membership = [f.workspace.id, f.thread.id] as const;
   let sequence = 0;
+  fault.note = () => ++sequence;
   let phase = 'initial-close';
   type Command = {
     id: number;
@@ -971,6 +1075,10 @@ it('acknowledges the existing native User owner before returning a cold current 
   expect(admitted[0]).toMatchObject({ path: fault.userPath, create: false, initialize: 'user' });
   expect(returnedAt).toBeGreaterThan(admitted[0]!.acknowledged);
   expect(fault.readerChallenge).toEqual({ readonly: true, queryOnly: 1, code: 'SQLITE_READONLY' });
+  const openedReaders = fault.readerEvents.filter((row) => row.kind === 'opened');
+  expect(openedReaders.length).toBeGreaterThan(0);
+  expect(openedReaders[0]).toMatchObject({ readonly: true, queryOnly: 1 });
+  expect(openedReaders[0]!.order).toBeGreaterThan(admitted[0]!.acknowledged);
   expect(await client.readUserSnapshot(f.dataRoot, f.userId, 'user.readiness', [])).toEqual({
     state: 'ready',
     value: true,
@@ -990,6 +1098,9 @@ it('acknowledges the existing native User owner before returning a cold current 
   );
   expect(closed).toHaveLength(1);
   expect(returnedAt).toBeLessThan(closed[0]!.acknowledged);
+  const closedReaders = fault.readerEvents.filter((row) => row.kind === 'closed');
+  expect(closedReaders.length).toBeGreaterThan(0);
+  expect(closedReaders[0]!.order).toBeLessThan(closed[0]!.acknowledged);
   expect({
     wal: existsSync(`${fault.userPath}-wal`),
     shm: existsSync(`${fault.userPath}-shm`),
