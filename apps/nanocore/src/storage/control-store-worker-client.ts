@@ -3390,7 +3390,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
 
       const boundIdentity = opening.identity;
       const readSnapshot: NanoHostSnapshotRead = async (queryName, params, signal) => {
-        params = freezeEntry(params);
+        params = freezePlainEntryValue(params);
         if (!gate.enabled()) return disabled;
         if (
           !boundIdentity ||
