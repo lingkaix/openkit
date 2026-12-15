@@ -554,6 +554,9 @@ export function resolveCoreWriteMutationKey(command: ControlWorkerCommand): Core
     return `core-journal.${command.input.kind}`;
   }
   if (command.operation === 'nanohost-owner') {
+    if (command.mutation.kind === 'runtime-target-close') {
+      return 'nanohost-owner.runtime-target.close';
+    }
     if (command.mutation.kind === 'runtime-target') {
       return `nanohost-owner.runtime-target.${command.mutation.input.input.kind}`;
     }

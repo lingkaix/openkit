@@ -794,6 +794,13 @@ export type NanoHostOwnerMutation =
     }
   | { readonly kind: 'transport'; readonly input: ControlNanoHostTransportInput }
   | { readonly kind: 'runtime-target'; readonly input: NanoHostRuntimeTargetTransition }
+  | {
+      readonly kind: 'runtime-target-close';
+      readonly occurrenceId: string;
+      readonly targetId: string;
+      readonly closedGeneration: number;
+      readonly authoritativeGeneration: number | null;
+    }
   | { readonly kind: 'begin-retirement'; readonly input: NanoHostEpochPlacement }
   | { readonly kind: 'stage-invalidation'; readonly input: NanoHostEpochInvalidation }
   | {
@@ -957,6 +964,7 @@ const nanoHostOwnerResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('task-ingress-close'), value: z.null() }),
   z.strictObject({ kind: z.literal('transport'), value: ControlNanoHostTransportResultSchema }),
   z.strictObject({ kind: z.literal('runtime-target'), value: nanoHostTargetResultSchema }),
+  z.strictObject({ kind: z.literal('runtime-target-close'), value: nanoHostTargetResultSchema }),
   z.strictObject({ kind: z.literal('begin-retirement'), value: z.null() }),
   z.strictObject({ kind: z.literal('stage-invalidation'), value: z.null() }),
   z.strictObject({ kind: z.literal('settle-invalidation'), value: z.null() }),

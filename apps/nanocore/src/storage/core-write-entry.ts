@@ -2829,8 +2829,13 @@ export function createCoreWriteEntry<
       // Compute canonical digest over ONLY the caller request (excluding the separate per-call
       // `context` part: owner identity token, observedAt, processWitness, generated spans/ids)
       // BEFORE structuredClone transfer and BEFORE reserving capacity/leases so any throw leaks nothing.
-      const { context: _perCallContext, ...requestPayload } = posted as ControlWorkerCommand & {
+      const {
+        context: _perCallContext,
+        openingRequestId: _perOpeningRequestId,
+        ...requestPayload
+      } = posted as ControlWorkerCommand & {
         readonly context?: unknown;
+        readonly openingRequestId?: unknown;
       };
       const inputDigest = computeCanonicalOperationDigest({
         operation: posted.operation,
@@ -3759,73 +3764,16 @@ export function createCoreWriteEntry<
           'closing'
         );
         try {
-          const closeInput: ControlRuntimeTargetInput = {
-            kind: 'close',
-            targetId: frozenTargetId,
-            closedGeneration: frozenCloseIdentity.closedGeneration,
-            authoritativeGeneration: frozenCloseIdentity.observedAuthorityGeneration,
-            observedAt: new Date().toISOString(),
-          };
-          const preparedRead = await reader.readSnapshot(
-            {
-              commandClass: 'read',
-              databaseKey: nanoHostOpening.databaseKey,
-              expectedOpeningGeneration: opening.openingGeneration as OpeningGeneration,
-              queryName: 'nanohost.prepare-runtime-target-transition',
-              params: {
-                input: closeInput,
-                occurrenceKey: frozenCloseIdentity.originalOccurrenceKey,
-              },
-              deadline: frozenDeadline,
-            },
-            liveControl?.signal
-          );
-          if (preparedRead.state !== 'value') {
-            publicationBarrier.markPublicationLost(
-              closeToken,
-              `close_prepare_unavailable:${preparedRead.state}`
-            );
-            return buildCoreWriteFailureResult({
-              originalKey: frozenOriginalKey,
-              ack: null,
-              candidate: {
-                outcomeClass: 'refused',
-                provedNotCommitted: true,
-                productWritten: false,
-                auditWritten: false,
-                domainCode: 'owner_recovery_required',
-                message: `NanoHost target close preparation unavailable (${preparedRead.state}).`,
-              },
-            });
-          }
-          const liveOpening = deps.openings.get(nanoHostOpening.databaseKey);
-          const liveHost = liveOpening ? hosts[liveOpening.hostIndex] : undefined;
-          if (liveHost?.reattachPromise) {
-            const leftMs = Math.max(
-              0,
-              Math.ceil(remainingTimeMs(frozenDeadline, nowMonotonicMs()))
-            );
-            let timer: NodeJS.Timeout | undefined;
-            await Promise.race([
-              liveHost.reattachPromise.catch(() => false),
-              new Promise<void>((resolveWait) => {
-                timer = setTimeout(resolveWait, leftMs);
-                timer.unref?.();
-              }),
-            ]).finally(() => {
-              if (timer) clearTimeout(timer);
-            });
-          }
-          const liveAfterPrep = resolveLiveNanoHostOpening();
-          const activeOpeningRequestId =
-            liveAfterPrep?.opening.openingRequestId ?? openingRequestId;
           const closePayload: CoreWriteOperationCommand<'nanohost-owner'> = {
             operation: 'nanohost-owner',
             database: nanoHostOpening.databaseKey,
-            openingRequestId: activeOpeningRequestId,
+            openingRequestId,
             mutation: {
-              kind: 'runtime-target',
-              input: preparedRead.value,
+              kind: 'runtime-target-close',
+              occurrenceId: frozenCloseIdentity.originalOccurrenceKey,
+              targetId: frozenTargetId,
+              closedGeneration: frozenCloseIdentity.closedGeneration,
+              authoritativeGeneration: frozenCloseIdentity.observedAuthorityGeneration,
             },
           };
           const { result: submitted } = await executeClassified(closePayload, {

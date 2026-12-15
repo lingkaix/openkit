@@ -729,6 +729,9 @@ function extractActualTargetIdFromRequest(request: ControlWorkerRequest): string
   }
   if (request.operation === 'nanohost-owner') {
     const mutation = request.mutation;
+    if (mutation.kind === 'runtime-target-close') {
+      return mutation.targetId;
+    }
     if (mutation.kind === 'runtime-target') {
       return 'targetId' in mutation.input.input ? mutation.input.input.targetId : undefined;
     }
@@ -917,15 +920,24 @@ export function enforceHostTenureInTxHelper(
     closeIdentity:
       permission.permissionKind === 'original-connection-close' &&
       request.operation === 'nanohost-owner' &&
-      request.mutation.kind === 'runtime-target' &&
-      request.mutation.input.input.kind === 'close'
+      request.mutation.kind === 'runtime-target-close'
         ? {
             entry: 'session-close',
             originalOccurrenceKey: request.v101.originalKey.key,
-            closedGeneration: request.mutation.input.input.closedGeneration,
-            observedAuthorityGeneration: request.mutation.input.input.authoritativeGeneration,
+            closedGeneration: request.mutation.closedGeneration,
+            observedAuthorityGeneration: request.mutation.authoritativeGeneration,
           }
-        : null,
+        : permission.permissionKind === 'original-connection-close' &&
+            request.operation === 'nanohost-owner' &&
+            request.mutation.kind === 'runtime-target' &&
+            request.mutation.input.input.kind === 'close'
+          ? {
+              entry: 'session-close',
+              originalOccurrenceKey: request.v101.originalKey.key,
+              closedGeneration: request.mutation.input.input.closedGeneration,
+              observedAuthorityGeneration: request.mutation.input.input.authoritativeGeneration,
+            }
+          : null,
     workerControlEvidence:
       permission.permissionKind === 'worker-control'
         ? {

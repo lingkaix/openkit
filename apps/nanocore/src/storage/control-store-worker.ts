@@ -532,6 +532,7 @@ import {
   applyNanoHostRuntimeTargetMutation,
   beginNanoHostEpochRetirement,
   HOST_TENURE_PREDICATE_REGISTRY,
+  prepareNanoHostRuntimeTargetTransition,
   settleNanoHostEpochInvalidation,
   stageNanoHostEpochInvalidation,
   verifyNanoHostRetiringPlacement,
@@ -2485,6 +2486,23 @@ function applyNanoHostOwnerMutation(
         kind: mutation.kind,
         value: applyNanoHostRuntimeTargetMutation(sqlite, mutation.input, CONTROL_RECEIPT_WRITERS),
       };
+    case 'runtime-target-close': {
+      const prepared = prepareNanoHostRuntimeTargetTransition(
+        sqlite,
+        {
+          kind: 'close',
+          targetId: mutation.targetId,
+          closedGeneration: mutation.closedGeneration,
+          authoritativeGeneration: mutation.authoritativeGeneration,
+          observedAt: new Date().toISOString(),
+        },
+        mutation.occurrenceId
+      );
+      return {
+        kind: mutation.kind,
+        value: applyNanoHostRuntimeTargetMutation(sqlite, prepared, CONTROL_RECEIPT_WRITERS),
+      };
+    }
     case 'begin-retirement':
       beginNanoHostEpochRetirement(sqlite, mutation.input);
       return { kind: mutation.kind, value: null };
