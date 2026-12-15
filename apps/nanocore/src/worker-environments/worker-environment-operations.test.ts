@@ -111,27 +111,31 @@ async function releaseFixtureStorageToIdle(
     readonly expectedRevision: number;
     readonly sandboxBindingRef: string;
     readonly storageRef: string;
+    readonly targetId: string;
   }
 ) {
-  const sandboxRow = readAdmittedTestNanoHost(
-    coreDb,
-    (sqlite) =>
-      sqlite
-        .prepare(
-          'SELECT sandbox_runtime_id AS sandboxRuntimeId, lifecycle_state AS lifecycleState FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
-        )
-        .get(input.sandboxBindingRef) as
-        | { readonly sandboxRuntimeId: string; readonly lifecycleState: string }
-        | undefined
-  );
-  if (!sandboxRow) throw new Error('Fixture attachment did not admit its Sandbox.');
-  if (sandboxRow.lifecycleState !== 'stopping' && sandboxRow.lifecycleState !== 'stopped') {
-    await currentAdmittedTestNanoHostOwner(coreDb)!.harnessLifecycle({
-      kind: 'sandbox.fence',
-      sandboxBindingRef: input.sandboxBindingRef,
-      timestamp: NOW,
-    });
+  const owner = currentAdmittedTestNanoHostOwner(coreDb);
+  if (!owner) throw new Error('NanoHost fixture read: missing');
+  const listed = await owner.readSnapshot('nanohost.sandbox-runtime-records', {
+    targetId: input.targetId,
+  });
+  switch (listed.state) {
+    case 'ready':
+      break;
+    case 'unavailable':
+      throw new Error(`NanoHost fixture read: ${listed.reason}`);
+    default: {
+      const unreachable: never = listed;
+      throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
+    }
   }
+  const sandboxRow = listed.value.find((row) => row.sandboxBindingRef === input.sandboxBindingRef);
+  if (!sandboxRow) throw new Error('Fixture attachment did not admit its Sandbox.');
+  await owner.harnessLifecycle({
+    kind: 'sandbox.fence',
+    sandboxBindingRef: input.sandboxBindingRef,
+    timestamp: NOW,
+  });
   return releaseWorkerStorageAttachment(
     coreDb,
     {
@@ -267,6 +271,7 @@ async function createFixture(
     expectedRevision: attached.revision,
     sandboxBindingRef: 'sandbox_binding_1',
     storageRef: reserved.storageRef,
+    targetId: owner.target.targetId,
   });
   const runtimeEffects: WorkerEnvironmentRuntimeEffects = {
     inspectImage: vi.fn(),
@@ -296,6 +301,8 @@ async function createFixture(
     coreDb,
     operations: createWorkerEnvironmentOperations({
       coreDb,
+      readNanoHost: (queryName, params, signal) =>
+        nativeOwner.readSnapshot(queryName, params, signal),
       runtimeEffects,
       store,
       // The App composition: the admitted owner decides both purge transitions.
@@ -1145,6 +1152,7 @@ describe('Worker environment operations', () => {
           expectedRevision: attached.revision,
           sandboxBindingRef: 'purge_revision_race',
           storageRef: attached.storageRef,
+          targetId: baseline.runtimeTargetId,
         });
       });
       const decisions = admittedWorkerStoragePurgeDecisions(fixture.coreDb, owner);
@@ -1607,6 +1615,7 @@ describe('Worker environment operations', () => {
         expectedRevision: siblingReserved.revision + 1,
         sandboxBindingRef: 'sandbox-binding-sibling',
         storageRef: siblingReserved.storageRef,
+        targetId: owner.target.targetId,
       }
     );
 
@@ -2358,6 +2367,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
         expectedRevision: secondAttached.revision,
         sandboxBindingRef: 'sandbox_hp28_second',
         storageRef: secondReserved.storageRef,
+        targetId: owner.target.targetId,
       }
     );
 
@@ -2642,6 +2652,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
           expectedRevision: attached2.revision,
           sandboxBindingRef: `sandbox_hp28_${defect}`,
           storageRef: reserved2.storageRef,
+          targetId: owner.target.targetId,
         }
       );
       expect(idleWithInactive.targets).toEqual(
