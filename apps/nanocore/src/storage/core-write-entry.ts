@@ -902,6 +902,7 @@ export function createCoreWriteEntry<
   };
 
   const workspacePeerQueries = {
+    'nanohost.core-workspace-create-proof': true,
     'nanohost.core-workspace-cleanup-create': true,
     'nanohost.core-workspace-cleanup-observation': true,
     'nanohost.core-workspace-unused-preparation': true,

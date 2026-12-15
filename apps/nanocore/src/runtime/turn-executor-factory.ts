@@ -230,10 +230,7 @@ import {
 } from './nanohost-compatibility.js';
 import { readCreateOccurrence } from './nanohost-create-journal.js';
 import { CreateReceiptOutcomeSchema } from './nanohost-create-receipt.js';
-import {
-  readCreateReceiptSubjectAsync,
-  settleCreateReceipt,
-} from './nanohost-create-settlement.js';
+import { settleCreateReceipt } from './nanohost-create-settlement.js';
 import {
   createNanoHostEffectRequest,
   createNanoHostMemberEffectRequest,
@@ -10437,20 +10434,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         const currentPhysicalEpoch = value.receiptPhysicalEpoch;
         if (!outcome.success || typeof currentPhysicalEpoch !== 'string')
           throw new Error('NanoHost Create receipt is invalid.');
-        const target = this.readNanoHost((native) =>
-          getNanoHostRuntimeTarget(native, identity.runtimeTargetId)
-        );
-        if (!target?.ready || target.physicalEpoch !== currentPhysicalEpoch)
-          throw new Error('NanoHost Create receipt Epoch authority changed.');
-        const readNative = <Value>(read: (sqlite: CoreDb['sqlite']) => Value) =>
-          this.readNanoHost(({ sqlite }) => read(sqlite));
         const current = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
-        const subject = await readCreateReceiptSubjectAsync(
-          this.coreDb,
+        const proof = await this.snapshot('nanohost.core-workspace-create-proof', [
+          current.workspaceId,
           current,
-          readNative,
-          target
-        );
+          identity.runtimeTargetId,
+          currentPhysicalEpoch,
+          'observe',
+        ]);
+        if (!isDeepStrictEqual(current, requireSchedulerExecutionAttempt(this.coreDb, attemptId)))
+          throw new Error('NanoHost Create receipt execution authority changed.');
+        const subject = proof?.subject;
         if (!subject || subject.create.requestId !== request.requestId)
           throw new Error('NanoHost Create receipt lost its original outbox.');
         fingerprint = outcome.data.outcomeDigest;
@@ -10466,7 +10460,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           subject,
           outcome: outcome.data,
           currentPhysicalEpoch,
-          readNative,
+
           ...(attachment ? { attachment } : {}),
           transition: this.storageTransitionWriter(),
           ...(this.sharedStore ? { store: this.sharedStore } : {}),

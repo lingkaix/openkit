@@ -49,7 +49,11 @@ import {
 } from '../runtime/nanohost-attempt-recovery.js';
 import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import { readCreateOccurrence } from '../runtime/nanohost-create-journal.js';
-import { readJournalCreateSubject } from '../runtime/nanohost-create-settlement.js';
+import {
+  hasAppliedLiveCreate,
+  mayRetireCreateReceipt,
+  readJournalCreateSubject,
+} from '../runtime/nanohost-create-settlement.js';
 import {
   deriveNanoHostSandboxDeleteRequestId,
   nanoHostExactDeleteDigest,
@@ -143,7 +147,11 @@ import {
   type WorkspaceDb,
 } from './db.js';
 import { coreDbPath, serverStoragePath, userDbPath, workspaceDbPath } from './fs-layout.js';
-import { readActiveParticipantLaunchesWithJoinCommit } from './lifecycle-commit-p03.js';
+import {
+  readActiveParticipantLaunchesWithJoinCommit,
+  readDurableOriginalCommitByKey,
+  readDurableOriginalCommitByRequestId,
+} from './lifecycle-commit-p03.js';
 import { hasPendingUserMigrations } from './migrate.js';
 import {
   createNanoHostCoreReads,
@@ -236,6 +244,26 @@ const userQueries = {
   },
 } as const;
 const localOwnerQueries = {
+  'nanohost.create-intent': (sqlite: Database.Database, exactRequestId: string) => {
+    const original = readDurableOriginalCommitByKey(sqlite, `create:${exactRequestId}`);
+    if (!original) return null;
+    const retained = JSON.parse(original.intentJson) as {
+      attemptId?: string;
+      originPhysicalEpoch?: string;
+      sandboxRuntimeId?: string;
+      storageRef?: string;
+      attachmentGeneration?: number;
+    };
+    const placement = retained.attemptId
+      ? getWorkerBackendSession({ sqlite }, retained.attemptId)?.originalPlacement
+      : undefined;
+    if (placement && placement.incarnationId !== retained.sandboxRuntimeId) return null;
+    return retained;
+  },
+  'nanohost.create-settled': (sqlite: Database.Database, requestId: string) =>
+    readDurableOriginalCommitByRequestId(sqlite, requestId)?.originalKey.startsWith(
+      'create-settle:'
+    ) ?? false,
   'nanohost.harness-close-drain': (
     sqlite: Database.Database,
     incarnation: string,
@@ -1518,6 +1546,29 @@ const pairedQueries = {
 } as const;
 type WorkspaceEvidence = NativeCorePair & { workspaceDb: WorkspaceDb };
 const workspaceQueries = {
+  'nanohost.core-workspace-create-proof': (
+    { core, sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    expected: ReturnType<typeof requireSchedulerExecutionAttempt>,
+    targetId: string,
+    physicalEpoch: string,
+    mode: 'observe' | 'applied' | 'retire'
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, expected.attemptId);
+    if (workspaceId !== attempt.workspaceId || !isDeepStrictEqual(expected, attempt)) return null;
+    const target = getNanoHostRuntimeTarget({ sqlite }, targetId);
+    if (!target?.ready || target.physicalEpoch !== physicalEpoch) return null;
+    const anchor = getWorkerBackendSession({ sqlite }, attempt.attemptId);
+    const subject = readJournalCreateSubject(workspaceDb, attempt, anchor, target, null);
+    if (!subject) return null;
+    return {
+      subject,
+      applied:
+        mode === 'applied' &&
+        hasAppliedLiveCreate(workspaceDb, attempt, subject, physicalEpoch, sqlite),
+      retired: mode === 'retire' && mayRetireCreateReceipt(workspaceDb, attempt, subject, sqlite),
+    };
+  },
   'nanohost.core-workspace-cleanup-observation': (
     evidence: WorkspaceEvidence,
     workspaceId: string,
