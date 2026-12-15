@@ -1454,9 +1454,20 @@ function assertNoReservedInternalSettlementMeta(
   }
 }
 
+const STAGE_ALLOWED_META_KEYS: ReadonlySet<string> = new Set(['stagedExport', 'stagedCollect']);
+const SANDBOX_WITHDRAW_ALLOWED_META_KEYS: ReadonlySet<string> = new Set([
+  'stopMode',
+  'idleDeleteReceiptRequired',
+  'bridgeCloseObligationRegistered',
+  'deleteObligationRegistered',
+  'deleteRequestId',
+]);
+
 function validateNonImmutableMetaPatch(
   existingJson: string | null,
-  patch: Record<string, unknown> | null | undefined
+  patch: Record<string, unknown> | null | undefined,
+  existingKind: HostDesiredObject['kind'],
+  targetWant: 'run' | 'absent' | 'forget'
 ): { readonly cleanedPatch: Record<string, unknown> | null; readonly changed: boolean } {
   const base = existingJson ? (JSON.parse(existingJson) as Record<string, unknown>) : {};
   if (!patch) {
@@ -1475,22 +1486,36 @@ function validateNonImmutableMetaPatch(
   }
   for (const key of IMMUTABLE_SETTLEMENT_META_KEYS) {
     if (Object.hasOwn(cleanedPatch, key)) {
-      if (key === 'originalExecutionRef' && base[key] === undefined) {
+      if (base[key] === undefined) {
         throw new NanoHostDesiredObjectsRefusal(
           'nanohost_object_spec_conflict',
-          'Desired object originalExecutionRef can only be bound at initial admission.'
+          `Desired object identity key (${key}) can only be bound at initial admission.`
         );
       }
-      if (base[key] !== undefined) {
-        if (
-          cleanedPatch[key] === null ||
-          canonicalJsonText(base[key]) !== canonicalJsonText(cleanedPatch[key])
-        ) {
-          throw new NanoHostDesiredObjectsRefusal(
-            'nanohost_object_spec_conflict',
-            `Desired object original operation identity (${key}) is immutable and cannot be rewritten.`
-          );
-        }
+      if (
+        cleanedPatch[key] === null ||
+        canonicalJsonText(base[key]) !== canonicalJsonText(cleanedPatch[key])
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_spec_conflict',
+          `Desired object original operation identity (${key}) is immutable and cannot be rewritten.`
+        );
+      }
+    }
+  }
+  for (const key of PREPARED_IMAGE_META_KEYS) {
+    if (Object.hasOwn(cleanedPatch, key)) {
+      if (base[key] === undefined) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_spec_conflict',
+          `Desired object prepared-image identity key (${key}) can only be bound at initial admission.`
+        );
+      }
+      if (canonicalJsonText(base[key]) !== canonicalJsonText(cleanedPatch[key])) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_spec_conflict',
+          `Desired object prepared-image identity key (${key}) is immutable and cannot be rewritten.`
+        );
       }
     }
   }
@@ -1527,6 +1552,32 @@ function validateNonImmutableMetaPatch(
       'nanohost_object_spec_conflict',
       'Desired object retirementInspection obligation cannot be cleared.'
     );
+  }
+  // B-F8: Closed allow-list for adding or changing metadata on an existing row.
+  for (const [key, value] of Object.entries(cleanedPatch)) {
+    const unchanged =
+      base[key] !== undefined && canonicalJsonText(base[key]) === canonicalJsonText(value);
+    if (unchanged) continue;
+    if (targetWant === 'run') {
+      if (existingKind !== 'transfer' || !STAGE_ALLOWED_META_KEYS.has(key)) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_spec_conflict',
+          `Desired object ${existingKind} Run update cannot add or change metadata key (${key}).`
+        );
+      }
+    } else if (targetWant === 'absent') {
+      if (existingKind !== 'sandbox' || !SANDBOX_WITHDRAW_ALLOWED_META_KEYS.has(key)) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_spec_conflict',
+          `Desired object ${existingKind} withdrawal cannot add or change metadata key (${key}).`
+        );
+      }
+    } else {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_spec_conflict',
+        `Desired object ${existingKind} Forget update cannot add or change metadata key (${key}).`
+      );
+    }
   }
   const merged = { ...base, ...cleanedPatch };
   const mergedJson = canonicalJsonText(merged);
@@ -2689,56 +2740,57 @@ function applyNanoHostDesiredObjectsMutationInner(
           `Desired object ${object.id} has an immutable origin_epoch_id and cannot be rewritten.`
         );
       }
-      const { cleanedPatch, changed: metaChanged } = validateNonImmutableMetaPatch(
+      const { cleanedPatch } = validateNonImmutableMetaPatch(
         existing.settlementMetaJson,
-        validated.cleanedMeta
+        validated.cleanedMeta,
+        existing.kind,
+        object.want
       );
       const revRow = ensureRevisionRow(orm, targetId, observedAt);
       let nextRevision = revRow.revision;
-      if (object.want === 'absent' || (metaChanged && existing.kind === 'transfer')) {
-        const state = loadDesiredObjectDecisionState({
-          orm,
-          targetId,
-          objectId: object.id,
-          kind: existing.kind,
-          currentRevision: revRow.revision,
-          existing,
-          authoritativeReady: validated.authoritativeReady,
-          obligationHooks,
-        });
-        const event: Exclude<
-          DesiredObjectDecideEvent,
-          { readonly kind: 'admit' | 'complete-handoff' }
-        > =
-          object.want === 'absent'
-            ? {
-                kind: 'withdraw',
-                originalKey: { kind: 'host-desired-object', scope: targetId, key: object.id },
-                inputDigest: specDigest,
-                reason: 'advance-want',
-                targetWant: 'absent',
-                settlementMetaPatch: cleanedPatch,
-                observedAt,
-              }
-            : {
-                kind: 'record-staged-transfer',
-                originalKey: { kind: 'host-desired-object', scope: targetId, key: object.id },
-                inputDigest: specDigest,
-                settlementMetaPatch: cleanedPatch,
-                observedAt,
-              };
-        const [result] = commitDesiredObjectBatchInTx(orm, [{ state, event }], obligationHooks);
-        if (result && result.decision.nextRevision > revRow.revision) {
-          nextRevision = result.decision.nextRevision;
-          runExactChanges(
-            1,
-            `update host_desired_revisions ${targetId}`,
-            orm
-              .update(hostDesiredRevisions)
-              .set({ revision: nextRevision, updatedAt: observedAt })
-              .where(eq(hostDesiredRevisions.targetId, targetId))
-          );
-        }
+      const state = loadDesiredObjectDecisionState({
+        orm,
+        targetId,
+        objectId: object.id,
+        kind: existing.kind,
+        currentRevision: revRow.revision,
+        existing,
+        authoritativeReady: validated.authoritativeReady,
+        obligationHooks,
+      });
+      const event: Exclude<
+        DesiredObjectDecideEvent,
+        { readonly kind: 'admit' | 'complete-handoff' }
+      > =
+        object.want === 'absent'
+          ? {
+              kind: 'withdraw',
+              originalKey: { kind: 'host-desired-object', scope: targetId, key: object.id },
+              inputDigest: specDigest,
+              reason: 'advance-want',
+              targetWant: 'absent',
+              settlementMetaPatch: cleanedPatch,
+              observedAt,
+            }
+          : {
+              kind: 'record-staged-transfer',
+              originalKey: { kind: 'host-desired-object', scope: targetId, key: object.id },
+              inputDigest: specDigest,
+              pinnedReady,
+              settlementMetaPatch: cleanedPatch,
+              observedAt,
+            };
+      const [result] = commitDesiredObjectBatchInTx(orm, [{ state, event }], obligationHooks);
+      if (result && result.decision.nextRevision > revRow.revision) {
+        nextRevision = result.decision.nextRevision;
+        runExactChanges(
+          1,
+          `update host_desired_revisions ${targetId}`,
+          orm
+            .update(hostDesiredRevisions)
+            .set({ revision: nextRevision, updatedAt: observedAt })
+            .where(eq(hostDesiredRevisions.targetId, targetId))
+        );
       }
       const updated = readNanoHostDesiredObject(sqlite, targetId, object.id)!;
       if (isAllocation) {
@@ -2911,11 +2963,15 @@ function applyNanoHostDesiredObjectsMutationInner(
         receiptRequired: true,
       };
     }
-    const { cleanedPatch, changed: metaChanged } = validateNonImmutableMetaPatch(
+    const { cleanedPatch } = validateNonImmutableMetaPatch(
       existing.settlementMetaJson,
-      input.settlementMetaPatch
+      input.settlementMetaPatch,
+      existing.kind,
+      input.want
     );
     const revRow = ensureRevisionRow(orm, input.targetId, observedAt);
+    const authoritativeReady =
+      input.want === 'run' ? obligationHooks.readAuthoritativeReadyFacts(input.targetId) : null;
     const state = loadDesiredObjectDecisionState({
       orm,
       targetId: input.targetId,
@@ -2923,7 +2979,7 @@ function applyNanoHostDesiredObjectsMutationInner(
       kind: existing.kind,
       currentRevision: revRow.revision,
       existing,
-      authoritativeReady: null,
+      authoritativeReady,
       obligationHooks,
     });
     let nextRevision = revRow.revision;
@@ -2962,7 +3018,7 @@ function applyNanoHostDesiredObjectsMutationInner(
             .where(eq(hostDesiredRevisions.targetId, input.targetId))
         );
       }
-    } else if (metaChanged) {
+    } else {
       commitDesiredObjectBatchInTx(
         orm,
         [
@@ -2976,6 +3032,7 @@ function applyNanoHostDesiredObjectsMutationInner(
                 key: input.advanceRequestId ?? input.objectId,
               },
               inputDigest: existing.specDigest,
+              pinnedReady,
               settlementMetaPatch: cleanedPatch,
               observedAt,
             },
