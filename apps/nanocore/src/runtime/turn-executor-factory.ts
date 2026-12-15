@@ -9443,7 +9443,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     )
       throw new Error('Core idle cleanup has no admitted physical producer.');
     const resident = await this.findDurableSandboxBinding(identity);
-    const { anchor, refusal, closed } = await this.observations.snapshot(
+    const { anchor, refusal, closed, workspaceStatus } = await this.observations.snapshot(
       'nanohost.core-idle-owner',
       [identity.packageSnapshotId, null]
     );
@@ -9465,7 +9465,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!resident || resident.originPhysicalEpoch !== originPhysicalEpoch)
       throw new Error('Core idle cleanup requires its exact physical resident and Epoch.');
     let workspaceRootRef: { readonly workspaceId: string; readonly databasePath: string };
-    if (this.readRetiringWorkspaceStatus(anchor.workspaceId) === 'active') {
+    if (workspaceStatus === 'active') {
       const workspaceDb = borrowWorkspaceReadDb(this.coreDb.dataRoot, anchor.workspaceId);
       workspaceRootRef = {
         workspaceId: workspaceDb.workspaceId,
@@ -10620,20 +10620,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return bindWorkspaceSqlite(reader.sqlite, this.coreDb.dataRoot, workspaceId);
   }
 
-  /** Registry state is a separate Core observation from the NanoHost retirement anchor. */
-  private readRetiringWorkspaceStatus(workspaceId: string): string | undefined {
-    return this.coreDb.sqlite
-      .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
-      .pluck()
-      .get(workspaceId) as string | undefined;
-  }
-
   /** Finds continuation evidence inside the exact resident; pre-effect attempts cannot replace it. */
   private readNativeProofAnchor(
     inspection: NanoHostHarnessContinuityInspection,
     retirement?: Pick<NanoHostIdleSandboxEviction, 'sandboxBindingRef' | 'originPhysicalEpoch'>
   ) {
-    return this.observations.snapshot('nanohost.proof-anchor', [
+    return this.observations.snapshot('nanohost.core-proof-anchor', [
       {
         harnessHandleId: inspection.harnessHandleId,
         harnessInstanceId: inspection.harnessInstanceId,
@@ -10661,9 +10653,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     historical: AgentEnvironmentPackageSnapshotReadRecord;
     ownerAdmitted: boolean;
   }> {
-    const latest = (await this.readNativeProofAnchor(inspection, retirement))?.anchor;
-    if (!latest) throw new Error('Workspace release collection lineage is unavailable.');
-    const workspaceStatus = this.readRetiringWorkspaceStatus(latest.workspaceId);
+    const proof = await this.readNativeProofAnchor(inspection, retirement);
+    if (!proof) throw new Error('Workspace release collection lineage is unavailable.');
+    const { anchor: latest, workspaceStatus } = proof;
     if (workspaceStatus === 'deleted') {
       throw new WorkerNativeProofValidationError('package-binding-lineage/workspace-deleted');
     }
@@ -10695,6 +10687,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!historical) {
       throw new Error(`Agent environment package snapshot not found: ${latest.packageSnapshotId}`);
     }
+    const current = await this.readNativeProofAnchor(inspection, retirement);
+    if (
+      !current ||
+      !isDeepStrictEqual(current.anchor, latest) ||
+      current.workspaceStatus !== workspaceStatus
+    )
+      throw new Error('Workspace release collection lineage changed during package inspection.');
     const ownerAdmitted =
       workspaceStatus === 'active' &&
       isScopeAdmitted(this.coreDb.dataRoot, 'workspace', latest.workspaceId);
@@ -10725,7 +10724,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!inspection.nativeHandleDigest) return false;
     const { anchor: latest, storage } = proof;
     let report: ReturnType<typeof readThreadResumeProof>;
-    if (this.readRetiringWorkspaceStatus(latest.workspaceId) === 'active') {
+    if (proof.workspaceStatus === 'active') {
       const db = borrowWorkspaceReadDb(this.coreDb.dataRoot, latest.workspaceId);
       report = readThreadResumeProof(db.sqlite, latest.workspaceId, latest.threadId);
     } else {
