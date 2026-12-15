@@ -27,6 +27,7 @@ import {
   type AdmittedNanoHostTransportStorage,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
+import type { StorageResult } from '../storage/storage-owner.js';
 import { openAdmittedTestNanoHost } from './admitted-nanohost.js';
 
 const MODELED_RECEIPT_STORE_ID = 'b'.repeat(64);
@@ -297,30 +298,51 @@ export function createRealBackedModeledNanoHostExchange(
     if (pin) epochPinned = true;
   };
 
-  const settledRuntimeTarget = (read: unknown): NanoHostRuntimeTargetRecord | undefined => {
-    if (!read || typeof read !== 'object' || read instanceof Promise) return undefined;
-    if (!('state' in read) || read.state !== 'ready' || !('value' in read)) return undefined;
-    const value = read.value;
-    return value && typeof value === 'object' ? (value as NanoHostRuntimeTargetRecord) : undefined;
-  };
-
   const currentReadiness = (): NanoHostExchangeReadiness => {
-    const read = shared && storage ? storage.owner.readRuntimeTarget?.(activeTargetId) : undefined;
-    const liveTarget = settledRuntimeTarget(read);
-    if (shared?.readConnectionId && !liveTarget) {
+    if (!shared) {
+      return {
+        targetId: activeTargetId,
+        identityId: activeIdentityId,
+        deploymentId,
+        connectionGeneration,
+        connectionId: physicalConnection.connectionId,
+        physicalEpoch: activePhysicalEpoch,
+        receiptStoreId: sessionReceiptStoreId,
+        ...(storage ? { nativeStorage: storage } : {}),
+      };
+    }
+    if (!storage) {
+      throw new Error(
+        'Modeled exchange has no current RuntimeTarget tuple for the live connection.'
+      );
+    }
+    const readTarget = storage.owner.readRuntimeTarget;
+    if (!readTarget) {
+      throw new Error(
+        'Modeled exchange has no current RuntimeTarget tuple for the live connection.'
+      );
+    }
+    const read: StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null> =
+      readTarget(activeTargetId);
+    if (
+      read.state !== 'ready' ||
+      read.value === null ||
+      read.value.physicalEpoch === null ||
+      read.value.receiptStoreId === null
+    ) {
       throw new Error(
         'Modeled exchange has no current RuntimeTarget tuple for the live connection.'
       );
     }
     return {
-      targetId: liveTarget?.targetId ?? activeTargetId,
-      identityId: liveTarget?.identityId ?? activeIdentityId,
-      deploymentId: liveTarget?.deploymentId ?? deploymentId,
-      connectionGeneration: liveTarget?.connectionGeneration ?? connectionGeneration,
-      connectionId: shared?.readConnectionId?.() ?? physicalConnection.connectionId,
-      physicalEpoch: liveTarget?.physicalEpoch ?? activePhysicalEpoch,
-      receiptStoreId: liveTarget?.receiptStoreId ?? sessionReceiptStoreId,
-      ...(storage ? { nativeStorage: storage } : {}),
+      targetId: read.value.targetId,
+      identityId: read.value.identityId,
+      deploymentId: read.value.deploymentId,
+      connectionGeneration: read.value.connectionGeneration,
+      connectionId: shared.readConnectionId?.() ?? physicalConnection.connectionId,
+      physicalEpoch: read.value.physicalEpoch,
+      receiptStoreId: read.value.receiptStoreId,
+      nativeStorage: storage,
     };
   };
 

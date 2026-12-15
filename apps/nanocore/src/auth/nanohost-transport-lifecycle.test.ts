@@ -215,6 +215,20 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
     const ack = Promise.withResolvers<void>();
     const identityReadQueued = Promise.withResolvers<AbortSignal | undefined>();
     const requestSignal = new AbortController().signal;
+    const gatedOwner = {
+      ...storage.owner,
+      async readSnapshot(
+        queryName: Parameters<typeof storage.owner.readSnapshot>[0],
+        params: Parameters<typeof storage.owner.readSnapshot>[1],
+        signal?: AbortSignal
+      ) {
+        if (String(queryName) === 'nanohost.transport-identity') {
+          identityReadQueued.resolve(signal);
+          await ack.promise;
+        }
+        return storage.owner.readSnapshot(queryName, params, signal);
+      },
+    };
     const operations = createNanoHostOperationImplementations({
       coreDb,
       mode: 'server',
@@ -224,12 +238,10 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
         credentialRef: 'fixture-nanohost-credential',
         credentialSlots: slots,
       },
-      async afterNanoHostTransportAcknowledgement<Value>(read: () => Value, signal?: AbortSignal) {
-        identityReadQueued.resolve(signal);
-        await ack.promise;
-        return read();
+      nanoHostEnrollment: {
+        storage: { ...admitted, value: { ...storage, owner: gatedOwner } },
+        commitEnroll,
       },
-      nanoHostEnrollment: { storage: admitted, commitEnroll },
     });
     const context = {
       kind: 'public',
@@ -251,20 +263,19 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
     const pending = operations['nanohost.enroll']({ expiresAt, targetSlot: 'A' }, context);
     void pending.catch(() => undefined);
     try {
-      expect(
-        await Promise.race([
-          identityReadQueued.promise,
-          pending.then(
-            () => 'enrollment completed',
-            () => 'enrollment refused'
-          ),
-        ])
-      ).toBe(requestSignal);
+      const observedSignal = await Promise.race([
+        identityReadQueued.promise,
+        pending.then(
+          () => 'enrollment completed' as const,
+          () => 'enrollment refused' as const
+        ),
+      ]);
       expect(rechecks).toBe(0);
       expect(submissions).toBe(0);
       expect(existsSync(sink.secretPath)).toBe(false);
       expect(existsSync(sink.companionPath)).toBe(false);
       expect(auditCount()).toBe(0);
+      expect(observedSignal).toBe(requestSignal);
     } finally {
       ack.resolve();
     }
