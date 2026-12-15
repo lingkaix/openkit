@@ -11,6 +11,7 @@ import {
   createNanoHostObjectExchange,
   type NanoHostExchangeReadiness,
 } from '../runtime/nanohost-object-exchange.js';
+import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import type {
   NanoHostSessionDispatch,
   NanoHostSessionEffectRequest,
@@ -19,6 +20,7 @@ import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispa
 import { insertWorkerImageSettlementInTransaction } from '../runtime/worker-image-settlements-records.js';
 import type { CoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import type { StorageResult } from '../storage/storage-owner.js';
 import {
   currentAdmittedTestNanoHostStorage,
   mutateAdmittedTestNanoHost,
@@ -141,28 +143,12 @@ export function preparationImagePeer(
     return value;
   };
   function ready(): NanoHostExchangeReadiness {
-    const read: unknown = storage().owner.readRuntimeTarget?.(targetId);
-    if (
-      !read ||
-      typeof read !== 'object' ||
-      read instanceof Promise ||
-      !('state' in read) ||
-      read.state !== 'ready' ||
-      !('value' in read) ||
-      !read.value ||
-      typeof read.value !== 'object' ||
-      !('physicalEpoch' in read.value) ||
-      typeof read.value.physicalEpoch !== 'string'
-    ) {
+    const read: StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null> =
+      storage().owner.readRuntimeTarget(targetId);
+    if (read.state !== 'ready' || read.value === null || read.value.physicalEpoch === null) {
       throw new Error('Missing fixture target.');
     }
-    const current = read.value as {
-      identityId: string;
-      deploymentId: string;
-      physicalEpoch: string;
-      connectionGeneration: number;
-    };
-    const { identityId, deploymentId, physicalEpoch, connectionGeneration } = current;
+    const { identityId, deploymentId, physicalEpoch, connectionGeneration } = read.value;
     return {
       targetId,
       identityId,
