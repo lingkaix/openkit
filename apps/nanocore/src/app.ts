@@ -251,17 +251,13 @@ import {
 } from './runtime/turn-executor-factory.js';
 import type { TurnExecutor } from './runtime/types.js';
 
-import { readWorkerControlDuplicateReceipt } from './runtime/worker-control-final-status.js';
 import {
   type WorkerControlFinalStatusAcceptedHook,
   WorkerControlGateway,
   WorkerControlGatewayError,
 } from './runtime/worker-control-gateway.js';
 import { rebuildWorkerControlGatewaySessions } from './runtime/worker-control-rebuild.js';
-import {
-  getWorkerControlAcceptedFinalStatus,
-  prepareWorkerControlObservation,
-} from './runtime/worker-control-records.js';
+import { prepareWorkerControlObservation } from './runtime/worker-control-records.js';
 import { registerWorkerControlRoutes } from './runtime/worker-control-routes.js';
 import { matchesAcceptedWorkerControlSequence } from './runtime/worker-control-sequences.js';
 import { createWorkerEnvironmentRuntimeEffects } from './runtime/worker-environment-runtime-effects.js';
@@ -720,7 +716,8 @@ export function createDefaultWorkerControlGateway(
       return binding.value;
     },
     publishHeartbeat: (input) => publishObservation(() => owner.workerControlHeartbeat(input)),
-    prepareObservation: (record) => prepareWorkerControlObservation(coreDb, record, owner.read),
+    prepareObservation: (record) =>
+      prepareWorkerControlObservation(coreDb, record, owner.readSnapshot),
     publishControlOperation: ({ payload, fingerprint, omitObservation, ...coordinates }) =>
       publishObservation(async () => {
         if (
@@ -752,22 +749,22 @@ export function createDefaultWorkerControlGateway(
           (payload.operation === 'artifact_notice' || payload.operation === 'supply_refresh_ack')
         ) {
           const { operation, recordKey } = payload;
-          const receipt = owner.read((sqlite) =>
-            readWorkerControlDuplicateReceipt({ sqlite }, coordinates.lineage, operation, recordKey)
-          );
+          const receipt = await owner.readSnapshot('nanohost.worker-duplicate', [
+            coordinates.lineage,
+            operation,
+            recordKey,
+          ]);
           if (receipt.state !== 'ready') return requireWorkerControlStorage();
           if (receipt.value) return { duplicate, nextExpectedSequence, record: receipt.value };
         }
         return { duplicate, nextExpectedSequence };
       }),
     publishFinalStatus: async (input) => {
+      const prior = await owner.readSnapshot('nanohost.worker-final', [input.lineage]);
+      if (prior.state !== 'ready') return requireWorkerControlStorage();
       const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, input.lineage.workspaceId);
       try {
         if (readAdmittedObservationCutoff(workspace, input.lineage)) {
-          const prior = owner.read((sqlite) =>
-            getWorkerControlAcceptedFinalStatus({ sqlite }, input.lineage)
-          );
-          if (prior.state !== 'ready') return requireWorkerControlStorage();
           if (
             !prior.value &&
             !['cancelled', 'interrupted'].includes(input.payload.terminalData.status)

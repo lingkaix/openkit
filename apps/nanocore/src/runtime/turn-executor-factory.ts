@@ -828,7 +828,7 @@ function createNanoHostWorkerLifecycleRuntime(
                   workspaceId: environmentPackage.scope.workspaceId,
                 },
               },
-              readNanoHostEnvironment
+              nanoHostOwner?.state === 'ready' ? nanoHostOwner.value.readSnapshot : undefined
             ),
           backend,
           coreDb,
