@@ -145,7 +145,7 @@ async fn equal_revision_conflict_cannot_expire_queued_work() {
     assert_eq!(before["phase"], "queued", "conflict ran T24 before Tick");
 }
 
-fn original() -> ReceiptKey {
+pub(super) fn original() -> ReceiptKey {
     ReceiptKey::Create {
         request_id: "ab".repeat(32),
         attempt_id: "collection-fixture".into(),
@@ -1020,7 +1020,7 @@ async fn check_t18_staging(key: ReceiptKey, fail_stat: bool, change: impl FnOnce
     }
 }
 
-fn t18_stop_key() -> ReceiptKey {
+pub(super) fn t18_stop_key() -> ReceiptKey {
     let q = sandbox(ID, Absent).spec["deleteRequestId"].as_str().unwrap().to_owned();
     ReceiptStore::stop_key(q, ID.into(), ID.into())
 }

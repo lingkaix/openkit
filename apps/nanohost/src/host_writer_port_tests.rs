@@ -1017,3 +1017,6 @@ async fn r2_02_recovery_reread_other_owner_blocks_stop() {
     }
     check_recovery_reread(stop(), RecoveryReread::OtherOwner).await;
 }
+
+#[path = "host_receipt_sweep_tests.rs"]
+mod sweep;
