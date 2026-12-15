@@ -593,8 +593,18 @@ function checkedForget(node) {
   );
   if (condition === 'normalNonWithdrawn')
     return (
-      proof === condition &&
-      block?.getText().includes("normalNonWithdrawn = existing.want === 'run'")
+      branch === 'sync-report' &&
+      proof === 'false' &&
+      block?.parent &&
+      ts.isIfStatement(block.parent) &&
+      block.parent.expression.getText() === "status.phase === 'succeeded'" &&
+      block.getText().includes("normalNonWithdrawn = existing.want === 'run'") &&
+      node.parent.properties.some(
+        (p) => p.name?.text === 'stepOutcome' && p.initializer?.getText() === 'successOutcome'
+      ) &&
+      node.parent.properties.some(
+        (p) => p.name?.text === 'obligations' && p.initializer?.getText() === 'nextObligations'
+      )
     );
   return (
     condition === 'canForget' &&
