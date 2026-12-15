@@ -1116,7 +1116,7 @@ describe('admitted Server work owner worker', () => {
           }),
         ]);
         expect(terminal).toMatchObject({ verb: 'settle-turn', target: { turnId } });
-        expect(opening.store.getServerTurnById(turnId).status).toBe('running');
+        expect((await opening.store.getServerTurnById(turnId)).status).toBe('running');
         expect(
           core.sqlite
             .prepare("SELECT count(*) FROM audit_events WHERE action = 'server-work.settle-turn'")
@@ -1128,15 +1128,16 @@ describe('admitted Server work owner worker', () => {
       } finally {
         capture.mockRestore();
         release(gate);
-        opening.reader.close();
       }
       expect(terminal).toBeDefined();
       await shutdownControlStoreWorkerClient();
       interception.gate = undefined;
       const reopened = await openTestServerWork(core);
       client = getControlStoreWorkerClient();
-      try {
-        const staged = readStagedServerWork(reopened.reader.sqlite, terminal!.requestId);
+      {
+        const staged = await reopened.store
+          .getServerWorkProducts()
+          .read('server-work.staged', [terminal!.requestId]);
         expect(staged?.intent).toEqual(terminal);
         expect(staged?.receipt).toBeNull();
         const [terminalDraft] = JSON.parse(staged!.payload).entries;
@@ -1154,17 +1155,21 @@ describe('admitted Server work owner worker', () => {
             items: [{ ...originalItem, text: `b${'a'.repeat(length - 1)}` }],
           })
         ).rejects.toThrow();
-        expect(readTurn().status).toBe('running');
-        expect(reopened.store.getServerTurnTranscript(turnId!)).toEqual([]);
+        expect((await readTurn()).status).toBe('running');
+        expect(await reopened.store.getServerTurnTranscript(turnId!)).toEqual([]);
         const completed = await retry();
         await expect(retry()).resolves.toEqual(completed);
-        expect(readTurn()).toEqual(completed);
+        expect(await readTurn()).toEqual(completed);
         expect(completed).toMatchObject({ status: 'completed', items: [item!] });
-        expect(reopened.store.getServerTurnTranscript(turnId!).map((event) => event.event)).toEqual(
-          ['turn.completed']
-        );
         expect(
-          readStagedServerWork(reopened.reader.sqlite, terminal!.requestId)?.receipt
+          (await reopened.store.getServerTurnTranscript(turnId!)).map((event) => event.event)
+        ).toEqual(['turn.completed']);
+        expect(
+          (
+            await reopened.store
+              .getServerWorkProducts()
+              .read('server-work.staged', [terminal!.requestId])
+          )?.receipt
         ).toMatchObject({
           intent: terminal,
           disposition: 'applied',
@@ -1175,8 +1180,6 @@ describe('admitted Server work owner worker', () => {
             .pluck()
             .get()
         ).toBe(1);
-      } finally {
-        reopened.reader.close();
       }
     }
   );

@@ -12,6 +12,7 @@ import { readMemorySuppressions } from '../knowledge/memory-maintenance.js';
 import type { FsStore } from '../lib/store.js';
 import type { CoreDb } from '../storage/db.js';
 import { userMemoryRoot } from '../storage/fs-layout.js';
+import type { MemoryUser } from '../storage/user-memory-records.js';
 import type { PendingRequestRecord } from './pending-requests.js';
 
 /** Inclusive encoded presentation limits, independent of capture and delivery limits. */
@@ -32,6 +33,7 @@ export function approvalCardCopy(
 /** Projects the complete immutable effect for a currently authorized responsible user or administrator. No projection or read receipt is persisted. */
 export function projectApprovalEffect(input: {
   record: PendingRequestRecord;
+  memoryUser: MemoryUser | null;
   store: FsStore;
   coreDb?: CoreDb | undefined;
   actor?: Actor | undefined;
@@ -40,7 +42,8 @@ export function projectApprovalEffect(input: {
     | ((
         sqlite: import('better-sqlite3').Database,
         record: PendingRequestRecord,
-        actor: Actor
+        actor: Actor,
+        memoryUser: MemoryUser | null
       ) => void)
     | undefined;
 }): ApprovalEffectPreview {
@@ -69,7 +72,7 @@ export function projectApprovalEffect(input: {
       // Reuse the actual command service's current authority/catalog check; absence cannot approve.
       if (!input.sqlite || !input.checkCommandIntent)
         return { status: 'unavailable', reason: 'Current MCP review admission is unavailable.' };
-      input.checkCommandIntent(input.sqlite, record, actor);
+      input.checkCommandIntent(input.sqlite, record, actor, null);
     }
     if (record.governedIntent?.operation === 'memory.forget') {
       // Retained confirmation evidence must not become a model-readable copy of forgotten Memory.
@@ -89,7 +92,7 @@ export function projectApprovalEffect(input: {
         ).some((row) => row.payload.pageId === pageId)
       )
         return { status: 'unavailable', reason: 'The Memory target is unavailable.' };
-      readMemoryForgetIntent(record, { coreDb, actor });
+      readMemoryForgetIntent(record, { coreDb, actor, memoryUser: input.memoryUser });
     }
     const intent = record.serverId
       ? JSON.parse(record.canonicalArgumentsJson!)

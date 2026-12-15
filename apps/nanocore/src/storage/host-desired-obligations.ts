@@ -695,25 +695,41 @@ function resolveCoreExecutionStepBinding(
       reason: `Core sandbox allocation step (${executionId}/${stepId}) createRequestId (${step.carriage.requestId}) does not match ${input.expectedCreateRequestId}.`,
     };
   }
-  if (typeof step.control.attemptId !== 'string' || step.control.attemptId.length === 0) {
+  const stepAttemptId = step.control.inputRefs[0];
+  const stepBindingRef = step.control.inputRefs[2];
+  if (
+    typeof stepAttemptId !== 'string' ||
+    stepAttemptId.length === 0 ||
+    step.control.authorityRefs[0] !== stepAttemptId
+  ) {
     return {
       kind: 'invalid',
       reason: `Core sandbox allocation step (${executionId}/${stepId}) is missing attemptId.`,
     };
   }
+  if (
+    typeof stepBindingRef !== 'string' ||
+    stepBindingRef.length === 0 ||
+    step.carriage.bindingRef !== stepBindingRef
+  ) {
+    return {
+      kind: 'invalid',
+      reason: `Core sandbox allocation step (${executionId}/${stepId}) bindingRef does not match its recorded inputRef.`,
+    };
+  }
   let attempt: ReturnType<typeof requireSchedulerExecutionAttempt>;
   try {
-    attempt = requireSchedulerExecutionAttempt(db, step.control.attemptId);
+    attempt = requireSchedulerExecutionAttempt(db, stepAttemptId);
   } catch {
     return {
       kind: 'invalid',
-      reason: `Core sandbox allocation step (${executionId}/${stepId}) references missing scheduler execution attempt ${step.control.attemptId}.`,
+      reason: `Core sandbox allocation step (${executionId}/${stepId}) references missing scheduler execution attempt ${stepAttemptId}.`,
     };
   }
   if (input.requireOpen && attempt.phase !== 'open') {
     return {
       kind: 'invalid',
-      reason: `Core sandbox allocation step (${executionId}/${stepId}) references non-open scheduler execution attempt ${step.control.attemptId} (${attempt.phase}).`,
+      reason: `Core sandbox allocation step (${executionId}/${stepId}) references non-open scheduler execution attempt ${stepAttemptId} (${attempt.phase}).`,
     };
   }
   if (input.requireOpen && (root.phase === 'closed' || step.state !== 'intent')) {

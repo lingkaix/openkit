@@ -17,7 +17,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import { serverStoragePath } from './db.js';
-import { openServerWorkProductReadHandle } from './server-work-product-reads.js';
+import { readServerWorkProducts } from './server-work-product-reads.js';
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
 
 const owner = { kind: 'server' } as const;
@@ -74,7 +74,7 @@ it('projects only the acknowledged Server-work file and releases the owned reade
       }
       FsStore.validateFileAuthority(dataRoot);
       const unboundStore = new FsStore({ dataRoot });
-      expect(() => unboundStore.listServerThreads()).toThrow(
+      await expect(unboundStore.listServerThreads()).rejects.toThrow(
         expect.objectContaining({ code: 'operation_storage_unavailable', status: 503 })
       );
       await expect(unboundStore.createServerThread('Unadmitted')).rejects.toMatchObject({
@@ -89,14 +89,7 @@ it('projects only the acknowledged Server-work file and releases the owned reade
     } finally {
       closeTestCoreDb(core);
     }
-    await expect(openServerWorkProductReadHandle(dataRoot)).resolves.toEqual({
-      state: 'unavailable',
-      owner: 'server-work',
-      reason: 'disabled',
-    });
-    await expect(openServerWorkProductReadHandle(dataRoot, worker)).resolves.toEqual(
-      recoveryRequired
-    );
+    await expect(readServerWorkProducts(dataRoot, worker)).resolves.toEqual(recoveryRequired);
     expect(existsSync(destination)).toBe(false);
 
     await expect(
@@ -113,32 +106,27 @@ it('projects only the acknowledged Server-work file and releases the owned reade
       ready
     );
 
-    const result = await openServerWorkProductReadHandle(dataRoot, worker);
+    const result = await readServerWorkProducts(dataRoot, worker);
     if (result.state !== 'ready')
-      throw new Error(`Server-work reader unavailable: ${result.reason}`);
-    try {
-      expect(result.value.get('thread', id)?.record.name).toBe('Admitted Server-work Thread');
-      expect(result.value.list('thread')).toHaveLength(1);
-      expect(result.value.sqlite.readonly).toBe(true);
-      const store = new FsStore({ dataRoot, serverWorkReader: result.value });
-      expect(store.listServerThreads().map((thread) => thread.id)).toEqual([id]);
-      expect(store.getServerThread(id).name).toBe('Admitted Server-work Thread');
-      expect(store.listServerThreadTurns(id)).toEqual([]);
-      expect(listServerCapabilityCalls({ dataRoot }, result.value)).toEqual([]);
-      expect(listServerUsageRecords({ dataRoot }, result.value)).toEqual([]);
-      await expect(store.updateServerThread(id, { name: 'Unadmitted' })).rejects.toMatchObject({
-        code: 'operation_storage_unavailable',
-        status: 503,
-      });
-      expect(store.getServerThread(id).name).toBe('Admitted Server-work Thread');
-    } finally {
-      result.value.close();
-    }
-    expect(result.value.sqlite.open).toBe(false);
+      throw new Error(`Server-work products unavailable: ${result.reason}`);
+    const listed = await result.value.read('server-work.threads', [dataRoot]);
+    const thread = await result.value.read('server-work.thread', [dataRoot, id]);
+    expect(result.value.records.threads.map((row) => row.id)).toEqual([id]);
+    expect(thread?.record.name).toBe('Admitted Server-work Thread');
+    expect(listed).toHaveLength(1);
+    const store = new FsStore({ dataRoot, serverWorkProducts: result.value });
+    expect((await store.listServerThreads()).map((row) => row.id)).toEqual([id]);
+    expect((await store.getServerThread(id)).name).toBe('Admitted Server-work Thread');
+    expect(await store.listServerThreadTurns(id)).toEqual([]);
+    expect(await listServerCapabilityCalls({ dataRoot }, result.value)).toEqual([]);
+    expect(await listServerUsageRecords({ dataRoot }, result.value)).toEqual([]);
+    await expect(store.updateServerThread(id, { name: 'Unadmitted' })).rejects.toMatchObject({
+      code: 'operation_storage_unavailable',
+      status: 503,
+    });
+    expect((await store.getServerThread(id)).name).toBe('Admitted Server-work Thread');
     await worker.closeServerOwner(dataRoot, 'server-work');
-    await expect(openServerWorkProductReadHandle(dataRoot, worker)).resolves.toEqual(
-      recoveryRequired
-    );
+    await expect(readServerWorkProducts(dataRoot, worker)).resolves.toEqual(recoveryRequired);
   } finally {
     await shutdownControlStoreWorkerClient();
     rmSync(dataRoot, { recursive: true, force: true });

@@ -21,7 +21,11 @@ import {
 import { canDiscloseThreadToAudience, isThreadVisible } from './auth/thread-visibility.js';
 import { readDefaultKnowledgeBaseId } from './config/knowledge-base.js';
 import { findAssistantTimeline } from './internal-agents/assistant-timeline.js';
-import { admitMemoryContext, memoryPageFacts } from './knowledge/memory-lifecycle.js';
+import {
+  admitMemoryContext,
+  memoryPageFacts,
+  readMemoryUser,
+} from './knowledge/memory-lifecycle.js';
 import { readMemorySuppressions } from './knowledge/memory-maintenance.js';
 import { KnowledgeNotebook, NotebookError } from './knowledge/notebook.js';
 import {
@@ -61,14 +65,9 @@ import {
 import type { FsStore } from './lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import type { RetrievalDocument, RetrievalScope } from './retrieval-service.js';
-import {
-  type CoreDb,
-  openAdmittedWorkspaceReadDb,
-  openUserReadDb,
-  type UserDb,
-  type WorkspaceDb,
-} from './storage/db.js';
+import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from './storage/db.js';
 import { readDataRootLayoutMarker, userDbPath, workspaceDbPath } from './storage/fs-layout.js';
+import type { MemoryUser } from './storage/user-memory-records.js';
 
 /** Current source and destination authority supplied by trusted operation assembly. */
 export interface KnowledgeRetrievalAccess {
@@ -85,8 +84,8 @@ export interface KnowledgeRetrievalAccess {
   resourcePolicyActor?: ThreadPolicyActor | undefined;
   /** Actual admitted Workspace connection for native same-owner read/compute; lifetime stays with its caller. */
   workspaceDb?: WorkspaceDb | undefined;
-  /** Existing authenticated-self database, supplied by native Memory assembly when available. */
-  userDb?: UserDb | undefined;
+  /** Verified User evidence for this authenticated Memory operation. */
+  userDb?: MemoryUser | undefined;
 }
 /** Checks the existing Server owner without opening a notebook, Source or derived index. */
 export function canReadServerKnowledge(input: {
@@ -305,7 +304,7 @@ export function knowledgePageDelegated(
 /** Memory search requires current self authority and an actual private Assistant output Timeline. */
 export type UserMemoryRetrievalAccess = KnowledgeRetrievalAccess & {
   coreDb: CoreDb;
-  userDb: UserDb;
+  userDb: MemoryUser;
   requestActor: Actor;
   outputThreadId: string;
 };
@@ -379,6 +378,15 @@ export function admitUserMemoryRetrieval(input: Target): void {
   }
 }
 
+/** Prepare an existing-only self projection. The synchronous reader still checks current admission. */
+export async function prepareAuthorizedMemoryUser(input: Target): Promise<MemoryUser> {
+  admitUserMemoryRetrieval(input);
+  const actor = input.access.requestActor!;
+  const userDb = await readMemoryUser(input.dataRoot, actor.userId);
+  admitUserMemoryRetrieval({ ...input, access: { ...input.access, userDb } });
+  return userDb;
+}
+
 /** Reads exact published User pages after current self, private audience, schema, Source integrity and page-id suppression admission. */
 export function readAuthorizedUserMemoryPages(input: Target) {
   admitUserMemoryRetrieval(input);
@@ -390,9 +398,8 @@ export function readAuthorizedUserMemoryPages(input: Target) {
     scope: { kind: 'user', userId: actor.userId },
   });
   const userRoot = join(input.dataRoot, 'users', actor.userId);
-  let ownedUserDb: UserDb | undefined;
   try {
-    let userDb = input.access.userDb;
+    const userDb = input.access.userDb;
     for (const path of [
       input.dataRoot,
       join(input.dataRoot, 'users'),
@@ -402,13 +409,8 @@ export function readAuthorizedUserMemoryPages(input: Target) {
       assertCanonicalDirectory(path);
     const path = userDbPath(input.dataRoot, actor.userId);
     const file = lstatSync(path);
-    if (!file.isFile() || file.isSymbolicLink() || (userDb && !userDb.sqlite.open))
+    if (!file.isFile() || file.isSymbolicLink() || !userDb)
       throw new NotebookError('recovery_required');
-    if (!userDb) {
-      // Existing trace consumers open read-only authority and never initialize or migrate a User store.
-      ownedUserDb = openUserReadDb(input.dataRoot, actor.userId);
-      userDb = ownedUserDb;
-    }
     const context = { coreDb, userDb, actor };
     admitMemoryContext(context);
     const pin = pinScopedNotebook({ coreDb, actor, target: { kind: 'user' } });
@@ -519,8 +521,6 @@ export function readAuthorizedUserMemoryPages(input: Target) {
   } catch (error) {
     if (error instanceof OperationError || error instanceof NotebookError) throw error;
     throw new NotebookError('recovery_required');
-  } finally {
-    ownedUserDb?.sqlite.close();
   }
 }
 /** Resolves trusted query lineage before any source inventory or kernel access. */

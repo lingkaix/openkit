@@ -1895,12 +1895,11 @@ describe('OpenAI-compatible agent gateway', () => {
     const coreDb = openCoreDb(dataRoot);
     applyMigrations(coreDb);
     const providerOptions = createAnthropicProviderOptions();
-    let reader: Awaited<ReturnType<typeof openTestServerWork>>['reader'] | undefined;
+    let owner: Awaited<ReturnType<typeof openTestServerWork>> | undefined;
 
     try {
       ensureLocalUser(coreDb);
-      const owner = await openTestServerWork(coreDb, providerOptions);
-      reader = owner.reader;
+      owner = await openTestServerWork(coreDb, providerOptions);
       const workspace = await owner.store.createWorkspace('Unattributed gateway');
       recordLocalGatewayAuthority(coreDb, workspace.id);
 
@@ -1947,7 +1946,7 @@ describe('OpenAI-compatible agent gateway', () => {
         headers: { 'content-type': 'application/json' },
       });
       expect(res.status, await res.text()).toBe(200);
-      expect(listServerCapabilityCalls(coreDb, owner.reader)).toEqual([
+      expect(await listServerCapabilityCalls(coreDb, owner?.products)).toEqual([
         expect.objectContaining({ status: 'succeeded', capabilityId: 'llm.chat_completions' }),
       ]);
 
@@ -1961,7 +1960,6 @@ describe('OpenAI-compatible agent gateway', () => {
         workspaceDb.sqlite.close();
       }
     } finally {
-      reader?.sqlite.close();
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
       rmSync(dataRoot, { recursive: true, force: true });
@@ -2823,7 +2821,7 @@ describe('OpenAI-compatible agent gateway', () => {
     });
     const seenApiKeys: Array<string | null> = [];
 
-    let reader: Awaited<ReturnType<typeof openTestServerWork>>['reader'] | undefined;
+    let owner: Awaited<ReturnType<typeof openTestServerWork>> | undefined;
     try {
       applyMigrations(coreDb);
       ensureLocalUser(coreDb);
@@ -2853,8 +2851,7 @@ describe('OpenAI-compatible agent gateway', () => {
       const resolve = vi.spyOn(vaultUnlockState.backend(), 'resolve');
       const providerRegistry = new ProviderRegistry([profile]);
       const gatewayConfig = logicalGatewayConfig(profile);
-      const owner = await openTestServerWork(coreDb, { gatewayConfig, providerRegistry });
-      reader = owner.reader;
+      owner = await openTestServerWork(coreDb, { gatewayConfig, providerRegistry });
       const app = createApp({
         coreDb,
         dataRoot,
@@ -2919,7 +2916,7 @@ describe('OpenAI-compatible agent gateway', () => {
       expect(res.status, await res.clone().text()).toBe(200);
       await expect(res.json()).resolves.toMatchObject({ id: 'chatcmpl_vault_gateway' });
       expect(seenApiKeys).toEqual([['s', 'k-vault-gateway'].join('')]);
-      const calls = listServerCapabilityCalls(coreDb, owner.reader);
+      const calls = await listServerCapabilityCalls(coreDb, owner?.products);
       expect(calls).toHaveLength(1);
       expect(calls[0]).toMatchObject({ capabilityId: 'llm.chat_completions', status: 'succeeded' });
       const uses = listVaultUseRecords(coreDb);
@@ -2938,7 +2935,6 @@ describe('OpenAI-compatible agent gateway', () => {
         ['s', 'k-vault-gateway'].join('')
       );
     } finally {
-      reader?.sqlite.close();
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
       rmSync(dataRoot, { recursive: true, force: true });
@@ -2953,7 +2949,7 @@ describe('OpenAI-compatible agent gateway', () => {
       storeDir: join(dataRoot, 'server', 'vault'),
     });
 
-    let reader: Awaited<ReturnType<typeof openTestServerWork>>['reader'] | undefined;
+    let owner: Awaited<ReturnType<typeof openTestServerWork>> | undefined;
     try {
       applyMigrations(coreDb);
       ensureLocalUser(coreDb);
@@ -2975,8 +2971,7 @@ describe('OpenAI-compatible agent gateway', () => {
       };
       const providerRegistry = new ProviderRegistry([profile]);
       const gatewayConfig = logicalGatewayConfig(profile);
-      const owner = await openTestServerWork(coreDb, { gatewayConfig, providerRegistry });
-      reader = owner.reader;
+      owner = await openTestServerWork(coreDb, { gatewayConfig, providerRegistry });
       const app = createApp({
         coreDb,
         dataRoot,
@@ -3023,7 +3018,6 @@ describe('OpenAI-compatible agent gateway', () => {
         )
       );
     } finally {
-      reader?.sqlite.close();
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
       rmSync(dataRoot, { recursive: true, force: true });

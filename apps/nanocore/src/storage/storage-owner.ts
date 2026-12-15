@@ -12,7 +12,7 @@ export type StorageOwner =
   | 'openai-agents';
 
 /** A2 reports the reason dependent work must refuse on this owner. */
-export type StorageUnavailable<Owner extends StorageOwner> = {
+export type StorageUnavailable<Owner extends StorageOwner | 'user'> = {
   readonly state: 'unavailable';
   readonly owner: Owner;
   readonly reason:
@@ -31,7 +31,7 @@ export type StorageStatus<Owner extends StorageOwner> =
   | StorageUnavailable<Owner>;
 
 /** Independent store failure travels with the refusal. */
-export type StorageResult<Owner extends StorageOwner, Result> =
+export type StorageResult<Owner extends StorageOwner | 'user', Result> =
   | { readonly state: 'ready'; readonly value: Result }
   | StorageUnavailable<Owner>;
 

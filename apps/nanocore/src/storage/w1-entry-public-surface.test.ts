@@ -130,7 +130,6 @@ it('[A2ii] every public write inspects descriptors in the first frame without in
     workspace.sqlite.close();
   });
   const server = await openTestServerWork(core);
-  onTestFinished(() => server.reader.close());
   const communication = client.communicationKernel(core);
   const provision = await client.provisionServerOwner(root, communicationOwner);
   expect(provision.state).toBe('ready');

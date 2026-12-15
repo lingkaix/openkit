@@ -62,9 +62,9 @@ export const StoredNanoHostDesiredObjectSchema = z
     /** S1: true iff `contactLevel >= 1` ("possibly delivered" — emitted in a committed Sync or Host reported). */
     everContacted: z.boolean(),
     /** S1 FORMAT-02 tri-state exposure level: 0 = never emitted, 1 = possibly delivered, 2 = Host reported. */
-    contactLevel: z.union([z.literal(0), z.literal(1), z.literal(2)]).optional(),
+    contactLevel: z.union([z.literal(0), z.literal(1), z.literal(2)]),
     /** S1: true iff `contactLevel === 2` ("Host reported"). */
-    hostReported: z.boolean().optional(),
+    hostReported: z.boolean(),
     originEpochId: z.string().nullable(),
     settlementMeta: z.record(z.string(), z.unknown()).nullable(),
     createdAt: z.string().min(1),
@@ -392,8 +392,20 @@ export interface ParsedStoredDesiredObjectRow {
   readonly object: HostDesiredObject;
 }
 
-/** Strictly decoded `host_native_handoff_outbox` row (B-R1). */
-export type ParsedOutboxProjection =
+/** Strictly decoded `host_native_handoff_outbox` projection for `image-prepared` (bound or unbound pair). */
+export type ParsedOutboxImagePreparedProjection =
+  | {
+      readonly handoffKind: 'image-prepared';
+      readonly operation: 'image.acquire';
+      readonly authoredArtifactId: string;
+      readonly authoredArtifactVersion: 1;
+      readonly authoredContentDigest: string;
+      readonly inputDigest: string;
+      readonly requestId: string;
+      readonly resultDigest: string;
+      readonly originalExecutionRef: StoredExecutionStepRef;
+      readonly acquisitionDecisionDigest: string;
+    }
   | {
       readonly handoffKind: 'image-prepared';
       readonly operation: 'image.acquire' | 'image.build';
@@ -403,9 +415,13 @@ export type ParsedOutboxProjection =
       readonly inputDigest: string;
       readonly requestId: string;
       readonly resultDigest: string;
-      readonly originalExecutionRef: StoredExecutionStepRef | null;
-      readonly acquisitionDecisionDigest: string | null;
-    }
+      readonly originalExecutionRef: null;
+      readonly acquisitionDecisionDigest: null;
+    };
+
+/** Strictly decoded `host_native_handoff_outbox` row (B-R1). */
+export type ParsedOutboxProjection =
+  | ParsedOutboxImagePreparedProjection
   | {
       readonly handoffKind: 'sandbox-runtime';
       readonly deleteRequestId: string;
@@ -463,6 +479,13 @@ const SentRevisionsRawShape = {
   refusedEvidence: z.array(RefusedEvidenceEntrySchema).optional(),
 };
 
+const StoredSentRevisionsShape = {
+  runSentRevision: PositiveSafeIntSchema.nullable(),
+  absentSentRevision: PositiveSafeIntSchema.nullable(),
+  forgetSentRevision: PositiveSafeIntSchema.nullable(),
+  refusedEvidence: z.array(RefusedEvidenceEntrySchema),
+};
+
 const AuthoritativeReadyPinSchema = z
   .object({
     deploymentId: z.string().min(1),
@@ -493,6 +516,18 @@ const ExactStopProofRawSchema = z
     observingPhysicalEpoch: z.string().min(1),
     writerObservation: z.record(z.string(), z.unknown()),
     resourceSummary: z.record(z.string(), z.unknown()).nullable().optional(),
+  })
+  .strict();
+
+const StoredExactStopProofSchema = z
+  .object({
+    kind: z.literal('exact_stop'),
+    incarnationId: z.string().min(1),
+    sandboxId: z.string().min(1),
+    originPhysicalEpoch: z.string().min(1),
+    observingPhysicalEpoch: z.string().min(1),
+    writerObservation: z.record(z.string(), z.unknown()),
+    resourceSummary: z.record(z.string(), z.unknown()).nullable(),
   })
   .strict();
 
@@ -536,6 +571,16 @@ const StagedExportRawSchema = z
   })
   .strict();
 
+const StoredStagedExportSchema = z
+  .object({
+    stagingPath: z.string().min(1),
+    byteLength: NonNegativeSafeIntSchema,
+    sha256: Sha256DigestSchema,
+    relativePath: z.string().min(1).nullable(),
+    slot: z.string().min(1).nullable(),
+  })
+  .strict();
+
 const StagedCollectRawSchema = z
   .object({
     stagingPath: z.string().min(1),
@@ -548,7 +593,20 @@ const StagedCollectRawSchema = z
   })
   .strict();
 
+const StoredStagedCollectSchema = z
+  .object({
+    stagingPath: z.string().min(1),
+    byteLength: NonNegativeSafeIntSchema,
+    sha256: Sha256DigestSchema,
+    head: CollectHeadSchema.nullable(),
+    previousHead: CollectHeadSchema.nullable(),
+    acceptedBase: CollectHeadSchema.nullable(),
+    unstable: z.boolean().nullable(),
+  })
+  .strict();
+
 const ImageUnpreparedMetaRawSchema = z.object({ ...SentRevisionsRawShape }).strict();
+const StoredImageUnpreparedMetaSchema = z.object({ ...StoredSentRevisionsShape }).strict();
 
 const ImagePreparedMetaRawSchema = z
   .object({
@@ -560,6 +618,19 @@ const ImagePreparedMetaRawSchema = z
     originalExecutionRef: ExecutionStepRefSchema.nullable().optional(),
     requiresNativeImageHandoff: z.boolean().optional(),
     ...SentRevisionsRawShape,
+  })
+  .strict();
+
+const StoredImagePreparedMetaSchema = z
+  .object({
+    operation: z.enum(['image.acquire', 'image.build']),
+    authoredArtifactId: ArtifactIdSchema,
+    authoredArtifactVersion: z.literal(1),
+    authoredContentDigest: Sha256DigestSchema,
+    inputDigest: Sha256DigestSchema,
+    originalExecutionRef: ExecutionStepRefSchema.nullable(),
+    requiresNativeImageHandoff: z.boolean(),
+    ...StoredSentRevisionsShape,
   })
   .strict();
 
@@ -577,6 +648,20 @@ const SandboxMetaRawSchema = z
   })
   .strict();
 
+const StoredSandboxMetaSchema = z
+  .object({
+    originalExecutionRef: ExecutionStepRefSchema.nullable(),
+    attemptId: z.string().min(1).nullable(),
+    createRequestId: z.string().min(1).nullable(),
+    stopMode: z.enum(['live', 'idle']).nullable(),
+    idleDeleteReceiptRequired: z.boolean(),
+    bridgeCloseObligationRegistered: z.boolean(),
+    deleteObligationRegistered: z.boolean(),
+    retainedExactStopProof: StoredExactStopProofSchema.nullable(),
+    ...StoredSentRevisionsShape,
+  })
+  .strict();
+
 const StorageMetaRawSchema = z
   .object({
     retirementInspection: z.boolean().optional(),
@@ -585,11 +670,27 @@ const StorageMetaRawSchema = z
   })
   .strict();
 
+const StoredStorageMetaSchema = z
+  .object({
+    retirementInspection: z.boolean(),
+    writerHold: WriterHoldSnapshotSchema.nullable(),
+    ...StoredSentRevisionsShape,
+  })
+  .strict();
+
 const TransferMetaRawSchema = z
   .object({
     stagedExport: StagedExportRawSchema.nullable().optional(),
     stagedCollect: StagedCollectRawSchema.nullable().optional(),
     ...SentRevisionsRawShape,
+  })
+  .strict();
+
+const StoredTransferMetaSchema = z
+  .object({
+    stagedExport: StoredStagedExportSchema.nullable(),
+    stagedCollect: StoredStagedCollectSchema.nullable(),
+    ...StoredSentRevisionsShape,
   })
   .strict();
 
@@ -606,19 +707,39 @@ const IdleDeleteExactStopResultSchema = SandboxPhysicalStopResultSchema.options[
   proofKind: z.literal('exact'),
 });
 
-const OutboxImagePreparedProjectionSchema = z
-  .object({
-    operation: z.enum(['image.acquire', 'image.build']),
-    authoredArtifactId: ArtifactIdSchema,
-    authoredArtifactVersion: z.literal(1),
-    authoredContentDigest: Sha256DigestSchema,
-    inputDigest: Sha256DigestSchema,
-    requestId: HexRequestIdSchema,
-    resultDigest: z.union([Sha256DigestSchema, z.literal('failure:effect_failed')]),
-    originalExecutionRef: ExecutionStepRefSchema.nullable().optional(),
-    acquisitionDecisionDigest: z.string().min(1).nullable().optional(),
-  })
-  .strict();
+const OutboxImagePreparedBaseShape = {
+  authoredArtifactId: ArtifactIdSchema,
+  authoredArtifactVersion: z.literal(1),
+  authoredContentDigest: Sha256DigestSchema,
+  inputDigest: Sha256DigestSchema,
+  requestId: HexRequestIdSchema,
+  resultDigest: z.union([Sha256DigestSchema, z.literal('failure:effect_failed')]),
+};
+
+/**
+ * Closed stored-row schema for `host_native_handoff_outbox.projection_json` (`image-prepared`).
+ * Committed digest field for Native comparison: `resultDigest` (`sha256:...` | `'failure:effect_failed'`).
+ * `originalExecutionRef` and `acquisitionDecisionDigest` are one required pair: both non-null (bound `image.acquire`) or both `null` (unbound).
+ */
+export const OutboxImagePreparedProjectionSchema = z.union([
+  z
+    .object({
+      operation: z.literal('image.acquire'),
+      ...OutboxImagePreparedBaseShape,
+      originalExecutionRef: ExecutionStepRefSchema,
+      acquisitionDecisionDigest: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      operation: z.enum(['image.acquire', 'image.build']),
+      ...OutboxImagePreparedBaseShape,
+      originalExecutionRef: z.null(),
+      acquisitionDecisionDigest: z.null(),
+    })
+    .strict(),
+]);
+export type OutboxImagePreparedProjection = z.output<typeof OutboxImagePreparedProjectionSchema>;
 
 const OutboxObserverSchema = z
   .object({
@@ -631,22 +752,26 @@ const OutboxObserverSchema = z
   })
   .strict();
 
-const OutboxSandboxRuntimeProjectionSchema = z
+/** Closed stored-row schema for `host_native_handoff_outbox.projection_json` (`sandbox-runtime`). */
+export const OutboxSandboxRuntimeProjectionSchema = z
   .object({
     deleteRequestId: HexRequestIdSchema,
     receiptResult: IdleDeleteExactStopResultSchema,
     observer: OutboxObserverSchema.nullable(),
   })
   .strict();
+export type OutboxSandboxRuntimeProjection = z.output<typeof OutboxSandboxRuntimeProjectionSchema>;
 
-const OutboxStorageBindingProjectionSchema = z
+/** Closed stored-row schema for `host_native_handoff_outbox.projection_json` (`storage-binding`). */
+export const OutboxStorageBindingProjectionSchema = z
   .object({
     originalKey: z.string().min(1),
     resultDigest: z.string().min(1),
-    writerHold: WriterHoldSnapshotSchema.nullable().optional(),
-    observed: z.record(z.string(), z.unknown()).nullable().optional(),
+    writerHold: WriterHoldSnapshotSchema.nullable(),
+    observed: z.record(z.string(), z.unknown()).nullable(),
   })
   .strict();
+export type OutboxStorageBindingProjection = z.output<typeof OutboxStorageBindingProjectionSchema>;
 
 const PREPARED_IMAGE_DETECTION_KEYS = [
   'operation',
@@ -893,7 +1018,10 @@ function parseClosedSettlementMetaObject(
     const isBuildSpec = specOp === 'build';
     const hasAnyPreparedKey = PREPARED_IMAGE_DETECTION_KEYS.some((k) => Object.hasOwn(obj, k));
     if (isBuildSpec || hasAnyPreparedKey) {
-      const parsed = ImagePreparedMetaRawSchema.safeParse(obj);
+      const parsed =
+        source === 'stored'
+          ? StoredImagePreparedMetaSchema.safeParse(obj)
+          : ImagePreparedMetaRawSchema.safeParse(obj);
       if (!parsed.success) {
         throw new NanoHostDesiredObjectsRefusal(
           'nanohost_object_protocol_fault',
@@ -951,7 +1079,10 @@ function parseClosedSettlementMetaObject(
         refusedEvidence: data.refusedEvidence !== undefined ? data.refusedEvidence : [],
       };
     }
-    const parsed = ImageUnpreparedMetaRawSchema.safeParse(obj);
+    const parsed =
+      source === 'stored' && rawObj !== null
+        ? StoredImageUnpreparedMetaSchema.safeParse(obj)
+        : ImageUnpreparedMetaRawSchema.safeParse(obj);
     if (!parsed.success) {
       throw new NanoHostDesiredObjectsRefusal(
         'nanohost_object_protocol_fault',
@@ -987,7 +1118,10 @@ function parseClosedSettlementMetaObject(
         statusCode
       );
     }
-    const parsed = SandboxMetaRawSchema.safeParse(obj);
+    const parsed =
+      source === 'stored' && rawObj !== null
+        ? StoredSandboxMetaSchema.safeParse(obj)
+        : SandboxMetaRawSchema.safeParse(obj);
     if (!parsed.success) {
       throw new NanoHostDesiredObjectsRefusal(
         'nanohost_object_protocol_fault',
@@ -1057,7 +1191,10 @@ function parseClosedSettlementMetaObject(
   }
 
   if (kind === 'storage') {
-    const parsed = StorageMetaRawSchema.safeParse(obj);
+    const parsed =
+      source === 'stored' && rawObj !== null
+        ? StoredStorageMetaSchema.safeParse(obj)
+        : StorageMetaRawSchema.safeParse(obj);
     if (!parsed.success) {
       throw new NanoHostDesiredObjectsRefusal(
         'nanohost_object_protocol_fault',
@@ -1088,7 +1225,10 @@ function parseClosedSettlementMetaObject(
   }
 
   // transfer
-  const parsed = TransferMetaRawSchema.safeParse(obj);
+  const parsed =
+    source === 'stored' && rawObj !== null
+      ? StoredTransferMetaSchema.safeParse(obj)
+      : TransferMetaRawSchema.safeParse(obj);
   if (!parsed.success) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
@@ -1309,6 +1449,130 @@ export function parseCallerTransferStagePatch(
     return { kind: 'collect', stagedCollect: meta.stagedCollect };
   }
   return null;
+}
+
+/**
+ * Complete stored-row serializer for `host_desired_objects.settlement_meta_json` (FORMAT-02, 0 optional keys).
+ * Returns `null` only when an unprepared/sandbox/storage/transfer row has all empty initial fields.
+ */
+export function serializeStoredSettlementMetaForDb(
+  meta: StoredSettlementMeta
+): Record<string, unknown> | null {
+  const sentCommon = {
+    runSentRevision: meta.runSentRevision,
+    absentSentRevision: meta.absentSentRevision,
+    forgetSentRevision: meta.forgetSentRevision,
+    refusedEvidence: [...meta.refusedEvidence],
+  };
+  const hasAnySentOrRefused =
+    meta.runSentRevision !== null ||
+    meta.absentSentRevision !== null ||
+    meta.forgetSentRevision !== null ||
+    meta.refusedEvidence.length > 0;
+
+  if (meta.metaKind === 'image-prepared') {
+    return {
+      operation: meta.operation,
+      authoredArtifactId: meta.authoredArtifactId,
+      authoredArtifactVersion: meta.authoredArtifactVersion,
+      authoredContentDigest: meta.authoredContentDigest,
+      inputDigest: meta.inputDigest,
+      originalExecutionRef:
+        meta.originalExecutionRef !== null
+          ? {
+              executionId: meta.originalExecutionRef.executionId,
+              stepId: meta.originalExecutionRef.stepId,
+            }
+          : null,
+      requiresNativeImageHandoff: meta.requiresNativeImageHandoff,
+      ...sentCommon,
+    };
+  }
+  if (meta.metaKind === 'image-unprepared') {
+    return hasAnySentOrRefused ? sentCommon : null;
+  }
+  if (meta.metaKind === 'sandbox') {
+    if (
+      !hasAnySentOrRefused &&
+      meta.originalExecutionRef === null &&
+      meta.attemptId === null &&
+      meta.createRequestId === null &&
+      meta.stopMode === null &&
+      !meta.idleDeleteReceiptRequired &&
+      !meta.bridgeCloseObligationRegistered &&
+      !meta.deleteObligationRegistered &&
+      meta.retainedExactStopProof === null
+    ) {
+      return null;
+    }
+    return {
+      originalExecutionRef:
+        meta.originalExecutionRef !== null
+          ? {
+              executionId: meta.originalExecutionRef.executionId,
+              stepId: meta.originalExecutionRef.stepId,
+            }
+          : null,
+      attemptId: meta.attemptId,
+      createRequestId: meta.createRequestId,
+      stopMode: meta.stopMode,
+      idleDeleteReceiptRequired: meta.idleDeleteReceiptRequired,
+      bridgeCloseObligationRegistered: meta.bridgeCloseObligationRegistered,
+      deleteObligationRegistered: meta.deleteObligationRegistered,
+      retainedExactStopProof:
+        meta.retainedExactStopProof !== null
+          ? {
+              kind: meta.retainedExactStopProof.kind,
+              incarnationId: meta.retainedExactStopProof.incarnationId,
+              sandboxId: meta.retainedExactStopProof.sandboxId,
+              originPhysicalEpoch: meta.retainedExactStopProof.originPhysicalEpoch,
+              observingPhysicalEpoch: meta.retainedExactStopProof.observingPhysicalEpoch,
+              writerObservation: meta.retainedExactStopProof.writerObservation,
+              resourceSummary: meta.retainedExactStopProof.resourceSummary,
+            }
+          : null,
+      ...sentCommon,
+    };
+  }
+  if (meta.metaKind === 'storage') {
+    if (!hasAnySentOrRefused && !meta.retirementInspection && meta.writerHold === null) {
+      return null;
+    }
+    return {
+      retirementInspection: meta.retirementInspection,
+      writerHold: meta.writerHold,
+      ...sentCommon,
+    };
+  }
+  // transfer
+  if (!hasAnySentOrRefused && meta.stagedExport === null && meta.stagedCollect === null) {
+    return null;
+  }
+  return {
+    stagedExport:
+      meta.stagedExport !== null
+        ? {
+            stagingPath: meta.stagedExport.stagingPath,
+            byteLength: meta.stagedExport.byteLength,
+            sha256: meta.stagedExport.sha256,
+            relativePath: meta.stagedExport.relativePath,
+            slot: meta.stagedExport.slot,
+          }
+        : null,
+    stagedCollect:
+      meta.stagedCollect !== null
+        ? {
+            stagingPath: meta.stagedCollect.stagingPath,
+            byteLength: meta.stagedCollect.byteLength,
+            sha256: meta.stagedCollect.sha256,
+            head: meta.stagedCollect.head,
+            previousHead: meta.stagedCollect.previousHead,
+            acceptedBase: meta.stagedCollect.acceptedBase,
+            unstable: meta.stagedCollect.unstable,
+          }
+        : null,
+    ...sentCommon,
+  };
 }
 
 /** Canonical serializer for closed `StoredSettlementMeta` -> plain JSON object or `null` (zero mirrored fields). */
@@ -1593,30 +1857,33 @@ export function parseStoredOutboxRow(
         `Retained image-prepared outbox row ${row.handoffId} projection disagrees with row keys.`
       );
     }
-    if (d.operation === 'image.build' && d.originalExecutionRef) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Retained image.build outbox row ${row.handoffId} cannot carry originalExecutionRef.`
-      );
+    if (d.originalExecutionRef !== null) {
+      projection = {
+        handoffKind: 'image-prepared',
+        operation: d.operation,
+        authoredArtifactId: d.authoredArtifactId,
+        authoredArtifactVersion: 1,
+        authoredContentDigest: d.authoredContentDigest,
+        inputDigest: d.inputDigest,
+        requestId: d.requestId,
+        resultDigest: d.resultDigest,
+        originalExecutionRef: d.originalExecutionRef,
+        acquisitionDecisionDigest: d.acquisitionDecisionDigest,
+      };
+    } else {
+      projection = {
+        handoffKind: 'image-prepared',
+        operation: d.operation,
+        authoredArtifactId: d.authoredArtifactId,
+        authoredArtifactVersion: 1,
+        authoredContentDigest: d.authoredContentDigest,
+        inputDigest: d.inputDigest,
+        requestId: d.requestId,
+        resultDigest: d.resultDigest,
+        originalExecutionRef: null,
+        acquisitionDecisionDigest: null,
+      };
     }
-    projection = {
-      handoffKind: 'image-prepared',
-      operation: d.operation,
-      authoredArtifactId: d.authoredArtifactId,
-      authoredArtifactVersion: 1,
-      authoredContentDigest: d.authoredContentDigest,
-      inputDigest: d.inputDigest,
-      requestId: d.requestId,
-      resultDigest: d.resultDigest,
-      originalExecutionRef:
-        d.originalExecutionRef !== undefined && d.originalExecutionRef !== null
-          ? d.originalExecutionRef
-          : null,
-      acquisitionDecisionDigest:
-        d.acquisitionDecisionDigest !== undefined && d.acquisitionDecisionDigest !== null
-          ? d.acquisitionDecisionDigest
-          : null,
-    };
   } else if (row.handoffKind === 'sandbox-runtime') {
     const parsed = OutboxSandboxRuntimeProjectionSchema.safeParse(rawProj);
     if (!parsed.success) {
@@ -1643,14 +1910,8 @@ export function parseStoredOutboxRow(
       handoffKind: 'storage-binding',
       originalKey: parsed.data.originalKey,
       resultDigest: parsed.data.resultDigest,
-      writerHold:
-        parsed.data.writerHold !== undefined && parsed.data.writerHold !== null
-          ? parsed.data.writerHold
-          : null,
-      observed:
-        parsed.data.observed !== undefined && parsed.data.observed !== null
-          ? parsed.data.observed
-          : null,
+      writerHold: parsed.data.writerHold,
+      observed: parsed.data.observed,
     };
   }
 

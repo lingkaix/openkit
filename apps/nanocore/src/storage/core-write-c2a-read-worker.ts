@@ -12,6 +12,7 @@ import {
   getAttentionForRecipientInDb,
   pageAttentionForRecipientInDb,
 } from '../notifications/attention.js';
+import { readPolicyStatementUseCount } from '../policy/permission-decisions.js';
 import {
   type CleanupProjectionInput,
   projectRuntimeCleanupView,
@@ -38,13 +39,16 @@ import {
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
+import { readHarnessLoginBinding } from '../runtime/harness-login-authority.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
+import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import { hasNoWorkerPlacement, readResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import {
   hasNanoHostAttemptPreEffectProof,
   hasNanoHostUnusedFailedStartAnchorProof,
 } from '../runtime/nanohost-attempt-recovery.js';
 import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
+import { readCreateOccurrence } from '../runtime/nanohost-create-journal.js';
 import { readJournalCreateSubject } from '../runtime/nanohost-create-settlement.js';
 import {
   deriveNanoHostSandboxDeleteRequestId,
@@ -55,21 +59,28 @@ import {
   hasStoppedParticipantRun,
   inspectNanoHostHarnessContinuity,
   readConsumedNanoHostHarnessResult,
+  readIdleSandboxHarnesses,
   readNanoHostPreBindCensus,
   readNanoHostThreadHandleLaunch,
 } from '../runtime/nanohost-harness-records.js';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import { readPriorEpochQualification } from '../runtime/nanohost-prior-epoch.js';
+import {
+  getNanoHostRuntimeTarget,
+  requireStoredNanoHostPhysicalEpoch,
+} from '../runtime/nanohost-runtime-target-records.js';
 import type { RuntimeCredentialWithdrawal } from '../runtime/types.js';
 import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
   readNanoHostCreatorForSession,
+  readNanoHostOriginalPlacementForSandbox,
   type WorkerBackendSessionRecord,
   workerBackendImageIdentity,
 } from '../runtime/worker-backend-session-records.js';
 import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-final-receipt.js';
 import { readWorkerControlDuplicateReceipt } from '../runtime/worker-control-final-status.js';
 import type { WorkerControlLineage } from '../runtime/worker-control-gateway.js';
+import { planWorkerControlRestore } from '../runtime/worker-control-rebuild.js';
 import { listWorkerControlAcceptedEvents } from '../runtime/worker-control-records.js';
 import { listWorkerControlRejectedEvidenceForWorkspace } from '../runtime/worker-control-rejected-evidence.js';
 import { matchesAcceptedWorkerControlSequence } from '../runtime/worker-control-sequences.js';
@@ -77,6 +88,7 @@ import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-sett
 import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  isWorkspaceWorkerStorageProvedAbsent,
   listWorkerStorageBindings,
   selectWorkerStorageBinding,
   WorkerStorageBindingError,
@@ -85,6 +97,7 @@ import {
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
+import { getCommandRequestRecordFromDb } from './command-request-records.js';
 import { readCommunicationDisclosure } from './communication-disclosure-native.js';
 import { readChannelInboundProof } from './communication-inbound-native.js';
 import {
@@ -122,8 +135,9 @@ import {
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from './db.js';
-import { coreDbPath, serverStoragePath, workspaceDbPath } from './fs-layout.js';
+import { coreDbPath, serverStoragePath, userDbPath, workspaceDbPath } from './fs-layout.js';
 import { readActiveParticipantLaunchesWithJoinCommit } from './lifecycle-commit-p03.js';
+import { hasPendingUserMigrations } from './migrate.js';
 import {
   createNanoHostCoreReads,
   executeBoundedSnapshotRead,
@@ -149,6 +163,8 @@ import {
   inspectNanoHostWorkerBinding,
   nanoHostWorkerBindingLiveness,
   readOriginalNanoHostWorkerCoordinates,
+  resolveAdmittedNanoHostFinalBinding,
+  resolveAdmittedNanoHostWorkerBinding,
 } from './nanohost-worker-binding.js';
 import {
   hasLiveSandboxTurnReservation,
@@ -171,7 +187,13 @@ import {
   readTaskRetirementAddressesForJ2,
   readTaskRetirementAddressesForSandboxStop,
 } from './task-execution-census.js';
+import {
+  readThreadReadReceipt,
+  readThreadReadReceiptByteSize,
+} from './thread-read-membership-native.js';
+import { userProductQueries } from './user-memory-records.js';
 import { readWorkerFinalEvidenceOrNull } from './worker-control-final-status-codecs.js';
+import { AgentEnvironmentSnapshotReadError } from './workspace-file-records.js';
 
 /** Only this worker can associate an owner query with an executable reader. */
 function requireIdleEvidence<Value>(
@@ -181,7 +203,36 @@ function requireIdleEvidence<Value>(
   return result.value;
 }
 
+const userQueries = {
+  'user.statement-uses': (
+    db: import('./db.js').UserDb,
+    reference: Parameters<typeof readPolicyStatementUseCount>[1]
+  ) => readPolicyStatementUseCount(db, reference),
+  'user.command-receipt': getCommandRequestRecordFromDb,
+  ...userProductQueries,
+  'user.readiness': (db: import('./db.js').UserDb) => !hasPendingUserMigrations(db.sqlite),
+  'user.thread-membership': readThreadReadReceipt,
+  'user.thread-window': (
+    db: import('./db.js').UserDb,
+    workspaceId: string,
+    threadId: string,
+    maxBytes: number
+  ) => {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error('Invalid receipt budget.');
+    const bytes = readThreadReadReceiptByteSize(db, workspaceId, threadId);
+    return {
+      bytes,
+      items: bytes > maxBytes ? null : readThreadReadReceipt(db, workspaceId, threadId),
+    };
+  },
+} as const;
 const localOwnerQueries = {
+  'nanohost.control-omission': (
+    sqlite: Database.Database,
+    input: Parameters<typeof matchesAcceptedWorkerControlSequence>[1]
+  ) => matchesAcceptedWorkerControlSequence({ sqlite }, input),
+  'nanohost.workspace-storage-absent': (sqlite: Database.Database, workspaceId: string) =>
+    isWorkspaceWorkerStorageProvedAbsent({ sqlite }, workspaceId),
   'nanohost.rejected-evidence': (sqlite: Database.Database, workspaceId: string) =>
     listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, workspaceId),
   'nanohost.steer-evidence': (sqlite: Database.Database, workspaceId: string, threadId: string) =>
@@ -673,6 +724,182 @@ const ownerQueries: typeof localOwnerQueries & typeof serverWorkProductQueries =
 
 type NativeCorePair = { core: CoreDb; sqlite: Database.Database };
 const pairedQueries = {
+  'nanohost.core-capacity': (
+    { core, sqlite }: NativeCorePair,
+    backendId: string,
+    environmentPackage: Parameters<typeof nonClosedSandboxAttempts>[2],
+    runtimeTargetId: string
+  ) => {
+    const native = { sqlite };
+    const current = getNanoHostRuntimeTarget(native, runtimeTargetId);
+    if (
+      !current?.ready ||
+      !current.predecessorFenced ||
+      !current.physicalEpoch ||
+      current.slotCount === undefined
+    )
+      return null;
+    const { identityId, deploymentId, connectionGeneration, physicalEpoch, slotCount, freshEmpty } =
+      current;
+    const target = {
+      targetId: runtimeTargetId,
+      identityId,
+      deploymentId,
+      connectionGeneration,
+      physicalEpoch,
+      slotCount,
+    };
+    const sandboxes = drizzle(sqlite).all<{
+      readonly cleanupState: string;
+      readonly drainState: string;
+      readonly healthState: string;
+      readonly lifecycleState: string;
+      readonly originPhysicalEpoch: string;
+      readonly sandboxBindingRef: string;
+      readonly sandboxCompatibilityKey: string;
+      readonly sandboxRuntimeId: string;
+      readonly maxActiveTurns: number;
+    }>(sql`
+        SELECT sandbox_runtime_id AS sandboxRuntimeId,
+              sandbox_binding_ref AS sandboxBindingRef,
+              sandbox_compatibility_key AS sandboxCompatibilityKey,
+              origin_physical_epoch AS originPhysicalEpoch,
+              lifecycle_state AS lifecycleState, health_state AS healthState,
+              drain_state AS drainState, cleanup_state AS cleanupState,
+              max_active_turns AS maxActiveTurns
+        FROM sandbox_runtime_records
+        WHERE runtime_target_id = ${runtimeTargetId} AND lifecycle_state <> 'stopped'
+        ORDER BY sandbox_runtime_id
+      `);
+    const unplaced =
+      sandboxes.length === 0
+        ? nonClosedSandboxAttempts(
+            core,
+            backendId,
+            environmentPackage,
+            runtimeTargetId,
+            physicalEpoch,
+            undefined,
+            native
+          )
+        : [];
+    const priorResident = sandboxes.some((s) => s.originPhysicalEpoch !== physicalEpoch)
+      ? readResidentWorker(sqlite, environmentPackage.scope)
+      : null;
+    return {
+      target,
+      freshEmpty,
+      unplaced,
+      priorResident,
+      sandboxes: sandboxes.map((sandbox) => {
+        const sandboxOriginPhysicalEpoch = requireStoredNanoHostPhysicalEpoch(
+          sandbox.originPhysicalEpoch
+        );
+        const { sandboxBindingRef } = sandbox;
+        const harnesses = readIdleSandboxHarnesses(native, sandbox.sandboxRuntimeId);
+        const launchIds = drizzle(sqlite)
+          .values<string[]>(sql`SELECT p.launch_id FROM participant_launches p
+          JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
+          WHERE s.sandbox_binding_ref=${sandboxBindingRef} AND p.state IN ('claimed','closing')`)
+          .flat();
+        const activeBindings = drizzle(sqlite).all(sql`
+        SELECT b.occupied_attempt_id AS attemptId, b.harness_handle_id AS bindingId
+        FROM harness_residency b JOIN harness_instance_records h
+          ON h.harness_instance_id = b.harness_instance_id
+        WHERE h.sandbox_runtime_id = ${sandbox.sandboxRuntimeId} AND b.occupied_turn_id IS NOT NULL
+      `) as Array<{ attemptId: string; bindingId: string }>;
+        const bindings = drizzle(sqlite).all(sql`SELECT b.launch_id AS launchId,
+                b.harness_handle_id AS harnessHandleId,
+                b.harness_instance_id AS harnessInstanceId,
+                h.harness_binding_ref AS harnessBindingRef,
+                h.harness_compatibility_key AS harnessCompatibilityKey,
+                b.participant_state AS participantState,
+                b.occupied_turn_id AS currentTurnId,
+                b.occupied_attempt_id AS currentAttemptId,
+                b.cleanup_state AS cleanupState,
+                b.native_handle_state AS nativeHandleState,
+                b.native_handle_digest AS nativeHandleDigest
+         FROM harness_residency b
+         JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+         WHERE h.sandbox_runtime_id = ${sandbox.sandboxRuntimeId}
+         ORDER BY b.harness_handle_id`) as Array<{
+          readonly launchId: string;
+          readonly harnessHandleId: string;
+          readonly cleanupState: string;
+          readonly currentAttemptId: string | null;
+          readonly currentTurnId: string | null;
+          readonly harnessBindingRef: string;
+          readonly harnessCompatibilityKey: string;
+          readonly harnessInstanceId: string;
+          readonly participantState: 'claimed' | 'closing' | null;
+          readonly nativeHandleState: string;
+          readonly nativeHandleDigest: string | null;
+        }>;
+        const retainedHandles = drizzle(sqlite)
+          .values<string[]>(
+            sql`SELECT harness_instance_id FROM harness_handles WHERE workspace_id = ${environmentPackage.scope.workspaceId} AND thread_id = ${environmentPackage.scope.threadId}`
+          )
+          .flat();
+        const domainAttempts = nonClosedSandboxAttempts(
+          core,
+          backendId,
+          environmentPackage,
+          runtimeTargetId,
+          sandboxOriginPhysicalEpoch,
+          sandbox.sandboxRuntimeId,
+          native
+        );
+        const openAttempt = !!drizzle(core.sqlite).get(
+          sql`SELECT 1 FROM scheduler_execution_attempts WHERE binding_ref = ${sandbox.sandboxBindingRef} AND phase <> 'closed' LIMIT 1`
+        );
+        const retirementOwner = (() => {
+          if (sandboxOriginPhysicalEpoch === 'pre-witness') return null;
+          const placement = readNanoHostOriginalPlacementForSandbox(native, {
+            sandboxBindingRef: sandbox.sandboxBindingRef,
+            runtimeTargetId,
+            originPhysicalEpoch: sandboxOriginPhysicalEpoch,
+            incarnationId: sandbox.sandboxRuntimeId,
+          });
+          if (
+            !placement ||
+            placement.deploymentId !== target.deploymentId ||
+            placement.hostId !== target.identityId ||
+            readWorkspaceLifecycle(core.sqlite, placement.workspaceId)?.generation !==
+              placement.dbGeneration
+          )
+            return null;
+          return getWorkerBackendSession(native, placement.originalCreatorAttemptId);
+        })();
+
+        return {
+          ...sandbox,
+          harnesses,
+          launchIds,
+          activeBindings,
+          bindings,
+          retainedHandles,
+          domainAttempts,
+          openAttempt,
+          retirementOwner,
+        };
+      }),
+    };
+  },
+  'nanohost.core-login-binding': (
+    { core, sqlite }: NativeCorePair,
+    input: Parameters<typeof readHarnessLoginBinding>[2],
+    now: string
+  ) => readHarnessLoginBinding(core, sqlite, input, now),
+  'nanohost.core-control-token': (
+    { core, sqlite }: NativeCorePair,
+    input: Parameters<typeof resolveAdmittedNanoHostWorkerBinding>[2]
+  ) => resolveAdmittedNanoHostWorkerBinding(core, sqlite, input),
+  'nanohost.core-final-token': (
+    { core, sqlite }: NativeCorePair,
+    input: Parameters<typeof resolveAdmittedNanoHostFinalBinding>[2]
+  ) => resolveAdmittedNanoHostFinalBinding(core, sqlite, input),
+  'nanohost.core-control-restore': ({ core, sqlite }: NativeCorePair) =>
+    planWorkerControlRestore(core, { sqlite }),
   'nanohost.core-residents': ({ core, sqlite }: NativeCorePair, workspaceId: string) => {
     const generation = readWorkspaceLifecycle(core.sqlite, workspaceId)?.generation;
     if (!generation) throw new Error('Worker generation is unavailable.');
@@ -999,6 +1226,38 @@ const pairedQueries = {
 } as const;
 type WorkspaceEvidence = NativeCorePair & { workspaceDb: WorkspaceDb };
 const workspaceQueries = {
+  'nanohost.core-workspace-epoch': readPriorEpochQualification,
+  'nanohost.core-workspace-slot': (
+    { core, sqlite, workspaceDb: workspace }: WorkspaceEvidence,
+    workspaceId: string,
+    original: ReturnType<typeof requireSchedulerExecutionAttempt>
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, original.attemptId);
+    if (attempt.workspaceId !== workspaceId || !isDeepStrictEqual(attempt, original)) return true;
+    const cleanup = readNanoHostCleanupOnly(sqlite, attempt);
+    if (!cleanup || cleanup.session.state !== 'materializing') return true;
+    const { session } = cleanup;
+    const target = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
+    const pkg = findNamedAgentEnvironmentPackageSnapshot(
+      workspace,
+      attempt.workspaceId,
+      session.launchId,
+      session.packageSnapshotId
+    )?.snapshot;
+    return (
+      !target ||
+      !pkg ||
+      readCreateOccurrence(workspace, attempt) !== null ||
+      readNanoHostInitialImageDecision(
+        workspace,
+        pkg,
+        attempt,
+        session,
+        target,
+        attempt.updatedAt
+      ) !== 'unknown-hold'
+    );
+  },
   'nanohost.core-workspace-cleanup-create': (
     { core, sqlite, workspaceDb }: WorkspaceEvidence,
     workspaceId: string,
@@ -1144,7 +1403,10 @@ const workspaceQueries = {
       : hasNanoHostUnusedFailedStartAnchorProof(coreDb, workspaceDb, pkg, attempt.attemptId, owner);
   },
 } as const;
-type OwnerQueries = typeof ownerQueries & typeof pairedQueries & typeof workspaceQueries;
+type OwnerQueries = typeof ownerQueries &
+  typeof pairedQueries &
+  typeof workspaceQueries &
+  typeof userQueries;
 export type OwnerReadQueries = {
   readonly [Name in keyof OwnerQueries]: {
     readonly params: Parameters<OwnerQueries[Name]> extends [unknown, ...infer Args]
@@ -1263,6 +1525,42 @@ function executeSnapshot(
   readerGeneration: ReaderGeneration,
   [corePeer, workspacePeer]: readonly (VerifiedReadOpening | undefined)[]
 ) {
+  if (Object.hasOwn(userQueries, request.queryName)) {
+    const name = request.queryName as keyof typeof userQueries;
+    const scope = request.userScope;
+    if (
+      !scope ||
+      !Array.isArray(request.params) ||
+      opening.path !== userDbPath(scope.dataRoot, scope.userId) ||
+      opening.databaseKey !== `user:${opening.path}`
+    )
+      return { state: 'failed-verification' as const, reason: 'Invalid User snapshot binding.' };
+    const args = request.params;
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => {
+        const db = {
+          scope: 'user' as const,
+          dataRoot: scope.dataRoot,
+          userId: scope.userId,
+          sqlite,
+        };
+        if (name !== 'user.readiness' && hasPendingUserMigrations(sqlite))
+          return {
+            state: 'failed-verification' as const,
+            reason: 'User storage requires migration.',
+          };
+        return {
+          state: 'value' as const,
+          openingGeneration: opening.openingGeneration,
+          readerGeneration,
+          value: Reflect.apply(userQueries[name], undefined, [db, ...args]),
+        };
+      }
+    );
+  }
   const withWorkspace = Object.hasOwn(workspaceQueries, request.queryName);
   if (withWorkspace || Object.hasOwn(pairedQueries, request.queryName)) {
     const root = opening.dataRoot;
@@ -1353,6 +1651,42 @@ function executeSnapshot(
         readerGeneration,
         value: containmentDelete(bindWorkspaceSqlite(sqlite, root, workspaceId), params),
       })
+    );
+  }
+  if (request.queryName === 'workspace.control-package') {
+    const params = request.params as CoreWriteReadQueryMap['workspace.control-package']['params'];
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => {
+        if (
+          !opening.dataRoot ||
+          opening.path !== workspaceDbPath(opening.dataRoot, params.workspaceId)
+        )
+          return {
+            state: 'failed-verification' as const,
+            reason: 'Invalid Worker restore Workspace.',
+          };
+        const db = bindWorkspaceSqlite(sqlite, opening.dataRoot, params.workspaceId);
+        let value: CoreWriteReadQueryMap['workspace.control-package']['result'];
+        try {
+          value = requireAgentEnvironmentPackageSnapshot(
+            db,
+            params.workspaceId,
+            params.snapshotId
+          ).snapshot;
+        } catch (error) {
+          if (!(error instanceof AgentEnvironmentSnapshotReadError)) throw error;
+          value = null;
+        }
+        return {
+          state: 'value' as const,
+          openingGeneration: opening.openingGeneration,
+          readerGeneration,
+          value,
+        };
+      }
     );
   }
   if (request.queryName === 'workspace.release-steps') {

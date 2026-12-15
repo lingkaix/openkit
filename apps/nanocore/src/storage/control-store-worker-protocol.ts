@@ -1631,6 +1631,10 @@ export type ControlWorkerCommand =
           readonly operation: 'resolved-agent-setup';
           readonly input: ControlResolvedAgentSetupInput;
         }
+      | {
+          readonly operation: 'user-notebook-stage';
+          readonly input: import('./user-notebook-stage.js').UserNotebookStage;
+        }
       | { readonly operation: 'scoped-notebook-sql'; readonly input: ControlScopedNotebookSqlInput }
       | { readonly operation: 'workspace-apply-plan'; readonly input: ControlWorkspaceApplyPlan }
       | { readonly operation: 'automation-scanner'; readonly input: ControlAutomationScanner }
@@ -2100,6 +2104,7 @@ export type ControlWorkerReply = {
       readonly operation: 'resolved-agent-setup';
       readonly result: ControlResolvedAgentSetupResult;
     }
+  | { readonly status: 'ok'; readonly operation: 'user-notebook-stage'; readonly result: null }
   | { readonly status: 'ok'; readonly operation: 'scoped-notebook-sql'; readonly result: null }
   | { readonly status: 'ok'; readonly operation: 'workspace-stage-review'; readonly result: null }
   | {
@@ -2398,6 +2403,7 @@ const controlWorkerOperations = {
   'runtime-target': true,
   'schema-application': true,
   'scoped-notebook-sql': true,
+  'user-notebook-stage': true,
   'security-trigger': true,
   'server-admin-token-default': true,
   'server-work-kernel': true,
@@ -2611,6 +2617,7 @@ const boundedInputOperations = new Set<ControlWorkerCommand['operation']>([
   'resolved-agent-setup',
   'runtime-target',
   'scoped-notebook-sql',
+  'user-notebook-stage',
   'security-trigger',
   'server-admin-token-default',
   'server-work-kernel',

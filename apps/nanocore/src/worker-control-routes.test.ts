@@ -243,7 +243,7 @@ async function createWorkerControlRouteFixture(
   const environmentPackage = AgentEnvironmentPackageSchema.parse(
     await resolveAgentEnvironmentPackage({
       coreDb,
-      captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
+      captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
       agentSetup: createTestAgentSetup(),
       launchId: testEntityId('launch', 'as_control_route_1'),
       triggerActor: { kind: 'user', id: LOCAL_USER_ID },

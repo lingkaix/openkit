@@ -16,6 +16,7 @@ import {
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { CoreDb, UserDb } from '../storage/db.js';
 import { serverKnowledgeRoot, userMemoryRoot } from '../storage/fs-layout.js';
+import type { MemoryUser } from '../storage/user-memory-records.js';
 import { admitMemoryContext, type MemoryContext } from './memory-lifecycle.js';
 import { readMemorySuppressions } from './memory-maintenance.js';
 import { KnowledgeNotebook, NotebookError, type NotebookRevision } from './notebook.js';
@@ -239,30 +240,32 @@ export async function prepareScopedNotebookReader(
   };
 }
 
-/** Isolated synchronous setup; live fresh-scope initialization uses the same selection through initializeScopedNotebookNative. */
-export function initializeScopedNotebook(
-  input: Omit<ScopedNotebookContext, 'target'> & {
-    readonly initialization: { readonly requestId: string; readonly instructionReference: string };
-  } & (
-      | { readonly target: { readonly kind: 'user' }; readonly userDb: UserDb }
-      | { readonly target: { readonly kind: 'server' } }
-    )
-): string {
+type ScopedInitialization<User> = Omit<ScopedNotebookContext, 'target'> & {
+  readonly initialization: { readonly requestId: string; readonly instructionReference: string };
+} & (
+    | { readonly target: { readonly kind: 'user' }; readonly userDb: User }
+    | { readonly target: { readonly kind: 'server' } }
+  );
+
+/** Only isolated setup can take a live User database. */
+export function initializeScopedNotebook(input: ScopedInitialization<UserDb>): string {
   return initializeNotebook(prepareScopedNotebookInitialization(input));
 }
 
 /** Uses the same fresh scope selection while awaiting the existing native Audit stages. */
 export async function initializeScopedNotebookNative(
-  input: Parameters<typeof initializeScopedNotebook>[0],
+  input: ScopedInitialization<MemoryUser>,
   store: Parameters<typeof initializeNotebookNative>[1]
 ): Promise<string> {
   return initializeNotebookNative(prepareScopedNotebookInitialization(input), store);
 }
 
 /** One owner selects freshness, default base, schema and current admission for raw setup and live publication. */
-function prepareScopedNotebookInitialization(
-  input: Parameters<typeof initializeScopedNotebook>[0]
-): Parameters<typeof initializeNotebook>[0] {
+function prepareScopedNotebookInitialization<User extends MemoryUser | UserDb>(
+  input: ScopedInitialization<User>
+): Omit<Parameters<typeof initializeNotebookNative>[0], 'owner'> & {
+  owner: { kind: 'user'; userDb: User } | { kind: 'server'; coreDb: CoreDb };
+} {
   const owner = resolveScopedNotebookOwner({ ...input, operation: 'knowledge.write' });
   if (lstatSync(owner.notebookRoot, { throwIfNoEntry: false }))
     throw new NotebookError('recovery_required');

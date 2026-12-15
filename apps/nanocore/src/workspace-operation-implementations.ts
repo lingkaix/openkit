@@ -32,8 +32,7 @@ import {
   runIdempotentCommand,
 } from './runtime/idempotent-command.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import type { CoreDb, UserDb } from './storage/db.js';
-import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
+import type { CoreDb } from './storage/db.js';
 import { archiveWorkspace, unarchiveWorkspace } from './storage/workspace-lifecycle.js';
 import { runWorkspaceInitialization } from './storage/workspace-owner-records.js';
 import {
@@ -116,24 +115,10 @@ async function createWorkspace(
   recheckAdmission?: () => Promise<void>
 ) {
   const { store, coreDb, inflightCommands } = dependencies;
-  let receiptDb: UserDb | undefined;
   try {
-    const dataRoot = store.getDataRoot();
-    const opening =
-      dataRoot === null
-        ? undefined
-        : openInitializedUserReadDb(getControlStoreWorkerClient(), dataRoot, actor.userId, {
-            existingOnly: true,
-          });
-    // Missing first-use scopes retain the original effect order without yielding.
-    // Existing receipts stay inside their acknowledged native owner's reader lifetime.
-    if (opening) {
-      receiptDb = await opening;
-      await recheckAdmission?.();
-    }
     const workspace = await runIdempotentCommand({
       store,
-      ...(receiptDb ? { receiptDb } : {}),
+      recheckAdmission,
       inflightCommands,
       command: 'workspace.create',
       requestId: input.requestId,
@@ -206,8 +191,6 @@ async function createWorkspace(
     }
   } catch (error) {
     workspaceCommandFailure(error, 'workspace_create_failed');
-  } finally {
-    receiptDb?.sqlite.close();
   }
 }
 

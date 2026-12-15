@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import type { Actor } from '../auth/identity.js';
-import type { CoreDb, UserDb } from '../storage/db.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
+import type { CoreDb } from '../storage/db.js';
+import type { MemoryUser, userProductQueries } from '../storage/user-memory-records.js';
 import type { KnowledgePort } from './index.js';
 import {
   appendMemorySuppression,
@@ -24,10 +27,32 @@ import {
 } from './scoped-notebook-owner.js';
 import { publishScopedNotebook } from './scoped-notebook-publication.js';
 
+/** Reads only an admitted physical User owner's named evidence, never a live connection. */
+export async function readMemorySnapshot<Name extends keyof typeof userProductQueries>(
+  dataRoot: string,
+  userId: string,
+  name: Name,
+  params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+): Promise<CoreWriteReadQueryMap[Name]['result']> {
+  const result = await getControlStoreWorkerClient().readUserSnapshot(
+    dataRoot,
+    userId,
+    name,
+    params
+  );
+  if (result.state !== 'ready') throw new NotebookError('recovery_required');
+  return result.value;
+}
+
+/** The current operation gets an immutable Source evidence projection from the User owner. */
+export async function readMemoryUser(dataRoot: string, userId: string): Promise<MemoryUser> {
+  return readMemorySnapshot(dataRoot, userId, 'user.memory-source-evidence', []);
+}
+
 /** Internal direct-human self context. No caller-selected User, Worker context or output audience is admitted. */
 export interface MemoryContext {
   readonly coreDb: CoreDb;
-  readonly userDb: UserDb;
+  readonly userDb: MemoryUser;
   readonly actor: Actor | undefined;
 }
 

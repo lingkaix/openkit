@@ -259,7 +259,6 @@ import {
 import { rebuildWorkerControlGatewaySessions } from './runtime/worker-control-rebuild.js';
 import { prepareWorkerControlObservation } from './runtime/worker-control-records.js';
 import { registerWorkerControlRoutes } from './runtime/worker-control-routes.js';
-import { matchesAcceptedWorkerControlSequence } from './runtime/worker-control-sequences.js';
 import { createWorkerEnvironmentRuntimeEffects } from './runtime/worker-environment-runtime-effects.js';
 import {
   WorkerImageSettlementConflict,
@@ -317,11 +316,8 @@ import {
   createTargetPublicationBarrier,
   registerOwnerPublicationBarrier,
 } from './storage/nanohost-transport-owner.js';
-import {
-  resolveAdmittedNanoHostFinalBinding,
-  resolveAdmittedNanoHostWorkerBinding,
-} from './storage/nanohost-worker-binding.js';
-import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
+import { projectWorkerBinding } from './storage/nanohost-worker-binding.js';
+import { initializeUserStorage } from './storage/server-owner-bindings.js';
 import {
   type ServerWorkCommandBinding,
   serverWorkUnavailable,
@@ -699,19 +695,20 @@ export function createDefaultWorkerControlGateway(
     }
   };
   const gateway = new WorkerControlGateway({
+    hydrate: async (target) =>
+      (await rebuildWorkerControlGatewaySessions(coreDb, target, owner.readSnapshot)).state ===
+      'ready',
     ...(onFinalStatusCommitted ? { onFinalStatusCommitted } : {}),
     ...(onObservationStop ? { onObservationStop } : {}),
-    readObservationOmission(input) {
-      const retained = owner.read((sqlite) =>
-        matchesAcceptedWorkerControlSequence({ sqlite }, input)
-      );
+    async readObservationOmission(input) {
+      const retained = await owner.readSnapshot('nanohost.control-omission', [input]);
       if (retained.state !== 'ready') return requireWorkerControlStorage();
       return retained.value === true;
     },
-    resolveFinalStatusTokenBinding(input) {
-      const binding = owner.read((sqlite) =>
-        resolveAdmittedNanoHostFinalBinding(coreDb, sqlite, input)
-      );
+    async resolveFinalStatusTokenBinding(input) {
+      const binding = await owner.readSnapshot('nanohost.core-final-token', [
+        projectWorkerBinding(input),
+      ]);
       if (binding.state !== 'ready') return requireWorkerControlStorage();
       return binding.value;
     },
@@ -797,16 +794,15 @@ export function createDefaultWorkerControlGateway(
       }
       return publishObservation(() => owner.workerControlFinalStatus(input));
     },
-    resolveTokenBinding(input) {
-      const binding = owner.read((sqlite) =>
-        resolveAdmittedNanoHostWorkerBinding(coreDb, sqlite, input)
-      );
+    async resolveTokenBinding(input) {
+      const binding = await owner.readSnapshot('nanohost.core-control-token', [
+        projectWorkerBinding(input),
+      ]);
       if (binding.state !== 'ready') return requireWorkerControlStorage();
       return binding.value;
     },
   });
-  const hydration = rebuildWorkerControlGatewaySessions(coreDb, gateway, owner.read);
-  return hydration.state === 'ready' ? gateway : new HeldWorkerControlGateway();
+  return gateway;
 }
 
 // Route-token registration is local. Publishing a Worker observation still needs its deciding writer.
@@ -1900,13 +1896,11 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     return options.coreDb;
   }
 
-  /** Opens the actual caller's User evidence home; native commands own writes. */
-  function repositoryUserDb(userId: string) {
-    return openInitializedUserReadDb(
-      getControlStoreWorkerClient(),
-      repositoryCoreDb().dataRoot,
-      userId
-    );
+  /** Provision the authenticated User once; each read resolves its own verified opening. */
+  async function repositoryUserDb(userId: string) {
+    const dataRoot = repositoryCoreDb().dataRoot;
+    await initializeUserStorage(getControlStoreWorkerClient(), dataRoot, userId);
+    return { scope: 'user' as const, dataRoot, userId };
   }
 
   /**
@@ -2276,7 +2270,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
         }
       : undefined;
   const userMemoryDependencies = (
-    userDb: import('./storage/db.js').UserDb
+    userDb: import('./storage/user-memory-records.js').MemoryUser
   ): UserMemoryMaintenanceDependencies => {
     if (!options.coreDb) throw new Error('Memory storage is unavailable.');
     return {
@@ -3196,7 +3190,8 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   const checkCommandIntent: NonNullable<PendingAdmissionDependencies['checkCommandIntent']> = (
     sqlite,
     record,
-    actor
+    actor,
+    memoryUser
   ) => {
     if (isResourcePolicyRequest(record))
       checkResourcePolicyCommandIntent(
@@ -3217,7 +3212,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
         actor
       );
     else if (record.governedIntent?.operation === 'memory.forget')
-      checkMemoryForgetIntent(sqlite, record, actor, options.coreDb!, sharedStore);
+      checkMemoryForgetIntent(sqlite, record, actor, options.coreDb!, sharedStore, memoryUser);
     else checkGoalCommandIntent(sqlite, record);
   };
 

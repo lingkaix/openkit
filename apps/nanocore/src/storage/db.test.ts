@@ -53,7 +53,6 @@ import {
   applyScopedMigrations,
   listAppliedNativeMigrationIds,
 } from './migrate.js';
-import { openServerOwnerReadDb } from './server-owner-bindings.js';
 import { verifyAndMigrateExistingScopedDatabases } from './workspace-storage-migration.js';
 
 /**
@@ -1308,30 +1307,36 @@ describe('split Server owner admission through the native worker', () => {
         { mode: 'run', sql: "INSERT INTO owner_rows VALUES (1, 'legacy')", parameters: [] },
       ])
     ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
-    const first = await openServerOwnerReadDb(client, dataRoot, work.owner);
-    const racing = openServerOwnerReadDb(client, dataRoot, work.owner);
+    const admitted = await client.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [
+      dataRoot,
+    ]);
+    const racing = client.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [
+      dataRoot,
+    ]);
     const closed = client.closeServerOwner(dataRoot, work.owner);
     try {
-      await expect(racing).rejects.toMatchObject({ reason: 'recovery-required' });
-      await expect(openServerOwnerReadDb(client, dataRoot, work.owner)).rejects.toMatchObject({
+      await expect(racing).resolves.toMatchObject({
+        state: 'unavailable',
+        reason: 'recovery-required',
+      });
+      await expect(
+        client.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [dataRoot])
+      ).resolves.toMatchObject({
+        state: 'unavailable',
         reason: 'recovery-required',
       });
       await expect
         .poll(() => client.openServerOwner(dataRoot, work), { timeout: 3_000 })
         .toEqual({ state: 'unavailable', owner: work.owner, reason: 'recovery-required' });
-      expect(first.open).toBe(true);
-      expect(first.readonly).toBe(true);
-      expect(first.pragma('query_only', { simple: true })).toBe(1);
-      expect(first.prepare('SELECT * FROM owner_rows').all()).toEqual([]);
-      expect(first.prepare('SELECT created_at FROM __drizzle_migrations').all()).toEqual([
-        { created_at: 1000 },
-      ]);
+      expect(admitted).toMatchObject({ state: 'ready', value: { threads: [] } });
     } finally {
-      first.close();
       await closed;
     }
     const bytes = readFileSync(path);
-    await expect(openServerOwnerReadDb(client, dataRoot, work.owner)).rejects.toMatchObject({
+    await expect(
+      client.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [dataRoot])
+    ).resolves.toMatchObject({
+      state: 'unavailable',
       reason: 'recovery-required',
     });
     await client.closeServerOwner(dataRoot, work.owner);
@@ -1448,19 +1453,11 @@ describe('split Server owner admission through the native worker', () => {
       owner: communication.owner,
       reason: 'unsupported',
     });
-    await expect(
-      openServerOwnerReadDb(client, dataRoot, communication.owner)
-    ).rejects.toMatchObject({
-      reason: 'recovery-required',
-    });
     expect(readFileSync(path)).toEqual(bytes);
     expect(readdirSync(dirname(path))).toEqual(['state.sqlite']);
-    const sibling = await openServerOwnerReadDb(client, dataRoot, work.owner);
-    try {
-      expect(sibling.prepare('SELECT * FROM owner_rows').all()).toEqual([]);
-    } finally {
-      sibling.close();
-    }
+    await expect(
+      client.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [dataRoot])
+    ).resolves.toMatchObject({ state: 'ready', value: { threads: [] } });
   });
 
   it('holds a supported existing prefix with pending DDL until a verified copy path is available', async () => {
