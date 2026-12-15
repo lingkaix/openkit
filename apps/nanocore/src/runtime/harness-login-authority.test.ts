@@ -303,7 +303,7 @@ async function fixture(
   if (!planner || !('planSession' in planner) || typeof planner.planSession !== 'function')
     throw new Error('Auth fixture lacks its NanoHost session planner.');
   await recordWorkerBackendSessionMaterializing(coreDb, {
-    identity: planner.planSession(environmentPackage),
+    identity: await planner.planSession(environmentPackage),
     backendVersion: null,
     backendLineage: workerBackendLineageFromRuntimeImage(environmentPackage.runtime.image),
     lineage: environmentPackage.scope,
