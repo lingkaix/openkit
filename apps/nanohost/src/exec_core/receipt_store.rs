@@ -2490,7 +2490,11 @@ impl SharedReceiptStore {
 
             impl Drop for WriterExitGuard {
                 fn drop(&mut self) {
+                    #[cfg(test)]
+                    super::test_points::hit_writer_before_stopped_publish_blocking();
                     snapshot_view::publish_writer_stopped(&self.root);
+                    #[cfg(test)]
+                    super::test_points::hit_writer_after_stopped_publish_blocking();
                 }
             }
 

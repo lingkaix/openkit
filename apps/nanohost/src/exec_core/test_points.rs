@@ -227,6 +227,10 @@ fn current_slot(slot: &'static Mutex<Option<Arc<PauseInner>>>) -> Option<Arc<Pau
     slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+fn take_slot(slot: &'static Mutex<Option<Arc<PauseInner>>>) -> Option<Arc<PauseInner>> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 // --- Static pause slots (one per boundary point) ---
 
 static WORKER_METADATA_DISPATCH_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
@@ -240,6 +244,10 @@ static STANDING_MONITOR_CUSTODY_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> =
 static WRITER_BEFORE_ADMISSION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static WRITER_BEFORE_INDEX_PUBLISH_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static WRITER_INDEX_BEFORE_DRIVER_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static WRITER_BEFORE_STOPPED_PUBLISH_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> =
+    OnceLock::new();
+static WRITER_AFTER_STOPPED_PUBLISH_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> =
+    OnceLock::new();
 static EPOCH_CLOSE_NOTIFICATION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static INGRESS_BEFORE_CONNECT_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 
@@ -507,6 +515,31 @@ pub(crate) fn arm_writer_index_before_driver_copy() -> (PauseGuard, PauseControl
 
 pub(crate) fn hit_writer_index_before_driver_copy_blocking() {
     if let Some(p) = current_slot(slot(&WRITER_INDEX_BEFORE_DRIVER_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+/// One-shot pause immediately BEFORE `snapshot_view::publish_writer_stopped` in `WriterExitGuard::drop`.
+pub(crate) fn arm_writer_before_stopped_publish() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&WRITER_BEFORE_STOPPED_PUBLISH_SLOT))
+}
+
+#[allow(dead_code)]
+pub(super) fn hit_writer_before_stopped_publish_blocking() {
+    if let Some(p) = take_slot(slot(&WRITER_BEFORE_STOPPED_PUBLISH_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+/// One-shot pause immediately AFTER `snapshot_view::publish_writer_stopped` in `WriterExitGuard::drop`
+/// (and before releasing the store lock).
+pub(crate) fn arm_writer_after_stopped_publish() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&WRITER_AFTER_STOPPED_PUBLISH_SLOT))
+}
+
+#[allow(dead_code)]
+pub(super) fn hit_writer_after_stopped_publish_blocking() {
+    if let Some(p) = take_slot(slot(&WRITER_AFTER_STOPPED_PUBLISH_SLOT)) {
         p.arrive_and_wait_blocking();
     }
 }
