@@ -27,11 +27,23 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import type { NanoHostCoreReads } from './core-write-ports.js';
 import { openCoreDb, openCoreReadDb, openServerOwnerReadConnection } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
 import { applyMigrations } from './migrate.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
+
+interface ServingProjection {
+  readonly target: ReturnType<NanoHostCoreReads['readTarget']>;
+  readonly absentAttempt: ReturnType<NanoHostCoreReads['readBackendSession']>;
+  readonly absentPackage: ReturnType<NanoHostCoreReads['readBackendSession']>;
+  readonly resident: ReturnType<NanoHostCoreReads['readResident']>;
+  readonly absentResident: ReturnType<NanoHostCoreReads['readResident']>;
+  readonly firstPage: ReturnType<NanoHostCoreReads['listDrainingResidents']>;
+  readonly nextPage: ReturnType<NanoHostCoreReads['listDrainingResidents']>;
+}
+
 import {
   inspectNanoHostRuntimeTargetTransition,
   prepareNanoHostRuntimeTargetTransition,
@@ -181,6 +193,18 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
           assert.equal(applyImage(workerData.build), null);
           assert.equal(applyImage(workerData.build), null);
           assert.throws(() => applyImage(workerData.acquisition), /transition precondition failed/);
+          const { parentPort } = require('node:worker_threads');
+          const { createNanoHostCoreReads } = await import(workerData.reads);
+          const observations = createNanoHostCoreReads(sqlite);
+          parentPort.postMessage({
+            target: observations.readTarget(workerData.targetId),
+            absentAttempt: observations.readBackendSession({ attemptId: 'absent-attempt' }),
+            absentPackage: observations.readBackendSession({ packageSnapshotId: 'absent-package' }),
+            resident: observations.readResident(workerData.residentBinding),
+            absentResident: observations.readResident('absent-binding'),
+            firstPage: observations.listDrainingResidents(null, 1),
+            nextPage: observations.listDrainingResidents(workerData.residentBinding, 1),
+          });
         } finally {
           sqlite.close();
         }
@@ -197,6 +221,9 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
           build,
           handler: new URL('../../dist/storage/harness-lifecycle-native.js', import.meta.url).href,
           imageHandler: new URL('../../dist/storage/worker-image-native.js', import.meta.url).href,
+          reads: new URL('../../dist/storage/nanohost-core-reads.js', import.meta.url).href,
+          residentBinding: 'sandbox-binding',
+          targetId,
           inputs,
           path,
           restore,
@@ -204,6 +231,9 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
         },
       }
     );
+    const projected = new Promise<ServingProjection>((resolve) => {
+      worker.once('message', resolve);
+    });
     try {
       await new Promise<void>((resolve, reject) => {
         worker.once('error', reject);
@@ -214,6 +244,7 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
     } finally {
       await worker.terminate();
     }
+    const observations = await projected;
 
     const reader = new Database(path, { fileMustExist: true, readonly: true });
     try {
@@ -226,15 +257,12 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
       expect(readWorkerImageSettlement({ sqlite: reader }, acquisitionRequestId)).toBeNull();
 
       const ready = <Value>(value: Value) => ({ state: 'ready', value }) as const;
-      const observations = createNanoHostCoreReads({ read: (query) => ready(query(reader)) });
-      expect(observations.readTarget(targetId)).toEqual(
+      expect(observations.target).toEqual(
         ready(expect.objectContaining({ targetId, physicalEpoch, ready: true }))
       );
-      expect(observations.readBackendSession({ attemptId: 'absent-attempt' })).toEqual(ready(null));
-      expect(observations.readBackendSession({ packageSnapshotId: 'absent-package' })).toEqual(
-        ready(null)
-      );
-      expect(observations.readResident('sandbox-binding')).toEqual(
+      expect(observations.absentAttempt).toEqual(ready(null));
+      expect(observations.absentPackage).toEqual(ready(null));
+      expect(observations.resident).toEqual(
         ready({
           binding: 'sandbox-binding',
           refusalDrained: false,
@@ -243,23 +271,22 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
           drain: 'draining',
         })
       );
-      expect(observations.readResident('absent-binding')).toEqual(ready(null));
-      expect(observations.listDrainingResidents(null, 1)).toEqual(
+      expect(observations.absentResident).toEqual(ready(null));
+      expect(observations.firstPage).toEqual(
         ready({
           bindings: ['sandbox-binding'],
           next: 'sandbox-binding',
         })
       );
-      expect(observations.listDrainingResidents('sandbox-binding', 1)).toEqual(
+      expect(observations.nextPage).toEqual(
         ready({
           bindings: ['sandbox-binding-later'],
           next: null,
         })
       );
-      const unavailable = { state: 'unavailable', owner: 'nanohost', reason: 'missing' } as const;
-      const held = createNanoHostCoreReads({ read: () => unavailable });
-      expect(held.readTarget(targetId)).toBe(unavailable);
-      expect(held.listDrainingResidents(null, 1)).toBe(unavailable);
+      expect(() => createNanoHostCoreReads(reader)).toThrow(
+        'Native journal reads require a storage worker.'
+      );
       expect(reader.pragma('foreign_key_check')).toEqual([]);
     } finally {
       reader.close();

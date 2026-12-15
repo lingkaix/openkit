@@ -142,7 +142,6 @@ import {
 } from './fs-layout.js';
 import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { applyMigrations, applyScopedMigrations, hasPendingUserMigrations } from './migrate.js';
-import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import {
   type NanoHostRuntimeTargetEpochKernel,
   vaultEpochFenceOccurrence,
@@ -2497,16 +2496,16 @@ describe('admitted NanoHost owner worker', () => {
     const store = new FsStore({ dataRoot: f.root });
     const preflight = () =>
       observeAppUpdatePreflight({ coreDb: core, store, inflightCommands: new WeakMap() });
-    expect(preflight()).toMatchObject({ state: 'busy', counts: { closingAttempts: 1 } });
+    expect(await preflight()).toMatchObject({ state: 'busy', counts: { closingAttempts: 1 } });
     await f.writer.closeServerOwner(f.root, 'nanohost');
-    expect(preflight()).toMatchObject({ state: 'busy', counts: { closingAttempts: 1 } });
+    expect(await preflight()).toMatchObject({ state: 'busy', counts: { closingAttempts: 1 } });
     const reopened = await prepareNanoHostOwner(core, f.serving);
     if (reopened.state !== 'ready') throw new Error('Expected the original NanoHost owner.');
     expect(readCurrent(selected.value.owner)).toEqual(nanoHostHeld);
     const pending = readCurrent(reopened.value.owner);
     if (pending.state !== 'ready') throw new Error('Expected the original recovery observation.');
     expect(pending.value.lease.grant).toEqual(grant);
-    expect(preflight()).toMatchObject({ state: 'busy', counts: { closingAttempts: 1 } });
+    expect(await preflight()).toMatchObject({ state: 'busy', counts: { closingAttempts: 1 } });
     // The old arm-reconnect and needs-evidence commands were removed. Supply the retained row that preflight reads.
     const native = new Database(f.path, { fileMustExist: true });
     try {
@@ -3433,7 +3432,7 @@ describe('admitted NanoHost owner worker', () => {
     await expect(f.owner.beginEpochRetirement(nanoHostPlacement)).resolves.toEqual(nanoHostHeld);
 
     const closing = f.writer.closeServerOwner(f.root, 'nanohost');
-    expect(f.owner.read((reader) => reader.open)).toEqual(nanoHostHeld);
+    expect(await f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toEqual(nanoHostHeld);
     await expect(f.owner.transitionRuntimeTarget(kernel, successor)).resolves.toEqual(nanoHostHeld);
     await closing;
     const reopened = await f.writer.bindNanoHostOwner(
@@ -3444,15 +3443,12 @@ describe('admitted NanoHost owner worker', () => {
     );
     if (reopened.state !== 'ready')
       throw new Error('Expected the retained NanoHost owner to reopen.');
-    expect(f.owner.read((reader) => reader.open)).toEqual(nanoHostHeld);
+    expect(await f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toEqual(nanoHostHeld);
     await expect(f.owner.transitionRuntimeTarget(kernel, successor)).resolves.toEqual(nanoHostHeld);
-    const currentReads = createNanoHostCoreReads(reopened.value);
-    const retiredReads = createNanoHostCoreReads(f.owner);
-    expect(currentReads.readTarget(nanoHostTarget.targetId)).toMatchObject({
+    expect(await reopened.value.readRuntimeTarget(nanoHostTarget.targetId)).toMatchObject({
       state: 'ready',
       value: { connectionGeneration: 2, ready: false },
     });
-    expect(retiredReads.readTarget(nanoHostTarget.targetId)).toEqual(nanoHostHeld);
     await expect(
       reopened.value.transitionRuntimeTarget(nanoHostUnknownKernel, successor)
     ).resolves.toEqual(successorResult);
