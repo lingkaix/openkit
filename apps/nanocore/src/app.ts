@@ -1813,12 +1813,6 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
           ...(vaultUnlockState ? { vaultBackend: () => vaultUnlockState.backend() } : {}),
           nanoHostSessionDispatch,
           nanoHostRecovery: {
-            readWithWorkspaceMembership: (workspaceId, read) =>
-              withWorkerWorkspaceMembership(
-                options.coreDb,
-                { mode: 'workspace', workspaceId },
-                read
-              ),
             owner:
               nanoHostStorage.state === 'ready'
                 ? { state: 'ready', value: nanoHostStorage.value.owner }

@@ -7,7 +7,7 @@ import {
   WORKER_CREDENTIAL_FILE_REQUIREMENT,
   WorkerCredentialReceiptSchema,
 } from '@openkit/config-schema';
-import { readRetainedV1, ThreadSchema } from '@openkit/protocol';
+import { readRetainedV1, responsibleUserIdForActor, ThreadSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -20,7 +20,9 @@ import {
   currentSchedulerAdmissionWorkspaceAuthority,
   currentWorkerLineageWorkspaceAuthority,
   DeploymentAdminRequiredError,
+  readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
+import { canDiscloseThreadToAudience, isThreadVisible } from '../auth/thread-visibility.js';
 import {
   registerWorkspaceMembershipReader,
   workspaceMemberReadColumns,
@@ -90,6 +92,7 @@ import {
 } from '../runtime/harness-login-selection.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
+import { nanoHostStartupDeadline } from '../runtime/nanohost-attempt-clocks.js';
 import { hasNoWorkerPlacement, readResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import {
   hasNanoHostAttemptPreEffectProof,
@@ -157,6 +160,7 @@ import { listWorkerControlRejectedEvidenceForWorkspace } from '../runtime/worker
 import { matchesAcceptedWorkerControlSequence } from '../runtime/worker-control-sequences.js';
 import { assertCurrentWorkerCredentialAuthority } from '../runtime/worker-credential-authority.js';
 import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-settlements-records.js';
+import type { WorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
 import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
@@ -319,6 +323,7 @@ import {
   nativeProductScope,
   readNativeProduct,
   readNativeThreadItem,
+  WorkspaceSystemRecordSchema,
 } from './workspace-file-records.js';
 import { readAdmittedTaskForTurn } from './workspace-task-native.js';
 
@@ -3116,6 +3121,100 @@ type WorkspaceEvidence = NativeCorePair & { workspaceDb: WorkspaceDb };
 // verified read. No second opener, retained connection or membership cache.
 let membershipPeer: WorkspaceDb | undefined;
 const membershipQueries = {
+  'nanohost.core-workspace-storage-audience': (
+    { core, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    lineage: Parameters<typeof currentScheduledTurnWorkspaceAuthority>[1] & {
+      readonly launchId: string;
+      readonly packageSnapshotId: string;
+      readonly agentId: string;
+    },
+    policy: unknown,
+    contributors: readonly Pick<
+      WorkerStorageContributor,
+      'contributorRef' | 'threadId' | 'workspaceId'
+    >[]
+  ) => {
+    const requester = responsibleUserIdForActor(lineage.triggerActor);
+    const authorized: string[] = [];
+    if (
+      !requester ||
+      workspaceId !== lineage.workspaceId ||
+      !contributors.length ||
+      !currentScheduledTurnWorkspaceAuthority(core, lineage, 'runtime.launch', true)
+    )
+      return authorized;
+    const attempts = listSchedulerExecutionAttemptsForTurn(core, lineage).filter(
+      (a) => a.phase !== 'closed'
+    );
+    const attempt = attempts.length === 1 ? attempts[0] : null;
+    if (
+      !attempt ||
+      attempt.phase !== 'open' ||
+      attempt.disposition === 'unknown' ||
+      (attempt.launchId !== null && attempt.launchId !== lineage.launchId) ||
+      (attempt.inputRef !== null && attempt.inputRef !== lineage.packageSnapshotId) ||
+      attempt.deadline !== null ||
+      (attempt.launchId !== null && nanoHostStartupDeadline(attempt) <= new Date().toISOString())
+    )
+      return authorized;
+    const owner = { kind: 'workspace' as const, workspaceId };
+    const workspace = WorkspaceSystemRecordSchema.parse(
+      readProduct(workspaceDb.sqlite, owner, 'workspace', workspaceId)?.record
+    );
+    const readThread = (threadId: string) => {
+      const result = ThreadSchema.safeParse(
+        readProduct(workspaceDb.sqlite, owner, 'thread', threadId)?.record
+      );
+      return result.success &&
+        result.data.id === threadId &&
+        result.data.owner.kind === 'workspace' &&
+        result.data.owner.workspaceId === workspaceId
+        ? result.data
+        : null;
+    };
+    let currentPolicy: ReturnType<typeof readCurrentWorkspacePolicy> | undefined;
+    const audienceOwner = {
+      getDataRoot: () => core.dataRoot,
+      personalWorkspaceCore: core,
+      getWorkspace: () => workspace,
+      getThread: (id: string, threadId: string) => {
+        const thread = id === workspaceId && readThread(threadId);
+        if (!thread) throw new Error('Worker storage Thread is unavailable.');
+        return thread;
+      },
+      getWorkspaceResourceAccess: (id: string) => {
+        if (id !== workspaceId || !policy)
+          throw new Error('Current Workspace Policy is unavailable.');
+        currentPolicy ??= readCurrentWorkspacePolicy({
+          coreDb: core,
+          workspaceId,
+          policy,
+        });
+        return currentPolicy;
+      },
+    };
+    const destination = readThread(lineage.threadId);
+    // Selection and attachment both stop at the first denial in the stored contributor order.
+    for (const contributor of contributors) {
+      if (contributor.workspaceId !== workspaceId) break;
+      const thread =
+        contributor.threadId === lineage.threadId ? destination : readThread(contributor.threadId);
+      if (
+        !thread ||
+        !isThreadVisible(audienceOwner, thread, requester, false, 'thread.read', {
+          kind: 'agent',
+          userId: requester,
+          agentId: lineage.agentId,
+          processId: lineage.launchId,
+        }) ||
+        !canDiscloseThreadToAudience(audienceOwner, thread, destination)
+      )
+        break;
+      authorized.push(contributor.contributorRef);
+    }
+    return authorized;
+  },
   'nanohost.core-workspace-prebind': (
     { core, sqlite }: WorkspaceEvidence,
     workspaceId: string,

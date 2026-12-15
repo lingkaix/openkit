@@ -1520,7 +1520,10 @@ function revisionConflict(): WorkerStorageBindingError {
 /** Derives the exact proposed contributor for the post-open authority check and native CAS. */
 export function prepareWorkerStorageContributor(
   binding: Pick<WorkerStorageBinding, 'storageRef' | 'workspaceId' | 'contributors'>,
-  input: Omit<WorkerStorageSelectionInput, 'storageRef' | 'expectedRevision'> & {
+  input: Omit<
+    WorkerStorageSelectionInput,
+    'storageRef' | 'expectedRevision' | 'authorizeContributor'
+  > & {
     readonly reuseWorkSlotRef?: string;
   },
   now: string,

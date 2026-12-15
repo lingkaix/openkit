@@ -612,12 +612,6 @@ const bootResult = await runBootPhases({
           readRuntimeConfig: () => runtimeConfigManager.current(),
           nanoHostSessionDispatch,
           nanoHostRecovery: {
-            readWithWorkspaceMembership: (workspaceId, read) =>
-              withWorkerWorkspaceMembership(
-                recoveryCoreDb,
-                { mode: 'workspace', workspaceId, listMembers: true },
-                read
-              ),
             owner:
               nanoHostStorage.state === 'ready'
                 ? { state: 'ready', value: nanoHostStorage.value.owner }
