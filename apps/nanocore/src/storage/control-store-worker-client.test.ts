@@ -94,7 +94,7 @@ import { readRetainedBodyBytes } from '../test-support/retained-body-observation
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
-import { initializeTestCore } from '../test-support/store.js';
+import { initializeTestCore, openTestUserReadDb } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { lightAppDbPath, openExistingAppDb } from './app-db.js';
 import {
@@ -127,7 +127,6 @@ import {
   openCoreReadDb,
   openServerOwnerReadConnection,
   openUserDb,
-  openUserReadDb,
   openWorkspaceDb,
   serverStoragePath,
 } from './db.js';
@@ -156,7 +155,7 @@ import {
 import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
-import { openInitializedUserReadDb } from './server-owner-bindings.js';
+import { initializeUserStorage } from './server-owner-bindings.js';
 import { readServerCallUsageIds } from './server-work-call.js';
 import {
   inspectServerWorkContainmentEvidence,
@@ -3711,7 +3710,7 @@ describe('control writer parent admission', () => {
   it('hides a recovered deletion fence while preserving exact continuation and capture reads', async () => {
     const f = await poolFixture(1);
     const workspaceId = f.scope(0).productOwner.workspaceId;
-    const capture = f.client.tryFreezeWorkspace(f.root, workspaceId, () => []);
+    const capture = await f.client.tryFreezeWorkspace(f.root, workspaceId, () => []);
     expect(capture.status).toBe('frozen');
     expect(f.client.isWorkspaceLifecycleClosed(f.root, workspaceId)).toBe(false);
     if (capture.status !== 'frozen') throw new Error('Expected the idle Workspace to freeze.');
@@ -3727,14 +3726,16 @@ describe('control writer parent admission', () => {
     expect(f.client.isWorkspaceLifecycleClosed(f.root, workspaceId)).toBe(true);
     expect(f.client.enterWorkspaceMutation(f.root, workspaceId)).toBeNull();
     expect(
-      f.client.tryResumeWorkspaceRecovery(
-        f.root,
-        workspaceId,
-        { ...deletionOrigin, deletionRequestId: randomUUID() },
-        () => []
+      (
+        await f.client.tryResumeWorkspaceRecovery(
+          f.root,
+          workspaceId,
+          { ...deletionOrigin, deletionRequestId: randomUUID() },
+          () => []
+        )
       ).status
     ).toBe('busy');
-    const resumed = f.client.tryResumeWorkspaceRecovery(
+    const resumed = await f.client.tryResumeWorkspaceRecovery(
       f.root,
       workspaceId,
       deletionOrigin,
@@ -3802,22 +3803,27 @@ describe('control writer parent admission', () => {
       expect(observed).toHaveBeenCalledOnce();
       expect(reads).toBe(0);
       let status: string | undefined;
+      let observedFreeze: Promise<void> | undefined;
       const stop = observeCoreWriteEntry((event) => {
         if (event.kind !== 'post' || event.operation !== 'app-kernel') return;
-        const cut = f.client.tryFreezeWorkspace(f.root, workspaceId, () => []);
-        status = cut.status;
-        if (cut.status === 'frozen') cut.release();
+        observedFreeze = f.client
+          .tryFreezeWorkspace(f.root, workspaceId, () => [])
+          .then((cut) => {
+            status = cut.status;
+            if (cut.status === 'frozen') cut.release();
+          });
       });
       const record = await create().finally(stop);
+      await observedFreeze;
       expect(record.data).toEqual({ note: 'Original native preparation.' });
       expect(status).toBe('busy');
-      const after = f.client.tryFreezeWorkspace(f.root, workspaceId, () => []);
+      const after = await f.client.tryFreezeWorkspace(f.root, workspaceId, () => []);
       if (after.status === 'frozen') after.release();
       expect(after.status).toBe('frozen');
       const [database, prepared] = observed.mock.calls[0]!;
       const capacity = f.client.reserveAppRollback(database, 64);
       const released = vi.spyOn(capacity, 'release');
-      const cut = f.client.tryFreezeWorkspace(f.root, workspaceId, () => []);
+      const cut = await f.client.tryFreezeWorkspace(f.root, workspaceId, () => []);
       expect(cut.status).toBe('frozen');
       try {
         await expect(appKernel(database, prepared, capacity)).rejects.toMatchObject({
@@ -3839,7 +3845,7 @@ describe('control writer parent admission', () => {
     const f = await poolFixture(1, 'before');
     const scope = f.scope(0);
     let child: Promise<unknown> | undefined;
-    let cut: ReturnType<typeof f.client.tryFreezeWorkspace> | undefined;
+    let cut: Awaited<ReturnType<typeof f.client.tryFreezeWorkspace>> | undefined;
     try {
       // Isolate lease bookkeeping with an existing transport journal write, not Worker permission.
       const parent = f.client.runWorkerCloseout(
@@ -3854,7 +3860,7 @@ describe('control writer parent admission', () => {
       expect(parent).not.toBeNull();
       await parent;
       expect(nativeRequests(scope.path)).toEqual([]);
-      cut = f.client.tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => []);
+      cut = await f.client.tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => []);
       expect(cut.status).toBe('busy');
     } finally {
       if (cut?.status === 'frozen') cut.release();
@@ -3862,7 +3868,11 @@ describe('control writer parent admission', () => {
       await child;
     }
     expect(nativeRequests(scope.path)).toEqual(['unawaited-native-child']);
-    const afterAck = f.client.tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => []);
+    const afterAck = await f.client.tryFreezeWorkspace(
+      f.root,
+      scope.productOwner.workspaceId,
+      () => []
+    );
     expect(afterAck.status).toBe('frozen');
     if (afterAck.status === 'frozen') afterAck.release();
   });
@@ -3872,11 +3882,11 @@ describe('control writer parent admission', () => {
     const scope = f.scope(0);
     Atomics.store(f.gate!, 0, 0);
     const write = f.client.write(scope.database, nativeRequest('standalone-native-write'));
-    let cut: ReturnType<typeof f.client.tryFreezeWorkspace> | undefined;
+    let cut: Awaited<ReturnType<typeof f.client.tryFreezeWorkspace>> | undefined;
     try {
       await waitForHold(f.gate!);
       expect(nativeRequests(scope.path)).toEqual([]);
-      cut = f.client.tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => []);
+      cut = await f.client.tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => []);
       expect(cut.status).toBe('busy');
     } finally {
       if (cut?.status === 'frozen') cut.release();
@@ -3884,7 +3894,11 @@ describe('control writer parent admission', () => {
       await write;
     }
     expect(nativeRequests(scope.path)).toEqual(['standalone-native-write']);
-    const afterAck = f.client.tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => []);
+    const afterAck = await f.client.tryFreezeWorkspace(
+      f.root,
+      scope.productOwner.workspaceId,
+      () => []
+    );
     expect(afterAck.status).toBe('frozen');
     if (afterAck.status === 'frozen') afterAck.release();
   });
@@ -3910,10 +3924,10 @@ describe('control writer parent admission', () => {
       return emit.call(this, event, ...args);
     });
     const closing = f.client.close(scope.database);
-    let cut: ReturnType<typeof f.client.tryFreezeWorkspace> | undefined;
+    let cut: Awaited<ReturnType<typeof f.client.tryFreezeWorkspace>> | undefined;
     try {
       await reached.promise;
-      cut = f.client.tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => []);
+      cut = await f.client.tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => []);
       expect(cut.status).toBe('busy');
     } finally {
       if (cut?.status === 'frozen') cut.release();
@@ -3921,7 +3935,11 @@ describe('control writer parent admission', () => {
       await closing;
       replies.mockRestore();
     }
-    const afterAck = f.client.tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => []);
+    const afterAck = await f.client.tryFreezeWorkspace(
+      f.root,
+      scope.productOwner.workspaceId,
+      () => []
+    );
     expect(afterAck.status).toBe('frozen');
     if (afterAck.status === 'frozen') afterAck.release();
   });
@@ -3932,11 +3950,15 @@ describe('control writer parent admission', () => {
     const reached = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
     let jsonCut: string | undefined;
+    let jsonFreeze: Promise<void> | undefined;
     const input = {
       toJSON() {
-        const cut = f.client.tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => []);
-        jsonCut = cut.status;
-        if (cut.status === 'frozen') cut.release();
+        jsonFreeze = f.client
+          .tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => [])
+          .then((cut) => {
+            jsonCut = cut.status;
+            if (cut.status === 'frozen') cut.release();
+          });
         return { id: 'native-preparation-owner' };
       },
     };
@@ -3944,6 +3966,7 @@ describe('control writer parent admission', () => {
     await expect(
       f.client.runTurnPublication(scope, [allocateEntityId('tu')], input, prepare)
     ).rejects.toMatchObject({ code: 'invalid-request', commit: 'not-committed' });
+    await jsonFreeze;
     expect(jsonCut).toBeUndefined();
     expect(prepare).not.toHaveBeenCalled();
     const publication = f.client.runTurnPublication(
@@ -3956,12 +3979,13 @@ describe('control writer parent admission', () => {
         return f.client.write(scope.database, nativeRequest('native-preparation-owner'));
       }
     );
-    let cut: ReturnType<typeof f.client.tryFreezeWorkspace> | undefined;
+    let cut: Awaited<ReturnType<typeof f.client.tryFreezeWorkspace>> | undefined;
     try {
       await reached.promise;
+      await jsonFreeze;
       expect(jsonCut).toBeUndefined();
       expect(nativeRequests(scope.path)).toEqual([]);
-      cut = f.client.tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => []);
+      cut = await f.client.tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => []);
       expect(cut.status).toBe('busy');
     } finally {
       if (cut?.status === 'frozen') cut.release();
@@ -3969,7 +3993,11 @@ describe('control writer parent admission', () => {
       await publication;
     }
     expect(nativeRequests(scope.path)).toEqual(['native-preparation-owner']);
-    const afterAck = f.client.tryFreezeWorkspace(f.root, scope.productOwner.workspaceId, () => []);
+    const afterAck = await f.client.tryFreezeWorkspace(
+      f.root,
+      scope.productOwner.workspaceId,
+      () => []
+    );
     expect(afterAck.status).toBe('frozen');
     if (afterAck.status === 'frozen') afterAck.release();
   });
@@ -4007,7 +4035,7 @@ describe('control writer parent admission', () => {
         original.productOwner.workspaceId,
         target.productOwner.workspaceId,
       ]) {
-        const cut = f.client.tryFreezeWorkspace(f.root, workspaceId, () => []);
+        const cut = await f.client.tryFreezeWorkspace(f.root, workspaceId, () => []);
         if (cut.status === 'frozen') cuts.push(cut.release);
         expect(cut.status).toBe('busy');
       }
@@ -4017,7 +4045,7 @@ describe('control writer parent admission', () => {
         original.productOwner.workspaceId,
         target.productOwner.workspaceId,
       ]) {
-        const cut = f.client.tryFreezeWorkspace(f.root, workspaceId, () => []);
+        const cut = await f.client.tryFreezeWorkspace(f.root, workspaceId, () => []);
         if (cut.status === 'frozen') cuts.push(cut.release);
         expect(cut.status).toBe('busy');
       }
@@ -4028,7 +4056,7 @@ describe('control writer parent admission', () => {
         original.productOwner.workspaceId,
         target.productOwner.workspaceId,
       ]) {
-        const cut = f.client.tryFreezeWorkspace(f.root, workspaceId, () => []);
+        const cut = await f.client.tryFreezeWorkspace(f.root, workspaceId, () => []);
         if (cut.status === 'frozen') cuts.push(cut.release);
         expect(cut.status).toBe('frozen');
       }
@@ -5481,7 +5509,10 @@ describe('typed global capture cut across native physical owners', () => {
         productOwner: coreScope.owner,
         contentMount: coreScope.contentMount,
       });
-      const userDb = await openInitializedUserReadDb(f.client, f.root, f.userId);
+      await initializeUserStorage(f.client, f.root, f.userId);
+      const user = { dataRoot: f.root, userId: f.userId };
+      const userReader = openTestUserReadDb(f.root, f.userId);
+      const readReceipt = () => readThreadReadReceipt(userReader, workspace.id, userTurn.threadId);
       const coreCommands = await Promise.all(
         turns.slice(0, 2).map(async (turn, index) => {
           const scope = { workspaceId: workspace.id, threadId: turn.threadId, turnId: turn.id };
@@ -5591,12 +5622,11 @@ describe('typed global capture cut across native physical owners', () => {
         void promise.catch(() => {}); // Observe early failures without replacing the original result.
         return promise;
       };
-      let userClosed = false;
       let backupRoot: string | undefined;
       try {
         const initialCore = track(admitCoreScheduler(f.coreDb, coreCommands[0]!));
         const initialUser = track(
-          advanceThreadReadReceipt(userDb, workspace.id, userTurn.threadId, [eligible[0]!.id])
+          advanceThreadReadReceipt(user, workspace.id, userTurn.threadId, [eligible[0]!.id])
         );
         const initialWorkspace = track(f.store.createItem(workspaceItems[0]!));
         void Promise.all([initialCore, initialUser, initialWorkspace]).catch(initialPosted.reject);
@@ -5621,8 +5651,7 @@ describe('typed global capture cut across native physical owners', () => {
           expect(() =>
             requireSchedulerAdmissionEntry(f.coreDb, coreCommands[0]!.entry.queueEntryId)
           ).toThrow();
-        if (heldScope === 'User')
-          expect(readThreadReadReceipt(userDb, workspace.id, userTurn.threadId)).toEqual([]);
+        if (heldScope === 'User') expect(readReceipt()).toEqual([]);
         if (heldScope === 'Workspace')
           expect(f.store.listThreadItems(workspace.id, itemTurn.threadId)).toEqual([]);
         const operations = createDataRootAdminOperationImplementations(
@@ -5658,9 +5687,7 @@ describe('typed global capture cut across native physical owners', () => {
         expect(
           requireSchedulerAdmissionEntry(f.coreDb, coreCommands[0]!.entry.queueEntryId)
         ).toEqual(queue.entry);
-        expect(readThreadReadReceipt(userDb, workspace.id, userTurn.threadId)).toEqual([
-          eligible[0]!.id,
-        ]);
+        expect(readReceipt()).toEqual([eligible[0]!.id]);
         expect(f.store.listThreadItems(workspace.id, itemTurn.threadId)).toEqual([
           workspaceItems[0],
         ]);
@@ -5701,7 +5728,7 @@ describe('typed global capture cut across native physical owners', () => {
           })
         );
         const laterUser = track(
-          advanceThreadReadReceipt(userDb, workspace.id, userTurn.threadId, [eligible[1]!.id]).then(
+          advanceThreadReadReceipt(user, workspace.id, userTurn.threadId, [eligible[1]!.id]).then(
             (value) => {
               laterAcknowledged++;
               return value;
@@ -5718,9 +5745,7 @@ describe('typed global capture cut across native physical owners', () => {
         await allLateEntered.promise; // Original request functions ran; a pending Promise alone is not the oracle.
         expect(laterAcknowledged).toBe(0);
         expect(frames).toEqual(firstFrames);
-        expect(readThreadReadReceipt(userDb, workspace.id, userTurn.threadId)).toEqual([
-          eligible[0]!.id,
-        ]);
+        expect(readReceipt()).toEqual([eligible[0]!.id]);
         expect(f.store.listThreadItems(workspace.id, itemTurn.threadId)).toEqual([
           workspaceItems[0],
         ]);
@@ -5747,7 +5772,7 @@ describe('typed global capture cut across native physical owners', () => {
         } finally {
           reader.close();
         }
-        const capturedUser = openUserReadDb(backupRoot, f.userId);
+        const capturedUser = openTestUserReadDb(backupRoot, f.userId);
         try {
           expect(hasPendingUserMigrations(capturedUser.sqlite)).toBe(false);
           expect(readThreadReadReceipt(capturedUser, workspace.id, userTurn.threadId)).toEqual([
@@ -5768,8 +5793,7 @@ describe('typed global capture cut across native physical owners', () => {
         expect(laterAcknowledged).toBe(3);
         expect(frames).toHaveLength(6);
         expect(new Set(frames.map((frame) => frame.id)).size).toBe(6);
-        userDb.sqlite.close();
-        userClosed = true;
+        userReader.sqlite.close();
         await shutdownControlStoreWorkerClient();
         closeWorkspaceProductReadHandles(f.root);
         const cold = new FsStore({ dataRoot: f.root });
@@ -5789,7 +5813,7 @@ describe('typed global capture cut across native physical owners', () => {
         } finally {
           liveCoreReader.close();
         }
-        const coldUser = openUserReadDb(f.root, f.userId);
+        const coldUser = openTestUserReadDb(f.root, f.userId);
         try {
           expect(readThreadReadReceipt(coldUser, workspace.id, userTurn.threadId)).toEqual(
             eligible.map((item) => item.id).sort()
@@ -5801,7 +5825,7 @@ describe('typed global capture cut across native physical owners', () => {
         release(gate);
         releaseCapture.resolve();
         await Promise.allSettled(tracked);
-        if (!userClosed) userDb.sqlite.close();
+        if (userReader.sqlite.open) userReader.sqlite.close();
         closeWorkspaceProductReadHandles(f.root);
         if (backupRoot) closeWorkspaceProductReadHandles(backupRoot);
       }
@@ -5854,7 +5878,7 @@ describe('typed global capture cut across native physical owners', () => {
     );
     const backup = operations['backup.create']();
     void backup.catch(() => {});
-    let firstUser: Promise<void | string[]> | undefined;
+    let firstUser: Promise<void> | undefined;
     let backupRoot: string | undefined;
     let acknowledged = false;
     try {
@@ -5864,13 +5888,14 @@ describe('typed global capture cut across native physical owners', () => {
           throw new Error('Backup bypassed its actual copy boundary.');
         }),
       ]);
-      firstUser = openInitializedUserReadDb(f.client, f.root, f.userId).then(async (reader) => {
+      firstUser = initializeUserStorage(f.client, f.root, f.userId).then(async () => {
         acknowledged = true;
-        try {
-          return await advanceThreadReadReceipt(reader, workspace.id, thread.id, [item.id]);
-        } finally {
-          reader.sqlite.close();
-        }
+        await advanceThreadReadReceipt(
+          { dataRoot: f.root, userId: f.userId },
+          workspace.id,
+          thread.id,
+          [item.id]
+        );
       });
       void firstUser.catch(() => {});
       await Promise.race([
@@ -5909,7 +5934,7 @@ describe('typed global capture cut across native physical owners', () => {
       ).toHaveLength(1);
       await shutdownControlStoreWorkerClient();
       closeWorkspaceProductReadHandles(f.root);
-      const coldUser = openUserReadDb(f.root, f.userId);
+      const coldUser = openTestUserReadDb(f.root, f.userId);
       try {
         expect(hasPendingUserMigrations(coldUser.sqlite)).toBe(false);
         expect(readThreadReadReceipt(coldUser, workspace.id, thread.id)).toEqual([item.id]);

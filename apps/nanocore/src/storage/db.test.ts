@@ -18,6 +18,7 @@ import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { prepareCommunicationOwner } from '../app.js';
 import { listServerAuditEvents, recordServerAuditEvent } from '../audit-events.js';
 import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import { startCapabilityCall } from '../capability/usage-ledger.js';
@@ -1213,42 +1214,22 @@ function requireOwnerFileIdentity(identity: string): void {
   if (!/^\d+:\d+$/.test(identity)) throw new ServerOwnerAdmissionError('recovery-required');
 }
 
-/**
- * Refuses when no acknowledged opening is visible.
- * openServerOwnerReadDb checked that map and rejected recovery-required. The map is no longer on the client.
- */
-async function readUnacknowledgedOwner(
-  client: ReturnType<typeof getControlStoreWorkerClient>,
-  dataRoot: string,
-  owner: 'server-work' | 'communication' | 'nanohost'
-): Promise<Database.Database> {
-  const database = `server-owner:${serverStoragePath(dataRoot, owner)}`;
-  const openings = (
-    client as {
-      openings?: Map<
-        string,
-        {
-          acknowledged?: boolean;
-          identity?: string;
-          retirement?: unknown;
-          command?: { dataRoot?: string; serverOwner?: { owner?: string } };
-        }
-      >;
-    }
-  ).openings;
-  const opening = openings?.get(database);
-  if (
-    !opening?.acknowledged ||
-    opening.retirement ||
-    opening.command?.dataRoot !== dataRoot ||
-    opening.command.serverOwner?.owner !== owner ||
-    !opening.identity
-  )
-    throw new ServerOwnerAdmissionError('recovery-required');
-  const identity = opening.identity;
-  return openServerOwnerReadConnection(dataRoot, owner, (current) => {
-    if (current !== identity) throw new ServerOwnerAdmissionError('recovery-required');
-  });
+/** Status is ready. The read case does not call the kernel methods. */
+function healthyCommunicationKernel(): NonNullable<
+  Parameters<typeof prepareCommunicationOwner>[0]['kernel']
+> {
+  const unused = async () => {
+    throw new Error('This Communication case only reads the bound snapshot.');
+  };
+  return {
+    status: () => ({ state: 'ready', owner: 'control-kernel' }),
+    reserveChannelInbound: unused,
+    inspectChannelInbound: unused,
+    bindChannelInboundOrigin: unused,
+    settleChannelInbound: unused,
+    inspectPairingAudit: unused,
+    relayPairingAudit: unused,
+  };
 }
 
 /**
@@ -1487,45 +1468,72 @@ describe('split Server owner admission through the native worker', () => {
       const shipped = new URL(`../../drizzle/services/communication/${file}`, import.meta.url);
       writeFileSync(join(journal, file), readFileSync(shipped));
     }
-    writeJournal('services/server-work', baseline);
-    const client = getControlStoreWorkerClient();
-    await expect(client.provisionServerOwner(dataRoot, communication)).resolves.toEqual({
-      state: 'ready',
-      owner: communication.owner,
-    });
-    await client.closeServerOwner(dataRoot, communication.owner);
-    await client.provisionServerOwner(dataRoot, work);
-    const path = serverStoragePath(dataRoot, communication.owner);
-    const tampered = new Database(path, { fileMustExist: true });
-    try {
-      const original = tampered.prepare('SELECT hash FROM __drizzle_migrations').all();
-      tampered.exec('DROP INDEX channel_bindings_active_user');
-      expect(tampered.prepare('SELECT hash FROM __drizzle_migrations').all()).toEqual(original);
-    } finally {
-      tampered.close();
-    }
-    const bytes = readFileSync(path);
-    await expect(client.openServerOwner(dataRoot, communication)).resolves.toEqual({
-      state: 'unavailable',
-      owner: communication.owner,
-      reason: 'unsupported',
-    });
-    await expect(
-      readUnacknowledgedOwner(client, dataRoot, communication.owner)
-    ).rejects.toMatchObject({
-      reason: 'recovery-required',
-    });
-    expect(readFileSync(path)).toEqual(bytes);
-    expect(readdirSync(dirname(path))).toEqual(['state.sqlite']);
-    const sibling = await openServerOwnerReadConnection(
-      dataRoot,
-      work.owner,
-      requireOwnerFileIdentity
+    const shippedWork = readFileSync(
+      new URL('../../drizzle/services/server-work/0000_baseline.sql', import.meta.url)
     );
+    writeJournal(
+      'services/server-work',
+      `${shippedWork}\n--> statement-breakpoint\nCREATE TABLE owner_rows (id INTEGER PRIMARY KEY, content TEXT NOT NULL);\n`
+    );
+    const client = getControlStoreWorkerClient();
+    const coreDb = openCoreDb(dataRoot);
     try {
-      expect(sibling.prepare('SELECT * FROM owner_rows').all()).toEqual([]);
+      const userId = 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b';
+      await expect(client.provisionServerOwner(dataRoot, communication)).resolves.toEqual({
+        state: 'ready',
+        owner: communication.owner,
+      });
+      const bound = await prepareCommunicationOwner({
+        coreDb,
+        mode: 'local',
+        kernel: healthyCommunicationKernel(),
+      });
+      expect(bound.state).toBe('ready');
+      if (bound.state !== 'ready') throw new Error('Communication binding is not ready.');
+      const readBinding = () => bound.value.owners.communication.storage.readBinding(userId);
+      await expect(readBinding()).resolves.toEqual({ state: 'ready', value: null });
+      await client.closeServerOwner(dataRoot, communication.owner);
+      await expect(client.provisionServerOwner(dataRoot, work)).resolves.toEqual({
+        state: 'ready',
+        owner: work.owner,
+      });
+      const path = serverStoragePath(dataRoot, communication.owner);
+      const tampered = new Database(path, { fileMustExist: true });
+      try {
+        const original = tampered.prepare('SELECT hash FROM __drizzle_migrations').all();
+        tampered.exec('DROP INDEX channel_bindings_active_user');
+        expect(tampered.prepare('SELECT hash FROM __drizzle_migrations').all()).toEqual(original);
+      } finally {
+        tampered.close();
+      }
+      const bytes = readFileSync(path);
+      await expect(client.openServerOwner(dataRoot, communication)).resolves.toEqual({
+        state: 'unavailable',
+        owner: communication.owner,
+        reason: 'unsupported',
+      });
+      await expect(readBinding()).resolves.toEqual({
+        state: 'unavailable',
+        owner: communication.owner,
+        reason: 'recovery-required',
+      });
+      expect(readFileSync(path)).toEqual(bytes);
+      expect(readdirSync(dirname(path))).toEqual(['state.sqlite']);
+      const sibling = await openServerOwnerReadConnection(
+        dataRoot,
+        work.owner,
+        requireOwnerFileIdentity
+      );
+      try {
+        expect(sibling.prepare('SELECT * FROM owner_rows').all()).toEqual([]);
+      } finally {
+        sibling.close();
+      }
+      await expect(
+        client.readServerWorkSnapshot(dataRoot, 'server-work.intent', ['missing-intent'])
+      ).resolves.toEqual({ state: 'ready', value: null });
     } finally {
-      sibling.close();
+      coreDb.sqlite.close();
     }
   });
 

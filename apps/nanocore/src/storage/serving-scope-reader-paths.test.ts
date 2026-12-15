@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 /** Serving readers preserve genuine native publication and exact cold readback. */
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, realpathSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -45,7 +45,6 @@ import {
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { registerWorkerMcpRoutes } from '../worker-mcp-routes.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
-import { bindServerWorkProductReadHandle } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openServerOwnerReadConnection, openWorkspaceReadDb, serverStoragePath } from './db.js';
 import { coreDbPath, workspaceDbPath } from './fs-layout.js';
@@ -74,7 +73,66 @@ vi.mock('better-sqlite3', async (load) => {
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
   const { nativeCommitWorker } = await import('../test-support/control-native-transport.js');
-  return { ...actual, Worker: nativeCommitWorker(actual.Worker) };
+  const CommitWorker = nativeCommitWorker(actual.Worker);
+  return {
+    ...actual,
+    Worker: class extends CommitWorker {
+      constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
+        const report = process.env.OPENKIT_SERVING_READER_FENCE;
+        if (typeof options?.workerData?.hostIndex === 'number' || !report) {
+          super(filename, options);
+          return;
+        }
+        const entry = options?.eval
+          ? String(filename)
+          : `import(${JSON.stringify(String(filename))});`;
+        const prelude = `
+          const fs = require('node:fs');
+          const Database = require('better-sqlite3');
+          const reportPath = process.env.OPENKIT_SERVING_READER_FENCE;
+          const wanted = new Set(JSON.parse(process.env.OPENKIT_SERVING_READER_PATHS || '[]'));
+          const originalClose = Database.prototype.close;
+          Database.prototype.close = function (...args) {
+            try {
+              if (reportPath && this.open) {
+                let name = this.name;
+                try { name = fs.realpathSync(name); } catch {}
+                if (wanted.has(name)) {
+                  const before = this.prepare('SELECT * FROM __drizzle_migrations ORDER BY id').all();
+                  const queryOnly = this.pragma('query_only', { simple: true });
+                  let code = 'UNCLASSIFIED';
+                  this.exec('SAVEPOINT serving_reader_challenge');
+                  try {
+                    this.prepare('DELETE FROM __drizzle_migrations WHERE id=(SELECT id FROM __drizzle_migrations ORDER BY id LIMIT 1)').run();
+                    code = 'WROTE';
+                  } catch (error) {
+                    code = error && typeof error === 'object' && 'code' in error ? error.code : 'UNCLASSIFIED';
+                  } finally {
+                    this.exec('ROLLBACK TO serving_reader_challenge');
+                    this.exec('RELEASE serving_reader_challenge');
+                  }
+                  const after = this.prepare('SELECT * FROM __drizzle_migrations ORDER BY id').all();
+                  fs.appendFileSync(reportPath, JSON.stringify({
+                    path: name,
+                    readonly: this.readonly === true,
+                    queryOnly,
+                    code,
+                    unchanged: JSON.stringify(after) === JSON.stringify(before),
+                    inTransaction: this.inTransaction === true,
+                    ledger: before.length,
+                  }) + '\\n');
+                }
+              }
+            } catch (error) {
+              try { fs.appendFileSync(reportPath, JSON.stringify({ error: String(error) }) + '\\n'); } catch {}
+            }
+            return originalClose.apply(this, args);
+          };
+        `;
+        super(prelude + entry, { ...options, eval: true });
+      }
+    },
+  };
 });
 
 /** Observes only new handles on exact already-published fixture owners, after setup. */
@@ -166,11 +224,53 @@ function observeServingOpens(paths: readonly string[]) {
     }
     return close.call(this);
   });
+  let workerReportFrozen = false;
+  const loadWorkerReport = () => {
+    const report = process.env.OPENKIT_SERVING_READER_FENCE;
+    const rows: Array<{
+      path: string;
+      readonly: boolean;
+      queryOnly: number;
+      code: string;
+      unchanged: boolean;
+      inTransaction: boolean;
+      ledger: number;
+    }> = [];
+    if (!report || !existsSync(report)) return rows;
+    for (const line of readFileSync(report, 'utf8').split('\n')) {
+      if (!line) continue;
+      const row = JSON.parse(line) as {
+        error?: string;
+        path: string;
+        readonly: boolean;
+        queryOnly: number;
+        code: string;
+        unchanged: boolean;
+        inTransaction: boolean;
+        ledger: number;
+      };
+      if (row.error) throw new Error(row.error);
+      rows.push(row);
+    }
+    return rows;
+  };
   return {
     stop() {
       observation.active = false;
+      const rows = loadWorkerReport();
+      const serverPath = paths.find((path) => path.includes('/server-work/'));
+      expect(serverPath).toBeTruthy();
+      expect(rows.some((row) => row.path === realpathSync(serverPath!))).toBe(true);
+      for (const row of rows) {
+        expect(row.inTransaction).toBe(false);
+        expect(row.ledger).toBeGreaterThan(0);
+        challenges.push(row);
+      }
+      workerReportFrozen = true;
+      delete process.env.OPENKIT_SERVING_READER_FENCE;
     },
     assert() {
+      expect(workerReportFrozen).toBe(true);
       // Core Storage65/79; Durable Execution589: actual separate reader must refuse writes.
       expect(observation.opened.size).toBeGreaterThan(0);
       expect([...observation.opened.values()].every((x) => x.readonlyAtOpen)).toBe(true);
@@ -199,6 +299,8 @@ async function fixture() {
   const thread = await store.createThread(workspace.id, 'First use');
   onTestFinished(async () => {
     observation.active = false;
+    delete process.env.OPENKIT_SERVING_READER_FENCE;
+    delete process.env.OPENKIT_SERVING_READER_PATHS;
     releaseCommit();
     vi.restoreAllMocks();
     await disposeTestStore(dataRoot, coreDb);
@@ -313,15 +415,20 @@ it('keeps cold remote MCP and built-in Tool serving opens read-only while retain
   fence.assert();
 });
 
-/** Evidence reads stay off the serving-open fence. The worker reader is the challenged connection. */
-async function openUnobservedServerEvidence(dataRoot: string) {
+/** Evidence reads stay off the fence for their whole life, including close. */
+async function withUnobservedServerEvidence<T>(
+  dataRoot: string,
+  read: (sqlite: Database.Database) => T
+): Promise<T> {
   const was = observation.active;
   observation.active = false;
+  const sqlite = await openServerOwnerReadConnection(dataRoot, 'server-work', (identity) => {
+    if (!/^\d+:\d+$/.test(identity)) throw new Error('Server owner file identity is absent.');
+  });
   try {
-    return await openServerOwnerReadConnection(dataRoot, 'server-work', (identity) => {
-      if (!/^\d+:\d+$/.test(identity)) throw new Error('Server owner file identity is absent.');
-    });
+    return read(sqlite);
   } finally {
+    sqlite.close();
     observation.active = was;
   }
 }
@@ -359,16 +466,19 @@ it('opens unborrowed Workspace and Server model capture as readers before native
   );
   await shutdownTestStoreWorker();
   closeWorkspaceProductReadHandles(f.dataRoot);
-  const fence = observeServingOpens([
+  const servingPaths = [
     coreDbPath(f.dataRoot),
     serverStoragePath(f.dataRoot, 'server-work'),
     workspaceDbPath(f.dataRoot, f.workspace.id),
-  ]);
+  ];
+  const report = join(f.dataRoot, 'serving-reader-fence.log');
+  writeFileSync(report, '');
+  process.env.OPENKIT_SERVING_READER_FENCE = report;
+  process.env.OPENKIT_SERVING_READER_PATHS = JSON.stringify(
+    servingPaths.map((path) => realpathSync(path))
+  );
+  const fence = observeServingOpens(servingPaths);
   serverStore = await createTestServerWorkStore(f.coreDb);
-  const servingPath = serverStoragePath(f.dataRoot, 'server-work');
-  const servingSqlite = new Database(servingPath, { readonly: true, fileMustExist: true });
-  servingSqlite.pragma('query_only = ON');
-  bindServerWorkProductReadHandle(servingPath, servingSqlite).close();
   const expected: Array<{
     turn: typeof workspaceTurn | typeof serverTurn;
     rows: ReturnType<typeof readWorkObservations>;
@@ -393,34 +503,34 @@ it('opens unborrowed Workspace and Server model capture as readers before native
           await capture.event({ type: 'text_delta', delta: `Exact ${label} reply` });
           await capture.event({ type: 'done' });
           // These are public capture-owner input methods, not fabricated provider/business responses.
-          const db =
-            turn.owner.kind === 'server'
-              ? {
-                  scope: 'server-work' as const,
-                  dataRoot: f.dataRoot,
-                  sqlite: await openUnobservedServerEvidence(f.dataRoot),
-                }
-              : context.workspaceDb;
-          const rows = readObservedRows(db, turn);
-          expect(rows[0]).toMatchObject({ type: 'env.bound', turnId: turn.id });
-          const publications = rows.flatMap((row) =>
-            (row.refs ?? [])
-              .filter((ref) => ref.edge === 'publication')
-              .map((ref) => ({ row, ref }))
-          );
-          expect(publications.length).toBeGreaterThan(0);
-          const bodies = publications.map(({ row, ref }) =>
-            readWorkObservationBody(db, {
-              bundleId: ref.locator,
-              threadId: turn.threadId,
-              turnId: turn.id,
-              createdAt: row.ts,
-              sha256: ref.digest!,
-            })
-          );
-          expect(bodies.every((body) => body !== null)).toBe(true);
-          expected.push({ turn, rows, bodies });
-          if (turn.owner.kind === 'server') db.sqlite.close();
+          const readCapture = (db: Parameters<typeof readWorkObservationBody>[0]) => {
+            const rows = readObservedRows(db, turn);
+            expect(rows[0]).toMatchObject({ type: 'env.bound', turnId: turn.id });
+            const publications = rows.flatMap((row) =>
+              (row.refs ?? [])
+                .filter((ref) => ref.edge === 'publication')
+                .map((ref) => ({ row, ref }))
+            );
+            expect(publications.length).toBeGreaterThan(0);
+            const bodies = publications.map(({ row, ref }) =>
+              readWorkObservationBody(db, {
+                bundleId: ref.locator,
+                threadId: turn.threadId,
+                turnId: turn.id,
+                createdAt: row.ts,
+                sha256: ref.digest!,
+              })
+            );
+            expect(bodies.every((body) => body !== null)).toBe(true);
+            expected.push({ turn, rows, bodies });
+          };
+          if (turn.owner.kind === 'server') {
+            await withUnobservedServerEvidence(f.dataRoot, (sqlite) => {
+              readCapture({ scope: 'server-work', dataRoot: f.dataRoot, sqlite });
+            });
+          } else {
+            readCapture(context.workspaceDb);
+          }
         }
       )
     );
@@ -430,15 +540,7 @@ it('opens unborrowed Workspace and Server model capture as readers before native
   fence.stop();
   serverStore = await createTestServerWorkStore(f.coreDb);
   for (const { turn, rows, bodies } of expected) {
-    const db =
-      turn.owner.kind === 'server'
-        ? {
-            scope: 'server-work' as const,
-            dataRoot: f.dataRoot,
-            sqlite: await openUnobservedServerEvidence(f.dataRoot),
-          }
-        : openWorkspaceReadDb(f.dataRoot, f.workspace.id);
-    try {
+    const check = (db: Parameters<typeof readWorkObservationBody>[0]) => {
       expect(readObservedRows(db, turn)).toEqual(rows);
       const coldBodies = rows.flatMap((row) =>
         (row.refs ?? [])
@@ -454,8 +556,18 @@ it('opens unborrowed Workspace and Server model capture as readers before native
           )
       );
       expect(coldBodies).toEqual(bodies);
-    } finally {
-      db.sqlite.close();
+    };
+    if (turn.owner.kind === 'server') {
+      await withUnobservedServerEvidence(f.dataRoot, (sqlite) => {
+        check({ scope: 'server-work', dataRoot: f.dataRoot, sqlite });
+      });
+    } else {
+      const db = openWorkspaceReadDb(f.dataRoot, f.workspace.id);
+      try {
+        check(db);
+      } finally {
+        db.sqlite.close();
+      }
     }
   }
   fence.assert();
