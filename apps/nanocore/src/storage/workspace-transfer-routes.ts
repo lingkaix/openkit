@@ -39,14 +39,12 @@ import {
 import { projectWorkspaceCatalogExport } from '../catalog/catalog-portability.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
-import {
-  createWorkerContextPackageAuthorityStepReader,
-  withWorkerContextHandoffs,
-} from '../context/worker-context-authorities.js';
+import { createWorkerContextPackageAuthorityStepReader } from '../context/worker-context-authorities.js';
 import {
   parseWorkerContextPackageTrace,
   verifyPortableWorkerContextPackageTraceSteps,
 } from '../context/worker-context-package.js';
+import { withWorkerContextHandoffs } from '../context/worker-context-projection.js';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import { listExportableGenerativePresentations } from '../generative-ui/commands.js';
 import { readWorkspaceNotebookSelection } from '../knowledge/notebook-workspace-selection.js';

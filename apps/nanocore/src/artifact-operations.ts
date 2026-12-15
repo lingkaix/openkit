@@ -36,7 +36,7 @@ import {
   isWorkspaceOperationAuthorized,
 } from './auth/operation-authorizer.js';
 import { isArtifactVisible } from './auth/thread-visibility.js';
-import { readCurrentWorkerContextTrace } from './context/worker-context-authorities.js';
+import { readCurrentWorkerContextTrace } from './context/worker-context-projection.js';
 import { type CommandRequestRecord, type FsStore, StoreRecordNotFoundError } from './lib/store.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
 import type { FamilyImplementations } from './operation-contract.js';

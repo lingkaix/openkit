@@ -29,75 +29,15 @@ import {
   requireCompleteBackendWorkspaceHandleHandoffSteps,
 } from '../storage/workspace-handoff-read.js';
 import { getWorkspaceMaterial, getWorkspaceMaterialRevision } from '../workspace-materials.js';
-import {
-  readPortableWorkerContextPackageTraceSteps,
-  type WorkerContextPackageAuthorityReader,
-  type WorkerContextPackageAuthorityStepReader,
-  type WorkerContextPackageTrace,
+import type {
+  WorkerContextPackageAuthorityReader,
+  WorkerContextPackageAuthorityStepReader,
 } from './worker-context-package.js';
 
 type BackendSession = ReturnType<typeof getWorkerBackendSession>;
-type HandoffRead = (attemptId: string) => BackendSession | Generator<void, BackendSession, void>;
-
-/** Drive the portable verifier, waiting only at the exact Native owner step it reaches.
- * Imported history and earlier refusals never open Native. Each lookup is one-use.
- */
-export async function withWorkerContextHandoffs<T>(
-  dataRoot: string,
-  verify: (read: HandoffRead) => Generator<void, T, void>
-): Promise<T> {
-  let pending: Promise<void> | undefined;
-  const steps = verify(function* (attemptId) {
-    let session: BackendSession = null;
-    pending = import('../storage/nanohost-observation.js')
-      .then(({ requireNanoHostSnapshot }) =>
-        requireNanoHostSnapshot({ dataRoot }, 'nanohost.backend-session', { attemptId })
-      )
-      .then(
-        (value) => {
-          session = value;
-        },
-        () => {
-          /* A refused owner cannot prove a handoff. */
-        }
-      );
-    yield;
-    return session;
-  });
-  for (;;) {
-    const step = steps.next();
-    if (step.done) return step.value;
-    if (pending) {
-      await pending;
-      pending = undefined;
-    }
-  }
-}
-
-/** Verify one delivery on Main, including the exact completed Native handoff. */
-export async function readCurrentWorkerContextTrace(
-  input: WorkerContextPackageAuthorityReaderInput & {
-    workspaceId: string;
-    threadId: string;
-    turnId: string;
-    workspaceRoot: string;
-  }
-): Promise<WorkerContextPackageTrace> {
-  const verified = await withWorkerContextHandoffs(
-    input.coreDb.dataRoot,
-    (readNativeBackendHandoff) =>
-      readPortableWorkerContextPackageTraceSteps({
-        ...input,
-        authorities: createWorkerContextPackageAuthorityStepReader({
-          ...input,
-          readNativeBackendHandoff,
-        }),
-      })
-  );
-  if (verified.verification !== 'strict')
-    throw new Error('Worker Context Package strict delivery rejects reserved import lineage.');
-  return verified.trace;
-}
+export type HandoffRead = (
+  attemptId: string
+) => BackendSession | Generator<void, BackendSession, void>;
 
 /** Dependencies for the shared read-only S39 authority map. */
 export interface WorkerContextPackageAuthorityReaderInput {
