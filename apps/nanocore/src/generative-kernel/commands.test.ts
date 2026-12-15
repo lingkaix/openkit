@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -15,10 +16,8 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import {
-  type ControlWorkerCommand,
-  isCoreWriteOriginalSlotWireMessage,
-} from '../storage/control-store-worker-protocol.js';
+import { isCoreWriteOriginalSlotWireMessage } from '../storage/control-store-worker-protocol.js';
+import { observeCoreWriteEntry } from '../storage/core-write-test-points.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { observeTestAppRecordCount } from '../test-support/store.js';
 import type { KernelCommandContext } from './commands.js';
@@ -576,72 +575,76 @@ describe('Generative Kernel commands', () => {
     const predecessorQueued = Promise.withResolvers<void>();
     const schemaQueued = Promise.withResolvers<void>();
     // Both commands perform asynchronous read admission before reaching the native FIFO.
-    // Observe real Pending insertion, not an event-loop turn or an invocation count.
-    const pending: Map<number, { command: ControlWorkerCommand }> = Reflect.get(client, 'pending');
-    const setPending = pending.set.bind(pending);
-    const queued = vi.spyOn(pending, 'set').mockImplementation((id, entry) => {
-      const result = setPending(id, entry);
-      const command = entry.command;
-      if (command.operation === 'app-kernel' && command.database === database) {
-        if (command.input.kind === 'record-batch') predecessorQueued.resolve();
-        if (command.input.kind === 'schema') schemaQueued.resolve();
-      }
-      return result;
+    // Only an enqueue inside the corresponding producer admits its successor.
+    const producer = new AsyncLocalStorage<() => void>();
+    const stop = observeCoreWriteEntry((event) => {
+      if (
+        event.kind === 'enqueue' &&
+        event.operation === 'app-kernel' &&
+        event.databaseKey === database
+      )
+        producer.getStore()?.();
     });
-    const predecessor = batchRecords({ ...context, requestId: randomUUID() }, target.appId, {
-      schemaRevision: target.schemaRevision,
-      requests: Array.from({ length: 50 }, (_, index) => ({
-        method: 'POST' as const,
-        url: '/api/collections/mappings/records',
-        body: {
-          data: {
-            membership_id: `mem_forecast_${index}`,
-            crm_id: `crm_forecast_${index}`,
-            annotation: 'x'.repeat(4_000),
-            active: true,
-          },
-        },
-      })),
-    }).then((result) => {
-      predecessorAcknowledged = true;
-      return result;
-    });
+    const predecessor = producer
+      .run(predecessorQueued.resolve, () =>
+        batchRecords({ ...context, requestId: randomUUID() }, target.appId, {
+          schemaRevision: target.schemaRevision,
+          requests: Array.from({ length: 50 }, (_, index) => ({
+            method: 'POST' as const,
+            url: '/api/collections/mappings/records',
+            body: {
+              data: {
+                membership_id: `mem_forecast_${index}`,
+                crm_id: `crm_forecast_${index}`,
+                annotation: 'x'.repeat(4_000),
+                active: true,
+              },
+            },
+          })),
+        })
+      )
+      .then((result) => {
+        predecessorAcknowledged = true;
+        return result;
+      });
     const collection = target.schema!.collections[0]!;
     const schemaRequestId = randomUUID();
     const schema = predecessorQueued.promise.then(() =>
-      updateLightAppSchema(
-        { ...context, requestId: schemaRequestId },
-        target.appId,
-        target.appRevision,
-        target.schemaRevision,
-        {
-          ...MAPPING_SCHEMA,
-          collections: [
-            {
-              ...MAPPING_SCHEMA.collections[0]!,
-              id: collection.id,
-              fields: [
-                ...MAPPING_SCHEMA.collections[0]!.fields.map((field, index) => ({
-                  ...field,
-                  id: collection.fields[index]!.id,
-                })),
-                {
-                  name: 'forecast_note',
-                  type: 'text',
-                  required: false,
-                  description: 'Added only when the physical snapshot is admitted.',
-                },
-              ],
-            },
-          ],
-        }
+      producer.run(schemaQueued.resolve, () =>
+        updateLightAppSchema(
+          { ...context, requestId: schemaRequestId },
+          target.appId,
+          target.appRevision,
+          target.schemaRevision,
+          {
+            ...MAPPING_SCHEMA,
+            collections: [
+              {
+                ...MAPPING_SCHEMA.collections[0]!,
+                id: collection.id,
+                fields: [
+                  ...MAPPING_SCHEMA.collections[0]!.fields.map((field, index) => ({
+                    ...field,
+                    id: collection.fields[index]!.id,
+                  })),
+                  {
+                    name: 'forecast_note',
+                    type: 'text',
+                    required: false,
+                    description: 'Added only when the physical snapshot is admitted.',
+                  },
+                ],
+              },
+            ],
+          }
+        )
       )
     );
     try {
       await Promise.race([schemaQueued.promise, predecessor, schema]);
     } finally {
       resume();
-      queued.mockRestore();
+      stop();
     }
     const committedPredecessor = await predecessor;
     await expect(schema).rejects.toMatchObject({ code: 'no-space', commit: 'not-committed' });

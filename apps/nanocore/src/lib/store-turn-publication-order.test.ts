@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setImmediate as nextTurn } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import type { Worker as NativeWorker } from 'node:worker_threads';
 import { allocateEntityId, type Item, ItemSchema, writeRetainedV1 } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -20,6 +21,8 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import type { CoreWriteEntry } from '../storage/core-write-entry.js';
+import { observeCoreWriteEntry } from '../storage/core-write-test-points.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
 import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
@@ -276,7 +279,9 @@ describe('Store same-Turn publication order through the real native worker', () 
     );
     let second: typeof first | undefined;
     try {
-      expect(await Promise.race([gate.reached.then(() => 'held'), first])).toBe('held');
+      const boundary = await Promise.race([gate.reached.then(() => 'held' as const), first]);
+      if (boundary !== 'held' && boundary.status === 'error') throw boundary.error;
+      expect(boundary).toBe('held');
       second = observe(
         f.submit(randomUUID()).then((value) => {
           order.push('second');
@@ -700,11 +705,9 @@ for (const pressure of [
     };
     const client = getControlStoreWorkerClient();
     const state = client as unknown as {
-      backing: Map<string, { inputBytes: number }>;
+      entry: CoreWriteEntry;
       progressCopyBytes?: Map<string, number>;
-      outstanding: Map<string, number>;
       turnTails: Map<string, { pending: number }>;
-      pending: Map<number, unknown>;
       pendingTurnPublications(key: string): number;
     };
     let peakBytes = 0,
@@ -717,23 +720,26 @@ for (const pressure of [
     const acceptedProgressBytes: number[] = [];
     const acceptedProgressIds = new Set<string>();
     const restore: Array<() => void> = [];
+    const observedDatabases = new Set([`workspace:${workspaceDbPath(f.root, f.workspace.id)}`]);
     const aggregate = (database: string) =>
-      (state.backing.get(database)?.inputBytes ?? 0) + (progressCopyBytes.get(database) ?? 0);
+      state.entry.inputBytesFor(database) + (progressCopyBytes.get(database) ?? 0);
     const sample = () => {
       try {
         observations++;
+        const databases = new Set([...observedDatabases, ...progressCopyBytes.keys()]);
         peakBytes = Math.max(
           peakBytes,
-          0,
-          ...[...state.backing.values()].map((value) => value.inputBytes)
+          ...[...databases].map((db) => state.entry.inputBytesFor(db))
         );
-        const databases = new Set([...state.backing.keys(), ...progressCopyBytes.keys()]);
         peakAggregateBytes = Math.max(peakAggregateBytes, 0, ...[...databases].map(aggregate));
         if (
           [...progressCopyBytes.values()].some((value) => !Number.isSafeInteger(value) || value < 0)
         )
           observerErrors++;
-        peakCount = Math.max(peakCount, 0, ...state.outstanding.values());
+        peakCount = Math.max(
+          peakCount,
+          ...[...databases].map((db) => state.entry.outstandingCount(db))
+        );
         peakTurn = Math.max(
           peakTurn,
           0,
@@ -746,7 +752,8 @@ for (const pressure of [
     const originalPublication = client.runTurnPublication;
     const publication = vi.spyOn(client, 'runTurnPublication').mockImplementation((...args) => {
       const database = args[0].database;
-      const before = state.outstanding.get(database) ?? 0;
+      observedDatabases.add(database);
+      const before = state.entry.outstandingCount(database);
       const result = Reflect.apply(originalPublication, client, args);
       // Reservation and tail installation are synchronous before first preparation await.
       try {
@@ -764,7 +771,7 @@ for (const pressure of [
         if (
           selected?.turnId === progressTurn.id &&
           progress.some((item) => item.id === selected.id) &&
-          (state.outstanding.get(database) ?? 0) > before
+          state.entry.outstandingCount(database) > before
         ) {
           acceptedProgressBytes.push(aggregate(database));
           acceptedProgressIds.add(selected.id);
@@ -776,13 +783,24 @@ for (const pressure of [
     });
     restore.push(() => publication.mockRestore());
     // Observe actual original accounting mutations, forwarding each exactly once; no admission/result override.
-    for (const map of [
-      state.backing,
-      progressCopyBytes,
-      state.outstanding,
-      state.turnTails,
-      state.pending,
-    ]) {
+    // W1 owns pending and backing in the entry closure. Sample its live counters
+    // at admission/post and each synchronous reservation, not a copied client map.
+    restore.push(
+      observeCoreWriteEntry((event) => {
+        observedDatabases.add(event.databaseKey);
+        sample();
+      })
+    );
+    const adjust = state.entry.adjustBacking;
+    const reservation = vi
+      .spyOn(state.entry, 'adjustBacking')
+      .mockImplementation((db, input, material) => {
+        adjust(db, input, material);
+        if (db) observedDatabases.add(db);
+        sample();
+      });
+    restore.push(() => reservation.mockRestore());
+    for (const map of [progressCopyBytes, state.turnTails]) {
       for (const method of ['set', 'delete'] as const) {
         const descriptor = Object.getOwnPropertyDescriptor(map, method);
         const original = map[method];
@@ -989,15 +1007,16 @@ it('does not wait for progress queued behind its own durable predecessor under c
   // A genuinely cyclic candidate cannot drain via shutdown. Isolate only this finite owner scenario
   // in a child; on test failure terminate/join only that child before removing its private root.
   const root = mkdtempSync(join(tmpdir(), 'durable-progress-cycle-'));
+  const compiled = pathToFileURL(join(tmpdir(), 'nanocore-worker', 'dist') + '/');
   const script = `
     import { createRequire } from 'node:module';
     import { Worker } from 'node:worker_threads';
-    const { FsStore } = await import(${JSON.stringify(new URL('../../dist/lib/store.js', import.meta.url).href)});
+    const { FsStore } = await import(${JSON.stringify(new URL('lib/store.js', compiled).href)});
     const RETAINED_PROGRESS_PUBLICATION = 'progress';
-    const { openCoreDb } = await import(${JSON.stringify(new URL('../../dist/storage/db.js', import.meta.url).href)});
-    const { applyMigrations } = await import(${JSON.stringify(new URL('../../dist/storage/migrate.js', import.meta.url).href)});
-    const { shutdownControlStoreWorkerClient } = await import(${JSON.stringify(new URL('../../dist/storage/control-store-worker-client.js', import.meta.url).href)});
-    const { closeWorkspaceProductReadHandles } = await import(${JSON.stringify(new URL('../../dist/storage/main-read-handles.js', import.meta.url).href)});
+    const { openCoreDb } = await import(${JSON.stringify(new URL('storage/db.js', compiled).href)});
+    const { applyMigrations } = await import(${JSON.stringify(new URL('storage/migrate.js', compiled).href)});
+    const { shutdownControlStoreWorkerClient } = await import(${JSON.stringify(new URL('storage/control-store-worker-client.js', compiled).href)});
+    const { closeWorkspaceProductReadHandles } = await import(${JSON.stringify(new URL('storage/main-read-handles.js', compiled).href)});
     const { allocateEntityId, ItemSchema } = createRequire(${JSON.stringify(new URL('../../package.json', import.meta.url).href)})('@openkit/protocol');
     const root = ${JSON.stringify(root)};
     const db = openCoreDb(root); applyMigrations(db); db.sqlite.close();
@@ -1126,7 +1145,7 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
   const database = `workspace:${workspaceDbPath(f.root, f.workspace.id)}`;
   const client = getControlStoreWorkerClient();
   const state = client as unknown as {
-    backing: Map<string, { inputBytes: number }>;
+    entry: CoreWriteEntry;
     progressCopyBytes?: Map<string, number>;
   };
   const gate = holdReply('item', new Set([item.id]));
@@ -1153,7 +1172,7 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
     transport.beforeExit = (current) => {
       if (current !== worker) return;
       try {
-        exitSnapshots.push({ inputBytes: state.backing.get(database)?.inputBytes ?? 0, settled });
+        exitSnapshots.push({ inputBytes: state.entry.inputBytesFor(database), settled });
       } catch {
         observationErrors++;
       }
@@ -1172,7 +1191,7 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
     expect(exitSnapshots).toHaveLength(1);
     expect(exitSnapshots[0]!.settled).toBe(false);
     expect(exitSnapshots[0]!.inputBytes).toBeGreaterThan(0); // Actual request backing survived until real exit processing.
-    expect(state.backing.get(database)?.inputBytes ?? 0).toBe(0);
+    expect(state.entry.inputBytesFor(database)).toBe(0);
     expect([...state.progressCopyBytes!.values()].every((bytes) => bytes === 0)).toBe(true);
     const dependent = message(f.turn, 'No automatic writer replacement');
     expect(await observe(f.store.createItem(dependent))).toMatchObject({
