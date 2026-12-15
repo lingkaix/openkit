@@ -58,6 +58,7 @@ import {
   readSchedulerExecutionAttemptPrefix,
   requireSchedulerExecutionAttempt,
   type SchedulerExecutionAttemptRecord,
+  schedulerExecutionCorrelation,
 } from '../runtime/execution-attempt-records.js';
 import {
   hasIdleCleanupExecution,
@@ -636,25 +637,6 @@ const localOwnerQueries = {
       readonly operationId: string | null;
       readonly operationState: string;
     }>,
-  'nanohost.release-resident': (sqlite: Database.Database, launchId: string) =>
-    drizzle(
-      sqlite
-    ).get(sql`SELECT b.run_end_at AS endedAt, b.run_occurrence_id AS runId, b.cleanup_state AS cleanupState,
-      b.occupied_turn_id AS turnId, b.occupied_attempt_id AS attemptId, h.lifecycle_state AS harnessState,
-      h.drain_state AS drainState, s.cleanup_state AS sandboxCleanup
-      FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
-      JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id WHERE b.launch_id = ${launchId}`) as
-      | {
-          endedAt: string | null;
-          runId: string | null;
-          cleanupState: string;
-          turnId: string | null;
-          attemptId: string | null;
-          harnessState: string;
-          drainState: string;
-          sandboxCleanup: string;
-        }
-      | undefined,
   'nanohost.durable-sandbox': (
     sqlite: Database.Database,
     packageSnapshotId: string,
@@ -1832,6 +1814,53 @@ const pairedQueries = {
     });
   },
   'nanohost.core-provenance': harnessProvenance,
+  'nanohost.core-closing-owner': (
+    { core, sqlite }: NativeCorePair,
+    backendId: string,
+    correlationHash: string,
+    attemptId: string
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    if (
+      attempt.phase !== 'closing' ||
+      attempt.backendId !== backendId ||
+      commandInputHash(schedulerExecutionCorrelation(attempt)) !== correlationHash
+    )
+      return null;
+    return { attempt, anchor: getWorkerBackendSession({ sqlite }, attemptId) };
+  },
+  'nanohost.core-release-resident': (
+    { core, sqlite }: NativeCorePair,
+    expected: SchedulerExecutionAttemptRecord,
+    anchor: WorkerBackendSessionRecord
+  ) => {
+    const { attemptId, launchId } = expected;
+    if (
+      !launchId ||
+      !isDeepStrictEqual(requireSchedulerExecutionAttempt(core, attemptId), expected) ||
+      !isDeepStrictEqual(getWorkerBackendSession({ sqlite }, attemptId), anchor)
+    )
+      return null;
+    const resident = drizzle(
+      sqlite
+    ).get(sql`SELECT b.run_end_at AS endedAt, b.run_occurrence_id AS runId, b.cleanup_state AS cleanupState,
+      b.occupied_turn_id AS turnId, b.occupied_attempt_id AS attemptId, h.lifecycle_state AS harnessState,
+      h.drain_state AS drainState, s.cleanup_state AS sandboxCleanup
+      FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+      JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id WHERE b.launch_id = ${launchId}`) as
+      | {
+          endedAt: string | null;
+          runId: string | null;
+          cleanupState: string;
+          turnId: string | null;
+          attemptId: string | null;
+          harnessState: string;
+          drainState: string;
+          sandboxCleanup: string;
+        }
+      | undefined;
+    return { resident };
+  },
   'nanohost.core-release-proof': (
     pair: NativeCorePair,
     attempt: Parameters<typeof releaseProof>[1],
@@ -2580,10 +2609,16 @@ const pairedQueries = {
   },
   'nanohost.core-inspect': (
     { core, sqlite }: NativeCorePair,
-    original: ReturnType<typeof requireSchedulerExecutionAttempt>
+    backendId: string,
+    correlationHash: string,
+    attemptId: string
   ) => {
-    const attempt = requireSchedulerExecutionAttempt(core, original.attemptId);
-    if (!isDeepStrictEqual(attempt, original)) return null;
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    if (
+      attempt.backendId !== backendId ||
+      commandInputHash(schedulerExecutionCorrelation(attempt)) !== correlationHash
+    )
+      return null;
     const anchor = getWorkerBackendSession({ sqlite }, attempt.attemptId);
     const submissionId = commandInputHash({
       attemptId: attempt.attemptId,
@@ -2628,7 +2663,16 @@ const pairedQueries = {
             }
           )
         : null;
-    return { nativeAccepted, launching: anchor?.state === 'launching', final: !!final };
+    return {
+      disposition: final || nativeAccepted ? ('accepted' as const) : attempt.disposition,
+      execution: final
+        ? ('terminal' as const)
+        : anchor?.state === 'launching' && nativeAccepted
+          ? ('running' as const)
+          : ('unknown' as const),
+      fenceRef: attempt.fenceRef,
+      outcomeRef: attempt.outcomeRef,
+    };
   },
   'nanohost.core-capture-release': ({ core, sqlite }: NativeCorePair, binding: string) => {
     const anchors = readNanoHostWorkspaceCaptureAnchors({ sqlite }, binding);

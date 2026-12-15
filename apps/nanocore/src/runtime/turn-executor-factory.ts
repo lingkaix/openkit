@@ -8007,42 +8007,33 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public async inspect(
     input: ExecutionBackendCorrelation
   ): Promise<ExecutionBackendObservation | null> {
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, input.attemptId);
-    if (
-      attempt.backendId !== this.id ||
-      commandInputHash(schedulerExecutionCorrelation(attempt)) !== commandInputHash(input)
-    )
-      return null;
-    const evidence = await this.observations.snapshot('nanohost.core-inspect', [attempt]);
-    if (
-      !evidence ||
-      !isDeepStrictEqual(
-        requireSchedulerExecutionAttempt(this.coreDb, attempt.attemptId),
-        attempt
-      ) ||
-      commandInputHash(schedulerExecutionCorrelation(attempt)) !== commandInputHash(input)
-    )
-      return null;
-    const { nativeAccepted, launching, final } = evidence;
-    return {
-      ...input,
-      disposition: final || nativeAccepted ? 'accepted' : attempt.disposition,
-      execution: final ? 'terminal' : launching && nativeAccepted ? 'running' : 'unknown',
-      fenceRef: attempt.fenceRef,
-      outcomeRef: attempt.outcomeRef,
-    };
+    const hash = commandInputHash(input);
+    const evidence = await this.observations.snapshot('nanohost.core-inspect', [
+      this.id,
+      hash,
+      input.attemptId,
+    ]);
+    return evidence && commandInputHash(input) === hash ? { ...input, ...evidence } : null;
   }
 
   /** Cancels only the same revoked attempt; late native acceptance cannot reopen it. */
   public async cancel(input: ExecutionBackendCorrelation): Promise<ExecutionBackendObservation> {
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, input.attemptId);
+    const hash = commandInputHash(input);
+    const session = input.inputRef ? this.sessions.get(input.inputRef) : undefined;
+    const owner = await this.observations.snapshot('nanohost.core-closing-owner', [
+      this.id,
+      hash,
+      input.attemptId,
+    ]);
     if (
-      attempt.phase !== 'closing' ||
-      attempt.backendId !== this.id ||
-      commandInputHash(schedulerExecutionCorrelation(attempt)) !== commandInputHash(input)
+      !owner ||
+      commandInputHash(input) !== hash ||
+      (input.inputRef && this.sessions.get(input.inputRef) !== session) ||
+      (session && session.attemptId !== owner.attempt.attemptId)
     )
       throw new Error('Native cancellation has no exact revoked owner.');
-    const session = attempt.inputRef ? this.sessions.get(attempt.inputRef) : null;
+    const { attempt } = owner;
+    const original = inputCorrelation(input);
     if (session?.turnStarted) {
       // The capture notice and maintenance can claim the same committed cutoff in parallel.
       // Join the original private Harness decision even when its disposition remains unknown.
@@ -8051,7 +8042,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       else await this.interruptTurn(session.environmentPackage.snapshotId);
     }
     return {
-      ...input,
+      ...original,
       disposition: session?.turnStarted ? 'accepted' : 'unknown',
       execution: 'unknown',
       fenceRef: null,
@@ -8064,25 +8055,23 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     input: ExecutionBackendCorrelation & { readonly proof: ExecutionReleaseProof }
   ) {
     const correlation = inputCorrelation(input);
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, input.attemptId);
+    const proof = { ...input.proof };
+    const owner = await this.observations.snapshot('nanohost.core-closing-owner', [
+      this.id,
+      commandInputHash(correlation),
+      correlation.attemptId,
+    ]);
+    if (!owner) throw new Error('Native release has no exact closing owner.');
+    const { attempt, anchor } = owner;
     if (
-      attempt.phase !== 'closing' ||
-      attempt.backendId !== this.id ||
-      commandInputHash(schedulerExecutionCorrelation(attempt)) !== commandInputHash(correlation)
-    )
-      throw new Error('Native release has no exact closing owner.');
-    if (
-      !input.proof.terminalHandoff ||
-      !input.proof.output ||
-      !input.proof.evidence ||
-      !input.proof.outsideWorkspaceCollection ||
-      !input.proof.integrationDrain ||
-      !input.proof.routesRevoked
+      !proof.terminalHandoff ||
+      !proof.output ||
+      !proof.evidence ||
+      !proof.outsideWorkspaceCollection ||
+      !proof.integrationDrain ||
+      !proof.routesRevoked
     )
       return { ...correlation, state: 'pending' as const, fenceRef: null };
-    const anchor = await this.observations.snapshot('nanohost.backend-session', {
-      attemptId: attempt.attemptId,
-    });
     if (!anchor || anchor.state !== 'cleaned' || !anchor.physicalCleanedAt)
       return { ...correlation, state: 'pending' as const, fenceRef: null };
     let releaseFence: string | null =
@@ -8107,22 +8096,25 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     const identity = this.durableBackendSessionIdentity(anchor);
     const session = this.sessions.get(anchor.packageSnapshotId);
+    if (session && session.attemptId !== attempt.attemptId)
+      return { ...correlation, state: 'pending' as const, fenceRef: null };
     if (session && (await this.findDurableSandboxBinding(identity))?.drainState === 'draining') {
+      if (this.sessions.get(anchor.packageSnapshotId) !== session)
+        return { ...correlation, state: 'pending' as const, fenceRef: null };
       // Close our own retained resident if the drain began after ordinary cleanup. Other
       // owners keep their collection and release; shared deletion stays behind their join.
       await this.cleanupSession(identity, { failedCloseout: true });
     }
     if (!attempt.launchId || attempt.launchId !== anchor.launchId)
       return { ...correlation, state: 'pending' as const, fenceRef: null };
-    const resident = await this.observations.snapshot('nanohost.release-resident', [
-      attempt.launchId,
+    const observed = await this.observations.snapshot('nanohost.core-release-resident', [
+      attempt,
+      anchor,
     ]);
     const current = this.sessions.get(anchor.packageSnapshotId);
-    if (
-      (current && current !== session) ||
-      !isDeepStrictEqual(requireSchedulerExecutionAttempt(this.coreDb, attempt.attemptId), attempt)
-    )
+    if (!observed || (current && current !== session))
       return { ...correlation, state: 'pending' as const, fenceRef: null };
+    const { resident } = observed;
     if (
       resident &&
       (resident.runId !== attempt.attemptId ||
