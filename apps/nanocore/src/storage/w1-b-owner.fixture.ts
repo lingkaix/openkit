@@ -32,22 +32,30 @@ beforeAll(async () => {
     const {applyControlCoreJournal}=await load('core-journal-native.ts');
     const {applyCoreImageResultInDb}=await load('core-journal-obligations.ts');
     const {writeExecutionJournalIntent,executionJournalProcessWitness}=await load('../runtime/execution-journal.ts');
+    const {settleCoreIdleDeleteReceipt}=await load('../runtime/core-journal-records.ts');
     const {createCoreHostObligationHooks}=await load('host-desired-obligations.ts');
     let cursor=null;
     parentPort.on('message', ({root,input,pin,current,options})=>{
       const core=openCoreDb(root);
       const db=core.sqlite;
-      const calls={native:0};
+      const calls={native:0,unsettled:0};
       if (options.reset) cursor=null;
       try {
         const hooks=createCoreHostObligationHooks(core,{
           readAuthoritativeReadyFacts:()=>current,
           readWorkspaceLifecycle,
           writeAllocationStep:writeExecutionJournalIntent,
-          settleImageResult:(db,input,decision)=>applyCoreImageResultInDb(db,input,
+          settleIdleDelete:settleCoreIdleDeleteReceipt,
+          settleImageResult:options.noImageWriter?undefined:(db,input,decision)=>applyCoreImageResultInDb(db,input,
             {readTarget:()=>({state:'ready',value:current})}, {skipNanoHostPeerCheck:true},decision),
           verifyNativeHandoffReceipt:()=>{calls.native++;return options.native===true},
         });
+        const apply=hooks.applyStepTransition;
+        hooks.applyStepTransition=(step)=>{
+          const result=apply(step);
+          if(result.settled===false)calls.unsettled++;
+          return result;
+        };
         const value=db.transaction(()=>{
           // Use the production image-intent writer. The test bridge supplies the
           // current six arguments to the B owner, not the pending half-A port.
@@ -95,7 +103,7 @@ interface Result {
     objects?: { id: string; want: string }[];
     pendingNativeHandoffs?: unknown[];
   } | null;
-  calls: { native: number };
+  calls: { native: number; unsettled: number };
   code?: string;
   error?: string;
 }
@@ -108,7 +116,7 @@ export async function owner() {
     reset = true;
   async function request(
     input: object,
-    options: { native?: boolean; stalePin?: boolean } = {}
+    options: { native?: boolean; stalePin?: boolean; noImageWriter?: boolean } = {}
   ): Promise<Result> {
     const reply = once(writer, 'message');
     writer.postMessage({
