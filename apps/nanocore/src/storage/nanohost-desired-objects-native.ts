@@ -419,6 +419,33 @@ function deriveStepOutcomeFromRealState(
           ? pendingOutbox.createdAt
           : null;
 
+  const handoffRow = pendingOutbox !== undefined ? pendingOutbox : completedOutbox;
+  const settledOrUpdated = settledTimestamp !== null ? settledTimestamp : record.updatedAt;
+  // A prepared image's outcome is the one its handoff carries; a later accepted absence proof
+  // may replace the stored status but never the handed-off outcome.
+  if (
+    record.kind === 'image' &&
+    handoffRow !== undefined &&
+    handoffRow.handoffKind === 'image-prepared'
+  ) {
+    if (handoffRow.resultDigest === 'failure:effect_failed') {
+      const failedStatus = lastStatus !== null && lastStatus.phase === 'failed' ? lastStatus : null;
+      return {
+        state: 'failed',
+        owner:
+          failedStatus !== null && failedStatus.cause === 'contradictory_final' ? 'core' : 'host',
+        reason: failedStatus !== null ? failedStatus.cause : 'effect_failed',
+        failedCheck: null,
+        settledAt: settledOrUpdated,
+      };
+    }
+    return {
+      state: 'succeeded',
+      imageDigest: handoffRow.resultDigest,
+      settledAt: settledOrUpdated,
+    };
+  }
+
   if (lastStatus !== null) {
     if (lastStatus.phase === 'succeeded') {
       const digest =
@@ -428,7 +455,7 @@ function deriveStepOutcomeFromRealState(
       return {
         state: 'succeeded',
         imageDigest: digest,
-        settledAt: settledTimestamp !== null ? settledTimestamp : record.updatedAt,
+        settledAt: settledOrUpdated,
       };
     }
     if (lastStatus.phase === 'failed') {
@@ -437,7 +464,7 @@ function deriveStepOutcomeFromRealState(
         owner: lastStatus.cause === 'contradictory_final' ? 'core' : 'host',
         reason: lastStatus.cause,
         failedCheck: null,
-        settledAt: settledTimestamp !== null ? settledTimestamp : record.updatedAt,
+        settledAt: settledOrUpdated,
       };
     }
     if (lastStatus.phase === 'unknown' && record.settledAt !== null) {
@@ -447,14 +474,14 @@ function deriveStepOutcomeFromRealState(
         settledAt: record.settledAt,
       };
     }
-    if (lastStatus.phase === 'absent' && record.settledAt !== null) {
+    if (lastStatus.phase === 'absent') {
       if (lastStatus.proof.kind === 'never_started') {
-        return { state: 'cancelled', reason: 'never_started', settledAt: record.settledAt };
+        return { state: 'cancelled', reason: 'never_started', settledAt: settledOrUpdated };
       }
       if (lastStatus.proof.kind === 'exact_stop') {
-        return { state: 'succeeded', imageDigest: null, settledAt: record.settledAt };
+        return { state: 'succeeded', imageDigest: null, settledAt: settledOrUpdated };
       }
-      return { state: 'unknown', reason: lastStatus.proof.kind, settledAt: record.settledAt };
+      return { state: 'unknown', reason: lastStatus.proof.kind, settledAt: settledOrUpdated };
     }
   }
   if (record.settledAt !== null && record.contactLevel === 0) {
@@ -1919,7 +1946,6 @@ function applyNanoHostDesiredObjectsMutationInner(
       readonly sanitizedStorageResult: Readonly<Record<string, unknown>> | null;
       readonly sandboxStopHandoffDigest: string | null;
       readonly sandboxStopHandoffProjection: Readonly<Record<string, unknown>> | null;
-      readonly awaitsAttachedStorageDelete: boolean;
     }
   > = {};
 
@@ -1933,7 +1959,6 @@ function applyNanoHostDesiredObjectsMutationInner(
     let sanitizedStorageResult: Readonly<Record<string, unknown>> | null = null;
     let sandboxStopHandoffDigest: string | null = null;
     let sandboxStopHandoffProjection: Readonly<Record<string, unknown>> | null = null;
-    let awaitsAttachedStorageDelete = false;
 
     if (status.phase === 'absent' && status.proof.kind === 'epoch_replacement') {
       epochReplacementFenceVerified =
@@ -2008,7 +2033,7 @@ function applyNanoHostDesiredObjectsMutationInner(
               `Host Sandbox ${row.objectId} stop proof failed receipt schema validation.`
             );
           }
-          sandboxStopHandoffDigest = sha256CanonicalJson(receiptResult);
+          sandboxStopHandoffDigest = sha256CanonicalJson(parsedReceipt.data);
           sandboxStopHandoffProjection = {
             deleteRequestId,
             receiptResult: parsedReceipt.data,
@@ -2016,12 +2041,6 @@ function applyNanoHostDesiredObjectsMutationInner(
           };
         }
       }
-      awaitsAttachedStorageDelete =
-        row.meta.metaKind === 'sandbox' &&
-        row.meta.deleteObligationRegistered &&
-        !hasOpenIdleDelete &&
-        !hasWriterObservation &&
-        isPlainRecord(row.spec.storage);
     } else if (
       row.kind === 'storage' &&
       status.phase === 'succeeded' &&
@@ -2056,7 +2075,6 @@ function applyNanoHostDesiredObjectsMutationInner(
       sanitizedStorageResult,
       sandboxStopHandoffDigest,
       sandboxStopHandoffProjection,
-      awaitsAttachedStorageDelete,
     };
   }
 
