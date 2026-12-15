@@ -850,7 +850,104 @@ function cleanupObservation(
   return { ...original, target };
 }
 
+function hasCleanupClaim({ core, sqlite }: NativeCorePair, attemptId: string) {
+  const original = readRetainedNanoHostSubmission(core, attemptId);
+  if (!original) return false;
+  const { session, proof } = readNanoHostRecoveryLease(sqlite, original.lease);
+  return ['cleanup-pending', 'cleanup-failed'].includes(session.state) && !!proof.cleanupOccurrence;
+}
+
 const pairedQueries = {
+  'nanohost.core-cleanup-claimed': hasCleanupClaim,
+  'nanohost.core-fixed-effect': (
+    pair: NativeCorePair,
+    input: {
+      attemptId: string;
+      backendId: string;
+      targetId: string;
+      originPhysicalEpoch: string;
+      packageSnapshotId: string;
+      incarnationId: string;
+      cleanupIncarnation: string | null;
+      checkSiblings: boolean;
+      captureReadOnly: boolean;
+      checkClaim: boolean;
+    }
+  ) => {
+    const { core, sqlite } = pair;
+    const { attemptId, targetId, originPhysicalEpoch, cleanupIncarnation } = input;
+    const db = { sqlite };
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    const session = getWorkerBackendSession(db, attemptId);
+    const target = getNanoHostRuntimeTarget(db, targetId);
+    if (
+      !target?.ready ||
+      !target.predecessorFenced ||
+      target.physicalEpoch !== originPhysicalEpoch ||
+      session?.packageSnapshotId !== input.packageSnapshotId ||
+      session.runtimeTargetId !== targetId ||
+      session.originPhysicalEpoch !== originPhysicalEpoch ||
+      attempt.inputRef !== session.packageSnapshotId ||
+      attempt.backendId !== input.backendId
+    )
+      return null;
+    const cleanupTarget =
+      cleanupIncarnation === null
+        ? undefined
+        : (sqlite
+            .prepare(`SELECT sandbox_binding_ref AS sandboxBindingRef
+        FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?
+          AND origin_physical_epoch = ? AND runtime_target_id = ?`)
+            .get(cleanupIncarnation, originPhysicalEpoch, targetId) as
+            | { sandboxBindingRef: string }
+            | undefined);
+    const bindingRef =
+      cleanupTarget?.sandboxBindingRef ?? (input.captureReadOnly ? attempt.bindingRef : null);
+    const anchors = bindingRef ? readNanoHostWorkspaceCaptureAnchors(db, bindingRef) : undefined;
+    const siblings =
+      cleanupTarget || input.checkSiblings
+        ? nonClosedSandboxAttempts(
+            core,
+            input.backendId,
+            { scope: attempt, snapshotId: input.packageSnapshotId },
+            targetId,
+            originPhysicalEpoch,
+            input.incarnationId,
+            db
+          )
+            .filter((other) => other.attemptId !== attemptId)
+            .map((other) => {
+              const anchor = getWorkerBackendSession(db, other.attemptId);
+              const binding = !!(
+                cleanupTarget &&
+                anchor &&
+                drizzle(sqlite).get(sql`SELECT 1
+              FROM harness_residency b JOIN harness_instance_records h
+                ON h.harness_instance_id=b.harness_instance_id
+              JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
+              WHERE b.launch_id=${anchor.launchId} AND b.workspace_id=${anchor.workspaceId} AND b.thread_id=${anchor.threadId}
+                AND s.runtime_target_id=${targetId} AND s.origin_physical_epoch=${originPhysicalEpoch}
+                AND s.sandbox_binding_ref=${cleanupTarget.sandboxBindingRef} AND b.run_occurrence_id=${other.attemptId} AND b.run_end_at IS NOT NULL
+                AND b.cleanup_state='clean' AND b.occupied_turn_id IS NULL
+                AND b.occupied_attempt_id IS NULL AND h.operation_state IN ('idle','settled')`)
+              );
+              return { attemptId: other.attemptId, anchor, binding };
+            })
+        : [];
+    const placement = session.originalPlacement;
+    return {
+      cleanupTarget,
+      siblings,
+      anchors,
+      placement,
+      target,
+      claimed: input.checkClaim && hasCleanupClaim(pair, attemptId),
+      liveStorage:
+        placement?.attachment.kind === 'attached'
+          ? getWorkerStorageBinding(db, { storageRef: placement.attachment.storageRef })
+          : undefined,
+    };
+  },
   'nanohost.core-cleanup-observation': (
     pair: NativeCorePair,
     attempt: Parameters<typeof cleanupObservation>[1],
