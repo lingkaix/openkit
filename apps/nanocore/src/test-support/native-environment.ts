@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +20,7 @@ import {
   type WorkerImageSettlement,
   type WorkerImageSettlementIdentity,
 } from '../runtime/worker-image-settlements-records.js';
+import { type ExactCloseIdentity, formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
 import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
 import { type CoreDb, openCoreDb, readDataRootDeploymentId } from '../storage/db.js';
 import { applyMigrations, applyServerOwnerJournal } from '../storage/migrate.js';
@@ -268,7 +269,25 @@ export async function transitionTestNativeRuntimeTarget(
     original.kind === 'ready'
       ? { ...original, receiptStoreId: original.receiptStoreId ?? TEST_CREATE_RECEIPT_STORE_ID }
       : original;
-  const result = await transitionAdmittedNanoHostRuntimeTarget(storage, normalized);
+  const closeIdentity: ExactCloseIdentity | undefined =
+    normalized.kind === 'close'
+      ? {
+          originalOccurrenceKey: formatCloseOccurrenceKey({
+            form: 'session-close',
+            targetId: normalized.targetId,
+            generation: normalized.closedGeneration,
+            id: randomUUID(),
+          }),
+          closedGeneration: normalized.closedGeneration,
+          observedAuthorityGeneration: normalized.authoritativeGeneration,
+          entry: 'session-close',
+        }
+      : undefined;
+  const result = await transitionAdmittedNanoHostRuntimeTarget(
+    storage,
+    normalized,
+    closeIdentity ? { closeIdentity } : undefined
+  );
   if (result.state !== 'ready') throw new Error(`NanoHost fixture transition: ${result.reason}`);
   if (!result.value) throw new Error('NanoHost fixture transition has no current target.');
   return result.value;
