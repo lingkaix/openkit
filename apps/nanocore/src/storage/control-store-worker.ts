@@ -6893,10 +6893,8 @@ function flush(owner: OwnedDatabase): void {
       };
     }
 
-    if (
-      request.preparedSchemaApplication &&
-      !v101.stages.some(({ stage }) => stage === 'history-publication')
-    ) {
+    // Schema has exactly two stages. Only history can have run before the SQL outcome.
+    if (request.preparedSchemaApplication && v101.stages.length === 0) {
       finalizeCellPreDecidingNotCommitted(stageCellFor(v101, 'history-publication'));
       v101.stages.push({
         stage: 'history-publication',

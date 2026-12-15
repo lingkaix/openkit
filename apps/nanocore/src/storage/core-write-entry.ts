@@ -2671,8 +2671,13 @@ export function createCoreWriteEntry<
       (other.command.operation === 'schema-application' && !other.physicalForecasted)
     )
       return false;
-    // A single writer orders its own SQL. Separate openings can share a host.
-    if (entry.command.database === other.command.database) return false;
+    // One Worker orders synchronous cuts even when a completed ACK is delayed.
+    // Schema also guards the interval between forecast and publication on other openings.
+    if (
+      entry.command.database === other.command.database ||
+      (entry.host === other.host && !entry.workspacePrefix && !other.workspacePrefix)
+    )
+      return false;
     return readsWrite(entry, other.command) || readsWrite(other, entry.command);
   };
 
