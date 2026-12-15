@@ -1431,7 +1431,12 @@ describe('per-kind admission and stored metadata', () => {
     ]);
     expect(admitted.outboxOps).toEqual([]);
     expect(parseCallerSettlementMeta('image', imageSpec, null, imageId)).toEqual(imageMeta());
-    expect(parseStoredSettlementMetaJson('image', imageSpec, null, imageId)).toEqual(imageMeta());
+    expect(() => parseStoredSettlementMetaJson('image', imageSpec, null, imageId)).toThrow(
+      expect.objectContaining({
+        name: 'NanoHostDesiredObjectsRefusal',
+        code: 'nanohost_object_protocol_fault',
+      })
+    );
     const preparedWithoutDigest = {
       operation: 'image.acquire',
       authoredArtifactId: 'ar_01950000000070008000000000000001',
