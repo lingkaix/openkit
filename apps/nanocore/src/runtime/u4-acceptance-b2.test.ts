@@ -526,8 +526,9 @@ it('D13 B05 S7 invalid Sandbox failure evidence cannot abort an authenticated in
       detail: { failureCode: 'effect_failed', outcomeDigest: imageDigest, storageEvidence: {} },
     })
   ).resolves.toHaveProperty('objects');
+  // 20:59Z ruling item 6 (bc5d759c4): a contradictory final leaves the object absent.
   expect(f.object(sandbox)).toMatchObject({
-    want: 'run',
+    want: 'absent',
     lastStatus: { phase: 'failed', cause: 'contradictory_final' },
   });
   expect(step()).toEqual({ phase: 'closed', state: 'failed' });
