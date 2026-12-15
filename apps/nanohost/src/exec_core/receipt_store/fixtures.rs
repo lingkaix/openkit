@@ -76,12 +76,17 @@ impl SharedReceiptStore {
         key: &ReceiptKey,
         expected_origin_epoch: &str,
     ) -> std::io::Result<()> {
+        let expected_outcome_digest = self
+            .snapshot()
+            .settled_outcome_digest_for_key(key, expected_origin_epoch)
+            .unwrap_or_default();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.writer_tx
             .send(ReceiptWriterCmd::Retire {
                 permit: ReceiptRetirePermit::mint_from_t18(
                     key.clone(),
                     expected_origin_epoch.to_owned(),
+                    expected_outcome_digest,
                 ),
                 reply: WriterReply::Sync(tx),
             })

@@ -74,6 +74,14 @@ impl SettledRecordForAck {
             }
         }
     }
+
+    fn outcome_digest(&self) -> &str {
+        self.0
+            .outcome
+            .as_ref()
+            .expect("SettledRecordForAck always holds outcome")
+            .outcome_digest()
+    }
 }
 
 /// Linear, non-`Clone` retirement permit minted exclusively inside `exec_core` on `HostKernel`
@@ -81,21 +89,28 @@ impl SettledRecordForAck {
 pub struct ReceiptRetirePermit {
     key: ReceiptKey,
     expected_origin_epoch: String,
+    expected_outcome_digest: String,
 }
 
 impl ReceiptRetirePermit {
-    pub(super) fn mint_from_t18(key: ReceiptKey, expected_origin_epoch: String) -> Self {
+    pub(super) fn mint_from_t18(
+        key: ReceiptKey,
+        expected_origin_epoch: String,
+        expected_outcome_digest: String,
+    ) -> Self {
         Self {
             key,
             expected_origin_epoch,
+            expected_outcome_digest,
         }
     }
 }
 
 enum PrepareAdmit {
-    AlreadyDone(GuardedReceiptAdmission),
+    AlreadyDone(#[cfg_attr(not(test), allow(dead_code))] GuardedReceiptAdmission),
     ReadyToWrite(ReceiptRecord),
     Quarantine { reason: &'static str, err: String },
+    IdentityFault(String),
     Reject(String),
 }
 
@@ -103,6 +118,7 @@ enum PrepareSettle {
     AlreadySettled,
     ReadyToWrite(Box<ReceiptRecord>),
     Quarantine { reason: &'static str, err: String },
+    IdentityFault(String),
     Reject(String),
 }
 
@@ -110,6 +126,7 @@ enum PrepareRetire {
     AlreadyDone,
     ReadyToRetire(Box<SettledRecordForAck>),
     Quarantine { reason: &'static str, err: io::Error },
+    IdentityFault(io::Error),
     Reject(io::Error),
 }
 
@@ -334,6 +351,14 @@ impl CreateOutcome {
                 outcome_digest
                     .strip_prefix("sha256:")
                     .is_some_and(crate::contract::Contract::hex_id)
+            }
+        }
+    }
+
+    fn outcome_digest(&self) -> &str {
+        match self {
+            Self::Created { outcome_digest } | Self::EffectFailed { outcome_digest, .. } => {
+                outcome_digest
             }
         }
     }
@@ -597,12 +622,84 @@ impl ReceiptStore {
         }
     }
 
+    /// Evaluates Create/Stop admission against a verified committed `ReceiptRecord` selected by
+    /// `ReceiptStoreFrame::resolve_key` (R2-2 Part A single decider).
+    fn match_committed_admission(
+        previous: &ReceiptRecord,
+        key: &ReceiptKey,
+        current_physical_epoch: &str,
+    ) -> Result<GuardedReceiptAdmission, String> {
+        match key {
+            ReceiptKey::Create {
+                attempt_id,
+                sandbox_id,
+                incarnation_id,
+                storage_ref,
+                attachment_generation,
+                ..
+            } => {
+                if previous.operation != "sandbox.create"
+                    || previous.origin_physical_epoch != current_physical_epoch
+                    || previous.attempt_id != *attempt_id
+                    || previous.sandbox_id != *sandbox_id
+                    || previous.incarnation_id != *incarnation_id
+                    || previous.storage_ref != *storage_ref
+                    || previous.attachment_generation != *attachment_generation
+                {
+                    return Err("create receipt key mismatch".to_owned());
+                }
+                match &previous.outcome {
+                    None => Ok(GuardedReceiptAdmission::PendingInFlight),
+                    Some(outcome) => Ok(GuardedReceiptAdmission::Replay(
+                        SettledReceiptEvidence::Create(outcome.clone()),
+                    )),
+                }
+            }
+            ReceiptKey::Stop {
+                sandbox_id,
+                incarnation_id,
+                ..
+            } => {
+                if previous.operation != "sandbox.delete"
+                    || previous.origin_physical_epoch != current_physical_epoch
+                    || previous.sandbox_id != *sandbox_id
+                    || previous.incarnation_id != *incarnation_id
+                    || previous.attempt_id != *incarnation_id
+                {
+                    return Err("stop receipt key mismatch".to_owned());
+                }
+                let scope_digest = previous
+                    .extensions
+                    .get("scopeDigest")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                match &previous.outcome {
+                    None => Ok(GuardedReceiptAdmission::PendingInFlight),
+                    Some(CreateOutcome::Created { outcome_digest }) => {
+                        Ok(GuardedReceiptAdmission::Replay(
+                            SettledReceiptEvidence::StopDeleted {
+                                storage_ref: previous.storage_ref.clone(),
+                                scope_digest,
+                                attachment_generation: previous.attachment_generation,
+                                outcome_digest: outcome_digest.clone(),
+                            },
+                        ))
+                    }
+                    Some(CreateOutcome::EffectFailed { .. }) => {
+                        Err("stop receipt contains invalid effect_failed outcome".to_owned())
+                    }
+                }
+            }
+        }
+    }
+
     /// Worker-thread guarded Create/Stop admission implementing D6 + Delta 1.
     /// Read-only admission prepare step (R2-2 Part A): replays and intact logical mismatches return
     /// without touching disk; pre-existing `.tmp` or corrupt bytes signal quarantine.
     fn prepare_admit(&self, key: &ReceiptKey) -> PrepareAdmit {
         if self.check_identity().is_err() {
-            return PrepareAdmit::Reject("receipt store identity invalid".to_owned());
+            return PrepareAdmit::IdentityFault("receipt store identity invalid".to_owned());
         }
         match key {
             ReceiptKey::Create {
@@ -769,7 +866,7 @@ impl ReceiptStore {
         settlement: GuardedReceiptSettlement,
     ) -> PrepareSettle {
         if self.check_identity().is_err() {
-            return PrepareSettle::Reject("receipt store identity invalid".to_owned());
+            return PrepareSettle::IdentityFault("receipt store identity invalid".to_owned());
         }
         match (key, settlement) {
             (
@@ -971,10 +1068,16 @@ impl ReceiptStore {
     }
 
     /// Read-only retirement prepare step (R2-1 B4 + R2-2 Part A): requires `SettledRecordForAck`
-    /// (`record.outcome.is_some()`) in EVERY Epoch and full exact owner match.
-    fn prepare_retire(&self, key: &ReceiptKey, expected_origin_epoch: &str) -> PrepareRetire {
+    /// (`record.outcome.is_some()`) in EVERY Epoch, full exact owner match, AND exact settled
+    /// outcome digest match (changed outcome on disk quarantines instead of unlinking).
+    fn prepare_retire(
+        &self,
+        key: &ReceiptKey,
+        expected_origin_epoch: &str,
+        expected_outcome_digest: &str,
+    ) -> PrepareRetire {
         if let Err(err) = self.check_identity() {
-            return PrepareRetire::Reject(err);
+            return PrepareRetire::IdentityFault(err);
         }
         let request_id = receipt_key_request_id(key);
         if !crate::contract::Contract::hex_id(request_id) {
@@ -992,10 +1095,17 @@ impl ReceiptStore {
         }
         match self.read_record(request_id) {
             Ok(record) => match SettledRecordForAck::try_from_record(record) {
-                Ok(settled) if settled.matches_key(key, expected_origin_epoch) => {
-                    PrepareRetire::ReadyToRetire(Box::new(settled))
+                Ok(settled) if !settled.matches_key(key, expected_origin_epoch) => {
+                    PrepareRetire::Reject(invalid())
                 }
-                _ => PrepareRetire::Reject(invalid()),
+                Ok(settled) if settled.outcome_digest() != expected_outcome_digest => {
+                    PrepareRetire::Quarantine {
+                        reason: "settled_outcome_digest_changed",
+                        err: invalid(),
+                    }
+                }
+                Ok(settled) => PrepareRetire::ReadyToRetire(Box::new(settled)),
+                Err(_) => PrepareRetire::Reject(invalid()),
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => PrepareRetire::AlreadyDone,
             Err(error) => PrepareRetire::Quarantine {
@@ -1364,10 +1474,18 @@ impl ReceiptStore {
         key: &ReceiptKey,
         expected_origin_epoch: &str,
     ) -> io::Result<()> {
-        match self.prepare_retire(key, expected_origin_epoch) {
+        let request_id = receipt_key_request_id(key);
+        let expected_digest = self
+            .read_record(request_id)
+            .ok()
+            .and_then(|r| r.outcome.map(|o| o.outcome_digest().to_owned()))
+            .unwrap_or_default();
+        match self.prepare_retire(key, expected_origin_epoch, &expected_digest) {
             PrepareRetire::AlreadyDone => Ok(()),
             PrepareRetire::ReadyToRetire(settled) => self.commit_retire_on_disk(*settled),
-            PrepareRetire::Quarantine { err, .. } | PrepareRetire::Reject(err) => Err(err),
+            PrepareRetire::Quarantine { err, .. }
+            | PrepareRetire::IdentityFault(err)
+            | PrepareRetire::Reject(err) => Err(err),
         }
     }
 
@@ -1385,7 +1503,9 @@ impl ReceiptStore {
                     key.clone(),
                 )))
             }
-            PrepareAdmit::Quarantine { err, .. } | PrepareAdmit::Reject(err) => Err(err),
+            PrepareAdmit::Quarantine { err, .. }
+            | PrepareAdmit::IdentityFault(err)
+            | PrepareAdmit::Reject(err) => Err(err),
         }
     }
 
@@ -2165,6 +2285,16 @@ mod snapshot_view {
         let old = root.swap(Arc::new(frame.clone()));
         drop(old);
     }
+
+    pub(super) fn publish_identity_fault_direct(
+        root: &ArcSwap<ReceiptStoreFrame>,
+        frame: &mut ReceiptStoreFrame,
+    ) {
+        frame.identity_healthy = false;
+        frame.published_version = frame.published_version.saturating_add(1);
+        let old = root.swap(Arc::new(frame.clone()));
+        drop(old);
+    }
 }
 
 use snapshot_view::{ReceiptStoreFrame, ResolvedKey, WriterMutationGuard};
@@ -2211,6 +2341,25 @@ impl ReceiptIndexSnapshot {
         }
     }
 
+    /// Returns the committed settled `outcome_digest` for `(key, expected_origin_epoch)` strictly
+    /// via `resolve_key` (R2-1 B4: binds a T18 `ReceiptRetirePermit` to the exact settled outcome).
+    pub(super) fn settled_outcome_digest_for_key(
+        &self,
+        key: &ReceiptKey,
+        expected_origin_epoch: &str,
+    ) -> Option<String> {
+        let frame = self.root.load();
+        let req_id = receipt_key_request_id(key);
+        let ResolvedKey::Committed(record) = frame.resolve_key(req_id) else {
+            return None;
+        };
+        let settled = SettledRecordForAck::try_from_record(record.clone()).ok()?;
+        if !settled.matches_key(key, expected_origin_epoch) {
+            return None;
+        }
+        Some(settled.outcome_digest().to_owned())
+    }
+
     /// Read-only settled Stop evidence lookup used by `HostKernel::schedule` before counting
     /// `exec:aggregate` capacity (U2 / U8). Zero locks, zero disk I/O.
     pub(super) fn settled_stop_evidence(&self, key: &ReceiptKey) -> Option<(String, String, u64)> {
@@ -2254,21 +2403,25 @@ impl ReceiptIndexSnapshot {
             },
             ResolvedKey::Absent => DurableRequestStatus::Free,
             ResolvedKey::Committed(record) => {
-                let same_owner = if is_stop {
-                    record.operation == "sandbox.delete"
-                        && record.origin_physical_epoch == spec.origin_physical_epoch
-                        && record.sandbox_id == spec.sandbox_id
-                        && record.incarnation_id == spec.incarnation_id
-                        && record.attempt_id == spec.incarnation_id
-                } else {
-                    record.operation == "sandbox.create"
-                        && record.origin_physical_epoch == spec.origin_physical_epoch
-                        && record.sandbox_id == spec.sandbox_id
-                        && record.incarnation_id == spec.incarnation_id
-                        && record.attempt_id == spec.lease_id
-                        && record.storage_ref == spec.storage.storage_ref
-                        && record.attachment_generation == spec.storage.attachment_generation
-                };
+                // Current-Epoch Runs require exact origin_physical_epoch match; prior-Epoch
+                // read-only queries still require exact role, incarnation, sandbox, attempt, and
+                // storage tuple match (R2-1 B1 + R1-H04/R2-2 check_pending_receipt).
+                let epoch_matches = record.origin_physical_epoch == spec.origin_physical_epoch
+                    || spec.origin_physical_epoch != frame.current_physical_epoch();
+                let same_owner = epoch_matches
+                    && if is_stop {
+                        record.operation == "sandbox.delete"
+                            && record.sandbox_id == spec.sandbox_id
+                            && record.incarnation_id == spec.incarnation_id
+                            && record.attempt_id == spec.incarnation_id
+                    } else {
+                        record.operation == "sandbox.create"
+                            && record.sandbox_id == spec.sandbox_id
+                            && record.incarnation_id == spec.incarnation_id
+                            && record.attempt_id == spec.lease_id
+                            && record.storage_ref == spec.storage.storage_ref
+                            && record.attachment_generation == spec.storage.attachment_generation
+                    };
                 if same_owner {
                     DurableRequestStatus::SameOwner
                 } else {
@@ -2602,9 +2755,66 @@ impl SharedReceiptStore {
                             continue;
                         }
                         let req_id = receipt_key_request_id(&key).to_owned();
+                        if store.check_identity().is_err() {
+                            snapshot_view::publish_identity_fault_direct(
+                                &writer_root,
+                                &mut writer_frame,
+                            );
+                            reply.send(Err("receipt store identity invalid".to_owned()));
+                            continue;
+                        }
+                        match writer_frame.resolve_key(&req_id) {
+                            ResolvedKey::Quarantined(reason) => {
+                                reply.send(Err(format!("receipt key quarantined: {reason}")));
+                                continue;
+                            }
+                            ResolvedKey::IdentityUncertain => {
+                                reply.send(Err("receipt store identity uncertain".to_owned()));
+                                continue;
+                            }
+                            ResolvedKey::InProgress => {
+                                reply.send(Err("receipt key write in progress".to_owned()));
+                                continue;
+                            }
+                            ResolvedKey::InvalidKey => {
+                                reply.send(Err("receipt admission key invalid".to_owned()));
+                                continue;
+                            }
+                            ResolvedKey::Retired => {
+                                reply.send(Err("receipt key already retired".to_owned()));
+                                continue;
+                            }
+                            ResolvedKey::Committed(existing) => {
+                                reply.send(
+                                    ReceiptStore::match_committed_admission(
+                                        existing,
+                                        &key,
+                                        writer_frame.current_physical_epoch(),
+                                    )
+                                    .map(Ok),
+                                );
+                                continue;
+                            }
+                            ResolvedKey::Absent => {}
+                        }
                         match store.prepare_admit(&key) {
-                            PrepareAdmit::AlreadyDone(admission) => {
-                                reply.send(Ok(Ok(admission)));
+                            PrepareAdmit::AlreadyDone(_) => {
+                                snapshot_view::publish_quarantine_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id,
+                                    "unexpected_unindexed_record",
+                                );
+                                reply.send(Err(
+                                    "unexpected unindexed receipt record on disk".to_owned()
+                                ));
+                            }
+                            PrepareAdmit::IdentityFault(err) => {
+                                snapshot_view::publish_identity_fault_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                );
+                                reply.send(Err(err));
                             }
                             PrepareAdmit::Reject(err) => {
                                 reply.send(Err(err));
@@ -2674,9 +2884,27 @@ impl SharedReceiptStore {
                         {
                             live_owners.remove(&req_id);
                         }
+                        match writer_frame.resolve_key(&req_id) {
+                            ResolvedKey::Quarantined(reason) => {
+                                reply.send(Err(format!("receipt key quarantined: {reason}")));
+                                continue;
+                            }
+                            ResolvedKey::IdentityUncertain => {
+                                reply.send(Err("receipt store identity uncertain".to_owned()));
+                                continue;
+                            }
+                            _ => {}
+                        }
                         match store.prepare_settle(&key, settlement) {
                             PrepareSettle::AlreadySettled => {
                                 reply.send(Ok(()));
+                            }
+                            PrepareSettle::IdentityFault(err) => {
+                                snapshot_view::publish_identity_fault_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                );
+                                reply.send(Err(err));
                             }
                             PrepareSettle::Reject(err) => {
                                 reply.send(Err(err));
@@ -2732,6 +2960,14 @@ impl SharedReceiptStore {
                             reply.send(Err(
                                 "receipt key still has an active live owner".to_owned()
                             ));
+                            continue;
+                        }
+                        if store.check_identity().is_err() {
+                            snapshot_view::publish_identity_fault_direct(
+                                &writer_root,
+                                &mut writer_frame,
+                            );
+                            reply.send(Err("receipt store identity invalid".to_owned()));
                             continue;
                         }
                         // Re-verify from synced disk state (including quarantined keys, R2-2).
@@ -2810,9 +3046,27 @@ impl SharedReceiptStore {
                         {
                             live_owners.remove(&req_id);
                         }
+                        match writer_frame.resolve_key(&req_id) {
+                            ResolvedKey::Quarantined(reason) => {
+                                reply.send(Err(format!("receipt key quarantined: {reason}")));
+                                continue;
+                            }
+                            ResolvedKey::IdentityUncertain => {
+                                reply.send(Err("receipt store identity uncertain".to_owned()));
+                                continue;
+                            }
+                            _ => {}
+                        }
                         match store.prepare_settle(&key, settlement) {
                             PrepareSettle::AlreadySettled => {
                                 reply.send(Ok(()));
+                            }
+                            PrepareSettle::IdentityFault(err) => {
+                                snapshot_view::publish_identity_fault_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                );
+                                reply.send(Err(err));
                             }
                             PrepareSettle::Reject(err) => {
                                 reply.send(Err(err));
@@ -2860,6 +3114,13 @@ impl SharedReceiptStore {
                         match store.prepare_admit(&key) {
                             PrepareAdmit::AlreadyDone(admission) => {
                                 reply.send(Ok(admission));
+                            }
+                            PrepareAdmit::IdentityFault(err) => {
+                                snapshot_view::publish_identity_fault_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                );
+                                reply.send(Err(err));
                             }
                             PrepareAdmit::Reject(err) => {
                                 reply.send(Err(err));
@@ -2910,9 +3171,27 @@ impl SharedReceiptStore {
                         reply,
                     } => {
                         let req_id = receipt_key_request_id(&key).to_owned();
+                        match writer_frame.resolve_key(&req_id) {
+                            ResolvedKey::Quarantined(reason) => {
+                                reply.send(Err(format!("receipt key quarantined: {reason}")));
+                                continue;
+                            }
+                            ResolvedKey::IdentityUncertain => {
+                                reply.send(Err("receipt store identity uncertain".to_owned()));
+                                continue;
+                            }
+                            _ => {}
+                        }
                         match store.prepare_settle(&key, settlement) {
                             PrepareSettle::AlreadySettled => {
                                 reply.send(Ok(()));
+                            }
+                            PrepareSettle::IdentityFault(err) => {
+                                snapshot_view::publish_identity_fault_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                );
+                                reply.send(Err(err));
                             }
                             PrepareSettle::Reject(err) => {
                                 reply.send(Err(err));
@@ -2984,6 +3263,7 @@ impl SharedReceiptStore {
                         let ReceiptRetirePermit {
                             key,
                             expected_origin_epoch,
+                            expected_outcome_digest,
                         } = permit;
                         let req_id = receipt_key_request_id(&key).to_owned();
                         if live_owners.contains_key(&req_id) {
@@ -2992,9 +3272,41 @@ impl SharedReceiptStore {
                             )));
                             continue;
                         }
-                        match store.prepare_retire(&key, &expected_origin_epoch) {
+                        match writer_frame.resolve_key(&req_id) {
+                            ResolvedKey::Quarantined(reason) => {
+                                reply.send(Err(io::Error::other(format!(
+                                    "receipt key quarantined: {reason}"
+                                ))));
+                                continue;
+                            }
+                            ResolvedKey::IdentityUncertain => {
+                                reply.send(Err(io::Error::other(
+                                    "receipt store identity uncertain",
+                                )));
+                                continue;
+                            }
+                            ResolvedKey::InProgress => {
+                                reply.send(Err(io::Error::other(
+                                    "receipt key write in progress",
+                                )));
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        match store.prepare_retire(
+                            &key,
+                            &expected_origin_epoch,
+                            &expected_outcome_digest,
+                        ) {
                             PrepareRetire::AlreadyDone => {
                                 reply.send(Ok(()));
+                            }
+                            PrepareRetire::IdentityFault(err) => {
+                                snapshot_view::publish_identity_fault_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                );
+                                reply.send(Err(err));
                             }
                             PrepareRetire::Reject(err) => {
                                 reply.send(Err(err));
@@ -3044,7 +3356,14 @@ impl SharedReceiptStore {
                         }
                     }
                     ReceiptWriterCmd::CheckIdentity { reply } => {
-                        reply.send(store.check_identity());
+                        let res = store.check_identity();
+                        if res.is_err() {
+                            snapshot_view::publish_identity_fault_direct(
+                                &writer_root,
+                                &mut writer_frame,
+                            );
+                        }
+                        reply.send(res);
                     }
                     ReceiptWriterCmd::ReleaseOwner { req_id, owner_id } => {
                         if live_owners.get(&req_id) == Some(&owner_id) {

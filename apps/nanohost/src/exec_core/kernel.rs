@@ -1468,13 +1468,6 @@ impl HostKernel {
             (spec.create_request_id.as_str(), false),
             (spec.delete_request_id.as_str(), true),
         ];
-        // A prior-Epoch Sandbox's StartObject never executes Docker or writes a receipt — it
-        // only reads the shared snapshot to report `prior_epoch_receipt` (`"unknown"` when a key
-        // is in-progress/uncertain, R1-H04 / R2-2). Conflicts still fail closed as `NeverStarted`.
-        let is_prior_epoch = self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.physical_epoch != spec.origin_physical_epoch);
         let mut deferred = false;
         for (req_id, is_stop) in pairs {
             if let Some(existing) = self.request_id_owners.get(req_id)
@@ -1492,9 +1485,7 @@ impl HostKernel {
             match receipt_index.check_durable_request_owner(req_id, is_stop, &spec) {
                 DurableRequestStatus::Free | DurableRequestStatus::SameOwner => {}
                 DurableRequestStatus::PendingOrUncertain => {
-                    if !is_prior_epoch {
-                        deferred = true;
-                    }
+                    deferred = true;
                 }
                 DurableRequestStatus::Conflict {
                     owner_incarnation_id,

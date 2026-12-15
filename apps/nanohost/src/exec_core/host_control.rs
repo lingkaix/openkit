@@ -2178,10 +2178,16 @@ impl HostControl {
                             storage_ref,
                             attachment_generation,
                         );
-                        permits.push(super::receipt_store::ReceiptRetirePermit::mint_from_t18(
-                            create_key,
-                            origin_physical_epoch.clone(),
-                        ));
+                        if let Some(expected_digest) = self
+                            .driver_index
+                            .settled_outcome_digest_for_key(&create_key, &origin_physical_epoch)
+                        {
+                            permits.push(super::receipt_store::ReceiptRetirePermit::mint_from_t18(
+                                create_key,
+                                origin_physical_epoch.clone(),
+                                expected_digest,
+                            ));
+                        }
                     }
                     if retire_stop {
                         let stop_key = super::receipt_store::ReceiptStore::stop_key(
@@ -2189,10 +2195,16 @@ impl HostControl {
                             sandbox_id,
                             incarnation_id,
                         );
-                        permits.push(super::receipt_store::ReceiptRetirePermit::mint_from_t18(
-                            stop_key,
-                            origin_physical_epoch,
-                        ));
+                        if let Some(expected_digest) = self
+                            .driver_index
+                            .settled_outcome_digest_for_key(&stop_key, &origin_physical_epoch)
+                        {
+                            permits.push(super::receipt_store::ReceiptRetirePermit::mint_from_t18(
+                                stop_key,
+                                origin_physical_epoch,
+                                expected_digest,
+                            ));
+                        }
                     }
                     if !permits.is_empty() {
                         out.push(ControlAction::RetireSandboxReceipts {
