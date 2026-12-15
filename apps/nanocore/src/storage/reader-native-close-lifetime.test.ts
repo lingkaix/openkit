@@ -18,6 +18,7 @@ import {
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { readUserEvidence } from '../test-support/user-read-evidence.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { lightAppDbPath, openExistingAppDb } from './app-db.js';
 import { getWorkspaceProductReadHandle } from './control-store-product-records.js';
@@ -28,7 +29,7 @@ import {
 import { openCoreDb, openCoreReadDb, openUserReadDb, openWorkspaceReadDb } from './db.js';
 import { coreDbPath, ensureLayout, userDbPath, workspaceDbPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
-import { openInitializedUserReadDb } from './server-owner-bindings.js';
+import { initializeUserStorage } from './server-owner-bindings.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 type ObservedWorker = NativeWorker & {
@@ -256,10 +257,7 @@ async function fixture(kind: 'core' | 'user' | 'workspace' | 'app') {
       contentMount: scope.contentMount,
     });
   }
-  if (kind === 'user') {
-    const initialized = await openInitializedUserReadDb(client, root, userId);
-    initialized.sqlite.close();
-  }
+  if (kind === 'user') await initializeUserStorage(client, root, userId);
   const path =
     kind === 'core'
       ? coreDbPath(root)
@@ -343,13 +341,13 @@ it.each(['core', 'user', 'workspace', 'app'] as const)(
   30_000
 );
 
-it('joins an accepted first User open ACK and the actual future Main reader before physical close', async () => {
+it('joins an accepted first User open ACK before physical close and serves the current journal', async () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-first-reader-close-'));
   ensureLayout(root);
   const path = userDbPath(root, FIXTURE_LOCAL_USER_ID);
   expect(existsSync(path)).toBe(false);
   const gate = arm(path);
-  Atomics.store(gate, 0, 1); // Accepted acquisition remains live before any Main reader exists.
+  Atomics.store(gate, 0, 1); // Accepted acquisition remains live before the original open ACK.
   observation.holdOpenAck = true;
   let captured!: () => void;
   const capturedAck = new Promise<void>((resolve) => {
@@ -357,17 +355,18 @@ it('joins an accepted first User open ACK and the actual future Main reader befo
   });
   observation.openAckCaptured = captured;
   const client = getControlStoreWorkerClient();
-  let reader: Awaited<ReturnType<typeof openInitializedUserReadDb>> | undefined;
   let close: Promise<void> | undefined;
   onTestFinished(async () => {
     observation.holdOpenAck = false;
-    if (reader?.sqlite.open) reader.sqlite.close();
     Atomics.store(gate, 0, 0);
     await close?.catch(() => {});
     await shutdownControlStoreWorkerClient();
     rmSync(root, { recursive: true, force: true });
   });
-  const opening = openInitializedUserReadDb(client, root, FIXTURE_LOCAL_USER_ID);
+  let settled = false;
+  const opening = initializeUserStorage(client, root, FIXTURE_LOCAL_USER_ID).then(() => {
+    settled = true;
+  });
   await capturedAck;
   const worker = observation.paths.get(path)!;
   expect(worker).toBeDefined();
@@ -379,24 +378,20 @@ it('joins an accepted first User open ACK and the actual future Main reader befo
   try {
     await nextTurn();
     await Promise.race([worker.observe(path), outcome]);
-    expect(
-      Atomics.load(gate, 2),
-      'accepted future User reader before original open ACK delivery'
-    ).toBe(0);
+    expect(Atomics.load(gate, 2), 'physical close before the original User open ACK').toBe(0);
+    expect(settled).toBe(false);
     worker.releaseOpenAck();
-    reader = await opening;
-    assertReader(reader.sqlite);
+    await opening;
+    const reading = client.readUserSnapshot(root, FIXTURE_LOCAL_USER_ID, 'user.readiness', []);
     await nextTurn();
     await Promise.race([worker.observe(path), outcome]);
-    expect(reader.sqlite.open).toBe(true);
-    expect(
-      Atomics.load(gate, 2),
-      'actual future User reader after original open ACK delivery'
-    ).toBe(0);
+    expect(Atomics.load(gate, 2), 'physical close while the named User read is outstanding').toBe(
+      0
+    );
+    expect(await reading).toEqual({ state: 'ready', value: true });
   } finally {
     if (observation.holdOpenAck) worker.releaseOpenAck();
-    reader ??= await opening;
-    if (reader.sqlite.open) reader.sqlite.close();
+    await opening;
     Atomics.store(gate, 0, 0);
     await outcome;
   }
@@ -406,6 +401,16 @@ it('joins an accepted first User open ACK and the actual future Main reader befo
   expect(Atomics.load(gate, 3)).toBe(0);
   expect(existsSync(`${path}-wal`)).toBe(false);
   expect(existsSync(`${path}-shm`)).toBe(false);
+  const journal = JSON.parse(
+    readFileSync(new URL('../../drizzle/user/meta/_journal.json', import.meta.url), 'utf8')
+  ) as { entries: Array<{ when: number }> };
+  expect(
+    readUserEvidence<{ created_at: number }>(
+      root,
+      FIXTURE_LOCAL_USER_ID,
+      'SELECT created_at FROM __drizzle_migrations ORDER BY created_at'
+    ).map((row) => row.created_at)
+  ).toEqual(journal.entries.map((entry) => entry.when).sort((a, b) => a - b));
 }, 30_000);
 
 it('retains failed cached physical reader close as a failure on explicit scoped retry', async () => {

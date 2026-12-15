@@ -2,7 +2,7 @@
 /** Storage65: a retiring physical generation excludes later admissions while earlier readers finish. */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Worker as NativeWorker } from 'node:worker_threads';
@@ -26,6 +26,7 @@ import {
 } from '../runtime/execution-attempt-records.js';
 import { readExecutionJournalRoot } from '../runtime/execution-journal.js';
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
+import { commandInputHash } from '../runtime/idempotent-command.js';
 import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import { upsertWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
 import { prepareWorkerTurnJournalIntents } from '../runtime/worker-governance-turn-executor.js';
@@ -35,6 +36,8 @@ import {
 } from '../scheduler-records.js';
 import {
   openAdmittedTestNanoHost,
+  readAdmittedBackendSession,
+  readAdmittedNanoHostAggregate,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
@@ -48,6 +51,7 @@ import {
   disposeTestStore,
   openTestNativeWorkspace,
 } from '../test-support/store.js';
+import { readUserEvidence } from '../test-support/user-read-evidence.js';
 import {
   readPublishedWorkspaceRevision,
   recordWorkspaceOwnerMembership,
@@ -66,14 +70,23 @@ import {
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import { inventoryRegularFiles } from './data-root-backup.js';
-import { openCoreDb, openWorkspaceDb, openWorkspaceReadDb, serverStoragePath } from './db.js';
+import {
+  type CoreDb,
+  openCoreDb,
+  openWorkspaceDb,
+  openWorkspaceReadDb,
+  serverStoragePath,
+} from './db.js';
 import { readDataRootLayoutMarker, userDbPath, workspaceDbPath } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import { NanoHostWorkerRecoveryState } from './nanohost-recovery-codecs.js';
+import { type NanoHostRecoveryLease, NanoHostRecoveryRefusal } from './nanohost-recovery-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
-import { openInitializedUserReadDb } from './server-owner-bindings.js';
+import { initializeUserStorage } from './server-owner-bindings.js';
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
+import type { StorageResult } from './storage-owner.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 const observation = vi.hoisted(() => ({
@@ -485,67 +498,59 @@ it('refuses late User OPEN and reader acquisition while preserving the earlier a
     captured = resolve;
   });
   observation.userAckCaptured = captured;
-  let acceptedReader: Awaited<ReturnType<typeof openInitializedUserReadDb>> | undefined;
-  const accepted = openInitializedUserReadDb(f.client, f.root, f.userId);
+  let acceptedSettled = false;
+  const accepted = initializeUserStorage(f.client, f.root, f.userId).then(() => {
+    acceptedSettled = true;
+  });
   await ack;
   const userCommand = command(key, true),
     entered = draining(path),
     closing = result(f.client.close(key));
   await entered;
-  let lateOpen: Outcome<void> | undefined,
-    lateRead: Outcome<Awaited<ReturnType<typeof openInitializedUserReadDb>>> | undefined;
+  let lateOpen: Outcome<void> | undefined, lateRead: StorageResult<'user', boolean> | undefined;
   const lateOpening = result(f.client.open(userCommand)).then((value) => {
     lateOpen = value;
     return value;
   });
-  const lateReading = result(openInitializedUserReadDb(f.client, f.root, f.userId)).then(
-    (value) => {
+  const lateReading = f.client
+    .readUserSnapshot(f.root, f.userId, 'user.readiness', [])
+    .then((value) => {
       lateRead = value;
       return value;
-    }
-  );
+    });
+  let migrationTimestamps: number[] = [];
+  let closed: Outcome<void> | undefined;
   try {
     await f.client.checkpoint(f.database); // Real sibling native ACK supplies progress while the original User ACK remains held.
     expect(lateOpen).toBeDefined();
-    expect(lateRead).toBeDefined();
     expectBusy(lateOpen!);
-    expectBusy(lateRead!);
+    expect(lateRead).toBeDefined();
+    expect(lateRead).toMatchObject({ state: 'unavailable', reason: 'busy' });
     expect(posted('open', key)).toHaveLength(1);
+    expect(posted('close', key)).toHaveLength(0);
     expect(observation.userMain).toHaveLength(0);
-    expect(posted('close', key)).toHaveLength(0);
-    observation.releaseUserAck!();
-    acceptedReader = await accepted;
-    readers.add(acceptedReader.sqlite);
-    policy(acceptedReader.sqlite);
-    const journal = JSON.parse(
-      (await import('node:fs')).readFileSync(
-        new URL('../../drizzle/user/meta/_journal.json', import.meta.url),
-        'utf8'
-      )
-    ) as { entries: Array<{ when: number }> };
-    expect(
-      acceptedReader.sqlite
-        .prepare('SELECT created_at FROM __drizzle_migrations ORDER BY created_at')
-        .pluck()
-        .all()
-    ).toEqual(journal.entries.map((entry) => entry.when).sort((a, b) => a - b));
-    await f.client.checkpoint(f.database);
-    expect(posted('close', key)).toHaveLength(0);
-    expect(observation.userMain).toHaveLength(1);
+    expect(acceptedSettled).toBe(false);
   } finally {
     observation.releaseUserAck?.();
-    acceptedReader ??= await accepted;
-    readers.add(acceptedReader.sqlite);
-    const late = await lateReading;
-    if (late.status === 'fulfilled') {
-      readers.add(late.value.sqlite);
-      if (late.value.sqlite.open) late.value.sqlite.close();
-    }
-    if (acceptedReader.sqlite.open) acceptedReader.sqlite.close();
-    await Promise.allSettled([closing, lateOpening]);
+    await accepted;
+    migrationTimestamps = readUserEvidence<{ created_at: number }>(
+      f.root,
+      f.userId,
+      'SELECT created_at FROM __drizzle_migrations ORDER BY created_at'
+    ).map((row) => row.created_at);
+    closed = await closing;
+    await Promise.allSettled([lateOpening, lateReading]);
   }
-  expect(await closing).toEqual({ status: 'fulfilled', value: undefined });
+  const journal = JSON.parse(
+    readFileSync(new URL('../../drizzle/user/meta/_journal.json', import.meta.url), 'utf8')
+  ) as { entries: Array<{ when: number }> };
+  expect(migrationTimestamps).toEqual(
+    journal.entries.map((entry) => entry.when).sort((a, b) => a - b)
+  );
+  expect(closed).toEqual({ status: 'fulfilled', value: undefined });
   expect(acknowledged('close', key)).toHaveLength(1);
+  // The late named read must already have refused while the original ACK was held.
+  expect(lateRead).toMatchObject({ state: 'unavailable', reason: 'busy' });
   clean(path);
 });
 
@@ -772,6 +777,85 @@ it('refuses a new valid same-Turn Item publication after Workspace retirement be
   ).toEqual(a.receipt);
 });
 
+/**
+ * The admitted `nanohost.backend-session` snapshot is the session.
+ * The route binding and recovery proof have no named snapshot, so they stay the committed row,
+ * with the same grant cover, canonical proof, and missing-lease refusal as the retired callback.
+ */
+async function admittedRecoveryLease(coreDb: CoreDb, lease: NanoHostRecoveryLease) {
+  const { grant, attempt } = lease;
+  if (
+    grant.attemptId !== attempt.attemptId ||
+    grant.turnId !== attempt.turnId ||
+    grant.operationId !== attempt.operationId ||
+    grant.inputRef !== attempt.inputRef ||
+    grant.bindingRef !== attempt.bindingRef ||
+    grant.deadline !== attempt.deadline ||
+    grant.backendId !== attempt.backendId
+  ) {
+    throw new Error('NanoHost recovery grant does not cover the original attempt.');
+  }
+  if (
+    grant.backendId !== 'nanohost' ||
+    grant.execution.owner.kind !== 'server' ||
+    grant.execution.executionId !== grant.attemptId ||
+    grant.deadline === null ||
+    grant.inputRef === null ||
+    grant.bindingRef === null ||
+    grant.operationId !==
+      commandInputHash({
+        attemptId: grant.attemptId,
+        inputRef: grant.inputRef,
+        operation: 'submit',
+      })
+  ) {
+    throw new NanoHostRecoveryRefusal('missing-lease');
+  }
+  const session = await readAdmittedBackendSession(coreDb, grant.attemptId);
+  if (
+    !session ||
+    session.workspaceId !== attempt.workspaceId ||
+    session.threadId !== attempt.threadId ||
+    session.launchId !== attempt.launchId ||
+    session.turnId !== grant.turnId ||
+    session.packageSnapshotId !== grant.inputRef ||
+    session.sandboxBindingRef !== grant.bindingRef
+  ) {
+    throw new NanoHostRecoveryRefusal('missing-lease');
+  }
+  if (!/^[A-Za-z0-9_:-]+$/.test(grant.attemptId)) {
+    throw new Error('NanoHost recovery attempt id is not a fixture id.');
+  }
+  const row = readAdmittedNanoHostAggregate<{ proof: string | null; route: string | null }>(
+    coreDb,
+    `SELECT worker_recovery_json AS proof, worker_route_binding_json AS route
+       FROM worker_backend_sessions WHERE attempt_id = '${grant.attemptId}'`
+  );
+  if (typeof row?.route !== 'string' || canonicalJsonText(JSON.parse(row.route)) !== row.route) {
+    throw new NanoHostRecoveryRefusal('missing-lease');
+  }
+  const binding = JSON.parse(row.route) as {
+    operationId?: string;
+    generation?: string;
+    deadline?: string;
+  };
+  if (
+    binding.operationId !== grant.operationId ||
+    binding.generation !== grant.generation ||
+    binding.deadline !== grant.deadline
+  ) {
+    throw new NanoHostRecoveryRefusal('missing-lease');
+  }
+  if (typeof row.proof !== 'string') {
+    throw new Error('NanoHost recovery has no original liveness proof.');
+  }
+  const proof = NanoHostWorkerRecoveryState.parse(JSON.parse(row.proof));
+  if (canonicalJsonText(proof) !== row.proof) {
+    throw new Error('NanoHost recovery proof is invalid.');
+  }
+  return { session, proof };
+}
+
 async function prepareColdTerminalReleaseAttempt(prefix: string) {
   const dataRoot = mkdtempSync(join(tmpdir(), prefix));
   const storage = await createAttemptAbandonmentStorage(dataRoot);
@@ -842,6 +926,12 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
   });
   if (ready.state !== 'ready' || !ready.value) throw new Error('W1 target readiness failed.');
   const target = ready.value;
+  const admitted = await native.value.owner.readRuntimeTarget(target.targetId);
+  if (admitted.state !== 'ready') {
+    throw new Error(
+      `W1 target snapshot: ${admitted.state === 'unavailable' ? admitted.reason : admitted.state}`
+    );
+  }
   const attempt = submitTestNanoHostWorkerLease(
     coreDb,
     admission,
@@ -853,7 +943,11 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
       workerInferenceTokenHash: 'b'.repeat(64),
       workerCapabilityTokenHash: 'c'.repeat(64),
     },
-    { nativePath: serverStoragePath(dataRoot, 'nanohost'), readyTarget: target }
+    {
+      nativePath: serverStoragePath(dataRoot, 'nanohost'),
+      readyTarget: target,
+      admittedTarget: admitted.value,
+    }
   );
   const { lease } = readRetainedNanoHostSubmission(coreDb, attempt.attemptId)!;
   const { grant } = lease;
@@ -898,7 +992,7 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
       sequence: consumeKey.sequence,
     },
   };
-  const session = storage.recoveryLease(lease).session;
+  const session = (await admittedRecoveryLease(coreDb, lease)).session;
   const cleanupDraft = occurrence('w1-cleanup', 'inspect-cleanup', 'worker.inspect-cleanup');
   const cleanupStep = {
     ...cleanupDraft,
@@ -993,7 +1087,7 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
     },
     { kind: 'finish-cleanup' as const },
   ]) {
-    const current = storage.recoveryLease(closingLease);
+    const current = await admittedRecoveryLease(coreDb, closingLease);
     expect(
       (
         await native.value.owner.classifyRecovery({
