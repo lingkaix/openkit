@@ -798,7 +798,7 @@ function createNanoHostWorkerLifecycleRuntime(
           cleanupNanoHostPreparation(
             coreDb,
             {
-              read: nanoHostOwner.value.read,
+              readSnapshot: nanoHostOwner.value.readSnapshot,
               commitCleanupOnly: nanoHostOwner.value.commitCleanupOnly!,
               writeStorageTransition: nanoHostOwner.value.workerStorageBinding,
             },

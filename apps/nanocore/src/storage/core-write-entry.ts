@@ -900,6 +900,8 @@ export function createCoreWriteEntry<
   };
 
   const workspacePeerQueries = {
+    'nanohost.core-workspace-unused-preparation': true,
+    'nanohost.core-workspace-preparation-occurrence': true,
     'nanohost.core-workspace-never-submitted': true,
     'nanohost.core-workspace-image-release': true,
   } satisfies Record<Extract<CoreWriteReadQueryName, `nanohost.core-workspace-${string}`>, true>;

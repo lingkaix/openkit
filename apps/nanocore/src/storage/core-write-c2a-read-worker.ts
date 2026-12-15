@@ -16,7 +16,10 @@ import {
   type CleanupProjectionInput,
   projectRuntimeCleanupView,
 } from '../runtime/administrator-cleanup-view.js';
-import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
+import {
+  findNamedAgentEnvironmentPackageSnapshot,
+  requireAgentEnvironmentPackageSnapshot,
+} from '../runtime/aep-snapshot-ledger.js';
 import {
   prepareNativeExecutionEvidence,
   type ReadCheckpointNativeEvidence,
@@ -125,7 +128,9 @@ import {
 import {
   readAdmittedNanoHostAttempt,
   readNanoHostCleanupOnly,
+  readNanoHostInitialImageDecision,
   readNanoHostPhysicalCleanupReceipt,
+  readNanoHostPreparationOccurrence,
   readNanoHostRecoveryLease,
   readRestartUnusedNanoHostPreparation,
 } from './nanohost-recovery-native.js';
@@ -755,6 +760,64 @@ const pairedQueries = {
 } as const;
 type WorkspaceEvidence = NativeCorePair & { workspaceDb: WorkspaceDb };
 const workspaceQueries = {
+  'nanohost.core-workspace-unused-preparation': (
+    { core, sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    original: ReturnType<typeof requireSchedulerExecutionAttempt>
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, original.attemptId);
+    if (
+      attempt.workspaceId !== workspaceId ||
+      !attempt.launchId ||
+      !attempt.inputRef ||
+      !isDeepStrictEqual(attempt, original)
+    )
+      return null;
+    const pkg = findNamedAgentEnvironmentPackageSnapshot(
+      workspaceDb,
+      workspaceId,
+      attempt.launchId,
+      attempt.inputRef
+    )?.snapshot;
+    return pkg
+      ? (readRestartUnusedNanoHostPreparation(core, sqlite, workspaceDb, pkg, attempt) ?? null)
+      : null;
+  },
+  'nanohost.core-workspace-preparation-occurrence': (
+    { core, sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    original: ReturnType<typeof requireSchedulerExecutionAttempt>,
+    observedAt: string
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, original.attemptId);
+    if (attempt.workspaceId !== workspaceId || !isDeepStrictEqual(attempt, original)) return null;
+    const cleanup = readNanoHostCleanupOnly(sqlite, attempt);
+    if (!cleanup || cleanup.session.workspaceId !== workspaceId) return null;
+    const { session } = cleanup;
+    const target = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
+    const pkg = findNamedAgentEnvironmentPackageSnapshot(
+      workspaceDb,
+      workspaceId,
+      session.launchId,
+      session.packageSnapshotId
+    )?.snapshot;
+    if (!pkg || !target) return null;
+    const occurrence = readNanoHostPreparationOccurrence(
+      workspaceDb,
+      sqlite,
+      pkg,
+      attempt,
+      session,
+      target,
+      cleanup
+    );
+    if (!occurrence) return null;
+    const decision =
+      occurrence === 'image'
+        ? readNanoHostInitialImageDecision(workspaceDb, pkg, attempt, session, target, observedAt)
+        : undefined;
+    return { initial: { ...cleanup, target }, occurrence, decision };
+  },
   'nanohost.core-workspace-image-release': (
     { core, sqlite, workspaceDb }: WorkspaceEvidence,
     workspaceId: string,

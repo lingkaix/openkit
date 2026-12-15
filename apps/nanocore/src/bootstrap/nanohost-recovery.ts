@@ -47,9 +47,6 @@ import {
   NanoHostRecoveryRefusal,
   prepareNanoHostCleanupOccurrence,
   readNanoHostCleanupOnly,
-  readNanoHostInitialImageDecision,
-  readNanoHostPreparationOccurrence,
-  readRestartUnusedNanoHostPreparation,
   readUnenqueuedNanoHostCleanup,
   readVerifiedStopCompleteDelete,
 } from '../storage/nanohost-recovery-native.js';
@@ -121,7 +118,7 @@ export interface BootNanoHostRecovery extends AdmittedNanoHostAttemptRecovery {
 /** A live or maintenance preparation joins this same original admitted cleanup entry. */
 export async function cleanupNanoHostPreparation(
   coreDb: CoreDb,
-  owner: Pick<NanoHostOwnerBinding, 'read' | 'commitCleanupOnly'> & {
+  owner: Pick<NanoHostOwnerBinding, 'readSnapshot' | 'commitCleanupOnly'> & {
     readonly writeStorageTransition: WriteNanoHostStorageTransition;
   },
   attempt: SchedulerExecutionAttemptRecord,
@@ -135,33 +132,21 @@ export async function cleanupNanoHostPreparation(
   unenqueued?: NanoHostUnenqueuedTurnStart
 ): Promise<WorkerBackendSessionRecord> {
   if (attempt.terminalCause === 'restart-before-effects') {
-    const observeUnused = () => {
-      const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
-      try {
-        const actual = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
-        const pkg =
-          attempt.launchId &&
-          attempt.inputRef &&
-          findNamedAgentEnvironmentPackageSnapshot(
-            workspace,
-            attempt.workspaceId,
-            attempt.launchId,
-            attempt.inputRef
-          )?.snapshot;
-        if (!isDeepStrictEqual(actual, attempt) || !pkg)
-          throw new NanoHostRecoveryRefusal('unused-preparation-unproved');
-        const evidence = owner.read((sqlite) =>
-          readRestartUnusedNanoHostPreparation(coreDb, sqlite, workspace, pkg, actual)
-        );
-        if (evidence.state !== 'ready')
-          throw new ControlStoreWorkerError('owner-recovery-required', 'unknown');
-        if (!evidence.value) throw new NanoHostRecoveryRefusal('unused-preparation-unproved');
-        return evidence.value;
-      } finally {
-        workspace.sqlite.close();
-      }
+    const observeUnused = async () => {
+      const evidence = await owner.readSnapshot('nanohost.core-workspace-unused-preparation', [
+        attempt.workspaceId,
+        attempt,
+      ]);
+      if (evidence.state !== 'ready')
+        throw new ControlStoreWorkerError('owner-recovery-required', 'unknown');
+      if (
+        !evidence.value ||
+        !isDeepStrictEqual(requireSchedulerExecutionAttempt(coreDb, attempt.attemptId), attempt)
+      )
+        throw new NanoHostRecoveryRefusal('unused-preparation-unproved');
+      return evidence.value;
     };
-    const before = observeUnused();
+    const before = await observeUnused();
     if (before.session.state === 'cleaned') return before.session;
     const ack = await owner.commitCleanupOnly({
       attemptId: attempt.attemptId,
@@ -175,7 +160,7 @@ export async function cleanupNanoHostPreparation(
       observedAt: now(),
     });
     if (ack.state === 'ready' && ack.value.state === 'cleaned') return ack.value;
-    const after = observeUnused();
+    const after = await observeUnused();
     if (after.session.state === 'cleaned') return after.session;
     if (ack.state === 'unavailable' && ack.reason !== 'recovery-required')
       throw new ControlStoreWorkerError('owner-recovery-required', 'unknown');
@@ -320,44 +305,20 @@ export async function cleanupNanoHostPreparation(
   }
   if (finish) throw new ControlProductPreconditionError();
   if (!readyBinding && attempt.operationId !== null && attempt.deadline === null) {
-    const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, initial.session.workspaceId);
     const observedAt = now();
-    let occurrence: ReturnType<typeof readNanoHostPreparationOccurrence>;
-    let decision: ReturnType<typeof readNanoHostInitialImageDecision>;
-    try {
-      const pkg = findNamedAgentEnvironmentPackageSnapshot(
-        workspace,
-        workspace.workspaceId,
-        initial.session.launchId,
-        initial.session.packageSnapshotId
-      )?.snapshot;
-      if (!pkg) throw new ControlProductPreconditionError();
-      const preparation = owner.read((sqlite) =>
-        readNanoHostPreparationOccurrence(
-          workspace,
-          sqlite,
-          pkg,
-          attempt,
-          initial.session,
-          initial.target,
-          initial
-        )
-      );
-      if (preparation.state !== 'ready' || !preparation.value)
-        throw new ControlProductPreconditionError();
-      occurrence = preparation.value;
-      if (occurrence === 'image')
-        decision = readNanoHostInitialImageDecision(
-          workspace,
-          pkg,
-          attempt,
-          initial.session,
-          initial.target,
-          observedAt
-        );
-    } finally {
-      workspace.sqlite.close();
-    }
+    const preparation = await owner.readSnapshot('nanohost.core-workspace-preparation-occurrence', [
+      attempt.workspaceId,
+      attempt,
+      observedAt,
+    ]);
+    if (
+      preparation.state !== 'ready' ||
+      !preparation.value ||
+      !isDeepStrictEqual(preparation.value.initial, initial) ||
+      !isDeepStrictEqual(requireSchedulerExecutionAttempt(coreDb, attempt.attemptId), attempt)
+    )
+      throw new ControlProductPreconditionError();
+    const { occurrence, decision } = preparation.value;
     if (occurrence === 'create-failed') {
       const acknowledged = await post(initial, { kind: 'create-failed' }, observedAt);
       if (acknowledged.state !== 'ready' || acknowledged.value.state !== 'physical-cleaned')
