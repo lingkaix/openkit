@@ -39,6 +39,9 @@ beforeAll(async () => {
       const core=openCoreDb(root);
       const db=core.sqlite;
       const calls={native:0,unsettled:0};
+      // Connection-local SQLite changes include rows changed before a rollback.
+      const total=db.prepare('SELECT total_changes()').pluck();
+      const before=total.get();
       if (options.reset) cursor=null;
       try {
         const hooks=createCoreHostObligationHooks(core,{
@@ -77,9 +80,9 @@ beforeAll(async () => {
           return store.applyNanoHostDesiredObjectsMutation(db,input,hooks,pin,new Date().toISOString(),evidence);
         }).immediate();
         if(value?.kind==='apply-sync')cursor={...value.lastSync,replyJson:JSON.stringify(value)};
-        parentPort.postMessage({ok:true,value,calls});
+        parentPort.postMessage({ok:true,value,calls,changes:total.get()-before});
       } catch(error){
-        parentPort.postMessage({ok:false,code:error.code,error:String(error.stack),calls});
+        parentPort.postMessage({ok:false,code:error.code,error:String(error.stack),calls,changes:total.get()-before});
       } finally { db.close(); }
     });
     parentPort.postMessage('ready');
@@ -107,6 +110,7 @@ interface Result {
     pendingNativeHandoffs?: unknown[];
   } | null;
   calls: { native: number; unsettled: number };
+  changes: number;
   code?: string;
   error?: string;
 }

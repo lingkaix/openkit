@@ -18,13 +18,22 @@ it('[R4 B-F1] a cursor with matching coordinates but a partial reply cannot repl
 
 it('[R4 B-F8] a stale pin cannot publish a Run in a fresh Sync', async () => {
   const f = await owner();
-  await f.send(acquireInput);
-  expect(f.object(objectId)?.contactLevel).toBe(0);
+  const admitted = await f.request(acquireInput);
+  expect(admitted.ok, admitted.error).toBe(true);
+  expect(admitted.changes).toBeGreaterThan(0);
+  const before = f.object(objectId);
+  expect(before?.contactLevel).toBe(0);
   const result = await f.request(f.inventory(0), { stalePin: true });
-  expect
-    .soft(result.value?.objects)
-    .not.toContainEqual(expect.objectContaining({ id: objectId, want: 'run' }));
+  expect.soft(result.ok).toBe(false);
+  expect.soft(result.code).toBe('nanohost_object_sync_rejected');
+  expect.soft(result.changes).toBe(0);
+  if (result.ok) {
+    expect
+      .soft(result.value?.objects)
+      .not.toContainEqual(expect.objectContaining({ id: objectId, want: 'run' }));
+  }
   expect(f.object(objectId)?.contactLevel).toBe(0);
+  expect(f.object(objectId)).toStrictEqual(before);
 });
 
 it.each([2, 3])(
