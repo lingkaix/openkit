@@ -1148,21 +1148,23 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           try {
             nativeSqlite.pragma('query_only = ON');
             nativeSqlite.pragma('busy_timeout = 1000');
-            const session = getWorkerBackendSession({ sqlite: nativeSqlite }, params.attemptId);
-            const current = session
-              ? getNanoHostRuntimeTarget({ sqlite: nativeSqlite }, session.runtimeTargetId)
-              : null;
-            let target = current;
-            if (current && params.mode) {
-              const cleanup = readNanoHostTerminalPhysicalCleanup(core, nativeSqlite, attempt);
-              target = cleanup
-                ? {
-                    ...current,
-                    physicalEpoch: cleanup.physicalEpoch,
-                    connectionGeneration: cleanup.connectionGeneration,
-                  }
-                : null;
-            }
+            const target = nativeSqlite
+              .transaction(() => {
+                const session = getWorkerBackendSession({ sqlite: nativeSqlite }, params.attemptId);
+                const current = session
+                  ? getNanoHostRuntimeTarget({ sqlite: nativeSqlite }, session.runtimeTargetId)
+                  : null;
+                if (!current || !params.mode) return current;
+                const cleanup = readNanoHostTerminalPhysicalCleanup(core, nativeSqlite, attempt);
+                return cleanup
+                  ? {
+                      ...current,
+                      physicalEpoch: cleanup.physicalEpoch,
+                      connectionGeneration: cleanup.connectionGeneration,
+                    }
+                  : null;
+              })
+              .deferred();
             const selection =
               params.mode === 'unused-preparation' || params.mode === 'ready-binding'
                 ? undefined
@@ -1225,13 +1227,22 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
               opening.dataRoot,
               params.workspaceId
             );
-            return valueResult({
-              settled:
-                inspectCoreNanoHostRecoveryRelease(core, params.input, {
-                  native: nativeSqlite,
-                  workspace,
-                }).state === 'settled',
-            }) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+            const settled = nativeSqlite
+              .transaction(() =>
+                wsHandle.sqlite
+                  .transaction(
+                    () =>
+                      inspectCoreNanoHostRecoveryRelease(core, params.input, {
+                        native: nativeSqlite,
+                        workspace,
+                      }).state === 'settled'
+                  )
+                  .deferred()
+              )
+              .deferred();
+            return valueResult({ settled }) as AsyncReadResult<
+              CoreWriteReadQueryMap[QueryName]['result']
+            >;
           } finally {
             wsHandle.sqlite.close();
             nativeSqlite.close();
@@ -1256,7 +1267,11 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           try {
             nativeSqlite.pragma('query_only = ON');
             nativeSqlite.pragma('busy_timeout = 1000');
-            const value = admitNanoHostWorkerFinalInDb(core, params.input, nativeSqlite, 'inspect');
+            const value = nativeSqlite
+              .transaction(() =>
+                admitNanoHostWorkerFinalInDb(core, params.input, nativeSqlite, 'inspect')
+              )
+              .deferred();
             return valueResult({ kind: 'inspected' as const, value }) as AsyncReadResult<
               CoreWriteReadQueryMap[QueryName]['result']
             >;

@@ -657,7 +657,7 @@ export interface NanoHostObjectExchange {
     readonly revision: number;
     readonly objects: readonly HostDesiredObject[];
   }>;
-  /** Reads the latest bounded untracked Host census observation for one target (00:50Z SUP-ANSWER, T25; never enters desired set). */
+  /** Reads the latest bounded untracked Host census observation for one target on the current synced session (00:50Z/01:50Z, T25; null until first accepted Sync). */
   readHostCensus(
     targetId: string,
     signal?: AbortSignal
@@ -665,7 +665,7 @@ export interface NanoHostObjectExchange {
     readonly targetId: string;
     readonly lastSync: StoredHostDesiredSyncCoordinates | null;
     readonly untrackedObjects: readonly HostObjectStatus[];
-  }>;
+  } | null>;
   /** Awaits a matching status for an object ID, reading SQLite immediately and on each Sync. */
   waitForObjectStatus(
     targetId: string,
@@ -1357,8 +1357,19 @@ export function createNanoHostObjectExchange(
     readonly targetId: string;
     readonly lastSync: StoredHostDesiredSyncCoordinates | null;
     readonly untrackedObjects: readonly HostObjectStatus[];
-  }> {
+  } | null> {
+    const current = deps.readCurrentReadiness();
+    if (!current || current.targetId !== targetId || !isCurrentSessionSyncReady()) {
+      return null;
+    }
     const set = await readDesiredSet(targetId, signal);
+    if (
+      !set.lastSync ||
+      set.lastSync.epoch !== current.physicalEpoch ||
+      set.lastSync.generation !== current.connectionGeneration
+    ) {
+      return null;
+    }
     return {
       targetId,
       lastSync: set.lastSync,
