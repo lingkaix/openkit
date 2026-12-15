@@ -1433,6 +1433,27 @@ function validateHostDesiredObjectAdmission(input: {
   };
 }
 
+/** A-1: Strictly reads ONLY the last accepted Host Sync coordinates from `host_desired_revisions` (all-or-none 5-tuple, zero object decode). */
+export function readNanoHostLastSync(
+  sqlite: Database.Database,
+  targetId: string
+): StoredHostDesiredSyncCoordinates | null {
+  const orm = drizzle(sqlite);
+  const revRow = orm
+    .select()
+    .from(hostDesiredRevisions)
+    .where(eq(hostDesiredRevisions.targetId, targetId))
+    .get();
+  const parsed = parseStoredHostDesiredRevisionRow(revRow);
+  if (parsed.lastSync === null) return null;
+  return {
+    epoch: parsed.lastSync.epoch,
+    generation: parsed.lastSync.generation,
+    seq: parsed.lastSync.seq,
+    digest: parsed.lastSync.digest,
+  };
+}
+
 /** Reads the durable active desired set for one target from `core.sqlite`. */
 export function readNanoHostDesiredSet(
   sqlite: Database.Database,
