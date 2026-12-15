@@ -2467,20 +2467,41 @@ function preValidateSyncReport(
   };
 }
 
+type DesiredWorkerSyncCursor = {
+  readonly epoch: string;
+  readonly generation: number;
+  readonly seq: number;
+  readonly digest: string;
+  readonly replyJson: string;
+};
+
+function isValidDesiredWorkerSyncCursor(value: unknown): value is DesiredWorkerSyncCursor {
+  if (typeof value !== 'object' || value === null) return false;
+  const cursor = value as Record<string, unknown>;
+  return (
+    typeof cursor.epoch === 'string' &&
+    cursor.epoch.length > 0 &&
+    typeof cursor.generation === 'number' &&
+    Number.isInteger(cursor.generation) &&
+    cursor.generation >= 1 &&
+    typeof cursor.seq === 'number' &&
+    Number.isInteger(cursor.seq) &&
+    cursor.seq >= 1 &&
+    typeof cursor.digest === 'string' &&
+    cursor.digest.length > 0 &&
+    typeof cursor.replyJson === 'string' &&
+    cursor.replyJson.length > 0
+  );
+}
+
 /** Applies one atomic durable mutation to Core's desired-object set inside the `core.sqlite` writer transaction. */
 export function applyNanoHostDesiredObjectsMutation(
   sqlite: Database.Database,
   rawInput: ControlNanoHostDesiredObjectsInput,
   obligationHooks: HostDesiredSyncObligationHooks,
   pinnedReady: DesiredAuthoritativeReadyContext | null,
-  rawObservedAt?: string,
-  workerSyncCursor?: {
-    readonly epoch: string;
-    readonly generation: number;
-    readonly seq: number;
-    readonly digest: string;
-    readonly replyJson: string;
-  } | null
+  rawObservedAt: string | undefined,
+  workerSyncCursor: DesiredWorkerSyncCursor | null
 ): ControlNanoHostDesiredObjectsResult {
   assertControlProductWriter(sqlite);
   return withExactRowRefusal(() =>
@@ -2500,14 +2521,8 @@ function applyNanoHostDesiredObjectsMutationInner(
   rawInput: ControlNanoHostDesiredObjectsInput,
   obligationHooks: HostDesiredSyncObligationHooks,
   pinnedReady: DesiredAuthoritativeReadyContext | null,
-  rawObservedAt?: string,
-  workerSyncCursor?: {
-    readonly epoch: string;
-    readonly generation: number;
-    readonly seq: number;
-    readonly digest: string;
-    readonly replyJson: string;
-  } | null
+  rawObservedAt: string | undefined,
+  workerSyncCursor: DesiredWorkerSyncCursor | null
 ): ControlNanoHostDesiredObjectsResult {
   const input = ControlNanoHostDesiredObjectsInputSchema.parse(rawInput);
   const observedAt =
@@ -2909,20 +2924,61 @@ function applyNanoHostDesiredObjectsMutationInner(
     decodeStoredRow(row);
   }
   const activeById = new Map(activeRows.map((row) => [row.objectId, row]));
-  // K6 (A10+A11, R9): Enforce authoritative Core worker Sync cursor inside this single transaction.
-  if (workerSyncCursor === null) {
+  // B-F1 (K6 / R9): Enforce authoritative Sync cursor inside this single transaction.
+  // `workerSyncCursor` is closed (`DesiredWorkerSyncCursor | null`): undefined or partial is refused.
+  if (workerSyncCursor === undefined) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      'Host Sync requires an explicit worker Sync cursor (or null for the first Sync of a connection).'
+    );
+  }
+  if (workerSyncCursor !== null && !isValidDesiredWorkerSyncCursor(workerSyncCursor)) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      'Host Sync worker cursor is malformed or incomplete.'
+    );
+  }
+  const incomingSyncDigest = sha256CanonicalJson(inventory);
+  const sameSessionDurableLastSync =
+    existingRevRow !== undefined &&
+    existingRevRow.lastSyncEpoch === inventory.session.physicalEpoch &&
+    existingRevRow.lastSyncGeneration === inventory.session.connectionGeneration &&
+    existingRevRow.lastSyncSeq !== null;
+  if (
+    existingRevRow !== undefined &&
+    existingRevRow.lastSyncGeneration !== null &&
+    inventory.session.connectionGeneration < existingRevRow.lastSyncGeneration
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      'Host inventory carries a stale connection generation.'
+    );
+  }
+  if (sameSessionDurableLastSync) {
+    if (inventory.seq < existingRevRow.lastSyncSeq!) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host inventory sequence regressed within the current session.'
+      );
+    }
     if (
-      existingRevRow &&
-      existingRevRow.lastSyncEpoch === inventory.session.physicalEpoch &&
-      existingRevRow.lastSyncGeneration === inventory.session.connectionGeneration &&
-      existingRevRow.lastSyncSeq !== null
+      inventory.seq === existingRevRow.lastSyncSeq &&
+      existingRevRow.lastSyncDigest !== incomingSyncDigest
     ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host inventory repeated a sequence number with different content.'
+      );
+    }
+  }
+  if (workerSyncCursor === null) {
+    if (sameSessionDurableLastSync) {
       throw new NanoHostDesiredObjectsRefusal(
         'nanohost_object_sync_rejected',
         'Host Sync cursor was lost across worker restart; a new Ready session is required before continuing Sync.'
       );
     }
-  } else if (workerSyncCursor !== undefined) {
+  } else {
     if (inventory.session.connectionGeneration < workerSyncCursor.generation) {
       throw new NanoHostDesiredObjectsRefusal(
         'nanohost_object_sync_rejected',
@@ -2930,10 +2986,21 @@ function applyNanoHostDesiredObjectsMutationInner(
       );
     }
     if (
+      sameSessionDurableLastSync &&
+      (workerSyncCursor.epoch !== existingRevRow.lastSyncEpoch ||
+        workerSyncCursor.generation !== existingRevRow.lastSyncGeneration ||
+        workerSyncCursor.seq !== existingRevRow.lastSyncSeq ||
+        workerSyncCursor.digest !== existingRevRow.lastSyncDigest)
+    ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host Sync worker cursor does not match durable lastSync for this connection.'
+      );
+    }
+    if (
       workerSyncCursor.epoch === inventory.session.physicalEpoch &&
       workerSyncCursor.generation === inventory.session.connectionGeneration
     ) {
-      const incomingDigest = sha256CanonicalJson(inventory);
       if (inventory.seq < workerSyncCursor.seq) {
         throw new NanoHostDesiredObjectsRefusal(
           'nanohost_object_sync_rejected',
@@ -2941,16 +3008,28 @@ function applyNanoHostDesiredObjectsMutationInner(
         );
       }
       if (inventory.seq === workerSyncCursor.seq) {
-        if (incomingDigest !== workerSyncCursor.digest) {
+        if (incomingSyncDigest !== workerSyncCursor.digest) {
           throw new NanoHostDesiredObjectsRefusal(
             'nanohost_object_sync_rejected',
             'Host inventory repeated a sequence number with different content.'
           );
         }
-        const replayed = JSON.parse(workerSyncCursor.replyJson) as Extract<
-          ControlNanoHostDesiredObjectsResult,
-          { readonly kind: 'apply-sync' }
-        >;
+        let replayed: Extract<ControlNanoHostDesiredObjectsResult, { readonly kind: 'apply-sync' }>;
+        try {
+          const parsed = JSON.parse(workerSyncCursor.replyJson) as Record<string, unknown>;
+          if (typeof parsed !== 'object' || parsed === null || parsed.kind !== 'apply-sync') {
+            throw new Error('non-sync reply');
+          }
+          replayed = parsed as Extract<
+            ControlNanoHostDesiredObjectsResult,
+            { readonly kind: 'apply-sync' }
+          >;
+        } catch {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_sync_rejected',
+            'Host Sync worker cursor replyJson is unreadable.'
+          );
+        }
         return {
           ...replayed,
           exactCursorReplay: true,
