@@ -165,6 +165,7 @@ export const ControlNanoHostDesiredObjectsResultSchema = z.discriminatedUnion('k
         })
         .strict(),
       coreSettledObjectIds: z.array(z.string().min(1)),
+      exactCursorReplay: z.boolean().optional(),
       pendingNativeHandoffs: z
         .array(
           z

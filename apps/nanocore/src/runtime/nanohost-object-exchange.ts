@@ -794,17 +794,10 @@ export function createNanoHostObjectExchange(
       }
     });
   }
-  /** Per-connection monotonic Sync cursor advancing on write-free heartbeats as well as Core writes (RB01 / Ruling 7). */
-  const syncCursorByConnection = new WeakMap<
-    object,
-    {
-      readonly physicalEpoch: string;
-      readonly connectionGeneration: number;
-      readonly lastAcceptedSeq: number;
-      readonly lastSyncDigest: string;
-      readonly lastReply: HostDesiredSet;
-    }
-  >();
+  /** Strictly one Sync in flight per physical connection (K6 / A10). */
+  const inFlightExchangeByConnection = new WeakMap<object, Promise<void>>();
+  /** Physical connections whose Sync outcome became unknown require a new Ready before any further Sync (K6 / A11). */
+  const lostSyncConnections = new WeakSet<object>();
 
   function committedStatusOf(
     record: StoredNanoHostDesiredObject | null | undefined
@@ -1115,8 +1108,12 @@ export function createNanoHostObjectExchange(
             );
           }
           const parsed = ControlNanoHostDesiredObjectsResultSchema.parse(JSON.parse(rawValue));
-          emitCommitNoticeForMutation(parsed);
-          return parsed;
+          const resultWithReplay =
+            parsed.kind === 'apply-sync' && submitted.ack?.exactReplay === true
+              ? { ...parsed, exactCursorReplay: true }
+              : parsed;
+          emitCommitNoticeForMutation(resultWithReplay);
+          return resultWithReplay;
         }
         if (submitted.outcome.outcomeClass === 'temporary') {
           lastTemporaryOutcome = submitted.outcome;
@@ -1173,7 +1170,7 @@ export function createNanoHostObjectExchange(
     const path = join(serverRoot, 'db', 'core.sqlite');
     const database = `core:${path}`;
     const client = getControlStoreWorkerClient();
-    const raw = await client.runOperation(async () => {
+    const rawOutcome = await client.runOperation(async () => {
       await client.open({
         database,
         path,
@@ -1187,20 +1184,19 @@ export function createNanoHostObjectExchange(
           knowledgeBaseId: null,
         },
       });
-      return (
-        await client.coreJournal(
-          database,
-          { kind: 'host-desired-objects', mutation },
-          {
-            originalKey,
-            expectedTenure: tenure,
-            deadline,
-            ...(options?.signal ? { signal: options.signal } : {}),
-          },
-          options?.observedAt ? { observedAt: options.observedAt } : undefined
-        )
-      ).result;
+      return await client.coreJournal(
+        database,
+        { kind: 'host-desired-objects', mutation },
+        {
+          originalKey,
+          expectedTenure: tenure,
+          deadline,
+          ...(options?.signal ? { signal: options.signal } : {}),
+        },
+        options?.observedAt ? { observedAt: options.observedAt } : undefined
+      );
     });
+    const raw = rawOutcome.result;
     if (raw === null) {
       throw new NanoHostObjectExchangeError(
         500,
@@ -1209,8 +1205,12 @@ export function createNanoHostObjectExchange(
       );
     }
     const parsed = ControlNanoHostDesiredObjectsResultSchema.parse(JSON.parse(raw));
-    emitCommitNoticeForMutation(parsed);
-    return parsed;
+    const resultWithReplay =
+      parsed.kind === 'apply-sync' && rawOutcome.disposition === 'exact-replay'
+        ? { ...parsed, exactCursorReplay: true }
+        : parsed;
+    emitCommitNoticeForMutation(resultWithReplay);
+    return resultWithReplay;
   }
 
   function translateRefusal(error: unknown): never {
@@ -1740,6 +1740,35 @@ export function createNanoHostObjectExchange(
   }
 
   async function exchange(physicalConnection: object, body: Uint8Array): Promise<HostDesiredSet> {
+    const prior = inFlightExchangeByConnection.get(physicalConnection) ?? Promise.resolve();
+    let releaseTurn!: () => void;
+    const currentTurn = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    const chained = prior.then(() => currentTurn);
+    inFlightExchangeByConnection.set(physicalConnection, chained);
+    await prior;
+    try {
+      return await exchangeSerialized(physicalConnection, body);
+    } finally {
+      releaseTurn();
+      if (inFlightExchangeByConnection.get(physicalConnection) === chained) {
+        inFlightExchangeByConnection.delete(physicalConnection);
+      }
+    }
+  }
+
+  async function exchangeSerialized(
+    physicalConnection: object,
+    body: Uint8Array
+  ): Promise<HostDesiredSet> {
+    if (lostSyncConnections.has(physicalConnection)) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_sync_rejected',
+        'Host connection lost Sync acknowledgement and requires a new Ready session.'
+      );
+    }
     if (body.byteLength > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
       throw new NanoHostObjectExchangeError(
         409,
@@ -1786,33 +1815,6 @@ export function createNanoHostObjectExchange(
     const barrier =
       readiness.nativeStorage?.v2?.publicationBarrier ??
       readiness.nativeStorage?.publicationBarrier;
-    const syncBodyDigest = sha256Hex(canonicalJsonText(inventory));
-
-    // RB01 / Ruling 7: Enforce monotonic per-connection replay cursor even across write-free heartbeats.
-    const existingCursor = syncCursorByConnection.get(physicalConnection);
-    if (
-      existingCursor &&
-      existingCursor.physicalEpoch === readiness.physicalEpoch &&
-      existingCursor.connectionGeneration === readiness.connectionGeneration
-    ) {
-      if (inventory.seq < existingCursor.lastAcceptedSeq) {
-        throw new NanoHostObjectExchangeError(
-          409,
-          'nanohost_object_sync_rejected',
-          `Host inventory seq ${inventory.seq} regressed behind accepted cursor ${existingCursor.lastAcceptedSeq}.`
-        );
-      }
-      if (inventory.seq === existingCursor.lastAcceptedSeq) {
-        if (syncBodyDigest !== existingCursor.lastSyncDigest) {
-          throw new NanoHostObjectExchangeError(
-            409,
-            'nanohost_object_sync_rejected',
-            `Host inventory seq ${inventory.seq} replay body conflicts with previously accepted Sync.`
-          );
-        }
-        return structuredClone(existingCursor.lastReply);
-      }
-    }
 
     // B-P5 (D01 / B01 / B07 / D02 / D30): Core `apply-sync` ALWAYS commits first with the
     // unmodified authenticated inventory (zero pre-Sync SQLite reads, zero pre-Sync Native writes,
@@ -1874,7 +1876,16 @@ export function createNanoHostObjectExchange(
       }
       return reply;
     })().catch((error) => {
-      syncCursorByConnection.delete(physicalConnection);
+      if (
+        (error instanceof NanoHostClassifiedWriteError &&
+          error.outcome.outcomeClass === 'unknown') ||
+        (typeof error === 'object' &&
+          error !== null &&
+          'commit' in error &&
+          (error as { readonly commit?: unknown }).commit === 'unknown')
+      ) {
+        lostSyncConnections.add(physicalConnection);
+      }
       return translateRefusal(error);
     });
 
@@ -2019,8 +2030,9 @@ export function createNanoHostObjectExchange(
       );
     }
 
-    // R2 + R7 + S7: Only an accepted kernel-attested healthy Sync renews the H1 lease.
-    if (inventory.health.status === 'healthy') {
+    // R2 + R7 + S7 + K6 (A10): Only a fresh accepted kernel-attested healthy Sync renews the H1 lease
+    // (duplicate exact cursor replays never renew a second time).
+    if (inventory.health.status === 'healthy' && syncResult.exactCursorReplay !== true) {
       deps.onHealthySync(readiness, observedAt);
     }
     notifyAcceptedSyncReady(readiness);
@@ -2047,13 +2059,6 @@ export function createNanoHostObjectExchange(
         `Desired set snapshot (${encodedBytes} bytes) exceeds ${NANOHOST_OBJECT_EXCHANGE_MAX_BYTES} bytes.`
       );
     }
-    syncCursorByConnection.set(physicalConnection, {
-      physicalEpoch: readiness.physicalEpoch,
-      connectionGeneration: readiness.connectionGeneration,
-      lastAcceptedSeq: inventory.seq,
-      lastSyncDigest: syncBodyDigest,
-      lastReply: structuredClone(desired),
-    });
     return desired;
   }
 
