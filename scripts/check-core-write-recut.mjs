@@ -94,9 +94,53 @@ const ownerExports = new Map([
       'UnscopedOpenFile',
     ],
   ],
-  [receipt, ['lookupDecidingReceiptInTx']],
-  [desired, ['applyNanoHostDesiredObjectsMutation']],
-  [decide, ['decideDesiredObjectTransition']],
+  [
+    receipt,
+    [
+      'lookupDecidingReceiptInTx',
+      'recordDecidingReceiptInTx',
+      'acknowledgeDecidingReceiptsInTx',
+      'pruneSettledDecidingReceiptsInTx',
+      'extractReplayReplyFromReceipt',
+      'DEFAULT_CORE_WRITE_RECEIPT_RETENTION_MS',
+      'CoreWriteReceiptConflictError',
+      'CoreWriteReceiptOwnerKind',
+      'CoreWriteReceiptDisposition',
+      'CoreWriteReceiptLookupResult',
+      'readDecidingReceiptAsEvidence',
+      'readDecidingReceiptRow',
+      'readReceiptPruneHorizon',
+    ],
+  ],
+  [
+    desired,
+    [
+      'applyNanoHostDesiredObjectsMutation',
+      'reconcileNativeHandoffOutboxInTx',
+      'readNanoHostDesiredObject',
+      'readNanoHostDesiredSet',
+      'readNanoHostObjectBlob',
+      'readHostNativeHandoffOutboxRow',
+      'HostDesiredSyncObligationHooks',
+      'HostDesiredSyncObserver',
+    ],
+  ],
+  [
+    decide,
+    [
+      'decideDesiredObjectTransition',
+      'DesiredAllocationTransition',
+      'DesiredAuthoritativeReadyContext',
+      'DesiredBoundObligation',
+      'DesiredHandoffState',
+      'DesiredObjectDecideEvent',
+      'DesiredObjectDecideOutput',
+      'DesiredObjectDecisionState',
+      'DesiredObjectRecordState',
+      'DesiredStepOutcome',
+      'DesiredStepTransition',
+    ],
+  ],
 ]);
 const decisions = new Map([
   [receipt, 'lookupDecidingReceiptInTx'],
@@ -630,9 +674,10 @@ function check(input, mainModules = []) {
 // All fixtures run through the production scanner. Each mutation must fail
 // precisely its own rule. The controls contain real module and call edges.
 function examples() {
-  const stub = (path) =>
+  const stub = (path, except) =>
     ownerExports
       .get(path)
+      .filter((name) => name !== except)
       .map((name) => `export const ${name} = 1;`)
       .join('\n');
   const green = new Map([
@@ -663,12 +708,18 @@ function examples() {
     ],
     [
       receipt,
-      "export function lookupDecidingReceiptInTx() { db.prepare('SELECT 1 FROM idempotency_requests'); }",
+      stub(receipt, 'lookupDecidingReceiptInTx') +
+        "export function lookupDecidingReceiptInTx() { db.prepare('SELECT 1 FROM idempotency_requests'); }",
     ],
-    [decide, 'export function decideDesiredObjectTransition() {}'],
+    [
+      decide,
+      stub(decide, 'decideDesiredObjectTransition') +
+        'export function decideDesiredObjectTransition() {}',
+    ],
     [
       desired,
-      "import * as transitions from './desired-object-decide.js'; export function applyNanoHostDesiredObjectsMutation(){ transitions.decideDesiredObjectTransition(); db.exec('DELETE FROM host_desired_objects'); }",
+      stub(desired, 'applyNanoHostDesiredObjectsMutation') +
+        "import * as transitions from './desired-object-decide.js'; export function applyNanoHostDesiredObjectsMutation(){ transitions.decideDesiredObjectTransition(); db.exec('DELETE FROM host_desired_objects'); }",
     ],
     [
       receiptWrites,
@@ -688,6 +739,19 @@ function examples() {
     ['runtime/misc.test.ts', "import Database from 'better-sqlite3';"],
   ]);
   const samples = [
+    [
+      'a',
+      receipt,
+      'export function formatCoreWriteReceiptKey() {}',
+      'function formatCoreWriteReceiptKey() {}',
+    ],
+    ['a', decide, 'export type DesiredObjectKind = string;', 'type DesiredObjectKind = string;'],
+    [
+      'a',
+      desired,
+      'export function validateHostObjectStatusForObject() {}',
+      'function validateHostObjectStatusForObject() {}',
+    ],
     [
       'a',
       types,
@@ -865,7 +929,8 @@ function examples() {
     [
       'e',
       decide,
-      'export type decideDesiredObjectTransition = number;',
+      stub(decide, 'decideDesiredObjectTransition') +
+        'export type decideDesiredObjectTransition = number;',
       'function other(decideDesiredObjectTransition){decideDesiredObjectTransition();}',
       true,
     ],
@@ -878,7 +943,8 @@ function examples() {
     [
       'e',
       desired,
-      'export function applyNanoHostDesiredObjectsMutation() {}',
+      stub(desired, 'applyNanoHostDesiredObjectsMutation') +
+        'export function applyNanoHostDesiredObjectsMutation() {}',
       '// Exactly one production call',
       true,
     ],
