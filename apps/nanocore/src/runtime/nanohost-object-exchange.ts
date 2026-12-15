@@ -49,8 +49,9 @@ import {
   WorkerImageSettlementIdentitySchema,
 } from './worker-image-settlements-records.js';
 
-// A physical connection owns one complete Sync round, including observers and H1 renewal.
-const inFlightExchangeByConnection = new WeakMap<object, Promise<void>>();
+// A replacement connection can arrive while its predecessor still delivers a committed handoff.
+// Serialize the complete Sync round for each Core target across connections and exchange instances.
+const inFlightExchangeByTarget = new Map<string, Promise<void>>();
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const EXCHANGE_WRITE_TIMEOUT_MS = 10_000;
@@ -1548,9 +1549,11 @@ export function createNanoHostObjectExchange(
     }
     const readiness = Object.freeze({ ...deps.requireExchangeReadiness(physicalConnection) });
     const exchangeDeadline = deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS);
-    const prior = inFlightExchangeByConnection.get(physicalConnection);
+    const coreDb = requireCoreDb();
+    const targetKey = canonicalJsonText([coreDb.dataRoot, readiness.targetId]);
+    const prior = inFlightExchangeByTarget.get(targetKey);
     const turn = Promise.withResolvers<void>();
-    inFlightExchangeByConnection.set(physicalConnection, turn.promise);
+    inFlightExchangeByTarget.set(targetKey, turn.promise);
     try {
       await prior;
       const current = deps.requireExchangeReadiness(physicalConnection);
@@ -1566,16 +1569,23 @@ export function createNanoHostObjectExchange(
           'Sync connection changed while waiting.'
         );
       }
-      return await exchangeSerialized(physicalConnection, body, readiness, exchangeDeadline);
+      return await exchangeSerialized(
+        coreDb,
+        physicalConnection,
+        body,
+        readiness,
+        exchangeDeadline
+      );
     } finally {
-      if (inFlightExchangeByConnection.get(physicalConnection) === turn.promise) {
-        inFlightExchangeByConnection.delete(physicalConnection);
+      if (inFlightExchangeByTarget.get(targetKey) === turn.promise) {
+        inFlightExchangeByTarget.delete(targetKey);
       }
       turn.resolve();
     }
   }
 
   async function exchangeSerialized(
+    coreDb: CoreDb,
     physicalConnection: object,
     body: Uint8Array,
     readiness: NanoHostExchangeReadiness,
@@ -1619,7 +1629,6 @@ export function createNanoHostObjectExchange(
       );
     }
 
-    const coreDb = requireCoreDb();
     const observedAt = now();
     const tenure = buildHostTenureBinding(readiness);
     const barrier =
@@ -1717,21 +1726,17 @@ export function createNanoHostObjectExchange(
       if (handoff.handoffKind === 'image-prepared' && record.kind === 'image') {
         if (deps.settlePreparedImage) {
           const meta = parseImageSettlementMeta(record.settlementMeta);
-          // Exact replay carries the original pending list. A receipt can already exist
-          // even if delivery stopped before the Core pump verified it.
-          let needsDelivery = true;
-          if (syncResult.exactCursorReplay) {
-            const receipt = await v2.readNanoHostSnapshot(
-              'nanohost.image-settlement',
-              { requestId: record.objectId },
-              exchangeDeadline
-            );
-            if (receipt.state !== 'value' && receipt.state !== 'proved-absent') {
-              throw new WorkerImageSettlementDeferred();
-            }
-            needsDelivery = receipt.state === 'proved-absent' || receipt.value === null;
+          // Replay retains the original pending list. A later Sync can also pick up a row
+          // whose Native receipt committed before the Core pump ran.
+          const receipt = await v2.readNanoHostSnapshot(
+            'nanohost.image-settlement',
+            { requestId: record.objectId },
+            exchangeDeadline
+          );
+          if (receipt.state !== 'value' && receipt.state !== 'proved-absent') {
+            throw new WorkerImageSettlementDeferred();
           }
-          if (meta && needsDelivery) {
+          if (meta && (receipt.state === 'proved-absent' || receipt.value === null)) {
             const outcome =
               handoff.resultDigest === 'failure:effect_failed'
                 ? { kind: 'failure' as const, failureCode: 'effect_failed' as const }
