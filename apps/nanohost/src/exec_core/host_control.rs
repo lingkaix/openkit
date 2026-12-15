@@ -952,6 +952,19 @@ impl super::kernel::SettledStopLookup for ControlKernelLookup<'_> {
         )
     }
 
+    fn check_durable_request_owner(
+        &self,
+        request_id: &str,
+        is_stop: bool,
+        spec: &crate::contract::HostSandboxObjectSpec,
+    ) -> super::kernel::DurableRequestStatus {
+        self.0.check_durable_request_owner(request_id, is_stop, spec)
+    }
+
+    fn is_durable_key_retired_or_absent(&self, request_id: &str) -> bool {
+        self.0.is_durable_key_retired_or_absent(request_id)
+    }
+
     fn requires_release_handoff(&self) -> bool {
         true
     }
@@ -1102,11 +1115,10 @@ pub enum ControlAction {
         object_id: String,
         deadline_at: Instant,
     },
+    /// Sealed T18 receipt retirement permits minted from `SandboxLineage::Admitted` (R2-1 B4).
     RetireSandboxReceipts {
         object_id: String,
-        origin_physical_epoch: String,
-        create_key: Option<super::receipt_store::ReceiptKey>,
-        stop_key: Option<super::receipt_store::ReceiptKey>,
+        permits: Vec<super::receipt_store::ReceiptRetirePermit>,
     },
     EpochInvalidated {
         reason: String,
@@ -1179,21 +1191,7 @@ pub struct HostControl {
 
 #[allow(dead_code)]
 impl HostControl {
-    /// Creates a new `HostControl` owner with `configured_slots` Sandbox capacity.
-    pub fn new(
-        configured_slots: usize,
-        clock: Arc<dyn Clock>,
-        epoch_cancel: EpochCancelToken,
-    ) -> Self {
-        Self::with_receipt_index(
-            configured_slots,
-            clock,
-            epoch_cancel,
-            ReceiptIndexSnapshot::empty(),
-        )
-    }
-
-    /// Creates a `HostControl` owner initialized with the driver-owned `ReceiptIndexSnapshot` (U8).
+    /// Creates a `HostControl` owner initialized with the shared `ReceiptIndexSnapshot` root (U8 / R2-1 B1).
     pub fn with_receipt_index(
         configured_slots: usize,
         clock: Arc<dyn Clock>,
@@ -1230,14 +1228,6 @@ impl HostControl {
     /// root installs it exclusively into `epoch_runtime::stop_verifier` (U3 / U10 R5 / H9).
     pub fn take_stop_verifier_key(&mut self) -> Option<super::kernel::StopVerifierMintKey> {
         super::kernel::StopVerifierMintKey::take_once()
-    }
-
-    /// Replaces the driver-owned immutable receipt index snapshot from the writer channel (U8).
-    /// Zero locks shared with workers or the receipt writer.
-    pub fn update_receipt_index(&mut self, snapshot: Arc<ReceiptIndexSnapshot>) {
-        if snapshot.version() >= self.driver_index.version() {
-            self.driver_index = snapshot;
-        }
     }
 
     /// Closes the single Epoch owner atomically (U6): closes permits, revokes all Epoch material,
@@ -2164,29 +2154,36 @@ impl HostControl {
                 } => {
                     self.targets.retire_owned_by_object(&id);
                     self.object_revoked.remove(&id);
-                    let create_key = retire_create.then(|| {
-                        super::receipt_store::ReceiptStore::create_key(
+                    let mut permits = Vec::new();
+                    if retire_create {
+                        let create_key = super::receipt_store::ReceiptStore::create_key(
                             create_request_id,
                             lease_id,
                             sandbox_id.clone(),
                             incarnation_id.clone(),
                             storage_ref,
                             attachment_generation,
-                        )
-                    });
-                    let stop_key = retire_stop.then(|| {
-                        super::receipt_store::ReceiptStore::stop_key(
+                        );
+                        permits.push(super::receipt_store::ReceiptRetirePermit::mint_from_t18(
+                            create_key,
+                            origin_physical_epoch.clone(),
+                        ));
+                    }
+                    if retire_stop {
+                        let stop_key = super::receipt_store::ReceiptStore::stop_key(
                             delete_request_id,
                             sandbox_id,
                             incarnation_id,
-                        )
-                    });
-                    if create_key.is_some() || stop_key.is_some() {
+                        );
+                        permits.push(super::receipt_store::ReceiptRetirePermit::mint_from_t18(
+                            stop_key,
+                            origin_physical_epoch,
+                        ));
+                    }
+                    if !permits.is_empty() {
                         out.push(ControlAction::RetireSandboxReceipts {
                             object_id: id,
-                            origin_physical_epoch,
-                            create_key,
-                            stop_key,
+                            permits,
                         });
                     }
                 }
@@ -2860,7 +2857,7 @@ mod tests {
             },
             revision: 1,
             objects: vec![HostDesiredObject {
-                id: "sbx-1".to_owned(),
+                id: "sbxi_1".to_owned(),
                 kind: HostObjectKind::Sandbox,
                 want: HostObjectWant::Run,
                 spec: sbx_spec,
@@ -2921,7 +2918,7 @@ mod tests {
         );
         let inv = ctrl.snapshot_inventory(clock.now_ms()).expect("inventory");
         assert!(matches!(
-            inv.objects.iter().find(|s| test_status_id(s) == "sbx-1"),
+            inv.objects.iter().find(|s| test_status_id(s) == "sbxi_1"),
             Some(HostObjectStatus::Unknown { what, .. }) if what == "bridge_closed"
         ));
     }
@@ -2959,7 +2956,7 @@ mod tests {
             },
             revision: 1,
             objects: vec![HostDesiredObject {
-                id: "sbx-o3".to_owned(),
+                id: "sbxi_o3".to_owned(),
                 kind: HostObjectKind::Sandbox,
                 want: HostObjectWant::Run,
                 spec: sbx_spec.clone(),
@@ -3012,7 +3009,7 @@ mod tests {
             },
             revision: 2,
             objects: vec![HostDesiredObject {
-                id: "sbx-o3".to_owned(),
+                id: "sbxi_o3".to_owned(),
                 kind: HostObjectKind::Sandbox,
                 want: HostObjectWant::Absent,
                 spec: sbx_spec,
@@ -3055,7 +3052,7 @@ mod tests {
         assert!(suppressed_actions.is_empty());
         let inv = ctrl.snapshot_inventory(clock.now_ms()).expect("inventory");
         assert!(matches!(
-            inv.objects.iter().find(|s| test_status_id(s) == "sbx-o3"),
+            inv.objects.iter().find(|s| test_status_id(s) == "sbxi_o3"),
             Some(HostObjectStatus::Releasing { .. })
         ));
     }

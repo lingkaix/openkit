@@ -2476,6 +2476,20 @@ pub async fn exchange_objects(
                 "object exchange desired schema invalid",
             )
         })?;
+    // R2-1 B2: Sandbox object.id MUST equal spec.incarnationId at decode (matching Core A3-a).
+    for entry in &desired.objects {
+        if entry.kind == crate::contract::HostObjectKind::Sandbox
+            && let Ok(spec) = crate::contract::Contract::parse_sandbox_spec(&entry.spec)
+            && spec.incarnation_id != entry.id
+        {
+            return Err(OuterSessionFailure::terminal(
+                OuterSessionStage::Poll,
+                OuterSessionOperation::None,
+                Some(status.as_u16()),
+                "object exchange sandbox id mismatch",
+            ));
+        }
+    }
     Ok((desired, canonical_bytes))
 }
 

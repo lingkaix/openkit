@@ -43,7 +43,7 @@ use epoch_runtime::STARTUP_READINESS_HARD_LIMIT;
 use exec_core::{
     AttemptExitNotice, AttemptOp, AttemptResidue, AttemptReturns, AttemptRuntime,
     AttemptWorkResult, Clock, ControlAction, ControlEvent, ExecutorOutcome, HostControl,
-    LaneConfig, ReceiptIndexSnapshot, ReceiptStore, SharedReceiptStore, SpawnOutcome, SystemClock,
+    LaneConfig, ReceiptStore, SharedReceiptStore, SpawnOutcome, SystemClock,
 };
 use durable_store::ImageStore;
 #[cfg(test)]
@@ -674,7 +674,6 @@ struct SessionControlLoop {
     sandbox_deps: workers::SandboxWorkerDeps,
     worker_env: RootWorkerPorts,
     shared_receipts: SharedReceiptStore,
-    driver_index_rx: mpsc::UnboundedReceiver<Arc<ReceiptIndexSnapshot>>,
     review_tick: tokio::time::Interval,
     cleanup_tasks: tokio::task::JoinSet<()>,
     #[cfg(test)]
@@ -692,9 +691,9 @@ impl SessionControlLoop {
         shared_receipts: SharedReceiptStore,
         clock: Arc<SystemClock>,
     ) -> Self {
-        // U6 / U8: share the single Epoch permit and subscribe driver-owned immutable receipt index.
+        // U6 / U8 / R2-2: share the single Epoch permit and read-only ArcSwap receipt root.
         let epoch_cancel = worker_env.epoch_cancel.clone();
-        let (initial_index, driver_index_rx) = shared_receipts.subscribe_driver_index();
+        let initial_index = shared_receipts.snapshot();
         let mut control = HostControl::with_receipt_index(
             configured_slots,
             Arc::clone(&clock) as Arc<dyn Clock>,
@@ -719,7 +718,6 @@ impl SessionControlLoop {
             sandbox_deps,
             worker_env,
             shared_receipts,
-            driver_index_rx,
             review_tick,
             cleanup_tasks: tokio::task::JoinSet::new(),
             #[cfg(test)]
@@ -736,10 +734,10 @@ impl SessionControlLoop {
         self.test_transfer_client = Some(client);
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn drain_receipt_index_updates(&mut self) {
-        while let Ok(snapshot) = self.driver_index_rx.try_recv() {
-            self.control.update_receipt_index(snapshot);
-        }
+        // Shared ArcSwap receipt root is always live with zero channel lag (R2-2 Part A).
     }
 
     fn apply_control_actions(
@@ -1005,17 +1003,10 @@ impl SessionControlLoop {
                 }
                 ControlAction::RetireSandboxReceipts {
                     object_id: _,
-                    origin_physical_epoch,
-                    create_key,
-                    stop_key,
+                    permits,
                 } => {
-                    if let Some(create_key) = create_key {
-                        self.shared_receipts
-                            .enqueue_ack_verified(create_key, origin_physical_epoch.clone());
-                    }
-                    if let Some(stop_key) = stop_key {
-                        self.shared_receipts
-                            .enqueue_ack_verified(stop_key, origin_physical_epoch);
+                    for permit in permits {
+                        self.shared_receipts.enqueue_retire(permit);
                     }
                 }
                 action @ (ControlAction::RetireStandingCustody { .. }
@@ -1149,17 +1140,10 @@ impl SessionControlLoop {
             match action {
                 ControlAction::RetireSandboxReceipts {
                     object_id: _,
-                    origin_physical_epoch,
-                    create_key,
-                    stop_key,
+                    permits,
                 } => {
-                    if let Some(create_key) = create_key {
-                        self.shared_receipts
-                            .enqueue_ack_verified(create_key, origin_physical_epoch.clone());
-                    }
-                    if let Some(stop_key) = stop_key {
-                        self.shared_receipts
-                            .enqueue_ack_verified(stop_key, origin_physical_epoch);
+                    for permit in permits {
+                        self.shared_receipts.enqueue_retire(permit);
                     }
                 }
                 action @ (ControlAction::RetireStandingCustody { .. }
@@ -1215,7 +1199,6 @@ impl SessionControlLoop {
         authority: Option<&str>,
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
     ) -> Result<bool, OuterSessionFailure> {
-        self.drain_receipt_index_updates();
         let actions =
             workers::OwnerControlBridge::handle_message(&mut self.control, msg, self.clock.now());
         self.apply_control_actions(actions, authority, sender)
@@ -1227,7 +1210,6 @@ impl SessionControlLoop {
         authority: Option<&str>,
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
     ) -> Result<bool, OuterSessionFailure> {
-        self.drain_receipt_index_updates();
         let actions = self
             .control
             .step(ControlEvent::AttemptExited(notice), self.clock.now());
@@ -1240,7 +1222,6 @@ impl SessionControlLoop {
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
     ) -> Result<bool, OuterSessionFailure> {
         self.reap_finished_cleanup_tasks();
-        self.drain_receipt_index_updates();
         let mut should_exchange = false;
         let standing_losses = self.control.poll_standing_health_losses();
         for (object_id, incarnation_id) in standing_losses {
@@ -1330,9 +1311,6 @@ impl SessionControlLoop {
                         ),
                     };
                     return Err(DriveInterrupt::ConnectionClosed(failure));
-                }
-                Some(snap) = self.driver_index_rx.recv() => {
-                    self.control.update_receipt_index(snap);
                 }
                 Some(msg) = self.owner_rx.recv() => {
                     match self.handle_owner_msg(msg, authority, sender) {
@@ -2179,9 +2157,6 @@ async fn run_sessions(
                         }
                         closed = established.wait_closed() => {
                             return Err(closed);
-                        }
-                        Some(snap) = session_loop.driver_index_rx.recv() => {
-                            session_loop.control.update_receipt_index(snap);
                         }
                         Some(msg) = session_loop.owner_rx.recv() => {
                             if session_loop

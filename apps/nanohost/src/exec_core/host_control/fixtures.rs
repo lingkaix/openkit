@@ -1,13 +1,29 @@
 //! Test-only fixtures for `exec_core::host_control`.
 
+use std::sync::Arc;
+
 use crate::contract::StaticProviderBinding;
 
 use super::{
-    HostControl, RevocableView, SandboxFacts, SandboxStorageTuple, SecretBuf,
-    StandingCustodyHandle, StandingCustodyId,
+    Clock, EpochCancelToken, HostControl, ReceiptIndexSnapshot, RevocableView, SandboxFacts,
+    SandboxStorageTuple, SecretBuf, StandingCustodyHandle, StandingCustodyId,
 };
 
 impl HostControl {
+    /// Test-only constructor with an empty receipt snapshot (moved out of production per R2-1 B1).
+    pub(crate) fn new(
+        configured_slots: usize,
+        clock: Arc<dyn Clock>,
+        epoch_cancel: EpochCancelToken,
+    ) -> Self {
+        Self::with_receipt_index(
+            configured_slots,
+            clock,
+            epoch_cancel,
+            ReceiptIndexSnapshot::empty(),
+        )
+    }
+
     pub(crate) fn target_count_for_test(&self) -> usize {
         self.targets.test_sandbox_state_len()
     }

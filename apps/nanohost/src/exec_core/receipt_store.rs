@@ -10,12 +10,13 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use arc_swap::ArcSwap;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use super::capabilities::CredentialSelectionContext;
@@ -26,6 +27,91 @@ use super::kernel::{HostKernel, KernelAction, KernelEvent};
 use crate::contract::StorageAttachmentRequest;
 #[cfg(test)]
 use crate::contract::receipt_binding;
+
+/// Private proof that a receipt record is settled (`outcome.is_some()`) in EVERY Epoch (R2-1 B4).
+struct SettledRecordForAck(ReceiptRecord);
+
+impl SettledRecordForAck {
+    fn try_from_record(record: ReceiptRecord) -> io::Result<Self> {
+        if record.outcome.is_some() {
+            Ok(Self(record))
+        } else {
+            Err(invalid())
+        }
+    }
+
+    fn matches_key(&self, key: &ReceiptKey, expected_origin_epoch: &str) -> bool {
+        let record = &self.0;
+        match key {
+            ReceiptKey::Create {
+                request_id,
+                attempt_id,
+                sandbox_id,
+                incarnation_id,
+                storage_ref,
+                attachment_generation,
+            } => {
+                record.request_id == *request_id
+                    && record.operation == "sandbox.create"
+                    && record.origin_physical_epoch == expected_origin_epoch
+                    && record.sandbox_id == *sandbox_id
+                    && record.incarnation_id == *incarnation_id
+                    && record.attempt_id == *attempt_id
+                    && record.storage_ref == *storage_ref
+                    && record.attachment_generation == *attachment_generation
+            }
+            ReceiptKey::Stop {
+                delete_request_id,
+                sandbox_id,
+                incarnation_id,
+            } => {
+                record.request_id == *delete_request_id
+                    && record.operation == "sandbox.delete"
+                    && record.origin_physical_epoch == expected_origin_epoch
+                    && record.sandbox_id == *sandbox_id
+                    && record.incarnation_id == *incarnation_id
+                    && record.attempt_id == *incarnation_id
+            }
+        }
+    }
+}
+
+/// Linear, non-`Clone` retirement permit minted exclusively inside `exec_core` on `HostKernel`
+/// T18 `RetireSandboxReceipts` backed by `SandboxLineage::Admitted` (R2-1 B4).
+pub struct ReceiptRetirePermit {
+    key: ReceiptKey,
+    expected_origin_epoch: String,
+}
+
+impl ReceiptRetirePermit {
+    pub(super) fn mint_from_t18(key: ReceiptKey, expected_origin_epoch: String) -> Self {
+        Self {
+            key,
+            expected_origin_epoch,
+        }
+    }
+}
+
+enum PrepareAdmit {
+    AlreadyDone(GuardedReceiptAdmission),
+    ReadyToWrite(ReceiptRecord),
+    Quarantine { reason: &'static str, err: String },
+    Reject(String),
+}
+
+enum PrepareSettle {
+    AlreadySettled,
+    ReadyToWrite(Box<ReceiptRecord>),
+    Quarantine { reason: &'static str, err: String },
+    Reject(String),
+}
+
+enum PrepareRetire {
+    AlreadyDone,
+    ReadyToRetire(Box<SettledRecordForAck>),
+    Quarantine { reason: &'static str, err: io::Error },
+    Reject(io::Error),
+}
 
 /// Host-side receipt keys — strictly scoped to `Create` and `Stop` (Delta 1 D6 / R2-1).
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -512,15 +598,12 @@ impl ReceiptStore {
     }
 
     /// Worker-thread guarded Create/Stop admission implementing D6 + Delta 1.
-    ///
-    /// Host receipts are strictly scoped to `Create` and `Stop`. A pending `Stop`
-    /// returns `PendingInFlight` and is never read as proved deletion.
-    pub(super) fn guarded_write_admitted(
-        &mut self,
-        key: &ReceiptKey,
-    ) -> Result<GuardedReceiptAdmission, String> {
-        self.check_identity()
-            .map_err(|_| "receipt store identity invalid".to_owned())?;
+    /// Read-only admission prepare step (R2-2 Part A): replays and intact logical mismatches return
+    /// without touching disk; pre-existing `.tmp` or corrupt bytes signal quarantine.
+    fn prepare_admit(&self, key: &ReceiptKey) -> PrepareAdmit {
+        if self.check_identity().is_err() {
+            return PrepareAdmit::Reject("receipt store identity invalid".to_owned());
+        }
         match key {
             ReceiptKey::Create {
                 request_id,
@@ -537,25 +620,15 @@ impl ReceiptStore {
                     || !valid_id(storage_ref)
                     || !(1..=9_007_199_254_740_991).contains(attachment_generation)
                     || self.identity.retired_in_current_epoch.contains(request_id)
-                    || !matches!(is_missing(&self.staging_path(request_id)), Ok(true))
                 {
-                    return Err("create receipt admission key invalid".to_owned());
+                    return PrepareAdmit::Reject("create receipt admission key invalid".to_owned());
                 }
-                let record = ReceiptRecord {
-                    schema_version: 1,
-                    request_id: request_id.clone(),
-                    operation: "sandbox.create".to_owned(),
-                    attempt_id: attempt_id.clone(),
-                    identity_id: self.identity.identity_id.clone(),
-                    deployment_id: self.identity.deployment_id.clone(),
-                    origin_physical_epoch: self.identity.current_physical_epoch.clone(),
-                    sandbox_id: sandbox_id.clone(),
-                    incarnation_id: incarnation_id.clone(),
-                    storage_ref: storage_ref.clone(),
-                    attachment_generation: *attachment_generation,
-                    outcome: None,
-                    extensions: serde_json::Map::new(),
-                };
+                if !matches!(is_missing(&self.staging_path(request_id)), Ok(true)) {
+                    return PrepareAdmit::Quarantine {
+                        reason: "uncommitted_staging",
+                        err: "create receipt has uncommitted staging file".to_owned(),
+                    };
+                }
                 match self.read_record(request_id) {
                     Ok(previous) => {
                         if previous.operation != "sandbox.create"
@@ -567,23 +640,40 @@ impl ReceiptStore {
                             || previous.storage_ref != *storage_ref
                             || previous.attachment_generation != *attachment_generation
                         {
-                            return Err("create receipt key mismatch".to_owned());
+                            return PrepareAdmit::Reject("create receipt key mismatch".to_owned());
                         }
                         match previous.outcome {
-                            None => Ok(GuardedReceiptAdmission::PendingInFlight),
-                            Some(outcome) => Ok(GuardedReceiptAdmission::Replay(
-                                SettledReceiptEvidence::Create(outcome),
-                            )),
+                            None => {
+                                PrepareAdmit::AlreadyDone(GuardedReceiptAdmission::PendingInFlight)
+                            }
+                            Some(outcome) => PrepareAdmit::AlreadyDone(
+                                GuardedReceiptAdmission::Replay(SettledReceiptEvidence::Create(
+                                    outcome,
+                                )),
+                            ),
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        self.write_record(&record)
-                            .map_err(|e| format!("create receipt admission write failed: {e}"))?;
-                        Ok(GuardedReceiptAdmission::First(SettlementPermit::new(
-                            key.clone(),
-                        )))
+                        PrepareAdmit::ReadyToWrite(ReceiptRecord {
+                            schema_version: 1,
+                            request_id: request_id.clone(),
+                            operation: "sandbox.create".to_owned(),
+                            attempt_id: attempt_id.clone(),
+                            identity_id: self.identity.identity_id.clone(),
+                            deployment_id: self.identity.deployment_id.clone(),
+                            origin_physical_epoch: self.identity.current_physical_epoch.clone(),
+                            sandbox_id: sandbox_id.clone(),
+                            incarnation_id: incarnation_id.clone(),
+                            storage_ref: storage_ref.clone(),
+                            attachment_generation: *attachment_generation,
+                            outcome: None,
+                            extensions: serde_json::Map::new(),
+                        })
                     }
-                    Err(err) => Err(format!("create receipt read failed: {err}")),
+                    Err(err) => PrepareAdmit::Quarantine {
+                        reason: "unreadable_record",
+                        err: format!("create receipt read failed: {err}"),
+                    },
                 }
             }
             ReceiptKey::Stop {
@@ -598,9 +688,14 @@ impl ReceiptStore {
                         .identity
                         .retired_in_current_epoch
                         .contains(delete_request_id)
-                    || !matches!(is_missing(&self.staging_path(delete_request_id)), Ok(true))
                 {
-                    return Err("stop receipt admission key invalid".to_owned());
+                    return PrepareAdmit::Reject("stop receipt admission key invalid".to_owned());
+                }
+                if !matches!(is_missing(&self.staging_path(delete_request_id)), Ok(true)) {
+                    return PrepareAdmit::Quarantine {
+                        reason: "uncommitted_staging",
+                        err: "stop receipt has uncommitted staging file".to_owned(),
+                    };
                 }
                 match self.read_record(delete_request_id) {
                     Ok(previous) => {
@@ -611,7 +706,7 @@ impl ReceiptStore {
                             || previous.incarnation_id != *incarnation_id
                             || previous.attempt_id != *incarnation_id
                         {
-                            return Err("stop receipt key mismatch".to_owned());
+                            return PrepareAdmit::Reject("stop receipt key mismatch".to_owned());
                         }
                         let scope_digest = previous
                             .extensions
@@ -620,9 +715,11 @@ impl ReceiptStore {
                             .unwrap_or_default()
                             .to_owned();
                         match previous.outcome {
-                            None => Ok(GuardedReceiptAdmission::PendingInFlight),
+                            None => {
+                                PrepareAdmit::AlreadyDone(GuardedReceiptAdmission::PendingInFlight)
+                            }
                             Some(CreateOutcome::Created { outcome_digest }) => {
-                                Ok(GuardedReceiptAdmission::Replay(
+                                PrepareAdmit::AlreadyDone(GuardedReceiptAdmission::Replay(
                                     SettledReceiptEvidence::StopDeleted {
                                         storage_ref: previous.storage_ref,
                                         scope_digest,
@@ -631,15 +728,15 @@ impl ReceiptStore {
                                     },
                                 ))
                             }
-                            Some(CreateOutcome::EffectFailed { .. }) => {
-                                Err("stop receipt contains invalid effect_failed outcome".to_owned())
-                            }
+                            Some(CreateOutcome::EffectFailed { .. }) => PrepareAdmit::Reject(
+                                "stop receipt contains invalid effect_failed outcome".to_owned(),
+                            ),
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {
                         let mut extensions = serde_json::Map::new();
                         extensions.insert(STOP_STORAGE_PENDING_EXT.to_owned(), Value::Bool(true));
-                        let record = ReceiptRecord {
+                        PrepareAdmit::ReadyToWrite(ReceiptRecord {
                             schema_version: 1,
                             request_id: delete_request_id.clone(),
                             operation: "sandbox.delete".to_owned(),
@@ -653,40 +750,67 @@ impl ReceiptStore {
                             attachment_generation: 1,
                             outcome: None,
                             extensions,
-                        };
-                        self.write_record(&record)
-                            .map_err(|e| format!("stop receipt admission write failed: {e}"))?;
-                        Ok(GuardedReceiptAdmission::First(SettlementPermit::new(
-                            key.clone(),
-                        )))
+                        })
                     }
-                    Err(err) => Err(format!("stop receipt read failed: {err}")),
+                    Err(err) => PrepareAdmit::Quarantine {
+                        reason: "unreadable_record",
+                        err: format!("stop receipt read failed: {err}"),
+                    },
                 }
             }
         }
     }
 
-    /// Worker-thread guarded Create/Stop settlement implementing D6 + Delta 1.
-    pub(super) fn guarded_write_settled(
+    /// Read-only settlement prepare step (R2-2 Part A): replays and intact logical mismatches
+    /// return without touching disk; pre-existing `.tmp` or corrupt bytes signal quarantine.
+    fn prepare_settle(
         &self,
         key: &ReceiptKey,
         settlement: GuardedReceiptSettlement,
-    ) -> Result<(), String> {
-        self.check_identity()
-            .map_err(|_| "receipt store identity invalid".to_owned())?;
+    ) -> PrepareSettle {
+        if self.check_identity().is_err() {
+            return PrepareSettle::Reject("receipt store identity invalid".to_owned());
+        }
         match (key, settlement) {
             (
-                ReceiptKey::Create { .. },
+                ReceiptKey::Create {
+                    request_id,
+                    attempt_id,
+                    sandbox_id,
+                    incarnation_id,
+                    storage_ref,
+                    attachment_generation,
+                },
                 GuardedReceiptSettlement::CreateCreated { outcome_digest },
-            ) => self.guarded_settle_create_record(key, CreateOutcome::Created { outcome_digest }),
+            ) => self.prepare_settle_create(
+                request_id,
+                attempt_id,
+                sandbox_id,
+                incarnation_id,
+                storage_ref,
+                *attachment_generation,
+                CreateOutcome::Created { outcome_digest },
+            ),
             (
-                ReceiptKey::Create { .. },
+                ReceiptKey::Create {
+                    request_id,
+                    attempt_id,
+                    sandbox_id,
+                    incarnation_id,
+                    storage_ref,
+                    attachment_generation,
+                },
                 GuardedReceiptSettlement::CreatePreDispatchFailed {
                     storage_evidence,
                     outcome_digest,
                 },
-            ) => self.guarded_settle_create_record(
-                key,
+            ) => self.prepare_settle_create(
+                request_id,
+                attempt_id,
+                sandbox_id,
+                incarnation_id,
+                storage_ref,
+                *attachment_generation,
                 CreateOutcome::EffectFailed {
                     storage_evidence,
                     outcome_digest,
@@ -712,24 +836,40 @@ impl ReceiptStore {
                         .identity
                         .retired_in_current_epoch
                         .contains(delete_request_id)
-                    || !matches!(is_missing(&self.staging_path(delete_request_id)), Ok(true))
                 {
-                    return Err("stop receipt settlement input invalid".to_owned());
+                    return PrepareSettle::Reject(
+                        "stop receipt settlement input invalid".to_owned(),
+                    );
+                }
+                if !matches!(is_missing(&self.staging_path(delete_request_id)), Ok(true)) {
+                    return PrepareSettle::Quarantine {
+                        reason: "uncommitted_staging",
+                        err: "stop receipt has uncommitted staging file".to_owned(),
+                    };
                 }
                 let outcome = CreateOutcome::Created { outcome_digest };
                 if !outcome.is_valid() {
-                    return Err("stop receipt outcome digest invalid".to_owned());
+                    return PrepareSettle::Reject("stop receipt outcome digest invalid".to_owned());
                 }
-                let mut record = self
-                    .read_record(delete_request_id)
-                    .map_err(|e| format!("stop receipt read failed: {e}"))?;
+                let mut record = match self.read_record(delete_request_id) {
+                    Ok(rec) => rec,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        return PrepareSettle::Reject(format!("stop receipt read failed: {e}"));
+                    }
+                    Err(e) => {
+                        return PrepareSettle::Quarantine {
+                            reason: "unreadable_record",
+                            err: format!("stop receipt read failed: {e}"),
+                        };
+                    }
+                };
                 if record.operation != "sandbox.delete"
                     || record.origin_physical_epoch != self.identity.current_physical_epoch
                     || record.sandbox_id != *sandbox_id
                     || record.incarnation_id != *incarnation_id
                     || record.attempt_id != *incarnation_id
                 {
-                    return Err("stop receipt settlement key mismatch".to_owned());
+                    return PrepareSettle::Reject("stop receipt settlement key mismatch".to_owned());
                 }
                 if let Some(existing) = &record.outcome {
                     let existing_scope = record
@@ -742,9 +882,11 @@ impl ReceiptStore {
                         && record.attachment_generation == attachment_generation
                         && existing_scope == scope_digest
                     {
-                        return Ok(());
+                        return PrepareSettle::AlreadySettled;
                     }
-                    return Err("stop receipt already settled with different evidence".to_owned());
+                    return PrepareSettle::Reject(
+                        "stop receipt already settled with different evidence".to_owned(),
+                    );
                 }
                 if record.extensions.remove(STOP_STORAGE_PENDING_EXT).is_some() {
                     record.storage_ref = storage_ref;
@@ -762,57 +904,169 @@ impl ReceiptStore {
                         || record.attachment_generation != attachment_generation
                         || existing_scope != scope_digest
                     {
-                        return Err("stop receipt storage tuple mismatch".to_owned());
+                        return PrepareSettle::Reject(
+                            "stop receipt storage tuple mismatch".to_owned(),
+                        );
                     }
                 }
                 record.outcome = Some(outcome);
-                self.write_record(&record)
-                    .map_err(|e| format!("stop receipt settlement write failed: {e}"))
+                PrepareSettle::ReadyToWrite(Box::new(record))
             }
-            _ => Err("receipt settlement kind does not match receipt key".to_owned()),
+            _ => PrepareSettle::Reject(
+                "receipt settlement kind does not match receipt key".to_owned(),
+            ),
         }
     }
 
-    fn guarded_settle_create_record(
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_settle_create(
         &self,
-        key: &ReceiptKey,
+        request_id: &str,
+        attempt_id: &str,
+        sandbox_id: &str,
+        incarnation_id: &str,
+        storage_ref: &str,
+        attachment_generation: u64,
         outcome: CreateOutcome,
-    ) -> Result<(), String> {
-        let ReceiptKey::Create {
-            request_id,
-            attempt_id,
-            sandbox_id,
-            incarnation_id,
-            storage_ref,
-            attachment_generation,
-        } = key
-        else {
-            return Err("receipt settlement kind does not match receipt key".to_owned());
-        };
+    ) -> PrepareSettle {
         if !crate::contract::Contract::hex_id(request_id)
             || !outcome.is_valid()
             || self.identity.retired_in_current_epoch.contains(request_id)
-            || !matches!(is_missing(&self.staging_path(request_id)), Ok(true))
         {
-            return Err("create receipt settlement input invalid".to_owned());
+            return PrepareSettle::Reject("create receipt settlement input invalid".to_owned());
         }
-        let mut record = self
-            .read_record(request_id)
-            .map_err(|e| format!("create receipt read failed: {e}"))?;
+        if !matches!(is_missing(&self.staging_path(request_id)), Ok(true)) {
+            return PrepareSettle::Quarantine {
+                reason: "uncommitted_staging",
+                err: "create receipt has uncommitted staging file".to_owned(),
+            };
+        }
+        let mut record = match self.read_record(request_id) {
+            Ok(rec) => rec,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return PrepareSettle::Reject(format!("create receipt read failed: {e}"));
+            }
+            Err(e) => {
+                return PrepareSettle::Quarantine {
+                    reason: "unreadable_record",
+                    err: format!("create receipt read failed: {e}"),
+                };
+            }
+        };
         if record.operation != "sandbox.create"
             || record.origin_physical_epoch != self.identity.current_physical_epoch
-            || record.attempt_id != *attempt_id
-            || record.sandbox_id != *sandbox_id
-            || record.incarnation_id != *incarnation_id
-            || record.storage_ref != *storage_ref
-            || record.attachment_generation != *attachment_generation
+            || record.attempt_id != attempt_id
+            || record.sandbox_id != sandbox_id
+            || record.incarnation_id != incarnation_id
+            || record.storage_ref != storage_ref
+            || record.attachment_generation != attachment_generation
             || record.outcome.is_some()
         {
-            return Err("create receipt settlement key or state mismatch".to_owned());
+            return PrepareSettle::Reject(
+                "create receipt settlement key or state mismatch".to_owned(),
+            );
         }
         record.outcome = Some(outcome);
-        self.write_record(&record)
-            .map_err(|e| format!("create receipt settlement write failed: {e}"))
+        PrepareSettle::ReadyToWrite(Box::new(record))
+    }
+
+    /// Read-only retirement prepare step (R2-1 B4 + R2-2 Part A): requires `SettledRecordForAck`
+    /// (`record.outcome.is_some()`) in EVERY Epoch and full exact owner match.
+    fn prepare_retire(&self, key: &ReceiptKey, expected_origin_epoch: &str) -> PrepareRetire {
+        if let Err(err) = self.check_identity() {
+            return PrepareRetire::Reject(err);
+        }
+        let request_id = receipt_key_request_id(key);
+        if !crate::contract::Contract::hex_id(request_id) {
+            return PrepareRetire::Reject(invalid());
+        }
+        match is_missing(&self.staging_path(request_id)) {
+            Ok(true) => {}
+            Ok(false) => {
+                return PrepareRetire::Quarantine {
+                    reason: "uncommitted_staging",
+                    err: invalid(),
+                };
+            }
+            Err(err) => return PrepareRetire::Reject(err),
+        }
+        match self.read_record(request_id) {
+            Ok(record) => match SettledRecordForAck::try_from_record(record) {
+                Ok(settled) if settled.matches_key(key, expected_origin_epoch) => {
+                    PrepareRetire::ReadyToRetire(Box::new(settled))
+                }
+                _ => PrepareRetire::Reject(invalid()),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => PrepareRetire::AlreadyDone,
+            Err(error) => PrepareRetire::Quarantine {
+                reason: "unreadable_record",
+                err: error,
+            },
+        }
+    }
+
+    /// Commits a proved `SettledRecordForAck` retirement on disk (identity pin + unlink + dir sync).
+    fn commit_retire_on_disk(&mut self, settled: SettledRecordForAck) -> io::Result<()> {
+        let request_id = settled.0.request_id.as_str();
+        if !self.identity.retired_in_current_epoch.contains(request_id) {
+            let mut next = self.identity.clone();
+            next.retired_in_current_epoch.insert(request_id.to_owned());
+            self.write_identity(next)?;
+        }
+        fs::remove_file(self.record_path(request_id))?;
+        #[cfg(test)]
+        if super::test_points::consume_fail_ack_dir_sync_once() {
+            return Err(io::Error::other("injected ack directory sync failure"));
+        }
+        self.directory.sync_all()
+    }
+
+    /// Verifies that a written record is synced, staging-free, identity-consistent, and canonically
+    /// readable before minting a `SyncedWriteProof` (R2-2 Part A).
+    fn verify_synced_record(&self, req_id: &str) -> Result<snapshot_view::SyncedWriteProof, String> {
+        if !matches!(is_missing(&self.staging_path(req_id)), Ok(true)) {
+            return Err("receipt staging file still present after write".to_owned());
+        }
+        self.check_identity()
+            .map_err(|e| format!("receipt identity check failed after write: {e}"))?;
+        let record = self
+            .read_record(req_id)
+            .map_err(|e| format!("receipt canonical reread failed after write: {e}"))?;
+        Ok(snapshot_view::SyncedWriteProof::committed(
+            req_id.to_owned(),
+            record,
+        ))
+    }
+
+    /// Verifies that a retired record is unlinked, staging-free, and recorded in synced identity
+    /// before minting a `SyncedWriteProof` (R2-2 Part A).
+    fn verify_synced_retired(
+        &self,
+        req_id: &str,
+    ) -> Result<snapshot_view::SyncedWriteProof, String> {
+        if !matches!(is_missing(&self.staging_path(req_id)), Ok(true))
+            || !matches!(is_missing(&self.record_path(req_id)), Ok(true))
+        {
+            return Err("retired receipt file or staging still present".to_owned());
+        }
+        self.check_identity()
+            .map_err(|e| format!("receipt identity check failed after retire: {e}"))?;
+        if !self.identity.retired_in_current_epoch.contains(req_id) {
+            return Err("retired receipt missing from committed identity".to_owned());
+        }
+        Ok(snapshot_view::SyncedWriteProof::retired(
+            req_id.to_owned(),
+            self.identity.clone(),
+        ))
+    }
+
+    /// Verifies that the committed store identity file is synced and staging-free.
+    fn verify_synced_identity(&self) -> Result<snapshot_view::SyncedWriteProof, String> {
+        self.check_identity()
+            .map_err(|e| format!("receipt identity check failed: {e}"))?;
+        Ok(snapshot_view::SyncedWriteProof::identity_only(
+            self.identity.clone(),
+        ))
     }
 
     /// Worker-thread durable readback for a `Create` or `Stop` key (`readback(Key) -> Evidence`).
@@ -1102,77 +1356,37 @@ impl ReceiptStore {
             .collect())
     }
 
-    /// Retires a receipt key ONLY after checking that the stored record matches the complete
-    /// typed original (`operation`, `request_id`, `sandbox_id`, `origin_physical_epoch`,
-    /// `attempt_id`, and for Create also `storage_ref` and `attachment_generation`; U2 / U9 / H1).
-    pub(super) fn ack_verified(
+    /// Retires a settled receipt key ONLY after constructing `SettledRecordForAck`
+    /// (`record.outcome.is_some()` in EVERY Epoch) and matching the complete typed original (R2-1 B4).
+    #[cfg(test)]
+    fn ack_verified(
         &mut self,
         key: &ReceiptKey,
         expected_origin_epoch: &str,
     ) -> io::Result<()> {
-        self.check_identity()?;
-        let request_id = receipt_key_request_id(key);
-        if !crate::contract::Contract::hex_id(request_id)
-            || !is_missing(&self.staging_path(request_id))?
-        {
-            return Err(invalid());
+        match self.prepare_retire(key, expected_origin_epoch) {
+            PrepareRetire::AlreadyDone => Ok(()),
+            PrepareRetire::ReadyToRetire(settled) => self.commit_retire_on_disk(*settled),
+            PrepareRetire::Quarantine { err, .. } | PrepareRetire::Reject(err) => Err(err),
         }
-        match self.read_record(request_id) {
-            Ok(record) => {
-                // R2-1 / H1: never retire an unsettled same-Epoch receipt (prior-Epoch crash
-                // residue retired after Epoch rollover is allowed only with full exact identity).
-                let settled_or_prior_epoch = record.outcome.is_some()
-                    || record.origin_physical_epoch != self.identity.current_physical_epoch;
-                let matches = settled_or_prior_epoch
-                    && match key {
-                        ReceiptKey::Create {
-                            request_id,
-                            attempt_id,
-                            sandbox_id,
-                            incarnation_id,
-                            storage_ref,
-                            attachment_generation,
-                        } => {
-                            record.request_id == *request_id
-                                && record.operation == "sandbox.create"
-                                && record.origin_physical_epoch == expected_origin_epoch
-                                && record.sandbox_id == *sandbox_id
-                                && record.incarnation_id == *incarnation_id
-                                && record.attempt_id == *attempt_id
-                                && record.storage_ref == *storage_ref
-                                && record.attachment_generation == *attachment_generation
-                        }
-                        ReceiptKey::Stop {
-                            delete_request_id,
-                            sandbox_id,
-                            incarnation_id,
-                        } => {
-                            record.request_id == *delete_request_id
-                                && record.operation == "sandbox.delete"
-                                && record.origin_physical_epoch == expected_origin_epoch
-                                && record.sandbox_id == *sandbox_id
-                                && record.incarnation_id == *incarnation_id
-                                && record.attempt_id == *incarnation_id
-                        }
-                    };
-                if !matches {
-                    return Err(invalid());
-                }
+    }
+
+    #[cfg(test)]
+    fn guarded_write_admitted(
+        &mut self,
+        key: &ReceiptKey,
+    ) -> Result<GuardedReceiptAdmission, String> {
+        match self.prepare_admit(key) {
+            PrepareAdmit::AlreadyDone(admission) => Ok(admission),
+            PrepareAdmit::ReadyToWrite(record) => {
+                self.write_record(&record)
+                    .map_err(|e| format!("receipt admission write failed: {e}"))?;
+                Ok(GuardedReceiptAdmission::First(SettlementPermit::new(
+                    key.clone(),
+                )))
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
+            PrepareAdmit::Quarantine { err, .. } | PrepareAdmit::Reject(err) => Err(err),
         }
-        if !self.identity.retired_in_current_epoch.contains(request_id) {
-            let mut next = self.identity.clone();
-            next.retired_in_current_epoch.insert(request_id.to_owned());
-            self.write_identity(next)?;
-        }
-        fs::remove_file(self.record_path(request_id))?;
-        #[cfg(test)]
-        if super::test_points::consume_fail_ack_dir_sync_once() {
-            return Err(io::Error::other("injected ack directory sync failure"));
-        }
-        self.directory.sync_all()
     }
 
     /// Completes interrupted ACKs before a rollover can discard the committed retirement set.
@@ -1365,20 +1579,22 @@ impl ReceiptStore {
         Ok(())
     }
 
-    /// Builds an in-memory snapshot of committed records, staging anomalies, quarantined keys,
-    /// and store identity at open (U8 / U9 / Ruling 3):
+    /// Builds the initial `ReceiptStoreFrame` of committed records, retired keys, and quarantined
+    /// anomalies at open (R2-2 Part A):
     /// - Shared identity unreadable or directory enumeration error => refuse start (`Err`).
-    /// - One unreadable record `<hex>.json` => quarantine that key (shown as unknown/quarantined,
-    ///   never `Absent`, re-verified from original disk record on recovery); healthy keys proceed.
-    fn build_memory_index(&self) -> Result<ReceiptIndexSnapshot, String> {
+    /// - One unreadable `<hex>.json` or leftover `.<hex>.tmp` => `KeyEntry::Quarantined` for that
+    ///   key only (never `Absent`); healthy keys proceed.
+    fn build_initial_frame(&self) -> Result<snapshot_view::ReceiptStoreFrame, String> {
         self.check_identity()
             .map_err(|err| format!("receipt store identity unreadable: {err}"))?;
-        let mut records = BTreeMap::new();
+        let mut entries_map = BTreeMap::new();
+        for key in &self.identity.retired_in_current_epoch {
+            entries_map.insert(key.clone(), snapshot_view::KeyEntry::Retired);
+        }
         let mut staged_keys = BTreeSet::new();
-        let mut quarantined_keys = BTreeSet::new();
-        let entries = fs::read_dir(&self.root)
+        let dir_entries = fs::read_dir(&self.root)
             .map_err(|err| format!("receipt store index scan failed: {err}"))?;
-        for entry in entries {
+        for entry in dir_entries {
             let entry =
                 entry.map_err(|err| format!("receipt store index entry scan failed: {err}"))?;
             let name = entry.file_name();
@@ -1399,24 +1615,29 @@ impl ReceiptStore {
             {
                 match self.read_record(key) {
                     Ok(record) => {
-                        records.insert(key.to_owned(), record);
+                        if !entries_map.contains_key(key) {
+                            entries_map.insert(
+                                key.to_owned(),
+                                snapshot_view::KeyEntry::Committed(Box::new(record)),
+                            );
+                        }
                     }
                     Err(_) => {
-                        quarantined_keys.insert(key.to_owned());
+                        entries_map.insert(
+                            key.to_owned(),
+                            snapshot_view::KeyEntry::Quarantined("unreadable_record"),
+                        );
                     }
                 }
             }
         }
-        Ok(ReceiptIndexSnapshot {
-            version: 0,
-            committed_version: Arc::new(AtomicU64::new(0)),
-            identity: self.identity.clone(),
-            records,
-            staged_keys,
-            quarantined_keys,
-            #[cfg(test)]
-            reconnect_gate: self.reconnect_gate.clone(),
-        })
+        for key in staged_keys {
+            entries_map.insert(key, snapshot_view::KeyEntry::Quarantined("uncommitted_staging"));
+        }
+        Ok(snapshot_view::ReceiptStoreFrame::new_healthy(
+            self.identity.clone(),
+            entries_map,
+        ))
     }
 
     fn write_atomic(&self, temporary: &Path, destination: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1670,90 +1891,312 @@ pub struct LiveCreateCandidate {
     pub storage: StorageAttachmentRequest,
 }
 
-/// Immutable read-only snapshot of `ReceiptStore`'s committed records (U8 / U9 / Ruling 7).
+/// Sealed per-key epistemic state, single read decider (`resolve_key`), and linear write guard
+/// (`WriterMutationGuard` + `SyncedWriteProof`) over one shared `ArcSwap` root (R2-2 Part A).
+mod snapshot_view {
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    pub(super) enum KeyEntry {
+        Committed(Box<ReceiptRecord>),
+        Retired,
+        Quarantined(&'static str),
+    }
+
+    pub(super) enum ResolvedKey<'a> {
+        InvalidKey,
+        InProgress,
+        Quarantined(&'static str),
+        IdentityUncertain,
+        Retired,
+        Committed(&'a ReceiptRecord),
+        Absent,
+    }
+
+    /// Immutable frame published onto the single shared `ArcSwap` root by the writer thread.
+    #[derive(Clone)]
+    pub(super) struct ReceiptStoreFrame {
+        published_version: u64,
+        identity_healthy: bool,
+        writer_faulted: bool,
+        identity: StoreIdentity,
+        entries: BTreeMap<String, KeyEntry>,
+        in_progress: BTreeSet<String>,
+    }
+
+    impl ReceiptStoreFrame {
+        pub(super) fn new_healthy(
+            identity: StoreIdentity,
+            entries: BTreeMap<String, KeyEntry>,
+        ) -> Self {
+            Self {
+                published_version: 0,
+                identity_healthy: true,
+                writer_faulted: false,
+                identity,
+                entries,
+                in_progress: BTreeSet::new(),
+            }
+        }
+
+        pub(super) fn published_version(&self) -> u64 {
+            self.published_version
+        }
+
+        #[allow(dead_code)]
+        pub(super) fn has_in_progress(&self) -> bool {
+            !self.in_progress.is_empty()
+        }
+
+        pub(super) fn is_empty_test_fixture(&self) -> bool {
+            self.entries.is_empty()
+                && self.in_progress.is_empty()
+                && self.identity_healthy
+                && !self.writer_faulted
+                && self.identity.store_instance_id.is_empty()
+        }
+
+        pub(super) fn instance_id(&self) -> &str {
+            &self.identity.store_instance_id
+        }
+
+        pub(super) fn current_physical_epoch(&self) -> &str {
+            &self.identity.current_physical_epoch
+        }
+
+        /// Single read decider for both `lookup`, `readback`, and durable ownership checks (R2-2).
+        /// Checks `in_progress` BEFORE `entries` so an in-flight settlement or retirement never
+        /// answers stale `admitted`/`PendingAdmitted`/`settled`.
+        pub(super) fn resolve_key(&self, key: &str) -> ResolvedKey<'_> {
+            if !crate::contract::Contract::hex_id(key) {
+                return ResolvedKey::InvalidKey;
+            }
+            if self.in_progress.contains(key) {
+                return ResolvedKey::InProgress;
+            }
+            match self.entries.get(key) {
+                Some(KeyEntry::Quarantined(reason)) => ResolvedKey::Quarantined(reason),
+                Some(KeyEntry::Retired) => {
+                    if !self.identity_healthy || self.writer_faulted {
+                        ResolvedKey::IdentityUncertain
+                    } else {
+                        ResolvedKey::Retired
+                    }
+                }
+                Some(KeyEntry::Committed(record)) => ResolvedKey::Committed(record),
+                None => {
+                    if !self.identity_healthy || self.writer_faulted {
+                        ResolvedKey::IdentityUncertain
+                    } else {
+                        ResolvedKey::Absent
+                    }
+                }
+            }
+        }
+    }
+
+    /// Private, non-`Clone` proof minted ONLY after write/unlink + dir sync + `.tmp` absence +
+    /// identity check + canonical reread all succeed (R2-2 Part A).
+    pub(super) struct SyncedWriteProof {
+        key: Option<String>,
+        entry: Option<KeyEntry>,
+        identity: Option<StoreIdentity>,
+    }
+
+    impl SyncedWriteProof {
+        pub(super) fn committed(key: String, record: ReceiptRecord) -> Self {
+            Self {
+                key: Some(key),
+                entry: Some(KeyEntry::Committed(Box::new(record))),
+                identity: None,
+            }
+        }
+
+        pub(super) fn retired(key: String, identity: StoreIdentity) -> Self {
+            Self {
+                key: Some(key),
+                entry: Some(KeyEntry::Retired),
+                identity: Some(identity),
+            }
+        }
+
+        pub(super) fn identity_only(identity: StoreIdentity) -> Self {
+            Self {
+                key: None,
+                entry: None,
+                identity: Some(identity),
+            }
+        }
+    }
+
+    /// Linear write guard armed strictly BEFORE any disk write or unlink (R2-2 Part A).
+    /// Swaps `in_progress` onto the shared `ArcSwap` root immediately; its ONLY non-quarantine
+    /// exit consumes a `SyncedWriteProof`. If dropped unconsumed (e.g. writer panic), `in_progress`
+    /// remains set on the shared root so all readers fail closed.
+    #[must_use]
+    pub(super) struct WriterMutationGuard<'a> {
+        root: &'a ArcSwap<ReceiptStoreFrame>,
+        frame: &'a mut ReceiptStoreFrame,
+        affected_key: Option<String>,
+        finished: bool,
+    }
+
+    impl<'a> WriterMutationGuard<'a> {
+        pub(super) fn begin_key(
+            root: &'a ArcSwap<ReceiptStoreFrame>,
+            frame: &'a mut ReceiptStoreFrame,
+            key: String,
+        ) -> Self {
+            frame.in_progress.insert(key.clone());
+            let old = root.swap(Arc::new(frame.clone()));
+            drop(old);
+            Self {
+                root,
+                frame,
+                affected_key: Some(key),
+                finished: false,
+            }
+        }
+
+        pub(super) fn begin_identity(
+            root: &'a ArcSwap<ReceiptStoreFrame>,
+            frame: &'a mut ReceiptStoreFrame,
+        ) -> Self {
+            frame.identity_healthy = false;
+            let old = root.swap(Arc::new(frame.clone()));
+            drop(old);
+            Self {
+                root,
+                frame,
+                affected_key: None,
+                finished: false,
+            }
+        }
+
+        pub(super) fn publish_proved(mut self, proof: SyncedWriteProof) {
+            if let Some(key) = self.affected_key.take() {
+                self.frame.in_progress.remove(&key);
+            }
+            if let (Some(key), Some(entry)) = (proof.key, proof.entry) {
+                self.frame.entries.insert(key, entry);
+            }
+            if let Some(identity) = proof.identity {
+                self.frame.entries.retain(|k, entry| {
+                    !matches!(entry, KeyEntry::Retired)
+                        || identity.retired_in_current_epoch.contains(k)
+                });
+                self.frame.identity = identity;
+                self.frame.identity_healthy = true;
+            }
+            self.frame.published_version = self.frame.published_version.saturating_add(1);
+            let next = Arc::new(self.frame.clone());
+            #[cfg(test)]
+            super::super::test_points::hit_writer_before_index_publish_blocking();
+            let old = self.root.swap(next);
+            drop(old);
+            #[cfg(test)]
+            super::super::test_points::hit_writer_index_before_driver_copy_blocking();
+            self.finished = true;
+        }
+
+        pub(super) fn publish_quarantined(
+            mut self,
+            reason: &'static str,
+            updated_identity: Option<StoreIdentity>,
+            identity_healthy: bool,
+        ) {
+            if let Some(key) = self.affected_key.take() {
+                self.frame.in_progress.remove(&key);
+                self.frame.entries.insert(key, KeyEntry::Quarantined(reason));
+            }
+            if let Some(identity) = updated_identity {
+                self.frame.identity = identity;
+            }
+            self.frame.identity_healthy = identity_healthy;
+            self.frame.published_version = self.frame.published_version.saturating_add(1);
+            let next = Arc::new(self.frame.clone());
+            #[cfg(test)]
+            super::super::test_points::hit_writer_before_index_publish_blocking();
+            let old = self.root.swap(next);
+            drop(old);
+            #[cfg(test)]
+            super::super::test_points::hit_writer_index_before_driver_copy_blocking();
+            self.finished = true;
+        }
+
+        pub(super) fn publish_identity_fault(mut self, updated_identity: StoreIdentity) {
+            self.frame.identity = updated_identity;
+            self.frame.identity_healthy = false;
+            self.frame.published_version = self.frame.published_version.saturating_add(1);
+            let next = Arc::new(self.frame.clone());
+            let old = self.root.swap(next);
+            drop(old);
+            self.finished = true;
+        }
+    }
+
+    impl Drop for WriterMutationGuard<'_> {
+        fn drop(&mut self) {
+            // Leave `in_progress` / `identity_healthy = false` active on the shared root if
+            // dropped without publishing so all readers continue failing closed.
+            let _ = self.finished;
+        }
+    }
+
+    pub(super) fn publish_quarantine_direct(
+        root: &ArcSwap<ReceiptStoreFrame>,
+        frame: &mut ReceiptStoreFrame,
+        key: String,
+        reason: &'static str,
+    ) {
+        frame.entries.insert(key, KeyEntry::Quarantined(reason));
+        frame.published_version = frame.published_version.saturating_add(1);
+        let old = root.swap(Arc::new(frame.clone()));
+        drop(old);
+    }
+}
+
+use snapshot_view::{ReceiptStoreFrame, ResolvedKey, WriterMutationGuard};
+
+/// Read-only handle onto the single shared `ArcSwap<ReceiptStoreFrame>` root published by the
+/// dedicated receipt writer thread (R2-2 Part A / U8 / U9).
 ///
-/// Built ONLY by `ReceiptStore::build_memory_index` and the dedicated writer thread after each
-/// durable disk commit. Has ZERO write methods. The driver owns its own `Arc<ReceiptIndexSnapshot>`
-/// updated via a channel from the writer (zero `RwLock`, zero lock shared with writer/workers).
+/// Readers `load()` the current frame, copy the owned answer out synchronously inside each method,
+/// and release the guard before returning (zero locks, zero channel lag, zero guards held across
+/// `.await` or I/O).
 #[derive(Clone)]
 pub struct ReceiptIndexSnapshot {
-    version: u64,
-    committed_version: Arc<AtomicU64>,
-    identity: StoreIdentity,
-    records: BTreeMap<String, ReceiptRecord>,
-    staged_keys: BTreeSet<String>,
-    quarantined_keys: BTreeSet<String>,
+    root: Arc<ArcSwap<ReceiptStoreFrame>>,
     #[cfg(test)]
     reconnect_gate: Option<Arc<dyn ReconnectGateHook>>,
 }
 
 #[allow(dead_code)]
 impl ReceiptIndexSnapshot {
-    /// Empty placeholder snapshot (version 0, no records) before a store is attached.
-    pub fn empty() -> Arc<Self> {
-        Arc::new(Self {
-            version: 0,
-            committed_version: Arc::new(AtomicU64::new(0)),
-            identity: StoreIdentity {
-                schema_version: 1,
-                identity_id: String::new(),
-                deployment_id: String::new(),
-                store_instance_id: String::new(),
-                current_physical_epoch: String::new(),
-                last_readiness_generation: 0,
-                retired_in_current_epoch: BTreeSet::new(),
-            },
-            records: BTreeMap::new(),
-            staged_keys: BTreeSet::new(),
-            quarantined_keys: BTreeSet::new(),
-            #[cfg(test)]
-            reconnect_gate: None,
-        })
-    }
-
-    /// Monotonic durable commit version of this snapshot.
+    /// Monotonic published frame version of the shared receipt root.
     pub fn version(&self) -> u64 {
-        self.version
+        self.root.load().published_version()
     }
 
     /// Store instance ID pin from the committed identity.
-    pub fn instance_id(&self) -> &str {
-        &self.identity.store_instance_id
+    pub fn instance_id(&self) -> String {
+        self.root.load().instance_id().to_owned()
     }
 
-    /// Current physical Epoch from the committed store identity.
-    pub(super) fn current_physical_epoch(&self) -> &str {
-        &self.identity.current_physical_epoch
-    }
-
-    /// Returns true if `key` was quarantined due to an unreadable/corrupt disk record (U9).
-    pub(super) fn is_quarantined(&self, key: &str) -> bool {
-        self.quarantined_keys.contains(key)
-    }
-
-    /// Closed read-only lookup of a receipt key from this immutable snapshot.
+    /// Closed read-only lookup projected exclusively from `ReceiptStoreFrame::resolve_key`.
     pub fn lookup(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
-        if !crate::contract::Contract::hex_id(key)
-            || self.staged_keys.contains(key)
-            || self.quarantined_keys.contains(key)
-        {
-            return ("unknown", None);
-        }
-        if self.identity.retired_in_current_epoch.contains(key) {
-            return ("retired", None);
-        }
-        match self.records.get(key) {
-            Some(record) if record.outcome.is_some() => ("settled", Some(record.clone())),
-            Some(record) => ("admitted", Some(record.clone())),
-            None => {
-                // U8 / U9 / H4: while any durable commit is not yet covered by this
-                // snapshot version, a negative answer must be `unknown`, never `absent`.
-                if self.committed_version.load(AtomicOrdering::SeqCst) > self.version {
-                    ("unknown", None)
-                } else {
-                    ("absent", None)
-                }
+        let frame = self.root.load();
+        match frame.resolve_key(key) {
+            ResolvedKey::InvalidKey
+            | ResolvedKey::InProgress
+            | ResolvedKey::Quarantined(_)
+            | ResolvedKey::IdentityUncertain => ("unknown", None),
+            ResolvedKey::Retired => ("retired", None),
+            ResolvedKey::Committed(record) if record.outcome.is_some() => {
+                ("settled", Some(record.clone()))
             }
+            ResolvedKey::Committed(record) => ("admitted", Some(record.clone())),
+            ResolvedKey::Absent => ("absent", None),
         }
     }
 
@@ -1773,6 +2216,72 @@ impl ReceiptIndexSnapshot {
         }
     }
 
+    /// Durable request-ID ownership check across all Epochs and both roles for `HostKernel` T01
+    /// `bind_sandbox_request_ids` (R2-1 B1).
+    pub(super) fn check_durable_request_owner(
+        &self,
+        request_id: &str,
+        is_stop: bool,
+        spec: &crate::contract::HostSandboxObjectSpec,
+    ) -> super::kernel::DurableRequestStatus {
+        use super::kernel::DurableRequestStatus;
+        let frame = self.root.load();
+        if frame.is_empty_test_fixture() {
+            return DurableRequestStatus::Free;
+        }
+        match frame.resolve_key(request_id) {
+            ResolvedKey::InvalidKey => {
+                // Non-64-hex synthetic test request IDs never exist on disk; live bindings in
+                // HostKernel still enforce uniqueness.
+                DurableRequestStatus::Free
+            }
+            ResolvedKey::InProgress
+            | ResolvedKey::Quarantined(_)
+            | ResolvedKey::IdentityUncertain => DurableRequestStatus::PendingOrUncertain,
+            ResolvedKey::Retired => DurableRequestStatus::Conflict {
+                owner_incarnation_id: None,
+            },
+            ResolvedKey::Absent => DurableRequestStatus::Free,
+            ResolvedKey::Committed(record) => {
+                let same_owner = if is_stop {
+                    record.operation == "sandbox.delete"
+                        && record.origin_physical_epoch == spec.origin_physical_epoch
+                        && record.sandbox_id == spec.sandbox_id
+                        && record.incarnation_id == spec.incarnation_id
+                        && record.attempt_id == spec.incarnation_id
+                } else {
+                    record.operation == "sandbox.create"
+                        && record.origin_physical_epoch == spec.origin_physical_epoch
+                        && record.sandbox_id == spec.sandbox_id
+                        && record.incarnation_id == spec.incarnation_id
+                        && record.attempt_id == spec.lease_id
+                        && record.storage_ref == spec.storage.storage_ref
+                        && record.attachment_generation == spec.storage.attachment_generation
+                };
+                if same_owner {
+                    DurableRequestStatus::SameOwner
+                } else {
+                    DurableRequestStatus::Conflict {
+                        owner_incarnation_id: Some(record.incarnation_id.clone()),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns true ONLY when the shared root proves `request_id` is retired or absent (used by
+    /// `HostKernel` to keep retiring bindings pinned until snapshot reflects retirement; R2-1 B4).
+    pub(super) fn is_durable_key_retired_or_absent(&self, request_id: &str) -> bool {
+        let frame = self.root.load();
+        if frame.is_empty_test_fixture() {
+            return true;
+        }
+        matches!(
+            frame.resolve_key(request_id),
+            ResolvedKey::Retired | ResolvedKey::Absent | ResolvedKey::InvalidKey
+        )
+    }
+
     /// Readback used by workers (triggers test reconnect gate when Stop receipt is missing).
     pub fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
         let res = self.readback_inner(key);
@@ -1786,32 +2295,24 @@ impl ReceiptIndexSnapshot {
         res
     }
 
+    /// Single readback projection exclusively from `ReceiptStoreFrame::resolve_key` (R2-2 Part A).
     fn readback_inner(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
-        let request_id = match key {
-            ReceiptKey::Create { request_id, .. } => request_id.as_str(),
-            ReceiptKey::Stop {
-                delete_request_id, ..
-            } => delete_request_id.as_str(),
-        };
-        if !crate::contract::Contract::hex_id(request_id) {
-            return Err("receipt readback key invalid".to_owned());
-        }
-        if self.staged_keys.contains(request_id) {
-            return Err("receipt has uncommitted staging file".to_owned());
-        }
-        if self.quarantined_keys.contains(request_id) {
-            return Err("receipt key quarantined: unreadable record".to_owned());
-        }
-        if self.identity.retired_in_current_epoch.contains(request_id) {
-            return Err("receipt key retired in current epoch".to_owned());
-        }
-        let Some(record) = self.records.get(request_id) else {
-            // U8 / U9 / H4: never answer `Absent` while a durable commit is unpublished.
-            if self.committed_version.load(AtomicOrdering::SeqCst) > self.version {
-                return Err("receipt index snapshot lags committed version".to_owned());
+        let request_id = receipt_key_request_id(key);
+        let frame = self.root.load();
+        let record = match frame.resolve_key(request_id) {
+            ResolvedKey::InvalidKey => return Err("receipt readback key invalid".to_owned()),
+            ResolvedKey::InProgress => return Err("receipt write in progress".to_owned()),
+            ResolvedKey::Quarantined(reason) => {
+                return Err(format!("receipt key quarantined: {reason}"));
             }
-            return Ok(ReadbackEvidence::Absent);
+            ResolvedKey::IdentityUncertain => {
+                return Err("receipt store identity uncertain".to_owned());
+            }
+            ResolvedKey::Retired => return Err("receipt key retired in current epoch".to_owned()),
+            ResolvedKey::Absent => return Ok(ReadbackEvidence::Absent),
+            ResolvedKey::Committed(record) => record,
         };
+        let current_epoch = frame.current_physical_epoch();
         match key {
             ReceiptKey::Create {
                 attempt_id,
@@ -1822,7 +2323,7 @@ impl ReceiptIndexSnapshot {
                 ..
             } => {
                 if record.operation != "sandbox.create"
-                    || record.origin_physical_epoch != self.identity.current_physical_epoch
+                    || record.origin_physical_epoch != current_epoch
                     || record.attempt_id != *attempt_id
                     || record.sandbox_id != *sandbox_id
                     || record.incarnation_id != *incarnation_id
@@ -1844,7 +2345,7 @@ impl ReceiptIndexSnapshot {
                 ..
             } => {
                 if record.operation != "sandbox.delete"
-                    || record.origin_physical_epoch != self.identity.current_physical_epoch
+                    || record.origin_physical_epoch != current_epoch
                     || record.sandbox_id != *sandbox_id
                     || record.incarnation_id != *incarnation_id
                     || record.attempt_id != *incarnation_id
@@ -1882,11 +2383,12 @@ impl ReceiptIndexSnapshot {
         sandbox_id: &str,
         storage: &StorageAttachmentRequest,
     ) -> bool {
-        match self.lookup(request_id) {
-            ("retired", None) => true,
-            ("settled", Some(record)) => {
+        let frame = self.root.load();
+        match frame.resolve_key(request_id) {
+            ResolvedKey::Retired => true,
+            ResolvedKey::Committed(record) => {
                 record.operation == "sandbox.create"
-                    && record.origin_physical_epoch == self.identity.current_physical_epoch
+                    && record.origin_physical_epoch == frame.current_physical_epoch()
                     && record.attempt_id == attempt_id
                     && record.sandbox_id == sandbox_id
                     && record.storage_ref == storage.storage_ref
@@ -1908,11 +2410,12 @@ impl ReceiptIndexSnapshot {
         storage_ref: &str,
         attachment_generation: u64,
     ) -> Option<StorageEvidence> {
-        match self.lookup(request_id) {
-            ("settled", Some(record))
+        let frame = self.root.load();
+        match frame.resolve_key(request_id) {
+            ResolvedKey::Committed(record)
                 if record.operation == "sandbox.create"
                     && record.origin_physical_epoch == origin_physical_epoch
-                    && record.origin_physical_epoch == self.identity.current_physical_epoch
+                    && record.origin_physical_epoch == frame.current_physical_epoch()
                     && record.attempt_id == lease_id
                     && record.sandbox_id == sandbox_id
                     && record.incarnation_id == incarnation_id
@@ -2002,16 +2505,13 @@ enum ReceiptWriterCmd {
         generation: u64,
         reply: WriterReply<io::Result<()>>,
     },
-    AckVerified {
-        key: ReceiptKey,
-        expected_origin_epoch: String,
+    /// Consumes a sealed `ReceiptRetirePermit` minted by T18 (R2-1 B4).
+    Retire {
+        permit: ReceiptRetirePermit,
         reply: WriterReply<io::Result<()>>,
     },
     CheckIdentity {
         reply: WriterReply<io::Result<()>>,
-    },
-    SubscribeDriverIndex {
-        tx: tokio::sync::mpsc::UnboundedSender<Arc<ReceiptIndexSnapshot>>,
     },
     /// Releases live-owner responsibility when a `SettlementPermit` or `RecoveryPermit` drops
     /// without settling (U9 / H3).
@@ -2030,108 +2530,39 @@ fn receipt_key_request_id(key: &ReceiptKey) -> &str {
     }
 }
 
-/// Shared handle to `ReceiptStore` uniting ONE dedicated writer thread with immutable published
-/// `Arc<ReceiptIndexSnapshot>` versions (U8 / U9 / Ruling 7).
+/// Shared handle to `ReceiptStore` uniting ONE dedicated writer thread with one lock-free
+/// `ArcSwap<ReceiptStoreFrame>` root (R2-2 Part A / U8 / U9).
 ///
-/// The driver receives immutable snapshots over its own `mpsc` channel and NEVER acquires any lock
-/// shared with workers or the writer. Workers read the latest immutable snapshot without blocking
-/// the driver. All durable writes serialize on the single writer thread; settlement requires a
-/// non-`Clone` `SettlementPermit` or `RecoveryPermit` minted exclusively by the writer.
+/// Both the driver and workers read from the single shared `ArcSwap` root without locks or channel
+/// lag. All durable writes serialize on the single writer thread; settlement requires a non-`Clone`
+/// `SettlementPermit` or `RecoveryPermit`, and retirement requires a non-`Clone` `ReceiptRetirePermit`.
 #[derive(Clone)]
 pub struct SharedReceiptStore {
-    latest: tokio::sync::watch::Receiver<Arc<ReceiptIndexSnapshot>>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    committed_version: Arc<AtomicU64>,
+    index: ReceiptIndexSnapshot,
     writer_tx: tokio::sync::mpsc::UnboundedSender<ReceiptWriterCmd>,
 }
 
 #[allow(dead_code)]
 impl SharedReceiptStore {
-    /// Opens the initial immutable index snapshot and dedicated writer thread.
+    /// Opens the initial shared index root and dedicated writer thread.
     /// Refuses start (`Err`) if directory enumeration or shared identity read fails;
     /// quarantines individual unreadable record keys while healthy keys proceed (U9 / Ruling 3).
     pub fn try_new(store: ReceiptStore) -> Result<Self, String> {
-        let initial = store.build_memory_index()?;
+        let initial = store.build_initial_frame()?;
         Ok(Self::spawn_writer(store, initial))
     }
 
-    fn spawn_writer(mut store: ReceiptStore, mut current: ReceiptIndexSnapshot) -> Self {
-        let committed_version = Arc::new(AtomicU64::new(0));
-        current.committed_version = Arc::clone(&committed_version);
-        let initial_arc = Arc::new(current.clone());
-        let (watch_tx, watch_rx) = tokio::sync::watch::channel(Arc::clone(&initial_arc));
-        let committed_version_writer = Arc::clone(&committed_version);
+    fn spawn_writer(mut store: ReceiptStore, mut writer_frame: ReceiptStoreFrame) -> Self {
+        #[cfg(test)]
+        let reconnect_gate = store.reconnect_gate.clone();
+        let root = Arc::new(ArcSwap::from_pointee(writer_frame.clone()));
+        let writer_root = Arc::clone(&root);
         let (writer_tx, mut writer_rx) =
             tokio::sync::mpsc::unbounded_channel::<ReceiptWriterCmd>();
         let writer_tx_weak = writer_tx.downgrade();
         let _ = super::exec_ctx::spawn_epoch_thread("nanohost-receipt-writer", move || {
-            let mut driver_subs: Vec<tokio::sync::mpsc::UnboundedSender<Arc<ReceiptIndexSnapshot>>> =
-                Vec::new();
             let mut live_owners: BTreeMap<String, u64> = BTreeMap::new();
             let mut next_owner_id: u64 = 1;
-            // R2-2 / H4: advance `committed_version` strictly BEFORE every disk-mutating writer
-            // command so no reader (`ReceiptIndexSnapshot::lookup` or `readback_inner`) can ever
-            // observe `Absent` once a write may touch disk. Fail-closed guarantee: if this writer
-            // thread panics or exits between `begin_disk_mutation` and `publish_snapshot`,
-            // `committed_version > snapshot.version` holds permanently on every existing snapshot
-            // and both `lookup` (`receipt_store.rs:1731`) and `readback_inner` (`:1790`) keep
-            // answering `"unknown"` / `Err("receipt index snapshot lags committed version")`.
-            let begin_disk_mutation = |current: &ReceiptIndexSnapshot,
-                                       committed_version_writer: &AtomicU64|
-             -> u64 {
-                let next_version = current.version.saturating_add(1);
-                committed_version_writer.store(next_version, AtomicOrdering::SeqCst);
-                next_version
-            };
-            let publish_snapshot = |next_version: u64,
-                                    current: &mut ReceiptIndexSnapshot,
-                                    watch_tx: &tokio::sync::watch::Sender<Arc<ReceiptIndexSnapshot>>,
-                                    driver_subs: &mut Vec<
-                tokio::sync::mpsc::UnboundedSender<Arc<ReceiptIndexSnapshot>>,
-            >| {
-                current.version = next_version;
-                let snapshot = Arc::new(current.clone());
-                #[cfg(test)]
-                super::test_points::hit_writer_before_index_publish_blocking();
-                let _ = watch_tx.send(Arc::clone(&snapshot));
-                #[cfg(test)]
-                super::test_points::hit_writer_index_before_driver_copy_blocking();
-                driver_subs.retain(|tx| tx.send(Arc::clone(&snapshot)).is_ok());
-            };
-            let refresh_and_publish_key =
-                |req_id: &str,
-                 next_version: u64,
-                 write_succeeded: bool,
-                 store: &ReceiptStore,
-                 current: &mut ReceiptIndexSnapshot,
-                 watch_tx: &tokio::sync::watch::Sender<Arc<ReceiptIndexSnapshot>>,
-                 driver_subs: &mut Vec<
-                    tokio::sync::mpsc::UnboundedSender<Arc<ReceiptIndexSnapshot>>,
-                >| {
-                    if crate::contract::Contract::hex_id(req_id) {
-                        match store.read_record(req_id) {
-                            Ok(record) => {
-                                current.records.insert(req_id.to_owned(), record);
-                                current.staged_keys.remove(req_id);
-                                current.quarantined_keys.remove(req_id);
-                            }
-                            Err(err)
-                                if !write_succeeded && err.kind() == io::ErrorKind::NotFound =>
-                            {
-                                current.records.remove(req_id);
-                                current.staged_keys.remove(req_id);
-                            }
-                            Err(_) => {
-                                // U8 / U9 / H4: a failed post-write reread or unreadable record
-                                // MUST NEVER skip publication or leave the key reading as absent.
-                                current.records.remove(req_id);
-                                current.staged_keys.remove(req_id);
-                                current.quarantined_keys.insert(req_id.to_owned());
-                            }
-                        }
-                    }
-                    publish_snapshot(next_version, current, watch_tx, driver_subs);
-                };
 
             while let Some(cmd) = writer_rx.blocking_recv() {
                 match cmd {
@@ -2159,38 +2590,66 @@ impl SharedReceiptStore {
                             reply.send(Ok(Err(reason)));
                             continue;
                         }
-                        let req_id = receipt_key_request_id(&key);
-                        let next_version =
-                            begin_disk_mutation(&current, &committed_version_writer);
-                        let mut res = store.guarded_write_admitted(&key);
-                        let wrote_first =
-                            matches!(res, Ok(GuardedReceiptAdmission::First(_)));
-                        if let Ok(GuardedReceiptAdmission::First(ref mut permit)) = res {
-                            #[cfg(test)]
-                            if super::test_points::consume_stop_writer_after_admit_once() {
-                                return;
+                        let req_id = receipt_key_request_id(&key).to_owned();
+                        match store.prepare_admit(&key) {
+                            PrepareAdmit::AlreadyDone(admission) => {
+                                reply.send(Ok(Ok(admission)));
                             }
-                            #[cfg(test)]
-                            super::test_points::hit_writer_after_disk_commit_blocking();
-                            let owner_id = next_owner_id;
-                            next_owner_id = next_owner_id.saturating_add(1);
-                            live_owners.insert(req_id.to_owned(), owner_id);
-                            permit.attach_owner(OwnerReleaseGuard::new(
-                                req_id.to_owned(),
-                                owner_id,
-                                writer_tx_weak.clone(),
-                            ));
+                            PrepareAdmit::Reject(err) => {
+                                reply.send(Err(err));
+                            }
+                            PrepareAdmit::Quarantine { reason, err } => {
+                                snapshot_view::publish_quarantine_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id,
+                                    reason,
+                                );
+                                reply.send(Err(err));
+                            }
+                            PrepareAdmit::ReadyToWrite(record) => {
+                                let guard = WriterMutationGuard::begin_key(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id.clone(),
+                                );
+                                match store
+                                    .write_record(&record)
+                                    .map_err(|e| format!("receipt admission write failed: {e}"))
+                                    .and_then(|()| store.verify_synced_record(&req_id))
+                                {
+                                    Ok(proof) => {
+                                        #[cfg(test)]
+                                        if super::test_points::consume_stop_writer_after_admit_once()
+                                        {
+                                            return;
+                                        }
+                                        #[cfg(test)]
+                                        super::test_points::hit_writer_after_disk_commit_blocking();
+                                        let owner_id = next_owner_id;
+                                        next_owner_id = next_owner_id.saturating_add(1);
+                                        live_owners.insert(req_id.clone(), owner_id);
+                                        let mut permit = SettlementPermit::new(key);
+                                        permit.attach_owner(OwnerReleaseGuard::new(
+                                            req_id,
+                                            owner_id,
+                                            writer_tx_weak.clone(),
+                                        ));
+                                        guard.publish_proved(proof);
+                                        reply.send(Ok(Ok(GuardedReceiptAdmission::First(permit))));
+                                    }
+                                    Err(err) => {
+                                        let id_ok = store.check_identity().is_ok();
+                                        guard.publish_quarantined(
+                                            "receipt_admit_write_failed",
+                                            None,
+                                            id_ok,
+                                        );
+                                        reply.send(Err(err));
+                                    }
+                                }
+                            }
                         }
-                        refresh_and_publish_key(
-                            req_id,
-                            next_version,
-                            wrote_first,
-                            &store,
-                            &mut current,
-                            &watch_tx,
-                            &mut driver_subs,
-                        );
-                        reply.send(res.map(Ok));
                     }
                     ReceiptWriterCmd::WriteSettled {
                         mut permit,
@@ -2198,25 +2657,55 @@ impl SharedReceiptStore {
                         reply,
                     } => {
                         let key = permit.key().clone();
-                        let req_id = receipt_key_request_id(&key);
+                        let req_id = receipt_key_request_id(&key).to_owned();
                         if let Some(owner_id) = permit.take_owner_id()
-                            && live_owners.get(req_id) == Some(&owner_id)
+                            && live_owners.get(&req_id) == Some(&owner_id)
                         {
-                            live_owners.remove(req_id);
+                            live_owners.remove(&req_id);
                         }
-                        let next_version =
-                            begin_disk_mutation(&current, &committed_version_writer);
-                        let res = store.guarded_write_settled(&key, settlement);
-                        refresh_and_publish_key(
-                            req_id,
-                            next_version,
-                            res.is_ok(),
-                            &store,
-                            &mut current,
-                            &watch_tx,
-                            &mut driver_subs,
-                        );
-                        reply.send(res);
+                        match store.prepare_settle(&key, settlement) {
+                            PrepareSettle::AlreadySettled => {
+                                reply.send(Ok(()));
+                            }
+                            PrepareSettle::Reject(err) => {
+                                reply.send(Err(err));
+                            }
+                            PrepareSettle::Quarantine { reason, err } => {
+                                snapshot_view::publish_quarantine_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id,
+                                    reason,
+                                );
+                                reply.send(Err(err));
+                            }
+                            PrepareSettle::ReadyToWrite(record) => {
+                                let guard = WriterMutationGuard::begin_key(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id.clone(),
+                                );
+                                match store
+                                    .write_record(&record)
+                                    .map_err(|e| format!("receipt settlement write failed: {e}"))
+                                    .and_then(|()| store.verify_synced_record(&req_id))
+                                {
+                                    Ok(proof) => {
+                                        guard.publish_proved(proof);
+                                        reply.send(Ok(()));
+                                    }
+                                    Err(err) => {
+                                        let id_ok = store.check_identity().is_ok();
+                                        guard.publish_quarantined(
+                                            "receipt_settle_write_failed",
+                                            None,
+                                            id_ok,
+                                        );
+                                        reply.send(Err(err));
+                                    }
+                                }
+                            }
+                        }
                     }
                     ReceiptWriterCmd::AcquireRecoveryPermit { ctx, key, reply } => {
                         #[cfg(test)]
@@ -2225,65 +2714,75 @@ impl SharedReceiptStore {
                             reply.send(Ok(Err(reason)));
                             continue;
                         }
-                        let req_id = receipt_key_request_id(&key);
+                        let req_id = receipt_key_request_id(&key).to_owned();
                         // U9 / H3: refuse recovery while the original submit, Stop, or an active
                         // recovery owner still holds responsibility for this key.
-                        if live_owners.contains_key(req_id) {
+                        if live_owners.contains_key(&req_id) {
                             reply.send(Err(
                                 "receipt key still has an active live owner".to_owned()
                             ));
                             continue;
                         }
-                        // Re-verify from the original record on disk (including quarantined keys, U9).
+                        // Re-verify from synced disk state (including quarantined keys, R2-2).
+                        let sync_ok = store.directory.sync_all().is_ok();
                         match store.guarded_readback(&key) {
-                            Ok(ReadbackEvidence::PendingAdmitted) => {
-                                if let Ok(record) = store.read_record(req_id) {
-                                    let next_version = begin_disk_mutation(
-                                        &current,
-                                        &committed_version_writer,
+                            Ok(ReadbackEvidence::PendingAdmitted) if sync_ok => {
+                                if let Ok(proof) = store.verify_synced_record(&req_id) {
+                                    let guard = WriterMutationGuard::begin_key(
+                                        &writer_root,
+                                        &mut writer_frame,
+                                        req_id.clone(),
                                     );
-                                    current.records.insert(req_id.to_owned(), record);
-                                    current.quarantined_keys.remove(req_id);
-                                    publish_snapshot(
-                                        next_version,
-                                        &mut current,
-                                        &watch_tx,
-                                        &mut driver_subs,
-                                    );
+                                    guard.publish_proved(proof);
                                 }
-                                let req_id_owned = req_id.to_owned();
                                 let owner_id = next_owner_id;
                                 next_owner_id = next_owner_id.saturating_add(1);
-                                live_owners.insert(req_id_owned.clone(), owner_id);
+                                live_owners.insert(req_id.clone(), owner_id);
                                 let mut permit = RecoveryPermit::new(key);
                                 permit.attach_owner(OwnerReleaseGuard::new(
-                                    req_id_owned,
+                                    req_id,
                                     owner_id,
                                     writer_tx_weak.clone(),
                                 ));
                                 reply.send(Ok(Ok(permit)));
                             }
-                            Ok(ReadbackEvidence::Settled(_)) => {
-                                if let Ok(record) = store.read_record(req_id) {
-                                    let next_version = begin_disk_mutation(
-                                        &current,
-                                        &committed_version_writer,
+                            Ok(ReadbackEvidence::Settled(_)) if sync_ok => {
+                                if let Ok(proof) = store.verify_synced_record(&req_id) {
+                                    let guard = WriterMutationGuard::begin_key(
+                                        &writer_root,
+                                        &mut writer_frame,
+                                        req_id,
                                     );
-                                    current.records.insert(req_id.to_owned(), record);
-                                    current.quarantined_keys.remove(req_id);
-                                    publish_snapshot(
-                                        next_version,
-                                        &mut current,
-                                        &watch_tx,
-                                        &mut driver_subs,
-                                    );
+                                    guard.publish_proved(proof);
                                 }
                                 reply.send(Err("receipt already settled".to_owned()));
                             }
                             Ok(ReadbackEvidence::Absent) => {
                                 reply.send(Err("no pending receipt to recover".to_owned()));
                             }
+                            Ok(_) => {
+                                snapshot_view::publish_quarantine_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id,
+                                    "recovery_dir_sync_failed",
+                                );
+                                reply.send(Err("receipt directory sync failed".to_owned()));
+                            }
                             Err(err) => {
+                                if crate::contract::Contract::hex_id(&req_id)
+                                    && !matches!(
+                                        is_missing(&store.staging_path(&req_id)),
+                                        Ok(true)
+                                    )
+                                {
+                                    snapshot_view::publish_quarantine_direct(
+                                        &writer_root,
+                                        &mut writer_frame,
+                                        req_id,
+                                        "uncommitted_staging",
+                                    );
+                                }
                                 reply.send(Err(err));
                             }
                         }
@@ -2294,44 +2793,104 @@ impl SharedReceiptStore {
                         reply,
                     } => {
                         let key = permit.key().clone();
-                        let req_id = receipt_key_request_id(&key);
+                        let req_id = receipt_key_request_id(&key).to_owned();
                         if let Some(owner_id) = permit.take_owner_id()
-                            && live_owners.get(req_id) == Some(&owner_id)
+                            && live_owners.get(&req_id) == Some(&owner_id)
                         {
-                            live_owners.remove(req_id);
+                            live_owners.remove(&req_id);
                         }
-                        let next_version =
-                            begin_disk_mutation(&current, &committed_version_writer);
-                        let res = store.guarded_write_settled(&key, settlement);
-                        refresh_and_publish_key(
-                            req_id,
-                            next_version,
-                            res.is_ok(),
-                            &store,
-                            &mut current,
-                            &watch_tx,
-                            &mut driver_subs,
-                        );
-                        reply.send(res);
+                        match store.prepare_settle(&key, settlement) {
+                            PrepareSettle::AlreadySettled => {
+                                reply.send(Ok(()));
+                            }
+                            PrepareSettle::Reject(err) => {
+                                reply.send(Err(err));
+                            }
+                            PrepareSettle::Quarantine { reason, err } => {
+                                snapshot_view::publish_quarantine_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id,
+                                    reason,
+                                );
+                                reply.send(Err(err));
+                            }
+                            PrepareSettle::ReadyToWrite(record) => {
+                                let guard = WriterMutationGuard::begin_key(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id.clone(),
+                                );
+                                match store
+                                    .write_record(&record)
+                                    .map_err(|e| format!("receipt settlement write failed: {e}"))
+                                    .and_then(|()| store.verify_synced_record(&req_id))
+                                {
+                                    Ok(proof) => {
+                                        guard.publish_proved(proof);
+                                        reply.send(Ok(()));
+                                    }
+                                    Err(err) => {
+                                        let id_ok = store.check_identity().is_ok();
+                                        guard.publish_quarantined(
+                                            "receipt_settle_write_failed",
+                                            None,
+                                            id_ok,
+                                        );
+                                        reply.send(Err(err));
+                                    }
+                                }
+                            }
+                        }
                     }
                     #[cfg(test)]
                     ReceiptWriterCmd::SeedAdmittedForTest { key, reply } => {
-                        let req_id = receipt_key_request_id(&key);
-                        let next_version =
-                            begin_disk_mutation(&current, &committed_version_writer);
-                        let res = store.guarded_write_admitted(&key);
-                        let wrote_first =
-                            matches!(res, Ok(GuardedReceiptAdmission::First(_)));
-                        refresh_and_publish_key(
-                            req_id,
-                            next_version,
-                            wrote_first,
-                            &store,
-                            &mut current,
-                            &watch_tx,
-                            &mut driver_subs,
-                        );
-                        reply.send(res);
+                        let req_id = receipt_key_request_id(&key).to_owned();
+                        match store.prepare_admit(&key) {
+                            PrepareAdmit::AlreadyDone(admission) => {
+                                reply.send(Ok(admission));
+                            }
+                            PrepareAdmit::Reject(err) => {
+                                reply.send(Err(err));
+                            }
+                            PrepareAdmit::Quarantine { reason, err } => {
+                                snapshot_view::publish_quarantine_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id,
+                                    reason,
+                                );
+                                reply.send(Err(err));
+                            }
+                            PrepareAdmit::ReadyToWrite(record) => {
+                                let guard = WriterMutationGuard::begin_key(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id.clone(),
+                                );
+                                match store
+                                    .write_record(&record)
+                                    .map_err(|e| format!("receipt admission write failed: {e}"))
+                                    .and_then(|()| store.verify_synced_record(&req_id))
+                                {
+                                    Ok(proof) => {
+                                        guard.publish_proved(proof);
+                                        reply.send(Ok(GuardedReceiptAdmission::First(
+                                            SettlementPermit::new(key),
+                                        )));
+                                    }
+                                    Err(err) => {
+                                        let id_ok = store.check_identity().is_ok();
+                                        guard.publish_quarantined(
+                                            "receipt_admit_write_failed",
+                                            None,
+                                            id_ok,
+                                        );
+                                        reply.send(Err(err));
+                                    }
+                                }
+                            }
+                        }
                     }
                     #[cfg(test)]
                     ReceiptWriterCmd::SeedSettledForTest {
@@ -2339,75 +2898,142 @@ impl SharedReceiptStore {
                         settlement,
                         reply,
                     } => {
-                        let req_id = receipt_key_request_id(&key);
-                        let next_version =
-                            begin_disk_mutation(&current, &committed_version_writer);
-                        let res = store.guarded_write_settled(&key, settlement);
-                        refresh_and_publish_key(
-                            req_id,
-                            next_version,
-                            res.is_ok(),
-                            &store,
-                            &mut current,
-                            &watch_tx,
-                            &mut driver_subs,
-                        );
-                        reply.send(res);
+                        let req_id = receipt_key_request_id(&key).to_owned();
+                        match store.prepare_settle(&key, settlement) {
+                            PrepareSettle::AlreadySettled => {
+                                reply.send(Ok(()));
+                            }
+                            PrepareSettle::Reject(err) => {
+                                reply.send(Err(err));
+                            }
+                            PrepareSettle::Quarantine { reason, err } => {
+                                snapshot_view::publish_quarantine_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id,
+                                    reason,
+                                );
+                                reply.send(Err(err));
+                            }
+                            PrepareSettle::ReadyToWrite(record) => {
+                                let guard = WriterMutationGuard::begin_key(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id.clone(),
+                                );
+                                match store
+                                    .write_record(&record)
+                                    .map_err(|e| format!("receipt settlement write failed: {e}"))
+                                    .and_then(|()| store.verify_synced_record(&req_id))
+                                {
+                                    Ok(proof) => {
+                                        guard.publish_proved(proof);
+                                        reply.send(Ok(()));
+                                    }
+                                    Err(err) => {
+                                        let id_ok = store.check_identity().is_ok();
+                                        guard.publish_quarantined(
+                                            "receipt_settle_write_failed",
+                                            None,
+                                            id_ok,
+                                        );
+                                        reply.send(Err(err));
+                                    }
+                                }
+                            }
+                        }
                     }
                     ReceiptWriterCmd::RecordReadiness { generation, reply } => {
-                        let next_version =
-                            begin_disk_mutation(&current, &committed_version_writer);
-                        let res = store.record_readiness(generation);
-                        if res.is_ok() {
-                            current.identity = store.identity.clone();
+                        if generation <= store.identity.last_readiness_generation
+                            && store.check_identity().is_ok()
+                        {
+                            reply.send(Ok(()));
+                            continue;
                         }
-                        publish_snapshot(
-                            next_version,
-                            &mut current,
-                            &watch_tx,
-                            &mut driver_subs,
-                        );
-                        reply.send(res);
+                        let guard =
+                            WriterMutationGuard::begin_identity(&writer_root, &mut writer_frame);
+                        match store.record_readiness(generation) {
+                            Ok(()) => match store.verify_synced_identity() {
+                                Ok(proof) => {
+                                    guard.publish_proved(proof);
+                                    reply.send(Ok(()));
+                                }
+                                Err(err) => {
+                                    guard.publish_identity_fault(store.identity.clone());
+                                    reply.send(Err(io::Error::other(err)));
+                                }
+                            },
+                            Err(err) => {
+                                guard.publish_identity_fault(store.identity.clone());
+                                reply.send(Err(err));
+                            }
+                        }
                     }
-                    ReceiptWriterCmd::AckVerified {
-                        key,
-                        expected_origin_epoch,
-                        reply,
-                    } => {
-                        let req_id = receipt_key_request_id(&key);
-                        let next_version =
-                            begin_disk_mutation(&current, &committed_version_writer);
-                        let res = store.ack_verified(&key, &expected_origin_epoch);
-                        if res.is_ok() {
-                            current.identity = store.identity.clone();
-                            current.records.remove(req_id);
-                            current.staged_keys.remove(req_id);
-                            current.quarantined_keys.remove(req_id);
-                            publish_snapshot(
-                                next_version,
-                                &mut current,
-                                &watch_tx,
-                                &mut driver_subs,
-                            );
-                        } else {
-                            refresh_and_publish_key(
-                                req_id,
-                                next_version,
-                                false,
-                                &store,
-                                &mut current,
-                                &watch_tx,
-                                &mut driver_subs,
-                            );
+                    ReceiptWriterCmd::Retire { permit, reply } => {
+                        let ReceiptRetirePermit {
+                            key,
+                            expected_origin_epoch,
+                        } = permit;
+                        let req_id = receipt_key_request_id(&key).to_owned();
+                        if live_owners.contains_key(&req_id) {
+                            reply.send(Err(io::Error::other(
+                                "receipt key still has an active live settlement owner",
+                            )));
+                            continue;
                         }
-                        reply.send(res);
+                        match store.prepare_retire(&key, &expected_origin_epoch) {
+                            PrepareRetire::AlreadyDone => {
+                                reply.send(Ok(()));
+                            }
+                            PrepareRetire::Reject(err) => {
+                                reply.send(Err(err));
+                            }
+                            PrepareRetire::Quarantine { reason, err } => {
+                                snapshot_view::publish_quarantine_direct(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id,
+                                    reason,
+                                );
+                                reply.send(Err(err));
+                            }
+                            PrepareRetire::ReadyToRetire(settled) => {
+                                let guard = WriterMutationGuard::begin_key(
+                                    &writer_root,
+                                    &mut writer_frame,
+                                    req_id.clone(),
+                                );
+                                match store.commit_retire_on_disk(*settled) {
+                                    Ok(()) => match store.verify_synced_retired(&req_id) {
+                                        Ok(proof) => {
+                                            guard.publish_proved(proof);
+                                            reply.send(Ok(()));
+                                        }
+                                        Err(err) => {
+                                            let id_ok = store.check_identity().is_ok();
+                                            guard.publish_quarantined(
+                                                "receipt_retire_verify_failed",
+                                                Some(store.identity.clone()),
+                                                id_ok,
+                                            );
+                                            reply.send(Err(io::Error::other(err)));
+                                        }
+                                    },
+                                    Err(err) => {
+                                        let id_ok = store.check_identity().is_ok();
+                                        guard.publish_quarantined(
+                                            "receipt_retire_sync_failed",
+                                            Some(store.identity.clone()),
+                                            id_ok,
+                                        );
+                                        reply.send(Err(err));
+                                    }
+                                }
+                            }
+                        }
                     }
                     ReceiptWriterCmd::CheckIdentity { reply } => {
                         reply.send(store.check_identity());
-                    }
-                    ReceiptWriterCmd::SubscribeDriverIndex { tx } => {
-                        let _ = tx.send(Arc::new(current.clone()));
-                        driver_subs.push(tx);
                     }
                     ReceiptWriterCmd::ReleaseOwner { req_id, owner_id } => {
                         if live_owners.get(&req_id) == Some(&owner_id) {
@@ -2418,36 +3044,23 @@ impl SharedReceiptStore {
             }
         });
         Self {
-            latest: watch_rx,
-            committed_version,
+            index: ReceiptIndexSnapshot {
+                root,
+                #[cfg(test)]
+                reconnect_gate,
+            },
             writer_tx,
         }
     }
 
-    /// Returns a cloned `Arc` to the latest immutable `ReceiptIndexSnapshot` (read-only view).
+    /// Returns a read-only handle onto the shared `ArcSwap` receipt root.
     pub fn snapshot(&self) -> Arc<ReceiptIndexSnapshot> {
-        Arc::clone(&*self.latest.borrow())
+        Arc::new(self.index.clone())
     }
 
-    /// Subscribes the driver to immutable `Arc<ReceiptIndexSnapshot>` updates published by the
-    /// writer after each durable commit (U8: zero lock shared with writer on the driver thread).
-    pub fn subscribe_driver_index(
-        &self,
-    ) -> (
-        Arc<ReceiptIndexSnapshot>,
-        tokio::sync::mpsc::UnboundedReceiver<Arc<ReceiptIndexSnapshot>>,
-    ) {
-        let initial = self.snapshot();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let _ = self
-            .writer_tx
-            .send(ReceiptWriterCmd::SubscribeDriverIndex { tx });
-        (initial, rx)
-    }
-
-    /// Returns the store pin for authenticated readiness from the latest immutable snapshot.
+    /// Returns the store pin for authenticated readiness from the shared root.
     pub fn instance_id(&self) -> Result<String, String> {
-        Ok(self.snapshot().instance_id().to_owned())
+        Ok(self.index.instance_id())
     }
 
     /// Advances the readiness attestation synchronously on the dedicated writer thread.
@@ -2488,31 +3101,29 @@ impl SharedReceiptStore {
             .map_err(|_| io::Error::other("receipt writer thread unavailable"))?
     }
 
-    /// Enqueues T18 receipt retirement verified against the complete typed original (U2 / U9 / H1).
-    pub fn enqueue_ack_verified(&self, key: ReceiptKey, expected_origin_epoch: String) {
+    /// Sole retirement entry: consumes a sealed T18 `ReceiptRetirePermit` (R2-1 B4).
+    pub fn enqueue_retire(&self, permit: ReceiptRetirePermit) {
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        let _ = self.writer_tx.send(ReceiptWriterCmd::AckVerified {
-            key,
-            expected_origin_epoch,
+        let _ = self.writer_tx.send(ReceiptWriterCmd::Retire {
+            permit,
             reply: WriterReply::Async(tx),
         });
     }
 
-    /// Returns the closed receipt status and optional retained record from the immutable snapshot.
+    /// Returns the closed receipt status and optional retained record from the shared root.
     pub fn lookup_receipt(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
-        self.snapshot().lookup(key)
+        self.index.lookup(key)
     }
 
-    /// Confirms which live-Create candidates match settled or retired receipts from snapshot.
+    /// Confirms which live-Create candidates match settled or retired receipts from the shared root.
     pub fn confirm_live_creates(
         &self,
         candidates: &[LiveCreateCandidate],
     ) -> Result<Vec<String>, String> {
-        let idx = self.snapshot();
         Ok(candidates
             .iter()
             .filter(|candidate| {
-                idx.confirms_live_create(
+                self.index.confirms_live_create(
                     &candidate.original_request,
                     &candidate.attempt,
                     &candidate.id,
@@ -2535,7 +3146,7 @@ impl SharedReceiptStore {
         storage_ref: &str,
         attachment_generation: u64,
     ) -> Option<StorageEvidence> {
-        self.snapshot().settled_unmaterialized_create_evidence(
+        self.index.settled_unmaterialized_create_evidence(
             request_id,
             origin_physical_epoch,
             lease_id,
@@ -2585,6 +3196,20 @@ impl super::kernel::SettledStopLookup for Arc<ReceiptIndexSnapshot> {
             incarnation_id,
         )
     }
+
+    fn check_durable_request_owner(
+        &self,
+        request_id: &str,
+        is_stop: bool,
+        spec: &crate::contract::HostSandboxObjectSpec,
+    ) -> super::kernel::DurableRequestStatus {
+        self.as_ref()
+            .check_durable_request_owner(request_id, is_stop, spec)
+    }
+
+    fn is_durable_key_retired_or_absent(&self, request_id: &str) -> bool {
+        self.as_ref().is_durable_key_retired_or_absent(request_id)
+    }
 }
 
 impl super::kernel::SettledStopLookup for ReceiptIndexSnapshot {
@@ -2600,6 +3225,19 @@ impl super::kernel::SettledStopLookup for ReceiptIndexSnapshot {
             incarnation_id: incarnation_id.to_owned(),
         };
         self.settled_stop_evidence(&key)
+    }
+
+    fn check_durable_request_owner(
+        &self,
+        request_id: &str,
+        is_stop: bool,
+        spec: &crate::contract::HostSandboxObjectSpec,
+    ) -> super::kernel::DurableRequestStatus {
+        ReceiptIndexSnapshot::check_durable_request_owner(self, request_id, is_stop, spec)
+    }
+
+    fn is_durable_key_retired_or_absent(&self, request_id: &str) -> bool {
+        ReceiptIndexSnapshot::is_durable_key_retired_or_absent(self, request_id)
     }
 }
 

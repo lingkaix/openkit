@@ -76,13 +76,14 @@ pub(crate) use guarded_mutation::{
 pub(crate) use guarded_mutation::MutationDisposition;
 
 pub(crate) use receipt_store::{
-    CreateOutcome, ReadbackEvidence, ReceiptIndexSnapshot, ReceiptStore, SettledReceiptEvidence,
-    SharedReceiptStore, StorageEvidence,
+    CreateOutcome, ReadbackEvidence, ReceiptStore, SettledReceiptEvidence, SharedReceiptStore,
+    StorageEvidence,
 };
 #[cfg(test)]
+#[allow(unused_imports)]
 pub(crate) use receipt_store::{
-    GuardedReceiptAdmission, GuardedReceiptSettlement, ReceiptKey, create_request_id,
-    outcome_digest,
+    GuardedReceiptAdmission, GuardedReceiptSettlement, ReceiptIndexSnapshot, ReceiptKey,
+    ReceiptRetirePermit, create_request_id, outcome_digest,
 };
 
 // --- Lock-free revocable material & staging ---
