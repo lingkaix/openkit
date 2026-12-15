@@ -236,6 +236,7 @@ import {
   freezeCallOptions,
   freezeEntry,
   freezePlainEntryValue,
+  snapshotRecovery,
 } from './core-write-command.js';
 import {
   type ControlStorePublicationGuard,
@@ -3271,9 +3272,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     options?: CoreWriteCallOptions
   ): Promise<void> {
     options = freezeEntry(options);
-    command = freezeEntry(command);
-    this.#entry.assertAdmitted(options);
     const snapshot = freezeEntry(command);
+    if (recovery !== undefined) recovery = snapshotRecovery(recovery);
+    this.#entry.assertAdmitted(options);
     if (snapshot.migrateServerOwner)
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     if (recovery) return this.#openFrozen(snapshot, recovery, undefined, options);
@@ -6840,10 +6841,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     workspaceId: string,
     recovery?: ControlRecoveryNativeCall
   ): Promise<boolean> {
-    recovery = freezeEntry(recovery);
     const reply = await this.#entry.execute(
       { operation: 'recovery-history', database, workspaceId },
-      { recovery: recovery }
+      { recovery: recovery === undefined ? undefined : snapshotRecovery(recovery) }
     );
     return (reply as Extract<Success, { operation: 'recovery-history' }>).done;
   }
@@ -6857,7 +6857,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     input = freezeEntry(input);
     const reply = await this.#entry.execute(
       { operation: 'recovery-safety', database, input },
-      { recovery: recovery }
+      { recovery: recovery === undefined ? undefined : snapshotRecovery(recovery) }
     );
     return (reply as Extract<Success, { operation: 'recovery-safety' }>).result;
   }
@@ -6871,7 +6871,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     input = freezeEntry(input);
     await this.#entry.execute(
       { operation: 'recovery-move-out', database, input },
-      { recovery: recovery }
+      { recovery: recovery === undefined ? undefined : snapshotRecovery(recovery) }
     );
   }
 
@@ -6885,10 +6885,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     claim: object,
     options?: CoreWriteCallOptions
   ): Promise<'native' | 'capture-worker'> {
-    options = freezeEntry(options);
-    input = freezeEntry(input);
+    options = freezeCallOptions(options);
+    input = freezePlainEntryValue(input);
+    const original = recovery;
+    recovery = snapshotRecovery(recovery);
     this.#entry.assertAdmitted(options);
-    const { command } = recovery.binding;
+    const command = freezePlainEntryValue(recovery.binding.command);
+    if (command.migrateServerOwner)
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
     const hold = this.#entry.activeDatabaseHold(command.database);
     if (
       !hold ||
@@ -6908,11 +6912,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       )
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       this.#assertFrozenWorkspaceWriter(recovery);
-      hold.rawCapture = recovery;
+      hold.rawCapture = original;
       return 'capture-worker';
     }
     const call = { ...recovery, pin: { hold, input } };
-    await this.open(command, call, options);
+    await this.#openFrozen(command, call, undefined, options);
     await this.#entry.execute(
       { operation: 'recovery-capture-pin', database: command.database, input },
       { recovery: call, callOptions: options }
@@ -6922,8 +6926,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
 
   /** Accepts the original Worker's acknowledgement that its cold pin connection is closed. */
   finishWorkspaceCapturePin(recovery: ControlRecoveryNativeCall, claim: object): void {
-    recovery = freezeEntry(recovery);
-    const hold = this.#entry.activeDatabaseHold(recovery.binding.command.database);
+    const { binding } = snapshotRecovery(recovery);
+    const hold = this.#entry.activeDatabaseHold(binding.command.database);
     if (!hold || hold !== claim || (hold.rawCapture && hold.rawCapture !== recovery))
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     delete hold.rawCapture;
@@ -6938,7 +6942,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     input = freezeEntry(input);
     await this.#entry.execute(
       { operation: 'recovery-capture', database, input },
-      { recovery: recovery }
+      { recovery: recovery === undefined ? undefined : snapshotRecovery(recovery) }
     );
   }
 
@@ -6951,7 +6955,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     input = freezeEntry(input);
     await this.#entry.execute(
       { operation: 'recovery-cleanup', database, input },
-      { recovery: recovery }
+      { recovery: recovery === undefined ? undefined : snapshotRecovery(recovery) }
     );
   }
 
@@ -10669,7 +10673,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
 
   /** Closes the existing generation, opening cold only to drain a retained SQLite WAL. */
   async closeWorkspaceForRecovery(recovery: ControlRecoveryNativeCall): Promise<void> {
-    recovery = freezeEntry(recovery);
+    recovery = snapshotRecovery(recovery);
     const { binding } = recovery;
     const { database, productOwner, dataRoot } = binding.command;
     if (!binding.assertCurrent) await this.#checkUnregisteredFrozenWriter(recovery);
@@ -10849,6 +10853,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     callOptions?: CoreWriteCallOptions
   ): Promise<void> {
     callOptions = freezeCallOptions(callOptions);
+    if (recovery !== undefined) recovery = snapshotRecovery(recovery);
     this.#entry.assertAdmitted(callOptions);
     this.#assertFrozenCall({ operation: 'close', database }, recovery);
     const opening = this.#openings.get(database);
@@ -10950,7 +10955,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     database: string,
     recovery?: ControlRecoveryNativeCall
   ): Promise<string | null> {
-    recovery = freezeEntry(recovery);
+    if (recovery !== undefined) recovery = snapshotRecovery(recovery);
     this.#assertFrozenCall({ operation: 'recovery-seal', database }, recovery);
     const opening = this.#openings.get(database);
     if (opening?.retirement && !opening.retirement.settled) {

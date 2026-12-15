@@ -38,6 +38,7 @@ import type {
   DesiredReportJournal,
 } from './host-desired-obligations.js';
 import {
+  type CallerSettlementMeta,
   type ControlHostObjectBlobSchema,
   type ControlNanoHostDesiredObjectsInput,
   type ControlNanoHostDesiredObjectsResult,
@@ -148,7 +149,7 @@ interface ValidatedDesiredAdmission {
   readonly specDigest: string;
   readonly resolvedOriginEpochId: string | null;
   readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
-  readonly callerMeta: StoredSettlementMeta;
+  readonly callerMeta: CallerSettlementMeta;
   readonly facts: DesiredObjectFacts;
   readonly sandboxAllocation: { readonly executionId: string; readonly stepId: string } | null;
   readonly initialObligations: readonly DesiredBoundObligation[];
@@ -1053,7 +1054,7 @@ function validateHostDesiredObjectAdmission(input: {
   readonly orm: ReturnType<typeof drizzle>;
   readonly targetId: string;
   readonly object: HostDesiredObject;
-  readonly callerMeta: StoredSettlementMeta;
+  readonly callerMeta: CallerSettlementMeta;
   readonly originEpochId: string | null;
   readonly blob: z.infer<typeof ControlHostObjectBlobSchema> | null;
   readonly obligationHooks: HostDesiredSyncObligationHooks;
@@ -1506,6 +1507,13 @@ function applyNanoHostDesiredObjectsMutationInner(
       observedAt,
     });
     if (input.kind === 'withdraw') {
+      // An exact replay has already returned its receipt. A new Absent cannot regress Forget.
+      if (state.subject?.want === 'forget') {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Desired object ${input.objectId} cannot regress want from forget to absent.`
+        );
+      }
       let explicitObligation: DesiredBoundObligation | null = null;
       const sandboxWithdrawPatch = input.withdrawPatch;
       if (

@@ -10,8 +10,10 @@ import {
 } from '@openkit/worker-protocol';
 import type { z } from 'zod';
 import {
+  type CallerSettlementMeta,
   type ControlNanoHostDesiredObjectsResult,
   checkDesiredObjectStatus,
+  initialSettlementMeta,
   type ParsedHostDesiredRevisionRow,
   type ParsedSandboxWithdrawPatch,
   type ParsedStoredOutboxRow,
@@ -177,7 +179,7 @@ export type DesiredObjectDecideEvent =
       readonly specDigest: string;
       readonly resolvedOriginEpochId: string | null;
       readonly pinnedReady: DesiredAuthoritativeReadyContext | null;
-      readonly callerMeta: StoredSettlementMeta;
+      readonly callerMeta: CallerSettlementMeta;
       readonly initialObligations: readonly DesiredBoundObligation[];
       readonly admitAllocation: boolean;
       readonly sandboxAllocation: { readonly executionId: string; readonly stepId: string } | null;
@@ -1278,12 +1280,12 @@ function decideWithdrawRecord(
 
 /**
  * K5 (A-10): Which immutable settlement field a repeated admission would change, or `null`.
- * A field the caller omits (parsed as null or false) is not a change; a supplied field must equal
+ * A field the caller omits (parsed as null) is not a change; a supplied field must equal
  * the stored one. On Absent the Sandbox withdrawal fields belong to the withdrawal patch instead.
  */
 function immutableMetaConflict(
   existing: StoredSettlementMeta,
-  caller: StoredSettlementMeta,
+  caller: CallerSettlementMeta,
   want: DesiredObjectWant
 ): string | null {
   if (existing.metaKind !== caller.metaKind) return 'metadata kind';
@@ -1294,7 +1296,8 @@ function immutableMetaConflict(
       existing.authoredArtifactVersion !== caller.authoredArtifactVersion ||
       existing.authoredContentDigest !== caller.authoredContentDigest ||
       existing.inputDigest !== caller.inputDigest ||
-      existing.requiresNativeImageHandoff !== caller.requiresNativeImageHandoff
+      (caller.requiresNativeImageHandoff !== null &&
+        existing.requiresNativeImageHandoff !== caller.requiresNativeImageHandoff)
     ) {
       return 'prepared image identity';
     }
@@ -1318,9 +1321,12 @@ function immutableMetaConflict(
     if (
       want === 'run' &&
       ((caller.stopMode !== null && caller.stopMode !== existing.stopMode) ||
-        (caller.idleDeleteReceiptRequired && !existing.idleDeleteReceiptRequired) ||
-        (caller.bridgeCloseObligationRegistered && !existing.bridgeCloseObligationRegistered) ||
-        (caller.deleteObligationRegistered && !existing.deleteObligationRegistered))
+        (caller.idleDeleteReceiptRequired !== null &&
+          caller.idleDeleteReceiptRequired !== existing.idleDeleteReceiptRequired) ||
+        (caller.bridgeCloseObligationRegistered !== null &&
+          caller.bridgeCloseObligationRegistered !== existing.bridgeCloseObligationRegistered) ||
+        (caller.deleteObligationRegistered !== null &&
+          caller.deleteObligationRegistered !== existing.deleteObligationRegistered))
     ) {
       return 'Sandbox withdrawal fields on Run';
     }
@@ -1328,7 +1334,8 @@ function immutableMetaConflict(
   }
   if (existing.metaKind === 'storage' && caller.metaKind === 'storage') {
     if (
-      (caller.retirementInspection && !existing.retirementInspection) ||
+      (caller.retirementInspection !== null &&
+        caller.retirementInspection !== existing.retirementInspection) ||
       (caller.writerHold !== null && !stableEqual(caller.writerHold, existing.writerHold))
     ) {
       return 'storage metadata';
@@ -1498,17 +1505,7 @@ function decideAdmit(
     }
 
     // Existing row with object.want === 'absent': delegate to unified withdrawal transition.
-    const withdrawPatch: ParsedSandboxWithdrawPatch | null =
-      event.callerMeta.metaKind === 'sandbox'
-        ? {
-            stopMode: event.callerMeta.stopMode,
-            idleDeleteReceiptRequired: event.callerMeta.idleDeleteReceiptRequired ? true : null,
-            bridgeCloseObligationRegistered: event.callerMeta.bridgeCloseObligationRegistered
-              ? true
-              : null,
-            deleteObligationRegistered: event.callerMeta.deleteObligationRegistered ? true : null,
-          }
-        : null;
+    const withdrawPatch = event.callerMeta.metaKind === 'sandbox' ? event.callerMeta : null;
     let explicitIdle: DesiredBoundObligation | null = null;
     for (const o of event.initialObligations) {
       if (o.kind === 'idle-delete') {
@@ -1548,7 +1545,7 @@ function decideAdmit(
     desiredRevision: nextRevision,
     contactLevel: 0,
     originEpochId: resolvedOriginEpochId,
-    meta: event.callerMeta,
+    meta: initialSettlementMeta(event.callerMeta),
     stepOutcome: { state: 'open' },
     handoff: { state: 'none' },
     allocationState: event.admitAllocation ? 'open' : 'none',

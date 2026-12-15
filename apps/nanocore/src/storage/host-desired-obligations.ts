@@ -50,6 +50,7 @@ import type {
   DesiredBoundObligation,
 } from './desired-object-decide.js';
 import {
+  type CallerSettlementMeta,
   doesRetainedExactStopCoverSandboxRequest,
   NanoHostDesiredObjectsRefusal,
   type ParsedOutboxImagePreparedProjection,
@@ -412,7 +413,7 @@ export interface DesiredFactQuery {
   readonly imageHandoff: ParsedOutboxImagePreparedProjection | null;
   readonly targetId: string;
   readonly object: HostDesiredObject;
-  readonly meta: StoredSettlementMeta;
+  readonly meta: CallerSettlementMeta;
   readonly desiredRowExists: boolean;
   readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
   readonly observedAt: string;
@@ -546,7 +547,7 @@ function findImageAcquireSteps(
   return matches;
 }
 
-function preparedIdentityOf(meta: StoredSettlementMeta, objectId: string) {
+function preparedIdentityOf(meta: CallerSettlementMeta, objectId: string) {
   if (meta.metaKind !== 'image-prepared') {
     throw factRefusal(`Image ${objectId} bound to a Core step carries no prepared-image identity.`);
   }

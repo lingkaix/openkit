@@ -338,7 +338,7 @@ interface StoredSentRevisionsCommon {
 }
 
 /** Closed per-kind `settlement_meta_json` schema (FORMAT-02, B-R1, B-R3). Zero mirrored state. */
-export type StoredSettlementMeta =
+type SettlementMeta<Flag extends boolean | null> =
   | (StoredSentRevisionsCommon & {
       readonly metaKind: 'image-unprepared';
     })
@@ -350,7 +350,7 @@ export type StoredSettlementMeta =
       readonly authoredContentDigest: string;
       readonly inputDigest: string;
       readonly originalExecutionRef: StoredExecutionStepRef | null;
-      readonly requiresNativeImageHandoff: boolean;
+      readonly requiresNativeImageHandoff: Flag;
     })
   | (StoredSentRevisionsCommon & {
       readonly metaKind: 'sandbox';
@@ -358,14 +358,14 @@ export type StoredSettlementMeta =
       readonly attemptId: string | null;
       readonly createRequestId: string | null;
       readonly stopMode: 'live' | 'idle' | null;
-      readonly idleDeleteReceiptRequired: boolean;
-      readonly bridgeCloseObligationRegistered: boolean;
-      readonly deleteObligationRegistered: boolean;
+      readonly idleDeleteReceiptRequired: Flag;
+      readonly bridgeCloseObligationRegistered: Flag;
+      readonly deleteObligationRegistered: Flag;
       readonly retainedExactStopProof: StoredExactStopProof | null;
     })
   | (StoredSentRevisionsCommon & {
       readonly metaKind: 'storage';
-      readonly retirementInspection: boolean;
+      readonly retirementInspection: Flag;
       readonly writerHold: StoredWriterHoldSnapshot | null;
     })
   | (StoredSentRevisionsCommon & {
@@ -373,6 +373,29 @@ export type StoredSettlementMeta =
       readonly stagedExport: StoredStagedExportMeta | null;
       readonly stagedCollect: StoredStagedCollectMeta | null;
     });
+
+export type StoredSettlementMeta = SettlementMeta<boolean>;
+/** Omission is distinct from a request to clear an obligation until admission decides the replay. */
+export type CallerSettlementMeta = SettlementMeta<boolean | null>;
+
+/** Only a new object starts without the obligations the caller omitted. */
+export function initialSettlementMeta(meta: CallerSettlementMeta): StoredSettlementMeta {
+  switch (meta.metaKind) {
+    case 'sandbox':
+      return {
+        ...meta,
+        idleDeleteReceiptRequired: meta.idleDeleteReceiptRequired === true,
+        bridgeCloseObligationRegistered: meta.bridgeCloseObligationRegistered === true,
+        deleteObligationRegistered: meta.deleteObligationRegistered === true,
+      };
+    case 'storage':
+      return { ...meta, retirementInspection: meta.retirementInspection === true };
+    case 'image-prepared':
+      return { ...meta, requiresNativeImageHandoff: meta.requiresNativeImageHandoff === true };
+    default:
+      return meta;
+  }
+}
 
 /** Closed withdrawal metadata patch for `advance-want('absent')` on Sandbox rows. */
 export interface ParsedSandboxWithdrawPatch {
@@ -864,14 +887,14 @@ export type ParsedDesiredObjectsCommand =
       readonly targetId: string;
       readonly object: HostDesiredObject;
       readonly originEpochId: string | null;
-      readonly callerMeta: StoredSettlementMeta;
+      readonly callerMeta: CallerSettlementMeta;
       readonly blob: z.infer<typeof ControlHostObjectBlobSchema> | null;
     }
   | {
       readonly kind: 'admit-sandbox-allocation';
       readonly targetId: string;
       readonly object: Extract<HostDesiredObject, { readonly kind: 'sandbox' }>;
-      readonly callerMeta: StoredSettlementMeta;
+      readonly callerMeta: CallerSettlementMeta;
     }
   | {
       readonly kind: 'withdraw';
@@ -1346,8 +1369,18 @@ function sentFromRaw(data: {
 function parseSettlementMetaForObject(
   object: HostDesiredObject,
   rawObj: Record<string, unknown> | null,
+  source: 'stored'
+): StoredSettlementMeta;
+function parseSettlementMetaForObject(
+  object: HostDesiredObject,
+  rawObj: Record<string, unknown> | null,
+  source: 'caller'
+): CallerSettlementMeta;
+function parseSettlementMetaForObject(
+  object: HostDesiredObject,
+  rawObj: Record<string, unknown> | null,
   source: 'stored' | 'caller'
-): StoredSettlementMeta {
+): CallerSettlementMeta {
   const objectId = object.id;
   if (source === 'stored' && rawObj === null) {
     throw metaRefusal(
@@ -1448,7 +1481,8 @@ function parseSettlementMetaForObject(
         authoredContentDigest: data.authoredContentDigest,
         inputDigest: data.inputDigest,
         originalExecutionRef,
-        requiresNativeImageHandoff: data.requiresNativeImageHandoff === true,
+        requiresNativeImageHandoff:
+          data.requiresNativeImageHandoff === undefined ? null : data.requiresNativeImageHandoff,
         ...sentFromRaw(data),
       };
     }
@@ -1513,9 +1547,14 @@ function parseSettlementMetaForObject(
       attemptId,
       createRequestId,
       stopMode: data.stopMode === undefined ? null : data.stopMode,
-      idleDeleteReceiptRequired: data.idleDeleteReceiptRequired === true,
-      bridgeCloseObligationRegistered: data.bridgeCloseObligationRegistered === true,
-      deleteObligationRegistered: data.deleteObligationRegistered === true,
+      idleDeleteReceiptRequired:
+        data.idleDeleteReceiptRequired === undefined ? null : data.idleDeleteReceiptRequired,
+      bridgeCloseObligationRegistered:
+        data.bridgeCloseObligationRegistered === undefined
+          ? null
+          : data.bridgeCloseObligationRegistered,
+      deleteObligationRegistered:
+        data.deleteObligationRegistered === undefined ? null : data.deleteObligationRegistered,
       retainedExactStopProof:
         rawProof === null
           ? null
@@ -1538,7 +1577,8 @@ function parseSettlementMetaForObject(
     const data = parsed.data;
     return {
       metaKind: 'storage',
-      retirementInspection: data.retirementInspection === true,
+      retirementInspection:
+        data.retirementInspection === undefined ? null : data.retirementInspection,
       writerHold: data.writerHold === undefined ? null : data.writerHold,
       ...sentFromRaw(data),
     };
@@ -1665,7 +1705,7 @@ export function parseCallerSettlementMeta(
   spec: Readonly<Record<string, unknown>>,
   rawMeta: Record<string, unknown> | null,
   objectId: string
-): StoredSettlementMeta {
+): CallerSettlementMeta {
   return parseSettlementMetaForObject(
     parseRawObjectForMeta(kind, spec, objectId, 'caller'),
     rawMeta,

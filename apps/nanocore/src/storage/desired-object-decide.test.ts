@@ -1476,7 +1476,7 @@ describe('per-kind admission and stored metadata', () => {
       specJson: JSON.stringify(imageSpec),
       specDigest: sha256CanonicalJson(imageSpec),
       desiredRevision: 17,
-      everContacted: 2 as const,
+      everContacted: 0 as const,
       originEpochId: epoch,
       settlementMetaJson,
       createdAt,
@@ -1515,6 +1515,7 @@ describe('per-kind admission and stored metadata', () => {
       refusedEvidence: [],
     });
     const decoded = parseStoredDesiredObjectRow(storedImageRow(representation));
+    expect(decoded.record.contactLevel).toBe(0);
     expect(decoded.meta).toEqual(imageMeta());
     expect(parseStoredSettlementMetaJson('image', imageSpec, representation, imageId)).toEqual(
       decoded.meta
@@ -1547,6 +1548,26 @@ describe('per-kind admission and stored metadata', () => {
     ]);
     expect(finished.stepTransitions).toEqual([]);
   });
+
+  it.each([1, 2] as const)(
+    'stored contact %s with all-null send stamps refuses nanohost_object_protocol_fault',
+    (everContacted) => {
+      const representation = JSON.stringify({
+        runSentRevision: null,
+        absentSentRevision: null,
+        forgetSentRevision: null,
+        refusedEvidence: [],
+      });
+      expect(() =>
+        parseStoredDesiredObjectRow({ ...storedImageRow(representation), everContacted })
+      ).toThrow(
+        expect.objectContaining({
+          name: 'NanoHostDesiredObjectsRefusal',
+          code: 'nanohost_object_protocol_fault',
+        })
+      );
+    }
+  );
 
   it('omitted settlementMetaJson refuses at row decode', () => {
     const stored = {
