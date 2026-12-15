@@ -1036,8 +1036,11 @@ function checkSessionLoop(sources, fixtures) {
       received.set(m[1], m.index);
     for (const call of body.matchAll(/(\.\s*)?((?:\w+\s*::\s*)*\w+)\s*(?:\(|!\s*[({[])/g)) {
       const index = call.index;
-      const access = call[1] ? /(\bself\s*\.\s*)?(\w+)\s*$/.exec(body.slice(0, index)) : undefined;
+      const access = call[1]
+        ? /(?:(\b\w+)\s*\.\s*)?(\w+)\s*$/.exec(body.slice(0, index))
+        : undefined;
       const receiver = access?.[2];
+      const container = access?.[1] === 'self' ? fn.type : types.get(access?.[1]);
       const parts = call[2].replace(/\s/g, '').split('::');
       const path = [aliases.get(parts[0]) ?? parts[0], ...parts.slice(1)].join('::');
       const name = path.split('::').at(-1);
@@ -1062,13 +1065,19 @@ function checkSessionLoop(sources, fixtures) {
           traceDrop(arg[2].startsWith('::') ? arg[1] : types.get(arg[1]), location(lineAt(index)));
         continue;
       }
-      const owner =
+      let owner =
         receiver === 'self' || parts[0] === 'Self'
           ? fn.type
           : call[1]
-            ? ((access?.[1] ? fields.get(fn.type)?.get(receiver) : types.get(receiver)) ??
+            ? ((access?.[1] ? fields.get(container)?.get(receiver) : types.get(receiver)) ??
               ports[receiver])
             : path.split('::').at(-2);
+      // Resolve a tuple variant's payload in a direct match arm, for example
+      // PendingSecretScrubInner::Standing(value) => value.scrub_now().
+      if (!owner && receiver && name === 'scrub_now') {
+        const arm = /(\w+)::(\w+)\s*\(\s*(\w+)\s*\)\s*=>\s*\3\s*$/.exec(body.slice(0, index));
+        if (arm) owner = fields.get(arm[1])?.get(`${arm[2]}.0`);
+      }
       // The coordinator is moved into run_sessions and never shared with a worker.
       if (
         name === 'lock' &&
@@ -1123,6 +1132,10 @@ function checkSessionLoop(sources, fixtures) {
           ? f.type === owner || (call[1] && f.type === deref.get(owner))
           : !call[1] && f.file === file && !f.type
       );
+      // Scrub buffers can carry standing material. If a loop or match binding
+      // hides the receiver type, follow the locking implementation as well.
+      if (call[1] && !owner && name === 'scrub_now' && candidates.length > 1)
+        exact.push(...candidates.filter((f) => f.type === 'StandingSecret'));
       // Unqualified collection calls are not evidence of a same-named Host method.
       const ambiguous = call[1] && ['clear', 'remove', 'collect'].includes(name);
       const targets = exact.length
@@ -1422,6 +1435,19 @@ for (const end of [
 const drainActions =
   'impl SessionControlLoop { fn apply(&self, items: Vec<Guard>) { let mut queue = VecDeque::from(items); while let Some(item) = queue.pop_front() { spawn_epoch_blocking("end", move || drop(item));';
 loopPair(`${drainActions} if stopped { return; } } } }`, `${drainActions} } } }`, cleanup);
+// The names overlap. Only the accepted slot takes a lock to scrub.
+loopPair(
+  'impl SessionControlLoop { fn retire(&self, entry: ProviderMaterialEntry, queued: Proposal) { queued.secret.scrub_now(); entry.secret.scrub_now(); } }',
+  'impl SessionControlLoop { fn retire(&self, entry: ProviderMaterialEntry, queued: Proposal) { queued.secret.scrub_now(); spawn_epoch_blocking("scrub", move || entry.secret.scrub_now()); } }',
+  {
+    'exec_core/host_control.rs':
+      'struct ProviderMaterialEntry { secret: StandingSecret } struct Proposal { secret: DeferredSecret }',
+    'exec_core/staging.rs':
+      'impl DeferredSecret { fn scrub_now(self) { drop(self); } } ' +
+      'impl StandingSecret { fn scrub_now(self) { self.slot.scrub_blocking(); } } ' +
+      'impl SecretSlot { fn scrub_blocking(&self) { self.bytes.lock(); } }',
+  }
+);
 const queuedDrop =
   'fn main() { runtime.block_on(run()); } async fn run() { run_sessions(epoch).await } ' +
   'async fn run_sessions(epoch: EpochCoordinator) {} ' +
