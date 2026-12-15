@@ -712,6 +712,7 @@ it.each(['foreign-user', 'wrong-thread', 'revoked-source'] as const)(
       threadId: work.id,
       items,
       strategy: 'compaction' as const,
+      memoryUser: await readMemoryUser(f.dataRoot, f.userId),
       knowledgeProjection: 'selection' as const,
       retrievalContext: { threadId: f.timeline.id },
     };
