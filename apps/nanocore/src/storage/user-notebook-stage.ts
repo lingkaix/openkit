@@ -6,7 +6,10 @@ import {
 } from '@openkit/protocol';
 import { z } from 'zod';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
-import { ControlProductPreconditionError } from './control-product-writer.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import { applyControlAdmission } from './control-store-admission.js';
 import { CommandReceiptSchema } from './control-store-admission-codecs.js';
 import { applyControlUserPolicyCommand } from './control-store-capability.js';
@@ -64,7 +67,10 @@ function checkRevision(
     ? KnowledgeNotebookAdmissionSchema.parse(readAuditEventRowV1(last).notebookAdmission)
     : null;
   if (head) requireFact(head.ownerScope.kind === 'user' && head.ownerScope.userId === db.userId);
-  if (input.kind === 'initialize' && isDeepStrictEqual(head, evidence)) return false;
+  if (input.kind === 'initialize') {
+    requireFact(event.action === 'knowledge.notebook.initialize' && evidence.baseRevision === null);
+    if (isDeepStrictEqual(head, evidence)) return false;
+  }
   requireFact((head?.candidateRevision ?? null) === evidence.baseRevision);
   if (input.kind === 'admit') {
     requireFact(event.action === 'knowledge.notebook.admit');
@@ -84,10 +90,7 @@ function checkRevision(
       );
     })
   );
-  if (input.kind === 'initialize') {
-    requireFact(event.action === 'knowledge.notebook.initialize' && evidence.baseRevision === null);
-    return true;
-  }
+  if (input.kind === 'initialize') return true;
   const { receipt } = input;
   requireFact(receipt.requestId === event.requestId);
   if (receipt.command === 'knowledge.notebook.create') {
@@ -108,7 +111,8 @@ function checkRevision(
 
 /** Called only inside the verified User writer savepoint. A refused receipt rolls back its Audit. */
 export function applyUserNotebookStage(db: UserDb, input: UserNotebookStage): null {
-  requireFact(db.sqlite.inTransaction && db.userId === input.userId);
+  assertControlProductWriter(db.sqlite);
+  requireFact(db.userId === input.userId);
   nativeUserDatabasePath(db);
   if (input.kind === 'maintenance') {
     requireFact(

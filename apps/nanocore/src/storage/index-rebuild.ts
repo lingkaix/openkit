@@ -63,6 +63,7 @@ import {
   knowledgePageReadable,
   knowledgePageReadableSteps,
   knowledgeSourceReferencesReadableSteps,
+  prepareAuthorizedMemoryUser,
   prepareAuthorizedWorkspaceNotebookRead,
   readAuthorizedServerNotebookPages,
   readAuthorizedUserMemoryPages,
@@ -597,7 +598,8 @@ export async function retrieveWorkspaceKnowledge(
 export async function retrieveUserMemory(
   input: RetrieveUserMemoryInput
 ): Promise<KnowledgeRetrievalResponse> {
-  return retrieveNotebookSelection(input, true);
+  const userDb = await prepareAuthorizedMemoryUser(input);
+  return retrieveNotebookSelection({ ...input, access: { ...input.access, userDb } }, true);
 }
 
 /** Shared governed selection for the admitted notebook sources; it supplies facts, never an answer. */

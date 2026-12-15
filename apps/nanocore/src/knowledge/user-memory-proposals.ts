@@ -14,8 +14,9 @@ import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { FsStore } from '../lib/store.js';
 import type { InflightIdempotentCommand } from '../runtime/idempotent-command.js';
 import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
-import type { CoreDb, UserDb } from '../storage/db.js';
+import type { CoreDb } from '../storage/db.js';
 import { knowledgeProposalId } from '../storage/knowledge-proposal-codecs.js';
+import type { MemoryUser } from '../storage/user-memory-records.js';
 import {
   ActorRefReaderSchema,
   preserveDescriptiveRecord,
@@ -76,7 +77,7 @@ const ReviewFileReader = z
 /** Existing User Memory authority and publisher dependencies; models cannot supply this context. */
 export interface UserMemoryProposalContext {
   readonly coreDb: CoreDb;
-  readonly userDb: UserDb;
+  readonly userDb: MemoryUser;
   readonly store: FsStore;
   /** Native writing context for candidate provenance. */
   readonly sourceTurnId?: string | null;
@@ -278,15 +279,30 @@ export async function decideUserMemoryProposal(
     proposal.candidateRevision !== request.candidateRevision
   )
     throw new NotebookError('conflict');
+  const currentReviews = () => {
+    const owner = admitMemoryContext(context, 'review.apply');
+    const path = join(owner.notebookRoot, 'reviews', `${proposal.id}.json`);
+    const raw = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : undefined;
+    const previous = raw === undefined ? undefined : ReviewFileReader.parse(raw);
+    if (
+      (previous &&
+        (previous.proposalId !== proposal.id ||
+          previous.ownerScope.userId !== context.userDb.userId)) ||
+      JSON.stringify(previous?.decisions ?? []) !== JSON.stringify(selected.reviews)
+    )
+      throw new NotebookError('conflict');
+    return { path, raw, previous };
+  };
   const prior = selected.reviews.find((review) => review.requestId === request.requestId);
   if (prior) {
     if (prior.decision !== request.decision) throw new NotebookError('conflict');
     if (prior.decision !== 'accepted') {
-      assertNotebookProposalDecisionEvidence(
+      await assertNotebookProposalDecisionEvidence(
         { kind: 'user', userDb: context.userDb },
         request,
         prior
       );
+      currentReviews();
       return { review: prior, notebookRevision: null };
     }
   }
@@ -299,7 +315,7 @@ export async function decideUserMemoryProposal(
   )
     throw new NotebookError('conflict');
   if (!prior)
-    assertNotebookProposalDecisionEvidence({ kind: 'user', userDb: context.userDb }, request);
+    await assertNotebookProposalDecisionEvidence({ kind: 'user', userDb: context.userDb }, request);
   const review =
     prior ??
     UserReviewSchema.parse(
@@ -311,11 +327,8 @@ export async function decideUserMemoryProposal(
       )
     );
   const recordDecision = async () => {
-    admitMemoryContext(context, 'review.apply');
+    const { path, raw, previous } = currentReviews();
     if (prior) return;
-    const path = join(admitMemoryContext(context).notebookRoot, 'reviews', `${proposal.id}.json`);
-    const raw = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : undefined;
-    const previous = raw === undefined ? undefined : ReviewFileReader.parse(raw);
     const next = {
       ownerScope: { kind: 'user', userId: context.userDb.userId },
       proposalId: proposal.id,

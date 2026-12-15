@@ -20,8 +20,8 @@ import {
   holdBootWorkspaceFailure,
   withinBootWorkspaceBoundary,
 } from '../bootstrap/boot-workspace-walk.js';
+import { prepareMemoryForgetEvidence } from '../knowledge/memory-forget.js';
 import type { FsStore } from '../lib/store.js';
-
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import { readCommandRequestRecordsFromSqlite } from '../storage/command-request-records.js';
@@ -39,6 +39,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { isWorkspaceMutationGateClosed } from '../storage/server-owner-bindings.js';
+import type { MemoryUser } from '../storage/user-memory-records.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempt-records.js';
 import { TurnStartValidationError } from './orchestrator.js';
 import { ControlPendingCommandInputSchema } from './pending-request-codecs.js';
@@ -193,7 +194,8 @@ export interface PendingAdmissionDependencies extends PendingRequestDatabase {
   checkCommandIntent?: (
     sqlite: import('better-sqlite3').Database,
     record: PendingRequestRecord,
-    actor: Actor
+    actor: Actor,
+    memoryUser: MemoryUser | null
   ) => void;
   /** Same-commit source bookkeeping for a captured command decision. */
   requestCommitted?: (
@@ -1256,13 +1258,31 @@ export async function resolveCommandIntentApproval(input: {
   readonly checkCommandIntent?: PendingAdmissionDependencies['checkCommandIntent'];
   readonly receipt?: ControlPendingTransition['receipt'];
 }): Promise<PendingRequestRecord> {
-  const current = requireUsableRecord(
+  let current = requireUsableRecord(
     input.store,
     input.sqlite,
     input.record.requestId,
     input.record.workspaceId,
     input.record.threadId
   );
+  let memoryUser: MemoryUser | null = null;
+  if (
+    input.decision === 'granted' &&
+    current.governedIntent?.operation === 'memory.forget' &&
+    input.coreDb
+  ) {
+    assertResponsibleActor(input.store, current, input.actor.userId, input.coreDb, input.actor);
+    memoryUser = await prepareMemoryForgetEvidence(current, input.coreDb.dataRoot, input.actor);
+    const refreshed = requireUsableRecord(
+      input.store,
+      input.sqlite,
+      current.requestId,
+      current.workspaceId,
+      current.threadId
+    );
+    if (commandInputHash(current) !== commandInputHash(refreshed)) throw associationGap();
+    current = refreshed;
+  }
   if (!isCommandIntentApproval(current))
     throw new PendingRequestCommandError('invalid_request', 'Not a command-intent approval.', 400);
   assertResponsibleActor(input.store, current, input.actor.userId, input.coreDb, input.actor);
@@ -1275,6 +1295,7 @@ export async function resolveCommandIntentApproval(input: {
   if (
     input.decision === 'granted' &&
     projectApprovalEffect({
+      memoryUser,
       record: current,
       store: input.store,
       coreDb: input.coreDb,
@@ -1288,7 +1309,8 @@ export async function resolveCommandIntentApproval(input: {
       'Exact effect unavailable; approval disabled',
       409
     );
-  if (input.decision === 'granted') input.checkCommandIntent?.(input.sqlite, current, input.actor);
+  if (input.decision === 'granted')
+    input.checkCommandIntent?.(input.sqlite, current, input.actor, memoryUser);
   const actor = { kind: 'user' as const, id: input.actor.userId };
   const now = new Date().toISOString();
   const [record] = await mutatePending(
@@ -1451,6 +1473,7 @@ export async function respondRecordedApproval(input: {
   const assertDisclosure = () => {
     if (
       projectApprovalEffect({
+        memoryUser: null,
         record: current,
         store: input.store,
         coreDb: input.coreDb,

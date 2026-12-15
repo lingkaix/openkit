@@ -2270,7 +2270,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
         }
       : undefined;
   const userMemoryDependencies = (
-    userDb: import('./storage/db.js').UserDb
+    userDb: import('./storage/user-memory-records.js').MemoryUser
   ): UserMemoryMaintenanceDependencies => {
     if (!options.coreDb) throw new Error('Memory storage is unavailable.');
     return {
@@ -3190,7 +3190,8 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   const checkCommandIntent: NonNullable<PendingAdmissionDependencies['checkCommandIntent']> = (
     sqlite,
     record,
-    actor
+    actor,
+    memoryUser
   ) => {
     if (isResourcePolicyRequest(record))
       checkResourcePolicyCommandIntent(
@@ -3211,7 +3212,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
         actor
       );
     else if (record.governedIntent?.operation === 'memory.forget')
-      checkMemoryForgetIntent(sqlite, record, actor, options.coreDb!, sharedStore);
+      checkMemoryForgetIntent(sqlite, record, actor, options.coreDb!, sharedStore, memoryUser);
     else checkGoalCommandIntent(sqlite, record);
   };
 
