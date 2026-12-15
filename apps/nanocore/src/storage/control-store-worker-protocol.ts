@@ -1494,7 +1494,7 @@ export type ControlWorkerCommand =
       | {
           readonly operation: 'nanohost-first-submission';
           readonly openingRequestId: number;
-          readonly input: ControlNanoHostFirstSubmissionInput;
+          readonly input: Pick<ControlNanoHostFirstSubmissionInput, 'attemptId' | 'observedAt'>;
           readonly peers: z.infer<typeof nanoHostDecisionPeers>;
         }
       | {

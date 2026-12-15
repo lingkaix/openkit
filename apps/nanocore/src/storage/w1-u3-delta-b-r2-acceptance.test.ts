@@ -48,6 +48,7 @@ import {
   targetId,
 } from './core-write-witness-host.fixture.js';
 import { arm, journal, observe, within } from './core-write-witness-journal.fixture.js';
+import { changeExecutionBinding } from './w1-b-facts.fixture.js';
 
 const makeSpec = (deleteRequestId = 'a'.repeat(64)): HostSandboxObjectSpec => {
   const incarnationId = allocateEntityId('sbxi');
@@ -367,24 +368,19 @@ it('BR8 R10: refuse a build whose complete handoff projection cannot be construc
 it('BR9 R10: Native does not accept the correct acquisition digest for a different execution owner', async () => {
   let forwarded = false;
   const f = await open(async (input) => {
-    expect(input.originalExecution).toBeDefined();
-    forwarded = true;
-    await observe(
-      settlePreparedNanoHostImage(
-        f.core,
-        { state: 'ready', value: f.storage },
-        {
-          ...input,
-          originalExecution: {
-            ...input.originalExecution!,
-            execution: {
-              ...input.originalExecution!.execution,
-              owner: { kind: 'workspace', workspaceId: 'ws_01950000-0000-7000-8000-000000000309' },
-            },
-          },
-        }
-      )
+    expect.soft(input).not.toHaveProperty('originalExecution');
+    changeExecutionBinding(f.core.sqlite, objectId, (ref) => {
+      expect(ref).toBeDefined();
+      return {
+        ...ref,
+        owner: { kind: 'workspace', workspaceId: 'ws_01950000-0000-7000-8000-000000000309' },
+      };
+    });
+    const delivery = await observe(
+      settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, input)
     );
+    expect.soft(delivery.ok).toBe(false);
+    forwarded = true;
     throw new Error('stop the original delivery');
   });
   const a = await acquire(f);
@@ -727,24 +723,19 @@ it('BR16 R6: a replay whose worker exits after commit cannot lose a previous suc
     await within(pending);
   }
 });
-it('BR17 R10: Native does not accept an execution when the committed build has none', async () => {
+it('BR17 R10: Native refuses a spurious execution on a committed build', async () => {
   let forwarded = false;
   const f = await open(async (input) => {
-    expect(input.originalExecution).toBeUndefined();
-    forwarded = true;
-    await observe(
-      settlePreparedNanoHostImage(
-        f.core,
-        { state: 'ready', value: f.storage },
-        {
-          ...input,
-          originalExecution: {
-            execution: { owner: { kind: 'server' }, executionId: randomUUID() },
-            stepId: randomUUID(),
-          },
-        }
-      )
+    expect.soft(input).not.toHaveProperty('originalExecution');
+    changeExecutionBinding(f.core.sqlite, objectId, (ref) => {
+      expect(ref).toBeUndefined();
+      return { executionId: randomUUID(), stepId: randomUUID() };
+    });
+    const delivery = await observe(
+      settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, input)
     );
+    expect.soft(delivery.ok).toBe(false);
+    forwarded = true;
     throw new Error('stop the original delivery');
   });
   const admitted = await build(f);
@@ -915,12 +906,16 @@ it('C7 R8: a zero-row Dockerfile blob insert must roll back the desired build', 
 it('C9 control R10: a prepared acquisition cannot lose its original execution at the settlement boundary', async () => {
   let attempted = false;
   const f = await open(async (input) => {
-    expect(input.originalExecution).toBeDefined();
-    const { originalExecution: _omitted, ...withoutExecution } = input;
-    attempted = true;
-    await observe(
-      settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, withoutExecution)
+    expect.soft(input).not.toHaveProperty('originalExecution');
+    changeExecutionBinding(f.core.sqlite, objectId, (ref) => {
+      expect(ref).toBeDefined();
+      return undefined;
+    });
+    const delivery = await observe(
+      settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, input)
     );
+    expect.soft(delivery.ok).toBe(false);
+    attempted = true;
     throw new Error('stop original delivery');
   });
   const a = await acquire(f);

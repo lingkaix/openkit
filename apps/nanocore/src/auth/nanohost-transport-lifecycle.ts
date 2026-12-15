@@ -6,10 +6,8 @@ import {
 } from '../runtime/nanohost-runtime-target.js';
 import type { ExactCloseIdentity } from '../storage/core-write-ports.js';
 import { deadlineFromTimeoutMs, formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
-import type { CoreDb } from '../storage/db.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+
 import {
-  type AdmittedNanoHostTransportStorage,
   NanoHostClassifiedWriteError,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
@@ -27,7 +25,6 @@ import {
 } from './nanohost-transport-sink.js';
 import { evaluateNanoHostTransportTokenUsability } from './nanohost-transport-token.js';
 import {
-  getNanoHostTransportTokenRecord,
   type NanoHostTransportTokenRecord,
   nanoHostTransportCommitState,
   type PreparedNanoHostTransportWriter,
@@ -79,17 +76,6 @@ export interface FenceNanoHostTransportOnTokenUnusableResult {
 }
 
 const FENCING_CLOSE_TIMEOUT_MS = 10_000;
-
-function readFencingStorage<Value>(
-  storage: NanoHostFencingStorage,
-  read: (owner: { readonly sqlite: CoreDb['sqlite'] }) => Value
-): Value {
-  if (!('owner' in storage))
-    return requireNanoHostObservation(storage, (sqlite) => read({ sqlite }));
-  const result = storage.owner.read((sqlite) => read({ sqlite }));
-  if (result.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
-  return result.value;
-}
 
 /** Fences process authority before attempting the exact durable readiness close. */
 export async function fenceNanoHostTransportAuthority(

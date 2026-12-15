@@ -4,7 +4,6 @@ import { FsStore } from '../lib/store.js';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { deadlineFromTimeoutMs, type OpeningGeneration } from '../storage/core-write-ports.js';
 import {
   borrowAdmittedWorkspaceReadDb,
   type CoreDb,
@@ -619,29 +618,12 @@ export async function retirePreGrantCreate(
     // S10 / R1: A Core-only allocation decision with no Native storage reservation may retire once
     // its Core desired object is proved absent or withdrawn (read off-Main via bounded reader).
     const client = getControlStoreWorkerClient();
-    const coreKey = `core:${coreDb.sqlite.name}`;
-    let opening = client.getOpeningRef(coreKey);
-    if (!opening) {
-      await client.open({
-        database: coreKey,
-        path: coreDb.sqlite.name,
-        create: false,
-        dataRoot: coreDb.dataRoot,
-        productOwner: { kind: 'server' },
-      });
-      opening = client.getOpeningRef(coreKey);
-    }
-    if (!opening) {
-      throw new Error('NanoHost Create pre-grant release is unproved.');
-    }
-    const observedDesired = await client.reader.readSnapshot({
-      commandClass: 'read',
-      databaseKey: coreKey,
-      expectedOpeningGeneration: opening.openingGeneration as OpeningGeneration,
-      queryName: 'nanohost.desired-object',
-      params: { targetId: anchor.runtimeTargetId, objectKey: anchor.backendSessionId },
-      deadline: deadlineFromTimeoutMs(5_000),
-    });
+    const observedDesired = await client.readCoreSnapshotAtRoot(
+      coreDb.dataRoot,
+      'nanohost.desired-object',
+      { targetId: anchor.runtimeTargetId, objectKey: anchor.backendSessionId },
+      5_000
+    );
     if (
       observedDesired.state === 'unavailable' ||
       observedDesired.state === 'failed-verification'

@@ -479,9 +479,10 @@ describe('Worker environment operations', () => {
       fixture.workspaceId,
       fixture.threadId,
       'Continue existing work.',
-      { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' }
+      { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+      null,
+      { status: 'pending' }
     );
-    await fixture.store.updateTurn(turn.id, { status: 'pending' });
     createSchedulerAdmissionEntry(fixture.coreDb, {
       backendId: 'nanohost',
       queueEntryId: 'queued-storage-work',

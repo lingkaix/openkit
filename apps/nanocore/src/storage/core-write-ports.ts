@@ -64,6 +64,7 @@ export interface CoreWriteImageIntentContext {
  * requests across retries or reopens share one deciding digest.
  */
 export interface CoreWritePerCallContext {
+  readonly authenticatedCapabilityHash?: string | undefined;
   readonly nanoHostOwnerIdentity?: string | undefined;
   readonly observedAt?: string | undefined;
   readonly processWitness?: string | undefined;

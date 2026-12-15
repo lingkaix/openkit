@@ -224,7 +224,6 @@ export type SettleNanoHostPreparedImage = (input: {
     Parameters<typeof publishCoreJournal>[1],
     { kind: 'image-intent' }
   >['target'];
-  readonly originalExecution?: ExecutionStepRef;
   /** True when Core `image-result` already committed inside `apply-sync` (S3/S8 cross-store handoff only). */
   readonly coreSettled?: boolean | undefined;
   /** Exact Core acquisition decision digest emitted by committed `apply-sync` handoff (B-P5 / D30). */
@@ -826,7 +825,6 @@ export function createNanoHostSessionDispatch(
       meta,
       outcome,
       readiness,
-      originalExecutionRef,
       coreSettled,
       acquisitionDecisionDigest,
     }) {
@@ -843,12 +841,6 @@ export function createNanoHostSessionDispatch(
         operation: meta.operation,
         outcome,
       });
-      const originalExecution: ExecutionStepRef | undefined = originalExecutionRef
-        ? {
-            execution: { owner: { kind: 'server' }, executionId: originalExecutionRef.executionId },
-            stepId: originalExecutionRef.stepId,
-          }
-        : undefined;
       await input.settlePreparedImage({
         settlement,
         target: {
@@ -858,7 +850,6 @@ export function createNanoHostSessionDispatch(
           connectionGeneration: readiness.connectionGeneration,
           physicalEpoch: readiness.physicalEpoch,
         },
-        ...(originalExecution ? { originalExecution } : {}),
         ...(coreSettled !== undefined ? { coreSettled } : {}),
         ...(acquisitionDecisionDigest !== undefined ? { acquisitionDecisionDigest } : {}),
       });

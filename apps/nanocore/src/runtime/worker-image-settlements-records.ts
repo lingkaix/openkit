@@ -10,6 +10,10 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
 import type { CoreDb } from '../storage/db.js';
 import {
+  ExactRowCountError,
+  runExactChanges as runSharedExactChanges,
+} from '../storage/exact-changes.js';
+import {
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
   settleExecutionJournalStep,
   writeExecutionJournalIntent,
@@ -101,6 +105,23 @@ export function writeWorkerImageSettlementInTransaction(
     throw new WorkerImageSettlementConflict();
 }
 
+/** B-3: Delegates every `worker_image_settlements` write to shared `storage/exact-changes.ts` (zero bare `.run()`). */
+function runExactChanges(
+  expectedCount: number,
+  label: string,
+  statement: { run(...params: unknown[]): { readonly changes: number } },
+  ...params: unknown[]
+): void {
+  try {
+    runSharedExactChanges(expectedCount, label, statement, ...params);
+  } catch (error) {
+    if (error instanceof ExactRowCountError) {
+      throw new WorkerImageSettlementConflict();
+    }
+    throw error;
+  }
+}
+
 /**
  * Inserts a local outcome on the owning transaction. Returns the parsed input on insert or null on exact replay.
  * The caller can confirm the stored outcome on this connection before committing.
@@ -118,24 +139,29 @@ export function insertWorkerImageSettlementInTransaction(
       throw new WorkerImageSettlementConflict();
     return null;
   }
-  sqlite
+  const insertStatement =
+    // biome-ignore format: preserve validate-storage-access prepare AST
+    sqlite
     .prepare(`INSERT INTO worker_image_settlements
       (request_id, operation, authored_artifact_id, authored_artifact_version, authored_content_digest,
        input_digest, outcome, image_digest, failure_code, created_at, schema_version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(
-      value.requestId,
-      value.operation,
-      value.authoredArtifactId,
-      value.authoredArtifactVersion,
-      value.authoredContentDigest,
-      value.inputDigest,
-      value.outcome.kind,
-      value.outcome.kind === 'success' ? value.outcome.imageDigest : null,
-      value.outcome.kind === 'failure' ? value.outcome.failureCode : null,
-      new Date().toISOString(),
-      writeRetainedV1({}).schemaVersion
-    );
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  runExactChanges(
+    1,
+    `insert worker_image_settlements ${value.requestId}`,
+    insertStatement,
+    value.requestId,
+    value.operation,
+    value.authoredArtifactId,
+    value.authoredArtifactVersion,
+    value.authoredContentDigest,
+    value.inputDigest,
+    value.outcome.kind,
+    value.outcome.kind === 'success' ? value.outcome.imageDigest : null,
+    value.outcome.kind === 'failure' ? value.outcome.failureCode : null,
+    new Date().toISOString(),
+    writeRetainedV1({}).schemaVersion
+  );
   return value;
 }
 
@@ -348,11 +374,19 @@ function admitWorkerImageEnvironmentInTransaction(
   if (rows.length !== 1) throw new WorkerImageSettlementConflict();
   const row = readRetainedV1(rows[0]!, () => rows[0]!);
   const bytes = JSON.stringify(environment);
-  owner.sqlite
+  const updateStatement =
+    // biome-ignore format: preserve validate-storage-access prepare AST
+    owner.sqlite
     .prepare(
       'UPDATE worker_image_settlements SET native_environment_json = ? WHERE request_id = ? AND native_environment_json IS NULL'
-    )
-    .run(bytes, row.requestId);
+    );
+  runExactChanges(
+    1,
+    `update worker_image_settlements ${row.requestId}`,
+    updateStatement,
+    bytes,
+    row.requestId
+  );
   const admitted = readAdmittedWorkerImageEnvironment(owner, environment.imageDigest);
   if (JSON.stringify(admitted) !== bytes) throw new WorkerImageSettlementConflict();
 }

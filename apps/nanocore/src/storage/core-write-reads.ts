@@ -24,6 +24,7 @@ import type {
   inspectCoreNanoHostTerminalRelease,
   readContainmentEvidenceHandoff,
 } from './core-journal-native.js';
+import type { OwnerReadQueries } from './core-write-c2a-read-worker.js';
 import type {
   AbsoluteMonotonicDeadline,
   CoreWriteOriginalKey,
@@ -90,7 +91,19 @@ export interface SandboxRuntimeSnapshotRow {
  * Closed typed catalog of all off-Main NanoHost/Core bounded snapshot queries shared by C1, C2a, and C3 (A1, W6, `c3-plan.md:165`).
  * Zero `unknown` result types: every query name fixes both its params and concrete return shape.
  */
-export interface CoreWriteReadQueryMap {
+export interface CoreWriteReadQueryMap extends OwnerReadQueries {
+  readonly 'workspace.release-steps': {
+    readonly params: {
+      readonly attemptId: string;
+      readonly turnId: string;
+      readonly workspaceId: string;
+      readonly workspaceIdentity: string;
+    };
+    readonly result: Pick<
+      import('./core-journal-codecs.js').ControlNanoHostTerminalReleaseInput,
+      'workspaceExecutionId' | 'workspaceSteps'
+    >;
+  };
   // 1. Runtime targets
   readonly 'nanohost.runtime-target': {
     readonly params: { readonly targetId?: string | undefined };

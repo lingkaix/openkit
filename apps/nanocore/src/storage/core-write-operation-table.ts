@@ -1,16 +1,12 @@
 import { commandInputHash } from './control-store-input.js';
 import type {
-  ControlWorkerCommand,
-  CoreWriteOperationCommand,
-  NanoHostOwnerMutation,
-} from './control-store-worker-protocol.js';
-import type {
   ControlCoreImageResult,
   ControlCoreJournalInput,
   ControlCoreNanoHostResultInput,
 } from './core-journal-codecs.js';
 import { freezeEntry } from './core-write-command.js';
 import type { CoreWriteCommitStageKind, DecisionCellRef } from './core-write-decision-word.js';
+import type { CoreWriteEntry } from './core-write-entry.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import type { ExactCloseIdentity } from './core-write-publication.js';
@@ -23,6 +19,13 @@ import type {
 import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-time.js';
 import type { ControlNanoHostDesiredObjectsInput } from './nanohost-desired-objects-codecs.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
+
+type ControlWorkerCommand = Parameters<CoreWriteEntry['execute']>[0];
+type CoreWriteOperationCommand<Op extends ControlWorkerCommand['operation']> = Extract<
+  ControlWorkerCommand,
+  { readonly operation: Op }
+>;
+type NanoHostOwnerMutation = CoreWriteOperationCommand<'nanohost-owner'>['mutation'];
 
 /** Database owner category declared per operation in the single operation table (A-P1). */
 export type CoreWriteOperationOwnerKind =

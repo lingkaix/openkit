@@ -52,8 +52,6 @@ import {
 import {
   createNanoHostTransportTokenRecord,
   getNanoHostTransportTokenRecord,
-  isNanoHostTransportIdentityActive,
-  listNanoHostTransportTokenRecords,
   type NanoHostTransportEnrollment,
   type NanoHostTransportTokenRecord,
   nanoHostTransportCommitState,
@@ -110,9 +108,10 @@ export async function revokeAdmittedNanoHostInboundCredential(
 
   const actor = nanoHostTransportAdminFacts(publicOperationActor(context));
   const selected = storage.value;
-  const prior = selected.owner.read((sqlite) =>
-    getNanoHostTransportTokenRecord({ sqlite }, tokenId)
-  );
+  const prior = await selected.owner.readSnapshot('nanohost.transport-token', {
+    mode: 'by-id',
+    tokenId,
+  });
   if (prior.state !== 'ready')
     return failure(
       'NanoHost transport administration is unavailable.',
@@ -308,20 +307,21 @@ export function createNanoHostOperationImplementations({
   }
 
   /** Requires the admitted Native reader and deciding writer before any Token mutation. */
-  function requireNanoHostEnvironment() {
+  async function requireNanoHostEnvironment() {
     requireNanoHostServerMode();
     if (!coreDb || administratorTransport?.storage.state !== 'ready')
       return unavailableNanoHostTransportStorage();
     const storage = administratorTransport.storage.value;
-    readTokenStore(storage, () => undefined);
+    if ((await storage.owner.readSnapshot('nanohost.available', [])).state !== 'ready')
+      return unavailableNanoHostTransportStorage();
     return { storage, writer: administratorTransport };
   }
 
-  function readTokenStore<Value>(
-    storage: AdmittedNanoHostTransportStorage,
-    read: (sqlite: CoreDb['sqlite']) => Value
-  ): Value {
-    const result = storage.owner.read(read);
+  async function readToken(storage: AdmittedNanoHostTransportStorage, tokenId: string) {
+    const result = await storage.owner.readSnapshot('nanohost.transport-token', {
+      mode: 'by-id',
+      tokenId,
+    });
     if (result.state !== 'ready') return unavailableNanoHostTransportStorage();
     return result.value;
   }
@@ -356,39 +356,37 @@ export function createNanoHostOperationImplementations({
   }
 
   /** Rechecks current credential facts immediately before a later Main sink effect. */
-  function requireCurrentDelivery(
+  async function currentDeliveryGeneration(
     storage: AdmittedNanoHostTransportStorage,
     record: NanoHostTransportTokenRecord
-  ): void {
-    const usable = readTokenStore(storage, (sqlite) => {
-      const current = getNanoHostTransportTokenRecord({ sqlite }, record.tokenId);
-      return (
-        current &&
-        current.ownerNanoHostIdentityId === record.ownerNanoHostIdentityId &&
-        current.deploymentId === record.deploymentId &&
-        isNanoHostTransportIdentityActive(
-          { sqlite },
-          current.ownerNanoHostIdentityId,
-          current.deploymentId
-        ) &&
-        evaluateNanoHostTransportTokenUsability(current).usable
-      );
-    });
-    if (!usable) throw new Error('NanoHost transport credential changed before delivery.');
+  ): Promise<number> {
+    const snapshot = await storage.owner.readSnapshot('nanohost.transport-delivery', [
+      record.tokenId,
+    ]);
+    if (snapshot.state !== 'ready') return unavailableNanoHostTransportStorage();
+    const current = snapshot.value;
+    if (
+      !current ||
+      current.token.ownerNanoHostIdentityId !== record.ownerNanoHostIdentityId ||
+      current.token.deploymentId !== record.deploymentId ||
+      !evaluateNanoHostTransportTokenUsability(current.token).usable
+    )
+      throw new Error('NanoHost transport credential changed before delivery.');
+    return current.issuanceGeneration;
   }
 
   /** Clears only this decommission's currently revoked credential after the native wait. */
-  function clearDecommissionedSlot(
+  async function clearDecommissionedSlot(
     storage: AdmittedNanoHostTransportStorage,
     config: OpenKitNanoHostConfig,
     slot: 'A' | 'B'
-  ): void {
+  ): Promise<void> {
     const sink = configuredSink(config, slot);
     const tokenId = readNanoHostCredentialSlotTokenId(sink);
     if (tokenId !== null) {
-      const record = readTokenStore(storage, (sqlite) =>
-        getNanoHostTransportTokenRecord({ sqlite }, tokenId)
-      );
+      const record = await readToken(storage, tokenId);
+      if (readNanoHostCredentialSlotTokenId(sink) !== tokenId)
+        throw new Error('NanoHost credential slot changed before decommission cleanup.');
       if (
         !record ||
         record.ownerNanoHostIdentityId !== config.identityId ||
@@ -398,33 +396,6 @@ export function createNanoHostOperationImplementations({
         throw new Error('NanoHost credential slot changed before decommission cleanup.');
     }
     clearNanoHostCredentialSlot(sink);
-  }
-
-  /**
-   * Counts durable tokens for one identity+deployment to derive issuance generation.
-   *
-   * @param storage Admitted NanoHost database that owns the Tokens.
-   * @param ownerNanoHostIdentityId Configured NanoHost identity.
-   * @param deploymentId Declared deployment binding.
-   * @returns Positive issuance generation for the newest token row.
-   */
-  function nextIssuanceGeneration(
-    storage: AdmittedNanoHostTransportStorage,
-    ownerNanoHostIdentityId: string,
-    deploymentId: string
-  ): number {
-    const row = readTokenStore(
-      storage,
-      (sqlite) =>
-        sqlite
-          .prepare(
-            `SELECT COUNT(*) AS count
-         FROM nanohost_transport_tokens
-         WHERE owner_nanohost_identity_id = ? AND deployment_id = ?`
-          )
-          .get(ownerNanoHostIdentityId, deploymentId) as { count: number }
-    );
-    return Math.max(1, Number(row.count));
   }
 
   /**
@@ -449,12 +420,8 @@ export function createNanoHostOperationImplementations({
     try {
       await context.recheckAdmission?.();
       requireCurrentDeploymentAdmin(coreDb!, publicOperationActor(context));
-      requireCurrentDelivery(storage, issued.record);
-      const issuanceGeneration = nextIssuanceGeneration(
-        storage,
-        options.identityId,
-        options.deploymentId
-      );
+      const issuanceGeneration = await currentDeliveryGeneration(storage, issued.record);
+      requireCurrentDeploymentAdmin(coreDb!, publicOperationActor(context));
       return deliverNanoHostTransportTokenToNamedSlot({
         deploymentId: options.deploymentId,
         identityId: options.identityId,
@@ -488,8 +455,9 @@ export function createNanoHostOperationImplementations({
           409
         );
       context.signal?.throwIfAborted();
-      const existingIdentity = storage.value.owner.read((sqlite) =>
-        isNanoHostTransportIdentityActive({ sqlite }, config.identityId, deploymentId)
+      const existingIdentity = await storage.value.owner.readSnapshot(
+        'nanohost.transport-identity',
+        [config.identityId, deploymentId]
       );
       if (existingIdentity.state !== 'ready') return unavailableNanoHostTransportStorage();
       if (existingIdentity.value)
@@ -607,7 +575,7 @@ export function createNanoHostOperationImplementations({
 
     'nanohost.token-issue': async (input, context) => {
       const actor = context.actorRef;
-      const { storage, writer } = requireNanoHostEnvironment();
+      const { storage, writer } = await requireNanoHostEnvironment();
 
       const config = requireNanoHostConfig();
 
@@ -660,7 +628,7 @@ export function createNanoHostOperationImplementations({
 
     'nanohost.token-rotate': async (input, context) => {
       const actor = context.actorRef;
-      const { storage, writer } = requireNanoHostEnvironment();
+      const { storage, writer } = await requireNanoHostEnvironment();
 
       const config = requireNanoHostConfig();
 
@@ -673,9 +641,7 @@ export function createNanoHostOperationImplementations({
             409
           );
         }
-        const predecessor = readTokenStore(storage, (sqlite) =>
-          getNanoHostTransportTokenRecord({ sqlite }, input.tokenId)
-        );
+        const predecessor = await readToken(storage, input.tokenId);
         if (
           !predecessor ||
           predecessor.ownerNanoHostIdentityId !== config.identityId ||
@@ -708,17 +674,14 @@ export function createNanoHostOperationImplementations({
         try {
           await context.recheckAdmission?.();
           requireCurrentDeploymentAdmin(coreDb!, publicOperationActor(context));
-          requireCurrentDelivery(storage, rotated.record);
+          const issuanceGeneration = await currentDeliveryGeneration(storage, rotated.record);
+          requireCurrentDeploymentAdmin(coreDb!, publicOperationActor(context));
           if (configuredSlotForToken(config, input.tokenId) !== predecessorSlot)
             throw new Error('NanoHost predecessor slot changed before rotation delivery.');
           slotResult = deliverNanoHostTransportTokenToNamedSlot({
             deploymentId: config.deploymentId,
             identityId: config.identityId,
-            issuanceGeneration: nextIssuanceGeneration(
-              storage,
-              config.identityId,
-              config.deploymentId
-            ),
+            issuanceGeneration,
             secret: rotated.secret,
             sink: configuredSink(config, targetSlot),
             slot: targetSlot,
@@ -763,7 +726,7 @@ export function createNanoHostOperationImplementations({
     },
 
     'nanohost.token-rotation-abort': async (input, context) => {
-      const { storage, writer } = requireNanoHostEnvironment();
+      const { storage, writer } = await requireNanoHostEnvironment();
       const config = requireNanoHostConfig();
       if (!sessionAuthority) {
         return failure(
@@ -772,9 +735,7 @@ export function createNanoHostOperationImplementations({
           503
         );
       }
-      const successor = readTokenStore(storage, (sqlite) =>
-        getNanoHostTransportTokenRecord({ sqlite }, input.tokenId)
-      );
+      const successor = await readToken(storage, input.tokenId);
       if (
         !successor?.predecessorTokenId ||
         successor.ownerNanoHostIdentityId !== config.identityId ||
@@ -812,7 +773,7 @@ export function createNanoHostOperationImplementations({
 
     'nanohost.decommission': async (_input, context) => {
       const actor = context.actorRef;
-      const { storage, writer } = requireNanoHostEnvironment();
+      const { storage, writer } = await requireNanoHostEnvironment();
       const config = requireNanoHostConfig();
       if (!sessionAuthority) {
         return failure(
@@ -849,11 +810,11 @@ export function createNanoHostOperationImplementations({
         snapshot.identityId,
         new Date().toISOString()
       );
-      clearDecommissionedSlot(storage, config, 'A');
-      clearDecommissionedSlot(storage, config, 'B');
-      const retainedRecords = readTokenStore(storage, (sqlite) =>
-        listNanoHostTransportTokenRecords({ sqlite })
-      ).filter(
+      await clearDecommissionedSlot(storage, config, 'A');
+      await clearDecommissionedSlot(storage, config, 'B');
+      const tokens = await storage.owner.readSnapshot('nanohost.transport-tokens', {});
+      if (tokens.state !== 'ready') return unavailableNanoHostTransportStorage();
+      const retainedRecords = tokens.value.filter(
         (record) =>
           record.ownerNanoHostIdentityId === config.identityId &&
           record.deploymentId === config.deploymentId

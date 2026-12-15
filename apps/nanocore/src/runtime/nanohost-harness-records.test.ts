@@ -966,17 +966,21 @@ describe('private NanoHost Harness records', () => {
         loopbackCredential: () => credentials.shift()!.toString('base64url'),
       });
       await queueNanoHostHarnessOperation(coreDb, { ...input, prepared });
-      // Captured from this owner's real producer at 4a8a9d649; mixed-case names distinguish the old encoding.
+      // v0.2.0 baseline bytes, contract-evolution.md:97-99. Captured from the session.open writer.
       const historical = {
         bytes:
-          '{"adapterId":"codex","agentSessionCompatibilityKey":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",' +
-          '"agentSessionId":"as_01a17954-0338-78b0-9e29-db2975371867","agentSessionRuntimeBindingId":"agent-session-binding-1",' +
+          '{"adapterId":"codex",' +
+          '"bindingCompatibilityKey":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",' +
           '"capabilityLoopbackCredentialHash":"6c1d63bbdab437c54368cbbd8886a886a79ad977297e265eebf1f5f5f01533b9",' +
-          '"effectiveSetupGeneration":1,"inferenceLoopbackCredentialHash":"56d5fa7333f6d747db42c239407e5da4c32f4c79f35d092b134fd35a402d9c5c",' +
-          '"nativeEnvironment":{"a":"e\u0301","Z":"\u00e9"},"resume":null,' +
-          '"threadId":"th_01a17954-0338-7ad5-a6c8-bef8d9e81e8a","workspaceId":"ws_01a17954-0338-79ca-9b0a-47bc7cb51cdc"}',
-        fingerprint: 'c5ccabf7580bd70076cc2fde82da22f9c611c20926926b1ff671aaaf02051b2a',
-        operationId: '658ec7b38c0c7517df4007d9a0a2aa65782a736aaf3b969c916eefd6530ec4b5',
+          '"effectiveSetupGeneration":1,' +
+          '"harnessHandleId":"agent-session-binding-1",' +
+          '"inferenceLoopbackCredentialHash":"56d5fa7333f6d747db42c239407e5da4c32f4c79f35d092b134fd35a402d9c5c",' +
+          '"launchId":"launch_01a17954-0338-78b0-9e29-db2975371867",' +
+          '"nativeEnvironment":{"Z":"\u00e9","a":"e\u0301"},"resume":null,' +
+          '"threadId":"th_01a17954-0338-7ad5-a6c8-bef8d9e81e8a",' +
+          '"workspaceId":"ws_01a17954-0338-79ca-9b0a-47bc7cb51cdc"}',
+        fingerprint: '79f083465338dff7cf96bbffe534365ccc65ff3dc14b78604501fd32a1133972',
+        operationId: 'bfead33285296334e86b8aec83b46b6660358074d2f31cafd7a53a4d29169ca9',
         sequence: 0,
       };
       // Owner-module retained-state injection follows valid owner setup; new producers may use a new encoding.

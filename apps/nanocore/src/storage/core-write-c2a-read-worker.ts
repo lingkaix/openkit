@@ -1,4 +1,24 @@
 import { isMainThread, parentPort } from 'node:worker_threads';
+import type Database from 'better-sqlite3';
+import {
+  getNanoHostTransportTokenRecord,
+  isNanoHostTransportIdentityActive,
+} from '../auth/nanohost-transport-token-store.js';
+import {
+  readExecutionJournalEndedStep,
+  readExecutionJournalInvocation,
+  readExecutionJournalRoot,
+} from '../runtime/execution-journal.js';
+import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
+import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
+import { readPendingPairingAuditInDb } from './communication-pairing-native.js';
+import { readWorkerCollectionLoss } from './control-store-input.js';
+import {
+  listWorkspaceExecutionIdsByWorkId,
+  readSandboxResidentByBindingRefs,
+} from './control-store-read-metadata.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { nanoHostTerminalReleaseWorkspaceStep } from './core-journal-native.js';
 import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
 import { executeProductReadback } from './core-write-readback-worker.js';
@@ -9,11 +29,205 @@ import type {
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
 } from './core-write-reads.js';
+import { bindWorkspaceSqlite, type WorkspaceDb } from './db.js';
+import { serverStoragePath, workspaceDbPath } from './fs-layout.js';
 import {
   executeBoundedSnapshotRead,
   executeCaptureGateRead,
+  runInVerifiedShortSnapshot,
   type VerifiedReadOpening,
 } from './nanohost-core-reads.js';
+import {
+  readClosedNanoHostEpochCoverage,
+  readNanoHostEpochInvalidation,
+} from './nanohost-epoch-invalidation-native.js';
+import { readServerCallUsageIds } from './server-work-call.js';
+import { inspectServerWorkContainmentEvidence } from './server-work-evidence.js';
+import {
+  isServerWorkPublished,
+  readServerWorkIntent,
+  readServerWorkLocalReceipt,
+  readStagedServerWork,
+} from './server-work-intents.js';
+import {
+  readTaskRetirementAddressesForHarnessClose,
+  readTaskRetirementAddressesForJ2,
+  readTaskRetirementAddressesForSandboxStop,
+} from './task-execution-census.js';
+
+/** Only this worker can associate an owner query with an executable reader. */
+const ownerQueries = {
+  'nanohost.available': (_db: Database.Database) => true,
+  'nanohost.transport-identity': (
+    sqlite: Database.Database,
+    identityId: string,
+    deploymentId: string
+  ) => isNanoHostTransportIdentityActive({ sqlite }, identityId, deploymentId),
+  'nanohost.transport-delivery': (sqlite: Database.Database, tokenId: string) => {
+    const token = getNanoHostTransportTokenRecord({ sqlite }, tokenId);
+    if (
+      !token ||
+      !isNanoHostTransportIdentityActive(
+        { sqlite },
+        token.ownerNanoHostIdentityId,
+        token.deploymentId
+      )
+    )
+      return null;
+    const row = sqlite
+      .prepare(
+        'SELECT COUNT(*) AS count FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
+      )
+      .get(token.ownerNanoHostIdentityId, token.deploymentId) as { count: number };
+    return { token, issuanceGeneration: row.count };
+  },
+  'nanohost.sandbox-resident': readSandboxResidentByBindingRefs,
+  'nanohost.epoch-coverage': readClosedNanoHostEpochCoverage,
+  'nanohost.epoch-invalidation': readNanoHostEpochInvalidation,
+  'nanohost.retirement-harness-close': readTaskRetirementAddressesForHarnessClose,
+  'nanohost.retirement-sandbox-stop': readTaskRetirementAddressesForSandboxStop,
+  'nanohost.retirement-j2': readTaskRetirementAddressesForJ2,
+  'nanohost.retirement-idle-attempt': (sqlite: Database.Database, attemptId: string) => {
+    const session = getWorkerBackendSession({ sqlite }, attemptId);
+    return session?.originalPlacement
+      ? readTaskRetirementAddressesForSandboxStop(sqlite, session.originalPlacement.incarnationId)
+      : [];
+  },
+  'nanohost.backend-launch-state': (sqlite: Database.Database, attemptId: string) => {
+    try {
+      return getWorkerBackendSession({ sqlite }, attemptId);
+    } catch (error) {
+      if (error instanceof TypeError && error.message === 'Unsupported retained record format.')
+        return 'unsupported' as const;
+      throw error;
+    }
+  },
+  'server-work.intent': readServerWorkIntent,
+  'server-work.staged': readStagedServerWork,
+  'server-work.local-receipt': readServerWorkLocalReceipt,
+  'server-work.usage-ids': readServerCallUsageIds,
+  'server-work.published': isServerWorkPublished,
+  'server-work.containment': inspectServerWorkContainmentEvidence,
+  'communication.pending-pairing-audit': readPendingPairingAuditInDb,
+} as const;
+
+type OwnerQueries = typeof ownerQueries;
+export type OwnerReadQueries = {
+  readonly [Name in keyof OwnerQueries]: {
+    readonly params: Parameters<OwnerQueries[Name]> extends [unknown, ...infer Args]
+      ? Readonly<Args>
+      : never;
+    readonly result: ReturnType<OwnerQueries[Name]>;
+  };
+};
+
+/** Project the six original occurrences from a single verified Workspace WAL snapshot. */
+function releaseSteps(
+  db: WorkspaceDb,
+  attempt: CoreWriteReadQueryMap['workspace.release-steps']['params']
+): CoreWriteReadQueryMap['workspace.release-steps']['result'] {
+  const executions = listWorkspaceExecutionIdsByWorkId(db, attempt.turnId);
+  if (executions.length !== 1)
+    throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+  const ref = {
+    owner: { kind: 'workspace' as const, workspaceId: attempt.workspaceId },
+    executionId: executions[0]!.id,
+  };
+  const root = readExecutionJournalRoot(db, ref);
+  const rows = db.sqlite
+    .prepare(
+      "SELECT step_id FROM control_execution_steps WHERE execution_id = ? AND state <> 'intent' ORDER BY ordinal"
+    )
+    .all(ref.executionId) as { step_id: string }[];
+  const completed = rows
+    .map(({ step_id }) =>
+      readExecutionJournalEndedStep(db, { execution: ref, stepId: step_id }, root)
+    )
+    .filter((step) => step.state === 'completed' && step.control.attemptId === attempt.attemptId)
+    .map((step) => ({ step, carriage: readExecutionJournalInvocation(db, step.ref).carriage }));
+  const proof = (kind: ExecutionStepKind, operation: string) => {
+    const matches = completed.filter(
+      ({ step, carriage }) =>
+        carriage.operation === operation &&
+        (step.control.kind === kind ||
+          (kind === 'collect' &&
+            step.control.kind === 'inspect-cleanup' &&
+            readWorkerCollectionLoss(step.control.outputRefs)?.operation === operation))
+    );
+    if (matches.length !== 1)
+      throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+    return nanoHostTerminalReleaseWorkspaceStep(matches[0]!.step, matches[0]!.carriage);
+  };
+  return {
+    workspaceExecutionId: ref.executionId,
+    workspaceSteps: {
+      terminal: proof('terminal-publication', 'worker.terminal-publication'),
+      output: proof('collect', 'worker.collect.publication'),
+      evidence: proof('collect', 'worker.collect.transcript'),
+      collection: proof('collect', 'worker.collect.capture'),
+      consume: proof('consume-receipt', 'turn.start'),
+      release: proof('release', 'worker.release'),
+    },
+  };
+}
+
+function executeSnapshot(
+  opening: VerifiedReadOpening,
+  request: BoundedSnapshotReadRequest,
+  readerGeneration: ReaderGeneration
+) {
+  if (request.queryName === 'workspace.release-steps') {
+    const params = request.params as CoreWriteReadQueryMap['workspace.release-steps']['params'];
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => {
+        if (
+          !opening.dataRoot ||
+          opening.identity !== params.workspaceIdentity ||
+          opening.path !== workspaceDbPath(opening.dataRoot, params.workspaceId)
+        )
+          return { state: 'failed-verification', reason: 'Invalid workspace release binding.' };
+        const db = bindWorkspaceSqlite(sqlite, opening.dataRoot, params.workspaceId);
+        return {
+          state: 'value',
+          openingGeneration: opening.openingGeneration,
+          readerGeneration,
+          value: releaseSteps(db, params),
+        };
+      }
+    );
+  }
+  if (!Object.hasOwn(ownerQueries, request.queryName))
+    return executeBoundedSnapshotRead(opening, request, readerGeneration);
+  const name = request.queryName as keyof OwnerQueries;
+  const owner = name.startsWith('communication.')
+    ? 'communication'
+    : name.startsWith('nanohost.')
+      ? 'nanohost'
+      : 'server-work';
+  return runInVerifiedShortSnapshot<OwnerReadQueries[keyof OwnerQueries]['result']>(
+    opening,
+    request.expectedOpeningGeneration,
+    request.deadline,
+    (sqlite) => {
+      if (
+        !opening.dataRoot ||
+        opening.path !== serverStoragePath(opening.dataRoot, owner) ||
+        !Array.isArray(request.params)
+      )
+        return { state: 'failed-verification', reason: 'Invalid owner snapshot binding.' };
+      const read = ownerQueries[name];
+      return {
+        state: 'value',
+        openingGeneration: opening.openingGeneration,
+        readerGeneration,
+        value: Reflect.apply(read, undefined, [sqlite, ...request.params]),
+      };
+    }
+  );
+}
 
 /** Maximum concurrent in-flight bounded reads tracked by one read worker before returning `reader-pool-exhausted`. */
 export const CORE_WRITE_READ_WORKER_MAX_INFLIGHT = 64;
@@ -167,7 +381,7 @@ export function createCoreWriteReadWorkerState(
         activeReads += 1;
         const rg = allocateReaderGeneration();
         try {
-          const result = executeBoundedSnapshotRead(opening, message.request, rg);
+          const result = executeSnapshot(opening, message.request, rg);
           return {
             kind: 'read-snapshot-reply',
             id: message.id,

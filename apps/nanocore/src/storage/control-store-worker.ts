@@ -360,6 +360,7 @@ import {
   ControlCoreIdleHarnessConsumptionInputSchema,
   type ControlCoreJournalInput,
   ControlCoreNanoHostFinalInputSchema,
+  ControlNanoHostFirstSubmissionInputSchema,
   CoreJournalRefusal,
   type CoreJournalWorkerHooks,
   isNanoHostResultInput,
@@ -374,6 +375,7 @@ import {
   applyCoreNanoHostRecoveryReleaseInDb,
   applyOriginalNanoHostRetirement,
   applyUndeliveredRefusalSuccessorInDb,
+  captureSecurityCanaryAuditObservation,
   decideUndeliveredRefusalSuccessorInDb,
   detachSandboxReleaseRefusalInDb,
   handoffSandboxReleaseRefusalInDb,
@@ -540,7 +542,7 @@ import {
 } from './nanohost-desired-objects-codecs.js';
 import {
   readNanoHostDesiredObject,
-  readNanoHostDesiredSet,
+  readNanoHostLastSync,
 } from './nanohost-desired-objects-native.js';
 import {
   applyNanoHostRuntimeTargetMutation,
@@ -606,7 +608,11 @@ import {
   ControlStandaloneAuditInputSchema,
 } from './standalone-audit-codecs.js';
 import { applyStandaloneAuditInDb } from './standalone-audit-native.js';
-import { readSandboxTurnAdmission, readSandboxTurnSession } from './task-execution-census.js';
+import {
+  readSandboxTurnAdmission,
+  readSandboxTurnSession,
+  readTaskIngressProof,
+} from './task-execution-census.js';
 import {
   THREAD_READ_RECEIPT_INVALID,
   ThreadReadItemIdsSchema,
@@ -2582,6 +2588,7 @@ function applyNanoHostOwnerMutation(
             input.dbGeneration
           )
             throw new ControlProductPreconditionError();
+          if (readTaskIngressProof(sqlite, input)) return { kind: mutation.kind, value: null };
           // This explicit close command, not the poll/result path, rechecks the original Workspace stop.
           return withCurrentPeerRead(
             workspaceDbPath(coreDb.dataRoot, input.workspaceId),
@@ -4774,7 +4781,7 @@ const transactionHandlers: {
         return sqlite
           .transaction(() => {
             const original = inspectNanoHostIdleCloseConsumption(core, input, { sqlite });
-            if (!original) throw new ServerOwnerAdmissionError('recovery-required');
+            if (!original) return undefined;
             const evidence = ControlCoreIdleHarnessConsumptionInputSchema.parse({
               key: original.key,
               consumer: JSON.parse(original.consumer),
@@ -5271,7 +5278,20 @@ const transactionHandlers: {
       const identity = request.context?.nanoHostOwnerIdentity;
       if (core.scope !== 'core' || !identity) throw new ControlProductPreconditionError();
       withCurrentPeerRead(serverStoragePath(core.dataRoot, 'nanohost'), identity, (native) =>
-        native.transaction(() => applyStandaloneAuditInDb(core, audit, native)).deferred()
+        native
+          .transaction(() => {
+            if (!audit.canaryLineage || audit.canaryObservation !== undefined)
+              throw new ControlProductPreconditionError();
+            const canaryObservation = captureSecurityCanaryAuditObservation(
+              core,
+              native,
+              audit.canaryLineage,
+              request.context?.authenticatedCapabilityHash
+            );
+            if (!canaryObservation) throw new ControlProductPreconditionError();
+            applyStandaloneAuditInDb(core, { ...audit, canaryObservation }, native);
+          })
+          .deferred()
       );
     } else {
       if (request.context?.nanoHostOwnerIdentity) throw new ControlProductPreconditionError();
@@ -5804,12 +5824,28 @@ const transactionHandlers: {
       id: request.id,
       status: 'ok',
       operation: 'nanohost-first-submission',
-      result: withNanoHostDecisionPeers(owner, request, (core, nanoHost, workspace) =>
-        admitNanoHostFirstSubmissionInDb(core, request.input, {
+      result: withNanoHostDecisionPeers(owner, request, (core, nanoHost, workspace) => {
+        const original = request.input;
+        const session = getWorkerBackendSession({ sqlite: nanoHost }, original.attemptId);
+        const target =
+          session && getNanoHostRuntimeTarget({ sqlite: nanoHost }, session.runtimeTargetId);
+        if (!target?.physicalEpoch || !target.connectionGeneration || !session)
+          throw new ServerOwnerAdmissionError('recovery-required');
+        const input = ControlNanoHostFirstSubmissionInputSchema.parse({
+          ...original,
+          placement: {
+            runtimeTargetId: session.runtimeTargetId,
+            identityId: target.identityId,
+            deploymentId: session.deploymentId,
+            physicalEpoch: session.originPhysicalEpoch,
+            connectionGeneration: target.connectionGeneration,
+          },
+        });
+        return admitNanoHostFirstSubmissionInDb(core, input, {
           nanoHost: { sqlite: nanoHost },
           workspace,
-        })
-      ),
+        });
+      }),
     };
   },
   'nanohost-terminal-release'(owner, _sqlite, request) {
@@ -6498,6 +6534,23 @@ function flush(owner: OwnedDatabase): void {
         onCutpoint: makeDecisionCutpointHook(v101, request, stageCell),
       },
       (sqlite) => {
+        enforceWorkspaceLifecycleInTxHelper(
+          owner,
+          request,
+          (dataRoot, workspaceId) => {
+            const corePath = coreDbPath(dataRoot);
+            if (!existsSync(corePath)) return undefined;
+            const core = openCurrentPeerRead(corePath);
+            try {
+              return readWorkspaceLifecycle(core.sqlite, workspaceId)?.state;
+            } finally {
+              core.close();
+            }
+          },
+          () => {
+            throw new ControlProductPreconditionError();
+          }
+        );
         bodyStarted = true;
         if (isRefusalAudit) {
           apply(sqlite, [request.protocolAudit!]);
@@ -6532,7 +6585,7 @@ function flush(owner: OwnedDatabase): void {
           request.input.mutation.kind === 'apply-sync'
         ) {
           const { targetId, inventory } = request.input.mutation;
-          const last = readNanoHostDesiredSet(sqlite, targetId).lastSync;
+          const last = readNanoHostLastSync(sqlite, targetId);
           const cursor = owner.hostSyncCursorByTarget.get(targetId);
           if (
             [last, cursor].some(
@@ -6648,23 +6701,6 @@ function flush(owner: OwnedDatabase): void {
             return buildReplyNotRetainedOkReply(request);
           }
         }
-        enforceWorkspaceLifecycleInTxHelper(
-          owner,
-          request,
-          (dataRoot, workspaceId) => {
-            const corePath = coreDbPath(dataRoot);
-            if (!existsSync(corePath)) return undefined;
-            const core = openCurrentPeerRead(corePath);
-            try {
-              return readWorkspaceLifecycle(core.sqlite, workspaceId)?.state;
-            } finally {
-              core.close();
-            }
-          },
-          () => {
-            throw new ControlProductPreconditionError();
-          }
-        );
         // A-1: the exact receipt answers first; live tenure and connection checks gate only a new effect.
         enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead, {
           activeByTarget: owner.activeConnectionByTarget,

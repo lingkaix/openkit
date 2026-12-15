@@ -94,7 +94,6 @@ import {
   type NanoHostAcceptedFinalCommitment,
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
-import { deadlineFromTimeoutMs, type OpeningGeneration } from '../storage/core-write-ports.js';
 import {
   bindWorkspaceSqlite,
   borrowAdmittedWorkspaceReadDb,
@@ -7484,28 +7483,12 @@ export async function hasCompletedWorkerTurnCollection(
 ): Promise<boolean> {
   const { root, reader } = await readWorkerTurnJournal(workspaceDb, session.turnId);
   const client = getControlStoreWorkerClient();
-  const dbKey = `workspace:${workspaceDb.sqlite.name}`;
-  let opening = client.getOpeningRef(dbKey);
-  if (!opening) {
-    await client.open({
-      database: dbKey,
-      path: workspaceDb.sqlite.name,
-      create: false,
-      initialize: 'workspace',
-      dataRoot: workspaceDb.dataRoot,
-      productOwner: { kind: 'workspace', workspaceId: workspaceDb.workspaceId },
-    });
-    opening = client.getOpeningRef(dbKey);
-  }
-  if (!opening) throw new Error('Workspace execution step read opening is unavailable.');
-  const stepRead = await client.reader.readSnapshot({
-    commandClass: 'read',
-    databaseKey: dbKey,
-    expectedOpeningGeneration: opening.openingGeneration as OpeningGeneration,
-    queryName: 'workspace.worker-turn-collection-steps',
-    params: { executionId: root.ref.executionId },
-    deadline: deadlineFromTimeoutMs(5_000),
-  });
+  const stepRead = await client.readWorkspaceSnapshotAtRoot(
+    workspaceDb.dataRoot,
+    workspaceDb.workspaceId,
+    'workspace.worker-turn-collection-steps',
+    { executionId: root.ref.executionId }
+  );
   if (stepRead.state !== 'value') {
     throw new Error('Workspace execution step collection read is unavailable.');
   }
@@ -7540,32 +7523,16 @@ async function readWorkerTurnJournalObligation(
 ) {
   const journal = await readWorkerTurnJournal(workspaceDb, turnId);
   const client = getControlStoreWorkerClient();
-  const dbKey = `workspace:${workspaceDb.sqlite.name}`;
-  let opening = client.getOpeningRef(dbKey);
-  if (!opening) {
-    await client.open({
-      database: dbKey,
-      path: workspaceDb.sqlite.name,
-      create: false,
-      initialize: 'workspace',
-      dataRoot: workspaceDb.dataRoot,
-      productOwner: { kind: 'workspace', workspaceId: workspaceDb.workspaceId },
-    });
-    opening = client.getOpeningRef(dbKey);
-  }
-  if (!opening) throw new Error('Workspace execution step read opening is unavailable.');
-  const stepRead = await client.reader.readSnapshot({
-    commandClass: 'read',
-    databaseKey: dbKey,
-    expectedOpeningGeneration: opening.openingGeneration as OpeningGeneration,
-    queryName: 'workspace.worker-turn-obligation-steps',
-    params: {
+  const stepRead = await client.readWorkspaceSnapshotAtRoot(
+    workspaceDb.dataRoot,
+    workspaceDb.workspaceId,
+    'workspace.worker-turn-obligation-steps',
+    {
       executionId: journal.root.ref.executionId,
       kind,
       operation: `worker.${kind}`,
-    },
-    deadline: deadlineFromTimeoutMs(5_000),
-  });
+    }
+  );
   if (stepRead.state !== 'value') {
     throw new Error('Workspace execution step obligation read is unavailable.');
   }
