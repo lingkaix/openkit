@@ -1745,7 +1745,7 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
       environmentPackage,
     });
     const session = f.read().session;
-    const intents = prepareWorkerTurnJournalIntents(
+    const intents = await prepareWorkerTurnJournalIntents(
       workspace,
       environmentPackage,
       requireSchedulerExecutionAttempt(core, attemptId),
@@ -2494,7 +2494,7 @@ it.each([
     createdAt: pkg.createdAt,
     environmentPackage: pkg,
   });
-  const [materialize, terminal, release] = prepareWorkerTurnJournalIntents(
+  const [materialize, terminal, release] = await prepareWorkerTurnJournalIntents(
     workspace,
     pkg,
     retained!.lease.attempt,

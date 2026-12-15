@@ -791,7 +791,7 @@ describe('scheduler records', () => {
             readRetainedNanoHostSubmission(coreDb, attemptId)!.lease
           ).session
       );
-      const [original] = prepareWorkerTurnJournalIntents(workspace, pkg, prepared, {
+      const [original] = await prepareWorkerTurnJournalIntents(workspace, pkg, prepared, {
         backendKind: anchor.backendKind,
         targetId: target.targetId,
         allocationRef: anchor.sandboxBindingRef,

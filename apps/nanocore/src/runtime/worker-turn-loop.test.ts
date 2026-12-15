@@ -649,7 +649,14 @@ function admittedWorker(
         await store.updateTurn(
           turnId,
           {},
-          { journalIntents: prepareWorkerTurnJournalIntents(db, environmentPackage, attempt, null) }
+          {
+            journalIntents: await prepareWorkerTurnJournalIntents(
+              db,
+              environmentPackage,
+              attempt,
+              null
+            ),
+          }
         );
         const backendSessionId = testEntityId('sbxi', turnId);
         // The outside peer's fixture records model exact placement without starting a process.

@@ -142,7 +142,14 @@ describe('work observation portable closure', () => {
         await store.updateTurn(
           turn.id,
           { agentId: agentSetup.manifest.id },
-          { journalIntents: prepareWorkerTurnJournalIntents(db, environmentPackage, attempt, null) }
+          {
+            journalIntents: await prepareWorkerTurnJournalIntents(
+              db,
+              environmentPackage,
+              attempt,
+              null
+            ),
+          }
         );
         expect(store.getTurnLineage(turn)?.launchId).toBe(environmentPackage.scope.launchId);
         for (const [index, corr] of [undefined, 'explicit-runtime-group'].entries()) {
