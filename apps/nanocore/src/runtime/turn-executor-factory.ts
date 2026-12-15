@@ -126,13 +126,13 @@ import {
   type NativeThreadLogin,
   NativeThreadLoginSchema,
 } from '../storage/native-thread-login.js';
-import { hasParticipantLaunchOriginalCommit } from '../storage/sandbox-participant-native.js';
+import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
 import {
+  hasParticipantLaunchOriginalCommit,
   readParticipantRunReservation,
   readSandboxTurnAdmission,
   releasedPreT1Bind,
-} from '../storage/sandbox-turn-admission.js';
-import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
+} from '../storage/sandbox-turn-admission-reads.js';
 import { readWorkObservations } from '../storage/work-observations.js';
 import {
   type FrozenThreadContinuityBasis,

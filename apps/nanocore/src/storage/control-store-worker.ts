@@ -502,7 +502,7 @@ import {
   workspaceGenerationPath,
 } from './fs-layout.js';
 import { HarnessLifecycleRefusal } from './harness-lifecycle-codecs.js';
-import { applyControlHarnessLifecycle } from './harness-lifecycle-native.js';
+import { applyControlHarnessLifecycle, PARTICIPANT_OWNER } from './harness-lifecycle-native.js';
 import { pendingPlanStagePath, prepareRetainedProductJson } from './immutable-content.js';
 import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import {
@@ -2602,7 +2602,8 @@ function applyNanoHostOwnerMutation(
                           workspace: bindWorkspaceSqlite(peer, coreDb.dataRoot, workspaceId),
                           sessions,
                           proof,
-                        }
+                        },
+                        PARTICIPANT_OWNER
                       ) ?? false,
                   })
                 )
@@ -2617,7 +2618,7 @@ function applyNanoHostOwnerMutation(
           input.kind === 'worker-retirement.cover' ||
           input.kind === 'sandbox.dispose-idle-members'
         ) {
-          applyOriginalNanoHostRetirement(coreDb, { sqlite }, input);
+          applyOriginalNanoHostRetirement(coreDb, { sqlite }, input, PARTICIPANT_OWNER);
           return { kind: mutation.kind, value: null };
         }
         if (input.kind === 'operation.queue' && input.runAdmission?.phase === 'publish') {
@@ -2680,7 +2681,8 @@ function applyNanoHostOwnerMutation(
               core,
               sqlite,
               bindWorkspaceSqlite(workspace, core.dataRoot, workspaceId),
-              mutation.input
+              mutation.input,
+              PARTICIPANT_OWNER
             );
             return { kind: mutation.kind, value: null };
           }
@@ -2888,7 +2890,11 @@ function applyNanoHostOwnerMutation(
               }
             );
             if (close?.absence)
-              removeNanoHostSandboxRuntimeByBinding({ sqlite }, session.sandboxBindingRef);
+              removeNanoHostSandboxRuntimeByBinding(
+                { sqlite },
+                session.sandboxBindingRef,
+                PARTICIPANT_OWNER
+              );
             return value;
           };
           const workspaceId = lease.attempt.workspaceId;
@@ -7274,26 +7280,6 @@ function shutdownWorker(
   v101: CoreWriteV101Context
 ): void {
   const { id, operation } = request;
-  const sendShutdownReply = (replyMsg: ControlWorkerReply, error?: unknown) => {
-    if (replyMsg.status === 'ok') {
-      v101.decisionState = 'COMMITTED';
-      v101.productWritten = false;
-      v101.auditWritten = false;
-      replyV101('control-store', id, operation, v101, replyMsg);
-      return;
-    }
-    v101.decisionState = 'UNKNOWN';
-    v101.productWritten = 'unknown';
-    v101.auditWritten = false;
-    replyV101(
-      'control-store',
-      id,
-      operation,
-      v101,
-      replyMsg,
-      buildCandidateClassifiedOutcome({ v101, provedNotStarted: false, error, auditWritten: false })
-    );
-  };
   const drained = shutdownPhase === 'readers-closed';
   shutdownPhase = 'draining';
   for (const owner of databases.values()) owner.closing = true;
@@ -7310,7 +7296,10 @@ function shutdownWorker(
       }
       if (operation === 'shutdown-readers') {
         shutdownPhase = 'readers-closed';
-        sendShutdownReply({
+        v101.decisionState = 'COMMITTED';
+        v101.productWritten = false;
+        v101.auditWritten = false;
+        replyV101('control-store', id, operation, v101, {
           version: CONTROL_WORKER_VERSION,
           id,
           status: 'ok',
@@ -7344,7 +7333,10 @@ function shutdownWorker(
       databases.clear();
       paths.clear();
       identities.clear();
-      sendShutdownReply({
+      v101.decisionState = 'COMMITTED';
+      v101.productWritten = false;
+      v101.auditWritten = false;
+      replyV101('control-store', id, operation, v101, {
         version: CONTROL_WORKER_VERSION,
         id,
         status: 'ok',
@@ -7353,9 +7345,22 @@ function shutdownWorker(
       port.close();
     } catch (error) {
       const code = failureCode(error, [id]);
-      sendShutdownReply(
-        failure(id, code === 'sql-failed' ? 'unavailable' : code, 'unknown'),
-        error
+      const failReply = failure(id, code === 'sql-failed' ? 'unavailable' : code, 'unknown');
+      v101.decisionState = 'UNKNOWN';
+      v101.productWritten = 'unknown';
+      v101.auditWritten = false;
+      replyV101(
+        'control-store',
+        id,
+        operation,
+        v101,
+        failReply,
+        buildCandidateClassifiedOutcome({
+          v101,
+          provedNotStarted: false,
+          error,
+          auditWritten: false,
+        })
       );
     }
   };

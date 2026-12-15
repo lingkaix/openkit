@@ -63,6 +63,21 @@ export interface ControlReceiptWriters {
 /** Worker-only admission applier callback passed from `control-store-worker.ts` without importing `control-store-admission.ts` from Main-reachable modules (W1 Rule b2). */
 export type ControlAdmissionApplier = (...args: readonly any[]) => unknown;
 
+/** Worker-only Workspace Agent stop capability injected from `work-lifecycle-native.ts` into Goal and Terminal apply handlers (W1 Rule b2). */
+export interface ScopedAgentStopOwner {
+  readonly stopAgent: (
+    sqlite: Database.Database,
+    input: {
+      readonly workspaceId: string;
+      readonly scopeKey: string;
+      readonly threadId: string;
+      readonly originalKey: string;
+      readonly reason: string;
+      readonly timestamp: string;
+    }
+  ) => void;
+}
+
 /** Typed receipt write/update/delete action executed strictly inside the database worker transaction (Ruling 2 & 11). */
 export type ControlWriteReceiptAction =
   | {

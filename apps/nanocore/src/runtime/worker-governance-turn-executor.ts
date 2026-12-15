@@ -125,7 +125,7 @@ import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-le
 import {
   hasLiveSandboxTurnReservation,
   hasParticipantLaunchOriginalCommit,
-} from '../storage/sandbox-participant-native.js';
+} from '../storage/sandbox-turn-admission-reads.js';
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import {
   readWorkObservationTurnBinding,

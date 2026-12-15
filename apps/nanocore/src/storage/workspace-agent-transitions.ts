@@ -11,7 +11,10 @@ import {
   recordDurableOriginalCommitInTransaction,
 } from './receipt-table-writes.js';
 import { controlProductEntries, controlTurns } from './schema/work-product.js';
-import type { WorkLifecycleOwner, WorkTurnLifecycleEdgeId } from './work-lifecycle-native.js';
+import type {
+  transitionTurnLifecycleInTransaction,
+  WorkTurnLifecycleEdgeId,
+} from './work-turn-transition-native.js';
 import {
   agentScopeKey,
   chatAgentScopeThread,
@@ -97,7 +100,9 @@ export function startRetainedChatAgent(
   });
 }
 
-export type ScopedAgentTurnOwner = Pick<WorkLifecycleOwner, 'transitionTurn'>;
+export type ScopedAgentTurnOwner = {
+  readonly transitionTurn: typeof transitionTurnLifecycleInTransaction;
+};
 
 /** A1/A2 and the Turn edge run under the same Workspace transaction. */
 export function stopWorkspaceAgent(

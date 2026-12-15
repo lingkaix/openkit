@@ -10,6 +10,7 @@ import {
 } from './receipt-table-writes.js';
 import { projectTurnStatus, TurnStateSchema, turnRowJson } from './retained-work-metadata-v1.js';
 import { controlProductEntries, controlTurns } from './schema/work-product.js';
+import { parseRecordObject } from './work-turn-admission-read.js';
 import { retainedTurnAgent, writeAgentScopes } from './workspace-agent-native.js';
 import {
   readWorkspaceTasks,
@@ -24,7 +25,9 @@ export function consumeTaskRetirement(
   address: Parameters<typeof retainTaskIngressProof>[2],
   timestamp: string
 ): string | null {
-  const parent = retainTaskIngressProof(sqlite, native, address, timestamp);
+  const parent = retainTaskIngressProof(sqlite, native, address, timestamp, {
+    recordDurableOriginalCommitInTransaction,
+  });
   if (!parent) return null;
   advanceGoalForThread(sqlite, address.threadId, 'advance');
   return parent.kind === 'goal' ? parent.goalId : null;
@@ -55,14 +58,6 @@ export function selectWorkTurnEdge(from: string, to: string) {
 
 function isTerminalTurnState(frozenState: string): boolean {
   return frozenState === 'Completed' || frozenState === 'Failed' || frozenState === 'Cancelled';
-}
-
-export function parseRecordObject(json: string): Record<string, unknown> {
-  const parsed = JSON.parse(json) as unknown;
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Retained work record JSON must be an object.');
-  }
-  return parsed as Record<string, unknown>;
 }
 
 export function isOpenWorkItemStatus(status: unknown): boolean {
@@ -246,7 +241,12 @@ export function transitionTurnLifecycleInTransaction(
               const task = readWorkspaceTasks(db, agent.workspaceId, agent.scopeThreadId).find(
                 (subject) => subject.taskId === agent.fact.scope_ref
               );
-              if (task && settleWorkspaceTask(db, task, input.timestamp)) {
+              if (
+                task &&
+                settleWorkspaceTask(db, task, input.timestamp, {
+                  recordDurableOriginalCommitInTransaction,
+                })
+              ) {
                 advanceGoalForThread(db, agent.scopeThreadId, 'advance');
               } else advanceGoalForThread(db, agent.scopeThreadId, 'stop-barrier');
             } else advanceGoalForThread(db, agent.scopeThreadId, 'stop-barrier');

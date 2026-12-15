@@ -332,6 +332,7 @@
             "ControlProductPreconditionError",
             "ControlReceiptWriters",
             "ControlAdmissionApplier",
+            "ScopedAgentStopOwner",
             "ControlWriteReceiptAction"
           ]
         },
@@ -1213,6 +1214,7 @@
         "apps/nanocore/src/storage/sandbox-allocation-read.ts",
         "apps/nanocore/src/storage/sandbox-participant-native.ts",
         "apps/nanocore/src/storage/sandbox-stop-atomic.ts",
+        "apps/nanocore/src/storage/sandbox-turn-admission-reads.ts",
         "apps/nanocore/src/storage/sandbox-turn-admission.ts",
         "apps/nanocore/src/storage/schema/execution-journal.ts",
         "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
@@ -1364,6 +1366,11 @@
           "id": "P103",
           "path": "apps/nanocore/src/runtime/scheduler-admission-operations.ts",
           "exports": ["admitCoreScheduler"]
+        },
+        {
+          "id": "P104",
+          "path": "apps/nanocore/src/storage/harness-lifecycle-native.ts",
+          "exports": ["applyControlHarnessLifecycle", "PARTICIPANT_OWNER"]
         }
       ]
     },

@@ -54,6 +54,7 @@ import {
   assertControlProductWriter,
   ControlProductPreconditionError,
   type ControlReceiptWriters,
+  type ScopedAgentStopOwner,
 } from '../storage/control-product-writer.js';
 import { prepareControlPendingCommands } from '../storage/control-store-pending.js';
 import {
@@ -76,10 +77,6 @@ import { workspaceDbPath } from '../storage/fs-layout.js';
 import { prepareRetainedProductJson } from '../storage/immutable-content.js';
 import { readPendingItemAssociations } from '../storage/thread-dashboard-records.js';
 import { agentScopeKey } from '../storage/workspace-agent-native.js';
-import {
-  type ScopedAgentTurnOwner,
-  stopWorkspaceAgent,
-} from '../storage/workspace-agent-transitions.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   beginWorkspaceTaskStop,
@@ -910,7 +907,8 @@ function captureGoalDomain(
 function stopGoalTasks(
   db: WorkspaceDb,
   goal: GoalRecord,
-  workOwner: ScopedAgentTurnOwner | undefined,
+  receiptWriters: Pick<ControlReceiptWriters, 'recordDurableOriginalCommitInTransaction'>,
+  workOwner: ScopedAgentStopOwner | undefined,
   input: { cardId?: string; reason: string; originalKey: string; timestamp: string; actor: Actor }
 ): void {
   for (const link of readNativeGoalView(db, goal.goalId).tasks) {
@@ -924,11 +922,16 @@ function stopGoalTasks(
         task.state === 'Stopping'
       )
         continue;
-      beginWorkspaceTaskStop(db.sqlite, task, {
-        ...input,
-        target: 'Cancelled',
-        workspaceObligations: captureTaskWorkspaceObligations(db.sqlite, task),
-      });
+      beginWorkspaceTaskStop(
+        db.sqlite,
+        task,
+        {
+          ...input,
+          target: 'Cancelled',
+          workspaceObligations: captureTaskWorkspaceObligations(db.sqlite, task),
+        },
+        receiptWriters
+      );
       for (const request of listThreadPendingRequests(db.sqlite, goal.workspaceId, task.threadId)) {
         if (request.kind === 'approval' && request.state === 'pending')
           denyPendingRequest(
@@ -939,7 +942,8 @@ function stopGoalTasks(
             input.actor
           );
       }
-      stopWorkspaceAgent(db.sqlite, workOwner, {
+      if (!workOwner) throw new ControlProductPreconditionError();
+      workOwner.stopAgent(db.sqlite, {
         ...input,
         workspaceId: goal.workspaceId,
         threadId: task.threadId,
@@ -954,7 +958,8 @@ function stopGoalTasks(
 function stopGoal(
   db: WorkspaceDb,
   goal: GoalRecord,
-  workOwner: ScopedAgentTurnOwner | undefined,
+  receiptWriters: Pick<ControlReceiptWriters, 'recordDurableOriginalCommitInTransaction'>,
+  workOwner: ScopedAgentStopOwner | undefined,
   stop: NonNullable<ReturnType<typeof StoredGoalV1Schema.parse>['stopping']>,
   actor: Actor,
   originalKey: string
@@ -984,7 +989,8 @@ function stopGoal(
     { kind: 'user', id: actor.userId },
     stop.at
   );
-  stopWorkspaceAgent(db.sqlite, workOwner, {
+  if (!workOwner) throw new ControlProductPreconditionError();
+  workOwner.stopAgent(db.sqlite, {
     workspaceId: goal.workspaceId,
     threadId: goal.threadId,
     scopeKey: agentScopeKey(db.sqlite, goal.workspaceId, 'goal', goal.goalId),
@@ -992,7 +998,7 @@ function stopGoal(
     reason: stop.reason,
     timestamp: stop.at,
   });
-  stopGoalTasks(db, goal, workOwner, {
+  stopGoalTasks(db, goal, receiptWriters, workOwner, {
     reason: stop.reason,
     originalKey,
     timestamp: stop.at,
@@ -1010,7 +1016,8 @@ function consumeGrant(
   request: PendingRequestRecord,
   input: ControlGoalCommandInput,
   prepared: PreparedControlGoalCommand,
-  workOwner?: ScopedAgentTurnOwner
+  receiptWriters: Pick<ControlReceiptWriters, 'recordDurableOriginalCommitInTransaction'>,
+  workOwner?: ScopedAgentStopOwner
 ): GoalRecord {
   let reason: string | null = goalAllowsUse(goal) ? null : 'The Goal is stopping or terminal.';
   if (
@@ -1149,6 +1156,7 @@ function consumeGrant(
     stopGoal(
       db,
       goal,
+      receiptWriters,
       workOwner,
       {
         reason: 'Goal completion approved.',
@@ -1173,7 +1181,8 @@ function applyNativeGoalMutation(
   db: WorkspaceDb,
   nativeInput: ControlGoalCommandInput,
   prepared: PreparedControlGoalCommand,
-  workOwner?: ScopedAgentTurnOwner
+  receiptWriters: Pick<ControlReceiptWriters, 'recordDurableOriginalCommitInTransaction'>,
+  workOwner?: ScopedAgentStopOwner
 ): GoalView {
   const id = nativeInput.command.operation;
   const input = nativeInput.command.arguments as GoalArguments;
@@ -1332,7 +1341,7 @@ function applyNativeGoalMutation(
       request.disposition === 'approved-executed'
     )
       return readNativeGoalView(db, goalId);
-    goal = consumeGrant(db, goal, request, nativeInput, prepared, workOwner);
+    goal = consumeGrant(db, goal, request, nativeInput, prepared, receiptWriters, workOwner);
   } else {
     goal = requireOpen(readRecord(db, 'goals', 'goal_id', goalId, StoredGoalV1Schema));
     if (id === 'goal.intent.revise' && 'intent' in input && 'expectedRevision' in input) {
@@ -1419,7 +1428,7 @@ function applyNativeGoalMutation(
           card.cardId
         );
       if (id === 'goal.card.cancel' && linked)
-        stopGoalTasks(db, goal, workOwner, {
+        stopGoalTasks(db, goal, receiptWriters, workOwner, {
           cardId: card.cardId,
           reason: input.reason,
           timestamp: at,
@@ -1521,6 +1530,7 @@ function applyNativeGoalMutation(
       stopGoal(
         db,
         goal,
+        receiptWriters,
         workOwner,
         {
           reason: input.reason,
@@ -1637,7 +1647,7 @@ export function applyControlGoalCommand(
   value: ControlGoalInput,
   receiptWriters: ControlReceiptWriters,
   prepared: PreparedControlGoalCommand = { entries: [], items: [] },
-  workOwner?: ScopedAgentTurnOwner
+  workOwner?: ScopedAgentStopOwner
 ): ControlGoalCommandResult {
   assertControlProductWriter(db.sqlite);
   const input = ControlGoalInputSchema.parse(value);
@@ -1796,7 +1806,7 @@ export function applyControlGoalCommand(
     ? new Map(readNativeGoalView(db, goalId).cards.map((card) => [card.cardId, card]))
     : new Map<string, GoalCard>();
   try {
-    view = applyNativeGoalMutation(db, input, prepared, workOwner);
+    view = applyNativeGoalMutation(db, input, prepared, receiptWriters, workOwner);
   } catch (error) {
     if (!(error instanceof GoalCommandError) || error.code !== 'grant_conflict') throw error;
     return {

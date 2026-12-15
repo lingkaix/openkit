@@ -15,13 +15,14 @@ import {
   recordDurableOriginalCommitInTransaction,
 } from './receipt-table-writes.js';
 import {
-  readIdleParticipantForRun,
-  readParticipantRunReservation,
-} from './sandbox-turn-admission.js';
-import {
   type SandboxTurnAdmission,
   SandboxTurnAdmissionSchema,
 } from './sandbox-turn-admission-codecs.js';
+import {
+  participantLaunchOriginalKey,
+  readIdleParticipantForRun,
+  readParticipantRunReservation,
+} from './sandbox-turn-admission-reads.js';
 
 const DEFAULT_IDLE_TTL_MS = 300_000;
 
@@ -717,35 +718,6 @@ export interface JoinSandboxParticipantInput {
   readonly harnessInstanceId: string;
   readonly harnessSequence: number;
   readonly timestamp: string;
-}
-
-/** Canonical original key pinning every admitted JOIN launch identity in lifecycle_original_commits. */
-export function participantLaunchOriginalKey(launchId: string): string {
-  if (typeof launchId !== 'string' || !launchId.trim()) {
-    throw new Error('Participant run reservation requires a valid launch identity.');
-  }
-  return `participant-launch:${launchId}`;
-}
-
-/** O(1) primary-key check for whether a launch identity has ever been claimed by a JOIN. */
-export function hasParticipantLaunchOriginalCommit(
-  sqlite: Database.Database,
-  launchId: string
-): boolean {
-  return readDurableOriginalCommitByKey(sqlite, participantLaunchOriginalKey(launchId)) !== null;
-}
-
-/** Returns whether this attempt currently holds a live pre-T1 SandboxTurn reservation. */
-export function hasLiveSandboxTurnReservation(
-  sqlite: Database.Database,
-  attemptId: string
-): boolean {
-  if (!readParticipantRunReservation(sqlite, attemptId)) return false;
-  return Boolean(
-    drizzle(sqlite).get(sql`SELECT 1 FROM sandbox_participants
-      WHERE attempt_id=${attemptId} AND run_occurrence_id=${attemptId}
-        AND state IN ('claimed','closing') LIMIT 1`)
-  );
 }
 
 /**

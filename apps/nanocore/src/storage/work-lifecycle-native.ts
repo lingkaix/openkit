@@ -22,6 +22,7 @@ import {
   assertSandboxTurnRunning,
   assertThreadBindingConsistency,
   type FrozenThreadContinuityBasis,
+  parseRecordObject,
   readThreadResumeProof,
   readThreadResumeProofByRunId,
   wasSandboxTurnNeverAdmitted,
@@ -29,13 +30,16 @@ import {
 import {
   consumeTaskRetirement,
   isOpenWorkItemStatus,
-  parseRecordObject,
   selectWorkTurnEdge,
   transitionTurnLifecycleInTransaction,
 } from './work-turn-transition-native.js';
 import { commitWorkspaceAgentBootstrap } from './workspace-agent-bootstrap.js';
 import { retainedTurnAgent } from './workspace-agent-native.js';
-import { drainWorkspaceAgents, startRetainedChatAgent } from './workspace-agent-transitions.js';
+import {
+  drainWorkspaceAgents,
+  startRetainedChatAgent,
+  stopWorkspaceAgent,
+} from './workspace-agent-transitions.js';
 import {
   listWorkspaceTaskStops,
   readAdmittedTaskForTurn,
@@ -771,6 +775,8 @@ export function createWorkLifecycleOwner() {
     drainWorkspaceAgents,
     startAgent: (...args: Parameters<typeof startRetainedChatAgent>) =>
       startRetainedChatAgent(...args),
+    stopAgent: (sqlite: Database.Database, input: Parameters<typeof stopWorkspaceAgent>[2]) =>
+      stopWorkspaceAgent(sqlite, { transitionTurn: transitionTurnLifecycleInTransaction }, input),
     listTaskStops: listWorkspaceTaskStops,
     requireTaskStop: requireWorkspaceTaskStop,
     originalTaskTurnNeverStarted: (

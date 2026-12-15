@@ -11,9 +11,9 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { findCapabilityCallById } from '../capability/usage-ledger-native.js';
+import type { ControlReceiptWriters } from './control-product-writer.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import { workspaceDbPath } from './fs-layout.js';
-import { recordDurableOriginalCommitInTransaction } from './receipt-table-writes.js';
 import { goalCardTasks } from './schema/goals.js';
 import {
   controlProductEntries,
@@ -350,7 +350,8 @@ export function beginWorkspaceTaskStop(
     originalKey: string;
     timestamp: string;
     workspaceObligations: TaskObligations['workspace'];
-  }
+  },
+  receiptWriters: Pick<ControlReceiptWriters, 'recordDurableOriginalCommitInTransaction'>
 ): void {
   if (task.state !== 'Active' && task.state !== 'Blocked') return;
   const edgeId = task.state === 'Active' ? 'K3' : 'K4';
@@ -379,7 +380,7 @@ export function beginWorkspaceTaskStop(
     terminalReason: input.reason,
     stopObligations,
   });
-  recordDurableOriginalCommitInTransaction(sqlite, {
+  receiptWriters.recordDurableOriginalCommitInTransaction(sqlite, {
     originalKey,
     ownerModule: 'History',
     objectName: 'Task',
@@ -394,7 +395,8 @@ export function beginWorkspaceTaskStop(
 export function settleWorkspaceTask(
   sqlite: Database.Database,
   task: WorkspaceTask,
-  timestamp: string
+  timestamp: string,
+  receiptWriters: Pick<ControlReceiptWriters, 'recordDurableOriginalCommitInTransaction'>
 ): boolean {
   const obligations = task.stopObligations;
   if (task.state !== 'Stopping' || !task.target_terminal || !obligations?.ingress) return false;
@@ -454,7 +456,7 @@ export function settleWorkspaceTask(
     stopObligations: { ...obligations, workspace },
   } as const;
   writeTask(sqlite, terminal);
-  recordDurableOriginalCommitInTransaction(sqlite, {
+  receiptWriters.recordDurableOriginalCommitInTransaction(sqlite, {
     originalKey,
     ownerModule: 'History',
     objectName: 'Task',
@@ -496,7 +498,8 @@ export function retainTaskIngressProof(
   sqlite: Database.Database,
   native: Database.Database,
   address: TaskRetirementAddress,
-  timestamp: string
+  timestamp: string,
+  receiptWriters: Pick<ControlReceiptWriters, 'recordDurableOriginalCommitInTransaction'>
 ) {
   const task = requireWorkspaceTaskStop(sqlite, address);
   const stop = task.stopObligations!;
@@ -529,7 +532,7 @@ export function retainTaskIngressProof(
         stopObligations: { ...stop, ingress },
       };
   if (next !== task) writeTask(sqlite, next);
-  return settleWorkspaceTask(sqlite, next, timestamp) ? task.parent : null;
+  return settleWorkspaceTask(sqlite, next, timestamp, receiptWriters) ? task.parent : null;
 }
 
 /** Boot and normal wake use the same immutable Task stop addresses. */
