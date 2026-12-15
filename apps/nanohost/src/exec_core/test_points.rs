@@ -1069,3 +1069,131 @@ pub(crate) fn wait_blocking_label_returned_blocking(
     }
     true
 }
+
+// --- One-shot receipt-store fault points (R2-2 Part A) ---
+
+struct OneShotFaultInner {
+    armed: AtomicBool,
+    hits: AtomicUsize,
+}
+
+impl OneShotFaultInner {
+    fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(true),
+            hits: AtomicUsize::new(0),
+        }
+    }
+
+    fn try_consume(&self) -> bool {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Read-only hit observer for an armed one-shot receipt-store fault.
+#[derive(Clone)]
+pub(crate) struct ReceiptFaultHandle {
+    inner: Arc<OneShotFaultInner>,
+}
+
+impl ReceiptFaultHandle {
+    /// Returns how many times the armed one-shot fault fired (0 or 1).
+    pub(crate) fn hits(&self) -> usize {
+        self.inner.hits.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` once the armed one-shot fault has fired.
+    pub(crate) fn triggered(&self) -> bool {
+        self.hits() > 0
+    }
+}
+
+/// RAII guard that disarms a one-shot receipt-store fault on drop.
+pub(crate) struct ReceiptFaultGuard {
+    slot: &'static Mutex<Option<Arc<OneShotFaultInner>>>,
+    inner: Arc<OneShotFaultInner>,
+}
+
+impl Drop for ReceiptFaultGuard {
+    fn drop(&mut self) {
+        self.inner.armed.store(false, Ordering::SeqCst);
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.inner))
+        {
+            *guard = None;
+        }
+    }
+}
+
+static FAIL_RECEIPT_RENAME_ONCE_SLOT: OnceLock<Mutex<Option<Arc<OneShotFaultInner>>>> =
+    OnceLock::new();
+static FAIL_ACK_DIR_SYNC_ONCE_SLOT: OnceLock<Mutex<Option<Arc<OneShotFaultInner>>>> =
+    OnceLock::new();
+static STOP_WRITER_AFTER_ADMIT_ONCE_SLOT: OnceLock<Mutex<Option<Arc<OneShotFaultInner>>>> =
+    OnceLock::new();
+
+fn fault_slot(
+    cell: &'static OnceLock<Mutex<Option<Arc<OneShotFaultInner>>>>,
+) -> &'static Mutex<Option<Arc<OneShotFaultInner>>> {
+    cell.get_or_init(|| Mutex::new(None))
+}
+
+fn arm_fault_slot(
+    slot: &'static Mutex<Option<Arc<OneShotFaultInner>>>,
+) -> (ReceiptFaultGuard, ReceiptFaultHandle) {
+    let inner = Arc::new(OneShotFaultInner::new());
+    {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.take() {
+            prev.armed.store(false, Ordering::SeqCst);
+        }
+        *guard = Some(Arc::clone(&inner));
+    }
+    let handle = ReceiptFaultHandle {
+        inner: Arc::clone(&inner),
+    };
+    let guard = ReceiptFaultGuard { slot, inner };
+    (guard, handle)
+}
+
+fn consume_fault_slot(slot: &'static Mutex<Option<Arc<OneShotFaultInner>>>) -> bool {
+    let entry = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    entry.is_some_and(|inner| inner.try_consume())
+}
+
+/// Arms a one-shot I/O error in `ReceiptStore::write_atomic` right before `fs::rename`
+/// of a receipt file (after staging write + `sync_all`, leaving `.<q>.tmp` on disk).
+pub(crate) fn arm_fail_receipt_rename_once() -> (ReceiptFaultGuard, ReceiptFaultHandle) {
+    arm_fault_slot(fault_slot(&FAIL_RECEIPT_RENAME_ONCE_SLOT))
+}
+
+/// Arms a one-shot I/O error right after receipt unlink (and identity retirement update)
+/// and before directory `sync_all` during ACK/retire.
+pub(crate) fn arm_fail_ack_dir_sync_once() -> (ReceiptFaultGuard, ReceiptFaultHandle) {
+    arm_fault_slot(fault_slot(&FAIL_ACK_DIR_SYNC_ONCE_SLOT))
+}
+
+/// Arms a one-shot exit of the receipt writer thread immediately after a successful
+/// `First` admission disk write and before snapshot publication.
+pub(crate) fn arm_stop_writer_after_admit_once() -> (ReceiptFaultGuard, ReceiptFaultHandle) {
+    arm_fault_slot(fault_slot(&STOP_WRITER_AFTER_ADMIT_ONCE_SLOT))
+}
+
+pub(super) fn consume_fail_receipt_rename_once() -> bool {
+    consume_fault_slot(fault_slot(&FAIL_RECEIPT_RENAME_ONCE_SLOT))
+}
+
+pub(super) fn consume_fail_ack_dir_sync_once() -> bool {
+    consume_fault_slot(fault_slot(&FAIL_ACK_DIR_SYNC_ONCE_SLOT))
+}
+
+pub(super) fn consume_stop_writer_after_admit_once() -> bool {
+    consume_fault_slot(fault_slot(&STOP_WRITER_AFTER_ADMIT_ONCE_SLOT))
+}

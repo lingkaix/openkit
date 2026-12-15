@@ -1168,6 +1168,10 @@ impl ReceiptStore {
             self.write_identity(next)?;
         }
         fs::remove_file(self.record_path(request_id))?;
+        #[cfg(test)]
+        if super::test_points::consume_fail_ack_dir_sync_once() {
+            return Err(io::Error::other("injected ack directory sync failure"));
+        }
         self.directory.sync_all()
     }
 
@@ -1423,6 +1427,12 @@ impl ReceiptStore {
             .open(temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        #[cfg(test)]
+        if !destination.ends_with(IDENTITY)
+            && super::test_points::consume_fail_receipt_rename_once()
+        {
+            return Err(io::Error::other("injected receipt rename failure"));
+        }
         fs::rename(temporary, destination)?;
         self.directory.sync_all()
     }
@@ -2156,6 +2166,10 @@ impl SharedReceiptStore {
                         let wrote_first =
                             matches!(res, Ok(GuardedReceiptAdmission::First(_)));
                         if let Ok(GuardedReceiptAdmission::First(ref mut permit)) = res {
+                            #[cfg(test)]
+                            if super::test_points::consume_stop_writer_after_admit_once() {
+                                return;
+                            }
                             #[cfg(test)]
                             super::test_points::hit_writer_after_disk_commit_blocking();
                             let owner_id = next_owner_id;
