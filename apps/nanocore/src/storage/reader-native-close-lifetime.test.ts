@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 /** Storage65: genuine Main reader release precedes the actual physical native final close. */
+
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -10,6 +11,10 @@ import type { Worker as NativeWorker, WorkerOptions } from 'node:worker_threads'
 import Database from 'better-sqlite3';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { createApp } from '../test-support/app.js';
+import {
+  observedWorkerCommand,
+  observedWorkerReply,
+} from '../test-support/control-worker-observation.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
@@ -23,6 +28,7 @@ import {
 import { openCoreDb, openCoreReadDb, openUserReadDb, openWorkspaceReadDb } from './db.js';
 import { coreDbPath, ensureLayout, userDbPath, workspaceDbPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
+import { openInitializedUserReadDb } from './server-owner-bindings.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 type ObservedWorker = NativeWorker & {
@@ -100,7 +106,7 @@ vi.mock('node:worker_threads', async (load) => {
         observation.workers.push(this);
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
-        const value = args[0] as { id?: number; operation?: string; path?: string } | undefined;
+        const value = observedWorkerCommand(args[0]);
         if (
           value?.operation === 'open' &&
           typeof value.path === 'string' &&
@@ -112,22 +118,18 @@ vi.mock('node:worker_threads', async (load) => {
         super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const value = args[0] as
-          | {
-              id?: number;
-              operation?: string;
-              status?: string;
-              __openkitReaderCloseObservation?: boolean;
-            }
+        const signal = args[0] as
+          | { id?: number; __openkitReaderCloseObservation?: boolean }
           | undefined;
-        if (event === 'message' && value?.__openkitReaderCloseObservation === true) {
+        if (event === 'message' && signal?.__openkitReaderCloseObservation === true) {
           const pending = this.observationPending;
-          if (!pending || value.id !== pending.id)
+          if (!pending || signal.id !== pending.id)
             throw new Error('Unmatched native reader observation.');
           this.observationPending = undefined;
           pending.resolve();
           return true;
         }
+        const value = observedWorkerReply(args[0]);
         if (
           event === 'message' &&
           observation.holdOpenAck &&
@@ -255,7 +257,7 @@ async function fixture(kind: 'core' | 'user' | 'workspace' | 'app') {
     });
   }
   if (kind === 'user') {
-    const initialized = await client.openInitializedUserReadDb(root, userId);
+    const initialized = await openInitializedUserReadDb(client, root, userId);
     initialized.sqlite.close();
   }
   const path =
@@ -355,7 +357,7 @@ it('joins an accepted first User open ACK and the actual future Main reader befo
   });
   observation.openAckCaptured = captured;
   const client = getControlStoreWorkerClient();
-  let reader: Awaited<ReturnType<typeof client.openInitializedUserReadDb>> | undefined;
+  let reader: Awaited<ReturnType<typeof openInitializedUserReadDb>> | undefined;
   let close: Promise<void> | undefined;
   onTestFinished(async () => {
     observation.holdOpenAck = false;
@@ -365,7 +367,7 @@ it('joins an accepted first User open ACK and the actual future Main reader befo
     await shutdownControlStoreWorkerClient();
     rmSync(root, { recursive: true, force: true });
   });
-  const opening = client.openInitializedUserReadDb(root, FIXTURE_LOCAL_USER_ID);
+  const opening = openInitializedUserReadDb(client, root, FIXTURE_LOCAL_USER_ID);
   await capturedAck;
   const worker = observation.paths.get(path)!;
   expect(worker).toBeDefined();

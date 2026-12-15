@@ -37,6 +37,7 @@ import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
 import { ensureWorkspaceLayout, readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
+import { openServerOwnerReadDb } from './server-owner-bindings.js';
 
 async function setupAttachment() {
   const root = mkdtempSync(join(tmpdir(), 'openkit-serving-storage-attachment-'));
@@ -76,7 +77,7 @@ async function setupAttachment() {
     preparationInput: { admission: entry },
   });
   const first = await openAdmittedTestNanoHost(core);
-  const read = await getControlStoreWorkerClient().openServerOwnerReadDb(root, 'nanohost');
+  const read = await openServerOwnerReadDb(getControlStoreWorkerClient(), root, 'nanohost');
   closeReader = () => {
     if (read.open) read.close();
   };

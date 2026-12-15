@@ -248,7 +248,7 @@ function imageSteps(sqlite: { prepare: (q: string) => { pluck: () => { all: () =
     .all();
 }
 
-async function authorizeImage(mode: 'sent' | 'unsent' | 'keep' | 'revoke') {
+async function authorizeImage(mode: 'sent' | 'unsent' | 'snapshot' | 'keep' | 'revoke') {
   const controller = new AbortController();
   const f = await preparationFixture();
   const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(f.db) };
@@ -270,9 +270,30 @@ async function authorizeImage(mode: 'sent' | 'unsent' | 'keep' | 'revoke') {
       : undefined;
   let published: { revision: number; objects: Array<{ id: string; want: string }> } | undefined;
   let exposure: unknown;
+  let snapshots = 0;
   const spy = vi.spyOn(client, 'coreJournal').mockImplementation(async (...args) => {
     const ack = await post(...args);
     const input = args[1] as { kind?: string };
+    if (input.kind === 'image-intent' && mode === 'snapshot') {
+      const reader = client.reader;
+      const read = reader.readSnapshot.bind(reader);
+      const hook = vi
+        .spyOn(reader, 'readSnapshot')
+        .mockImplementationOnce(async (request, signal) => {
+          const snapshot = await read(request, signal);
+          expect(request.queryName).toBe('nanohost.desired-object');
+          expect(snapshot).toMatchObject({
+            state: 'value',
+            value: { objectId, want: 'run', contactLevel: 0 },
+          });
+          snapshots++;
+          controller.abort();
+          return snapshot;
+        });
+      onTestFinished(() => {
+        hook.mockRestore();
+      });
+    }
     if (input.kind === 'image-intent' && (mode === 'sent' || mode === 'unsent')) {
       if (mode === 'sent') {
         published = await exchange.exchange(
@@ -335,6 +356,7 @@ async function authorizeImage(mode: 'sent' | 'unsent' | 'keep' | 'revoke') {
     }
   }
   const res = await admission;
+  if (mode === 'snapshot') expect(snapshots).toBe(1);
   const snapshot = await exchange.exchange(
     f.physical,
     Buffer.from(
@@ -375,6 +397,7 @@ it('S2 a Run listed in a served Sync is never settled cancelled after authorizat
   const { res, snapshot, published, objectId, f } = await authorizeImage('sent');
   expect(published?.objects).toMatchObject([{ id: objectId, want: 'run' }]);
   expect(res).toBeInstanceOf(Error);
+  expect(res).toMatchObject({ status: 409, code: 'recovery_required' });
   expect(imageSteps(f.db.sqlite)).toEqual(['intent']);
   expect(
     f.db.sqlite
@@ -384,20 +407,24 @@ it('S2 a Run listed in a served Sync is never settled cancelled after authorizat
   expect(snapshot.objects.filter((entry) => entry.want === 'run')).toEqual([]);
 });
 
-it('S2 abort after intent commit but before emission cancels the bound step without serving Run', async () => {
-  const { res, snapshot, objectId, f, exposure } = await authorizeImage('unsent');
-  expect(exposure).toBe(0);
-  expect(res).toBeInstanceOf(Error);
-  expect.soft(imageSteps(f.db.sqlite)).toEqual(['cancelled']);
-  expect
-    .soft(
-      f.db.sqlite
-        .prepare('SELECT want,settled_at FROM host_desired_objects WHERE object_id=?')
-        .get(objectId)
-    )
-    .toEqual({ want: 'forget', settled_at: expect.any(String) });
-  expect(snapshot.objects.filter((entry) => entry.want === 'run')).toEqual([]);
-});
+it.each(['unsent', 'snapshot'] as const)(
+  'S2 abort after intent commit but before emission cancels the bound step without serving Run (%s)',
+  async (mode) => {
+    const { res, snapshot, objectId, f, exposure } = await authorizeImage(mode);
+    if (mode === 'unsent') expect(exposure).toBe(0);
+    expect(res).toBeInstanceOf(Error);
+    expect(res).toMatchObject({ status: 409, code: 'recovery_required' });
+    expect.soft(imageSteps(f.db.sqlite)).toEqual(['cancelled']);
+    expect
+      .soft(
+        f.db.sqlite
+          .prepare('SELECT want,settled_at FROM host_desired_objects WHERE object_id=?')
+          .get(objectId)
+      )
+      .toEqual({ want: 'forget', settled_at: expect.any(String) });
+    expect(snapshot.objects.filter((entry) => entry.want === 'run')).toEqual([]);
+  }
+);
 
 it('S1 retained authorization keeps the listed image intent running', async () => {
   const { snapshot, objectId, f } = await authorizeImage('keep');

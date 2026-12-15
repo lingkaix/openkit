@@ -42,6 +42,7 @@ import {
   hasPendingUserMigrations,
   type StorageMigrationScope,
 } from './migrate.js';
+import { openInitializedUserReadDb } from './server-owner-bindings.js';
 
 // G1 admits the frozen journal by exact retained timestamps.
 const scopes = ['core', 'user', 'workspace', 'app'] as const;
@@ -395,7 +396,7 @@ it('G1 current User readonly admission refuses an unsupported journal without re
   const before = retained(f);
   let failure: unknown;
   try {
-    (await getControlStoreWorkerClient().openInitializedUserReadDb(f.root, userId)).sqlite.close();
+    (await openInitializedUserReadDb(getControlStoreWorkerClient(), f.root, userId)).sqlite.close();
   } catch (error) {
     failure = error;
   }

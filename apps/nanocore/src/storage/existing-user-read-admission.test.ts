@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 /** Bootstrap Failure Scope and Storage65: existing-only reads retain quarantine and original native readiness. */
+
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,6 +11,10 @@ import type Database from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
 import { refuseScope } from '../bootstrap/readiness.js';
 import { OperationError } from '../operation-error-core.js';
+import {
+  observedWorkerCommand,
+  observedWorkerReply,
+} from '../test-support/control-worker-observation.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import {
   getControlStoreWorkerClient,
@@ -18,6 +23,7 @@ import {
 import { openCoreDb } from './db.js';
 import { coreDbPath, userDbPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
+import { openInitializedUserReadDb } from './server-owner-bindings.js';
 
 const observed = vi.hoisted(() => ({
   order: 0,
@@ -49,17 +55,18 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
-        observed.posts.push({
-          worker: this,
-          message: args[0] as Record<string, unknown>,
-          order: ++observed.order,
-        });
+        const message = observedWorkerCommand(args[0]);
+        if (message)
+          observed.posts.push({
+            worker: this,
+            message,
+            order: ++observed.order,
+          });
         super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const value = args[0];
-        if (event === 'message' && typeof value === 'object' && value !== null) {
-          const message = value as Record<string, unknown>;
+        const message = observedWorkerReply(args[0]);
+        if (event === 'message' && message) {
           const request = observed.posts.find(
             (row) => row.worker === this && row.message.id === message.id
           );
@@ -184,7 +191,7 @@ function report(name: string, value: Record<string, unknown>) {
 it('refuses quarantined existing and missing Users before native admission, Main reading or layout changes', async () => {
   const f = await fixture(),
     key = `user:${f.path}`;
-  const original = await f.client.openInitializedUserReadDb(f.root, f.userId);
+  const original = await openInitializedUserReadDb(f.client, f.root, f.userId);
   original.sqlite.close();
   await f.client.close(key);
   expect(acks('close', key)).toHaveLength(1);
@@ -202,10 +209,10 @@ it('refuses quarantined existing and missing Users before native admission, Main
   observed.selected.add(f.path);
   observed.selected.add(missingPath);
   const existing = await outcome(
-    f.client.openInitializedUserReadDb(f.root, f.userId, { existingOnly: true })
+    openInitializedUserReadDb(f.client, f.root, f.userId, { existingOnly: true })
   );
   const missing = await outcome(
-    f.client.openInitializedUserReadDb(f.root, missingId, { existingOnly: true })
+    openInitializedUserReadDb(f.client, f.root, missingId, { existingOnly: true })
   );
   report('quarantined', {
     existingStatus: existing.status,
@@ -232,7 +239,7 @@ it('returns undefined synchronously for a genuinely absent admitted User without
     scopeRoot = dirname(dirname(missingPath));
   observed.selected.add(missingPath);
   expect(existsSync(scopeRoot)).toBe(false);
-  const selected = f.client.openInitializedUserReadDb(f.root, missingId, { existingOnly: true });
+  const selected = openInitializedUserReadDb(f.client, f.root, missingId, { existingOnly: true });
   expect(selected).toBeUndefined(); // A Promise resolving undefined still yields and must fail this contract.
   expect(existsSync(scopeRoot)).toBe(false);
   await f.client.checkpoint(f.coreKey);
@@ -257,12 +264,12 @@ it('joins the real pending original User OPEN acknowledgement before returning a
   const captured = new Promise<void>((resolve) => {
     observed.captured = resolve;
   });
-  const original = f.client.openInitializedUserReadDb(f.root, f.userId);
+  const original = openInitializedUserReadDb(f.client, f.root, f.userId);
   pendingReads.push(original);
   await captured; // Only the genuine successful native OPEN reply reaches this boundary; it is not fabricated.
   expect(existsSync(f.path)).toBe(true);
   let resolved = false;
-  const selected = f.client.openInitializedUserReadDb(f.root, f.userId, { existingOnly: true });
+  const selected = openInitializedUserReadDb(f.client, f.root, f.userId, { existingOnly: true });
   expect(selected).toBeDefined();
   const joined = selected!.then((reader) => {
     resolved = true;

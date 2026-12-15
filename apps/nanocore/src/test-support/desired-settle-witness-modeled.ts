@@ -409,6 +409,11 @@ export function createRealBackedModeledNanoHostExchange(
   };
 
   return {
+    notifySessionReady: realExchange.notifySessionReady,
+    async waitForSessionReady(signal) {
+      await ensureStorage();
+      await realExchange.waitForSessionReady(signal);
+    },
     async exchange(conn, body) {
       await ensureStorage();
       return realExchange.exchange(conn, body);

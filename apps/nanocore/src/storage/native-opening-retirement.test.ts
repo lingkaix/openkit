@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 /** Storage65: a retiring physical generation excludes later admissions while earlier readers finish. */
+
 import { createHash, randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -71,6 +72,7 @@ import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
+import { openInitializedUserReadDb } from './server-owner-bindings.js';
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
@@ -483,23 +485,25 @@ it('refuses late User OPEN and reader acquisition while preserving the earlier a
     captured = resolve;
   });
   observation.userAckCaptured = captured;
-  let acceptedReader: Awaited<ReturnType<Client['openInitializedUserReadDb']>> | undefined;
-  const accepted = f.client.openInitializedUserReadDb(f.root, f.userId);
+  let acceptedReader: Awaited<ReturnType<typeof openInitializedUserReadDb>> | undefined;
+  const accepted = openInitializedUserReadDb(f.client, f.root, f.userId);
   await ack;
   const userCommand = command(key, true),
     entered = draining(path),
     closing = result(f.client.close(key));
   await entered;
   let lateOpen: Outcome<void> | undefined,
-    lateRead: Outcome<Awaited<ReturnType<Client['openInitializedUserReadDb']>>> | undefined;
+    lateRead: Outcome<Awaited<ReturnType<typeof openInitializedUserReadDb>>> | undefined;
   const lateOpening = result(f.client.open(userCommand)).then((value) => {
     lateOpen = value;
     return value;
   });
-  const lateReading = result(f.client.openInitializedUserReadDb(f.root, f.userId)).then((value) => {
-    lateRead = value;
-    return value;
-  });
+  const lateReading = result(openInitializedUserReadDb(f.client, f.root, f.userId)).then(
+    (value) => {
+      lateRead = value;
+      return value;
+    }
+  );
   try {
     await f.client.checkpoint(f.database); // Real sibling native ACK supplies progress while the original User ACK remains held.
     expect(lateOpen).toBeDefined();

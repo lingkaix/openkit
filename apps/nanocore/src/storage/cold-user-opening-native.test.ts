@@ -1,4 +1,5 @@
 /** Cold User admission through actual public owners; all Main User handles are physically query_only. */
+
 import { randomUUID } from 'node:crypto';
 import {
   copyFileSync,
@@ -28,6 +29,10 @@ import { scanUserMemoryMaintenance } from '../knowledge/user-memory-schedule.js'
 import * as operationContract from '../operation-contract.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
 import { createApp } from '../test-support/app.js';
+import {
+  observedWorkerCommand,
+  observedWorkerReply,
+} from '../test-support/control-worker-observation.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
@@ -45,6 +50,7 @@ import {
   applyScopedMigrations,
   listAppliedNativeMigrationIds,
 } from './migrate.js';
+import { openInitializedUserReadDb } from './server-owner-bindings.js';
 import { readThreadReadReceipt } from './thread-read-receipts.js';
 
 const fault = vi.hoisted(() => ({
@@ -155,7 +161,8 @@ vi.mock('node:worker_threads', async (load) => {
           const { dirname, basename, join } = require('node:path');
           const gate = new Int32Array(workerData.gate), selectedPaths = new Set(), seen = new WeakSet();
           // Observe the unchanged real open before the original receiver. User filenames are canonicalized by that owner.
-          parentPort.on('message', request => {
+          parentPort.on('message', frame => {
+            const request = frame?.kind === 'core-write-command' ? frame.command : undefined;
             if (request?.operation === 'open' && request.initialize === 'user' && typeof request.path === 'string') {
               selectedPaths.add(join(realpathSync(dirname(request.path)), basename(request.path)));
             }
@@ -193,39 +200,38 @@ vi.mock('node:worker_threads', async (load) => {
           this.queued.push(args);
           return;
         }
-        const request = args[0] as { id?: number; operation?: string; path?: string };
+        const request = observedWorkerCommand(args[0]);
         if (
-          request.operation === 'open' &&
+          request?.operation === 'open' &&
           request.path === fault.userPath &&
-          request.id !== undefined
+          typeof request.id === 'number'
         )
           fault.userOpenIds.add(request.id);
         fault.observeNative?.('posted', this, request);
         super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const value = args[0] as
-          | { coldUserFixture?: string; id?: number; operation?: string; status?: string }
-          | undefined;
+        const value = observedWorkerReply(args[0]);
+        const signal = args[0] as { coldUserFixture?: string } | undefined;
         if (
           event === 'message' &&
           fault.holdOpenAck &&
           value?.operation === 'open' &&
           value.status === 'ok' &&
-          value.id !== undefined &&
+          typeof value.id === 'number' &&
           fault.userOpenIds.has(value.id)
         ) {
           fault.heldOpen = this;
           fault.ackReached?.();
           return true;
         }
-        if (event === 'message' && value?.coldUserFixture) {
-          if (value.coldUserFixture === 'opened') {
+        if (event === 'message' && signal?.coldUserFixture) {
+          if (signal.coldUserFixture === 'opened') {
             fault.nativeOpened++;
             fault.userHost = this;
           }
-          if (value.coldUserFixture === 'before-DDL') fault.reached?.();
-          if (value.coldUserFixture === 'booted') {
+          if (signal.coldUserFixture === 'before-DDL') fault.reached?.();
+          if (signal.coldUserFixture === 'booted') {
             this.booted = true;
             for (const args of this.queued.splice(0)) this.postMessage(...args);
           }
@@ -848,9 +854,9 @@ it('acknowledges the existing native User owner before returning a cold current 
   type Command = {
     id: number;
     operation: string;
-    path?: string;
-    create?: boolean;
-    initialize?: string;
+    path: string | undefined;
+    create: boolean | undefined;
+    initialize: string | undefined;
     phase: string;
     posted: number;
   };
@@ -905,7 +911,7 @@ it('acknowledges the existing native User owner before returning a cold current 
     if (message.status === 'ok') acks.push({ ...command, acknowledged: ++sequence });
     else errors.push(command);
   };
-  let reader: Awaited<ReturnType<typeof client.openInitializedUserReadDb>> | undefined;
+  let reader: Awaited<ReturnType<typeof openInitializedUserReadDb>> | undefined;
   try {
     await client.close(database);
     expect(acks.some((row) => row.phase === 'initial-close' && row.operation === 'close')).toBe(
@@ -941,7 +947,7 @@ it('acknowledges the existing native User owner before returning a cold current 
       };
     };
     phase = 'reopen';
-    reader = await client.openInitializedUserReadDb(f.dataRoot, f.userId);
+    reader = await openInitializedUserReadDb(client, f.dataRoot, f.userId);
     const returnedAt = ++sequence;
     expect(reader.sqlite.readonly).toBe(true);
     expect(reader.sqlite.pragma('query_only', { simple: true })).toBe(1);
