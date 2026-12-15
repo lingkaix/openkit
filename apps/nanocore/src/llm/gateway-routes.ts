@@ -2017,7 +2017,8 @@ export function registerWorkerInferenceRoutes({
       const authenticate = () =>
         workerControlGateway.authenticatePackageToken(authorization, { tokenFamily: 'inference' });
       c.req.raw.signal.throwIfAborted();
-      const environmentPackage = authenticate();
+      const environmentPackage = await authenticate();
+      c.req.raw.signal.throwIfAborted();
 
       assertExposureAvailable();
       rejectWorkerInferenceAuthorityHeaders(c.req.raw.headers);
@@ -2066,8 +2067,10 @@ export function registerWorkerInferenceRoutes({
         : null;
       const assertAuthority = async (signal = c.req.raw.signal) => {
         signal.throwIfAborted();
-        authenticate();
+        const current = await authenticate();
+        signal.throwIfAborted();
         if (
+          current.snapshotId !== environmentPackage.snapshotId ||
           !coreDb ||
           !currentWorkerLineageWorkspaceAuthority(
             coreDb,

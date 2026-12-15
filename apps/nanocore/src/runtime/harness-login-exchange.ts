@@ -53,7 +53,7 @@ export function createHarnessLoginExchange(input: {
           request.signal,
           currentCheck
         );
-        authenticated.recheck();
+        await authenticated.recheck();
         return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
       }
       // The private body selects neither a declaration nor a Vault family.
@@ -89,9 +89,9 @@ export function createHarnessLoginExchange(input: {
         const accountId = reference.login?.accountId;
         if (!accountId || command.materialGeneration !== reference.currentVersion)
           throw unavailable();
-        const recheckObservation = () => {
+        const recheckObservation = async () => {
           request.signal.throwIfAborted();
-          authenticated.recheck();
+          await authenticated.recheck();
           const completed = input.runtime.readCompletedHarnessLoginSupply(context);
           if (
             completed.receiptId !== command.receiptId ||
@@ -100,9 +100,9 @@ export function createHarnessLoginExchange(input: {
           )
             throw unavailable();
         };
-        recheckObservation();
+        await recheckObservation();
         const observedAt = new Date().toISOString();
-        recheckObservation();
+        await recheckObservation();
         await getControlStoreWorkerClient().vault(dependencies.coreDb, 'reference-login-observe', {
           context,
           referenceId,
@@ -119,7 +119,7 @@ export function createHarnessLoginExchange(input: {
             materialGeneration: command.materialGeneration,
           },
         });
-        recheckObservation();
+        await recheckObservation();
         return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
       }
 

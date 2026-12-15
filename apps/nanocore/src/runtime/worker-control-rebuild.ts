@@ -9,13 +9,13 @@ import type {
 import type Database from 'better-sqlite3';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { StorageResult } from '../storage/core-write-ports.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
-import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
+import type { NanoHostSnapshotRead } from '../storage/core-write-reads.js';
+import type { CoreDb } from '../storage/db.js';
 import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
-import { AgentEnvironmentSnapshotReadError } from '../storage/workspace-file-records.js';
-import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
+
 import type { NanoHostExecutionAttemptRecord } from './nanohost-attempt-records.js';
 import {
   listWorkerBackendSessions,
@@ -53,31 +53,56 @@ interface WorkerControlRestoreHold {
  * The acknowledged NanoHost reader must cover the entire plan before any session is published.
  * A closed predecessor's own Workspace fault holds only its replay. Any other fault holds all.
  */
-export function rebuildWorkerControlGatewaySessions(
+export async function rebuildWorkerControlGatewaySessions(
   coreDb: CoreDb,
   gateway: WorkerControlGateway,
-  readNanoHost?: <Value>(
-    query: (sqlite: Database.Database) => Value
-  ) => StorageResult<'nanohost', Value>
-): StorageResult<'nanohost', void> {
+  read: NanoHostSnapshotRead
+): Promise<StorageResult<'nanohost', void>> {
   const held: WorkerControlRestoreHold[] = [];
-  const plan = (sqlite: Database.Database) => {
-    held.length = 0;
-    return planWorkerControlRestore(coreDb, { sqlite }, held);
-  };
   try {
-    const observed = readNanoHost
-      ? readNanoHost(plan)
-      : readNanoHostObservation(coreDb.dataRoot, plan);
+    const observed = await read('nanohost.core-control-restore', []);
     if (observed.state !== 'ready') return observed;
-    gateway.restoreSessions(observed.value);
+    const inputs: WorkerControlSessionRestoreInput[] = [];
+    for (const { lease, admission, session } of observed.value) {
+      const closed = lease.phase === 'closed';
+      if (!isScopeAdmitted(coreDb.dataRoot, 'workspace', lease.workspaceId)) {
+        if (!closed) throw new Error('Worker restore Workspace unavailable.');
+        held.push({ ...ownerOf(lease), causeCode: 'workspace-not-admitted' });
+        continue;
+      }
+      const pkg = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+        coreDb.dataRoot,
+        lease.workspaceId,
+        'workspace.control-package',
+        { workspaceId: lease.workspaceId, snapshotId: lease.inputRef }
+      );
+      if (pkg.state !== 'value') throw new Error('Worker restore package unavailable.');
+      if (pkg.value === null) {
+        if (!closed) throw new Error('Worker restore package unreadable.');
+        held.push({ ...ownerOf(lease), causeCode: 'package-unreadable' });
+        continue;
+      }
+      assertRestoredPackageLineage(pkg.value, lease, admission);
+      inputs.push({ ...session, environmentPackage: pkg.value });
+    }
+    if (observed.value.length) {
+      const current = await read('nanohost.core-control-restore', []);
+      if (
+        current.state !== 'ready' ||
+        !isDeepStrictEqual(observed.value, current.value) ||
+        inputs.some(
+          (input) => !isScopeAdmitted(coreDb.dataRoot, 'workspace', input.lineage.workspaceId)
+        )
+      )
+        throw new Error('Worker restore plan changed.');
+    }
+    gateway.restoreSessions(inputs);
   } catch {
     return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
   }
   for (const hold of held) reportWorkerControlRestoreHold(hold);
   return { state: 'ready', value: undefined };
 }
-
 /** Makes one per-owner replay hold inspectable with finite fields: no paths or exception text. */
 function reportWorkerControlRestoreHold(hold: WorkerControlRestoreHold): void {
   try {
@@ -95,14 +120,17 @@ function reportWorkerControlRestoreHold(hold: WorkerControlRestoreHold): void {
   }
 }
 
-function planWorkerControlRestore(
+export function planWorkerControlRestore(
   coreDb: CoreDb,
-  owner: { readonly sqlite: Database.Database },
-  held: WorkerControlRestoreHold[]
-): WorkerControlSessionRestoreInput[] {
+  owner: { readonly sqlite: Database.Database }
+) {
   const now = new Date().toISOString();
   const leases = listAdmittedWorkerControlLeases(coreDb, owner);
-  const planned: WorkerControlSessionRestoreInput[] = [];
+  const planned: Array<{
+    lease: NanoHostExecutionAttemptRecord;
+    admission: ReturnType<typeof requireSchedulerExecutionAttemptAdmissionContext>;
+    session: Omit<WorkerControlSessionRestoreInput, 'environmentPackage'>;
+  }> = [];
   for (const lease of leases) {
     if (
       !lease.bindingRef ||
@@ -141,44 +169,18 @@ function planWorkerControlRestore(
     // owner-local skip so an unreadable or schema-invalid record holds the whole restore plan.
     const records = readAcceptedRecords(owner, lineage);
     assertWorkerControlRestoreRecords(records);
-    // Closed exact-replay branch only (a closed lease qualifies only through its accepted final). A
-    // closing first-final candidate keeps the shared hold. The replay's own Workspace is checked
-    // before executable admission: a quarantined or retired owner holds only this replay; its exit
-    // is that owner's repair and re-admission at the next hydration, or its proved retirement.
-    const closed = lease.phase === 'closed';
-    if (closed && !isScopeAdmitted(coreDb.dataRoot, 'workspace', lease.workspaceId)) {
-      held.push({ ...ownerOf(lease), causeCode: 'workspace-not-admitted' });
-      continue;
-    }
-    const workspaceDb = openAdmittedWorkspaceReadDb(coreDb.dataRoot, lease.workspaceId);
-    let environmentPackage: AgentEnvironmentPackage;
-
-    try {
-      environmentPackage = requireAgentEnvironmentPackageSnapshot(
-        workspaceDb,
-        lease.workspaceId,
-        lease.inputRef
-      ).snapshot;
-    } catch (error) {
-      // Only the retained package decoder's own refusal is owner-local. A missing, duplicate or
-      // contradicting package, and every Core or NanoHost fault, still holds the whole plan.
-      if (!closed || !(error instanceof AgentEnvironmentSnapshotReadError)) throw error;
-      held.push({ ...ownerOf(lease), causeCode: 'package-unreadable' });
-      continue;
-    } finally {
-      workspaceDb.sqlite.close();
-    }
-    assertRestoredPackageLineage(environmentPackage, lease, admission);
-
     planned.push({
-      ...records,
-      environmentPackage,
-      lineage,
-      registeredAt: lease.createdAt,
-      sandboxBindingRef: lease.bindingRef,
-      workerControlTokenHash: lease.workerControlTokenHash,
-      workerInferenceTokenHash: lease.workerInferenceTokenHash,
-      workerCapabilityTokenHash: lease.workerCapabilityTokenHash,
+      lease,
+      admission,
+      session: {
+        ...records,
+        lineage,
+        registeredAt: lease.createdAt,
+        sandboxBindingRef: lease.bindingRef,
+        workerControlTokenHash: lease.workerControlTokenHash,
+        workerInferenceTokenHash: lease.workerInferenceTokenHash,
+        workerCapabilityTokenHash: lease.workerCapabilityTokenHash,
+      },
     });
   }
   return planned;
