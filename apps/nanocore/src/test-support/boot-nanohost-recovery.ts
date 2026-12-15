@@ -10,6 +10,8 @@ import {
  */
 export async function bootTestNanoHost(coreDb: CoreDb): Promise<void> {
   const owner = currentAdmittedTestNanoHostOwner(coreDb);
-  if (!owner || owner.read(() => true).state === 'ready') return;
+  if (!owner) return;
+  const probe = await owner.readSnapshot('nanohost.pending-epoch-retirement', {});
+  if (probe.state === 'ready') return;
   await reopenAdmittedTestNanoHost(coreDb);
 }
