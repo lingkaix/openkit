@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { expect, it, onTestFinished, vi } from 'vitest';
@@ -749,33 +749,119 @@ it('DB19 B-P4 retry of one withdrawal after rollback must not get a new process-
   }
 });
 
-it('DB20 B-P1 B-P5 S1 a Run added during Native handoff may not be emitted at contact level zero', async () => {
+const lateSibling = '2'.repeat(64);
+const buildReport = () => success({ digest: imageDigest });
+
+async function syncDuringLateAdmission(firstRound = false) {
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const f = await open(async () => {
     entered.resolve();
     await release.promise;
   });
-  const sibling = '2'.repeat(64);
-  const a = await acquire(f, sibling);
+  const a = await acquire(f, lateSibling);
   const admitted = await build(f);
-  const response = observe(f.sync(1, admitted.revision, success({ digest: imageDigest })));
+  const initial = firstRound ? await f.sync(1, 0) : undefined;
+  if (initial) {
+    expect(initial.revision).toBe(admitted.revision);
+    expect(initial.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'run' }));
+  }
+  const response = observe(f.sync(initial ? 2 : 1, admitted.revision, buildReport()));
   try {
     await within(entered.promise);
     await a.send();
-    expect(f.object(sibling)?.contactLevel).toBe(0);
+    expect(f.object(lateSibling)?.contactLevel).toBe(0);
   } finally {
     release.resolve();
   }
   const result = await within(response);
   if (!result.ok) throw result.error;
   expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
-  if (result.value.objects.some((o) => o.id === sibling && o.want === 'run')) {
-    expect.soft(f.object(sibling)?.contactLevel).toBeGreaterThanOrEqual(1);
-    await f.exchange.withdrawImageObject(sibling, targetId);
+  return { f, a, initial, reply: result.value };
+}
+
+it('DB20 B-P1 B-P5 S1 a Run added during Native handoff may not be emitted at contact level zero', async () => {
+  const { f, a, reply } = await syncDuringLateAdmission();
+  expect.soft(reply.objects.some((o) => o.id === lateSibling)).toBe(false);
+  if (reply.objects.some((o) => o.id === lateSibling && o.want === 'run')) {
+    expect.soft(f.object(lateSibling)?.contactLevel).toBeGreaterThanOrEqual(1);
+    await f.exchange.withdrawImageObject(lateSibling, targetId);
     expect.soft(a.steps()).toMatchObject([{ state: 'intent' }]);
-    expect(f.object(sibling)?.want).toBe('absent');
+    expect(f.object(lateSibling)?.want).toBe('absent');
   }
+  expect(f.object(lateSibling)).toMatchObject({ want: 'run', contactLevel: 0 });
+});
+
+async function receiveSettlement(f: Fx, seq: number, revision: number) {
+  const next = await f.sync(seq, revision, buildReport());
+  expect(next.revision).toBeGreaterThan(revision);
+  expect(next.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));
+  expect(next.objects).toContainEqual(expect.objectContaining({ id: lateSibling, want: 'run' }));
+  expect(f.object(lateSibling)?.contactLevel).toBeGreaterThanOrEqual(1);
+  return next;
+}
+
+it('DB20b the next Sync can acknowledge the exact desired set served after a late admission', async () => {
+  const { f, reply } = await syncDuringLateAdmission();
+  expect(reply.objects.some((o) => o.id === lateSibling)).toBe(false);
+  await receiveSettlement(f, 2, reply.revision);
+});
+
+it('DB20c equal revisions have identical canonical bytes before the third Sync delivers settlement', async () => {
+  const { f, initial, reply } = await syncDuringLateAdmission(true);
+  // HostKernel::handle_desired rejects different canonical bytes at the same revision.
+  expect(reply.revision).toBe(initial!.revision);
+  expect(canonicalJsonText(reply)).toBe(canonicalJsonText(initial!));
+  expect(f.object(lateSibling)?.contactLevel).toBe(0);
+  await receiveSettlement(f, 3, reply.revision);
+});
+
+it('DB20d replaying the exact cursor after settlement returns the same reply bytes', async () => {
+  const f = await open();
+  const { revision } = await build(f);
+  const send = () => f.sync(1, revision, buildReport());
+  const first = await send();
+  const settled = f.object(objectId);
+  expect(settled).toMatchObject({ want: 'forget' });
+  expect(settled!.desiredRevision).toBeGreaterThan(revision);
+  const replay = await send();
+  expect(canonicalJsonText(replay)).toBe(canonicalJsonText(first));
+  expect(JSON.stringify(replay)).toBe(JSON.stringify(first));
+  expect(first.revision).toBe(revision);
+  expect(first.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'run' }));
+  expect(f.object(objectId)).toEqual(settled);
+});
+
+it('DB20e the next Host Sync sees Build Forget at a higher revision without another admission', async () => {
+  const f = await open();
+  const { revision } = await build(f);
+  const initial = await f.sync(1, 0);
+  expect(initial.revision).toBe(revision);
+  expect(initial.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'run' }));
+
+  const reply = await f.sync(2, initial.revision, buildReport());
+  expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  const settled = f.object(objectId);
+  expect(settled).toMatchObject({ want: 'forget' });
+  expect(settled!.desiredRevision).toBeGreaterThan(initial.revision);
+  expect.soft(canonicalJsonText(reply)).toBe(canonicalJsonText(initial));
+
+  // The Host initiates its next exchange independently of Core's local waiters.
+  const next = await f.sync(3, reply.revision, buildReport());
+  expect(next.revision).toBeGreaterThan(reply.revision);
+  expect(next.revision).toBe(settled!.desiredRevision);
+  expect(next.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));
+});
+
+it('DB20f reporting the third revision without its sibling still gives a whole-Sync 409', async () => {
+  const { f, reply } = await syncDuringLateAdmission(true);
+  const third = await receiveSettlement(f, 3, reply.revision);
+  const before = f.object(lateSibling);
+  await expect(f.sync(4, third.revision)).rejects.toMatchObject({
+    status: 409,
+    code: 'nanohost_object_protocol_fault',
+  });
+  expect(f.object(lateSibling)).toEqual(before);
 });
 
 it('DB21 B-P3 a missing original connection cannot become a synthetic live Run binding', async () => {

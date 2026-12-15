@@ -323,7 +323,10 @@ it('DA11 a fresh writer lifetime cannot reuse an unrelated SQL receipt from the 
   const { h, f } = await setup();
   const outcomes: boolean[] = [];
   const keys: string[] = [];
-  for (const name of ['first_table', 'second_table']) {
+  for (const sql of [
+    'CREATE TABLE first_table (n INTEGER)',
+    'CREATE TABLE second_table (n INTEGER)',
+  ]) {
     await shutdownControlStoreWorkerClient();
     const client = getControlStoreWorkerClient();
     await client.runtimePolicyPublication(h.core, { kind: 'inspect' });
@@ -337,7 +340,7 @@ it('DA11 a fresh writer lifetime cannot reuse an unrelated SQL receipt from the 
         client.write(f.database, [
           {
             mode: 'run',
-            sql: 'CREATE TABLE ' + name + ' (n INTEGER)',
+            sql,
             parameters: [],
           },
         ])
