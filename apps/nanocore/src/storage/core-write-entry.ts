@@ -4450,22 +4450,29 @@ export function createCoreWriteEntry<
     },
     copyPublicInput,
     copyTurnPublicationInput,
-    estimateProgressCopyBytes: (database, progressPublication, target) =>
-      Math.max(
-        controlWorkerInputBytes({
-          operation: 'item',
-          database,
-          input: progressPublication,
-          version: CONTROL_WORKER_VERSION,
-          id: Number.MAX_SAFE_INTEGER,
-        }),
-        controlWorkerInputBytes({
-          ...target,
-          operation: 'open',
-          version: CONTROL_WORKER_VERSION,
-          id: Number.MAX_SAFE_INTEGER,
-        })
-      ) + 64,
+    estimateProgressCopyBytes: (database, progressPublication, target) => {
+      const itemBytes = controlWorkerInputBytes({
+        operation: 'item',
+        database,
+        input: progressPublication,
+        version: CONTROL_WORKER_VERSION,
+        id: Number.MAX_SAFE_INTEGER,
+      });
+      // SUP-W1-STAGED-BOUND-1215: When an oversized progress Item (> 64 KiB) is externalized as stagedItem,
+      // the staged descriptor adds bounded locator/staging metadata alongside the real payload bytes.
+      const stagedEnvelopeOverhead = itemBytes > 64 * 1024 ? 2048 : 0;
+      return (
+        Math.max(
+          itemBytes + stagedEnvelopeOverhead,
+          controlWorkerInputBytes({
+            ...target,
+            operation: 'open',
+            version: CONTROL_WORKER_VERSION,
+            id: Number.MAX_SAFE_INTEGER,
+          })
+        ) + 64
+      );
+    },
     isValidOpenCommand: (command) =>
       isControlWorkerRequest({
         ...command,

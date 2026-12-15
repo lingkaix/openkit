@@ -1788,7 +1788,29 @@ export function controlWorkerInputBytes(
       return value;
     }
   );
-  return Buffer.byteLength(json) + binaryBytes;
+  // SUP-W1-STAGED-BOUND-1215: Externalized staged Item/Event bodies count their full real
+  // payload byteLength against the single 64 MiB pending bound (inline bodies are already in JSON).
+  let stagedBytes = 0;
+  if (
+    command.operation === 'item' &&
+    'stagedItem' in command.input &&
+    !(
+      'representation' in command.input.stagedItem.content.reference &&
+      command.input.stagedItem.content.reference.representation === 'inline'
+    )
+  ) {
+    stagedBytes += command.input.stagedItem.content.byteLength;
+  } else if (
+    command.operation === 'event' &&
+    'stagedEvent' in command.input &&
+    !(
+      'representation' in command.input.stagedEvent.content.reference &&
+      command.input.stagedEvent.content.reference.representation === 'inline'
+    )
+  ) {
+    stagedBytes += command.input.stagedEvent.content.byteLength;
+  }
+  return Buffer.byteLength(json) + binaryBytes + stagedBytes;
 }
 
 /** Closed failure categories; SQL text, bindings and native error messages are not returned. */
