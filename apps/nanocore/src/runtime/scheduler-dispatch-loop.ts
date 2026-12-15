@@ -64,7 +64,6 @@ import {
   ExecutionAttemptRefusal,
   markSchedulerExecutionAttemptClosing,
   readWorkerAttemptStatus,
-  requireSchedulerExecutionAttempt,
   requireSchedulerExecutionAttemptAsync,
   type SchedulerExecutionAttemptRecord,
 } from './execution-attempts.js';
@@ -191,17 +190,29 @@ export async function runSchedulerDispatchLoop(
   const joined = input.callerQueueEntryId ? claims.get(input.callerQueueEntryId) : undefined;
   if (joined) return joined;
   // Preparation is single-flight. Keep its invocation promise through closeout so product observers cannot mistake a terminal row for finished output and backend handoff.
-  if (
+  const preparing = () =>
     [...claims.keys()].some((queueEntryId) =>
       input.coreDb.sqlite
         .prepare(
           "SELECT 1 FROM scheduler_execution_attempts WHERE queue_entry_id = ? AND phase = 'open' AND deadline IS NULL"
         )
         .get(queueEntryId)
-    )
-  )
-    return { startedTurns: [], terminalResult: { status: 'queued', reason: 'thread-busy' } };
-  const startedTurns: SchedulerDispatchLoopStartedTurn[] = [];
+    );
+  // Keep the submission result with its own FIFO position. Waiting for its Worker snapshot
+  // must not serialize unrelated placements behind an already submitted operation.
+  const submissions: Promise<SchedulerDispatchLoopResult>[] = [];
+  async function finish(terminalResult: SchedulerDispatchLoopResult['terminalResult']) {
+    const startedTurns: SchedulerDispatchLoopStartedTurn[] = [];
+    for (const submission of await Promise.all(submissions)) {
+      startedTurns.push(...submission.startedTurns);
+      if (
+        submission.terminalResult.status !== 'queued' ||
+        submission.terminalResult.reason !== 'max-dispatches'
+      )
+        terminalResult = submission.terminalResult;
+    }
+    return { startedTurns, terminalResult };
+  }
   const unpublishedQueueEntryIds = new Set<string>();
   // Admissions whose placement an unresolved writer holds stay queued in FIFO order for this pass.
   const heldQueueEntryIds = new Set<string>();
@@ -213,26 +224,23 @@ export async function runSchedulerDispatchLoop(
   const deferredQueueEntryIds: string[] = [];
   let sourceRecoveryRequired = false;
   for (let count = 0; count < (input.maxDispatches ?? 1); count++) {
-    if (input.agentWorkPaused?.())
-      return { startedTurns, terminalResult: { status: 'queued', reason: 'agent-work-paused' } };
+    if (preparing()) return finish({ status: 'queued', reason: 'thread-busy' });
+    if (input.agentWorkPaused?.()) return finish({ status: 'queued', reason: 'agent-work-paused' });
     const entry = findNextDispatchableSchedulerAdmissionEntry(
       input.coreDb,
       new Set([...unpublishedQueueEntryIds, ...heldQueueEntryIds])
     );
     if (!entry)
-      return {
-        startedTurns,
-        terminalResult: {
-          status: 'queued',
-          reason: sourceRecoveryRequired
-            ? 'recovery-required'
-            : unpublishedQueueEntryIds.size
-              ? 'entry-publication-pending'
-              : listQueuedSchedulerAdmissionEntries(input.coreDb).length
-                ? 'thread-busy'
-                : 'no-queued-entry',
-        },
-      };
+      return finish({
+        status: 'queued',
+        reason: sourceRecoveryRequired
+          ? 'recovery-required'
+          : unpublishedQueueEntryIds.size
+            ? 'entry-publication-pending'
+            : listQueuedSchedulerAdmissionEntries(input.coreDb).length
+              ? 'thread-busy'
+              : 'no-queued-entry',
+      });
     if (!isScopeAdmitted(input.coreDb.dataRoot, 'workspace', entry.workspaceId)) {
       // Retain the admission and all exclusion; only this process-local selection is skipped.
       unpublishedQueueEntryIds.add(entry.queueEntryId);
@@ -240,8 +248,7 @@ export async function runSchedulerDispatchLoop(
       count--;
       continue;
     }
-    if (claims.has(entry.queueEntryId))
-      return { startedTurns, terminalResult: { status: 'queued', reason: 'thread-busy' } };
+    if (claims.has(entry.queueEntryId)) return finish({ status: 'queued', reason: 'thread-busy' });
     let release: (() => void) | undefined;
     try {
       release = input.store.enterWorkspaceMutation(entry.workspaceId);
@@ -262,7 +269,7 @@ export async function runSchedulerDispatchLoop(
         });
         if (denied.kind !== 'queue')
           throw new Error('Scheduler publication returned another family.');
-        return { startedTurns, terminalResult: { status: 'denied', entry: denied.entry } };
+        return finish({ status: 'denied', entry: denied.entry });
       }
       if (entry.backendId !== input.executionBackend.id)
         throw new Error('Queued admission does not name the configured execution backend.');
@@ -292,8 +299,9 @@ export async function runSchedulerDispatchLoop(
         });
         if (denied.kind !== 'queue')
           throw new Error('Scheduler publication returned another family.');
-        return { startedTurns, terminalResult: { status: 'denied', entry: denied.entry } };
+        return finish({ status: 'denied', entry: denied.entry });
       }
+      const settling = Promise.withResolvers<void>();
       let acknowledgeSubmission!: (result: SchedulerDispatchLoopResult) => void;
       let submissionResult: SchedulerDispatchLoopResult | undefined;
       const submitted = new Promise<SchedulerDispatchLoopResult>((resolve) => {
@@ -307,6 +315,7 @@ export async function runSchedulerDispatchLoop(
           input,
           entry,
           sourceThreadId,
+          settling.resolve,
           acknowledgeSubmission,
           deferredQueueEntryIds
         )
@@ -319,15 +328,19 @@ export async function runSchedulerDispatchLoop(
       };
       void promise.then(forget, forget);
       release = undefined;
-      const result = await Promise.race([promise, submitted]);
-      if (result === submissionResult)
-        void promise.catch((error: unknown) =>
-          console.error(
-            'scheduler_dispatch_failed_after_admission',
-            error instanceof Error ? error.message : 'unknown'
-          )
-        );
-      startedTurns.push(...result.startedTurns);
+      const completion = Promise.race([promise, submitted]).then((result) => {
+        if (result === submissionResult)
+          void promise.catch((error: unknown) =>
+            console.error(
+              'scheduler_dispatch_failed_after_admission',
+              error instanceof Error ? error.message : 'unknown'
+            )
+          );
+        return result;
+      });
+      const result = await Promise.race([completion, settling.promise]);
+      if (!result || result.startedTurns.length) submissions.push(completion);
+      if (!result) continue;
       if (
         result.terminalResult.status === 'queued' &&
         result.terminalResult.reason === 'thread-busy'
@@ -352,12 +365,12 @@ export async function runSchedulerDispatchLoop(
         result.terminalResult.status !== 'queued' ||
         result.terminalResult.reason !== 'max-dispatches'
       )
-        return { startedTurns, terminalResult: result.terminalResult };
+        return finish(result.terminalResult);
     } finally {
       release?.();
     }
   }
-  return { startedTurns, terminalResult: { status: 'queued', reason: 'max-dispatches' } };
+  return finish({ status: 'queued', reason: 'max-dispatches' });
 }
 
 /** Checks the existing receipt or receipt-free source tuple without inventing a second ready flag. */
@@ -536,6 +549,7 @@ async function dispatchSchedulerAdmission(
   input: RunSchedulerDispatchLoopInput,
   entry: CoreSchedulerQueueEntry,
   sourceThreadId: string | null,
+  beginSettlement: () => void,
   acknowledgeSubmission: (result: SchedulerDispatchLoopResult) => void,
   deferredQueueEntryIds: readonly string[]
 ): Promise<SchedulerDispatchLoopResult> {
@@ -673,13 +687,37 @@ async function dispatchSchedulerAdmission(
     assertAgentWorkNotPaused(input.agentWorkPaused?.());
     if (!currentSchedulerDispatchAuthority(input, current, sourceThreadId)) throw authorityDenial;
     borrowAdmittedWorkspaceReadDb(input.coreDb.dataRoot, entry.workspaceId);
+    let settlementStarted = false;
     const handle = await startTurn({
       assertAgentWorkAvailable: () => assertAgentWorkNotPaused(input.agentWorkPaused?.()),
       onMaterialization: () => {
         materializationPublished = true;
       },
-      onSubmissionSettled: () => {
-        const settled = requireSchedulerExecutionAttempt(input.coreDb, attempt.attemptId);
+      onSubmissionSettled: async () => {
+        // The executor also calls this during closeout. Only the first observation can acknowledge.
+        if (settlementStarted) return;
+        settlementStarted = true;
+        beginSettlement();
+        let settled: SchedulerExecutionAttemptRecord;
+        try {
+          settled = await requireSchedulerExecutionAttemptAsync(input.coreDb, attempt.attemptId);
+        } catch {
+          throw new TurnStartValidationError(
+            'recovery_required',
+            'Scheduler submission cannot be verified.',
+            409
+          );
+        }
+        if (
+          settled.queueEntryId !== entry.queueEntryId ||
+          settled.turnId !== entry.turnId ||
+          !isScopeAdmitted(input.coreDb.dataRoot, 'workspace', entry.workspaceId)
+        )
+          throw new TurnStartValidationError(
+            'recovery_required',
+            'Scheduler submission lost its original scope.',
+            409
+          );
         // Preparation effects can also be accepted; only submit fixes the absolute deadline.
         if (
           settled.phase !== 'open' ||

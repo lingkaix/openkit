@@ -877,7 +877,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         await endWorkerTurnJournalStep(store, workspaceDb, deliveryJournal, 'completed', [
           submission.operationId!,
         ]);
-        context.onSubmissionSettled?.();
+        await context.onSubmissionSettled?.();
         // This deterministic executor accepts the same frozen input at its modeled native start.
         await store.applyPendingRequestCommand(workspaceIdForOwner(turn.owner), {
           action: 'delivery-prove',
@@ -1042,7 +1042,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       throw error;
     } finally {
       workspaceDb?.sqlite.close();
-      context.onSubmissionSettled?.();
+      await context.onSubmissionSettled?.();
       if (
         this.coreDb &&
         context.attemptId &&

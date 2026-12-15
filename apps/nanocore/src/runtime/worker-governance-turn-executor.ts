@@ -4505,7 +4505,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         } finally {
           // Publish the accepted observation before the Scheduler inspects its exact attempt.
           // Definite and unknown failures still release this invocation's preparation claim.
-          context.onSubmissionSettled?.();
+          await context.onSubmissionSettled?.();
         }
       } catch (error) {
         if (!workspaceDb) {
@@ -4624,7 +4624,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
       backendCleanupRequired = false;
       if (workerFinalStatus !== null) {
-        context.onSubmissionSettled?.();
+        await context.onSubmissionSettled?.();
         workspaceDb?.sqlite.close();
         workspaceDb = null;
         const removalCloseout = this.credentialRemovalCloseouts.get(executionAttempt.attemptId);
@@ -4674,7 +4674,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       primaryError instanceof NanoHostStartupRefused ? primaryError.unenqueued : undefined;
     let failedAttempt: ReturnType<typeof requireSchedulerExecutionAttempt> | undefined;
     try {
-      context.onSubmissionSettled?.();
+      await context.onSubmissionSettled?.();
       if (
         primaryError instanceof WorkerGovernanceCapacityUnavailableError &&
         !materializationPublished &&
