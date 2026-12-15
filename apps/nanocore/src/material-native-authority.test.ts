@@ -77,7 +77,7 @@ import { selectQueuedThreadMaterialRevision } from './workspace-materials.js';
 
 const schemaHandoffCut = vi.hoisted(() => ({
   gate: new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)),
-  mutate: undefined as (() => void) | undefined,
+  mutate: undefined as (() => void | Promise<void>) | undefined,
   error: undefined as unknown,
 }));
 
@@ -131,14 +131,17 @@ vi.mock('node:worker_threads', async (load) => {
             event === 'message' &&
             (args[0] as { schemaHandoffFinalCut?: true } | null)?.schemaHandoffFinalCut
           ) {
-            try {
-              schemaHandoffCut.mutate?.();
-            } catch (error) {
-              schemaHandoffCut.error = error;
-            } finally {
-              Atomics.store(schemaHandoffCut.gate, 0, 3);
-              Atomics.notify(schemaHandoffCut.gate, 0);
-            }
+            // Release the Worker only after the injected change and its assertions settle.
+            void (async () => {
+              try {
+                await schemaHandoffCut.mutate?.();
+              } catch (error) {
+                schemaHandoffCut.error = error;
+              } finally {
+                Atomics.store(schemaHandoffCut.gate, 0, 3);
+                Atomics.notify(schemaHandoffCut.gate, 0);
+              }
+            })();
             return true;
           }
           return emit(event, ...args);

@@ -40,6 +40,7 @@ const observed = vi.hoisted(() => ({
     phase: 'opened' | 'closed';
     readonly: boolean;
     queryOnly: number;
+    handle: number;
     name: string;
     order: number;
   }>,
@@ -75,17 +76,21 @@ vi.mock('node:worker_threads', async (load) => {
             const { parentPort, workerData } = require('node:worker_threads');
             const { createRequire } = require('node:module');
             const Original = createRequire(workerData.requireFrom)('better-sqlite3');
-            const seen = new WeakSet();
+            const seen = new WeakMap();
+            let nextHandle = 0;
             const nativeClose = Original.prototype.close;
             Original.prototype.close = function (...args) {
-              const selected = seen.has(this);
+              const handle = seen.get(this);
+              const wasOpen = this.open === true;
               const name = this.name;
               const result = nativeClose.apply(this, args);
-              if (selected)
+              // Only the close that actually ends an open handle counts; a repeated close does not.
+              if (handle !== undefined && wasOpen && this.open !== true)
                 parentPort.postMessage({
                   admissionFixture: 'reader',
                   phase: 'closed',
                   readonly: this.readonly === true,
+                  handle,
                   name,
                 });
               return result;
@@ -93,7 +98,8 @@ vi.mock('node:worker_threads', async (load) => {
             const prepare = Original.prototype.prepare;
             Original.prototype.prepare = function (...args) {
               if (!seen.has(this)) {
-                seen.add(this);
+                const handle = ++nextHandle;
+                seen.set(this, handle);
                 let queryOnly = -1;
                 try { queryOnly = Number(this.pragma('query_only', { simple: true })); } catch (error) {}
                 parentPort.postMessage({
@@ -101,6 +107,7 @@ vi.mock('node:worker_threads', async (load) => {
                   phase: 'opened',
                   readonly: this.readonly === true,
                   queryOnly,
+                  handle,
                   name: this.name,
                 });
               }
@@ -140,6 +147,7 @@ vi.mock('node:worker_threads', async (load) => {
               phase?: string;
               readonly?: boolean;
               queryOnly?: number;
+              handle?: number;
               name?: string;
             }
           | undefined;
@@ -148,6 +156,7 @@ vi.mock('node:worker_threads', async (load) => {
             phase: signal.phase === 'closed' ? 'closed' : 'opened',
             readonly: signal.readonly === true,
             queryOnly: Number(signal.queryOnly ?? -1),
+            handle: Number(signal.handle ?? -1),
             name: String(signal.name ?? ''),
             order: ++observed.order,
           });
@@ -360,8 +369,12 @@ it('joins the real pending original User OPEN acknowledgement before named readi
   expect(readiness).toEqual({ state: 'ready', value: true });
   const opened = observed.readers.filter((row) => row.phase === 'opened' && row.name === f.path);
   expect(opened.length).toBeGreaterThan(0);
-  expect(opened[0]).toMatchObject({ readonly: true, queryOnly: 1 });
-  expect(opened[0]!.order).toBeGreaterThan(acks('open', key)[0]!.order);
+  const acknowledged = acks('open', key)[0]!.order;
+  // Every User reader, not only the first, is readonly, query_only and opened after the original ACK.
+  for (const reader of opened) {
+    expect(reader).toMatchObject({ readonly: true, queryOnly: 1 });
+    expect(reader.order).toBeGreaterThan(acknowledged);
+  }
   const journal = JSON.parse(
     readFileSync(new URL('../../drizzle/user/meta/_journal.json', import.meta.url), 'utf8')
   ) as { entries: Array<{ when: number }> };
@@ -378,7 +391,26 @@ it('joins the real pending original User OPEN acknowledgement before named readi
   });
   await f.client.close(key);
   expect(acks('close', key)).toHaveLength(1);
-  expect(observed.readers.some((row) => row.phase === 'closed' && row.name === f.path)).toBe(true);
+  // Every User reader opened at any time is readonly, query_only and opened after the original ACK,
+  // and each reader identity is closed exactly once, after it opened; none leaks past the owner CLOSE.
+  const readersAfterClose = observed.readers.filter((row) => row.name === f.path);
+  const openedAfterClose = readersAfterClose.filter((row) => row.phase === 'opened');
+  expect(openedAfterClose.length).toBeGreaterThanOrEqual(opened.length);
+  expect(new Set(openedAfterClose.map((row) => row.handle)).size).toBe(openedAfterClose.length);
+  for (const reader of openedAfterClose) {
+    expect(reader.handle).toBeGreaterThan(0);
+    expect(reader).toMatchObject({ readonly: true, queryOnly: 1 });
+    expect(reader.order).toBeGreaterThan(acknowledged);
+    const closes = readersAfterClose.filter(
+      (row) => row.phase === 'closed' && row.handle === reader.handle
+    );
+    expect(closes, `reader handle ${reader.handle}`).toHaveLength(1);
+    expect(closes[0]!.order).toBeGreaterThan(reader.order);
+    expect(closes[0]!.readonly).toBe(true);
+  }
+  expect(readersAfterClose.filter((row) => row.phase === 'closed')).toHaveLength(
+    openedAfterClose.length
+  );
   expect(existsSync(`${f.path}-wal`)).toBe(false);
   expect(existsSync(`${f.path}-shm`)).toBe(false);
 });

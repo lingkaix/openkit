@@ -12,7 +12,7 @@ import {
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readTestEvidence,
   testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -86,7 +86,7 @@ async function allocation(seed: string, maxActiveTurns = 1) {
     write: sandboxFixture(core),
     setup: async (write: (sqlite: Database.Database) => void) =>
       await mutateAdmittedTestNanoHost(core, write),
-    read: <T>(query: (sqlite: Database.Database) => T) => readAdmittedTestNanoHost(core, query),
+    read: <T>(query: (sqlite: Database.Database) => T) => readTestEvidence(core, query),
     async reopen() {
       await shutdownControlStoreWorkerClient();
       admitted = await openAdmittedTestNanoHost(core);
@@ -214,7 +214,7 @@ it('S1 s1-b: a ReadyAck reaches Ready on the Online Epoch after a nonempty reatt
   const f = await allocation('ready-after-nonempty-reattach');
   const runtimeTargetId = 'target';
   const receiptDigest = `sha256:${'a'.repeat(64)}`;
-  f.owner.setup((sqlite) => setTestNanoHostCensusNonempty(sqlite, runtimeTargetId, epoch));
+  await f.owner.setup((sqlite) => setTestNanoHostCensusNonempty(sqlite, runtimeTargetId, epoch));
   expect(
     f.owner.read((sqlite) => getNanoHostRuntimeTarget({ sqlite }, runtimeTargetId))
   ).toMatchObject({
@@ -255,7 +255,7 @@ it('rr-s1-commit-path e: binds Stop completion to the original request and retai
     proofKind: 'stopped_ack' as const,
     timestamp: settleAt,
   };
-  f.owner.setup((sqlite) => {
+  await f.owner.setup((sqlite) => {
     sqlite
       .prepare(`UPDATE sandbox_runtime_records SET lifecycle_state = 'closing',
       drain_state = 'draining', stop_request_id = ?, stop_deadline_at = ?
@@ -295,7 +295,7 @@ it('rr-s1-commit-path f: the registered G4 writer cannot grant another repeat at
   const f = await allocation('stop-repeat-deadline');
   const stopRequestId = 'e'.repeat(64);
   const deadline = '2026-11-21T00:00:04.000Z';
-  f.owner.setup((sqlite) => {
+  await f.owner.setup((sqlite) => {
     sqlite
       .prepare(`UPDATE sandbox_runtime_records SET lifecycle_state = 'closing',
       drain_state = 'draining', first_send_state = 'sent', stop_request_id = ?, stop_deadline_at = ?
@@ -360,7 +360,7 @@ it('A6/S2: same-Epoch Create failure without StoppedAck retains the original San
 it('A8/SC-17: S12, J2 and V2 commit together after verified cleanup readback', async () => {
   const f = await allocation('atomic-stopped');
   const locator = nanoHostSandboxId(f.sandboxRuntimeId);
-  f.owner.setup((sqlite) => {
+  await f.owner.setup((sqlite) => {
     sqlite
       .prepare(`UPDATE sandbox_runtime_records SET lifecycle_state = 'closing', drain_state = 'draining',
       stop_request_id = 'original-stop', stop_deadline_at = '2026-11-21T00:05:00.000Z'
@@ -400,7 +400,7 @@ it('A8/SC-17: S12, J2 and V2 commit together after verified cleanup readback', a
   expect(() => stop(false)).toThrow('verified Workspace cleanup readback');
   expect({ sandbox: f.sandbox(), member: member(), volume: f.volume() }).toEqual(before);
 
-  f.owner.setup((sqlite) =>
+  await f.owner.setup((sqlite) =>
     sqlite.exec(`CREATE TRIGGER abort_volume_release BEFORE UPDATE ON worker_storage_bindings
     WHEN new.state = 'idle' BEGIN SELECT RAISE(ABORT, 'fixture V2 write failed'); END`)
   );
@@ -409,7 +409,7 @@ it('A8/SC-17: S12, J2 and V2 commit together after verified cleanup readback', a
   const memberReceipt = () =>
     f.owner.read((sqlite) => readDurableOriginalCommitByKey(sqlite, 'participant-close:member:J2'));
   expect(memberReceipt()).toBeNull();
-  f.owner.setup((sqlite) => sqlite.exec('DROP TRIGGER abort_volume_release'));
+  await f.owner.setup((sqlite) => sqlite.exec('DROP TRIGGER abort_volume_release'));
 
   stop(true);
   await f.owner.reopen();
@@ -541,7 +541,7 @@ it('A9/D13: unreadable inspect preserves the writer; exact V3 loss cannot be rel
     attachmentGeneration: generation,
     currentSandboxBindingRef: null,
   });
-  expect(() =>
+  await expect(
     f.owner.setup((sqlite) =>
       releaseWorkerStorageAttachment(
         { sqlite },
@@ -552,7 +552,7 @@ it('A9/D13: unreadable inspect preserves the writer; exact V3 loss cannot be rel
         }
       )
     )
-  ).toThrow('not releasable');
+  ).rejects.toThrow('not releasable');
   expect(f.volume().state).toBe('unknown');
 });
 
@@ -560,7 +560,7 @@ it('G4/SC-58: two lost Delete copies leave the original repeat eligible after re
   const f = await allocation('repeat-original');
   const deadline = '2026-11-21T00:05:00.000Z';
   const original = 'delete-original';
-  f.owner.setup((sqlite) =>
+  await f.owner.setup((sqlite) =>
     sqlite
       .prepare(`UPDATE sandbox_runtime_records SET lifecycle_state = 'closing',
     drain_state = 'draining', stop_request_id = ?, stop_deadline_at = ? WHERE sandbox_runtime_id = ?`)
@@ -628,7 +628,7 @@ it('D17/SC-04: a first-carriage mismatch withdraws its slot, but a repeat requir
       reason: 'roster mismatch',
       timestamp: settleAt,
     });
-  f.owner.setup((sqlite) =>
+  await f.owner.setup((sqlite) =>
     sqlite
       .prepare(`INSERT INTO harness_instance_records (
     harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
@@ -643,7 +643,7 @@ it('D17/SC-04: a first-carriage mismatch withdraws its slot, but a repeat requir
   decide(true, 'before-write');
   expect(slot()).toEqual({ state: 'idle', operationId: null, drain: 'accepting', nextSequence: 7 });
   // Seed the subsequent original after it was already sent, so its contradiction cannot withdraw it.
-  f.owner.setup((sqlite) =>
+  await f.owner.setup((sqlite) =>
     sqlite.exec(`UPDATE harness_instance_records SET operation_state = 'dispatched',
     operation_id = 'sent-original', operation_sequence = 7, operation = 'session.inspect' WHERE harness_instance_id = 'harness'`)
   );

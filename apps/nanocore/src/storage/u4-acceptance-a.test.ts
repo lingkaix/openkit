@@ -247,6 +247,12 @@ it('A9 capture cannot confirm an authorized open of a missing file with create f
     productOwner: scope.owner,
     contentMount: scope.contentMount,
   });
+  // The pause must belong to this opened Workspace root, not to an absent root:
+  // a native checkpoint succeeds only on a live acknowledged opening.
+  await expect(client.checkpoint(databaseKey)).resolves.toBeDefined();
+  await expect(
+    client.checkpoint(`workspace:${join(dataRoot, 'never-opened.sqlite')}`)
+  ).rejects.toBeDefined();
   const pause = client.tryPauseForWorkspaceCapture(databaseKey);
   if (!pause) throw new Error('Expected capture');
   const release = await pause;
@@ -392,12 +398,13 @@ it('A15 empty capture read is independent of an in-flight Core writer', async ()
   const { f, h } = await setup();
   const read = () =>
     h.storage.owner.verifyCaptureAtGate({ sandboxBindingRef: 'no-resident-or-hint' });
-  expect(await read()).toEqual([]);
+  // The capture read keeps its 1800 ms read deadline, with and without an in-flight writer.
+  expect(await within(read(), 1800)).toEqual([]);
   const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('hold')));
   const pending = f.submit('hold');
   try {
     await within(pause.reached);
-    expect(await within(read())).toEqual([]);
+    expect(await within(read(), 1800)).toEqual([]);
   } finally {
     pause.release();
     pause.disarm();

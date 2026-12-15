@@ -1338,7 +1338,7 @@ describe('split Server owner admission through the native worker', () => {
       work.owner,
       requireOwnerFileIdentity
     );
-    try {
+    const usable = () => {
       expect(evidence.open).toBe(true);
       expect(evidence.readonly).toBe(true);
       expect(evidence.pragma('query_only', { simple: true })).toBe(1);
@@ -1346,14 +1346,15 @@ describe('split Server owner admission through the native worker', () => {
       expect(evidence.prepare('SELECT created_at FROM __drizzle_migrations').all()).toEqual([
         { created_at: 1000 },
       ]);
-    } finally {
-      evidence.close();
-    }
-    const racing = client.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [
-      dataRoot,
-    ]);
-    const closed = client.closeServerOwner(dataRoot, work.owner);
+    };
+    let closed: Promise<unknown> | undefined;
     try {
+      usable();
+      // The admitted reader stays open across the close race.
+      const racing = client.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [
+        dataRoot,
+      ]);
+      closed = client.closeServerOwner(dataRoot, work.owner);
       await expect(racing).resolves.toMatchObject({
         state: 'unavailable',
         reason: 'recovery-required',
@@ -1367,7 +1368,10 @@ describe('split Server owner admission through the native worker', () => {
       await expect
         .poll(() => client.openServerOwner(dataRoot, work), { timeout: 3_000 })
         .toEqual({ state: 'unavailable', owner: work.owner, reason: 'recovery-required' });
+      // New reads are refused while the already admitted reader remains usable.
+      usable();
     } finally {
+      evidence.close();
       await closed;
     }
     const bytes = readFileSync(path);

@@ -603,11 +603,16 @@ it('S8 an aborted Native build receipt leaves Core pending and identical replay 
   const completed = readNanoHostDesiredObject(f.db.sqlite, f.target.targetId, objectId);
   expect(completed?.want).toBe('forget');
   expect(completed?.settledAt).not.toBeNull();
+  // The completed handoff keeps the original kind, key and result digest; only its state moves.
   expect(
     f.db.sqlite
-      .prepare('SELECT state FROM host_native_handoff_outbox WHERE object_id=?')
-      .get(objectId)
-  ).toEqual({ state: 'completed' });
+      .prepare(
+        `SELECT handoff_kind AS handoffKind, original_key AS originalKey,
+                result_digest AS resultDigest, state
+         FROM host_native_handoff_outbox WHERE object_id=?`
+      )
+      .all(objectId)
+  ).toEqual([{ ...handoff, state: 'completed' }]);
   expect(readSettlement(f.db, objectId)).toMatchObject({
     operation: 'image.build',
     outcome: { kind: 'success', imageDigest },
