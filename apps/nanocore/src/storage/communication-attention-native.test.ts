@@ -188,7 +188,8 @@ describe('communication Attention writer', () => {
     send.mockImplementationOnce(async ({ beforeSend }) => {
       prepared.resolve();
       await release.promise;
-      if (!beforeSend()) return { status: 'failed-no-send', code: 'discord_recipient_unavailable' };
+      if (!(await beforeSend()))
+        return { status: 'failed-no-send', code: 'discord_recipient_unavailable' };
       message();
       return { status: 'sent', externalMessageId: '501' };
     });
