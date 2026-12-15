@@ -53,8 +53,9 @@ import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js'
 import {
   hashWorkerRouteToken,
   WorkerControlGateway,
-  WorkerControlGatewayError,
+  type WorkerControlGatewayError,
   type WorkerControlLineage,
+  type WorkerControlTokenBindingResolution,
 } from './worker-control-gateway.js';
 
 /**
@@ -318,21 +319,9 @@ describe('WorkerControlGateway', () => {
     'routes event authority across a delayed Worker ACK (%s)',
     async (outcome) => {
       const { environmentPackage, lineage } = await createWorkerControlFixture();
-      const acknowledgement = Promise.withResolvers<void>();
-      const signal = new AbortController().signal;
-      let held = true;
-      const unavailable = () =>
-        new WorkerControlGatewayError(
-          'worker_observation_storage_unavailable',
-          'Worker observation storage is unavailable.',
-          503
-        );
-      const resolveTokenBinding = vi.fn(() => {
-        if (held) throw unavailable();
-        return outcome === 'deny'
-          ? ({ status: 'rejected', reason: 'attempt-not-live' } as const)
-          : ({ status: 'accepted' } as const);
-      });
+      const controller = new AbortController();
+      const binding = Promise.withResolvers<WorkerControlTokenBindingResolution>();
+      const resolveTokenBinding = vi.fn(() => binding.promise);
       const publishControlOperation = vi.fn(async () => ({
         duplicate: false,
         nextExpectedSequence: 4,
@@ -340,12 +329,6 @@ describe('WorkerControlGateway', () => {
       const gateway = new WorkerControlGateway({
         resolveTokenBinding,
         publishControlOperation,
-        async afterWorkerControlAcknowledgement(read, requestSignal) {
-          expect(requestSignal).toBe(signal);
-          await acknowledgement.promise;
-          if (outcome === 'timeout') throw unavailable();
-          return read();
-        },
       });
       const registration = registerAcceptedWorkerSession(
         gateway,
@@ -357,28 +340,35 @@ describe('WorkerControlGateway', () => {
           authorization: `Bearer ${registration.token}`,
           lineage,
           record: createEventRecord(lineage, 3),
-          signal,
+          signal: controller.signal,
         })
       );
       void result.catch(() => undefined);
-      await Promise.resolve();
-      expect(resolveTokenBinding).not.toHaveBeenCalled();
+      await vi.waitFor(() => {
+        expect(resolveTokenBinding).toHaveBeenCalledTimes(1);
+      });
       expect(publishControlOperation).not.toHaveBeenCalled();
-      held = false;
-      acknowledgement.resolve();
+      if (outcome === 'timeout') controller.abort();
+      binding.resolve(
+        outcome === 'deny'
+          ? { status: 'rejected', reason: 'attempt-not-live' }
+          : { status: 'accepted' }
+      );
 
       if (outcome === 'accept') {
         await expect(result).resolves.toMatchObject({ accepted: true, nextExpectedSequence: 4 });
         expect(publishControlOperation).toHaveBeenCalledTimes(1);
+      } else if (outcome === 'deny') {
+        await expect(result).rejects.toMatchObject({
+          code: 'worker_control_lease_not_live',
+          status: 403,
+        });
+        expect(publishControlOperation).not.toHaveBeenCalled();
       } else {
-        await expect(result).rejects.toMatchObject(
-          outcome === 'deny'
-            ? { code: 'worker_control_lease_not_live', status: 403 }
-            : { code: 'worker_observation_storage_unavailable', status: 503 }
-        );
+        await expect(result).rejects.toMatchObject({ name: 'AbortError' });
         expect(publishControlOperation).not.toHaveBeenCalled();
       }
-      expect(resolveTokenBinding).toHaveBeenCalledTimes(outcome === 'timeout' ? 0 : 1);
+      expect(resolveTokenBinding).toHaveBeenCalledTimes(1);
     }
   );
 

@@ -334,7 +334,8 @@ interface PendingEntry<TRecovery = unknown> {
     | undefined;
   readonly productPublication?:
     | {
-        readonly guard: ControlStorePublicationGuard;
+        readonly deadline: number;
+        readonly output: Pick<ControlStorePublicationGuard, 'postedSettlement'>;
         readonly receipt: ReturnType<typeof Promise.withResolvers<void>>;
         readonly detach: () => void;
       }
@@ -396,10 +397,12 @@ interface CoreWriteEntryDeps<
   };
   readonly nanoHostStoreDescriptor: ServerOwnerDescriptor;
   readonly reserveScopeReadAcquisition: (path: string) => () => void;
-  readonly runUserOperation: (
-    resource: Omit<OpenCommand, 'operation'>,
-    operation: () => Promise<null>
-  ) => Promise<null>;
+  readonly runProducer: <T>(
+    resource: Omit<OpenCommand, 'operation'> | undefined,
+    operation: () => Promise<T>,
+    publication?: PublicationIdentity,
+    closeout?: CloseoutIdentity
+  ) => Promise<T>;
   readonly serverOwnerUnavailable: <
     Owner extends 'server-work' | 'communication' | 'nanohost' | 'user',
   >(
@@ -487,6 +490,17 @@ interface CoreWriteEntryDeps<
   readonly resumeNanoHostJournalReceivers: () => void;
 }
 
+interface PublicationIdentity {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly turnId: string;
+}
+
+interface CloseoutIdentity {
+  readonly database: string;
+  readonly callId: string;
+}
+
 /** Sealed Core write entry instance owned exclusively by `ControlStoreWorkerClient`. */
 export interface CoreWriteEntry<
   TOpening extends CoreWriteEntryOpening = CoreWriteEntryOpening,
@@ -495,6 +509,11 @@ export interface CoreWriteEntry<
   readonly hostPlacement: CoreHostPlacementRule;
   readonly reconciler: CoreWriteC1Reconciler;
   readonly reader: BoundedSnapshotReader;
+  runOperation<T>(
+    operation: () => Promise<T>,
+    publication?: PublicationIdentity,
+    closeout?: CloseoutIdentity
+  ): Promise<T>;
   readUserSnapshot<Name extends Extract<CoreWriteReadQueryName, `user.${string}`>>(
     dataRoot: string,
     userId: string,
@@ -1120,7 +1139,7 @@ export function createCoreWriteEntry<
                 }));
           // A result belongs to the exact registered opening set, not a successor on the same path.
           if (
-            input.kind === 'snapshot' &&
+            input.kind !== 'product-readback' &&
             !transient &&
             (!opening ||
               deps.openings.get(trackKey) !== opening ||
@@ -1516,65 +1535,6 @@ export function createCoreWriteEntry<
     return nextId++;
   };
 
-  const executeBoundedCaptureGateRead = async (
-    request: CaptureGateReadRequest,
-    signal?: AbortSignal
-  ): Promise<AsyncReadResult<readonly VerifiedWorkspaceCapture[]>> => {
-    if (signal?.aborted) {
-      return { state: 'unavailable', kind: 'closing', reason: 'Capture-gate read signal aborted.' };
-    }
-    if (!hasRemainingTime(request.deadline, nowMonotonicMs())) {
-      return {
-        state: 'unavailable',
-        kind: 'busy-timeout',
-        reason: 'Capture-gate read deadline expired.',
-      };
-    }
-    const opening = deps.openings.get(request.databaseKey);
-    if (!opening?.acknowledged || opening.openingRequestId === undefined) {
-      return { state: 'unavailable', kind: 'not-open', reason: 'NanoHost opening is not ready.' };
-    }
-    if (opening.retirement || opening.closing) {
-      return { state: 'unavailable', kind: 'closing', reason: 'NanoHost opening is retiring.' };
-    }
-    if (opening.openingGeneration !== request.expectedOpeningGeneration) {
-      return {
-        state: 'unavailable',
-        kind: 'opening-mismatch',
-        reason: 'Capture-gate opening generation mismatch.',
-      };
-    }
-    const host = hosts[opening.hostIndex]!;
-    if (host.failed || reconciler.isHostIsolated(host.index)) {
-      return {
-        state: 'unavailable',
-        kind: 'recovery-required',
-        reason: 'Owning host requires recovery.',
-      };
-    }
-    const readerGeneration = ++nextReaderGeneration as ReaderGeneration;
-    opening.readerGeneration = readerGeneration;
-    opening.activeReaders += 1;
-    try {
-      return await submitRead(
-        {
-          kind: 'capture-gate',
-          opening: {
-            databaseKey: opening.command.database,
-            path: opening.path,
-            identity: opening.identity,
-            openingGeneration: opening.openingGeneration,
-            dataRoot: opening.command.dataRoot,
-          },
-          request,
-        },
-        signal
-      );
-    } finally {
-      opening.activeReaders = Math.max(0, opening.activeReaders - 1);
-    }
-  };
-
   // Check the runtime call too: JavaScript callers do not carry the port's query union.
   const snapshotOwner = (name: CoreWriteReadQueryName) => {
     if (typeof name !== 'string') return null;
@@ -1638,31 +1598,38 @@ export function createCoreWriteEntry<
     opening.readerGeneration = readerGeneration;
     opening.activeReaders += 1;
     try {
+      const binding = {
+        databaseKey: opening.command.database,
+        path: opening.path,
+        identity: opening.identity,
+        openingGeneration: opening.openingGeneration,
+        dataRoot: opening.command.dataRoot,
+      };
       if (request.queryName === 'nanohost.capture-gate') {
-        const result = await executeBoundedCaptureGateRead(
+        if (opening.openingRequestId === undefined)
+          return {
+            state: 'unavailable',
+            kind: 'not-open',
+            reason: 'NanoHost opening is not ready.',
+          };
+        const result = await submitRead(
           {
-            commandClass: 'read',
-            databaseKey: request.databaseKey,
-            expectedOpeningGeneration: request.expectedOpeningGeneration,
-            input: request.params as CoreWriteReadQueryMap['nanohost.capture-gate']['params'],
-            deadline: request.deadline,
+            kind: 'capture-gate',
+            opening: binding,
+            request: {
+              commandClass: 'read',
+              databaseKey: request.databaseKey,
+              expectedOpeningGeneration: request.expectedOpeningGeneration,
+              input: request.params as CoreWriteReadQueryMap['nanohost.capture-gate']['params'],
+              deadline: request.deadline,
+            },
           },
           signal
         );
         return result as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
       }
       return await submitRead(
-        {
-          kind: 'snapshot',
-          opening: {
-            databaseKey: opening.command.database,
-            path: opening.path,
-            identity: opening.identity,
-            openingGeneration: opening.openingGeneration,
-            dataRoot: opening.command.dataRoot,
-          },
-          request,
-        },
+        { kind: 'snapshot', opening: binding, request },
         signal,
         admittedUser
       );
@@ -1677,15 +1644,18 @@ export function createCoreWriteEntry<
     ) => {
       try {
         const request = freezePlainEntryValue(rawRequest);
-        return executeBoundedSnapshotRead(request, signal);
+        return executeBoundedSnapshotRead(request, freezeCallOptions({ signal }).signal);
       } catch (error) {
         return Promise.reject(error);
       }
     },
     readCaptureGate: (rawRequest: CaptureGateReadRequest, signal?: AbortSignal) => {
       try {
-        const request = freezePlainEntryValue(rawRequest);
-        return executeBoundedCaptureGateRead(request, signal);
+        const { input, ...request } = freezePlainEntryValue(rawRequest);
+        return executeBoundedSnapshotRead(
+          { ...request, queryName: 'nanohost.capture-gate', params: input },
+          freezeCallOptions({ signal }).signal
+        );
       } catch (error) {
         return Promise.reject(error);
       }
@@ -2718,7 +2688,7 @@ export function createCoreWriteEntry<
     const isNanoHostResult =
       entry.command.operation === 'core-journal' &&
       isNanoHostResultCoreJournalKind(entry.command.input.kind);
-    if (publication && performance.now() >= publication.guard.deadline) {
+    if (publication && performance.now() >= publication.deadline) {
       complete(
         entry.request.id,
         undefined,
@@ -2837,7 +2807,7 @@ export function createCoreWriteEntry<
       return;
     }
     if (publication) {
-      publication.guard.postedSettlement = Promise.race([
+      publication.output.postedSettlement = Promise.race([
         publication.receipt.promise,
         entry.host.exited.promise,
       ]);
@@ -2997,7 +2967,9 @@ export function createCoreWriteEntry<
     const recovery = args?.recovery;
     const preparedCapacity = args?.preparedCapacity ?? [];
     const schemaApplicationFacts = args?.schemaApplicationFacts;
-    const publicationGuard = args?.publicationGuard;
+    // Only the settlement destination is live. A queued guard cannot extend its own deadline.
+    const publicationOutput = args?.publicationGuard;
+    const publicationGuard = freezeEntry(publicationOutput);
     const schedulerWorkspaceId = args?.schedulerWorkspaceId;
     const internalReattachOpen = internalFlags?.internalReattachOpen === true;
 
@@ -3434,10 +3406,11 @@ export function createCoreWriteEntry<
           ...(fundsProgress ? { progressCopy: { credit: fundsProgress, bytes: inputBytes } } : {}),
           ...(schemaApplicationFacts ? { schemaApplicationFacts } : {}),
           ...(schedulerWorkspaceId === undefined ? {} : { schedulerWorkspaceId }),
-          ...(publicationGuard && cancelUnposted
+          ...(publicationOutput && publicationGuard && cancelUnposted
             ? {
                 productPublication: {
-                  guard: publicationGuard,
+                  deadline: publicationGuard.deadline,
+                  output: publicationOutput,
                   receipt: Promise.withResolvers<void>(),
                   detach: () => publicationAbort?.[Symbol.dispose](),
                 },
@@ -4887,6 +4860,15 @@ export function createCoreWriteEntry<
         return deps.serverOwnerUnavailable(owner, error);
       }
     },
+    /** Public producers carry identities only. Credits and leases never come from callers. */
+    async runOperation(operation, publication, closeout) {
+      return deps.runProducer(
+        undefined,
+        operation,
+        freezeEntry(publication),
+        freezeEntry(closeout)
+      );
+    },
     /** One User journal stage, with the receipt and its Audit in the same deciding transaction. */
     async userNotebookStage(
       dataRoot: string,
@@ -4897,7 +4879,7 @@ export function createCoreWriteEntry<
       const path = userDbPath(dataRoot, input.userId);
       const database = `user:${path}`;
       const command = { database, path, create: false, initialize: 'user' as const };
-      return deps.runUserOperation(command, async () => {
+      return deps.runProducer(command, async () => {
         await deps.openDatabase(command);
         assertScopeAdmitted(dataRoot, 'user', input.userId);
         const reply = await executeInternal({

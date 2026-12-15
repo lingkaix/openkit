@@ -1,22 +1,19 @@
 /** Composes original native credential tuples with separately owned file/process/readiness effects. */
 import { randomUUID } from 'node:crypto';
-import {
-  type HostsPort,
-  recordNanoHostRuntimeTargetConnectionClose,
-} from '../runtime/nanohost-runtime-target.js';
 import type { ExactCloseIdentity } from '../storage/core-write-ports.js';
-import { deadlineFromTimeoutMs, formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
+import {
+  deadlineFromTimeoutMs,
+  formatCloseOccurrenceKey,
+  freezeEntry,
+} from '../storage/core-write-ports.js';
 
 import {
+  type AdmittedNanoHostTransportStorage,
   NanoHostClassifiedWriteError,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
 import type { Actor } from './identity.js';
-import {
-  type NanoHostFencingStorage,
-  readFencingTarget,
-  readFencingToken,
-} from './nanohost-transport-helpers.js';
+import { readFencingTarget, readFencingToken } from './nanohost-transport-helpers.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import {
   clearNanoHostCredentialSlot,
@@ -79,7 +76,7 @@ const FENCING_CLOSE_TIMEOUT_MS = 10_000;
 
 /** Fences process authority before attempting the exact durable readiness close. */
 export async function fenceNanoHostTransportAuthority(
-  storage: NanoHostFencingStorage,
+  storage: AdmittedNanoHostTransportStorage,
   authority: NanoHostTransportSessionAuthority,
   identityId: string,
   observedAt: string
@@ -105,42 +102,35 @@ export async function fenceNanoHostTransportAuthority(
     observedAuthorityGeneration: null,
     entry: 'session-close',
   };
-  if ('owner' in storage) {
-    if (storage.v2) {
-      const closed = await storage.v2.submitTargetClose({
-        targetId: target.targetId,
-        closeIdentity,
-        expectedTenure: null,
-        deadline: deadlineFromTimeoutMs(FENCING_CLOSE_TIMEOUT_MS),
-        liveControl: {},
-      });
-      if (!closed.ok) throw new NanoHostClassifiedWriteError(closed.outcome);
-      return;
-    }
-    const outcome = await transitionAdmittedNanoHostRuntimeTarget(
-      storage,
-      {
-        kind: 'close',
-        ...close,
-      },
-      { occurrenceId: closeIdentity.originalOccurrenceKey, closeIdentity }
-    );
-    if (outcome.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
-  } else {
-    const recordClose: HostsPort = recordNanoHostRuntimeTargetConnectionClose.bind(
-      undefined,
-      storage
-    );
-    await recordClose(close);
+  if (storage.v2) {
+    const closed = await storage.v2.submitTargetClose({
+      targetId: target.targetId,
+      closeIdentity,
+      expectedTenure: null,
+      deadline: deadlineFromTimeoutMs(FENCING_CLOSE_TIMEOUT_MS),
+      liveControl: {},
+    });
+    if (!closed.ok) throw new NanoHostClassifiedWriteError(closed.outcome);
+    return;
   }
+  const outcome = await transitionAdmittedNanoHostRuntimeTarget(
+    storage,
+    {
+      kind: 'close',
+      ...close,
+    },
+    { occurrenceId: closeIdentity.originalOccurrenceKey, closeIdentity }
+  );
+  if (outcome.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
 }
 
 /** Evaluates the existing retained Token at the same owner as its readiness record. */
 export async function fenceNanoHostTransportOnTokenUnusable(
-  storage: NanoHostFencingStorage,
+  storage: AdmittedNanoHostTransportStorage,
   authority: NanoHostTransportSessionAuthority,
   input: FenceNanoHostTransportOnTokenUnusableInput
 ): Promise<FenceNanoHostTransportOnTokenUnusableResult> {
+  input = freezeEntry(input);
   const record = await readFencingToken(storage, input.tokenId);
   if (record && evaluateNanoHostTransportTokenUsability(record, input.now).usable) {
     return { usable: true, fenced: false };
@@ -157,18 +147,14 @@ export async function fenceNanoHostTransportOnTokenUnusable(
 
 /** Awaits the abort tuple before slot clear/discard; unknown submission never authorizes file deletion. */
 export async function abortNanoHostTransportRotation(
-  storage: NanoHostFencingStorage,
+  storage: AdmittedNanoHostTransportStorage,
   authority: NanoHostTransportSessionAuthority,
   input: AbortNanoHostTransportRotationInput,
   actor?: Actor,
   beforeSubmit?: () => Promise<void>
 ): Promise<AbortNanoHostTransportRotationResult> {
-  const snapshot = {
-    ...input,
-    successorSink: { ...input.successorSink },
-    ...(input.now ? { now: new Date(input.now.getTime()) } : {}),
-  };
-  const admin = actor ? { ...actor } : undefined;
+  const snapshot = freezeEntry(input);
+  const admin = freezeEntry(actor);
   const predecessor = await readFencingToken(storage, snapshot.predecessorTokenId);
   const writer =
     admin && snapshot.administratorTransport
@@ -206,7 +192,7 @@ export async function abortNanoHostTransportRotation(
   // Terminal revocation is not undone by abort; report the proved pair after attempting mandatory cleanup.
   if (aborted.predecessor.status !== 'active') {
     try {
-      const audit = snapshot.administratorTransport ?? ('owner' in storage ? undefined : storage);
+      const audit = snapshot.administratorTransport;
       if (!audit) throw new Error('NanoHost administrator Audit is unavailable.');
       await recordNanoHostTransportAudit(audit, {
         kind: 'lifecycle-audit',

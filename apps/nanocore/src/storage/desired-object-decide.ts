@@ -194,6 +194,7 @@ export type DesiredObjectDecideEvent =
       readonly kind: 'withdraw';
       readonly objectId: string;
       readonly advanceRequestId: string;
+      readonly pinnedReady: DesiredAuthoritativeReadyContext | null;
       readonly explicitObligation: DesiredBoundObligation | null;
       readonly sandboxWithdrawPatch: ParsedSandboxWithdrawPatch | null;
       readonly observedAt: string;
@@ -1028,6 +1029,7 @@ function validateDecisionInputs(
         event.objectId.length === 0 ||
         typeof event.advanceRequestId !== 'string' ||
         event.advanceRequestId.length === 0 ||
+        event.pinnedReady === undefined ||
         event.explicitObligation === undefined ||
         event.sandboxWithdrawPatch === undefined
       ) {
@@ -1371,15 +1373,6 @@ function decideAdmit(
       400
     );
   }
-  if (object.want === 'run') {
-    const pinErr = verifyAuthoritativeReadyPin(
-      state,
-      event.pinnedReady,
-      'nanohost_object_protocol_fault'
-    );
-    if (pinErr !== null) return pinErr;
-  }
-
   const blobOp: DesiredBlobWriteOp =
     event.blobInsert !== null
       ? {
@@ -2893,6 +2886,18 @@ export function decideDesiredObjectTransition(
         reason: inputError,
       },
     };
+  }
+  // Offline cleanup has no pin. A withdrawal begun on a Ready connection keeps that pin.
+  if (
+    (event.kind === 'admit' && (event.object.want === 'run' || event.pinnedReady !== null)) ||
+    (event.kind === 'withdraw' && event.pinnedReady !== null)
+  ) {
+    const pinErr = verifyAuthoritativeReadyPin(
+      state,
+      event.pinnedReady,
+      'nanohost_object_protocol_fault'
+    );
+    if (pinErr !== null) return pinErr;
   }
   switch (event.kind) {
     case 'admit':

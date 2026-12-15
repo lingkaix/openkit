@@ -198,19 +198,20 @@ describe('NanoHost transport production admission', () => {
       }
     );
     const transition = vi.fn(originalOwner.transitionRuntimeTarget);
+    const readSnapshot: typeof originalOwner.readSnapshot = async (queryName, params, signal) => {
+      if (allocated && queryName === 'nanohost.transport-delivery') {
+        recheckStarted.resolve();
+        await acknowledgement.promise;
+      }
+      return originalOwner.readSnapshot(queryName, params, signal);
+    };
     const storage = {
       ...nanoHost.storage,
       owner: {
         ...originalOwner,
         allocateTransportConnection: allocate,
         transitionRuntimeTarget: transition,
-        async afterWorkerControlAcknowledgement<Value>(read: () => Value, signal?: AbortSignal) {
-          if (allocated && signal) {
-            recheckStarted.resolve();
-            await acknowledgement.promise;
-          }
-          return read();
-        },
+        readSnapshot,
       },
     };
     const requestSignal = new AbortController().signal;

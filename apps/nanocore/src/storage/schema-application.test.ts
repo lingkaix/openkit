@@ -73,9 +73,11 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   ControlPhysicalForecastDecisionSchema,
   ControlSchemaApplicationRefusalSchema,
+  type ControlWorkerRequest,
   isControlWorkerRequest,
 } from './control-store-worker-protocol.js';
 import { type CoreDb, openWorkspaceDb, openWorkspaceReadDb } from './db.js';
@@ -650,6 +652,25 @@ vi.mock('node:worker_threads', async (load) => {
     },
   };
 });
+
+/** The held write carries a typed Workspace command receipt. The worker owns the receipt SQL. */
+function isHeldWorkspaceReceipt(
+  value: unknown,
+  requestId: string
+): value is Extract<ControlWorkerRequest, { operation: 'write' }> {
+  if (
+    !isControlWorkerRequest(value) ||
+    value.operation !== 'write' ||
+    value.database !== schemaFreshness.database
+  )
+    return false;
+  const action = value.receiptAction;
+  return (
+    action !== undefined &&
+    action.kind === 'workspace-command-receipt' &&
+    action.record.requestId === requestId
+  );
+}
 
 it('applies only a reviewed complete schema report and respects an existing external freeze', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'schema-application-'));
@@ -2373,16 +2394,7 @@ it('commits a real foreground accepted Review during schema preparation with no 
       Atomics.notify(new Int32Array(schemaFreshness.preparationGate), 1);
       return true;
     }
-    if (
-      isControlWorkerRequest(value) &&
-      value.operation === 'write' &&
-      value.database === schemaFreshness.database &&
-      value.statements.some(
-        (row) =>
-          row.sql.includes('INSERT INTO idempotency_requests') &&
-          row.parameters.includes(decision.requestId)
-      )
-    ) {
+    if (isHeldWorkspaceReceipt(value, decision.requestId)) {
       reviewNativeId = value.id;
       forwardReview = forward;
       reached();
@@ -2718,16 +2730,7 @@ it('keeps a typed pre-promotion schema refusal local to its original request', a
   const history = schemaHistoryBytes(historyRoot);
   const rearm = schemaFreshness.holdPost!;
   schemaFreshness.holdPost = (value, forward) => {
-    if (
-      isControlWorkerRequest(value) &&
-      value.operation === 'write' &&
-      value.database === schemaFreshness.database &&
-      value.statements.some(
-        (row) =>
-          row.sql.includes('INSERT INTO idempotency_requests') &&
-          row.parameters.includes(decision.requestId)
-      )
-    ) {
+    if (isHeldWorkspaceReceipt(value, decision.requestId)) {
       reviewId = value.id;
       forwardReview = forward;
       reached();
@@ -3859,27 +3862,59 @@ it.each(['receipt-sql-failure', 'lost-full-ack'] as const)(
         expect(schemaFreshness.sqlFaults).toEqual([
           { id: forecast.id, code: 'SQLITE_CONSTRAINT_TRIGGER' },
         ]);
-        expect(actualFailure).toMatchObject({ code: 'constraint', commit: 'not-committed' });
-        expect(schemaFreshness.failures).toEqual([
-          { id: forecast.id, code: 'constraint', commit: 'not-committed' },
+        // History publication already committed. The whole call is unknown, not not-committed.
+        expect(actualFailure).toBeInstanceOf(ControlStoreWorkerError);
+        const stageFailure = actualFailure as ControlStoreWorkerError;
+        expect(stageFailure.code).toBe('commit-unknown');
+        expect(stageFailure.commit).toBe('unknown');
+        expect(
+          stageFailure.ack?.stages.map((stage) => ({
+            stage: stage.stage,
+            disposition: stage.disposition,
+          }))
+        ).toEqual([
+          { stage: 'history-publication', disposition: 'committed' },
+          { stage: 'workspace-sql', disposition: 'proved-not-committed' },
         ]);
+        expect(schemaFreshness.failures).toEqual([
+          { id: forecast.id, code: 'commit-unknown', commit: 'unknown' },
+        ]);
+        expect(JSON.stringify(failed.body)).not.toMatch(/"commit":"not-committed"/);
         expect(f.select().head).toEqual(before.head);
         expect(f.select().scopeSchemaText).toBe(originalSchema);
         expect(listSqliteAuditEvents(f.workspaceDb.sqlite, f.workspace.id)).toEqual(originalAudits);
-        expect(f.receipt(requestId)).toBeNull();
-        expect(f.audits(requestId)).toEqual([]);
-        // Immutable orphan history is allowed after a definite SQL refusal. There is no
-        // filesystem rollback oracle here; only the selected SQL tuple must roll back.
+        expect(
+          f.workspaceDb.sqlite
+            .prepare(
+              'SELECT request_id, command_name FROM idempotency_requests WHERE request_id = ?'
+            )
+            .all(requestId)
+        ).toEqual([]);
+        expect(
+          f.workspaceDb.sqlite
+            .prepare('SELECT request_id FROM audit_events WHERE request_id = ?')
+            .all(requestId)
+        ).toEqual([]);
+        const publishedHistory = schemaHistoryBytes(historyRoot);
+        expect(publishedHistory[`${reviewed.baseSchemaDigest.slice(7)}.yaml`]).toBeDefined();
+        expect(publishedHistory[`${reviewed.candidateSchemaDigest.slice(7)}.yaml`]).toBeDefined();
+        expect(publishedHistory[`${reportDigest.slice(7)}.json`]).toBeDefined();
         clear();
+        // The same request cannot be replayed as a clean commit: history is already published.
         const replay = await f.call('knowledge.schema.apply', input);
-        expect(replay.status, JSON.stringify(replay.body)).toBe(200);
-        expect(replay.body).toEqual(expectedResult);
-        expect(f.select().scopeSchemaText).toBe(candidate);
-        expect(f.receipt(requestId)?.response).toEqual({
-          kind: 'knowledge_schema_report',
-          id: reportDigest,
-        });
-        expect(f.audits(requestId)).toHaveLength(1);
+        expect(replay.status, JSON.stringify(replay.body)).toBe(503);
+        expect(replay.body.code).toBe('recovery_required');
+        expect(JSON.stringify(replay.body)).not.toMatch(/"commit":"not-committed"/);
+        expect(f.select().head).toEqual(before.head);
+        expect(f.select().scopeSchemaText).toBe(originalSchema);
+        expect(
+          f.workspaceDb.sqlite
+            .prepare(
+              'SELECT request_id, command_name FROM idempotency_requests WHERE request_id = ?'
+            )
+            .all(requestId)
+        ).toEqual([]);
+        expect(schemaHistoryBytes(historyRoot)).toEqual(publishedHistory);
       } else {
         expect(actualFailure).toMatchObject({ code: 'unavailable', commit: 'unknown' });
         expect(JSON.stringify(failed.body)).not.toMatch(/"commit":"not-committed"/);
@@ -3991,17 +4026,7 @@ it('refuses an actual pending Notebook publication validated under the prior Sch
   Atomics.store(new Int32Array(schemaFreshness.commitGate), 0, 0);
   Atomics.store(new Int32Array(schemaFreshness.sqlFaultGate), 0, 0);
   schemaFreshness.holdPost = (value, forward) => {
-    if (
-      !isControlWorkerRequest(value) ||
-      value.operation !== 'write' ||
-      value.database !== schemaFreshness.database ||
-      !value.statements.some(
-        (row) =>
-          row.sql.includes('INSERT INTO idempotency_requests') &&
-          row.parameters.includes(pendingRequestId)
-      )
-    )
-      return false;
+    if (!isHeldWorkspaceReceipt(value, pendingRequestId)) return false;
     pendingPosts += 1;
     if (resumePending) return false;
     const cas = value.statements.find((row) => row.sql.includes('UPDATE knowledge_notebook_heads'));

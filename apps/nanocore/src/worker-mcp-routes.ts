@@ -3820,7 +3820,6 @@ async function runMcpOperation<T>(
         return operation();
       },
       undefined,
-      undefined,
       {
         database: `workspace:${workspaceDbPath(workspaceDb.dataRoot, workspaceDb.workspaceId)}`,
         callId,

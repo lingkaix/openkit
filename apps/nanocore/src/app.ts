@@ -1029,8 +1029,8 @@ export function prepareCommunicationOwner(input: PrepareCommunicationOwner) {
       },
       createCommunicationDiscord,
       relayNextPairingAudit,
-      CommunicationWriterCommandSchema,
-      CommunicationWriterReplySchema,
+      parseCommand: (value) => CommunicationWriterCommandSchema.parse(value),
+      safeParseReply: (value) => CommunicationWriterReplySchema.safeParse(value),
     },
   });
 }

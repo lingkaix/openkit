@@ -1030,7 +1030,7 @@ export class CoreWriteC1ReadWorkerClient {
       }
       identity = `${stat.dev}:${stat.ino}`;
     }
-    await this.sendRequest(
+    const reply = await this.sendRequest(
       (id) => ({
         kind: 'read-register-opening',
         id,
@@ -1045,6 +1045,19 @@ export class CoreWriteC1ReadWorkerClient {
       deadline,
       signal
     );
+    if (
+      reply.kind !== 'read-register-opening-ok' ||
+      reply.databaseKey !== opening.databaseKey ||
+      reply.openingGeneration !== opening.openingGeneration
+    )
+      return {
+        ok: false,
+        result: {
+          state: 'unavailable',
+          kind: 'opening-mismatch',
+          reason: 'The read worker did not acknowledge the requested opening.',
+        },
+      };
     this.registered.set(opening.databaseKey, opening.openingGeneration);
     return { ok: true };
   }
@@ -1243,7 +1256,7 @@ export class CoreWriteC1ReadWorkerClient {
     }
   }
 
-  /** Marks an opening closing on the read worker, drains queued reads, and unregisters that generation (Class 6 / A11). */
+  /** The Worker handles requests serially: the generation-bound unregister is the drain barrier. */
   async drainAndUnregisterOpening(
     databaseKey: string,
     openingGeneration: OpeningGeneration
@@ -1255,11 +1268,6 @@ export class CoreWriteC1ReadWorkerClient {
       return;
     }
     try {
-      await this.sendRequest((id) => ({
-        kind: 'read-drain',
-        id,
-        databaseKey,
-      }));
       await this.sendRequest((id) => ({
         kind: 'read-unregister-opening',
         id,

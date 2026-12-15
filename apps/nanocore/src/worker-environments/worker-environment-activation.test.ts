@@ -19,11 +19,7 @@ import type { RuntimeConfigFileService } from '../config/runtime-config-files.js
 import type { FsStore } from '../lib/store.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { openNanoHostHarnessHandle } from '../runtime/nanohost-harness.js';
-import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-settlements.js';
-import {
-  getWorkerStorageBindingForSandbox,
-  type WorkerStorageLayout,
-} from '../runtime/worker-storage-bindings.js';
+import type { WorkerStorageLayout } from '../runtime/worker-storage-bindings.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -33,7 +29,8 @@ import { applyMigrations } from '../storage/migrate.js';
 import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
+  readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -443,7 +440,7 @@ describe('Worker environment activation', () => {
       });
       expect(inspectImage).toHaveBeenCalledTimes(phase === 'before-inspection' ? 0 : 1);
       expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        readTestEvidence(fixture.coreDb, (sqlite) =>
           sqlite
             .prepare('SELECT native_environment_json AS environment FROM worker_image_settlements')
             .get()
@@ -564,7 +561,7 @@ describe('Worker environment activation', () => {
       expect(config.updateFile).not.toHaveBeenCalled();
       expect(replaceResidentWork).not.toHaveBeenCalled();
       expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        readTestEvidence(fixture.coreDb, (sqlite) =>
           sqlite
             .prepare('SELECT native_environment_json AS environment FROM worker_image_settlements')
             .get()
@@ -649,7 +646,7 @@ describe('Worker environment activation', () => {
       ).rejects.toThrow();
       expect(config.updateFile).not.toHaveBeenCalled();
       expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        readTestEvidence(fixture.coreDb, (sqlite) =>
           sqlite
             .prepare('SELECT native_environment_json AS environment FROM worker_image_settlements')
             .get()
@@ -694,9 +691,11 @@ describe('Worker environment activation', () => {
     expect(config.readContent()).toBe(initialContent);
     expect(config.readFile(CONFIGURATION.fileId).file.revision).toBe(CONFIG_REVISION);
     expect(
-      readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        readAdmittedWorkerImageEnvironment({ sqlite }, IMAGE_DIGEST)
-      )
+      (
+        await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.image-environment', [
+          { imageDigest: IMAGE_DIGEST, inputDigest: DEFAULTS_DIGEST, mode: 'defaults' },
+        ])
+      ).defaults
     ).toEqual({
       imageDigest: IMAGE_DIGEST,
       defaultsDigest: DEFAULTS_DIGEST,
@@ -979,9 +978,10 @@ async function createResidentFixture(): Promise<ResidentFixture> {
       attemptId: testEntityId('attempt', 'resident-activation-setup'),
     })
   );
-  const attached = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-    getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef })
-  )!;
+  const attached = (
+    await readAdmittedNanoHostNamed(coreDb, 'nanohost.worker-storage-binding', { workspaceId })
+  ).find((binding) => binding.currentSandboxBindingRef === sandboxBindingRef);
+  if (!attached) throw new Error('NanoHost fixture read: missing storage binding.');
   return {
     ...fixture,
     bindingRevision: attached.revision,

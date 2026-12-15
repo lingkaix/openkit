@@ -55,7 +55,7 @@ import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
@@ -431,14 +431,16 @@ it('W8/V6 (lane-E 04): an idle hostless Volume survives archive and is deleted a
     )
   );
   const reread = () =>
-    readAdmittedTestNanoHost(f.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, volume));
+    readAdmittedNanoHostNamed(f.coreDb, 'nanohost.storage-binding-by-ref', {
+      storageRef: volume.storageRef,
+    });
   expect(volume).toMatchObject({
     state: 'idle',
     attachmentGeneration: 0,
     targets: [{ initialized: false }],
   });
   await expectLifecycleResponse(await archiveWorkspace(f), 'archived');
-  expect(reread()).toEqual(volume);
+  expect(await reread()).toEqual(volume);
   const archived = readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId)!;
   const requestId = randomUUID();
   const receipt = () =>
@@ -458,9 +460,9 @@ it('W8/V6 (lane-E 04): an idle hostless Volume survives archive and is deleted a
   expect(readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId)?.state).toBe('deleted');
   expect(receipt()).toEqual(expect.any(String));
   // V6 requires no Host erase; a background reaper may publish it after the HTTP reply.
-  await vi.waitFor(() =>
-    expect(reread()).toMatchObject({ storageRef: volume.storageRef, state: 'purged' })
-  );
+  await vi.waitFor(async () => {
+    expect(await reread()).toMatchObject({ storageRef: volume.storageRef, state: 'purged' });
+  });
 });
 
 it.each(['store-unpinned', 'store-mismatch'] as const)(
@@ -610,11 +612,15 @@ it.each(['store-unpinned', 'store-mismatch'] as const)(
       )
     ).toBeDefined();
     const read = () =>
-      readAdmittedTestNanoHost(f.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, volume));
-    await vi.waitFor(() => expect(read()).toMatchObject({ state: 'purge-pending' }));
+      readAdmittedNanoHostNamed(f.coreDb, 'nanohost.storage-binding-by-ref', {
+        storageRef: volume.storageRef,
+      });
+    await vi.waitFor(async () => {
+      expect(await read()).toMatchObject({ state: 'purge-pending' });
+    });
     if (!settle) throw new Error('W8 did not install the production Volume settler.');
     await expect(settle(workspaceId, volume.storageRef)).resolves.toBe(true);
-    expect(read()).toMatchObject({
+    expect(await read()).toMatchObject({
       storageRef: volume.storageRef,
       state: 'unknown',
       purgedAt: null,

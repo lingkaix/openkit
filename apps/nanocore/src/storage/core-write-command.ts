@@ -535,7 +535,7 @@ function cloneAndFreezePlainValue(
     if (!types.isUint8Array(value)) {
       throw new CoreWriteEntryError(
         'forbidden_value',
-        `Unsupported typed-array view "${value.constructor.name}"; only Uint8Array and ArrayBuffer are accepted.`
+        'Unsupported typed-array view; only Uint8Array and ArrayBuffer are accepted.'
       );
     }
     return copyGenuineUint8Array(value, caps, counters);
@@ -952,6 +952,30 @@ export interface FrozenCoreWriteCallOptions {
   readonly expectedTenure?: HostTenureBinding | null | undefined;
 }
 
+const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
+
+/** Keep cancellation live without retaining caller-controlled event methods across a wait. */
+function entrySignal(value: unknown): AbortSignal | undefined {
+  if (value === undefined) return undefined;
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    !types.isProxy(value) &&
+    Object.getPrototypeOf(value) === AbortSignal.prototype &&
+    !Object.hasOwn(value, 'aborted') &&
+    !Object.hasOwn(value, 'reason') &&
+    Reflect.ownKeys(value).every((key) => 'value' in Object.getOwnPropertyDescriptor(value, key)!)
+  ) {
+    try {
+      signalAborted.call(value); // Intrinsic brand check; the prototype alone is forgeable.
+      return AbortSignal.any([value as AbortSignal]);
+    } catch {
+      // A forged signal is invalid input, not a cancelled operation.
+    }
+  }
+  throw new CoreWriteEntryError('forbidden_value', 'An entry signal must be an AbortSignal.');
+}
+
 const ALLOWED_CALL_OPTION_KEYS = new Set<PropertyKey>([
   'signal',
   'deadline',
@@ -991,7 +1015,7 @@ export function freezeCallOptions<T extends FrozenCoreWriteCallOptions | undefin
     }
   }
 
-  const signal = readOwnDataField(outer, 'signal') as AbortSignal | undefined;
+  const signal = entrySignal(readOwnDataField(outer, 'signal'));
   const rawDeadline = readOwnDataField(outer, 'deadline');
   const rawOriginalKey = readOwnDataField(outer, 'originalKey');
   const rawExpectedTenure = readOwnDataField(outer, 'expectedTenure');
@@ -1075,56 +1099,12 @@ export function freezeBarrierEntry<Entry extends WorkerBarrierEntry>(
 /** Alias matching the static entry-copy vocabulary for barrier inputs. */
 export const freezeBarrierInput = freezeBarrierEntry;
 
-const LIVE_HANDLE_METHOD_NAMES = new Set<string>([
-  'close',
-  'dispose',
-  'destroy',
-  'write',
-  'read',
-  'submitWrite',
-  'publish',
-  'emit',
-  'send',
-  'open',
-  'transitionRuntimeTarget',
-  'applySync',
-  'readSnapshot',
-  'awaitPublished',
-  'revokeSessionSynchronously',
-  'readTarget',
-]);
-
-function isLiveRuntimeHandlePlainObject(value: Record<PropertyKey, unknown>): boolean {
-  let fnCount = 0;
-  let live = false;
-  for (const key of Reflect.ownKeys(value)) {
-    const desc = Object.getOwnPropertyDescriptor(value, key);
-    if (!desc || 'get' in desc || 'set' in desc || !('value' in desc)) {
-      return false;
-    }
-    const v = desc.value;
-    if (v !== null && (typeof v === 'object' || typeof v === 'function') && types.isProxy(v)) {
-      throw new CoreWriteEntryError('accessor_or_proxy', 'Proxy values are refused at entry.');
-    }
-    if (key === 'inFlightReads' && types.isSet(v)) live = true;
-    if (key === 'buffer' && typeof v === 'object' && v !== null && types.isSharedArrayBuffer(v)) {
-      live = true;
-    }
-    if (typeof v === 'function') {
-      fnCount += 1;
-      if (fnCount >= 2 || (typeof key === 'string' && LIVE_HANDLE_METHOD_NAMES.has(key))) {
-        live = true;
-      }
-    }
-  }
-  return live;
-}
-
 function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unknown {
-  if (value === null || typeof value !== 'object') return value;
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
   if (types.isProxy(value)) {
     throw new CoreWriteEntryError('accessor_or_proxy', 'Entry input must not be a Proxy.');
   }
+  if (typeof value === 'function') return value;
   if (isFrozenCoreWriteCommand(value)) return value;
   if (seen.has(value)) return seen.get(value);
 
@@ -1205,20 +1185,11 @@ function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unkno
       copy.set(new Uint8Array(value, 0, byteLength));
       return copy.buffer;
     }
-    if (
-      value instanceof AbortSignal ||
-      types.isSharedArrayBuffer(value) ||
-      value instanceof Error ||
-      value instanceof RegExp ||
-      value instanceof URL ||
-      value instanceof Date ||
-      value instanceof Map ||
-      value instanceof Set ||
-      value instanceof Promise ||
-      (typeof MessagePort !== 'undefined' && value instanceof MessagePort)
-    ) {
-      return value instanceof Date ? new Date(value.getTime()) : value;
-    }
+    if (types.isDate(value)) return new Date(Date.prototype.getTime.call(value));
+    // Cancellation and atomic control words are live by contract. Command data
+    // uses freezePlainEntryValue, which rejects shared memory altogether.
+    if (proto === AbortSignal.prototype) return entrySignal(value);
+    if (types.isSharedArrayBuffer(value)) return value;
     // Reject arbitrary non-plain class instances (and any prototype accessors) without reading getters (R2 / RA01).
     throw new CoreWriteEntryError(
       'accessor_or_proxy',
@@ -1227,7 +1198,8 @@ function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unkno
   }
 
   const record = value as Record<PropertyKey, unknown>;
-  if (currentScopeLifetime(record) || isLiveRuntimeHandlePlainObject(record)) {
+  // A field name or a method is not evidence that this envelope is an issued live handle.
+  if (currentScopeLifetime(record)) {
     return value;
   }
 
@@ -1253,10 +1225,22 @@ function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unkno
 /**
  * Synchronously copies and deeply freezes caller-supplied plain data structures at public entry
  * before any `await`, refusing Proxies and accessors without executing getters while preserving
- * non-plain instances and live runtime handles (A-P1, Static Rule A1).
+ * issued scope identities and live controls (A-P1, Static Rule A1).
  */
 export function freezeEntry<T>(value: T): T {
   return freezeEntryInner(value, new WeakMap<object, unknown>()) as T;
+}
+
+/** Keep the original HTTP/2 session identity for the physical admission check, never the caller's wrapper. */
+export function freezeTransportAdmission<T extends { readonly physicalConnection: object | null }>(
+  input: T
+): T {
+  const outer = assertPlainOuterObject(input, 'Transport admission');
+  const connection = readOwnDataField(outer, 'physicalConnection');
+  if (connection !== null && (typeof connection !== 'object' || types.isProxy(connection)))
+    throw new CoreWriteEntryError('accessor_or_proxy', 'Invalid physical connection.');
+  const { physicalConnection: _connection, ...facts } = input;
+  return Object.freeze({ ...freezeEntry(facts), physicalConnection: connection }) as T;
 }
 
 /** Inspect both recovery capabilities without cloning the identities checked at admission and post. */

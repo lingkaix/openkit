@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { canonicalJsonText } from '@openkit/protocol';
+import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import {
   HostDesiredSetSchema,
   HostObjectInventorySchema,
@@ -10,6 +10,7 @@ import {
 } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
+import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { observeHostLeaseRenewals } from '../storage/core-write-witness-transport.fixture.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
@@ -22,16 +23,26 @@ import {
   readNanoHostObjectBlob,
 } from '../storage/nanohost-desired-objects-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import {
   acquire,
   openImageSession,
   objectId as preparedId,
   success,
 } from '../test-support/core-write-witness-image.fixture.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
 import { writeOpenCoreIdleDeleteIntent } from '../test-support/open-core-idle-delete.js';
-import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
+import { closeTestCoreDb, createTestCoreDb, createTestStore } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { publishCoreJournal } from './core-journal-owner.js';
+import {
+  bindSchedulerExecutionAttemptSession,
+  createSchedulerExecutionAttempt,
+  finalizeSchedulerExecutionAttemptInput,
+} from './execution-attempt-records.js';
 import {
   createNanoHostObjectExchange,
   NanoHostObjectExchangeError,
@@ -105,6 +116,56 @@ function admitReadyConnection(
   });
 }
 
+/** Opens the scheduler attempt a Sandbox Run admission resolves. The spec must use the returned attempt. */
+async function openSandboxAttempt(
+  coreDb: ReturnType<typeof createTestCoreDb>,
+  binding: { readonly packageSnapshotId: string; readonly sandboxBindingRef: string }
+) {
+  const store = createTestStore({ dataRoot: coreDb.dataRoot });
+  const ownerUserId = ensureLocalUser(coreDb);
+  const { id: workspaceId } = await store.createWorkspace('Idle resident');
+  recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId });
+  const { id: threadId } = await store.createThread(workspaceId, 'Cleanup');
+  const admission = createSchedulerAdmissionEntry(coreDb, {
+    workspaceId,
+    threadId,
+    turnId: allocateEntityId('tu'),
+    queueEntryId: `queue-${workspaceId}`,
+    backendId: 'nanohost',
+    triggerActor: { kind: 'user', id: ownerUserId },
+    inputRef: {
+      owner: { kind: 'workspace', workspaceId },
+      inputId: 'in_witness',
+      digest: '1'.repeat(64),
+    },
+    requestedAgentId: 'agent_worker',
+  });
+  const { attemptId } = createSchedulerExecutionAttempt(coreDb, {
+    entry: admission,
+    preparationInput: {},
+  });
+  bindSchedulerExecutionAttemptSession(coreDb, {
+    attemptId,
+    launchId: allocateEntityId('launch'),
+  });
+  finalizeSchedulerExecutionAttemptInput(coreDb, {
+    attemptId,
+    inputRef: binding.packageSnapshotId,
+    bindingRef: binding.sandboxBindingRef,
+  });
+  return { attemptId };
+}
+
+function preparedBuildMeta(authoredArtifactId: string) {
+  return {
+    operation: 'image.build' as const,
+    authoredArtifactId,
+    authoredArtifactVersion: 1 as const,
+    authoredContentDigest: TEST_DIGEST,
+    inputDigest: TEST_DIGEST,
+  };
+}
+
 /** Records the Epoch sent bound a Ready session publishes before a Host claims an applied revision. */
 async function publishEpochSentBound(
   exchange: ReturnType<typeof createNanoHostObjectExchange>,
@@ -171,6 +232,24 @@ async function emitSandbox(
     )
   );
   expect(emitted.objects).toMatchObject([{ id, kind: 'sandbox', want: 'run' }]);
+  return emitted;
+}
+
+/** Binds an attempt the idle-delete witness already inserted, so admission can resolve it. */
+function finishSandboxAttempt(
+  coreDb: ReturnType<typeof createTestCoreDb>,
+  attemptId: string,
+  binding: { readonly packageSnapshotId: string; readonly sandboxBindingRef: string }
+) {
+  bindSchedulerExecutionAttemptSession(coreDb, {
+    attemptId,
+    launchId: allocateEntityId('launch'),
+  });
+  finalizeSchedulerExecutionAttemptInput(coreDb, {
+    attemptId,
+    inputRef: binding.packageSnapshotId,
+    bindingRef: binding.sandboxBindingRef,
+  });
 }
 
 afterEach(() => {
@@ -388,13 +467,7 @@ describe('nanohost desired objects store and exchange', () => {
           outputLimitBytes: 1024,
           timeLimitSeconds: 60,
         },
-        settlementMeta: {
-          operation: 'image.build',
-          authoredArtifactId: 'ar_00000000-0000-7ce7-b2d8-9d02176fb5b5',
-          authoredArtifactVersion: 1,
-          authoredContentDigest: TEST_DIGEST,
-          inputDigest: TEST_DIGEST,
-        },
+        settlementMeta: preparedBuildMeta('ar_00000000-0000-7ce7-b2d8-9d02176fb5b5'),
       });
 
       // Allow upsert to commit before Host syncs.
@@ -454,12 +527,12 @@ describe('nanohost desired objects store and exchange', () => {
       );
       expect(leaseRenewals).toBe(2);
       expect(settledImages).toEqual([{ objectId: buildId, digest: TEST_DIGEST }]);
-      // Core explicitly sends want='forget' so Host deletes the retained terminal object.
+      // The success reply is the committed Run. Forget is emitted on the next Sync, after the
+      // prepared-image handoff matches that desired metadata.
       expect(desired2.objects).toHaveLength(1);
-      expect(desired2.objects[0]).toMatchObject({ id: buildId, want: 'forget' });
+      expect(desired2.objects[0]).toMatchObject({ id: buildId, want: 'run' });
 
-      // Healthy Sync #3 confirms Host applied desired2.revision and dropped the build -> forgotten!
-      const healthySync3 = HostObjectInventorySchema.parse({
+      const forgetSync = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
           physicalEpoch: TEST_EPOCH,
@@ -468,6 +541,36 @@ describe('nanohost desired objects store and exchange', () => {
         },
         seq: 4,
         appliedRevision: desired2.revision,
+        health: { status: 'healthy', ownerReviewLagMs: 20 },
+        objects: [
+          {
+            id: buildId,
+            kind: 'image',
+            phase: 'succeeded',
+            attempt: 1,
+            result: { digest: TEST_DIGEST },
+          },
+        ],
+      });
+      const desiredForget = HostDesiredSetSchema.parse(
+        await exchange.exchange(
+          physicalConnection,
+          new TextEncoder().encode(JSON.stringify(forgetSync))
+        )
+      );
+      expect(desiredForget.objects).toHaveLength(1);
+      expect(desiredForget.objects[0]).toMatchObject({ id: buildId, want: 'forget' });
+
+      // The following Sync confirms Host applied that Forget and dropped the build.
+      const healthySync3 = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: 1,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 5,
+        appliedRevision: desiredForget.revision,
         health: { status: 'healthy', ownerReviewLagMs: 20 },
         objects: [],
       });
@@ -478,7 +581,7 @@ describe('nanohost desired objects store and exchange', () => {
         )
       );
       expect(desired3.objects).toEqual([]);
-      expect(desired3.revision).toBeGreaterThan(desired2.revision);
+      expect(desired3.revision).toBeGreaterThan(desiredForget.revision);
 
       const stored = readNanoHostDesiredObject(coreDb.sqlite, targetId, buildId);
       expect(stored?.want).toBe('forget');
@@ -534,19 +637,25 @@ describe('nanohost desired objects store and exchange', () => {
       const incarnationId = 'sbxi_01950000-0000-7000-8000-000000000001';
       const createReqId = '3'.repeat(64);
       const deleteReqId = '4'.repeat(64);
+      const packageSnapshotId = 'pkg_1';
+      const sandboxBindingRef = 'sbx-binding-1';
+      const { attemptId } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId,
+        sandboxBindingRef,
+      });
       const startPromise = exchange.startSandboxObject({
         spec: {
           incarnationId,
           sandboxId: incarnationId,
-          attemptId: 'att_1',
-          leaseId: 'att_1',
-          packageSnapshotId: 'pkg_1',
+          attemptId,
+          leaseId: attemptId,
+          packageSnapshotId,
           backendSessionId: incarnationId,
           originPhysicalEpoch: TEST_EPOCH,
           createRequestId: createReqId,
           deleteRequestId: deleteReqId,
           imageDigest: TEST_DIGEST,
-          sandboxBindingRef: 'sbx-binding-1',
+          sandboxBindingRef,
           sandboxIntegrationBindingRef: 'integration-binding-1',
           policyIntent: {},
           storage: {
@@ -878,7 +987,7 @@ describe('nanohost desired objects store and exchange', () => {
           readCoreDb: () => coreDb,
           onHealthySync: () => {},
           readSettledPreparedImage: async () => null,
-          settlePreparedImage: async () => {},
+          settlePreparedImage: imageSettlement(coreDb, storage),
           createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
         });
 
@@ -906,6 +1015,7 @@ describe('nanohost desired objects store and exchange', () => {
         operation: 'image.build',
         spec,
         dockerfileBody,
+        settlementMeta: preparedBuildMeta('ar_00000000-0000-7ce7-b2d8-9d02176fb5b7'),
       });
       expect(admitted.objectId).toBe(objectId);
 
@@ -955,9 +1065,8 @@ describe('nanohost desired objects store and exchange', () => {
           })
         )
       );
-      expect(sync1.objects[0]).toMatchObject({ id: objectId, want: 'forget' });
-
-      await instance2.exchange(
+      expect(sync1.objects[0]).toMatchObject({ id: objectId, want: 'run' });
+      const syncForget = await instance2.exchange(
         physicalConnection,
         new TextEncoder().encode(
           JSON.stringify({
@@ -969,6 +1078,33 @@ describe('nanohost desired objects store and exchange', () => {
             },
             seq: 3,
             appliedRevision: sync1.revision,
+            health: { status: 'healthy', ownerReviewLagMs: 10 },
+            objects: [
+              {
+                id: objectId,
+                kind: 'image',
+                phase: 'succeeded',
+                attempt: 1,
+                result: { digest: TEST_DIGEST },
+              },
+            ],
+          })
+        )
+      );
+      expect(syncForget.objects[0]).toMatchObject({ id: objectId, want: 'forget' });
+
+      await instance2.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 4,
+            appliedRevision: syncForget.revision,
             health: { status: 'healthy', ownerReviewLagMs: 10 },
             objects: [],
           })
@@ -1078,19 +1214,32 @@ describe('nanohost desired objects store and exchange', () => {
       });
 
       expect('reconcileDurableDesiredObjects' in exchange).toBe(false);
+      const packageSnapshotId = 'pkg_99';
+      const sandboxBindingRef = 'sbx-binding-99';
+      const attemptId = allocateEntityId('attempt');
+      await writeOpenCoreIdleDeleteIntent(coreDb, {
+        physicalEpoch: TEST_EPOCH,
+        targetId,
+        deploymentId,
+        incarnationId: activeSbxi,
+        deleteRequestId: deleteReqId,
+        attemptId,
+        sandboxBindingRef,
+      });
+      finishSandboxAttempt(coreDb, attemptId, { packageSnapshotId, sandboxBindingRef });
       await exchange.admitSandboxObject({
         spec: {
           incarnationId: activeSbxi,
           sandboxId: activeSbxi,
-          attemptId: 'attempt_01950000-0000-7000-8000-000000000399',
-          leaseId: 'attempt_01950000-0000-7000-8000-000000000399',
-          packageSnapshotId: 'pkg_99',
+          attemptId,
+          leaseId: attemptId,
+          packageSnapshotId,
           backendSessionId: activeSbxi,
           originPhysicalEpoch: TEST_EPOCH,
           createRequestId: 'c'.repeat(64),
           deleteRequestId: deleteReqId,
           imageDigest: TEST_DIGEST,
-          sandboxBindingRef: 'sbx-binding-99',
+          sandboxBindingRef,
           sandboxIntegrationBindingRef: 'integration-binding-99',
           policyIntent: {},
           storage: {
@@ -1101,15 +1250,6 @@ describe('nanohost desired objects store and exchange', () => {
             targets: [{ target: '/openkit/threads', volumeRef: 'vol_99' }],
           },
         },
-      });
-      await writeOpenCoreIdleDeleteIntent(coreDb, {
-        physicalEpoch: TEST_EPOCH,
-        targetId,
-        deploymentId,
-        incarnationId: activeSbxi,
-        deleteRequestId: deleteReqId,
-        attemptId: 'attempt_01950000-0000-7000-8000-000000000399',
-        sandboxBindingRef: 'sbx-binding-99',
       });
       await exchange.withdrawSandboxObject({
         incarnationId: activeSbxi,
@@ -1579,13 +1719,7 @@ describe('nanohost desired objects store and exchange', () => {
           outputLimitBytes: 1024,
           timeLimitSeconds: 60,
         },
-        settlementMeta: {
-          operation: 'image.build',
-          authoredArtifactId: 'ar_00000000-0000-7ce7-b2d8-9d02176fb5b6',
-          authoredArtifactVersion: 1,
-          authoredContentDigest: TEST_DIGEST,
-          inputDigest: TEST_DIGEST,
-        },
+        settlementMeta: preparedBuildMeta('ar_00000000-0000-7ce7-b2d8-9d02176fb5b6'),
       });
       await expect
         .poll(async () => (await exchange.readDesiredObject(targetId, buildId))?.want)
@@ -1645,12 +1779,9 @@ describe('nanohost desired objects store and exchange', () => {
           )
         )
       );
-      expect(desiredForget.revision).toBeGreaterThan(sync1.revision);
-      expect(desiredForget.objects).toMatchObject([{ id: buildId, want: 'forget' }]);
+      expect(desiredForget.objects).toMatchObject([{ id: buildId, want: 'run' }]);
       applyDesiredOnHostKernel(desiredForget);
-
-      // Host applies desiredForget.revision and omits the forgotten object -> Core closes tombstone.
-      const desiredAfterClosure = HostDesiredSetSchema.parse(
+      const emittedForget = HostDesiredSetSchema.parse(
         await exchange.exchange(
           physicalConnection,
           new TextEncoder().encode(
@@ -1665,6 +1796,40 @@ describe('nanohost desired objects store and exchange', () => {
                 seq: 3,
                 appliedRevision,
                 health: { status: 'healthy', ownerReviewLagMs: 10 },
+                objects: [
+                  {
+                    id: buildId,
+                    kind: 'image',
+                    phase: 'succeeded',
+                    attempt: 1,
+                    result: { digest: TEST_DIGEST },
+                  },
+                ],
+              })
+            )
+          )
+        )
+      );
+      expect(emittedForget.revision).toBeGreaterThan(sync1.revision);
+      expect(emittedForget.objects).toMatchObject([{ id: buildId, want: 'forget' }]);
+      applyDesiredOnHostKernel(emittedForget);
+
+      // Host applies the Forget revision and omits the object -> Core closes the tombstone.
+      const desiredAfterClosure = HostDesiredSetSchema.parse(
+        await exchange.exchange(
+          physicalConnection,
+          new TextEncoder().encode(
+            JSON.stringify(
+              HostObjectInventorySchema.parse({
+                schemaVersion: 1,
+                session: {
+                  physicalEpoch: TEST_EPOCH,
+                  connectionGeneration: 1,
+                  receiptStoreId: TEST_STORE,
+                },
+                seq: 4,
+                appliedRevision,
+                health: { status: 'healthy', ownerReviewLagMs: 10 },
                 objects: [],
               })
             )
@@ -1674,8 +1839,8 @@ describe('nanohost desired objects store and exchange', () => {
       expect(desiredAfterClosure.objects).toEqual([]);
       // Verify the Host kernel sees no same-revision canonical-byte mismatch before revision assertion.
       applyDesiredOnHostKernel(desiredAfterClosure);
-      expect(desiredAfterClosure.revision).toBeGreaterThan(desiredForget.revision);
-      expect(canonicalJsonText(desiredAfterClosure)).not.toBe(canonicalJsonText(desiredForget));
+      expect(desiredAfterClosure.revision).toBeGreaterThan(emittedForget.revision);
+      expect(canonicalJsonText(desiredAfterClosure)).not.toBe(canonicalJsonText(emittedForget));
 
       // Steady-state follow-up Sync with no tombstone closed keeps revision and canonical bytes identical.
       const desiredSteady = HostDesiredSetSchema.parse(
@@ -1690,7 +1855,7 @@ describe('nanohost desired objects store and exchange', () => {
                   connectionGeneration: 1,
                   receiptStoreId: TEST_STORE,
                 },
-                seq: 4,
+                seq: 5,
                 appliedRevision,
                 health: { status: 'healthy', ownerReviewLagMs: 10 },
                 objects: [],
@@ -1742,19 +1907,25 @@ describe('nanohost desired objects store and exchange', () => {
 
       const s1 = 'sbxi_01950000-0000-7000-8000-0000000000a1';
       const s2 = 'sbxi_01950000-0000-7000-8000-0000000000a2';
+      const packageSnapshotId = 'pkg-wrong-proof';
+      const sandboxBindingRef = 'bind-wrong-proof';
+      const { attemptId } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId,
+        sandboxBindingRef,
+      });
       await exchange.admitSandboxObject({
         spec: {
           incarnationId: s1,
           sandboxId: s1,
-          attemptId: 'attempt-wrong-proof',
-          leaseId: 'attempt-wrong-proof',
-          packageSnapshotId: 'pkg-wrong-proof',
+          attemptId,
+          leaseId: attemptId,
+          packageSnapshotId,
           backendSessionId: s1,
           originPhysicalEpoch: TEST_EPOCH,
           createRequestId: '6'.repeat(64),
           deleteRequestId: '7'.repeat(64),
           imageDigest: TEST_DIGEST,
-          sandboxBindingRef: 'bind-wrong-proof',
+          sandboxBindingRef,
           sandboxIntegrationBindingRef: 'int-wrong-proof',
           policyIntent: {},
           storage: {
@@ -1766,7 +1937,7 @@ describe('nanohost desired objects store and exchange', () => {
           },
         },
       });
-      await emitSandbox(exchange, physicalConnection, s1);
+      const emitted = await emitSandbox(exchange, physicalConnection, s1);
       expect(leaseRenewals).toBe(1);
       leaseRenewals = 0;
       await exchange.withdrawSandboxObject({
@@ -1774,8 +1945,8 @@ describe('nanohost desired objects store and exchange', () => {
         deleteRequestId: '7'.repeat(64),
       });
 
-      // Establish pre-post status (`unknown`) on S1 at seq=2, revision=2.
-      await exchange.exchange(
+      // Establish pre-post status (`unknown`) on S1 at seq=2. appliedRevision stays inside the sent bound.
+      const observed = await exchange.exchange(
         physicalConnection,
         new TextEncoder().encode(
           JSON.stringify({
@@ -1786,7 +1957,7 @@ describe('nanohost desired objects store and exchange', () => {
               receiptStoreId: TEST_STORE,
             },
             seq: 2,
-            appliedRevision: 2,
+            appliedRevision: emitted.revision,
             health: { status: 'healthy', ownerReviewLagMs: 0 },
             objects: [
               {
@@ -1820,7 +1991,7 @@ describe('nanohost desired objects store and exchange', () => {
                 receiptStoreId: TEST_STORE,
               },
               seq: 3,
-              appliedRevision: 2,
+              appliedRevision: observed.revision,
               health: { status: 'healthy', ownerReviewLagMs: 0 },
               objects: [
                 {
@@ -1970,19 +2141,25 @@ describe('nanohost desired objects store and exchange', () => {
 
       const s1 = 'sbxi_01950000-0000-7000-8000-0000000000b3';
       const otherEpoch = 'hepoch_01950000-0000-7000-8000-000000000099';
+      const packageSnapshotId = 'pkg-a3b';
+      const sandboxBindingRef = 'bind-a3b';
+      const { attemptId } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId,
+        sandboxBindingRef,
+      });
       await exchange.admitSandboxObject({
         spec: {
           incarnationId: s1,
           sandboxId: s1,
-          attemptId: 'attempt-a3b',
-          leaseId: 'attempt-a3b',
-          packageSnapshotId: 'pkg-a3b',
+          attemptId,
+          leaseId: attemptId,
+          packageSnapshotId,
           backendSessionId: s1,
           originPhysicalEpoch: TEST_EPOCH,
           createRequestId: 'create-a3b',
           deleteRequestId: 'e'.repeat(64),
           imageDigest: TEST_DIGEST,
-          sandboxBindingRef: 'bind-a3b',
+          sandboxBindingRef,
           sandboxIntegrationBindingRef: 'int-a3b',
           policyIntent: {},
           storage: {
@@ -1994,7 +2171,7 @@ describe('nanohost desired objects store and exchange', () => {
           },
         },
       });
-      await emitSandbox(exchange, physicalConnection, s1);
+      const emitted = await emitSandbox(exchange, physicalConnection, s1);
       expect(leaseRenewals).toBe(1);
       leaseRenewals = 0;
       await exchange.withdrawSandboxObject({
@@ -2014,7 +2191,7 @@ describe('nanohost desired objects store and exchange', () => {
                 receiptStoreId: TEST_STORE,
               },
               seq: 2,
-              appliedRevision: 2,
+              appliedRevision: emitted.revision,
               health: { status: 'healthy', ownerReviewLagMs: 0 },
               objects: [
                 {
@@ -2048,7 +2225,7 @@ describe('nanohost desired objects store and exchange', () => {
     }
   });
 
-  it('A9-a: rejects image.acquire succeeded status with invalid digest atomically without leaving lastStatus, seq, or health callback', async () => {
+  it('A9-a: a malformed image success is a per-object contradictory final and the Sync is accepted', async () => {
     const ttl = 79129;
     const renewals = observeHostLeaseRenewals(ttl);
     const f = await openImageSession(undefined, ttl);
@@ -2057,23 +2234,28 @@ describe('nanohost desired objects store and exchange', () => {
     await f.sync(1, 0);
     const baseline = renewals();
     expect(baseline).toBeGreaterThan(0);
-    await expect(
-      f.sync(2, admitted.revision, success({ digest: 'not-a-digest' }))
-    ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
+    const isolated = await f.sync(2, admitted.revision, success({ digest: 'not-a-digest' }));
+    expect(isolated.objects[0]).toMatchObject({ id: preparedId, want: 'absent' });
     expect(f.object(preparedId)).toMatchObject({
-      lastStatus: null,
-      lastObservedSeq: null,
-      want: 'run',
+      want: 'absent',
+      lastObservedSeq: 2,
+      lastStatus: { phase: 'failed', cause: 'contradictory_final' },
     });
-    expect(await f.receipt()).toBeNull();
-    expect(renewals() - baseline).toBe(0);
-    // A corrected resend with the same seq must succeed because the rejected Sync left no seq trace.
-    const corrected = await f.sync(2, admitted.revision, success({ digest: TEST_DIGEST }));
-    expect(corrected.objects[0]).toMatchObject({ id: preparedId, want: 'forget' });
     expect(await f.receipt()).toMatchObject({
-      outcome: { kind: 'success', imageDigest: TEST_DIGEST },
+      outcome: { kind: 'failure', failureCode: 'effect_failed' },
     });
     expect(renewals() - baseline).toBe(1);
+    // The accepted Sync published the Epoch sent bound. The corrected report is the next seq inside it.
+    const corrected = await f.sync(3, isolated.revision, success({ digest: TEST_DIGEST }));
+    expect(corrected.revision).toBeGreaterThanOrEqual(isolated.revision);
+    expect(f.object(preparedId)).toMatchObject({
+      want: 'absent',
+      lastStatus: { phase: 'failed' },
+    });
+    expect(await f.receipt()).toMatchObject({
+      outcome: { kind: 'failure', failureCode: 'effect_failed' },
+    });
+    expect(renewals() - baseline).toBe(2);
   });
 
   it('A9-b: rejects idle Delete exact_stop with incomplete writerObservation atomically without leaving lastStatus, seq, or health callback', async () => {
@@ -2109,19 +2291,32 @@ describe('nanohost desired objects store and exchange', () => {
 
       const s1 = 'sbxi_01950000-0000-7000-8000-0000000000b4';
       const deleteReqId = 'f'.repeat(64);
+      const packageSnapshotId = 'pkg-a9b';
+      const sandboxBindingRef = 'bind-a9b';
+      const attemptId = allocateEntityId('attempt');
+      await writeOpenCoreIdleDeleteIntent(coreDb, {
+        physicalEpoch: TEST_EPOCH,
+        targetId,
+        deploymentId,
+        incarnationId: s1,
+        deleteRequestId: deleteReqId,
+        attemptId,
+        sandboxBindingRef,
+      });
+      finishSandboxAttempt(coreDb, attemptId, { packageSnapshotId, sandboxBindingRef });
       await exchange.admitSandboxObject({
         spec: {
           incarnationId: s1,
           sandboxId: s1,
-          attemptId: 'attempt_01950000-0000-7000-8000-000000000394',
-          leaseId: 'attempt_01950000-0000-7000-8000-000000000394',
-          packageSnapshotId: 'pkg-a9b',
+          attemptId,
+          leaseId: attemptId,
+          packageSnapshotId,
           backendSessionId: s1,
           originPhysicalEpoch: TEST_EPOCH,
           createRequestId: 'create-a9b',
           deleteRequestId: deleteReqId,
           imageDigest: TEST_DIGEST,
-          sandboxBindingRef: 'bind-a9b',
+          sandboxBindingRef,
           sandboxIntegrationBindingRef: 'int-a9b',
           policyIntent: {},
           storage: {
@@ -2133,16 +2328,7 @@ describe('nanohost desired objects store and exchange', () => {
           },
         },
       });
-      await writeOpenCoreIdleDeleteIntent(coreDb, {
-        physicalEpoch: TEST_EPOCH,
-        targetId,
-        deploymentId,
-        incarnationId: s1,
-        deleteRequestId: deleteReqId,
-        attemptId: 'attempt_01950000-0000-7000-8000-000000000394',
-        sandboxBindingRef: 'bind-a9b',
-      });
-      await emitSandbox(exchange, physicalConnection, s1);
+      const emitted = await emitSandbox(exchange, physicalConnection, s1);
       expect(leaseRenewals).toBe(1);
       leaseRenewals = 0;
       await exchange.withdrawSandboxObject({
@@ -2163,7 +2349,7 @@ describe('nanohost desired objects store and exchange', () => {
                 receiptStoreId: TEST_STORE,
               },
               seq: 2,
-              appliedRevision: 2,
+              appliedRevision: emitted.revision,
               health: { status: 'healthy', ownerReviewLagMs: 0 },
               objects: [
                 {
@@ -2193,6 +2379,30 @@ describe('nanohost desired objects store and exchange', () => {
       expect((await exchange.readDesiredSet(targetId)).revision).toBe(2);
       expect(leaseRenewals).toBe(0);
 
+      const stoppedAt = '2026-12-13T00:00:00.000Z';
+      await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+        sqlite
+          .prepare(
+            `INSERT INTO sandbox_runtime_records (
+              sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
+              sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
+              max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state,
+              drain_state, cleanup_state, created_at, updated_at, idle_expires_at, stop_request_id
+            ) VALUES (?, 'host-1', ?, ?, 'int-a9b', 'compat', ?, 'shared-worker',
+              2, 2, 1, 'stopped', 'ready', 'accepting', 'clean', ?, ?, ?, ?)`
+          )
+          .run(
+            s1,
+            TEST_EPOCH,
+            sandboxBindingRef,
+            TEST_DIGEST,
+            stoppedAt,
+            stoppedAt,
+            stoppedAt,
+            deleteReqId
+          );
+      });
+
       // A corrected resend with the same seq=2 and complete writerObservation must succeed.
       const corrected = await exchange.exchange(
         physicalConnection,
@@ -2205,7 +2415,7 @@ describe('nanohost desired objects store and exchange', () => {
               receiptStoreId: TEST_STORE,
             },
             seq: 2,
-            appliedRevision: 2,
+            appliedRevision: emitted.revision,
             health: { status: 'healthy', ownerReviewLagMs: 0 },
             objects: [
               {
@@ -2230,8 +2440,45 @@ describe('nanohost desired objects store and exchange', () => {
           })
         )
       );
-      expect(corrected.objects[0]?.want).toBe('forget');
+      expect(corrected.objects[0]?.want).toBe('absent');
       expect(leaseRenewals).toBe(1);
+      const forgotten = await exchange.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 3,
+            appliedRevision: corrected.revision,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+            objects: [
+              {
+                id: s1,
+                kind: 'sandbox',
+                phase: 'absent',
+                proof: {
+                  kind: 'exact_stop',
+                  incarnationId: s1,
+                  sandboxId: s1,
+                  originPhysicalEpoch: TEST_EPOCH,
+                  observingPhysicalEpoch: TEST_EPOCH,
+                  writerObservation: {
+                    state: 'detached',
+                    storageRef: 'storage-a9b',
+                    scopeDigest: TEST_DIGEST,
+                    attachmentGeneration: 1,
+                  },
+                },
+              },
+            ],
+          })
+        )
+      );
+      expect(forgotten.objects[0]?.want).toBe('forget');
     } finally {
       coreDb.sqlite.close();
     }

@@ -50,18 +50,15 @@ import {
 } from './nanohost-transport-token.js';
 import {
   createNanoHostTransportTokenRecord,
-  getNanoHostTransportTokenRecord,
   type NanoHostTransportEnrollment,
   type NanoHostTransportTokenRecord,
   nanoHostTransportCommitState,
   type PreparedNanoHostTransportWriter,
-  prepareNanoHostTransportWriter,
   recordNanoHostTransportAudit,
   revokeNanoHostTransportTokenRecord,
   rotateNanoHostTransportTokenRecord,
   submitNanoHostTransportDecommission,
   submitNanoHostTransportEnrollment,
-  submitNanoHostTransportRevocation,
 } from './nanohost-transport-token-store.js';
 
 /**
@@ -162,78 +159,6 @@ export async function revokeAdmittedNanoHostInboundCredential(
 
   await fence();
   await outcome.value.acknowledgeAudit();
-}
-
-/** Revokes through the original writer, physical fencing and awaited lifecycle Audit. */
-export async function revokeNanoHostInboundCredential(
-  {
-    coreDb,
-    mode,
-    sessionAuthority,
-  }: {
-    readonly coreDb: CoreDb | undefined;
-    readonly mode: CoreMode;
-    readonly sessionAuthority?: NanoHostTransportSessionAuthority;
-  },
-  tokenId: string,
-  context: AdmittedOperationContext
-): Promise<void> {
-  const actor = context.actorRef;
-  if (mode !== 'server' || !coreDb)
-    throw new OperationError(
-      'nanohost_transport_storage_unavailable',
-      'NanoHost transport administration is unavailable.',
-      mode === 'server' ? 503 : 404
-    );
-
-  const admin = { ...publicOperationActor(context) };
-  const beforeSubmit = context.recheckAdmission;
-  let record: NanoHostTransportTokenRecord | null;
-  if (sessionAuthority) {
-    const prior = getNanoHostTransportTokenRecord(coreDb!, tokenId);
-    const writer = await prepareNanoHostTransportWriter(coreDb!);
-    await beforeSubmit?.();
-    try {
-      record = await submitNanoHostTransportRevocation(writer, tokenId, {}, admin);
-    } catch (error) {
-      if (nanoHostTransportCommitState(error) === 'unknown' && prior) {
-        try {
-          await fenceNanoHostTransportAuthority(
-            coreDb!,
-            sessionAuthority,
-            prior.ownerNanoHostIdentityId,
-            new Date().toISOString()
-          );
-        } catch {
-          // Process fencing ran first; readiness failure must preserve the original unknown commit.
-        }
-      }
-      throw error;
-    }
-    if (record)
-      await fenceNanoHostTransportAuthority(
-        coreDb!,
-        sessionAuthority,
-        record.ownerNanoHostIdentityId,
-        new Date().toISOString()
-      );
-  } else {
-    record = await revokeNanoHostTransportTokenRecord(coreDb!, tokenId, {}, admin, beforeSubmit);
-  }
-  if (!record) {
-    return failure(
-      'NanoHost transport token not found.',
-      'nanohost_transport_token_not_found',
-      404
-    );
-  }
-
-  await recordNanoHostTransportLifecycleAuditEvent(
-    coreDb!,
-    'nanohost.transport.revoke',
-    record,
-    actor.id
-  );
 }
 
 /**

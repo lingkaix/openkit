@@ -614,6 +614,7 @@ export {
   freezeCoreWriteCommand,
   freezeEntry,
   freezePlainEntryValue,
+  freezeTransportAdmission,
   projectFrozenCommandPayloadCopy,
 } from './core-write-command.js';
 export {

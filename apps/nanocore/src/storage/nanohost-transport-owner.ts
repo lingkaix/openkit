@@ -25,6 +25,7 @@ import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
   type ExactCloseIdentity,
+  freezeCallOptions,
   freezeEntry,
   freezePlainEntryValue,
   getDefaultRevokeConnectionCommands,
@@ -131,6 +132,7 @@ interface ActivePublicationEntry {
 export function createTargetPublicationBarrier(
   options: CreateTargetPublicationBarrierOptions = {}
 ): TargetPublicationBarrierController {
+  options = freezeEntry(options);
   const ownerName = options.owner ?? 'nanohost-transport-owner';
   const maxDiagnostics = options.maxDiagnostics ?? 256;
   let connectionRevoker = options.revokeConnectionCommands ?? getDefaultRevokeConnectionCommands();
@@ -151,6 +153,7 @@ export function createTargetPublicationBarrier(
   const diagnosticListeners = new Set<(diagnostic: TargetPublicationDiagnostic) => void>();
 
   const recordDiagnostic = (diagnostic: TargetPublicationDiagnostic): void => {
+    diagnostic = freezeEntry(diagnostic);
     diagnosticBuffer.push(diagnostic);
     if (diagnosticBuffer.length > maxDiagnostics) {
       diagnosticBuffer.shift();
@@ -215,6 +218,7 @@ export function createTargetPublicationBarrier(
     },
 
     completePublication(token, publishedGeneration): void {
+      token = freezeEntry(token);
       const entry = activeByTarget.get(token.targetId);
       if (!entry || entry.originalOccurrenceKey !== token.originalOccurrenceKey) {
         recordDiagnostic({
@@ -243,6 +247,7 @@ export function createTargetPublicationBarrier(
     },
 
     markPublicationLost(token, reason): void {
+      token = freezeEntry(token);
       const entry = activeByTarget.get(token.targetId);
       const isMatchingActive = entry?.originalOccurrenceKey === token.originalOccurrenceKey;
       if (isMatchingActive && entry) {
@@ -273,6 +278,8 @@ export function createTargetPublicationBarrier(
     },
 
     awaitPublished(targetId, deadline, signal): Promise<TargetPublicationWaitResult> {
+      deadline = freezeEntry(deadline);
+      signal = freezeCallOptions({ signal }).signal;
       const entry = activeByTarget.get(targetId);
       if (!entry) {
         return Promise.resolve({
@@ -374,6 +381,8 @@ export function createTargetPublicationBarrier(
     },
 
     revokeSessionSynchronously(binding, closeIdentity): void {
+      binding = freezeEntry(binding);
+      closeIdentity = freezeEntry(closeIdentity);
       revokedConnections.add(binding.connectionId);
       const slot = connectionSlots.get(binding.connectionId);
       if (slot) slot.state = 'closed';
@@ -390,6 +399,7 @@ export function createTargetPublicationBarrier(
     },
 
     isOriginalConnectionCurrent(expected): boolean {
+      expected = freezeEntry(expected);
       if (revokedConnections.has(expected.connectionId)) return false;
       const slot = connectionSlots.get(expected.connectionId);
       if (
@@ -459,6 +469,7 @@ export function createTargetPublicationBarrier(
     },
 
     async awaitAnyActivePublication(deadline, signal): Promise<TargetPublicationWaitResult> {
+      deadline = freezeEntry(deadline);
       let lastPublished = 0;
       for (;;) {
         const activeTargetIds = [...activeByTarget.keys()];
@@ -476,6 +487,7 @@ export function createTargetPublicationBarrier(
     },
 
     isOwnerTokenActive(token): boolean {
+      token = freezeEntry(token);
       const entry = activeByTarget.get(token.targetId);
       return entry !== undefined && entry.originalOccurrenceKey === token.originalOccurrenceKey;
     },
