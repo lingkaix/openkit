@@ -50,12 +50,21 @@ function tables(f: Fixture) {
       .all(),
   };
 }
-async function expectRefusal(f: Fixture, input: object) {
+async function expectRefusal(
+  f: Fixture,
+  input: object,
+  options?: { native?: boolean; stalePin?: boolean }
+) {
   const before = tables(f);
-  const result = await f.request(input);
+  const result = await f.request(input, options);
   expect(result.ok).toBe(false);
   expect(tables(f)).toEqual(before);
   return result;
+}
+function rawDesired(f: Fixture, id = objectId) {
+  return f.core.sqlite
+    .prepare('SELECT want, last_status_json FROM host_desired_objects WHERE object_id=?')
+    .get(id) as { want: string; last_status_json: string | null } | undefined;
 }
 function lastSent(f: Fixture) {
   return (
@@ -136,9 +145,12 @@ it('A-5 a stored image exact_stop cannot release a failed image handoff', async 
       'UPDATE host_desired_objects SET last_status_json=?, ever_contacted=2 WHERE object_id=?'
     )
     .run(JSON.stringify(imageStop), objectId);
-  await f.pump(true);
-  expect(f.object(objectId)?.want).toBe('absent');
-  expect(outbox(f)?.state).toBe('pending');
+  await expectRefusal(
+    f,
+    { kind: 'pump', targetId, objectId, handoffKind: 'image-prepared' },
+    { native: true }
+  );
+  expect(rawDesired(f)?.want).toBe('absent');
 });
 
 it('A-6 a contacted row with JSON null runSentRevision refuses the next empty sync', async () => {
@@ -199,7 +211,7 @@ it('A-7 a cleared failure status refuses a later success', async () => {
     .prepare('UPDATE host_desired_objects SET last_status_json=NULL WHERE object_id=?')
     .run(objectId);
   await expectRefusal(f, f.inventory(lastSent(f), success({ digest: imageDigest })));
-  expect(f.object(objectId)?.lastStatus?.phase).not.toBe('succeeded');
+  expect(rawDesired(f)?.last_status_json).toBeNull();
 });
 
 it('A-10 a Sandbox replay cannot clear deleteObligationRegistered', async () => {
