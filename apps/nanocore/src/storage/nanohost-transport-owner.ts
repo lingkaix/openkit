@@ -25,6 +25,7 @@ import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
   type ExactCloseIdentity,
+  freezeCallOptions,
   freezeEntry,
   freezePlainEntryValue,
   getDefaultRevokeConnectionCommands,
@@ -278,6 +279,7 @@ export function createTargetPublicationBarrier(
 
     awaitPublished(targetId, deadline, signal): Promise<TargetPublicationWaitResult> {
       deadline = freezeEntry(deadline);
+      signal = freezeCallOptions({ signal }).signal;
       const entry = activeByTarget.get(targetId);
       if (!entry) {
         return Promise.resolve({

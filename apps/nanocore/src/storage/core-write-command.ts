@@ -952,6 +952,30 @@ export interface FrozenCoreWriteCallOptions {
   readonly expectedTenure?: HostTenureBinding | null | undefined;
 }
 
+const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
+
+/** Keep cancellation live without retaining caller-controlled event methods across a wait. */
+function entrySignal(value: unknown): AbortSignal | undefined {
+  if (value === undefined) return undefined;
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    !types.isProxy(value) &&
+    Object.getPrototypeOf(value) === AbortSignal.prototype &&
+    !Object.hasOwn(value, 'aborted') &&
+    !Object.hasOwn(value, 'reason') &&
+    Reflect.ownKeys(value).every((key) => 'value' in Object.getOwnPropertyDescriptor(value, key)!)
+  ) {
+    try {
+      signalAborted.call(value); // Intrinsic brand check; the prototype alone is forgeable.
+      return AbortSignal.any([value as AbortSignal]);
+    } catch {
+      // A forged signal is invalid input, not a cancelled operation.
+    }
+  }
+  throw new CoreWriteEntryError('forbidden_value', 'An entry signal must be an AbortSignal.');
+}
+
 const ALLOWED_CALL_OPTION_KEYS = new Set<PropertyKey>([
   'signal',
   'deadline',
@@ -991,7 +1015,7 @@ export function freezeCallOptions<T extends FrozenCoreWriteCallOptions | undefin
     }
   }
 
-  const signal = readOwnDataField(outer, 'signal') as AbortSignal | undefined;
+  const signal = entrySignal(readOwnDataField(outer, 'signal'));
   const rawDeadline = readOwnDataField(outer, 'deadline');
   const rawOriginalKey = readOwnDataField(outer, 'originalKey');
   const rawExpectedTenure = readOwnDataField(outer, 'expectedTenure');
@@ -1164,7 +1188,8 @@ function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unkno
     if (types.isDate(value)) return new Date(Date.prototype.getTime.call(value));
     // Cancellation and atomic control words are live by contract. Command data
     // uses freezePlainEntryValue, which rejects shared memory altogether.
-    if (proto === AbortSignal.prototype || types.isSharedArrayBuffer(value)) return value;
+    if (proto === AbortSignal.prototype) return entrySignal(value);
+    if (types.isSharedArrayBuffer(value)) return value;
     // Reject arbitrary non-plain class instances (and any prototype accessors) without reading getters (R2 / RA01).
     throw new CoreWriteEntryError(
       'accessor_or_proxy',

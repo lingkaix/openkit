@@ -1696,7 +1696,7 @@ export function createCoreWriteEntry<
     ) => {
       try {
         const request = freezePlainEntryValue(rawRequest);
-        return executeBoundedSnapshotRead(request, signal);
+        return executeBoundedSnapshotRead(request, freezeCallOptions({ signal }).signal);
       } catch (error) {
         return Promise.reject(error);
       }
@@ -1704,7 +1704,7 @@ export function createCoreWriteEntry<
     readCaptureGate: (rawRequest: CaptureGateReadRequest, signal?: AbortSignal) => {
       try {
         const request = freezePlainEntryValue(rawRequest);
-        return executeBoundedCaptureGateRead(request, signal);
+        return executeBoundedCaptureGateRead(request, freezeCallOptions({ signal }).signal);
       } catch (error) {
         return Promise.reject(error);
       }
