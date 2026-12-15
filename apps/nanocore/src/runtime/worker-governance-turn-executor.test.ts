@@ -929,7 +929,7 @@ function releasedFixtureVolume(
 /** Binds the historical reservation fixture to a real, undispatched Core preparation. */
 async function prepareFixtureStorageAttachment(
   coreDb: CoreDb,
-  owner: Pick<NanoHostOwnerBinding, 'read' | 'writeStorageAttachment'>,
+  owner: Pick<NanoHostOwnerBinding, 'readSnapshot' | 'writeStorageAttachment'>,
   target: AdmittedWorkerStorageAttachment['target'],
   name: string
 ) {
@@ -950,7 +950,7 @@ async function prepareFixtureStorageAttachment(
   return {
     attemptId,
     target,
-    read: owner.read,
+    readSnapshot: owner.readSnapshot,
     write: owner.writeStorageAttachment,
     authorizeContributor: () => true,
     expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
@@ -5382,7 +5382,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         const attachment = {
           attemptId: attempt.attemptId,
           target,
-          read: owner.read,
+          readSnapshot: owner.readSnapshot,
           write: owner.writeStorageAttachment,
           authorizeContributor,
           expectedAttempt: { expectedAttemptBackendId: 'nanohost' },

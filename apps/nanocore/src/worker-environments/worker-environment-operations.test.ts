@@ -187,7 +187,7 @@ async function attachmentOwner(
   const owner: AdmittedWorkerStorageAttachment = {
     attemptId: attempt.attemptId,
     target: target.value,
-    read: admittedTestNanoHostRead(coreDb),
+    readSnapshot: value.owner.readSnapshot,
     write: value.owner.writeStorageAttachment,
     authorizeContributor: () => true,
     expectedAttempt: { expectedAttemptBackendId: 'nanohost' },

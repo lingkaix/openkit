@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
-import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
 import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
 import { publishWorkspaceCapture as acceptWorkspaceCapture } from '../runtime/workspace-capture-publication.js';
@@ -198,7 +197,7 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
     {
       attemptId: attempt.attemptId,
       target: readyTarget,
-      read: owner.read,
+      readSnapshot: owner.readSnapshot,
       write: owner.writeStorageAttachment,
       authorizeContributor,
       expectedAttempt: { expectedAttemptBackendId: 'nanohost' },

@@ -326,7 +326,7 @@ it('rolls back V1 on a pin abort or foreign incarnation, then refuses a second a
           sandboxId: nanoHostSandboxId(selectedIncarnation),
         },
         target,
-        read: value.read,
+        readSnapshot: value.owner.readSnapshot,
         write: value.owner.writeStorageAttachment,
         authorizeContributor: () => true,
         expectedAttempt: { expectedAttemptBackendId: 'nanohost' },

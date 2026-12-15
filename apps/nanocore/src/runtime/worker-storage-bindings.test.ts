@@ -19,10 +19,7 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { arm, observe, within } from '../storage/core-write-witness-journal.fixture.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import {
-  admittedTestNanoHostRead,
-  openAdmittedTestNanoHost,
-} from '../test-support/admitted-nanohost.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
@@ -272,7 +269,7 @@ async function admitAttachmentFixture(
   const owner: AdmittedWorkerStorageAttachment = {
     attemptId: attempt.attemptId,
     target: target.value,
-    read: admittedTestNanoHostRead(coreDb),
+    readSnapshot: value.owner.readSnapshot,
     write: value.owner.writeStorageAttachment,
     authorizeContributor: allowContributor,
     expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
@@ -698,14 +695,14 @@ describe('Worker storage bindings', () => {
       await shutdownControlStoreWorkerClient();
       throw new ControlStoreWorkerError('unavailable', 'unknown');
     });
-    const read = vi.fn<typeof owner.read>(() => {
+    const readSnapshot = vi.fn<typeof owner.readSnapshot>(async () => {
       throw new Error('The original owner is offline.');
     });
     const [outcome] = await Promise.allSettled([
-      createAndReserveWorkerStorageAttachment(coreDb, input, { ...owner, read, write }),
+      createAndReserveWorkerStorageAttachment(coreDb, input, { ...owner, readSnapshot, write }),
     ]);
     expect(write).toHaveBeenCalledTimes(1);
-    expect(read).not.toHaveBeenCalled();
+    expect(readSnapshot).not.toHaveBeenCalled();
     expect(
       independent.prepare('SELECT create_request_id FROM sandbox_runtime_records').pluck().all()
     ).toEqual([allocation.createRequestId]);

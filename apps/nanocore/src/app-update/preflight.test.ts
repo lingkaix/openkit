@@ -104,7 +104,7 @@ describe('content-free deployment maintenance preflight', () => {
           });
       }
     }
-    const result = observeAppUpdatePreflight({ coreDb, store, inflightCommands });
+    const result = await observeAppUpdatePreflight({ coreDb, store, inflightCommands });
     expect(result.counts).toEqual({
       runningTurns: 0,
       pendingTurns: 1,
@@ -157,7 +157,7 @@ describe('content-free deployment maintenance preflight', () => {
           cause: 'native-cleanup',
         });
       expect(
-        observeAppUpdatePreflight({ coreDb, store, inflightCommands: new WeakMap() })
+        await observeAppUpdatePreflight({ coreDb, store, inflightCommands: new WeakMap() })
       ).toMatchObject({
         state: 'busy',
         counts: {
