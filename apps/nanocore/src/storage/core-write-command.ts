@@ -1095,27 +1095,29 @@ const LIVE_HANDLE_METHOD_NAMES = new Set<string>([
 
 function isLiveRuntimeHandlePlainObject(value: Record<PropertyKey, unknown>): boolean {
   let fnCount = 0;
+  let live = false;
   for (const key of Reflect.ownKeys(value)) {
     const desc = Object.getOwnPropertyDescriptor(value, key);
     if (!desc || 'get' in desc || 'set' in desc || !('value' in desc)) {
       return false;
     }
     const v = desc.value;
-    if (key === 'sqlite' && v !== null && typeof v === 'object') return true;
-    if (key === 'inFlightReads' && v instanceof Set) return true;
-    if (key === 'hold' && v !== null && typeof v === 'object') return true;
-    if (key === 'binding' && v !== null && typeof v === 'object') return true;
+    if (v !== null && (typeof v === 'object' || typeof v === 'function') && types.isProxy(v)) {
+      throw new CoreWriteEntryError('accessor_or_proxy', 'Proxy values are refused at entry.');
+    }
+    if (key === 'sqlite' && v !== null && typeof v === 'object') live = true;
+    if (key === 'inFlightReads' && types.isSet(v)) live = true;
     if (key === 'buffer' && typeof v === 'object' && v !== null && types.isSharedArrayBuffer(v)) {
-      return true;
+      live = true;
     }
     if (typeof v === 'function') {
       fnCount += 1;
       if (fnCount >= 2 || (typeof key === 'string' && LIVE_HANDLE_METHOD_NAMES.has(key))) {
-        return true;
+        live = true;
       }
     }
   }
-  return false;
+  return live;
 }
 
 function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unknown {
@@ -1240,7 +1242,10 @@ function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unkno
       );
     }
     if (!desc.enumerable) continue;
-    copy[key] = freezeEntryInner(desc.value, seen);
+    Object.defineProperty(copy, key, {
+      value: freezeEntryInner(desc.value, seen),
+      enumerable: true,
+    });
   }
   return Object.freeze(copy);
 }
@@ -1252,4 +1257,28 @@ function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unkno
  */
 export function freezeEntry<T>(value: T): T {
   return freezeEntryInner(value, new WeakMap<object, unknown>()) as T;
+}
+
+/** Inspect both recovery capabilities without cloning the identities checked at admission and post. */
+export function snapshotRecovery<F extends object, B extends object>(call: {
+  readonly freeze: F;
+  readonly binding: B;
+}): Readonly<{ freeze: F; binding: B }> {
+  if (
+    !call ||
+    typeof call !== 'object' ||
+    types.isProxy(call) ||
+    Reflect.ownKeys(call).length !== 2
+  )
+    throw new CoreWriteEntryError('forbidden_value', 'Invalid recovery envelope.');
+  const freeze = Object.getOwnPropertyDescriptor(call, 'freeze')?.value;
+  const binding = Object.getOwnPropertyDescriptor(call, 'binding')?.value;
+  if (!freeze || !binding || typeof freeze !== 'object' || typeof binding !== 'object')
+    throw new CoreWriteEntryError(
+      'accessor_or_proxy',
+      'Recovery requires two own capability values.'
+    );
+  freezeEntry(freeze);
+  freezeEntry(binding);
+  return Object.freeze({ freeze, binding });
 }
