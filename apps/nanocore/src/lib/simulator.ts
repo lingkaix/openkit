@@ -1689,15 +1689,11 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
   ): Promise<TerminalTurnPublication> {
     if (!this.coreDb) return {};
     const turn = store.getTurnById(turnId);
-    const workspaceDb = openAdmittedWorkspaceReadDb(
-      this.coreDb.dataRoot,
-      workspaceIdForOwner(turn.owner)
+    return workerTurnTerminalPublication(
+      { dataRoot: this.coreDb.dataRoot, workspaceId: workspaceIdForOwner(turn.owner) },
+      turnId,
+      outcome
     );
-    try {
-      return await workerTurnTerminalPublication(workspaceDb, turnId, outcome);
-    } finally {
-      workspaceDb.sqlite.close();
-    }
   }
 
   /**

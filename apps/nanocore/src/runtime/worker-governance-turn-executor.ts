@@ -85,13 +85,11 @@ import {
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { receiveContextInfluence } from '../security/context-influence.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { NanoHostAcceptedFinalCommitment } from '../storage/core-journal-native.js';
 import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
 import {
-  bindWorkspaceSqlite,
   borrowAdmittedWorkspaceReadDb,
   type CoreDb,
   openAdmittedWorkspaceReadDb,
@@ -6934,17 +6932,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (!this.coreDb) throw new Error('Worker terminal journal requires Core lineage.');
     const turn = store.getTurnById(turnId);
     const workspaceId = workspaceIdForOwner(turn.owner);
-    // Preparing a terminal tuple reads authority; only its worker commit can write it.
-    const reader = openControlStoreProductReadHandle(
-      workspaceDbPath(this.coreDb.dataRoot, workspaceId),
-      turn.owner
+    return workerTurnTerminalPublication(
+      { dataRoot: this.coreDb.dataRoot, workspaceId },
+      turnId,
+      outcome,
+      attemptId
     );
-    const workspaceDb = bindWorkspaceSqlite(reader.sqlite, this.coreDb.dataRoot, workspaceId);
-    try {
-      return await workerTurnTerminalPublication(workspaceDb, turnId, outcome, attemptId);
-    } finally {
-      reader.close();
-    }
   }
 
   /**
