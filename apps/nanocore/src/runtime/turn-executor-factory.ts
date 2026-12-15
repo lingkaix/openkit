@@ -97,7 +97,6 @@ import {
   isControlWorkerCommitUnknown,
   readDurableOriginalCommitByKey,
 } from '../storage/lifecycle-commit-p03.js';
-import { createNanoHostCoreReads } from '../storage/nanohost-core-reads-factory.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
   type NanoHostWorkspaceCleanupProof,
@@ -787,9 +786,7 @@ function createNanoHostWorkerLifecycleRuntime(
   };
   executionReconciler = new ExecutionReconciler({
     coreDb,
-    ...(readNanoHostEnvironment
-      ? { nanoHost: createNanoHostCoreReads({ read: readNanoHostEnvironment }) }
-      : {}),
+    ...(nanoHostOwner?.state === 'ready' ? { nanoHost: nanoHostOwner.value.readSnapshot } : {}),
     advanceIdleCleanup,
     ...(nanoHostRecovery?.isRestartHeld ? { isRestartHeld: nanoHostRecovery.isRestartHeld } : {}),
   });

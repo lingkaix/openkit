@@ -1,3 +1,4 @@
+import { isMainThread } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -24,25 +25,29 @@ const resident = z.object({
   refusalDrained: z.union([z.literal(0), z.literal(1)]).transform((value) => value === 1),
 });
 
-/** The owning admission rechecks the captured query-only opening for each read. */
-export function createNanoHostCoreReads(owner: {
-  read<Value>(query: (sqlite: Database.Database) => Value): StorageResult<'nanohost', Value>;
-}): NanoHostCoreReads {
+/** Worker-local projection over the current verified Native transaction. */
+export function createNanoHostCoreReads(sqlite: Database.Database): NanoHostCoreReads {
+  if (isMainThread) throw new Error('Native journal reads require a storage worker.');
+  function read<Value>(select: () => Value): StorageResult<'nanohost', Value> {
+    try {
+      return { state: 'ready', value: select() };
+    } catch {
+      return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+    }
+  }
   return {
-    readTarget: (targetId) =>
-      owner.read((sqlite) => getNanoHostRuntimeTarget({ sqlite }, targetId)),
+    readTarget: (targetId) => read(() => getNanoHostRuntimeTarget({ sqlite }, targetId)),
     readBackendSession: (key) =>
-      owner.read((sqlite) =>
+      read(() =>
         'attemptId' in key
           ? getWorkerBackendSession({ sqlite }, key.attemptId)
           : getWorkerBackendSessionByPackage({ sqlite }, key.packageSnapshotId)
       ),
-    readCreator: (session) =>
-      owner.read((sqlite) => readNanoHostCreatorForSession({ sqlite }, session)),
+    readCreator: (session) => read(() => readNanoHostCreatorForSession({ sqlite }, session)),
     readOriginalStop: (requestId) =>
-      owner.read((sqlite) => readDurableOriginalCommitByKey(sqlite, `stop-complete:${requestId}`)),
+      read(() => readDurableOriginalCommitByKey(sqlite, `stop-complete:${requestId}`)),
     readResident: (binding) =>
-      owner.read((sqlite) => {
+      read(() => {
         const parsedBinding = bindingRef.parse(binding);
         const row = drizzle(sqlite).get(sql`
           SELECT sandbox_binding_ref AS binding, origin_physical_epoch AS origin,
@@ -58,7 +63,7 @@ export function createNanoHostCoreReads(owner: {
         return row === undefined ? null : resident.parse(row);
       }),
     listDrainingResidents: (after, limit) =>
-      owner.read((sqlite) => {
+      read(() => {
         const size = pageLimit.parse(limit);
         const rows =
           after === null

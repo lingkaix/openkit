@@ -50,6 +50,7 @@ import type {
 import { bindWorkspaceSqlite, type WorkspaceDb } from './db.js';
 import { serverStoragePath, workspaceDbPath } from './fs-layout.js';
 import {
+  createNanoHostCoreReads,
   executeBoundedSnapshotRead,
   executeCaptureGateRead,
   runInVerifiedShortSnapshot,
@@ -74,6 +75,13 @@ import {
 } from './task-execution-census.js';
 
 /** Only this worker can associate an owner query with an executable reader. */
+function requireIdleEvidence<Value>(
+  result: { state: 'ready'; value: Value } | { state: 'unavailable' }
+): Value {
+  if (result.state !== 'ready') throw new Error('Idle cleanup evidence unavailable.');
+  return result.value;
+}
+
 const ownerQueries = {
   'nanohost.rejected-evidence': (sqlite: Database.Database, workspaceId: string) =>
     listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, workspaceId),
@@ -115,6 +123,16 @@ const ownerQueries = {
     page: Parameters<typeof pageAttentionForRecipientInDb>[2]
   ) => pageAttentionForRecipientInDb(sqlite, userId, page, () => true),
   'nanohost.available': (_db: Database.Database) => true,
+  'nanohost.idle-creator': (
+    sqlite: Database.Database,
+    session: Parameters<ReturnType<typeof createNanoHostCoreReads>['readCreator']>[0]
+  ) => requireIdleEvidence(createNanoHostCoreReads(sqlite).readCreator(session)),
+  'nanohost.idle-stop': (sqlite: Database.Database, requestId: string) =>
+    requireIdleEvidence(createNanoHostCoreReads(sqlite).readOriginalStop(requestId)),
+  'nanohost.idle-resident': (sqlite: Database.Database, binding: string) =>
+    requireIdleEvidence(createNanoHostCoreReads(sqlite).readResident(binding)),
+  'nanohost.draining-residents': (sqlite: Database.Database, after: string | null) =>
+    requireIdleEvidence(createNanoHostCoreReads(sqlite).listDrainingResidents(after, 128)),
   'nanohost.resident-placement': (sqlite: Database.Database, storageRef: string) => {
     const binding = getWorkerStorageBinding({ sqlite }, { storageRef });
     const ref = binding?.currentSandboxBindingRef;

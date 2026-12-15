@@ -539,7 +539,6 @@ const operationTable = 'storage/core-write-operation-table.ts';
 const entryOwners = new Set([entry, client, exchange, transport, admission]);
 const mainEntryModules = new Set([
   ...entryOwners,
-  'storage/nanohost-core-reads-factory.ts',
   'storage/server-owner-bindings.ts',
   'storage/server-work-product-reads.ts',
   'storage/core-write-ports.ts',
@@ -1034,6 +1033,10 @@ function check(input, mainModules = []) {
   const fromMain = reachable(edges, [main, ...mainModules]);
   const fromWorker = reachable(edges, workerRoots);
   const workerOnly = (path) => fromWorker.has(path) && !fromMain.has(path);
+  // The former mixed factory is now an SQL owner. No live Main edge may reach it.
+  const nativeFactory = 'storage/nanohost-core-reads-factory.ts';
+  if (files.has(nativeFactory) && !workerOnly(nativeFactory))
+    add('A2iii', nativeFactory, 1, 'Native journal factory must be worker-only');
   for (const [path, position, detail] of wireAccess) {
     if (!workerOnly(path)) add('c', path, position, detail);
   }
