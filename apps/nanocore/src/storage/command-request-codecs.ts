@@ -209,12 +209,27 @@ export const SchedulerCredentialRefSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('session'), id: AuthenticationSessionIdSchema }).strict(),
 ]);
 
+/** Exact recorded response core for one `worker_environment.purge` receipt replay (V7/V8). */
+export const WorkerEnvironmentPurgeReceiptMetadataSchema = z
+  .object({
+    outcome: z.enum(['purged', 'retained', 'unknown']),
+    state: z.enum(['purge-pending', 'purged', 'unknown']),
+    revision: z.number().int().positive(),
+    updatedAt: z.string().min(1),
+  })
+  .strict();
+
+export type WorkerEnvironmentPurgeReceiptMetadata = z.infer<
+  typeof WorkerEnvironmentPurgeReceiptMetadataSchema
+>;
+
 /** Resource pointer stored for replaying an idempotent command response. */
 export interface CommandRequestResponse {
   kind: CommandRequestResponseKind;
   id: string;
   conversationMetadata?: ConversationCommandReceiptMetadata | undefined;
   credentialRef?: z.infer<typeof SchedulerCredentialRefSchema> | null | undefined;
+  purgeResult?: WorkerEnvironmentPurgeReceiptMetadata | undefined;
 }
 
 /** Persisted idempotency ledger record. */
@@ -396,7 +411,9 @@ export function readCommandResponseMetadata(command: CommandRequestName, json: s
 /** Only these commands have a closed extension. Conversation's stored shape predates the wrapper. */
 function commandMetadata(
   command: CommandRequestName,
-  input: string | Pick<CommandRequestResponse, 'credentialRef' | 'conversationMetadata'>
+  input:
+    | string
+    | Pick<CommandRequestResponse, 'credentialRef' | 'conversationMetadata' | 'purgeResult'>
 ) {
   switch (command) {
     case 'conversation.submit': {
@@ -412,6 +429,10 @@ function commandMetadata(
     case 'worker_environment.prepare':
       return z
         .strictObject({ credentialRef: SchedulerCredentialRefSchema.nullable() })
+        .parse(typeof input === 'string' ? JSON.parse(input) : input);
+    case 'worker_environment.purge':
+      return z
+        .strictObject({ purgeResult: WorkerEnvironmentPurgeReceiptMetadataSchema })
         .parse(typeof input === 'string' ? JSON.parse(input) : input);
     default:
       throw new Error('Unsupported command response metadata.');
@@ -435,9 +456,11 @@ export function commandRequestValues(record: CommandRequestRecord) {
     response_json:
       response.credentialRef !== undefined
         ? JSON.stringify({ credentialRef: response.credentialRef })
-        : response.conversationMetadata === undefined
-          ? null
-          : JSON.stringify(response.conversationMetadata),
+        : response.purgeResult !== undefined
+          ? JSON.stringify({ purgeResult: response.purgeResult })
+          : response.conversationMetadata === undefined
+            ? null
+            : JSON.stringify(response.conversationMetadata),
     created_at: record.createdAt,
     expires_at: record.expiresAt,
   };

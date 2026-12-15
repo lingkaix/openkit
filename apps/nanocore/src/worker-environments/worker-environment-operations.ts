@@ -553,42 +553,63 @@ export function createWorkerEnvironmentOperations(
                 commandRequestId: input.requestId,
               };
               if (inspectOnly) {
-                await dependencies.runtimeEffects.inspectStorage(effect);
-                // Frozen v3.1 (A10): Deleting never returns to Ready; unresolved Deleting settles via V8 (Deleting -> Lost).
-                outcome = 'unknown';
+                const inspection = await dependencies.runtimeEffects.inspectStorage(effect);
+                outcome = classifyPendingPurgeInspection(pending, inspection);
               } else {
                 const result = await dependencies.runtimeEffects.purgeStorage(effect);
                 outcome =
-                  result.storageRef === storageRef && result.state === 'purged'
-                    ? 'purged'
-                    : 'unknown';
+                  result.storageRef !== storageRef
+                    ? 'unknown'
+                    : result.state === 'purged'
+                      ? 'purged'
+                      : result.state === 'retained'
+                        ? 'retained'
+                        : 'unknown';
               }
             } catch {
               outcome = 'unknown';
             }
             if (!authorize()) throw refusal;
-            const settled = await settle({
-              expectedRevision: pending.revision,
-              outcome,
-              storageRef,
-              purgeAuthority: {
-                actor: context.actor,
-                workspaceId: context.workspaceId,
-                expectedBinding: {
-                  revision: pending.revision,
-                  attachmentGeneration: pending.attachmentGeneration,
-                  runtimeTargetId: pending.runtimeTargetId,
-                  deploymentId: pending.deploymentId,
-                  scopeDigest: pending.scopeDigest,
-                  layoutDigest: pending.layoutDigest,
+            const deleteDeadlineMs = pending.deleteDeadlineAt
+              ? Date.parse(pending.deleteDeadlineAt)
+              : Number.NaN;
+            const v8DeadlineExpired =
+              Number.isFinite(deleteDeadlineMs) && deleteDeadlineMs <= Date.now();
+            let settled: WorkerStorageBinding;
+            let responseOutcome: 'purged' | 'retained' | 'unknown';
+            if (outcome === 'purged' || v8DeadlineExpired) {
+              responseOutcome = outcome === 'purged' ? 'purged' : 'unknown';
+              settled = await settle({
+                expectedRevision: pending.revision,
+                outcome: responseOutcome,
+                storageRef,
+                purgeAuthority: {
+                  actor: context.actor,
+                  workspaceId: context.workspaceId,
+                  expectedBinding: {
+                    revision: pending.revision,
+                    attachmentGeneration: pending.attachmentGeneration,
+                    runtimeTargetId: pending.runtimeTargetId,
+                    deploymentId: pending.deploymentId,
+                    scopeDigest: pending.scopeDigest,
+                    layoutDigest: pending.layoutDigest,
+                  },
                 },
-              },
-            }).catch((error: unknown) => {
-              throw refusal ?? purgeWriteError(error);
-            });
-            const response = purgeResponse(input.requestId, settled, outcome);
+              }).catch((error: unknown) => {
+                throw refusal ?? purgeWriteError(error);
+              });
+            } else {
+              // V7/V8: without erasure proof or a V8 trigger, Deleting stays unchanged (no write).
+              settled = pending;
+              responseOutcome = outcome;
+            }
+            const response = purgeResponse(input.requestId, settled, responseOutcome);
             if (dependencies.store.getDataRoot() !== null) {
               const { responseKind, ...originalReceipt } = receipt;
+              const recordedState =
+                settled.state === 'purged' || settled.state === 'unknown'
+                  ? settled.state
+                  : 'purge-pending';
               await dependencies.store.publishCommandReceipt({
                 ...originalReceipt,
                 command: 'worker_environment.purge',
@@ -597,7 +618,16 @@ export function createWorkerEnvironmentOperations(
                   storageRef,
                   workspaceId: context.workspaceId,
                 },
-                response: { kind: 'worker_environment', id: response.storageRef },
+                response: {
+                  kind: 'worker_environment',
+                  id: response.storageRef,
+                  purgeResult: {
+                    outcome: responseOutcome,
+                    state: recordedState,
+                    revision: settled.revision,
+                    updatedAt: settled.updatedAt,
+                  },
+                },
               });
             }
             return response;
@@ -622,13 +652,27 @@ export function createWorkerEnvironmentOperations(
               'Worker environment purge receipt is incomplete.'
             );
           }
+          const recorded = record.response.purgeResult;
+          const effectiveState = recorded ? recorded.state : binding.state;
           if (
-            binding.state !== 'purged' &&
+            effectiveState !== 'purged' &&
             !binding.contributors.every(contributorAuthorizer(dependencies.store, context))
           ) {
             throw new WorkerEnvironmentOperationError(
               'not_found',
               'Worker environment was not found.'
+            );
+          }
+          if (recorded) {
+            return purgeResponse(
+              input.requestId,
+              {
+                ...binding,
+                state: recorded.state,
+                revision: recorded.revision,
+                updatedAt: recorded.updatedAt,
+              },
+              recorded.outcome
             );
           }
           const outcome =
@@ -650,12 +694,21 @@ export function createWorkerEnvironmentOperations(
         store: dependencies.store,
       });
       requireOperationAuthority(dependencies.coreDb, context, true);
-      if (response.environment !== null)
-        readBinding(
-          context.workspaceId,
-          response.storageRef,
-          contributorAuthorizer(dependencies.store, context)
+      if (response.environment !== null) {
+        const current = observe((sqlite) =>
+          getWorkerStorageBinding({ sqlite }, { storageRef: response.storageRef })
         );
+        if (
+          !current ||
+          current.workspaceId !== context.workspaceId ||
+          !current.contributors.every(contributorAuthorizer(dependencies.store, context))
+        ) {
+          throw new WorkerEnvironmentOperationError(
+            'not_found',
+            'Worker environment was not found.'
+          );
+        }
+      }
       return response;
     },
   };
@@ -715,6 +768,50 @@ function hasSurvivingWork(
   } catch (error) {
     throw purgeDecisionError(error);
   }
+}
+
+/** Classifies a pending-purge Host inspection into erasure proof (V7), exact retention, or unknown. */
+function classifyPendingPurgeInspection(
+  pending: WorkerStorageBinding,
+  inspection: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectStorage']>>
+): 'purged' | 'retained' | 'unknown' {
+  if (inspection.storageRef !== pending.storageRef) return 'unknown';
+  if (
+    inspection.state === 'missing' &&
+    inspection.attachment === null &&
+    (inspection.scopeDigest === null || inspection.scopeDigest === pending.scopeDigest) &&
+    (inspection.layoutDigest === null || inspection.layoutDigest === pending.layoutDigest)
+  ) {
+    return 'purged';
+  }
+  if (
+    inspection.state !== 'available' ||
+    inspection.attachment !== null ||
+    inspection.scopeDigest !== pending.scopeDigest ||
+    inspection.layoutDigest !== pending.layoutDigest
+  ) {
+    return 'unknown';
+  }
+  if (inspection.targets.length !== pending.targets.length) return 'unknown';
+  const expectedTargets = new Map(
+    pending.targets.map((target) => [target.target, target] as const)
+  );
+  const seenTargets = new Set<string>();
+  const seenVolumes = new Set<string>();
+  for (const actual of inspection.targets) {
+    if (seenTargets.has(actual.target) || seenVolumes.has(actual.volumeRef)) return 'unknown';
+    const expected = expectedTargets.get(actual.target);
+    if (
+      !expected ||
+      expected.volumeRef !== actual.volumeRef ||
+      expected.initialized !== actual.initialized
+    ) {
+      return 'unknown';
+    }
+    seenTargets.add(actual.target);
+    seenVolumes.add(actual.volumeRef);
+  }
+  return seenTargets.size === expectedTargets.size ? 'retained' : 'unknown';
 }
 
 /** Projects one durable purge settlement into its bounded command response. */

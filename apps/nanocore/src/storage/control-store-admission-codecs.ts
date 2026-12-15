@@ -416,6 +416,14 @@ const environmentReceipt = z.discriminatedUnion('command', [
     response: z.strictObject({
       kind: z.literal('worker_environment'),
       id: WorkerStorageTargetIdSchema,
+      purgeResult: z
+        .strictObject({
+          outcome: z.enum(['purged', 'retained', 'unknown']),
+          state: z.enum(['purge-pending', 'purged', 'unknown']),
+          revision: z.number().int().positive(),
+          updatedAt: z.string().min(1),
+        })
+        .optional(),
     }),
   }),
 ]);

@@ -373,7 +373,12 @@ export function applyControlWorkerStorageBinding(
     admitted.pinOriginalReservation(binding);
     return binding;
   }
-  if (input.kind === 'purge-settle' && (input.hostProof || input.lossReason)) {
+  if (
+    input.kind === 'purge-settle' &&
+    (input.hostProof ||
+      input.lossReason ||
+      (input.outcome !== 'purged' && volumeProgram && db.scope !== 'core'))
+  ) {
     assertControlProductWriter(db.sqlite);
     if (db.scope === 'core' || !volumeProgram) throw new ControlProductPreconditionError();
     const binding = getWorkerStorageBinding(db, { storageRef: input.storageRef });
@@ -404,13 +409,15 @@ export function applyControlWorkerStorageBinding(
         throw new ControlProductPreconditionError();
     }
     const result = applyLocalWorkerStorageBinding(db, input, admitted);
-    if (!input.lossReason) return result;
+    const deleteLossReason =
+      input.lossReason ?? (input.outcome !== 'purged' ? 'unresolved_cleanup' : undefined);
+    if (!deleteLossReason) return result;
     volumeProgram(db.sqlite, [
       {
         mode: 'run',
         sql: `UPDATE worker_storage_bindings SET delete_loss_reason = ?
       WHERE storage_ref = ? AND revision = ? AND state = 'unknown'`,
-        parameters: [input.lossReason, binding.storageRef, result.revision],
+        parameters: [deleteLossReason, binding.storageRef, result.revision],
         expectChanges: 1,
       },
     ]);
