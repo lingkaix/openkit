@@ -9,6 +9,7 @@ import {
   formatCoreWriteReceiptKey,
   sameCoreWriteOriginalKey as originalKeysEqual,
 } from './core-write-original-key.js';
+import { runExactChanges } from './exact-changes.js';
 
 /**
  * Internal verb scope stored in `idempotency_requests.command_name` for deciding write receipts
@@ -303,27 +304,43 @@ export function acknowledgeDecidingReceiptsInTx(
   if (ownerKind === 'nanohost-native-original-owner') {
     if (!hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits')) return 0;
     for (const stamp of stamps) {
-      updated += orm.run(sql`
+      const pending = sql`WHERE original_key = ${stamp.requestKey}
+          AND object_name = 'CoreWriteReceipt'
+          AND acknowledged_at IS NULL`;
+      if (
+        !orm.get(sql`SELECT 1 FROM lifecycle_original_commits ${pending}
+      `)
+      )
+        continue;
+      updated += runExactChanges(1, 'acknowledge Native receipt', () =>
+        orm.run(sql`
         UPDATE lifecycle_original_commits
         SET acknowledged_at = COALESCE(acknowledged_at, ${stamp.acknowledgedAt}),
             expires_at = COALESCE(expires_at, ${stamp.expiresAt})
-        WHERE original_key = ${stamp.requestKey}
-          AND object_name = 'CoreWriteReceipt'
-          AND acknowledged_at IS NULL
-      `).changes;
+        ${pending}
+      `)
+      ).changes;
     }
     return updated;
   }
   if (!hasReceiptOwnerTable(sqlite, 'idempotency_requests')) return 0;
   for (const stamp of stamps) {
-    updated += orm.run(sql`
+    const pending = sql`WHERE request_key = ${stamp.requestKey}
+        AND command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME}
+        AND acknowledged_at IS NULL`;
+    if (
+      !orm.get(sql`SELECT 1 FROM idempotency_requests ${pending}
+    `)
+    )
+      continue;
+    updated += runExactChanges(1, 'acknowledge Core receipt', () =>
+      orm.run(sql`
       UPDATE idempotency_requests
       SET acknowledged_at = COALESCE(acknowledged_at, ${stamp.acknowledgedAt}),
           expires_at = COALESCE(expires_at, ${stamp.expiresAt})
-      WHERE request_key = ${stamp.requestKey}
-        AND command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME}
-        AND acknowledged_at IS NULL
-    `).changes;
+      ${pending}
+    `)
+    ).changes;
   }
   return updated;
 }
@@ -494,7 +511,8 @@ export function recordDecidingReceiptInTx(
   if (input.ownerKind === 'nanohost-native-original-owner') {
     if (hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits')) {
       receiptSeq = nextReceiptSeqInTx(sqlite, 'lifecycle_original_commits');
-      drizzle(sqlite).run(sql`
+      runExactChanges(1, 'insert Native receipt', () =>
+        drizzle(sqlite).run(sql`
         INSERT INTO lifecycle_original_commits (
           original_key, owner_module, object_name, edge_id, request_id,
           committed_state, intent_json, receipt_digest, committed_at,
@@ -504,12 +522,14 @@ export function recordDecidingReceiptInTx(
           ${input.disposition}, ${responseJson}, ${input.inputDigest}, ${input.observedAt},
           NULL, NULL, ${receiptSeq}
         )
-      `);
+      `)
+      );
     }
   } else if (hasReceiptOwnerTable(sqlite, 'idempotency_requests')) {
     receiptSeq = nextReceiptSeqInTx(sqlite, 'idempotency_requests');
     const scopeJson = JSON.stringify(input.originalKey);
-    drizzle(sqlite).run(sql`
+    runExactChanges(1, 'insert Core receipt', () =>
+      drizzle(sqlite).run(sql`
       INSERT INTO idempotency_requests (
         request_key, command_name, request_id, scope_json, input_hash,
         response_kind, response_id, response_json, created_at,
@@ -519,7 +539,8 @@ export function recordDecidingReceiptInTx(
         ${input.inputDigest}, ${input.disposition}, ${input.originalKey.key}, ${responseJson},
         ${input.observedAt}, NULL, NULL, ${receiptSeq}
       )
-    `);
+    `)
+    );
   }
 
   return {
@@ -549,14 +570,16 @@ function advanceReceiptPruneHorizonInTx(
     Number.isFinite(maxDeletedCreatedAtMs) && maxDeletedCreatedAtMs > 0
       ? Math.floor(maxDeletedCreatedAtMs)
       : Date.now();
-  drizzle(sqlite).run(sql`
+  runExactChanges(1, 'advance receipt prune horizon', () =>
+    drizzle(sqlite).run(sql`
     INSERT INTO receipt_prune_horizon (id, pruned_through_seq, pruned_through_ms, prune_generation)
     VALUES (1, ${maxDeletedSeq}, ${prunedThroughMs}, 1)
     ON CONFLICT(id) DO UPDATE SET
       pruned_through_seq = MAX(pruned_through_seq, excluded.pruned_through_seq),
       pruned_through_ms = MAX(pruned_through_ms, excluded.pruned_through_ms),
       prune_generation = prune_generation + 1
-  `);
+  `)
+  );
 }
 
 /** Prunes only settled, explicitly acknowledged receipts whose replay window has ended, advancing `receipt_prune_horizon` in the same tx (R6, RA08, RA09). */
@@ -592,18 +615,18 @@ export function pruneSettledDecidingReceiptsInTx(
     for (const row of rows) {
       if (deleted >= limit) break;
       if (excluded.has(row.requestKey)) continue;
-      const changes = orm.run(
-        sql`DELETE FROM lifecycle_original_commits WHERE original_key = ${row.requestKey} AND acknowledged_at IS NOT NULL`
-      ).changes;
-      if (changes > 0) {
-        deleted += changes;
-        if (typeof row.receiptSeq === 'number' && row.receiptSeq > maxDeletedSeq) {
-          maxDeletedSeq = row.receiptSeq;
-        }
-        const createdMs = Date.parse(row.committedAt);
-        if (Number.isFinite(createdMs) && createdMs > maxDeletedCreatedAtMs) {
-          maxDeletedCreatedAtMs = createdMs;
-        }
+      runExactChanges(1, 'prune Native receipt', () =>
+        orm.run(
+          sql`DELETE FROM lifecycle_original_commits WHERE original_key = ${row.requestKey} AND acknowledged_at IS NOT NULL`
+        )
+      );
+      deleted++;
+      if (typeof row.receiptSeq === 'number' && row.receiptSeq > maxDeletedSeq) {
+        maxDeletedSeq = row.receiptSeq;
+      }
+      const createdMs = Date.parse(row.committedAt);
+      if (Number.isFinite(createdMs) && createdMs > maxDeletedCreatedAtMs) {
+        maxDeletedCreatedAtMs = createdMs;
       }
     }
     if (deleted > 0) {
@@ -638,18 +661,18 @@ export function pruneSettledDecidingReceiptsInTx(
   for (const row of rows) {
     if (deleted >= limit) break;
     if (excluded.has(row.requestKey)) continue;
-    const changes = orm.run(
-      sql`DELETE FROM idempotency_requests WHERE request_key = ${row.requestKey} AND command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME} AND acknowledged_at IS NOT NULL`
-    ).changes;
-    if (changes > 0) {
-      deleted += changes;
-      if (typeof row.receiptSeq === 'number' && row.receiptSeq > maxDeletedSeq) {
-        maxDeletedSeq = row.receiptSeq;
-      }
-      const createdMs = Date.parse(row.createdAt);
-      if (Number.isFinite(createdMs) && createdMs > maxDeletedCreatedAtMs) {
-        maxDeletedCreatedAtMs = createdMs;
-      }
+    runExactChanges(1, 'prune Core receipt', () =>
+      orm.run(
+        sql`DELETE FROM idempotency_requests WHERE request_key = ${row.requestKey} AND command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME} AND acknowledged_at IS NOT NULL`
+      )
+    );
+    deleted++;
+    if (typeof row.receiptSeq === 'number' && row.receiptSeq > maxDeletedSeq) {
+      maxDeletedSeq = row.receiptSeq;
+    }
+    const createdMs = Date.parse(row.createdAt);
+    if (Number.isFinite(createdMs) && createdMs > maxDeletedCreatedAtMs) {
+      maxDeletedCreatedAtMs = createdMs;
     }
   }
   if (deleted > 0) {

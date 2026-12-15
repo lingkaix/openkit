@@ -540,7 +540,7 @@ import {
 } from './nanohost-desired-objects-codecs.js';
 import {
   readNanoHostDesiredObject,
-  readNanoHostDesiredSet,
+  readNanoHostLastSync,
 } from './nanohost-desired-objects-native.js';
 import {
   applyNanoHostRuntimeTargetMutation,
@@ -6549,7 +6549,7 @@ function flush(owner: OwnedDatabase): void {
           request.input.mutation.kind === 'apply-sync'
         ) {
           const { targetId, inventory } = request.input.mutation;
-          const last = readNanoHostDesiredSet(sqlite, targetId).lastSync;
+          const last = readNanoHostLastSync(sqlite, targetId);
           const cursor = owner.hostSyncCursorByTarget.get(targetId);
           if (
             [last, cursor].some(

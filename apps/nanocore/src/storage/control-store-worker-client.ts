@@ -3788,7 +3788,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         return run(core, coreOpeningRequestId, nativeIdentity);
       };
 
-      const admitRetirementInspection: NanoHostOwnerBinding['admitRetirementInspection'] = (
+      const admitRetirementInspection: NanoHostOwnerBinding['admitRetirementInspection'] = async (
         rawInput
       ) => {
         const input = freezeEntry(rawInput);
