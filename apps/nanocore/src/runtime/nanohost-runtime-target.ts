@@ -76,25 +76,6 @@ export async function upsertNanoHostRuntimeTarget(
   }))!;
 }
 
-/** Persists the original monotone close only after Main has fenced process authority. */
-export async function recordNanoHostRuntimeTargetConnectionClose(
-  db: CoreDb,
-  input: Parameters<typeof records.recordNanoHostRuntimeTargetConnectionClose>[1]
-) {
-  return (await publishRuntimeTarget(db, {
-    kind: 'close',
-    targetId: input.targetId,
-    closedGeneration: input.closedGeneration,
-    authoritativeGeneration: input.authoritativeGeneration,
-    observedAt: input.observedAt,
-  }))!;
-}
-
-/** P07: exact readiness close, not an eligibility or physical absence proof. */
-export type HostsPort = (
-  input: Parameters<typeof recordNanoHostRuntimeTargetConnectionClose>[1]
-) => ReturnType<typeof recordNanoHostRuntimeTargetConnectionClose>;
-
 /** Selects and fences the sole current target inside one native deciding section. */
 export async function fenceNanoHostRuntimeTargetAfterRestart(db: CoreDb, observedAt: string) {
   return await publishRuntimeTarget(db, { kind: 'restart', observedAt });
