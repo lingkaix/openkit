@@ -295,6 +295,7 @@ it('RB17 WB5 a journal advance with no advanceRequestId cannot use the admission
       f.core,
       {
         kind: 'host-desired-objects',
+        // @ts-expect-error RB17 also sends this missing-ID input to the live journal.
         mutation: {
           kind: 'advance-want',
           targetId,

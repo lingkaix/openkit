@@ -380,6 +380,7 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
       // External schema rejects want: 'forget' on advance-want.
       const badForget = ControlNanoHostDesiredObjectsInputSchema.safeParse({
         kind: 'advance-want',
+        advanceRequestId: 'external-forget',
         targetId,
         objectId: 'img-bad-1',
         want: 'forget',
@@ -389,6 +390,7 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
       // External schema rejects caller-supplied settledAt on advance-want.
       const badSettledAt = ControlNanoHostDesiredObjectsInputSchema.safeParse({
         kind: 'advance-want',
+        advanceRequestId: 'external-settled-at',
         targetId,
         objectId: 'img-bad-1',
         want: 'absent',
@@ -443,6 +445,7 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
           kind: 'host-desired-objects',
           mutation: {
             kind: 'advance-want',
+            advanceRequestId: 'mutation-forget',
             targetId,
             objectId: spec.incarnationId,
             want: 'forget',

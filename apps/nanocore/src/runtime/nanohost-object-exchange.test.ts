@@ -202,6 +202,7 @@ describe('nanohost desired objects store and exchange', () => {
       // Monotonic want transition run -> absent succeeds, absent -> run fails closed.
       const r2 = await mutateHostDesiredObjects(coreDb, {
         kind: 'advance-want',
+        advanceRequestId: 'image-1-withdraw',
         targetId,
         objectId: 'img-1',
         want: 'absent',
@@ -210,6 +211,7 @@ describe('nanohost desired objects store and exchange', () => {
       await expect(
         mutateHostDesiredObjects(coreDb, {
           kind: 'advance-want',
+          advanceRequestId: 'image-1-reverse',
           targetId,
           objectId: 'img-1',
           want: 'run',
