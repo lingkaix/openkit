@@ -273,14 +273,14 @@
       "gapOrLimit": "The extension stores hash-only transport metadata. Deployment alone selects no Host. The configured default still determines the enrollment and runtime-target operations."
     },
     {
-      "family": "NanoHost desired-object exchange and build-input blobs",
-      "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `nanohost_desired_revisions`, `nanohost_desired_objects`, `nanohost_object_blobs`",
-      "predecessorOwner": "NanoHost Object Exchange owner (docs/decisions/20261213-nanohost_object_exchange.md; docs/core/nanohost-object-contract.json); NanoHost extension physical owner (C/storage/nanohost-store-descriptor.ts); docs/core/runtime-model.md",
-      "class": "canonical desired-set revision, monotonic object want and non-secret build-input blobs",
-      "versionMarkerOrIdentity": "J(extensions/nanohost); FORMAT-01..03 in docs/decisions/20261213-nanohost_object_exchange.md; exact spec digest and monotonic want",
-      "readerBoundary": "C/storage/nanohost-desired-objects-native.ts validates closed kind/want/status shapes, immutable spec digests, monotonic want transitions (run -> absent -> forget), the 64-object desired-set cap, and the 256 KiB non-secret build-input blob bound. Bulk and secret transfer payloads never enter these tables.",
-      "fixtureSources": "C/runtime/nanohost-object-exchange.test.ts; C/storage/migrate.test.ts",
-      "gapOrLimit": "Fresh-install v0.2.0 format pending engineer format sign-off before v0.2.0 final; no prerelease carriage migration applies."
+      "family": "NanoHost receipt prune horizon",
+      "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `receipt_prune_horizon`",
+      "predecessorOwner": "NanoHost extension physical owner (C/storage/nanohost-store-descriptor.ts); C/storage/core-write-receipts.ts; W1 oracle (w1-entry-compare-1214.md, ruling 4a)",
+      "class": "canonical deciding-receipt prune watermark for horizon-faithful readback",
+      "versionMarkerOrIdentity": "J(extensions/nanohost); single-row receipt_prune_horizon(id=1, pruned_through_seq, pruned_through_ms, prune_generation)",
+      "readerBoundary": "C/storage/core-write-receipts.ts advances the NanoHost prune horizon in the same SQLite transaction as pruning lifecycle_original_commits; readback never proves non-commit once the horizon covers the attempt.",
+      "fixtureSources": "C/storage/w1-u3-acceptance-a.test.ts; C/storage/w1-u3-acceptance-b.test.ts; C/storage/migrate.test.ts",
+      "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; W1 oracle moved desired-object tables to core.sqlite and added NanoHost receipt prune horizon; no prerelease carriage migration applies)."
     },
     {
       "family": "Notification attention and delivery attempts",
@@ -525,31 +525,31 @@
     {
       "family": "Host desired objects (FORMAT-02)",
       "predecessorLocation": "Core SQLite: `host_desired_objects` (alongside `host_desired_revisions` FORMAT-01 and `host_object_blobs` FORMAT-03)",
-      "predecessorOwner": "docs/decisions/20261213-nanohost_object_exchange.md",
+      "predecessorOwner": "docs/decisions/20261213-nanohost_object_exchange.md; W1 oracle (w1-entry-compare-1214.md, rulings 10-11)",
       "class": "canonical backend-neutral desired-object and exposure authority",
       "versionMarkerOrIdentity": "SQL schema_version 1; J(core); monotonic want (`run`, `absent`, `forget`), immutable `origin_epoch_id`, and monotonic `ever_contacted` domain `{0 = never emitted, 1 = possibly delivered, 2 = Host reported}`",
       "readerBoundary": "C/storage/nanohost-desired-objects-native.ts decodes every retained row through decodeStoredRow, verifying schema_version = 1, canonical spec_json digest equality against immutable spec_digest, immutable origin/settlement metadata, and tri-state `ever_contacted` `{0, 1, 2}` before emitting or deciding",
       "fixtureSources": "C/runtime/host-desired-objects-u2.test.ts; C/runtime/host-desired-objects-u3.test.ts; C/storage/core-write-c2b.test.ts",
-      "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; rc data disposable; no migration path). Forgotten rows remain retained in `host_desired_objects` until journal retention closes."
+      "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; W1 oracle moved desired-object tables from NanoHost to Core; rc data disposable; no migration path). Forgotten rows remain retained in `host_desired_objects` until journal retention closes."
     },
     {
       "family": "Core write deciding receipts and prune horizon",
-      "predecessorLocation": "`idempotency_requests` (Core/Workspace/User/App), `lifecycle_original_commits` (NanoHost/Workspace/ServerWork), and single-row `receipt_prune_horizon`",
-      "predecessorOwner": "C/storage/core-write-receipts.ts",
+      "predecessorLocation": "`idempotency_requests` (Core/Workspace/User/App), `lifecycle_original_commits` (Workspace/ServerWork), and per-database receipt prune horizon (Core/Workspace/User/App)",
+      "predecessorOwner": "C/storage/core-write-receipts.ts; W1 oracle (w1-entry-compare-1214.md, rulings 4 and 4a)",
       "class": "canonical deciding-receipt replay and horizon-faithful readback authority",
-      "versionMarkerOrIdentity": "Fresh-install baseline columns `acknowledged_at` (nullable), `expires_at` (nullable until caller ACK), `receipt_seq`, and `receipt_prune_horizon(id=1, pruned_through_seq, pruned_through_ms, prune_generation)`",
-      "readerBoundary": "C/storage/core-write-receipts.ts writes deciding receipts with NULL acknowledged_at/expires_at, sets expiry only from explicit batched Main ACK, advances `receipt_prune_horizon` in the same SQLite transaction as pruning, and never proves non-commit once a prune horizon has advanced.",
-      "fixtureSources": "C/storage/w1-u3-acceptance-a.test.ts; C/runtime/w1-u3-acceptance-b.test.ts",
+      "versionMarkerOrIdentity": "Fresh-install baseline columns `acknowledged_at` (nullable), `expires_at` (nullable until caller ACK), `receipt_seq`, and single-row prune horizon `(id=1, pruned_through_seq, pruned_through_ms, prune_generation)`",
+      "readerBoundary": "C/storage/core-write-receipts.ts writes deciding receipts with NULL acknowledged_at/expires_at, sets expiry only from explicit batched Main ACK, advances the prune horizon in the same SQLite transaction as pruning, and never proves non-commit once a prune horizon has advanced.",
+      "fixtureSources": "C/storage/w1-u3-acceptance-a.test.ts; C/storage/w1-u3-acceptance-b.test.ts",
       "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; rc data disposable; no migration path)."
     },
     {
       "family": "Host Native handoff outbox",
       "predecessorLocation": "Core SQLite: `host_native_handoff_outbox`",
-      "predecessorOwner": "C/storage/nanohost-desired-objects-native.ts",
+      "predecessorOwner": "C/storage/nanohost-desired-objects-native.ts; W1 oracle (w1-entry-compare-1214.md, ruling 11 / R8 / R10)",
       "class": "canonical Core-to-Native cross-store handoff outbox",
       "versionMarkerOrIdentity": "SQL schema_version 1; J(core); `handoff_id`, `handoff_kind`, `original_key`, `result_digest`, full `projection_json`, and `state` (`pending` | `completed`)",
       "readerBoundary": "C/storage/nanohost-desired-objects-native.ts writes pending outbox rows in the same Core SQLite transaction as the deciding Sync/object transition regardless of Sync options. Native `prepared-image-result` fails closed unless a matching committed outbox/Core projection exists with identical full input and output identity. Outbox completion requires matching committed Native evidence.",
-      "fixtureSources": "C/runtime/w1-u3-acceptance-b.test.ts; C/runtime/host-desired-objects-u3.test.ts",
+      "fixtureSources": "C/storage/w1-u3-acceptance-b.test.ts; C/runtime/host-desired-objects-u3.test.ts",
       "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; rc data disposable; no migration path)."
     },
     {

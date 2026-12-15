@@ -243,6 +243,7 @@
           "path": "apps/nanocore/src/storage/control-store-input.ts",
           "exports": [
             "commandInputHash",
+            "dealiasPlainTurnInput",
             "hashNanoHostRecoveryObservation",
             "presentControlFacts",
             "workerCollectionLossKind",

@@ -535,13 +535,13 @@ import {
   applyNanoHostRuntimeTargetMutation,
   beginNanoHostEpochRetirement,
   HOST_TENURE_PREDICATE_REGISTRY,
-  prepareNanoHostRuntimeTargetTransition,
   settleNanoHostEpochInvalidation,
   stageNanoHostEpochInvalidation,
   verifyNanoHostRetiringPlacement,
   verifyNanoHostStagedEpochInvalidation,
 } from './nanohost-epoch-invalidation-native.js';
 import type { NanoHostEpochKernelReply } from './nanohost-epoch-kernel-codecs.js';
+import { prepareNanoHostRuntimeTargetTransition } from './nanohost-epoch-transition-prep.js';
 import {
   applyNanoHostCleanupOnlyMutation,
   applyNanoHostRecoveryMutation,
