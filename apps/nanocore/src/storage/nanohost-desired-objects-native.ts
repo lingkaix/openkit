@@ -163,6 +163,7 @@ export interface HostDesiredSyncObligationHooks {
     readonly objectId: string;
     readonly meta: Record<string, unknown> | null;
     readonly requireOpen?: boolean | undefined;
+    readonly expectedImageReference?: string | undefined;
   }):
     | { readonly kind: 'none' }
     | {
@@ -1757,6 +1758,7 @@ function validateHostDesiredObjectAdmission(input: {
   if (object.kind === 'image') {
     const spec = object.spec as {
       readonly operation?: unknown;
+      readonly imageReference?: unknown;
       readonly dockerfileDigest?: unknown;
       readonly dockerfileByteLength?: unknown;
     };
@@ -1863,6 +1865,17 @@ function validateHostDesiredObjectAdmission(input: {
       }
       requiresPreparedImageHandoff = true;
     } else if (hasExecRef || hasPreparedMeta) {
+      if (
+        spec.operation !== 'acquire' ||
+        typeof spec.imageReference !== 'string' ||
+        spec.imageReference.length === 0
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Image desired object ${object.id} with spec operation ${String(spec.operation)} cannot carry prepared-image acquire identity or originalExecutionRef.`,
+          400
+        );
+      }
       if (!HEX_REQUEST_ID_RE.test(object.id)) {
         throw new NanoHostDesiredObjectsRefusal(
           'nanohost_object_protocol_fault',
@@ -1897,6 +1910,7 @@ function validateHostDesiredObjectAdmission(input: {
           objectId: object.id,
           meta: cleanedMeta,
           requireOpen: object.want === 'run',
+          expectedImageReference: spec.imageReference,
         });
         if (stepBinding.kind !== 'bound') {
           throw new NanoHostDesiredObjectsRefusal(
