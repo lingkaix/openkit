@@ -795,6 +795,8 @@ function* nativeSchemaApplicationSteps(
     const validateInputs = () => {
       revalidate();
       observations!.revalidate();
+      if (getCommandRequestRecordFromDb(workspaceDb, receipt.key, receipt.createdAt))
+        throw new NotebookError('conflict');
     };
     transferred = true;
     return {
@@ -805,9 +807,6 @@ function* nativeSchemaApplicationSteps(
       revalidate,
       validateInputs,
       publishHistory: () => {
-        validateInputs();
-        if (getCommandRequestRecordFromDb(workspaceDb, receipt.key, receipt.createdAt))
-          throw new NotebookError('conflict');
         prepareSchemaApplicationHistory({
           workspaceRoot,
           previousSchemaText: selected.scopeSchemaText,
