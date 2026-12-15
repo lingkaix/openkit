@@ -1767,7 +1767,7 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
     if (admitted) {
       onTestFinished(shutdownControlStoreWorkerClient);
       // The component fixture provides the original admitted submission bytes for the shared writer.
-      mutateAdmittedTestNanoHost(core, (sqlite) => {
+      await mutateAdmittedTestNanoHost(core, (sqlite) => {
         sqlite.prepare('ATTACH DATABASE ? AS original').run(f.owner.sqlite.name);
         sqlite.exec(`INSERT INTO nanohost_runtime_targets SELECT * FROM original.nanohost_runtime_targets;
           INSERT INTO worker_backend_sessions SELECT * FROM original.worker_backend_sessions;`);
@@ -2086,7 +2086,7 @@ it.each([
   finalizeSchedulerExecutionAttemptInput(core, { attemptId, inputRef, bindingRef, now });
   const admitted = await openAdmittedTestNanoHost(core);
   onTestFinished(shutdownControlStoreWorkerClient);
-  mutateAdmittedTestNanoHost(core, (sqlite) => {
+  await mutateAdmittedTestNanoHost(core, (sqlite) => {
     sqlite.prepare('ATTACH DATABASE ? AS original').run(f.owner.sqlite.name);
     sqlite.exec(`INSERT INTO nanohost_runtime_targets SELECT * FROM original.nanohost_runtime_targets;
       INSERT INTO worker_backend_sessions SELECT * FROM original.worker_backend_sessions;`);

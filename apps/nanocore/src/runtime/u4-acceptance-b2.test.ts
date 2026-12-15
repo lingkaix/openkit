@@ -188,7 +188,7 @@ it('D02 B07 S8 pending acquisition cannot be displaced by a later unknown', asyn
   const admitted = await a.send();
   const send = () => f.sync(1, admitted.revision, success({ digest: imageDigest }));
   expect(f.receipt()).toBeNull();
-  mutateAdmittedTestNanoHost(f.core, (sqlite) =>
+  await mutateAdmittedTestNanoHost(f.core, (sqlite) =>
     sqlite.exec(
       "CREATE TRIGGER stop_image BEFORE INSERT ON worker_image_settlements BEGIN SELECT RAISE(ABORT,'U4 handoff fault'); END"
     )
@@ -198,7 +198,7 @@ it('D02 B07 S8 pending acquisition cannot be displaced by a later unknown', asyn
     expect(f.receipt()).toBeNull();
     expect(f.object(objectId)?.want).not.toBe('forget');
   } finally {
-    mutateAdmittedTestNanoHost(f.core, (sqlite) => sqlite.exec('DROP TRIGGER stop_image'));
+    await mutateAdmittedTestNanoHost(f.core, (sqlite) => sqlite.exec('DROP TRIGGER stop_image'));
   }
   await observe(
     f.sync(2, admitted.revision, {

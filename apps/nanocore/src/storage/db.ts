@@ -45,6 +45,7 @@ import {
 import {
   bindWorkspaceProductReaderResetHook,
   ownMainScopeReadHandle,
+  registerScopeLifetime,
 } from './main-read-handles.js';
 import {
   assertCurrentCoreBaseline,
@@ -173,13 +174,13 @@ export function bindCoreSqlite(
   dataRoot: string,
   canInitializeLocalUser = false
 ): CoreDb {
-  return {
+  return registerScopeLifetime({
     scope: 'core',
     canInitializeLocalUser,
     sqlite,
     db: drizzle(sqlite, { schema }),
     dataRoot,
-  };
+  });
 }
 
 /** Binds a supplied Workspace connection; raw-only readers avoid ORM construction, while the admitting caller owns identity and lifetime. */
@@ -189,7 +190,7 @@ export function bindWorkspaceSqlite(
   workspaceId: string
 ): WorkspaceDb {
   let db: WorkspaceDb['db'] | undefined;
-  return {
+  return registerScopeLifetime({
     scope: 'workspace',
     sqlite,
     get db() {
@@ -198,7 +199,7 @@ export function bindWorkspaceSqlite(
     },
     dataRoot,
     workspaceId,
-  };
+  });
 }
 
 let singleton: CoreDb | undefined;
@@ -672,7 +673,7 @@ export function openUserDb(dataRoot: string, userId: string): UserDb {
 
   const sqlite = openOwnedSqlite(userDbPath(dataRoot, userId), 'user');
 
-  return { scope: 'user', sqlite, dataRoot, userId };
+  return registerScopeLifetime({ scope: 'user', sqlite, dataRoot, userId });
 }
 
 /**
@@ -692,7 +693,7 @@ export function openUserReadDb(dataRoot: string, userId: string): UserDb {
   });
   try {
     ownMainScopeReadHandle(sqlite);
-    return { scope: 'user', sqlite, dataRoot, userId };
+    return registerScopeLifetime({ scope: 'user', sqlite, dataRoot, userId });
   } catch (error) {
     sqlite.close();
     throw error;

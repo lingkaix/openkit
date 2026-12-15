@@ -381,16 +381,16 @@ export function submitTestNanoHostWorkerLease(
 }
 
 /** Plants contradictory Worker activity on a failed-start fixture with no submitted operation. */
-export function seedTestPreSubmitNativeWorkerEvidence(
+export async function seedTestPreSubmitNativeWorkerEvidence(
   coreDb: CoreDb,
   attemptId: string,
   target: NanoHostRuntimeTargetRecord
-): void {
+): Promise<void> {
   const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
   if (!attempt.inputRef || !attempt.launchId || !attempt.bindingRef || !target.physicalEpoch)
     throw new Error('Worker evidence fixture requires its exact attempt and target lineage.');
   const startupDeadline = nanoHostStartupDeadline(attempt);
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     sqlite
       .prepare(`INSERT INTO worker_backend_sessions (
         attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
@@ -432,8 +432,11 @@ export function seedTestPreSubmitNativeWorkerEvidence(
 }
 
 /** Retains the handoff already completed by the fixture's modeled backend. */
-export function seedTestNanoHostCompletedWorkspaceHandoff(coreDb: CoreDb, attemptId: string): void {
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+export async function seedTestNanoHostCompletedWorkspaceHandoff(
+  coreDb: CoreDb,
+  attemptId: string
+): Promise<void> {
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     const { changes } = sqlite
       .prepare(
         `UPDATE worker_backend_sessions SET workspace_handoff_state = 'complete'
@@ -445,7 +448,7 @@ export function seedTestNanoHostCompletedWorkspaceHandoff(coreDb: CoreDb, attemp
 }
 
 /** Records the modeled launch on its existing Native anchor after the original Core decision. */
-export function seedTestNanoHostWorkerLaunch(
+export async function seedTestNanoHostWorkerLaunch(
   coreDb: CoreDb,
   attemptId: string,
   registration: Pick<
@@ -457,7 +460,7 @@ export function seedTestNanoHostWorkerLaunch(
     | 'workerCapabilityTokenHash'
   >,
   observedAt: string
-): void {
+): Promise<void> {
   const original = readRetainedNanoHostSubmission(coreDb, attemptId);
   if (
     !original ||
@@ -491,7 +494,7 @@ export function seedTestNanoHostWorkerLaunch(
     recoveryState: null,
     recoveryDeadline: null,
   });
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     const written = sqlite
       .prepare(`UPDATE worker_backend_sessions
       SET state = 'launching', updated_at = ?, worker_route_binding_json = ?, worker_recovery_json = ?
@@ -514,8 +517,11 @@ export function seedTestNanoHostWorkerLaunch(
 }
 
 /** Simulates loss of the exact physical anchor while retaining the original Core grant. */
-export function removeTestNativeWorkerAnchor(coreDb: CoreDb, attemptId: string): void {
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+export async function removeTestNativeWorkerAnchor(
+  coreDb: CoreDb,
+  attemptId: string
+): Promise<void> {
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     const removed = sqlite
       .prepare('DELETE FROM worker_backend_sessions WHERE attempt_id = ?')
       .run(attemptId);
@@ -568,7 +574,7 @@ export function readTestNativeAttemptEvidence(coreDb: CoreDb, attemptId: string)
 }
 
 /** Seeds a prior accepted heartbeat for tests whose subject starts at recovery. */
-export function seedTestNanoHostHeartbeat(
+export async function seedTestNanoHostHeartbeat(
   coreDb: CoreDb,
   input: {
     attemptId: string;
@@ -577,11 +583,11 @@ export function seedTestNanoHostHeartbeat(
     workerProcessKeyHash?: string;
     now?: () => string;
   }
-): void {
+): Promise<void> {
   const attempt = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
   const observedAt = input.now?.() ?? new Date().toISOString();
   const startupDeadline = nanoHostStartupDeadline(attempt);
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     const row = sqlite
       .prepare(
         'SELECT worker_recovery_json AS proof FROM worker_backend_sessions WHERE attempt_id = ?'
@@ -608,11 +614,11 @@ export function seedTestNanoHostHeartbeat(
 }
 
 /** Seeds a retained response for fixtures whose first subject is the consumer of that response. */
-export function seedTestWorkerControlReceipt(
+export async function seedTestWorkerControlReceipt(
   coreDb: CoreDb,
   input: Parameters<typeof writeWorkerControlAcceptedRecord>[1]
-): void {
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+): Promise<void> {
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
     writeWorkerControlAcceptedRecord({ sqlite }, input)
   );
 }

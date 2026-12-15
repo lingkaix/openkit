@@ -56,7 +56,7 @@ import { ensureLocalUser } from './local-user.js';
 import { admitTestMcpToolCondition } from './mcp-tool-policy.js';
 import {
   resolveAgentEnvironmentPackage,
-  resolveAgentEnvironmentPackageMetadata,
+  resolveAgentEnvironmentPackageMetadataAsync,
 } from './prepared-agent-environment.js';
 import { writeManagedThreadPolicyFixture } from './resource-policy.js';
 import { createTestQueueEntry } from './scheduler-admissions.js';
@@ -541,7 +541,7 @@ export async function fixture(
       text: prompt,
       requestedAgentId: agentId,
     });
-    const planned = resolveAgentEnvironmentPackageMetadata(environmentInput);
+    const planned = await resolveAgentEnvironmentPackageMetadataAsync(environmentInput);
     const attempt = recordTestExecutionAttempt(coreDb, {
       entry,
       attemptId: testEntityId('attempt', requestId),

@@ -1,3 +1,4 @@
+import { assertAdmittedNanoHostReady } from './admitted-nanohost.js';
 import { sandboxFixture } from './sandbox-fixture.js';
 import type { TestVolume } from './sandbox-volume-records.js';
 
@@ -13,21 +14,20 @@ import type { CoreDb } from '../storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
 
 export { setTestNanoHostSandboxSlots } from './sandbox-volume-records.js';
-/** Reads the original Epoch through the admitted NanoHost fixture owner. */
-export function readTestNanoHostSandboxOriginEpoch(
+/** Reads the original Epoch through the admitted NanoHost snapshot. */
+export async function readTestNanoHostSandboxOriginEpoch(
   storage: AdmittedNanoHostTransportStorage,
   sandboxRuntimeId: string
-): unknown {
-  const result = storage.owner.read((sqlite) =>
-    sqlite
-      .prepare(
-        'SELECT origin_physical_epoch FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
-      )
-      .pluck()
-      .get(sandboxRuntimeId)
-  );
-  if (result.state !== 'ready') throw new Error('Test NanoHost reader unavailable.');
-  return result.value;
+): Promise<unknown> {
+  const target = await storage.owner.readSnapshot('nanohost.runtime-target', {});
+  if (target.state !== 'ready') throw new Error('Test NanoHost reader unavailable.');
+  if (!target.value) throw new Error('Test NanoHost runtime target is absent.');
+  const rows = await storage.owner.readSnapshot('nanohost.sandbox-runtime-records', {
+    targetId: target.value.targetId,
+  });
+  if (rows.state !== 'ready') throw new Error('Test NanoHost reader unavailable.');
+  if (!rows.value) throw new Error('Test NanoHost sandbox records are absent.');
+  return rows.value.find((row) => row.incarnationId === sandboxRuntimeId)?.physicalEpoch;
 }
 
 /** Stages the Online Host projection of an admitted nonempty same-Epoch census. */
@@ -53,6 +53,7 @@ export async function createTestHarnessOnReadySandbox(
   runtime: HarnessInput,
   volume?: TestVolume
 ): Promise<void> {
+  await assertAdmittedNanoHostReady(coreDb);
   sandboxFixture(coreDb)('harness', { runtime, volume });
   await createNanoHostHarnessRuntime(writer, runtime);
 }

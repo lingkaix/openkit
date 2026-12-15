@@ -484,11 +484,11 @@ export function bindResidentFromReleased(resident: {
 }
 
 /** Joins an already-computed session plan to its exact storage selection without re-reading SQLite. */
-export function selectContinuationStorageFromSessionPlan(
-  readStorageRevision: (storageRef: string) => number | null,
+export async function selectContinuationStorageFromSessionPlan(
+  readStorageRevision: (storageRef: string) => Promise<number | null>,
   plan: ExecutableThreadSessionPlan | undefined,
   choice: SchedulerWorkerStorageChoice | undefined
-): SchedulerWorkerStorageChoice | undefined {
+): Promise<SchedulerWorkerStorageChoice | undefined> {
   if (!plan || plan.mode === 'fresh') return choice;
   const retainedStorage = plan.resumeSource.retainedStorage;
   if (
@@ -506,7 +506,7 @@ export function selectContinuationStorageFromSessionPlan(
   }
   if (choice?.kind === 'selected')
     return { ...choice, reuseWorkSlotRef: retainedStorage.workSlotRef };
-  const revision = readStorageRevision(retainedStorage.storageRef);
+  const revision = await readStorageRevision(retainedStorage.storageRef);
   if (revision === null)
     throw new TurnStartValidationError(
       'recovery_required',

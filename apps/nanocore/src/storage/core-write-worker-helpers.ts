@@ -892,10 +892,10 @@ export function enforceHostTenureInTxHelper(
     identity: string,
     read: (peerSqlite: Database.Database) => Value
   ) => Value,
-  activeConnectionState?: {
-    readonly activeByTarget: ReadonlyMap<string, HostTenureBinding>;
-    readonly revokedIds: ReadonlySet<string>;
-  }
+  slots: ReadonlyMap<
+    string,
+    { readonly state: 'active' | 'closed'; readonly issuedBinding: HostTenureBinding }
+  >
 ): void {
   if (!request.v101) return;
   if (
@@ -981,25 +981,29 @@ export function enforceHostTenureInTxHelper(
         );
       }
     }
-    if (
-      discipline === 'current-ready-and-connection' &&
-      expected !== null &&
-      activeConnectionState?.revokedIds.has(expected.connectionId)
-    ) {
-      throw new HostTenureCheckRefusalError(
-        'connection_revoked',
-        `Host connection ${expected.connectionId} has been revoked.`
-      );
-    }
-    if (current && activeConnectionState) {
-      const active = activeConnectionState.activeByTarget.get(current.targetId);
-      if (
-        active &&
-        active.connectionGeneration === current.connectionGeneration &&
-        active.physicalEpoch === current.physicalEpoch
-      ) {
-        current = { ...current, activeConnectionId: active.connectionId };
+    if (discipline === 'current-ready-and-connection' && expected !== null) {
+      const slot = slots.get(expected.connectionId);
+      if (!slot || slot.state !== 'active') {
+        throw new HostTenureCheckRefusalError(
+          'connection_revoked',
+          'Host connection slot is missing or closed.'
+        );
       }
+      const issued = slot.issuedBinding;
+      if (
+        issued.connectionId !== expected.connectionId ||
+        issued.targetId !== expected.targetId ||
+        issued.deploymentId !== expected.deploymentId ||
+        issued.identityId !== expected.identityId ||
+        issued.physicalEpoch !== expected.physicalEpoch ||
+        issued.connectionGeneration !== expected.connectionGeneration ||
+        issued.receiptStoreId !== expected.receiptStoreId
+      )
+        throw new HostTenureCheckRefusalError(
+          'tenure_mismatch',
+          'Host connection binding disagrees with the issued slot.'
+        );
+      if (current) current = { ...current, activeConnectionId: issued.connectionId };
     }
   }
   const tableVerdict = CORE_WRITE_PERMISSION_TABLE[mutationKey].evaluate({
@@ -1424,7 +1428,106 @@ function withOptionalPeerRead<Value>(
   }
 }
 
-/** Verifies Core's committed image handoff before Native records a prepared-image receipt (WB3 / RB04 / RB05 / B-5). */
+const CORE_IMAGE_ACQUIRE_DEFINITION = 'core-image-acquire/v1';
+
+/**
+ * B-5: Independently verifies committed Core `control_executions` + `control_execution_steps`
+ * for an `image.acquire` outbox projection (root owner/definition/phase + step operation/requestId/target/terminal state).
+ */
+function verifyCommittedCoreImageAcquireStep(
+  coreSqlite: Database.Database,
+  input: {
+    readonly executionId: string;
+    readonly stepId: string;
+    readonly requestId: string;
+    readonly targetId: string;
+    readonly expectedOutcome: 'success' | 'failure';
+    readonly acquisitionDecisionDigest: unknown;
+  }
+): boolean {
+  if (
+    typeof input.acquisitionDecisionDigest !== 'string' ||
+    input.acquisitionDecisionDigest.length === 0
+  ) {
+    return false;
+  }
+  const orm = drizzle(coreSqlite);
+  const rootRow = orm.get<{
+    readonly ownerJson: string;
+    readonly workId: string;
+    readonly definitionVersion: string;
+    readonly phase: string;
+  }>(sql`
+    SELECT owner_json AS ownerJson,
+           work_id AS workId,
+           definition_version AS definitionVersion,
+           phase
+    FROM control_executions
+    WHERE id = ${input.executionId}
+    LIMIT 1
+  `);
+  if (!rootRow) return false;
+  if (
+    rootRow.definitionVersion !== CORE_IMAGE_ACQUIRE_DEFINITION ||
+    (rootRow.phase !== 'closed' &&
+      !(input.expectedOutcome === 'failure' && rootRow.phase === 'closing'))
+  ) {
+    return false;
+  }
+  try {
+    const owner = JSON.parse(rootRow.ownerJson) as Record<string, unknown>;
+    if (owner.kind !== 'server') return false;
+  } catch {
+    return false;
+  }
+  const stepRow = orm.get<{
+    readonly state: string;
+    readonly controlJson: string;
+    readonly invocationJson: string;
+  }>(sql`
+    SELECT state,
+           control_json AS controlJson,
+           invocation_json AS invocationJson
+    FROM control_execution_steps
+    WHERE execution_id = ${input.executionId}
+      AND step_id = ${input.stepId}
+    LIMIT 1
+  `);
+  if (!stepRow) return false;
+  const expectedStepState = input.expectedOutcome === 'success' ? 'completed' : 'failed';
+  if (stepRow.state !== expectedStepState) return false;
+  try {
+    const control = JSON.parse(stepRow.controlJson) as {
+      readonly workId?: unknown;
+      readonly target?: { readonly targetId?: unknown } | null;
+      readonly outputRefs?: unknown;
+    };
+    const invocation = JSON.parse(stepRow.invocationJson) as {
+      readonly carriage?: { readonly operation?: unknown; readonly requestId?: unknown } | null;
+    };
+    if (
+      control.workId !== rootRow.workId ||
+      invocation.carriage?.operation !== 'image.acquire' ||
+      invocation.carriage?.requestId !== input.requestId ||
+      typeof control.target?.targetId !== 'string' ||
+      control.target.targetId !== input.targetId ||
+      !Array.isArray(control.outputRefs) ||
+      control.outputRefs.length !== 1 ||
+      control.outputRefs[0] !== input.acquisitionDecisionDigest
+    ) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Verifies Core's committed image handoff before Native records a prepared-image receipt (WB3 / RB04 / RB05 / B-5).
+ * Reads committed `host_native_handoff_outbox` + `control_executions` + `control_execution_steps` directly;
+ * takes NO caller `originalExecution` and has NO metadata fallback.
+ */
 export function isCoreCommittedImageHandoffValid(
   openPeerRead: OpenReadOnlyPeerFn,
   dataRoot: string,
@@ -1441,12 +1544,85 @@ export function isCoreCommittedImageHandoffValid(
       | { readonly kind: 'failure' };
   }
 ): boolean {
-  // B-5 delete-first: root-only owner lookup, caller originalExecution echo check, and metadata fallback removed.
-  void openPeerRead;
-  void dataRoot;
-  void targetId;
-  void settlement;
-  return false;
+  const expectedDigest =
+    settlement.outcome.kind === 'success'
+      ? settlement.outcome.imageDigest
+      : 'failure:effect_failed';
+  const coreCheck = withOptionalPeerRead(openPeerRead, coreDbPath(dataRoot), (coreSqlite) => {
+    const outbox = readHostNativeHandoffOutboxRow(
+      coreSqlite,
+      targetId,
+      settlement.requestId,
+      'image-prepared'
+    );
+    if (!outbox || outbox.state !== 'pending') return false;
+    const desired = readNanoHostDesiredObject(coreSqlite, targetId, settlement.requestId);
+    if (desired?.kind !== 'image' || !desired.settlementMeta) return false;
+    const meta = desired.settlementMeta;
+    if (
+      meta.operation !== settlement.operation ||
+      meta.authoredArtifactId !== settlement.authoredArtifactId ||
+      meta.authoredArtifactVersion !== settlement.authoredArtifactVersion ||
+      meta.authoredContentDigest !== settlement.authoredContentDigest ||
+      meta.inputDigest !== settlement.inputDigest ||
+      !isDeepStrictEqual(
+        meta.originalExecutionRef ?? null,
+        outbox.projection.originalExecutionRef ?? null
+      )
+    )
+      return false;
+    if (outbox.originalKey !== settlement.requestId || outbox.resultDigest !== expectedDigest) {
+      return false;
+    }
+    const proj = outbox.projection;
+    if (
+      proj.requestId !== settlement.requestId ||
+      proj.resultDigest !== expectedDigest ||
+      proj.operation !== settlement.operation ||
+      proj.authoredArtifactId !== settlement.authoredArtifactId ||
+      proj.authoredArtifactVersion !== settlement.authoredArtifactVersion ||
+      proj.authoredContentDigest !== settlement.authoredContentDigest ||
+      proj.inputDigest !== settlement.inputDigest
+    ) {
+      return false;
+    }
+    const rawRef = proj.originalExecutionRef;
+    if (settlement.operation === 'image.build') {
+      // B-4 / B-5: Image build has no Core execution step definition; any originalExecutionRef fails closed.
+      return (
+        (rawRef === undefined || rawRef === null) && proj.acquisitionDecisionDigest === undefined
+      );
+    }
+    if (rawRef === undefined || rawRef === null) {
+      return proj.acquisitionDecisionDigest === undefined;
+    }
+    if (
+      settlement.operation !== 'image.acquire' ||
+      typeof rawRef !== 'object' ||
+      Array.isArray(rawRef)
+    )
+      return false;
+    const refRecord = rawRef as Record<string, unknown>;
+    const refKeys = Object.keys(refRecord).filter((k) => refRecord[k] !== undefined);
+    if (
+      refKeys.length !== 2 ||
+      typeof refRecord.executionId !== 'string' ||
+      refRecord.executionId.length === 0 ||
+      typeof refRecord.stepId !== 'string' ||
+      refRecord.stepId.length === 0
+    ) {
+      return false;
+    }
+    return verifyCommittedCoreImageAcquireStep(coreSqlite, {
+      executionId: refRecord.executionId,
+      stepId: refRecord.stepId,
+      requestId: settlement.requestId,
+      targetId,
+      expectedOutcome: settlement.outcome.kind,
+      acquisitionDecisionDigest: proj.acquisitionDecisionDigest,
+    });
+  });
+  return coreCheck.ok && coreCheck.value;
 }
 
 /** Builds Core-journal hooks for authoritative target epoch and Native handoff receipt verification (WB3 / WB4). */

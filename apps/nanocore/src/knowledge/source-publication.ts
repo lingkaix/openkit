@@ -365,7 +365,7 @@ export async function publishCapturedSource(
           instructionReference: `${input.captureChannel}:${input.requestId}`,
         },
         sourceReferences: [],
-        externallyInfluenced: notebookWriteInfluence({
+        externallyInfluenced: await notebookWriteInfluence({
           notebook,
           baseRevision,
           producer: input.producer,
@@ -373,16 +373,16 @@ export async function publishCapturedSource(
           ...(input.sourceTurnId !== undefined ? { sourceTurnId: input.sourceTurnId } : {}),
         }),
       };
-      const revalidateInfluence = () => {
+      const revalidateInfluence = async () => {
         if (
           !metadata.externallyInfluenced &&
-          notebookWriteInfluence({
+          (await notebookWriteInfluence({
             notebook,
             baseRevision,
             producer: input.producer,
             store,
             ...(input.sourceTurnId !== undefined ? { sourceTurnId: input.sourceTurnId } : {}),
-          })
+          }))
         )
           throw new NotebookError('conflict');
       };
@@ -420,9 +420,9 @@ export async function publishCapturedSource(
           action === 'knowledge.notebook.admit'
             ? () => {
                 admit();
-                revalidateInfluence();
               }
-            : undefined
+            : undefined,
+          action === 'knowledge.notebook.admit' ? revalidateInfluence : undefined
         );
       };
       const workspaceDb =
@@ -442,7 +442,6 @@ export async function publishCapturedSource(
       if (workspaceDb && selection && nextHead) {
         const revalidatePublication = (): void => {
           admit();
-          revalidateInfluence();
           const current = readWorkspaceNotebookSelection({
             workspaceDb,
             workspaceRoot: join(input.owner.dataRoot, 'workspaces', workspaceDb.workspaceId),
@@ -454,6 +453,7 @@ export async function publishCapturedSource(
           )
             throw new NotebookError('conflict');
         };
+        await revalidateInfluence();
         revalidatePublication();
         ensureCanonicalDirectory(dirname(destination));
         writeFileAtomic(destination, Buffer.concat(chunks));
@@ -489,6 +489,7 @@ export async function publishCapturedSource(
             })
           ),
           ...(receiptRecord ? { receipt: receiptRecord } : {}),
+          revalidateInfluence,
           revalidatePublication,
         });
         admit();
@@ -506,9 +507,9 @@ export async function publishCapturedSource(
       await notebook.publishAsync({
         baseRevision,
         candidateRevision,
+        revalidateInfluence,
         beforePublish: () => {
           admit(true);
-          revalidateInfluence();
         },
       });
       await audit(input.captureChannel);

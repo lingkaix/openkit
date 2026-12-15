@@ -664,7 +664,7 @@ it('UB15 R10: stopped on another binding is not the receipt for this idle Delete
   );
   refusal.pending();
   refusal.release();
-  mutateAdmittedTestNanoHost(f.core, (db) => setTestNanoHostSandboxSlots(db, targetId, 5));
+  await mutateAdmittedTestNanoHost(f.core, (db) => setTestNanoHostSandboxSlots(db, targetId, 5));
   const busy = allocateEntityId('sbxi');
   const now = new Date().toISOString();
   sandboxFixture(f.core)('census', {

@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MessageChannel, receiveMessageOnPort, type Worker } from 'node:worker_threads';
 import { type CoreDb, serverStoragePath } from '../storage/db.js';
-import { readAdmittedTestNanoHost } from './admitted-nanohost.js';
 import type { FixtureWrites } from './sandbox-fixture-worker.js';
 
 let worker: Worker | undefined;
@@ -29,7 +28,6 @@ export function sandboxFixture(core: CoreDb | string) {
     kind: K,
     input: Parameters<FixtureWrites[K]>[1]
   ): ReturnType<FixtureWrites[K]> {
-    if (typeof core !== 'string') readAdmittedTestNanoHost(core, () => undefined);
     const active = fixtureWorker();
     const path = typeof core === 'string' ? core : serverStoragePath(core.dataRoot, 'nanohost');
     const done = new Int32Array(new SharedArrayBuffer(4));

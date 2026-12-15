@@ -308,7 +308,7 @@ async function retainRuntimeFences(f: {
 }) {
   const target = await recordTestNativeRuntimeTarget(f.coreDb, 'retirement-target');
   // Three earlier Turns each hold one Sandbox allocation on this Host.
-  mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+  await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
     setTestNanoHostSandboxSlots(sqlite, target.targetId, 3)
   );
   const nanoHost = currentAdmittedTestNanoHostOwner(f.coreDb);
@@ -355,7 +355,7 @@ async function retainRuntimeFences(f: {
       const owner: AdmittedWorkerStorageAttachment = {
         attemptId,
         target,
-        read: nanoHost.read,
+        readSnapshot: nanoHost.readSnapshot,
         write: nanoHost.writeStorageAttachment,
         authorizeContributor: () => true,
         // The production storageAttachmentAdmission predicate: the open, pre-submission attempt

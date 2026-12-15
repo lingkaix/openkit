@@ -14,9 +14,9 @@ import type { AgentTool } from '../internal-agents/internal-agent-loop.js';
 import { FsStore } from '../lib/store.js';
 import * as invocation from '../operation-composition.js';
 import { registerOperationJsonRoutes } from '../operation-json-routes.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -121,7 +121,15 @@ describe('real administration assembly through invocation', () => {
         deploymentId: testEntityId('dep', 'deploy_primary'),
       };
       const storage = await openAdmittedTestNanoHost(coreDb);
-      const readNanoHostTarget = createNanoHostCoreReads(storage.value.owner).readTarget;
+      const v2 = storage.value.v2;
+      if (!v2) throw new Error('Admitted NanoHost snapshot reader is missing.');
+      const readNanoHostTargetAsync = (targetId: string, signal?: AbortSignal) =>
+        v2.readNanoHostSnapshot(
+          'nanohost.runtime-target',
+          { targetId },
+          deadlineFromTimeoutMs(10_000),
+          signal
+        );
       await expect(
         transitionAdmittedNanoHostRuntimeTarget(storage.value, {
           ...target,
@@ -156,7 +164,7 @@ describe('real administration assembly through invocation', () => {
         runtimeTargetTool: createAdministrationNanoHostRuntimeTargetTool({
           coreDb,
           createOperationInvocation: (dependencies) =>
-            invocation.createOperationInvocation({ ...dependencies, readNanoHostTarget }),
+            invocation.createOperationInvocation({ ...dependencies, readNanoHostTargetAsync }),
           mode: 'server',
           nanoHostConfig: target,
           actor,

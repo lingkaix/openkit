@@ -53,11 +53,13 @@ async function createU2AdmissionCore() {
   return coreDb;
 }
 
-function admitManifest(
+async function admitManifest(
   coreDb: CoreDb,
   manifest: ReturnType<typeof createTestAgentSetup>['manifest']
 ) {
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => admitTestNativeEnvironment({ sqlite }, manifest));
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    admitTestNativeEnvironment({ sqlite }, manifest)
+  );
 }
 
 function readFactoryAdmissionInput(
@@ -123,7 +125,7 @@ async function createU2AdmissionFixture(capacity: 1 | 2, label: string) {
     imageRef: `sha256:${'a'.repeat(64)}`,
     requiredCapabilities: ['trusted-worker-inference-relay'],
   }).manifest;
-  admitManifest(coreDb, manifest);
+  await admitManifest(coreDb, manifest);
   const config = loadRuntimeConfig(coreDb.dataRoot);
   const configuration = createInMemoryRuntimeConfigSnapshot({
     ...config,

@@ -11,22 +11,20 @@ import {
   createNanoHostObjectExchange,
   type NanoHostExchangeReadiness,
 } from '../runtime/nanohost-object-exchange.js';
+import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import type {
   NanoHostSessionDispatch,
   NanoHostSessionEffectRequest,
 } from '../runtime/nanohost-session-dispatch.js';
 import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
-import {
-  insertWorkerImageSettlementInTransaction,
-  readWorkerImageSettlement,
-} from '../runtime/worker-image-settlements-records.js';
+import { insertWorkerImageSettlementInTransaction } from '../runtime/worker-image-settlements-records.js';
 import type { CoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import type { StorageResult } from '../storage/storage-owner.js';
 import {
   currentAdmittedTestNanoHostStorage,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
 import { readNextSharedSyncSeq } from './modeled-nanohost-exchange.js';
 import { testNanoHostReadiness } from './nanohost-readiness.js';
@@ -145,10 +143,12 @@ export function preparationImagePeer(
     return value;
   };
   function ready(): NanoHostExchangeReadiness {
-    const current = storage().owner.readRuntimeTarget(targetId);
-    if (current.state !== 'ready' || !current.value?.physicalEpoch)
+    const read: StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null> =
+      storage().owner.readRuntimeTarget(targetId);
+    if (read.state !== 'ready' || read.value === null || read.value.physicalEpoch === null) {
       throw new Error('Missing fixture target.');
-    const { identityId, deploymentId, physicalEpoch, connectionGeneration } = current.value;
+    }
+    const { identityId, deploymentId, physicalEpoch, connectionGeneration } = read.value;
     return {
       targetId,
       identityId,
@@ -215,13 +215,16 @@ export function preparationImagePeer(
       };
     },
     async readSettledPreparedImage(id) {
-      const settled = readAdmittedTestNanoHost(core, (sqlite) =>
-        readWorkerImageSettlement({ sqlite }, id)
-      );
-      return settled?.outcome.kind === 'success' ? { digest: settled.outcome.imageDigest } : null;
+      const settled = await storage().owner.readSnapshot('nanohost.image-settlement', {
+        requestId: id,
+      });
+      if (settled.state !== 'ready') throw new Error(`NanoHost fixture read: ${settled.reason}`);
+      return settled.value?.outcome.kind === 'success'
+        ? { digest: settled.value.outcome.imageDigest }
+        : null;
     },
     async settlePreparedImage({ objectId, meta, outcome }) {
-      mutateAdmittedTestNanoHost(core, (sqlite) =>
+      await mutateAdmittedTestNanoHost(core, (sqlite) =>
         insertWorkerImageSettlementInTransaction(
           { sqlite },
           { ...meta, requestId: objectId, outcome }

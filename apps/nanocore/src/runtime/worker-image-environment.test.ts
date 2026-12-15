@@ -54,10 +54,11 @@ const candidate = {
  * settles an image receipt only after its dispatch wrote the Core image-intent journal and a peer answered,
  * so a receipt is seeded through the same record insert the settle step uses.
  */
-const writeWorkerImageSettlement = (db: CoreDb, input: WorkerImageSettlement) =>
-  mutateAdmittedTestNanoHost(db, (sqlite) =>
+const writeWorkerImageSettlement = async (db: CoreDb, input: WorkerImageSettlement) => {
+  await mutateAdmittedTestNanoHost(db, (sqlite) =>
     insertWorkerImageSettlementInTransaction({ sqlite }, WorkerImageSettlementSchema.parse(input))
   );
+};
 const admitWorkerImageEnvironment = (
   db: CoreDb,
   candidate: WorkerImageSettlementIdentity,
@@ -137,7 +138,7 @@ describe('confirmed image environment settlement', () => {
         null,
         2
       );
-      mutateAdmittedTestNanoHost(db, (sqlite) =>
+      await mutateAdmittedTestNanoHost(db, (sqlite) =>
         sqlite
           .prepare(
             'UPDATE worker_image_settlements SET native_environment_json = ? WHERE request_id = ?'
@@ -200,7 +201,7 @@ describe('confirmed image environment settlement', () => {
             .get('2'.repeat(64))
         )
       ).toEqual({ environment: null });
-      mutateAdmittedTestNanoHost(db, (sqlite) =>
+      await mutateAdmittedTestNanoHost(db, (sqlite) =>
         sqlite
           .prepare(
             'UPDATE worker_image_settlements SET native_environment_json = ? WHERE request_id = ?'
@@ -211,7 +212,7 @@ describe('confirmed image environment settlement', () => {
           )
       );
       expect(() => readAdmitted(db, imageDigest)).toThrow();
-      mutateAdmittedTestNanoHost(db, (sqlite) =>
+      await mutateAdmittedTestNanoHost(db, (sqlite) =>
         sqlite
           .prepare(
             'UPDATE worker_image_settlements SET native_environment_json = ? WHERE request_id = ?'

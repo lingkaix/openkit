@@ -325,7 +325,7 @@ describe('Bounded earlier-unread proof before B', () => {
     const boundary = await f.message('Own B', { kind: 'own' });
     expect(projection(await f.read()).earlierUnread?.count).toBe(1);
     const probe = observeProbe(f.store);
-    const body = readThreadTimeline({
+    const body = await readThreadTimeline({
       store: f.store,
       actor: { kind: 'local', userId: f.userId },
       administratorEligible: true,

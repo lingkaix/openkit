@@ -14,6 +14,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -95,7 +96,12 @@ import {
 } from './core-write-decision-word.js';
 import { settleAttemptFromFinalAck } from './core-write-final-ack.js';
 import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
-import type { CoreWriteOriginalKey } from './core-write-original-key.js';
+import { deriveTableOriginalKey } from './core-write-operation-table.js';
+import {
+  type CoreWriteOriginalKey,
+  formatCoreWriteReceiptKey,
+  sameCoreWriteOriginalKey,
+} from './core-write-original-key.js';
 import type { CoreWriteClassifiedOutcome } from './core-write-outcomes.js';
 import {
   type AdmittedNanoHostOwnerV2,
@@ -116,6 +122,8 @@ import type {
   CaptureGateReadRequest,
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
+  NanoHostSnapshotQuery,
+  NanoHostSnapshotRead,
 } from './core-write-reads.js';
 import {
   CORE_HOST_PLACEMENT_RULE,
@@ -169,6 +177,9 @@ interface CoreWriteFileAdmission {
 }
 
 const DEFAULT_CORE_WRITE_TIMEOUT_MS = 30_000;
+type NanoHostProofPeers = NonNullable<
+  Extract<ControlWorkerCommand, { operation: 'workspace-capture' }>['nanoHostPeers']
+>;
 
 type SuccessReply = Extract<ControlWorkerReply, { status: 'ok' }>;
 type OpenCommand = Extract<ControlWorkerCommand, { operation: 'open' }>;
@@ -197,6 +208,7 @@ export type CoreWriteHostIndex = 0 | 1 | 2 | 3 | 4;
 
 /** Opening record shape shared with the typed-operations client without exposing Worker handles. */
 export interface CoreWriteEntryOpening {
+  readonly nanoHostOwnerBinding?: { readonly readSnapshot: NanoHostSnapshotRead };
   readonly hostIndex: CoreWriteHostIndex;
   readonly command: Omit<OpenCommand, 'operation'>;
   readonly path: string;
@@ -297,6 +309,9 @@ interface CoreWriteEntryExecuteArgs<TRecovery = unknown> {
 }
 
 interface PendingEntry<TRecovery = unknown> {
+  /** Primary write and every peer read; acquired as one ticket only when posted. */
+  readonly databases: ReadonlySet<string>;
+  waitingForPeer?: boolean;
   readonly counted: boolean;
   readonly host: WriterHost;
   readonly hostIncarnation: string;
@@ -380,10 +395,10 @@ interface CoreWriteEntryDeps<
     readonly file: { isFile(): boolean; readonly nlink: number | bigint };
   };
   readonly nanoHostStoreDescriptor: ServerOwnerDescriptor;
-  readonly serverOwnerUnavailable: (
-    owner: 'nanohost',
+  readonly serverOwnerUnavailable: <Owner extends 'server-work' | 'communication' | 'nanohost'>(
+    owner: Owner,
     error: unknown
-  ) => StorageResult<'nanohost', never>;
+  ) => StorageResult<Owner, never>;
   readonly openServerOwner: (
     dataRoot: string,
     descriptor: ServerOwnerDescriptor
@@ -541,7 +556,6 @@ export interface CoreWriteEntry<
         >['input'];
       }
     | { readonly success: false };
-  getOpeningRef(databaseKey: string): CoreWriteOwnerRef | null;
   revokeConnectionCommands(connectionId: string): number;
   reattachIsolatedHost(hostIndex: CoreWriteHostIndex, databaseKey?: string): Promise<boolean>;
   bindAdmittedNanoHostOwnerV2: CoreWriteClientPort['bindAdmittedNanoHostOwnerV2'];
@@ -560,6 +574,29 @@ export interface CoreWriteEntry<
     databaseKey: string,
     openingGeneration: OpeningGeneration
   ): Promise<void>;
+  ownerSnapshot<Owner extends 'server-work' | 'communication'>(
+    owner: Owner,
+    opening: TOpening,
+    available: () => boolean
+  ): <Name extends Extract<keyof CoreWriteReadQueryMap, `${Owner}.${string}`>>(
+    queryName: Name,
+    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+  ) => Promise<StorageResult<Owner, CoreWriteReadQueryMap[Name]['result']>>;
+  readWorkspaceSnapshotAtRoot<
+    Name extends Extract<keyof CoreWriteReadQueryMap, `workspace.${string}`>,
+  >(
+    dataRoot: string,
+    workspaceId: string,
+    queryName: Name,
+    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+  ): Promise<AsyncReadResult<CoreWriteReadQueryMap[Name]['result']>>;
+  readNanoHostSnapshot<Name extends NanoHostSnapshotQuery>(
+    dataRoot: string,
+    queryName: Name,
+    params: Readonly<CoreWriteReadQueryMap[Name]['params']>,
+    signal?: AbortSignal
+  ): Promise<StorageResult<'nanohost', CoreWriteReadQueryMap[Name]['result']>>;
+  nanoHostProofPeers(database: string, root?: string): NanoHostProofPeers;
   readCoreSnapshotAtRoot<QueryName extends CoreWriteReadQueryName>(
     dataRoot: string,
     queryName: QueryName,
@@ -620,15 +657,13 @@ export function createCoreWriteEntry<
     >
   >();
   const DEFAULT_ACK_RETENTION_MS = 24 * 60 * 60 * 1000;
-  const formatReceiptAckKey = (originalKey: CoreWriteOriginalKey): string =>
-    `core-write.receipt:${JSON.stringify([originalKey.kind, originalKey.scope, originalKey.key])}`;
   const enqueueReceiptAck = (databaseKey: string, originalKey: CoreWriteOriginalKey): void => {
     let byKey = pendingReceiptAcks.get(databaseKey);
     if (!byKey) {
       byKey = new Map();
       pendingReceiptAcks.set(databaseKey, byKey);
     }
-    const requestKey = formatReceiptAckKey(originalKey);
+    const requestKey = formatCoreWriteReceiptKey(originalKey);
     if (byKey.has(requestKey)) return;
     const nowMs = Date.now();
     byKey.set(requestKey, {
@@ -704,6 +739,10 @@ export function createCoreWriteEntry<
   const nanoHostResultPorts = new WeakMap<WriterHost, MessagePort>();
   const armedWorkerSeamMessages = new Map<string, CoreWriteTestSeamControlMessage>();
   const connectionRegistry = new CoreWriteC1ConnectionRegistry();
+  const commitWaiters = new Map<string, Set<() => void>>();
+  const emitSharedCommitNotice = (database: string) => {
+    for (const notify of commitWaiters.get(database) ?? []) queueMicrotask(notify);
+  };
   const publicationBarrierByDataRoot = new Map<
     string,
     BindAdmittedNanoHostOwnerV2Input['publicationBarrier']
@@ -744,6 +783,8 @@ export function createCoreWriteEntry<
 
   const readWorkerClient = new CoreWriteC1ReadWorkerClient((worker, message) => {
     postRaw(worker, message);
+    if (message.kind === 'read-snapshot' && snapshotOwner(message.request.queryName) === 'core')
+      testSeamsController.notifyCoreSnapshot(message.request.queryName);
   });
 
   const adjustBacking = (
@@ -814,10 +855,11 @@ export function createCoreWriteEntry<
     database: string,
     options?: CoreWriteCallOptions
   ): Promise<void> => {
-    let hold = activeDatabaseHold(database);
-    while (hold !== undefined) {
-      await awaitSupervised(hold.released, options);
-      hold = activeDatabaseHold(database);
+    while (hasConflictingBackupTicket([database])) {
+      const hold = [...backupTickets.values()].find(
+        (ticket) => ticket.state !== 'waiting' && ticketCoversDatabase(ticket, database)
+      );
+      if (hold) await awaitSupervised(hold.released, options);
     }
   };
 
@@ -848,10 +890,7 @@ export function createCoreWriteEntry<
         ticket.state !== 'draining' ||
         !ticket.drain ||
         [...pending.values()].some(
-          (entry) =>
-            entry.posted &&
-            (ticket.databases === undefined ||
-              ('database' in entry.command && ticket.databases.has(entry.command.database)))
+          (entry) => entry.posted && ticketConflictsWithTargets(ticket, entry.databases)
         ) ||
         hasInFlightReadsForTicket(ticket)
       )
@@ -862,7 +901,42 @@ export function createCoreWriteEntry<
     }
   };
 
-  const submitRead = ((
+  const workspacePeerQueries = {
+    'nanohost.core-workspace-cleanup-create': true,
+    'nanohost.core-workspace-unused-preparation': true,
+    'nanohost.core-workspace-preparation-occurrence': true,
+    'nanohost.core-workspace-never-submitted': true,
+    'nanohost.core-workspace-image-release': true,
+  } satisfies Record<Extract<CoreWriteReadQueryName, `nanohost.core-workspace-${string}`>, true>;
+
+  const workspaceReadOpening = async (
+    dataRoot: string,
+    workspaceId: string,
+    options: CoreWriteCallOptions
+  ) => {
+    const scope = deps.nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+    const database = `workspace:${scope.path}`;
+    if (!deps.openings.get(database)?.acknowledged) {
+      await deps.openDatabase(
+        {
+          database,
+          path: scope.path,
+          create: false,
+          initialize: 'workspace',
+          dataRoot,
+          productOwner: scope.owner,
+          contentMount: scope.contentMount,
+        },
+        undefined,
+        options
+      );
+    }
+    const opening = deps.openings.get(database);
+    if (!opening?.acknowledged) throw new ControlStoreWorkerError('not-open', 'not-committed');
+    return { database, opening };
+  };
+
+  const submitRead = (async (
     input:
       | {
           readonly kind: 'snapshot';
@@ -914,49 +988,125 @@ export function createCoreWriteEntry<
       input.kind === 'product-readback'
         ? input.databaseKey
         : (input.trackDatabaseKey ?? input.opening.databaseKey);
-    const readPromise: Promise<unknown> =
-      input.kind === 'snapshot'
-        ? readWorkerClient.readSnapshot(input.opening, input.request, signal)
-        : input.kind === 'capture-gate'
-          ? readWorkerClient.readCaptureGate(input.opening, input.request, signal)
-          : readWorkerClient.readProductReadback({
-              opening: input.opening,
-              databaseKey: input.databaseKey,
-              originalKey: input.originalKey,
-              inputDigest: input.inputDigest,
-              frozenCommand: input.frozenCommand,
-              expectedProductDigest: input.expectedProductDigest,
-              writerRealEndObserved: input.writerRealEndObserved,
-              attemptStartedAtMs: input.attemptStartedAtMs,
-              deadline: input.deadline,
-            });
-    // C5 (A5 / R7): Single owner registering EVERY product read (snapshot, capture-gate,
-    // cold snapshot, and W8 receipt readback) into the backup drain read set.
-    const trackedOpening = deps.openings.get(trackKey);
-    let transientSet: Set<Promise<unknown>> | undefined;
-    if (trackedOpening) {
-      trackedOpening.inFlightReads.add(readPromise);
-    } else {
-      transientSet = transientInFlightReads.get(trackKey);
-      if (!transientSet) {
-        transientSet = new Set();
-        transientInFlightReads.set(trackKey, transientSet);
-      }
-      transientSet.add(readPromise);
-    }
-    const releaseRead = () => {
-      if (trackedOpening) {
-        trackedOpening.inFlightReads.delete(readPromise);
-      } else if (transientSet) {
-        transientSet.delete(readPromise);
-        if (transientSet.size === 0 && transientInFlightReads.get(trackKey) === transientSet) {
-          transientInFlightReads.delete(trackKey);
+    const deadline = input.kind === 'product-readback' ? input.deadline : input.request.deadline;
+    const options = { signal, deadline };
+    try {
+      // Every peer shares this physical read flight. Resolve names only from the admitted root.
+      const peers: CoreWriteEntryOpening[] = [];
+      if (input.kind === 'snapshot' && input.request.queryName.startsWith('nanohost.core-')) {
+        const root = input.opening.dataRoot;
+        const core = root && deps.openings.get('core:' + coreDbPath(root));
+        if (!core || !root) throw new ControlStoreWorkerError('unavailable', 'not-committed');
+        peers.push(core);
+        if (Object.hasOwn(workspacePeerQueries, input.request.queryName)) {
+          const { identity, openingGeneration } = core;
+          const params = input.request.params;
+          if (!Array.isArray(params) || typeof params[0] !== 'string')
+            throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+          const { opening } = await workspaceReadOpening(root, params[0], options);
+          if (core.identity !== identity || core.openingGeneration !== openingGeneration)
+            throw new ControlStoreWorkerError('unavailable', 'not-committed');
+          peers.push(opening);
         }
       }
-      completeBackupDrain();
-    };
-    void readPromise.then(releaseRead, releaseRead);
-    return readPromise;
+      const bindings = peers.map((peer) => {
+        if (!peer.identity) throw new ControlStoreWorkerError('unavailable', 'not-committed');
+        return {
+          databaseKey: peer.command.database,
+          path: peer.path,
+          identity: peer.identity,
+          openingGeneration: peer.openingGeneration,
+          dataRoot: peer.command.dataRoot,
+        };
+      });
+      const keys = [trackKey, ...bindings.map((b) => b.databaseKey)];
+      for (;;) {
+        const blocked = keys.find((key) => hasConflictingBackupTicket([key]));
+        if (!blocked) break;
+        await waitForDatabaseHoldReleased(blocked, options);
+      }
+      if (
+        peers.some(
+          (peer, i) =>
+            !peer.acknowledged ||
+            !peer.identity ||
+            peer.retirement ||
+            peer.closing ||
+            deps.openings.get(peer.command.database) !== peer ||
+            peer.identity !== bindings[i]!.identity ||
+            peer.openingGeneration !== bindings[i]!.openingGeneration ||
+            hosts[peer.hostIndex]!.failed ||
+            reconciler.isHostIsolated(peer.hostIndex)
+        )
+      )
+        throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      assertAdmitted(options);
+      const opening = deps.openings.get(trackKey);
+      const transient = input.kind === 'snapshot' && input.trackDatabaseKey !== undefined;
+      if (
+        !transient &&
+        (!opening?.acknowledged ||
+          opening.retirement ||
+          opening.closing ||
+          input.opening?.openingGeneration !== opening.openingGeneration ||
+          input.opening.identity !== opening.identity)
+      ) {
+        throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      }
+
+      // Admission and registration are synchronous. A caller stop cannot release a physical flight.
+      const reads =
+        opening?.inFlightReads ??
+        transientInFlightReads.get(trackKey) ??
+        new Set<Promise<unknown>>();
+      if (!opening) transientInFlightReads.set(trackKey, reads);
+      const flight = Promise.withResolvers<unknown>();
+      reads.add(flight.promise);
+      for (const peer of peers) peer.inFlightReads.add(flight.promise);
+      const release = () => {
+        for (const peer of peers) peer.inFlightReads.delete(flight.promise);
+        reads.delete(flight.promise);
+        if (!opening && !reads.size) transientInFlightReads.delete(trackKey);
+        completeBackupDrain();
+      };
+      flight.promise.then(release, release);
+      const dispatch = async () => {
+        try {
+          return await (input.kind === 'snapshot'
+            ? readWorkerClient.readSnapshot(input.opening, input.request, signal, bindings)
+            : input.kind === 'capture-gate'
+              ? readWorkerClient.readCaptureGate(input.opening, input.request, signal)
+              : readWorkerClient.readProductReadback({
+                  opening: input.opening,
+                  databaseKey: input.databaseKey,
+                  originalKey: input.originalKey,
+                  inputDigest: input.inputDigest,
+                  frozenCommand: input.frozenCommand,
+                  expectedProductDigest: input.expectedProductDigest,
+                  writerRealEndObserved: input.writerRealEndObserved,
+                  attemptStartedAtMs: input.attemptStartedAtMs,
+                  deadline: input.deadline,
+                }));
+        } finally {
+          if (transient)
+            await readWorkerClient.drainAndUnregisterOpening(
+              input.opening.databaseKey,
+              input.opening.openingGeneration
+            );
+        }
+      };
+      flight.resolve(dispatch());
+      return await awaitSupervised(flight.promise, options);
+    } catch (error) {
+      if (!(error instanceof ControlStoreWorkerError)) throw error;
+      return input.kind === 'product-readback'
+        ? { kind: 'still-unknown', originalKey: input.originalKey, reason: 'incomplete-history' }
+        : {
+            state: 'unavailable',
+            kind: signal?.aborted ? 'closing' : 'busy-timeout',
+            reason: 'Snapshot admission ended.',
+          };
+    }
   }) as {
     <QueryName extends CoreWriteReadQueryName>(
       input: {
@@ -1189,12 +1339,9 @@ export function createCoreWriteEntry<
         pendingHostCensusQueries.delete(queryId);
         reject(signal?.reason ?? new Error('Host census read aborted.'));
       };
-      const cleanup = signal
-        ? () => {
-            signal.removeEventListener('abort', onAbort);
-          }
-        : undefined;
-      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      const abort = signal ? addAbortListener(signal, onAbort) : undefined;
+      const cleanup = () => abort?.[Symbol.dispose]();
+      if (signal?.aborted) return onAbort();
       pendingHostCensusQueries.set(queryId, {
         host,
         resolve: (census) => {
@@ -1375,6 +1522,24 @@ export function createCoreWriteEntry<
     }
   };
 
+  // Check the runtime call too: JavaScript callers do not carry the port's query union.
+  const snapshotOwner = (name: CoreWriteReadQueryName) => {
+    if (typeof name !== 'string') return null;
+    if (
+      name === 'nanohost.desired-object' ||
+      name === 'nanohost.desired-set' ||
+      name === 'nanohost.object-blob'
+    )
+      return 'core';
+    if (name.startsWith('core.')) return 'core';
+    if (name.startsWith('workspace.')) return 'workspace';
+    if (name.startsWith('user.')) return 'user';
+    if (name.startsWith('nanohost.')) return 'nanohost';
+    if (name.startsWith('communication.')) return 'communication';
+    if (name.startsWith('server-work.')) return 'server-work';
+    return null;
+  };
+
   const executeBoundedSnapshotRead = async <QueryName extends CoreWriteReadQueryName>(
     request: BoundedSnapshotReadRequest<QueryName>,
     signal?: AbortSignal
@@ -1407,6 +1572,14 @@ export function createCoreWriteEntry<
         reason: 'Owning host requires recovery.',
       };
     }
+    if (
+      snapshotOwner(request.queryName) !==
+      (opening.command.serverOwner?.owner ?? opening.command.initialize)
+    )
+      return {
+        state: 'failed-verification',
+        reason: 'Snapshot query does not belong to this opening.',
+      };
     const readerGeneration = ++nextReaderGeneration as ReaderGeneration;
     opening.readerGeneration = readerGeneration;
     opening.activeReaders += 1;
@@ -1535,7 +1708,8 @@ export function createCoreWriteEntry<
     try {
       postToWorkerHost(host0, 'ordinary', message);
     } catch {
-      // Worker exited concurrently; state will replay on next startWorker(hosts[0]).
+      // A replacement writer starts without any Ready connections.
+      fail(host0);
     }
   };
 
@@ -1578,19 +1752,22 @@ export function createCoreWriteEntry<
     return await new Promise<T>((resolvePromise, rejectPromise) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      let onAbort: (() => void) | undefined;
+      let abort: Disposable | undefined;
       const cleanup = () => {
         if (timer !== undefined) {
           cancelMonotonicTimer(timer);
           timer = undefined;
         }
-        if (onAbort && options?.signal) {
-          options.signal.removeEventListener('abort', onAbort);
-          onAbort = undefined;
-        }
+        abort?.[Symbol.dispose]();
       };
       const finishResolve = (value: T) => {
         if (settled) return;
+        try {
+          assertAdmitted(options);
+        } catch (error) {
+          finishReject(error);
+          return;
+        }
         settled = true;
         cleanup();
         resolvePromise(value);
@@ -1602,8 +1779,10 @@ export function createCoreWriteEntry<
         rejectPromise(error);
       };
       if (options?.signal) {
-        onAbort = () => finishReject(new ControlStoreWorkerError('precondition', 'not-committed'));
-        options.signal.addEventListener('abort', onAbort, { once: true });
+        const onAbort = () =>
+          finishReject(new ControlStoreWorkerError('precondition', 'not-committed'));
+        abort = addAbortListener(options.signal, onAbort);
+        if (options.signal.aborted) onAbort();
       }
       if (options?.deadline) {
         const waitMs = Math.max(0, Math.ceil(remainingTimeMs(options.deadline, nowMonotonicMs())));
@@ -1681,6 +1860,11 @@ export function createCoreWriteEntry<
     }
     if (entry.host.pending === 0) entry.host.worker?.unref();
     completeBackupDrain();
+    if (entry.posted && [...pending.values()].some((other) => other.waitingForPeer)) {
+      queueMicrotask(() => {
+        for (const other of pending.values()) if (other.waitingForPeer) post(other);
+      });
+    }
   };
 
   const fail = (host: WriterHost): void => {
@@ -1690,19 +1874,22 @@ export function createCoreWriteEntry<
     }
     if (host.failed) return;
     host.failed = true;
+    if (host.index === 0) {
+      for (const barrier of publicationBarrierByDataRoot.values()) barrier.invalidateReady();
+    }
     reconciler.isolateHost(host.index, 'worker-host-failed');
     for (const opening of deps.openings.values()) {
       if (opening.hostIndex === host.index) deps.invalidateSchemaHandoff(opening);
     }
     for (const [id, entry] of pending) {
       if (entry.host !== host) continue;
-      const posted = entry.posted;
-      complete(
-        id,
-        undefined,
-        new ControlStoreWorkerError('unavailable', posted ? 'unknown' : 'not-committed'),
-        !posted
-      );
+      if (!entry.posted) {
+        complete(id, undefined, new ControlStoreWorkerError('unavailable', 'not-committed'));
+      } else if (!entry.callerSettledEarly) {
+        // Keep the posted ticket and its physical capacity until the real exit.
+        entry.callerSettledEarly = true;
+        entry.reject(new ControlStoreWorkerError('unavailable', 'unknown'));
+      }
     }
     for (const [queryId, query] of pendingHostCensusQueries) {
       if (query.host !== host) continue;
@@ -1993,6 +2180,10 @@ export function createCoreWriteEntry<
     const emitAckTransitions = () => {
       observeDecisionCellWorkerSettlement(entry.stagePlan ?? entry.decisionCell, ack);
     };
+    // A-5: notify even if the caller stopped waiting. A replay is not a new commit.
+    if (entry.command.operation === 'core-journal' && ack.productWritten && !ack.exactReplay) {
+      emitSharedCommitNotice(entry.command.database);
+    }
     if (entry.callerSettledEarly) {
       if (reconciler.settleLateAckOnce(ack, entry.decisionCell)) {
         emitAckTransitions();
@@ -2164,20 +2355,13 @@ export function createCoreWriteEntry<
           opening.openingGeneration = nextOpeningGeneration;
           opening.openingRequestId = reply.id;
         }
-        if (host === hosts[0]) {
-          for (const [rootKey, barrier] of publicationBarrierByDataRoot.entries()) {
-            for (const binding of barrier.listActiveConnections?.() ?? []) {
-              syncActiveConnectionToHost0({
-                kind: 'core-write-active-connection',
-                protocolVersion: CONTROL_WORKER_VERSION,
-                action: 'register',
-                dataRoot: rootKey,
-                binding,
-              });
-            }
+        reconciler.markHostReattached(host.index, failedIncarnation);
+        if (host.index === 0) {
+          for (const [database, opening] of openingsOnHost) {
+            if (opening.acknowledged && opening.command.initialize === 'core')
+              emitSharedCommitNotice(database);
           }
         }
-        reconciler.markHostReattached(host.index, failedIncarnation);
         return true;
       } catch {
         fail(host);
@@ -2264,6 +2448,9 @@ export function createCoreWriteEntry<
     host.worker.on('exit', () => {
       nanoHostResultPorts.get(host)?.close();
       fail(host);
+      for (const [id, entry] of pending) {
+        if (entry.host === host) complete(id, undefined, undefined, false);
+      }
       for (const [database, bytes] of host.backing) {
         adjustBacking(database, -bytes.inputBytes, -bytes.materialBytes);
       }
@@ -2298,44 +2485,121 @@ export function createCoreWriteEntry<
     return host.worker;
   };
 
-  const postingAllowed = (entry: PendingEntry<TRecovery>): boolean => {
-    const { posted, ready, command, recovery } = entry;
-    if (posted || !ready || hasRootBackupHold()) return false;
-    if (!('database' in command) || !hasDatabaseHold(command.database)) return true;
-    if (!recovery) return false;
-    if (deps.isCaptureReadRecovery(recovery) !== null) return true;
-    return deps.isWorkspaceCapturePinPost(command, recovery, activeDatabaseHold(command.database));
+  const commandDatabases = (
+    command: ControlWorkerCommand,
+    opening: TOpening | undefined
+  ): ReadonlySet<string> => {
+    const keys = new Set<string>();
+    if (!('database' in command)) return keys;
+    keys.add(command.database);
+    const root = opening?.command.dataRoot;
+    if (!root || command.operation === 'open' || command.operation === 'close') return keys;
+    const core = `core:${coreDbPath(root)}`;
+    const native = `server-owner:${serverStoragePath(root, 'nanohost')}`;
+    // The Workspace lifecycle predicate reads Core even when the payload names no peers.
+    if (opening.command.initialize === 'workspace') keys.add(core);
+    if (
+      ('nanoHostPeers' in command && command.nanoHostPeers) ||
+      ('nanoHostFinalGuard' in command && command.nanoHostFinalGuard)
+    ) {
+      keys.add(core);
+      keys.add(native);
+    }
+    if (
+      ('nanoHostPeer' in command && command.nanoHostPeer) ||
+      ('nanoHostAckPeer' in command && command.nanoHostAckPeer) ||
+      ('context' in command && command.context?.nanoHostOwnerIdentity)
+    )
+      keys.add(native);
+    let workspaceIdentity: string | undefined;
+    switch (command.operation) {
+      case 'nanohost-terminal-release':
+      case 'nanohost-first-submission':
+        keys.add(native);
+        workspaceIdentity = command.peers.workspaceIdentity;
+        break;
+      case 'core-journal':
+        if (
+          command.input.kind === 'host-desired-objects' ||
+          command.input.kind === 'read-original-allocation' ||
+          command.input.kind === '__internal-pump-native-handoff-outbox'
+        )
+          keys.add(native);
+        workspaceIdentity = command.workspaceOwnerIdentity;
+        break;
+      case 'nanohost-owner': {
+        const mutation = command.mutation;
+        if (
+          'coreIdentity' in mutation ||
+          mutation.kind === 'prepared-image-result' ||
+          mutation.kind === 'worker-storage-binding' ||
+          mutation.kind === 'recovery-classification' ||
+          mutation.kind === 'cleanup-only-classification'
+        )
+          keys.add(core);
+        if ('workspaceIdentity' in mutation) workspaceIdentity = mutation.workspaceIdentity;
+        if (
+          mutation.kind === 'recovery-classification' ||
+          mutation.kind === 'cleanup-only-classification'
+        )
+          workspaceIdentity = mutation.input.workspaceIdentity;
+        break;
+      }
+      case 'schema-application':
+        if (command.nativeHandoffOpening) keys.add(native);
+        break;
+      case 'backend-session':
+      case 'execution-attempt':
+        if (
+          command.operation === 'execution-attempt' &&
+          command.input.kind === 'close-without-effects' &&
+          (command.input.cause === 'backend-busy' ||
+            command.input.cause === 'restart-before-effects' ||
+            command.input.cause === 'observation_limit_reached')
+        )
+          keys.add(native);
+        if (command.simulatorCoreIdentity) keys.add(core);
+        break;
+    }
+    if (workspaceIdentity) {
+      const peer = [...deps.openings.values()].find(
+        (candidate) =>
+          candidate.command.dataRoot === root &&
+          candidate.command.initialize === 'workspace' &&
+          candidate.identity === workspaceIdentity
+      );
+      if (!peer?.acknowledged || peer.retirement || peer.closing)
+        throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+      keys.add(peer.command.database);
+    }
+    return keys;
   };
 
-  const validateConnectionCurrency = (
-    command: ControlWorkerCommand,
-    expectedTenure: HostTenureBinding | null | undefined,
-    cell: DecisionCellRef | MultiStageDecisionPlan
-  ): ControlStoreWorkerError | null => {
-    const family = resolveHostAuthorityWriteFamily(command);
-    const requiresLiveConn = family === null || requiresCurrentReadyTenure(family);
-    if (requiresLiveConn && expectedTenure?.connectionId) {
-      const revoked = connectionRegistry.isRevoked(expectedTenure.connectionId);
-      const opening = 'database' in command ? deps.openings.get(command.database) : undefined;
-      const rootKey = opening?.command.dataRoot ? resolve(opening.command.dataRoot) : undefined;
-      const barrier = rootKey ? publicationBarrierByDataRoot.get(rootKey) : undefined;
-      const barrierRejected =
-        barrier !== undefined && !barrier.isOriginalConnectionCurrent(expectedTenure);
-      if (revoked || barrierRejected) {
-        if ('stages' in cell) tryMainRevokeStagePlan(cell);
-        else tryMainRevoke(cell);
-        return new ControlStoreWorkerError('precondition', 'not-committed', {
-          operation: command.operation,
-          code: 'tenure_mismatch',
-          reasonCode: 'tenure_mismatch',
-          status: 409,
-          message: revoked
-            ? `Host connection ${expectedTenure.connectionId} has been revoked.`
-            : `Host connection ${expectedTenure.connectionId} is no longer current for target ${expectedTenure.targetId}.`,
-        });
+  const postingAllowed = (entry: PendingEntry<TRecovery>): boolean => {
+    const { posted, ready, command, recovery } = entry;
+    if (posted || !ready || hasRootBackupHold() || entry.host.failed) return false;
+    entry.waitingForPeer = false;
+    if (!('database' in command)) return true;
+    for (const key of entry.databases) {
+      const hold = activeDatabaseHold(key);
+      if (!hold) continue;
+      if (
+        key !== command.database ||
+        !recovery ||
+        (deps.isCaptureReadRecovery(recovery) === null &&
+          !deps.isWorkspaceCapturePinPost(command, recovery, hold))
+      )
+        return false;
+    }
+    // Commands sharing a writer run serially. Across writers, stable peer reads exclude writes.
+    for (const other of pending.values()) {
+      if (!other.posted || other.host === entry.host || !('database' in other.command)) continue;
+      if (entry.databases.has(other.command.database) || other.databases.has(command.database)) {
+        entry.waitingForPeer = true;
+        return false;
       }
     }
-    return null;
+    return true;
   };
 
   const postChecked = (entry: PendingEntry<TRecovery>): void => {
@@ -2370,15 +2634,6 @@ export function createCoreWriteEntry<
         undefined,
         new ControlStoreWorkerError('precondition', 'not-committed')
       );
-      return;
-    }
-    const postBindingError = validateConnectionCurrency(
-      entry.command,
-      entry.expectedTenure,
-      entry.stagePlan ?? entry.decisionCell
-    );
-    if (postBindingError) {
-      complete(entry.request.id, undefined, postBindingError);
       return;
     }
     if (
@@ -2716,14 +2971,6 @@ export function createCoreWriteEntry<
     const opening = database === undefined ? undefined : deps.openings.get(database);
     const { decisionCell, stagePlan } = deriveInternalDecisionControl(command);
     const expectedTenure = callOptions?.expectedTenure ?? null;
-    const bindingError = validateConnectionCurrency(
-      command,
-      expectedTenure,
-      stagePlan ?? decisionCell
-    );
-    if (bindingError) {
-      return Promise.reject(bindingError);
-    }
     try {
       deps.assertFrozenCall(command, recovery, opening, false);
     } catch (error) {
@@ -2977,13 +3224,32 @@ export function createCoreWriteEntry<
       if (!isControlWorkerRequest(request, isNanoHostResultOp)) {
         return Promise.reject(new ControlStoreWorkerError('invalid-request', 'not-committed'));
       }
-      const keyless = callOptions?.originalKey === undefined;
-      const originalKey: CoreWriteOriginalKey = callOptions?.originalKey
-        ? {
-            kind: callOptions.originalKey.kind,
-            scope: callOptions.originalKey.scope,
-            key: callOptions.originalKey.key,
-          }
+      // A-7: the operation table owns the receipt address of keyed table operations; a different caller key is refused before lookup.
+      const tableKey = deriveTableOriginalKey(posted);
+      if (
+        callOptions?.originalKey !== undefined &&
+        (tableKey !== undefined
+          ? !sameCoreWriteOriginalKey(tableKey, callOptions.originalKey)
+          : callOptions.originalKey.kind === 'transport-occurrence' ||
+            callOptions.originalKey.kind === 'host-desired-object' ||
+            callOptions.originalKey.kind === 'host-desired-object-advance' ||
+            (callOptions.originalKey.kind === 'revision' &&
+              callOptions.originalKey.key.startsWith('sync:')))
+      ) {
+        return Promise.reject(
+          new ControlStoreWorkerError('invalid-request', 'not-committed', {
+            operation: posted.operation,
+            code: 'original_key_mismatch',
+            reasonCode: 'original_key_mismatch',
+            status: 409,
+            message: 'The supplied original key differs from the operation-table receipt address.',
+          })
+        );
+      }
+      const callerKey = tableKey ?? callOptions?.originalKey;
+      const keyless = callerKey === undefined;
+      const originalKey: CoreWriteOriginalKey = callerKey
+        ? { kind: callerKey.kind, scope: callerKey.scope, key: callerKey.key }
         : {
             kind: 'receipt',
             scope: database ?? 'control-store',
@@ -3006,12 +3272,9 @@ export function createCoreWriteEntry<
         originalKey,
         payload: requestPayload,
       });
+      const databases = commandDatabases(command, opening);
       let admittedRequest = request;
-      if (
-        hasRootBackupHold() ||
-        (database !== undefined && hasDatabaseHold(database)) ||
-        ready !== undefined
-      ) {
+      if (hasConflictingBackupTicket([...databases]) || ready !== undefined) {
         try {
           admittedRequest = structuredClone(request, {
             transfer: 'content' in request && request.content ? [request.content] : [],
@@ -3087,6 +3350,7 @@ export function createCoreWriteEntry<
         for (const reservation of capacity) targetHost.capacity.add(reservation);
         for (const lease of workspaceLeases) targetHost.capacity.add(lease);
         if (closeout) closeout.borrowing = true;
+        let publicationAbort: Disposable | undefined;
         const cancelUnposted = publicationGuard
           ? () => {
               if (!pending.get(id)?.posted) {
@@ -3103,6 +3367,7 @@ export function createCoreWriteEntry<
           host: targetHost,
           hostIncarnation: targetHost.incarnation,
           command: admittedRequest,
+          databases,
           request: admittedRequest,
           ...(recovery !== undefined ? { recovery } : {}),
           posted: false,
@@ -3120,8 +3385,7 @@ export function createCoreWriteEntry<
                 productPublication: {
                   guard: publicationGuard,
                   receipt: Promise.withResolvers<void>(),
-                  detach: () =>
-                    publicationGuard.signal.removeEventListener('abort', cancelUnposted),
+                  detach: () => publicationAbort?.[Symbol.dispose](),
                 },
               }
             : {}),
@@ -3280,11 +3544,17 @@ export function createCoreWriteEntry<
         const commandFamily = resolveHostAuthorityWriteFamily(command);
         if (
           expectedTenure?.connectionId &&
+          !connectionRegistry.isRevoked(expectedTenure.connectionId) &&
           (commandFamily === null || requiresCurrentReadyTenure(commandFamily))
         ) {
           entry.detachConnection = connectionRegistry.register(
             expectedTenure.connectionId,
-            stagePlan ?? decisionCell
+            stagePlan ?? decisionCell,
+            () => {
+              if (pending.get(id) !== entry) return;
+              if (entry.posted) armHostSupervision();
+              else complete(id, undefined, new ControlStoreWorkerError('unavailable', 'unknown'));
+            }
           );
         }
         if (command.operation === 'close' && database !== undefined) {
@@ -3328,7 +3598,8 @@ export function createCoreWriteEntry<
           outstanding.set(database, (outstanding.get(database) ?? 0) + 1);
         }
         if (publicationGuard && cancelUnposted) {
-          publicationGuard.signal.addEventListener('abort', cancelUnposted, { once: true });
+          publicationAbort = addAbortListener(publicationGuard.signal, cancelUnposted);
+          if (publicationGuard.signal.aborted) return cancelUnposted();
         }
         worker.ref();
         if (ready !== undefined) {
@@ -3564,11 +3835,7 @@ export function createCoreWriteEntry<
         }),
       };
     }
-    const originalKey: CoreWriteOriginalKey = callOptions?.originalKey ?? {
-      kind: 'receipt',
-      scope: 'database' in command ? String(command.database) : 'control-store',
-      key: `${command.operation}:${clientIncarnationId}:classified`,
-    };
+    let originalKey: CoreWriteOriginalKey = fallbackKey;
     let capturedDigest = '';
     try {
       let workerAck: CommandFinalAck | undefined;
@@ -3581,6 +3848,9 @@ export function createCoreWriteEntry<
           },
           captureInputDigest: (digest) => {
             capturedDigest = digest;
+          },
+          captureOriginalKey: (key) => {
+            originalKey = key;
           },
           ...(expectedOpeningGeneration !== undefined ? { expectedOpeningGeneration } : {}),
         }
@@ -3636,6 +3906,20 @@ export function createCoreWriteEntry<
               cause: error,
             });
       const workerAck = workerErr.ack ?? null;
+      const attempted = command as ControlWorkerCommand;
+      if (
+        workerErr.commit === 'unknown' &&
+        attempted.operation === 'core-journal' &&
+        attempted.input.kind === 'host-desired-objects' &&
+        attempted.input.mutation.kind === 'apply-sync' &&
+        callOptions?.expectedTenure?.connectionId
+      ) {
+        const root = deps.openings.get(attempted.database)?.command.dataRoot;
+        if (root)
+          publicationBarrierByDataRoot
+            .get(resolve(root))
+            ?.invalidateReady(callOptions.expectedTenure.connectionId);
+      }
       const baseClassified = classifyControlStoreWorkerFailure({
         originalKey,
         ack: workerAck,
@@ -3685,9 +3969,17 @@ export function createCoreWriteEntry<
       const nanoHostDatabase = `server-owner:${serverStoragePath(root, owner)}`;
       const coreOpening = getOpeningRef(coreDatabase);
       const nanoHostOpening = getOpeningRef(nanoHostDatabase);
+      const boundCore = deps.openings.get(coreDatabase);
+      const coreIdentity = boundCore?.identity;
       const boundNanoHostOpening = deps.openings.get(nanoHostDatabase);
       const boundNanoHostIdentity = boundNanoHostOpening?.identity;
-      if (!coreOpening || !nanoHostOpening || !boundNanoHostOpening) {
+      if (
+        !coreOpening ||
+        !boundCore ||
+        !coreIdentity ||
+        !nanoHostOpening ||
+        !boundNanoHostOpening
+      ) {
         return { state: 'unavailable', owner, reason: 'recovery-required' };
       }
       const resolveLiveNanoHostOpening = () => {
@@ -3819,91 +4111,7 @@ export function createCoreWriteEntry<
           scope: frozenTargetId,
           key: frozenCloseIdentity.originalOccurrenceKey,
         });
-        const occurrenceFencedMatch = /^session-close:fence:([^:]+):(\d+):/.exec(
-          frozenCloseIdentity.originalOccurrenceKey
-        );
-        const occurrenceStdMatch =
-          occurrenceFencedMatch === null
-            ? /^(?:session-close|close-disconnected):([^:]+):(\d+):/.exec(
-                frozenCloseIdentity.originalOccurrenceKey
-              )
-            : null;
-        const occurrenceMatch = occurrenceFencedMatch ?? occurrenceStdMatch;
-        if (occurrenceMatch !== null) {
-          if (occurrenceMatch[1] !== frozenTargetId) {
-            return buildCoreWriteFailureResult({
-              originalKey: frozenOriginalKey,
-              ack: null,
-              candidate: {
-                outcomeClass: 'refused',
-                provedNotCommitted: true,
-                productWritten: false,
-                auditWritten: false,
-                domainCode: 'close_occurrence_mismatch',
-                message: `Close occurrence target (${occurrenceMatch[1]}) does not match targetId (${frozenTargetId}).`,
-              },
-            });
-          }
-          if (Number(occurrenceMatch[2]) !== frozenCloseIdentity.closedGeneration) {
-            return buildCoreWriteFailureResult({
-              originalKey: frozenOriginalKey,
-              ack: null,
-              candidate: {
-                outcomeClass: 'refused',
-                provedNotCommitted: true,
-                productWritten: false,
-                auditWritten: false,
-                domainCode: 'stale_close_occurrence',
-                message: `Close occurrence generation (${occurrenceMatch[2]}) does not match closedGeneration (${frozenCloseIdentity.closedGeneration}).`,
-              },
-            });
-          }
-        }
-        if (
-          frozenExpectedTenure &&
-          frozenExpectedTenure.connectionGeneration !== frozenCloseIdentity.closedGeneration
-        ) {
-          return buildCoreWriteFailureResult({
-            originalKey: frozenOriginalKey,
-            ack: null,
-            candidate: {
-              outcomeClass: 'refused',
-              provedNotCommitted: true,
-              productWritten: false,
-              auditWritten: false,
-              domainCode: 'tenure_mismatch',
-              message: `Close session generation (${frozenExpectedTenure.connectionGeneration}) does not match closedGeneration (${frozenCloseIdentity.closedGeneration}).`,
-            },
-          });
-        }
-        if (
-          frozenExpectedTenure &&
-          !publicationBarrier.isOriginalConnectionCurrent(frozenExpectedTenure)
-        ) {
-          return buildCoreWriteFailureResult({
-            originalKey: frozenOriginalKey,
-            ack: null,
-            candidate: {
-              outcomeClass: 'refused',
-              provedNotCommitted: true,
-              productWritten: false,
-              auditWritten: false,
-              domainCode: 'tenure_mismatch',
-              message: `Connection ${frozenExpectedTenure.connectionId} is not the current active connection for target ${frozenTargetId}.`,
-            },
-          });
-        }
-        if (frozenExpectedTenure) {
-          publicationBarrier.revokeSessionSynchronously(
-            {
-              targetId: frozenTargetId,
-              connectionId: frozenExpectedTenure.connectionId,
-              connectionGeneration: frozenExpectedTenure.connectionGeneration,
-            },
-            frozenCloseIdentity
-          );
-          revokeConnectionCommands(frozenExpectedTenure.connectionId);
-        }
+
         const wait = await publicationBarrier.awaitPublished(
           frozenTargetId,
           frozenDeadline,
@@ -4014,6 +4222,16 @@ export function createCoreWriteEntry<
             opening.openingGeneration
           );
           if (submitted.ok) {
+            if (
+              !submitted.ack?.exactReplay &&
+              frozenExpectedTenure &&
+              publicationBarrier.isOriginalConnectionCurrent(frozenExpectedTenure)
+            ) {
+              publicationBarrier.revokeSessionSynchronously(
+                frozenExpectedTenure,
+                frozenCloseIdentity
+              );
+            }
             publicationBarrier.completePublication(
               closeToken,
               frozenCloseIdentity.closedGeneration
@@ -4038,6 +4256,40 @@ export function createCoreWriteEntry<
         nanoHostOpening,
         client: deps.getClientPort(),
         publicationBarrier,
+        subscribeCoreCommits: (notify: () => void) => {
+          let waiters = commitWaiters.get(coreDatabase);
+          if (!waiters) {
+            waiters = new Set();
+            commitWaiters.set(coreDatabase, waiters);
+          }
+          waiters.add(notify);
+          return () => {
+            if (waiters.delete(notify) && waiters.size === 0) commitWaiters.delete(coreDatabase);
+          };
+        },
+        readCoreSnapshot: async <QueryName extends CoreWriteReadQueryName>(
+          queryName: QueryName,
+          params: Readonly<CoreWriteReadQueryMap[QueryName]['params']>,
+          deadline: AbsoluteMonotonicDeadline,
+          signal?: AbortSignal
+        ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>> => {
+          params = freezeEntry(params);
+          const current = deps.openings.get(coreDatabase);
+          if (current !== boundCore || current.identity !== coreIdentity) {
+            return { state: 'unavailable', kind: 'opening-mismatch', reason: 'Core file changed.' };
+          }
+          return reader.readSnapshot(
+            {
+              commandClass: 'read',
+              databaseKey: coreDatabase,
+              expectedOpeningGeneration: current.openingGeneration,
+              queryName,
+              params,
+              deadline,
+            },
+            signal
+          );
+        },
         readNanoHostSnapshot: <QueryName extends CoreWriteReadQueryName>(
           queryName: QueryName,
           params: Readonly<CoreWriteReadQueryMap[QueryName]['params']>,
@@ -4046,12 +4298,17 @@ export function createCoreWriteEntry<
         ) => {
           params = freezeEntry(params);
           const liveSnapshotOpening = resolveLiveNanoHostOpening();
+          if (!liveSnapshotOpening)
+            return Promise.resolve({
+              state: 'unavailable' as const,
+              kind: 'opening-mismatch' as const,
+              reason: 'Native file changed.',
+            });
           return reader.readSnapshot(
             {
               commandClass: 'read',
               databaseKey: nanoHostOpening.databaseKey,
-              expectedOpeningGeneration: (liveSnapshotOpening?.opening.openingGeneration ??
-                nanoHostOpening.openingGeneration) as OpeningGeneration,
+              expectedOpeningGeneration: liveSnapshotOpening.opening.openingGeneration,
               queryName,
               params,
               deadline,
@@ -4225,11 +4482,7 @@ export function createCoreWriteEntry<
         deps.suspendNanoHostJournalReceivers();
       }
       for (const entry of pending.values()) {
-        if (
-          entry.checkingPost &&
-          (targetDatabases === undefined ||
-            ('database' in entry.command && targetDatabases.has(entry.command.database)))
-        ) {
+        if (entry.checkingPost && ticketConflictsWithTargets(ticket, entry.databases)) {
           entry.checkingPost.obsolete = true;
         }
       }
@@ -4359,6 +4612,7 @@ export function createCoreWriteEntry<
       unbindTestSeams();
       connectionRegistry.clear();
       publicationBarrierByDataRoot.clear();
+      commitWaiters.clear();
       reconciler.clear();
       for (const ticket of backupTickets.values()) {
         ticket.state = 'cancelled';
@@ -4369,22 +4623,6 @@ export function createCoreWriteEntry<
       backing.clear();
     }
   };
-
-  const coreJournalClassified: CoreWriteClientPort['coreJournalClassified'] = (
-    database,
-    input,
-    options,
-    context
-  ) =>
-    executeClassified<'core-journal'>(
-      {
-        operation: 'core-journal',
-        database,
-        input,
-        ...(context ? { context } : {}),
-      },
-      options
-    );
 
   return {
     hostPlacement: CORE_HOST_PLACEMENT_RULE,
@@ -4397,7 +4635,17 @@ export function createCoreWriteEntry<
     executeSqlWrite,
     executeWithOutcome,
     executeClassified,
-    coreJournalClassified,
+    coreJournalClassified: (database, rawInput, options, rawContext) => {
+      const input = copyPublicInput(database, rawInput);
+      if (input.kind !== 'host-desired-objects') {
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      }
+      const context = rawContext ? copyPublicInput(database, rawContext) : undefined;
+      return executeClassified<'core-journal'>(
+        { operation: 'core-journal', database, input, ...(context ? { context } : {}) },
+        options
+      );
+    },
     selectHostIndex,
     isHostIndexFailed: (hostIndex) => hosts[hostIndex]!.failed === true,
     awaitHostIndexExited: async (hostIndex) => {
@@ -4489,7 +4737,6 @@ export function createCoreWriteEntry<
         ? { success: true as const, data: parsed.data }
         : { success: false as const };
     },
-    getOpeningRef,
     revokeConnectionCommands,
     reattachIsolatedHost,
     bindAdmittedNanoHostOwnerV2,
@@ -4503,16 +4750,121 @@ export function createCoreWriteEntry<
     pauseForDataRootBackup,
     drainAndUnregisterOpeningReads: (databaseKey, openingGeneration) =>
       readWorkerClient.drainAndUnregisterOpening(databaseKey, openingGeneration),
+    ownerSnapshot<Owner extends 'server-work' | 'communication'>(
+      owner: Owner,
+      opening: TOpening,
+      available: () => boolean
+    ) {
+      const databaseKey = opening.command.database;
+      const identity = opening.identity;
+      return async <Name extends Extract<keyof CoreWriteReadQueryMap, `${Owner}.${string}`>>(
+        queryName: Name,
+        params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+      ): Promise<StorageResult<Owner, CoreWriteReadQueryMap[Name]['result']>> => {
+        try {
+          params = freezeEntry(params);
+          if (
+            !identity ||
+            identity !== opening.identity ||
+            deps.openings.get(databaseKey) !== opening ||
+            !available() ||
+            opening.retirement ||
+            !opening.acknowledged
+          )
+            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+          const snapshot = await reader.readSnapshot({
+            commandClass: 'read',
+            databaseKey,
+            expectedOpeningGeneration: opening.openingGeneration,
+            queryName,
+            params,
+            deadline: deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
+          });
+          if (snapshot.state === 'value') return { state: 'ready', value: snapshot.value };
+          return {
+            state: 'unavailable',
+            owner,
+            reason: snapshot.state === 'failed-verification' ? 'corrupt' : 'recovery-required',
+          };
+        } catch (error) {
+          return deps.serverOwnerUnavailable(owner, error);
+        }
+      };
+    },
+    async readWorkspaceSnapshotAtRoot<
+      Name extends Extract<keyof CoreWriteReadQueryMap, `workspace.${string}`>,
+    >(
+      dataRoot: string,
+      workspaceId: string,
+      queryName: Name,
+      params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+    ) {
+      params = freezeEntry(params);
+      const deadline = deadlineFromTimeoutMs(5_000);
+      if (snapshotOwner(queryName) !== 'workspace')
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      const { database, opening } = await workspaceReadOpening(dataRoot, workspaceId, { deadline });
+      return reader.readSnapshot({
+        commandClass: 'read',
+        databaseKey: database,
+        expectedOpeningGeneration: opening.openingGeneration,
+        queryName,
+        params,
+        deadline,
+      });
+    },
+    async readNanoHostSnapshot<Name extends NanoHostSnapshotQuery>(
+      dataRoot: string,
+      queryName: Name,
+      params: Readonly<CoreWriteReadQueryMap[Name]['params']>,
+      signal?: AbortSignal
+    ): Promise<StorageResult<'nanohost', CoreWriteReadQueryMap[Name]['result']>> {
+      params = freezeEntry(params);
+      const key = `server-owner:${serverStoragePath(resolve(dataRoot), 'nanohost')}`;
+      const owner = deps.openings.get(key)?.nanoHostOwnerBinding;
+      if (!owner) return { state: 'unavailable', owner: 'nanohost', reason: 'missing' };
+      return owner.readSnapshot(queryName, params, signal);
+    },
+    /** Bind the peer identities without acquiring a partial ticket. The entry grants the entire set at post. */
+    nanoHostProofPeers(
+      database: string,
+      root = deps.openings.get(database)?.command.dataRoot
+    ): NanoHostProofPeers {
+      if (!root || deps.openings.get(database)?.command.dataRoot !== root)
+        throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+      const identity = (key: string) => {
+        const opening = deps.openings.get(key);
+        if (
+          !opening?.acknowledged ||
+          !opening.identity ||
+          opening.retirement ||
+          hosts[opening.hostIndex]!.failed
+        ) {
+          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+        }
+        return opening.identity;
+      };
+      return {
+        coreIdentity: identity(`core:${coreDbPath(root)}`),
+        nanoHostIdentity: identity(`server-owner:${serverStoragePath(root, 'nanohost')}`),
+      };
+    },
     readCoreSnapshotAtRoot: async (dataRoot, queryName, params, timeoutMs = 10_000) => {
+      params = freezeEntry(params);
+      if (snapshotOwner(queryName) !== 'core')
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
       const corePath = coreDbPath(dataRoot);
       const coreKey = `core:${corePath}`;
+      const deadline = deadlineFromTimeoutMs(timeoutMs);
+      while (hasConflictingBackupTicket([coreKey]))
+        await waitForDatabaseHoldReleased(coreKey, { deadline });
       const existing = deps.openings.get(coreKey);
       const existingHost = existing ? hosts[existing.hostIndex] : undefined;
       if (existing?.acknowledged && existingHost?.reattachPromise) {
         await awaitSupervised(
           existingHost.reattachPromise.catch(() => false),
           {
-            deadline: deadlineFromTimeoutMs(timeoutMs),
+            deadline,
           }
         );
       }
@@ -4523,7 +4875,7 @@ export function createCoreWriteEntry<
           expectedOpeningGeneration: existing.openingGeneration,
           queryName,
           params,
-          deadline: deadlineFromTimeoutMs(timeoutMs),
+          deadline,
         });
       }
       const physical = deps.readPhysicalDatabaseIdentity(corePath);
@@ -4535,32 +4887,26 @@ export function createCoreWriteEntry<
         };
       }
       const openingGeneration = 1 as OpeningGeneration;
-      const transientKey = `cold-read:${coreKey}:${physical.identity}`;
-      try {
-        return await submitRead({
-          kind: 'snapshot',
-          trackDatabaseKey: coreKey,
-          opening: {
-            databaseKey: transientKey,
-            path: physical.path,
-            identity: physical.identity,
-            openingGeneration,
-            dataRoot,
-          },
-          request: {
-            commandClass: 'read',
-            databaseKey: transientKey,
-            expectedOpeningGeneration: openingGeneration,
-            queryName,
-            params,
-            deadline: deadlineFromTimeoutMs(timeoutMs),
-          },
-        });
-      } finally {
-        await readWorkerClient
-          .drainAndUnregisterOpening(transientKey, openingGeneration)
-          .catch(() => undefined);
-      }
+      const transientKey = `cold-read:${coreKey}:${physical.identity}:${++nextReaderGeneration}`;
+      return submitRead({
+        kind: 'snapshot',
+        trackDatabaseKey: coreKey,
+        opening: {
+          databaseKey: transientKey,
+          path: physical.path,
+          identity: physical.identity,
+          openingGeneration,
+          dataRoot,
+        },
+        request: {
+          commandClass: 'read',
+          databaseKey: transientKey,
+          expectedOpeningGeneration: openingGeneration,
+          queryName,
+          params,
+          deadline,
+        },
+      });
     },
     shutdownHosts,
   };

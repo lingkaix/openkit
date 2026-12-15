@@ -90,11 +90,11 @@ export function createCompactingInternalAgentProvider(
     const digest = sourceDigest(sources);
     if (input.prepareEvidence) await input.prepareEvidence(sources, request.signal);
     const evidenceDigest = input.readEvidence(sources);
-    const assertSources = () => {
+    const assertSources = async () => {
       request.signal.throwIfAborted();
       const currentTurn =
         input.turn.owner.kind === 'server'
-          ? input.store.getServerTurnById(input.turn.id)
+          ? await input.store.getServerTurn(input.turn.threadId, input.turn.id)
           : input.store.getTurnById(input.turn.id);
       if (currentTurn.agentId !== 'knowledge-manager') throw capacity();
       const canonical = currentTurn.items;
@@ -179,7 +179,7 @@ export function createCompactingInternalAgentProvider(
       // Validate immediately before each effect, including summary production; pure window
       // fitting above does not need another complete canonical source reread.
       if (input.prepareEvidence) await input.prepareEvidence(sources, request.signal);
-      assertSources();
+      await assertSources();
       const response = await call({
         systemPrompt: assembleBuiltInSystemPrompt('context-compaction'),
         model: request.model,
@@ -200,7 +200,7 @@ export function createCompactingInternalAgentProvider(
         signal: request.signal,
       });
       if (input.prepareEvidence) await input.prepareEvidence(sources, request.signal);
-      assertSources();
+      await assertSources();
       const message = response.message;
       const text = message.content
         .flatMap((part) => (part.type === 'text' ? [part.text] : []))
@@ -243,7 +243,7 @@ export function createCompactingInternalAgentProvider(
       if (Buffer.byteLength(JSON.stringify(compacted)) >= beforeBytes || !fits(compacted))
         throw invalidSummary();
       if (input.prepareEvidence) await input.prepareEvidence(sources, request.signal);
-      assertSources();
+      await assertSources();
       const stored =
         next.owner.kind === 'server'
           ? await input.store.createServerItem(ItemSchema.parse(next))
@@ -253,10 +253,10 @@ export function createCompactingInternalAgentProvider(
       coveredMessageCount = request.messages.length;
     }
     if (input.prepareEvidence) await input.prepareEvidence(sources, request.signal);
-    assertSources();
+    await assertSources();
     const response = await call({ ...request, messages: messages() });
     if (input.prepareEvidence) await input.prepareEvidence(sources, request.signal);
-    assertSources();
+    await assertSources();
     return response;
   };
 }

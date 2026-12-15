@@ -1,7 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { listSchedulerAdmissionLineage } from '../scheduler-records.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { hasTurnT1OriginalCommitForLaunch } from '../storage/lifecycle-commit-p03.js';
 import { listExportableAgentEnvironmentPackageSnapshots } from './aep-snapshot-ledger.js';
@@ -77,14 +76,9 @@ export function classifyCheckpointExecution(
     return { decision: 'refused', reason: 'missing-provenance' };
   }
   try {
-    const native = evidence
-      ? { state: 'ready' as const, value: evidence.readNativeEvidence(checkpoint.turnId, leases) }
-      : getControlStoreWorkerClient().readAdmittedNanoHost(coreDb.dataRoot, (sqlite) =>
-          prepareNativeExecutionEvidence(sqlite)(checkpoint.turnId, leases)
-        );
-    if (native.state !== 'ready' || native.value === undefined)
-      return { decision: 'refused', reason: 'unreadable-history' };
-    if (native.value) return { decision: 'refused', reason: 'runtime-evidence' };
+    const native = evidence?.readNativeEvidence(checkpoint.turnId, leases);
+    if (native === undefined) return { decision: 'refused', reason: 'unreadable-history' };
+    if (native) return { decision: 'refused', reason: 'runtime-evidence' };
   } catch {
     return { decision: 'refused', reason: 'unreadable-history' };
   }

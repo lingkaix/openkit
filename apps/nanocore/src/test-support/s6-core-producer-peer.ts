@@ -20,6 +20,7 @@ import {
   type OperationOutput,
 } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
+import type Database from 'better-sqlite3';
 import {
   createApp,
   getNanoHostTransportSessionAuthority,
@@ -31,9 +32,7 @@ import {
   type NanoHostSessionDispatch,
 } from '../runtime/nanohost-session-dispatch.js';
 import { listWorkerBackendSessions } from '../runtime/worker-backend-session-records.js';
-import { listWorkerStorageBindings } from '../runtime/worker-storage-binding-records.js';
 import { readDataRootDeploymentId } from '../storage/db.js';
-import { readAdmittedTestNanoHost } from './admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
 import { admitTestNativeEnvironmentForRoot } from './native-environment.js';
 import { operationRequest } from './operation-request.js';
@@ -239,8 +238,8 @@ const dispatch: NanoHostSessionDispatch = {
       const result = await rawDispatch.objectExchange.startSandboxObject(request);
       if (!reported && capturedCreatePayload) {
         reported = true;
-        const beforeReopen = readObservation();
-        const afterReopen = readObservation();
+        const beforeReopen = await readObservation();
+        const afterReopen = await readObservation();
         process.stdout.write(
           `${JSON.stringify({
             event: 'create-observed',
@@ -323,17 +322,23 @@ const thread = await invoke(
 );
 
 /** Reads the original ownership records through their admitted owners. */
-function readObservation() {
-  const runtimeTarget = nativeStorage.value.owner.readRuntimeTarget(identityId);
+async function readObservation() {
+  const runtimeTarget = await nativeStorage.value.owner.readRuntimeTarget(identityId);
   assert.equal(runtimeTarget.state, 'ready');
-  return readAdmittedTestNanoHost(coreDb, (sqlite) => ({
-    backendSessions: listWorkerBackendSessions({ sqlite }),
-    storageBindings: listWorkerStorageBindings(
-      { sqlite },
-      { workspaceId: workspace.id, authorizeContributor: () => true }
-    ),
+  const storageBindings = await nativeStorage.value.owner.readSnapshot(
+    'nanohost.worker-storage-binding',
+    { workspaceId: workspace.id }
+  );
+  assert.equal(storageBindings.state, 'ready');
+  const sessions = nativeStorage.value.owner.read((sqlite: Database.Database) =>
+    listWorkerBackendSessions({ sqlite })
+  );
+  assert.equal(sessions.state, 'ready');
+  return {
+    backendSessions: sessions.value,
+    storageBindings: storageBindings.value,
     runtimeTarget: runtimeTarget.value,
-  }));
+  };
 }
 
 let startedTurn = false;

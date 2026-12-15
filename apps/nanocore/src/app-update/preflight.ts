@@ -1,16 +1,16 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { AppUpdatePreflightResponse } from '@openkit/app-api-schemas';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import { OperationError } from '../operation-error.js';
 import { listOpenSchedulerExecutionAttempts } from '../runtime/execution-attempt-records.js';
 import { listQueuedSchedulerAdmissionEntries } from '../scheduler-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { readAdmittedNanoHostAttempt } from '../storage/nanohost-recovery-native.js';
 
-/** Projects current owners synchronously without yielding between the overlapping count reads. */
-export function observeAppUpdatePreflight(
+/** Collect Native evidence first, then count current owners without yielding. */
+export async function observeAppUpdatePreflight(
   dependencies: Pick<OperationInvocationDependencies, 'coreDb' | 'store' | 'inflightCommands'>,
   now: () => number = Date.now
-): AppUpdatePreflightResponse {
+): Promise<AppUpdatePreflightResponse> {
   const { coreDb, store, inflightCommands } = dependencies;
   if (!coreDb || !store || !inflightCommands)
     throw new OperationError(
@@ -18,18 +18,22 @@ export function observeAppUpdatePreflight(
       'Deployment work observation is unavailable.',
       503
     );
+  const evidence = new Map<string, ReturnType<typeof listOpenSchedulerExecutionAttempts>[number]>();
+  const writer = getControlStoreWorkerClient();
+  for (const attempt of listOpenSchedulerExecutionAttempts(coreDb)) {
+    if (attempt.backendId !== 'nanohost' || attempt.phase !== 'closing') continue;
+    const result = await writer.readNanoHostSnapshot(
+      coreDb.dataRoot,
+      'nanohost.core-maintenance-hold',
+      [attempt.attemptId]
+    );
+    if (result.state === 'ready' && result.value) evidence.set(attempt.attemptId, result.value);
+  }
   const workspaces = store.listWorkspaces();
   const attempts = listOpenSchedulerExecutionAttempts(coreDb);
-  const heldAttemptIds = new Set<string>();
-  const writer = getControlStoreWorkerClient();
-  for (const attempt of attempts) {
-    if (attempt.backendId !== 'nanohost' || attempt.phase !== 'closing') continue;
-    const evidence = writer.readAdmittedNanoHost(coreDb.dataRoot, (sqlite) =>
-      sqlite.transaction(() => readAdmittedNanoHostAttempt(coreDb, sqlite, attempt))()
-    );
-    if (evidence.state === 'ready' && evidence.value.proof.recoveryState === 'needs-evidence')
-      heldAttemptIds.add(attempt.attemptId);
-  }
+  const heldAttemptIds = new Set(
+    attempts.filter((a) => isDeepStrictEqual(a, evidence.get(a.attemptId))).map((a) => a.attemptId)
+  );
   const heldTurnIds = new Set(
     attempts
       .filter((attempt) => heldAttemptIds.has(attempt.attemptId))

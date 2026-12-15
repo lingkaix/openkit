@@ -1,11 +1,9 @@
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   type InterruptedWorkerRetryDecision,
   resolveInterruptedWorkerRetryWorkspaceDecision,
 } from '../storage/control-store-checkpoints.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
-import { readSingleFileSnapshot } from '../storage/lifecycle-commit-p03.js';
+
 import { readMaterializationLaunch, readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import { readPublishedTurnRun } from '../storage/work-turn-admission-read.js';
 
@@ -32,11 +30,11 @@ import {
   schedulerAdmissionInputHash,
 } from '../scheduler-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { hasClosedNanoHostImageRefusalRelease } from '../storage/core-journal-native.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
+
+import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
-import { readRestartUnusedNanoHostPreparation } from '../storage/nanohost-recovery-native.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
+
 import { projectTurnEventRequestId } from '../storage/retained-work-events-v1.js';
 import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
 import {
@@ -57,11 +55,7 @@ import {
 } from './execution-journal.js';
 import { commandInputHash } from './idempotent-command.js';
 import { requireNanoHostExecutionAttempt } from './nanohost-attempt-records.js';
-import {
-  hasNanoHostAttemptPreEffectProof,
-  hasNanoHostUnusedFailedStartAnchorProof,
-} from './nanohost-attempt-recovery.js';
-import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
+
 import { getSchedulerPreparationClaims } from './scheduler-dispatch-loop.js';
 import {
   getWorkerCheckpoint,
@@ -228,12 +222,12 @@ export interface ClearWorkerCheckpointAfterTerminalStateInput {
  * @returns Whether this tuple proves a never-submitted failed start.
  * @throws Error for unreadable or contradictory retained owners.
  */
-export function hasWorkerCheckpointNeverSubmittedProof(
+export async function hasWorkerCheckpointNeverSubmittedProof(
   coreDb: CoreDb,
   store: FsStore,
   workspaceDb: WorkspaceDb,
   checkpoint: WorkerCheckpointRecord
-): boolean {
+): Promise<boolean> {
   if (
     !checkpoint.workerSessionId ||
     checkpoint.goalId !== null ||
@@ -262,6 +256,21 @@ export function hasWorkerCheckpointNeverSubmittedProof(
     !attempt.inputRef
   )
     return false;
+  const hash = commandInputHash(
+    requireAgentEnvironmentPackageSnapshot(workspaceDb, checkpoint.workspaceId, attempt.inputRef)
+      .snapshot
+  );
+  const native = await getControlStoreWorkerClient().readNanoHostSnapshot(
+    coreDb.dataRoot,
+    'nanohost.core-workspace-never-submitted',
+    [checkpoint.workspaceId, attempt, hash]
+  );
+  if (
+    native.state !== 'ready' ||
+    !native.value ||
+    !isDeepStrictEqual(attempts, listSchedulerExecutionAttemptsForTurn(coreDb, checkpoint))
+  )
+    return false;
   const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, attempt.attemptId);
   if (getSchedulerPreparationClaims(coreDb).has(admission.queueEntryId)) return false;
   if (attempt.terminalCause === 'restart-before-effects') {
@@ -275,6 +284,7 @@ export function hasWorkerCheckpointNeverSubmittedProof(
     checkpoint.workspaceId,
     attempt.inputRef
   ).snapshot;
+  if (commandInputHash(pkg) !== hash) return false;
   const initiatingItem = turn.items.find(
     (item) => item.id === deriveEntityId('it', ['task-user', turn.id])
   );
@@ -342,49 +352,7 @@ export function hasWorkerCheckpointNeverSubmittedProof(
     throw workerCheckpointProofRefusal(
       'Never-submitted checkpoint has contradictory input or product lineage.'
     );
-  const native = getControlStoreWorkerClient().readAdmittedNanoHost(coreDb.dataRoot, (sqlite) =>
-    readSingleFileSnapshot(sqlite, () => {
-      const owner = { sqlite };
-      if (
-        attempts.some(
-          (sibling, index) =>
-            sibling.attemptId !== attempt.attemptId &&
-            (!isSchedulerExecutionBusyRefusal(sibling) ||
-              index >= attempts.indexOf(attempt) ||
-              sibling.createdAt > attempt.createdAt ||
-              !hasNanoHostAttemptPreEffectProof(coreDb, sibling.attemptId, owner))
-        )
-      )
-        return false;
-      if (
-        sqlite
-          .prepare(`SELECT 1 FROM worker_backend_sessions
-          WHERE (turn_id = ? OR launch_id = ?) AND attempt_id <> ? LIMIT 1`)
-          .get(turn.id, launchId, attempt.attemptId)
-      )
-        return false;
-      if (
-        sqlite
-          .prepare(`SELECT 1 FROM worker_control_records WHERE turn_id = @turn
-        UNION ALL SELECT 1 FROM worker_control_rejected_evidence WHERE turn_id = @turn
-        UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints WHERE turn_id = @turn LIMIT 1`)
-          .get({ turn: turn.id })
-      )
-        return false;
-      return attempt.terminalCause === 'restart-before-effects'
-        ? hasNanoHostAttemptPreEffectProof(coreDb, attempt.attemptId, owner) ||
-            readRestartUnusedNanoHostPreparation(coreDb, sqlite, workspaceDb, pkg, attempt)?.session
-              .state === 'cleaned'
-        : hasNanoHostUnusedFailedStartAnchorProof(
-            coreDb,
-            workspaceDb,
-            pkg,
-            attempt.attemptId,
-            owner
-          );
-    })
-  );
-  if (native.state !== 'ready' || !native.value) return false;
+
   if (
     coreDb.sqlite
       .prepare(
@@ -494,7 +462,7 @@ export async function cancelNeverAllocatedWorkerJournal(
     (row) => !isSchedulerExecutionBusyRefusal(row)
   );
   if (attempt?.terminalCause !== 'restart-before-effects') return;
-  if (!hasWorkerCheckpointNeverSubmittedProof(coreDb, store, db, checkpoint))
+  if (!(await hasWorkerCheckpointNeverSubmittedProof(coreDb, store, db, checkpoint)))
     throw new Error('Native no-allocation proof is incomplete.');
   const { workspaceId, turnId } = checkpoint;
   const pkg = requireAgentEnvironmentPackageSnapshot(db, workspaceId, attempt.inputRef!).snapshot;
@@ -511,13 +479,11 @@ export async function cancelNeverAllocatedWorkerJournal(
   const ref = root.ref;
   const reader = createExecutionStepJournalReader(db, ref.owner);
   const { targetId } = materialize.control.target!;
-  if (
-    !requireNanoHostObservation(coreDb, (sqlite) => getNanoHostRuntimeTarget({ sqlite }, targetId))
-  )
+  if (!(await requireNanoHostSnapshot(coreDb, 'nanohost.runtime-target', { targetId })))
     throw new Error('Native no-allocation obligations conflict.');
   for (const step of [materialize, release]) {
     if (step.state === 'cancelled') continue;
-    if (!hasWorkerCheckpointNeverSubmittedProof(coreDb, store, db, checkpoint))
+    if (!(await hasWorkerCheckpointNeverSubmittedProof(coreDb, store, db, checkpoint)))
       throw new Error('Native no-allocation proof changed.');
     root = await reader.readExecution(ref);
     const closing = step === release;
@@ -569,10 +535,10 @@ function withoutConversationStatusDisplayFields(turn: ReturnType<FsStore['getTur
 }
 
 /** Reads the original no-enqueue release through the admitted Workspace and Native owners. */
-function hasWorkerCheckpointImageRefusalRelease(
+async function hasWorkerCheckpointImageRefusalRelease(
   coreDb: CoreDb,
   attempt: SchedulerExecutionAttemptRecord
-): boolean {
+): Promise<boolean> {
   if (
     attempt.phase !== 'closed' ||
     attempt.fenceRef !== null ||
@@ -580,18 +546,10 @@ function hasWorkerCheckpointImageRefusalRelease(
     attempt.operationId === null
   )
     return false;
-  const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
-  try {
-    return workspace.sqlite
-      .transaction(() =>
-        requireNanoHostObservation(coreDb, (native) =>
-          hasClosedNanoHostImageRefusalRelease(coreDb, attempt, { native, workspace })
-        )
-      )
-      .deferred();
-  } finally {
-    workspace.sqlite.close();
-  }
+  return requireNanoHostSnapshot(coreDb, 'nanohost.core-workspace-image-release', [
+    attempt.workspaceId,
+    attempt,
+  ]);
 }
 
 /**
@@ -604,12 +562,12 @@ function hasWorkerCheckpointImageRefusalRelease(
  * @returns Canonical stop reason accepted for the original worker lineage.
  * @throws Error when any durable owner is absent or contradictory.
  */
-export function recoverWorkerCheckpointStopReason(
+export async function recoverWorkerCheckpointStopReason(
   coreDb: CoreDb,
   store: FsStore,
   workspaceDb: WorkspaceDb,
   checkpoint: WorkerCheckpointRecord
-): StopReason {
+): Promise<StopReason> {
   let turn: ReturnType<FsStore['getTurnById']>;
   try {
     turn = store.getTurn(checkpoint.workspaceId, checkpoint.threadId, checkpoint.turnId);
@@ -698,10 +656,20 @@ export function recoverWorkerCheckpointStopReason(
     // The product terminal event supplies the canonical StopReason.
     if (
       (attempt.phase !== 'closed' || !attempt.fenceRef || !attempt.operationId) &&
-      !(turn.status === 'failed' && hasWorkerCheckpointImageRefusalRelease(coreDb, attempt)) &&
-      !hasWorkerCheckpointNeverSubmittedProof(coreDb, store, workspaceDb, checkpoint)
+      !(
+        turn.status === 'failed' && (await hasWorkerCheckpointImageRefusalRelease(coreDb, attempt))
+      ) &&
+      !(await hasWorkerCheckpointNeverSubmittedProof(coreDb, store, workspaceDb, checkpoint))
     )
       throw workerCheckpointProofRefusal('Worker checkpoint has no complete execution closeout.');
+    if (
+      !isDeepStrictEqual(attempt, requireSchedulerExecutionAttempt(coreDb, attempt.attemptId)) ||
+      !isDeepStrictEqual(
+        turn,
+        store.getTurn(checkpoint.workspaceId, checkpoint.threadId, checkpoint.turnId)
+      )
+    )
+      throw workerCheckpointProofRefusal('Worker checkpoint lineage changed during observation.');
   } else if (
     !stopReason ||
     checkpoint.stage === 'preparing' ||
@@ -710,11 +678,10 @@ export function recoverWorkerCheckpointStopReason(
     attempt.disposition !== 'not_accepted' ||
     attempt.operationId !== null ||
     attempt.inputRef !== null
-  ) {
+  )
     throw workerCheckpointProofRefusal(
       'Pre-effect worker checkpoint has no definite terminal closeout.'
     );
-  }
   const events = store.getTurnEvents(checkpoint.turnId);
   const terminalEvents = events.filter(
     (event) => event.event === 'turn.completed' && event.data.type === 'turn-completed'
@@ -996,7 +963,12 @@ export async function clearWorkerCheckpointAfterTerminalState(
     !(
       input.coreDb &&
       input.store &&
-      hasWorkerCheckpointNeverSubmittedProof(input.coreDb, input.store, workspaceDb, checkpoint)
+      (await hasWorkerCheckpointNeverSubmittedProof(
+        input.coreDb,
+        input.store,
+        workspaceDb,
+        checkpoint
+      ))
     )
   ) {
     const rawBundle = workspaceDb.sqlite
@@ -1181,12 +1153,10 @@ export async function publishRecoveredWorkerReport(
   packageId?: string,
   turnId?: string
 ) {
-  const read = getControlStoreWorkerClient().readAdmittedNanoHost(core.dataRoot, (sqlite) =>
-    drizzle(sqlite).all<{ attemptId: string; packageId: string }>(sql`
- SELECT p.attempt_id AS attemptId,w.package_snapshot_id AS packageId
- FROM participant_launches p JOIN worker_backend_sessions w ON p.attempt_id=w.attempt_id
- AND w.launch_id=p.launch_id AND w.workspace_id=p.workspace_id AND w.thread_id=p.thread_id AND w.turn_id=p.turn_id
- WHERE p.launch_id=${launchId} AND p.state IN ('claimed','closing') LIMIT 2`)
+  const read = await getControlStoreWorkerClient().readNanoHostSnapshot(
+    core.dataRoot,
+    'nanohost.report-owner',
+    [launchId]
   );
   if (read.state !== 'ready' || read.value.length !== 1)
     throw new Error('Missing Worker report owner.');

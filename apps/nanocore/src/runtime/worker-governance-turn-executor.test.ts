@@ -591,7 +591,7 @@ async function createAdmittedModeledWorkerExecutor(
           authorityRefs: [entry.queueEntryId, commandInputHash(placement)],
         });
       }
-      seedTestNanoHostWorkerLaunch(
+      await seedTestNanoHostWorkerLaunch(
         coreDb,
         attemptId,
         {
@@ -929,7 +929,7 @@ function releasedFixtureVolume(
 /** Binds the historical reservation fixture to a real, undispatched Core preparation. */
 async function prepareFixtureStorageAttachment(
   coreDb: CoreDb,
-  owner: Pick<NanoHostOwnerBinding, 'read' | 'writeStorageAttachment'>,
+  owner: Pick<NanoHostOwnerBinding, 'readSnapshot' | 'writeStorageAttachment'>,
   target: AdmittedWorkerStorageAttachment['target'],
   name: string
 ) {
@@ -950,7 +950,7 @@ async function prepareFixtureStorageAttachment(
   return {
     attemptId,
     target,
-    read: owner.read,
+    readSnapshot: owner.readSnapshot,
     write: owner.writeStorageAttachment,
     authorizeContributor: () => true,
     expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
@@ -2845,7 +2845,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           if (input.reuseAllowed) {
             actions.push(input.environmentPackage ? 'inspect' : 'proof');
             if (scenario === 'reuse' && !input.environmentPackage) {
-              mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+              await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
                 sqlite
                   .prepare(
                     `UPDATE harness_handles
@@ -2887,7 +2887,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       );
       const backend = Object.assign(new FakeWorkerGovernanceBackend(), {
         prepareHarnessContinuity: inspect,
-        readThreadHandleLaunch: (scope: { threadId: string }) =>
+        readThreadHandleLaunch: async (scope: { threadId: string }) =>
           visible && scope.threadId === threadId
             ? { launchId: scenario === 'wrong launch' ? freshId : launchId }
             : null,
@@ -3433,7 +3433,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                   event: { data: { status: 'different' }, type: 'worker.heartbeat' },
                 })
               : transcriptRecord;
-          seedTestWorkerControlReceipt(coreDb, {
+          await seedTestWorkerControlReceipt(coreDb, {
             acceptedAt: '2026-07-15T00:00:00.000Z',
             lineage,
             operation: 'event_append',
@@ -3760,7 +3760,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         },
       });
       await createWorkerControlAcceptedRecordRecorder(f.coreDb).prepareObservation!(metadata);
-      seedTestWorkerControlReceipt(f.coreDb, {
+      await seedTestWorkerControlReceipt(f.coreDb, {
         acceptedAt: pkg.createdAt,
         lineage: metadata.lineage,
         operation: 'event_append',
@@ -5336,7 +5336,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       let refused = false;
       const effects: string[] = [];
       const backend = Object.assign(new FakeWorkerGovernanceBackend(), {
-        readThreadHandleLaunch: () => (visible ? { launchId: launchId } : null),
+        readThreadHandleLaunch: async () => (visible ? { launchId: launchId } : null),
         prepareHarnessContinuity: async (input: { readonly reuseAllowed: boolean }) => {
           if (input.reuseAllowed)
             return refused
@@ -5382,7 +5382,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         const attachment = {
           attemptId: attempt.attemptId,
           target,
-          read: owner.read,
+          readSnapshot: owner.readSnapshot,
           write: owner.writeStorageAttachment,
           authorizeContributor,
           expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
@@ -16947,7 +16947,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
         if (changedAttachment) {
           const ref = result.retainedStorage!.storageRef;
           expect(
-            mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+            await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
               sqlite
                 .prepare(`UPDATE worker_storage_bindings
             SET attachment_generation=attachment_generation+1 WHERE storage_ref=?`)
@@ -17819,7 +17819,7 @@ async function launchFinalReviewWorker(
       if (!registration) throw new Error('Fixture Worker registration is missing.');
       const decision = await nanoHostStorage.value.owner.firstSubmission(input);
       if (decision.state === 'admitted-now')
-        seedTestNanoHostWorkerLaunch(
+        await seedTestNanoHostWorkerLaunch(
           coreDb,
           input.attemptId,
           registration,

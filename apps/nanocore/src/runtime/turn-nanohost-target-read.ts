@@ -1,7 +1,5 @@
 import { allocateEntityId } from '@openkit/protocol';
-import type Database from 'better-sqlite3';
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
+
 import { OperationError } from '../operation-error.js';
 import {
   type AbsoluteMonotonicDeadline,
@@ -12,10 +10,7 @@ import {
   resolveTargetPublicationBarrier,
 } from '../storage/nanohost-transport-owner.js';
 import type { AgentEnvironmentPackagePreview } from './agent-environment.js';
-import {
-  getWorkerBackendSessionByPackage,
-  type WorkerBackendSessionRecord,
-} from './worker-backend-session-records.js';
+import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from './worker-governance-backend.js';
 
 /**
@@ -26,7 +21,7 @@ import type { WorkerGovernanceBackendSessionIdentity } from './worker-governance
 export async function readTurnNanoHostRuntimeTarget(
   ownerOrStorage:
     | AdmittedNanoHostTransportStorage
-    | Pick<AdmittedNanoHostTransportStorage['owner'], 'read'>,
+    | Pick<AdmittedNanoHostTransportStorage['owner'], 'readSnapshot'>,
   targetId: string | undefined,
   deadline: AbsoluteMonotonicDeadline = deadlineFromTimeoutMs(10_000),
   signal?: AbortSignal
@@ -64,18 +59,10 @@ export async function readTurnNanoHostRuntimeTarget(
       : null;
   }
   const owner = 'owner' in ownerOrStorage ? ownerOrStorage.owner : ownerOrStorage;
-  const result = owner.read((sqlite) =>
-    targetId
-      ? drizzle(sqlite).get<{ readonly deploymentId: string; readonly targetId: string }>(sql`
-          SELECT target_id AS targetId, deployment_id AS deploymentId
-          FROM nanohost_runtime_targets
-          WHERE target_id = ${targetId}
-        `)
-      : drizzle(sqlite).get<{ readonly deploymentId: string; readonly targetId: string }>(sql`
-          SELECT target_id AS targetId, deployment_id AS deploymentId
-          FROM nanohost_runtime_targets
-          LIMIT 1
-        `)
+  const result = await owner.readSnapshot(
+    'nanohost.runtime-target',
+    targetId ? { targetId } : {},
+    signal
   );
   if (result.state !== 'ready') {
     throw new OperationError(
@@ -84,7 +71,9 @@ export async function readTurnNanoHostRuntimeTarget(
       503
     );
   }
-  return result.value ?? null;
+  return result.value
+    ? { deploymentId: result.value.deploymentId, targetId: result.value.targetId }
+    : null;
 }
 
 export function buildPlannedNanoHostSessionIdentity(
@@ -112,9 +101,8 @@ export interface NanoHostSessionPlanningDeps {
   ) => WorkerGovernanceBackendSessionIdentity | undefined;
   readonly readOwnerOrStorage: () =>
     | AdmittedNanoHostTransportStorage
-    | Pick<AdmittedNanoHostTransportStorage['owner'], 'read'>
+    | Pick<AdmittedNanoHostTransportStorage['owner'], 'readSnapshot'>
     | undefined;
-  readonly readNanoHost: <Value>(read: (owner: { sqlite: Database.Database }) => Value) => Value;
   readonly durableBackendSessionIdentity: (
     session: WorkerBackendSessionRecord
   ) => WorkerGovernanceBackendSessionIdentity;
@@ -123,7 +111,7 @@ export interface NanoHostSessionPlanningDeps {
 export async function waitForNanoHostTargetPublicationHelper(
   ownerOrStorage:
     | AdmittedNanoHostTransportStorage
-    | Pick<AdmittedNanoHostTransportStorage['owner'], 'read'>
+    | Pick<AdmittedNanoHostTransportStorage['owner'], 'readSnapshot'>
     | undefined
 ): Promise<void> {
   const barrier = resolveTargetPublicationBarrier(ownerOrStorage);
@@ -132,46 +120,35 @@ export async function waitForNanoHostTargetPublicationHelper(
   }
 }
 
-export function planNanoHostSessionSyncHelper(
-  deps: NanoHostSessionPlanningDeps,
-  environmentPackage: AgentEnvironmentPackagePreview
-): WorkerGovernanceBackendSessionIdentity {
-  const restored = deps.getRestoredSession(environmentPackage.snapshotId);
-  if (restored) return restored;
-  const original = deps.readNanoHost((native) =>
-    getWorkerBackendSessionByPackage(native, environmentPackage.snapshotId)
-  );
-  if (original) return deps.durableBackendSessionIdentity(original);
-  const target = deps.readNanoHost(({ sqlite }) =>
-    drizzle(sqlite).get<{ readonly deploymentId: string; readonly targetId: string }>(sql`
-      SELECT target_id AS targetId, deployment_id AS deploymentId
-      FROM nanohost_runtime_targets
-      LIMIT 1
-    `)
-  );
-  return buildPlannedNanoHostSessionIdentity(environmentPackage, target);
-}
-
 export async function planNanoHostSessionAsyncHelper(
   deps: NanoHostSessionPlanningDeps,
   environmentPackage: AgentEnvironmentPackagePreview
 ): Promise<WorkerGovernanceBackendSessionIdentity> {
-  const ownerOrStorage = deps.readOwnerOrStorage();
-  await waitForNanoHostTargetPublicationHelper(ownerOrStorage);
-  const restored = deps.getRestoredSession(environmentPackage.snapshotId);
+  const { snapshotId } = environmentPackage;
+  const storage = deps.readOwnerOrStorage();
+  await waitForNanoHostTargetPublicationHelper(storage);
+  const restored = deps.getRestoredSession(snapshotId);
   if (restored) return restored;
-  const barrier = resolveTargetPublicationBarrier(ownerOrStorage);
-  if (ownerOrStorage && barrier?.hasActivePublication()) {
-    const target = await readTurnNanoHostRuntimeTarget(
-      ownerOrStorage,
-      undefined,
-      deadlineFromTimeoutMs(10_000)
+  if (!storage)
+    throw new OperationError(
+      'operation_storage_unavailable',
+      'NanoHost session storage is unavailable.',
+      503
     );
-    const original = deps.readNanoHost((native) =>
-      getWorkerBackendSessionByPackage(native, environmentPackage.snapshotId)
+  const owner = 'owner' in storage ? storage.owner : storage;
+  const read = await owner.readSnapshot('nanohost.backend-session', {
+    packageSnapshotId: snapshotId,
+  });
+  if (read.state !== 'ready')
+    throw new OperationError(
+      'operation_storage_unavailable',
+      'NanoHost session inspection is unavailable.',
+      503
     );
-    if (original) return deps.durableBackendSessionIdentity(original);
-    return buildPlannedNanoHostSessionIdentity(environmentPackage, target);
-  }
-  return planNanoHostSessionSyncHelper(deps, environmentPackage);
+  if (read.value) return deps.durableBackendSessionIdentity(read.value);
+  const target = await readTurnNanoHostRuntimeTarget(storage, undefined);
+  return (
+    deps.getRestoredSession(snapshotId) ??
+    buildPlannedNanoHostSessionIdentity(environmentPackage, target)
+  );
 }

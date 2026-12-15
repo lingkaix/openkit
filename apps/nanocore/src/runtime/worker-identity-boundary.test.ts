@@ -28,7 +28,7 @@ async function fixture() {
     'Prepare one Worker',
     { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' }
   );
-  const read = vi.fn(() => {
+  const read = vi.fn(async () => {
     throw new Error('Fixture backend is unavailable.');
   });
   const backend = { readThreadHandleLaunch: read } as unknown as WorkerGovernanceBackend;

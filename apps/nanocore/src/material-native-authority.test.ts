@@ -969,7 +969,7 @@ it.each(['retired opening', 'late Native handoff change'] as const)(
     });
     if (fault === 'late Native handoff change') {
       schemaHandoffCut.error = undefined;
-      schemaHandoffCut.mutate = () => {
+      schemaHandoffCut.mutate = async () => {
         observedCut = true;
         // The cut is after writing the original forecasted history but before its SQL reference.
         expect(
@@ -983,7 +983,7 @@ it.each(['retired opening', 'late Native handoff change'] as const)(
             )
           )
         ).toBe(true);
-        mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+        await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
           expect(
             sqlite
               .prepare(`UPDATE worker_backend_sessions SET workspace_handoff_state='pending'

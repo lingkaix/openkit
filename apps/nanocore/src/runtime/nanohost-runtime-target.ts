@@ -14,7 +14,6 @@ export {
   type NanoHostRuntimeTargetRecord,
   type NanoHostRuntimeTargetStatusObservation,
   type RecordNanoHostRuntimeTargetConnectionCloseInput,
-  readConfiguredNanoHostRuntimeTargetStatus,
   requireNanoHostPhysicalEpoch,
   requireStoredNanoHostPhysicalEpoch,
   type UpsertNanoHostRuntimeTargetInput,

@@ -15,7 +15,6 @@ import {
   type readNanoHostPhysicalCleanupReceipt,
   type readNanoHostRecoveryLease,
 } from '../storage/nanohost-recovery-native.js';
-import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
 import {
   requireSchedulerExecutionAttempt,
   type SchedulerExecutionAttemptRecord,
@@ -32,9 +31,8 @@ import {
   listWorkspaceMaterializationRecords,
 } from './workspace-sync-records.js';
 
-/** A2 binds the selected read handle and the original Core decision plus Native FULL writer. */
+/** Original Core decisions and Native FULL writes. No live reader is part of this port. */
 export interface AdmittedNanoHostAttemptRecovery {
-  readonly owner: Pick<AdmittedNanoHostTransportStorage['owner'], 'read'>;
   readonly claimCleanup?: BootNanoHostRecovery['claimCleanup'];
   readonly restoreClaimResult?: BootNanoHostRecovery['restoreClaimResult'];
   readonly restorePreparationResult?: BootNanoHostRecovery['restorePreparationResult'];

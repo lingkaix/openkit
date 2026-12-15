@@ -3,8 +3,8 @@ import type { BootPhaseOutcome } from '../bootstrap/phases.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import type { FsStore } from '../lib/store.js';
 import { requireSchedulerAdmissionEntry } from '../scheduler-records.js';
+import type { NanoHostSnapshotRead } from '../storage/core-write-reads.js';
 import type { CoreDb } from '../storage/db.js';
-import { readParticipantRunReservation } from '../storage/sandbox-turn-admission-reads.js';
 import { readWorkspaceObservationCutoff } from '../storage/work-observations.js';
 import {
   acceptSchedulerExecutionObservation,
@@ -18,7 +18,6 @@ import {
   schedulerExecutionCorrelation,
 } from './execution-attempts.js';
 import type { ExecutionBackendPort } from './execution-backend.js';
-import { hasNanoHostAttemptPreEffectProof } from './nanohost-attempt-recovery.js';
 import { logRecoveryMaintenanceFailure } from './scheduler-attempt-maintenance-service.js';
 import { releaseExpiredSchedulerPreparation } from './scheduler-dispatch-loop.js';
 
@@ -40,8 +39,7 @@ export interface PreAnchorRecoveryContext {
 export interface RunSchedulerRestartRecoveryInput {
   readonly store?: FsStore;
   readonly executionBackend: ExecutionBackendPort;
-  /** Returns true only when the admitted NanoHost owner confirms the evidence read. */
-  readonly readNanoHostPreEffectEvidence?: (read: (sqlite: CoreDb['sqlite']) => boolean) => boolean;
+  readonly readNanoHostSnapshot?: NanoHostSnapshotRead;
   /** Boot S7 PIN hook (r13): pins busy surviving Sandboxes before BIND/JOIN/J2 admission. */
   readonly pinBusySurvivingSandboxes?: (timestamp: string) => Promise<void> | void;
   /** Retires the unused JOIN claim or only the unused BIND session under the Core fence. */
@@ -81,13 +79,13 @@ export async function runSchedulerRestartRecovery(
     ) {
       let closed: SchedulerExecutionAttemptRecord | undefined;
       try {
-        const noOutstandingEffects = input.readNanoHostPreEffectEvidence?.((sqlite) =>
-          hasNanoHostAttemptPreEffectProof(coreDb, attempt.attemptId, { sqlite })
-        );
-        if (noOutstandingEffects) {
+        const observed = await input.readNanoHostSnapshot?.('nanohost.core-pre-effect', [
+          attempt.attemptId,
+        ]);
+        if (observed?.state === 'ready' && observed.value) {
           closed = await closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
             attemptId: attempt.attemptId,
-            noOutstandingEffects,
+            noOutstandingEffects: true,
             cause: readWorkspaceObservationCutoff(coreDb.dataRoot, attempt)
               ? 'observation_limit_reached'
               : 'restart-before-effects',
@@ -134,13 +132,11 @@ async function publishHeldTurn(
       attempt.terminalCause === 'restart-interrupted' &&
       attempt.deadline === null &&
       (await input.retireUnusedSandboxTurn?.(attempt));
-    const releasedBind =
-      unused &&
-      attempt.operationId !== null &&
-      attempt.disposition === 'accepted' &&
-      input.readNanoHostPreEffectEvidence?.(
-        (sqlite) => readParticipantRunReservation(sqlite, attempt.attemptId)?.kind === 'bind'
-      );
+    const reservation =
+      unused && attempt.operationId !== null && attempt.disposition === 'accepted'
+        ? await input.readNanoHostSnapshot?.('nanohost.bind-reservation', [attempt.attemptId])
+        : undefined;
+    const releasedBind = reservation?.state === 'ready' && reservation.value;
     const { status } = await input.projectRecoveredTurn({
       ...attempt,
       packageSnapshotId: attempt.inputRef,

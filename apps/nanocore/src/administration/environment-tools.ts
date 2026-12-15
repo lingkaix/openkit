@@ -22,7 +22,7 @@ export interface AdministrationEnvironmentReadOperations {
   list(
     context: { readonly actor: Actor; readonly workspaceId: string },
     input: ListWorkerEnvironmentsQuery
-  ): ListWorkerEnvironmentsResponse;
+  ): Promise<ListWorkerEnvironmentsResponse>;
   status(
     context: { readonly actor: Actor; readonly workspaceId: string },
     input: { readonly storageRef: string }

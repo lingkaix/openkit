@@ -64,6 +64,7 @@ export interface CoreWriteImageIntentContext {
  * requests across retries or reopens share one deciding digest.
  */
 export interface CoreWritePerCallContext {
+  readonly authenticatedCapabilityHash?: string | undefined;
   readonly nanoHostOwnerIdentity?: string | undefined;
   readonly observedAt?: string | undefined;
   readonly processWitness?: string | undefined;
@@ -261,6 +262,7 @@ const VALID_ORIGINAL_KEY_KINDS: ReadonlySet<string> = new Set<CoreWriteOriginalK
   'revision',
   'execution-step',
   'host-desired-object',
+  'host-desired-object-advance',
   'transport-occurrence',
 ]);
 
@@ -433,7 +435,7 @@ export interface CoreWriteClientPort {
   /** Typed Core-journal mutation returning classified outcome + canonical input digest (R1, R2). */
   coreJournalClassified(
     database: string,
-    input: ControlCoreJournalInput,
+    input: Extract<ControlCoreJournalInput, { kind: 'host-desired-objects' }>,
     options?: {
       readonly signal?: AbortSignal | undefined;
       readonly deadline?: AbsoluteMonotonicDeadline | undefined;
@@ -473,10 +475,6 @@ export interface CoreWriteClientPort {
     };
     readonly untrackedObjects: readonly HostObjectStatus[];
   } | null>;
-
-  readonly reader: BoundedSnapshotReader;
-  readonly reconciler: CoreWriteLostAckReconciler;
-  readonly hostPlacement: CoreHostPlacementRule;
 }
 
 /**
@@ -525,7 +523,9 @@ export interface CoreWriteControlStoreDecisionPort {
 export interface BindAdmittedNanoHostOwnerV2Input {
   readonly dataRoot: string;
   /** Shared per-target publication barrier owned by C3 (`nanohost-transport-owner.ts`) and injected into C1 for both close entries (A1, D1-W7). */
-  readonly publicationBarrier: TargetPublicationBarrier;
+  readonly publicationBarrier: TargetPublicationBarrier & {
+    invalidateReady(connectionId?: string): void;
+  };
 }
 
 /**
@@ -541,6 +541,10 @@ export interface AdmittedNanoHostOwnerV2 {
   readonly client: CoreWriteClientPort;
   /** The exact C3-injected `TargetPublicationBarrier` shared across `session-close` and `close-disconnected` (A1, D1-W7). */
   readonly publicationBarrier: TargetPublicationBarrier;
+
+  /** Wake only: consumers re-read committed facts from the same physical Core opening. */
+  subscribeCoreCommits(onCommit: () => void): () => void;
+  readCoreSnapshot: AdmittedNanoHostOwnerV2['readNanoHostSnapshot'];
 
   /** Typed off-Main bounded snapshot read using the admitted `nanoHostOpening` automatically (A1, W6). */
   readNanoHostSnapshot<QueryName extends CoreWriteReadQueryName>(
@@ -579,9 +583,7 @@ export function resolveCoreWriteClientPort(client: unknown): CoreWriteClientPort
   if (
     typeof candidate.coreJournalClassified === 'function' &&
     typeof candidate.bindAdmittedNanoHostOwnerV2 === 'function' &&
-    typeof candidate.revokeConnectionCommands === 'function' &&
-    candidate.reader !== undefined &&
-    candidate.reconciler !== undefined
+    typeof candidate.revokeConnectionCommands === 'function'
   ) {
     return candidate as CoreWriteClientPort;
   }
@@ -623,6 +625,10 @@ export {
   tryWorkerDecide,
 } from './core-write-decision-word.js';
 export type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
+export {
+  formatAllocationOccurrenceKey,
+  formatCloseOccurrenceKey,
+} from './core-write-operation-table.js';
 export type {
   CoreWriteOriginalKey,
   CoreWriteReadbackEvidence,

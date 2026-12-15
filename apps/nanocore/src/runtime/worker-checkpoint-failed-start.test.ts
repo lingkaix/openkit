@@ -20,7 +20,7 @@ import { applyMigrations } from '../storage/migrate.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedBackendSession,
   reopenAdmittedTestNanoHost,
   seedAdmittedTestNanoHost,
   testWorkerExecutorNanoHostJoins,
@@ -45,7 +45,6 @@ import {
 } from './execution-attempt-records.js';
 import { openNanoHostHarnessHandle } from './nanohost-harness.js';
 import { getSchedulerPreparationClaims } from './scheduler-dispatch-loop.js';
-import { getWorkerBackendSession } from './worker-backend-sessions.js';
 import { getWorkerCheckpoint, listExportableWorkerCheckpoints } from './worker-checkpoints.js';
 import type { WorkerGovernanceBackend } from './worker-governance-backend.js';
 import { WorkerGovernanceTurnExecutor } from './worker-governance-turn-executor.js';
@@ -66,6 +65,13 @@ function retainedFileBytes(dataRoot: string) {
     .filter((path) => typeof path === 'string' && /\.jsonl?$/.test(path))
     .sort()
     .map((path) => [path, readFileSync(join(dataRoot, path), 'base64')]);
+}
+
+/** The complete backend-session table has no named snapshot. The comparison stays red until it does. */
+function unreadBackendSessionRows(): never {
+  throw new Error(
+    'NanoHost fixture read requires named snapshot nanohost.backend-session-rows for SELECT * FROM worker_backend_sessions.'
+  );
 }
 
 /** Refuses one actual SQLite mutation; the native savepoint must roll back its whole transition. */
@@ -288,13 +294,9 @@ async function failedStart(entry: 'conversation' | 'direct', provenance = false)
     outcomeRef: null,
     fenceRef: null,
   });
-  const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-    getWorkerBackendSession({ sqlite }, attempt.attemptId)
-  )!;
+  const anchor = (await readAdmittedBackendSession(coreDb, attempt.attemptId))!;
   for (const state of ['cleanup-pending', 'physical-cleaned', 'cleaned'] as const) {
-    const current = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      getWorkerBackendSession({ sqlite }, attempt.attemptId)
-    )!;
+    const current = (await readAdmittedBackendSession(coreDb, attempt.attemptId))!;
     if (current.state !== state)
       await nanoHostStorage.value.owner.backendSession({
         kind: 'transition',
@@ -303,11 +305,9 @@ async function failedStart(entry: 'conversation' | 'direct', provenance = false)
         toState: state,
       });
   }
-  expect(
-    readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      getWorkerBackendSession({ sqlite }, attempt.attemptId)
-    )!.workspaceHandoffState
-  ).toBe('pending');
+  expect((await readAdmittedBackendSession(coreDb, attempt.attemptId))!.workspaceHandoffState).toBe(
+    'pending'
+  );
   // Frozen T1: the materializer fails before the run reservation, so the Turn stays Queued.
   expect(store.getTurnById(turnId).status).toBe('pending');
   expect(store.getTurnLineage(store.getTurnById(turnId))?.launchId).toBe(attempt.launchId);
@@ -472,7 +472,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
       const retained = readCheckpoint();
       expect(retained).toMatchObject({ stage: 'failed', stopReason: 'error' });
       expect(
-        hasWorkerCheckpointNeverSubmittedProof(f.coreDb, f.store, f.workspaceDb, retained!)
+        await hasWorkerCheckpointNeverSubmittedProof(f.coreDb, f.store, f.workspaceDb, retained!)
       ).toBe(true);
       expect(f.store.getTurnById(f.turnId).status).toBe('failed');
       const receipts = f.store.listCommandRequests();
@@ -608,9 +608,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
         });
         const owners = JSON.stringify({
           attempt: f.coreDb.sqlite.prepare('SELECT * FROM scheduler_execution_attempts').all(),
-          anchor: readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-            sqlite.prepare('SELECT * FROM worker_backend_sessions').all()
-          ),
+          anchor: unreadBackendSessionRows(),
           package: readFileSync(
             join(
               dirname(dirname(f.workspaceDb.sqlite.name)),
@@ -651,9 +649,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
         expect(
           JSON.stringify({
             attempt: f.coreDb.sqlite.prepare('SELECT * FROM scheduler_execution_attempts').all(),
-            anchor: readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-              sqlite.prepare('SELECT * FROM worker_backend_sessions').all()
-            ),
+            anchor: unreadBackendSessionRows(),
             package: readFileSync(
               join(
                 dirname(dirname(f.workspaceDb.sqlite.name)),
@@ -1042,7 +1038,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
         const route = routeFaults[gap];
         // The existing cleaned anchor carries any contradictory evidence for this never-submitted attempt.
         if (liveness || route)
-          mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+          await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
             const field = liveness ? 'worker_recovery_json' : 'worker_route_binding_json';
             const [key, value] = liveness ?? [route, 'a'.repeat(64)];
             const change = sqlite
@@ -1074,9 +1070,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
             .run(...Object.values(row));
         }
         if (gap === 'binding' || gap === 'native-handle') {
-          const anchor = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-            getWorkerBackendSession({ sqlite }, attemptId)
-          )!;
+          const anchor = (await readAdmittedBackendSession(f.coreDb, attemptId))!;
           const { value: nativeStorage } = await openAdmittedTestNanoHost(f.coreDb);
           // V1/S1: a Harness needs an admitted Ready Sandbox first.
           await createTestHarnessOnReadySandbox(f.coreDb, nativeStorage.owner, {

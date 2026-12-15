@@ -411,7 +411,7 @@ it('W8/V6 (lane-E 04): an idle hostless Volume survives archive and is deleted a
       observedAt: new Date().toISOString(),
     })
   ).resolves.toMatchObject({ state: 'ready', value: { targetId: target.targetId } });
-  const volume = mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+  const volume = await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
     createWorkerStorageBinding(
       { sqlite },
       {
@@ -834,7 +834,7 @@ async function closeIncarnationLease(
     fenceRef: released.fenceRef!,
   });
   const physicalCleanedAt = new Date().toISOString();
-  mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+  await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
     const result = sqlite
       .prepare(
         'UPDATE worker_backend_sessions SET state = ?, physical_cleaned_at = ? WHERE attempt_id = ?'

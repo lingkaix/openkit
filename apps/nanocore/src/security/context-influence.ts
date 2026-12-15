@@ -48,9 +48,9 @@ export function receivedItemInfluences(
 }
 
 /** Resolves the trusted native context without treating Server Turns as Workspace history. */
-export function readContextInfluenceTurn(store: FsStore, turnId: string) {
+export async function readContextInfluenceTurn(store: FsStore, turnId: string) {
   try {
-    return store.getServerTurnById(turnId);
+    return await store.getServerTurnById(turnId);
   } catch (error) {
     if (!(error instanceof StoreRecordNotFoundError)) throw error;
     return store.getTurnById(turnId);
@@ -67,7 +67,7 @@ export async function receiveContextInfluence(
   metadata: { readonly externallyInfluenced?: boolean | undefined }
 ): Promise<void> {
   if (!input.outputTurnId || !contextIsExternallyInfluenced(metadata)) return;
-  const turn = readContextInfluenceTurn(input.store, input.outputTurnId);
+  const turn = await readContextInfluenceTurn(input.store, input.outputTurnId);
   if (turn.threadId !== input.outputThreadId)
     throw new Error('Receiving context is contradictory.');
   if (turn.externallyInfluenced === true) return;

@@ -18,8 +18,6 @@ import {
   isSealedTurnTerminal,
   workspaceIdForOwner,
 } from '@openkit/protocol';
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
 import type { Actor } from '../auth/identity.js';
 import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
@@ -40,17 +38,11 @@ import {
 import type { NanoHostEnvironmentRead } from '../runtime/native-environment.js';
 import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import type { admitWorkerImageEnvironment } from '../runtime/worker-image-settlements.js';
-import {
-  getWorkerStorageBinding,
-  getWorkerStorageBindingForSandbox,
-  type WorkerStorageContributor,
-} from '../runtime/worker-storage-bindings.js';
+import type { WorkerStorageContributor } from '../runtime/worker-storage-bindings.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
-import {
-  observeWorkerEnvironment,
-  WorkerEnvironmentOperationError,
-} from './worker-environment-operations.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
+import { WorkerEnvironmentOperationError } from './worker-environment-operations.js';
 import type {
   DeriveWorkerEnvironmentAffectedStorageInput,
   ReadWorkerEnvironmentResolvedCandidate,
@@ -173,10 +165,10 @@ export function createWorkerEnvironmentAffectedStorageDeriver(
   dependencies: CreateWorkerEnvironmentAffectedStorageDeriverInput
 ): (
   input: DeriveWorkerEnvironmentAffectedStorageInput
-) => readonly WorkerEnvironmentAffectedStorage[] {
-  return (input) =>
+) => Promise<readonly WorkerEnvironmentAffectedStorage[]> {
+  return async (input) =>
     input.replaceNow
-      ? deriveResidentGroup(dependencies, input.actor, input.replaceNow).affectedStorage
+      ? (await deriveResidentGroup(dependencies, input.actor, input.replaceNow)).affectedStorage
       : [];
 }
 
@@ -194,7 +186,7 @@ export function createWorkerEnvironmentActivation(
       dependencies.requireCurrentAdministrator(context.actor);
       const candidate = requireExactResolvedCandidate(dependencies, context.actor, request);
       const home = { threadId: candidate.threadId, workspaceId: candidate.workspaceId };
-      requireCurrentCandidateAudiences(dependencies, context.actor, request);
+      await requireCurrentCandidateAudiences(dependencies, context.actor, request);
 
       let releaseHome: (() => void) | undefined;
       const response = await runIdempotentCommand({
@@ -219,15 +211,16 @@ export function createWorkerEnvironmentActivation(
           requireNoUnrelatedRunningTurn(dependencies.store, home, turnIdentity.turnId);
 
           dependencies.requireCurrentAdministrator(context.actor);
+          await requireCurrentCandidateAudiences(dependencies, context.actor, request);
+          const group = request.replaceNow
+            ? await deriveResidentGroup(dependencies, context.actor, request.replaceNow)
+            : null;
+          dependencies.requireCurrentAdministrator(context.actor);
           const currentCandidate = requireExactResolvedCandidate(
             dependencies,
             context.actor,
             request
           );
-          requireCurrentCandidateAudiences(dependencies, context.actor, request);
-          const group = request.replaceNow
-            ? deriveResidentGroup(dependencies, context.actor, request.replaceNow)
-            : null;
           requireExactAffectedStorage(request.affectedStorage, group?.affectedStorage ?? []);
           const configFiles = dependencies.configFilesForActor(context.actor);
           const configurationUpdate = prepareAgentConfigurationUpdate(
@@ -254,9 +247,9 @@ export function createWorkerEnvironmentActivation(
           if (!admitImageEnvironment)
             throw unavailable('Worker environment activation deciding storage is unavailable.');
           const inspection = await dependencies.runtimeEffects.inspectImage({
-            authorize: () => {
+            authorize: async () => {
               dependencies.requireCurrentAdministrator(context.actor);
-              requireCurrentCandidateAudiences(dependencies, context.actor, request);
+              await requireCurrentCandidateAudiences(dependencies, context.actor, request);
               return true;
             },
             imageDigest: currentCandidate.resolved.image.digest,
@@ -273,7 +266,7 @@ export function createWorkerEnvironmentActivation(
             );
           }
           dependencies.requireCurrentAdministrator(context.actor);
-          requireCurrentCandidateAudiences(dependencies, context.actor, request);
+          await requireCurrentCandidateAudiences(dependencies, context.actor, request);
           // Inspection yields to other administration work; recheck before admitting image defaults.
           requireNoUnrelatedRunningTurn(dependencies.store, home, turnIdentity.turnId);
           prepareAgentConfigurationUpdate(
@@ -296,7 +289,7 @@ export function createWorkerEnvironmentActivation(
             { imageDigest: inspection.imageDigest, ...inspection.environmentDefaults }
           );
           dependencies.requireCurrentAdministrator(context.actor);
-          requireCurrentCandidateAudiences(dependencies, context.actor, request);
+          await requireCurrentCandidateAudiences(dependencies, context.actor, request);
           const turn = await createActivationTurn(
             dependencies.store,
             context.actor,
@@ -311,16 +304,18 @@ export function createWorkerEnvironmentActivation(
           let reloadApplied = false;
           try {
             dependencies.requireCurrentAdministrator(context.actor);
-            requireExactResolvedCandidate(dependencies, context.actor, request);
-            requireCurrentCandidateAudiences(dependencies, context.actor, request);
+
+            await requireCurrentCandidateAudiences(dependencies, context.actor, request);
             if (request.replaceNow) {
-              const currentGroup = deriveResidentGroup(
+              const currentGroup = await deriveResidentGroup(
                 dependencies,
                 context.actor,
                 request.replaceNow
               );
               requireExactAffectedStorage(request.affectedStorage, currentGroup.affectedStorage);
             }
+            dependencies.requireCurrentAdministrator(context.actor);
+            requireExactResolvedCandidate(dependencies, context.actor, request);
             if (configurationUpdate.content !== null) {
               const written = await configFiles.updateFile({
                 content: configurationUpdate.content,
@@ -350,12 +345,14 @@ export function createWorkerEnvironmentActivation(
           if (configuration && reloadApplied && request.replaceNow && group) {
             try {
               dependencies.requireCurrentAdministrator(context.actor);
-              requireCurrentCandidateAudiences(dependencies, context.actor, request);
-              const currentGroup = deriveResidentGroup(
+              await requireCurrentCandidateAudiences(dependencies, context.actor, request);
+              const currentGroup = await deriveResidentGroup(
                 dependencies,
                 context.actor,
                 request.replaceNow
               );
+              dependencies.requireCurrentAdministrator(context.actor);
+              requireExactResolvedCandidate(dependencies, context.actor, request);
               requireExactAffectedStorage(request.affectedStorage, currentGroup.affectedStorage);
               affected = requireExactAffectedResult(
                 request.affectedStorage,
@@ -412,10 +409,10 @@ export function createWorkerEnvironmentActivation(
         },
         inflightCommands,
         input: request,
-        replay: (record) => {
+        replay: async (record) => {
           dependencies.requireCurrentAdministrator(context.actor);
+          await requireCurrentCandidateAudiences(dependencies, context.actor, request);
           requireExactResolvedCandidate(dependencies, context.actor, request);
-          requireCurrentCandidateAudiences(dependencies, context.actor, request);
           if (record.response.kind !== 'artifact') {
             throw recoveryRequired('Activation receipt does not identify its result Artifact.');
           }
@@ -438,141 +435,109 @@ export function createWorkerEnvironmentActivation(
         store: dependencies.store,
       }).finally(() => releaseHome?.());
       dependencies.requireCurrentAdministrator(context.actor);
+      await requireCurrentCandidateAudiences(dependencies, context.actor, request);
       requireExactResolvedCandidate(dependencies, context.actor, request);
-      requireCurrentCandidateAudiences(dependencies, context.actor, request);
       return response;
     },
   };
 }
 
 /** Resolves the exact durable resident sharing group selected for immediate replacement. */
-function deriveResidentGroup(
+async function deriveResidentGroup(
   dependencies: CreateWorkerEnvironmentAffectedStorageDeriverInput,
   actor: Actor,
   replaceNow: WorkerEnvironmentReplaceNow
-): ResidentGroup {
+): Promise<ResidentGroup> {
   requireWorkspaceAuthority(dependencies.coreDb, actor, replaceNow.workspaceId);
   requireSourceThread(dependencies.store, replaceNow.workspaceId, replaceNow.threadId);
-  return observeWorkerEnvironment(
+  const evidence = await requireNanoHostSnapshot(
     dependencies.coreDb,
-    (sqlite) => {
-      const selectedRows = drizzle(
-        sqlite
-      ).all(sql`SELECT b.thread_id AS threadId, b.occupied_turn_id AS turnId,
-              s.sandbox_runtime_id AS sandboxRuntimeId,
-              s.sandbox_binding_ref AS sandboxBindingRef
-       FROM harness_residency b
-       JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
-       JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
-       WHERE b.workspace_id = ${replaceNow.workspaceId} AND b.thread_id = ${replaceNow.threadId}
-         AND b.participant_state='claimed'`) as Array<{
-        readonly sandboxBindingRef: string;
-        readonly sandboxRuntimeId: string;
-        readonly threadId: string;
-        readonly turnId: string | null;
-      }>;
-      if (selectedRows.length !== 1) {
-        throw unavailable('The selected Thread has no unique resident Worker environment.');
-      }
-      const selected = selectedRows[0]!;
-      const memberRows = drizzle(
-        sqlite
-      ).all(sql`SELECT b.workspace_id AS workspaceId, b.thread_id AS threadId,
-              b.occupied_turn_id AS turnId
-       FROM harness_residency b
-       JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
-       WHERE h.sandbox_runtime_id = ${selected.sandboxRuntimeId}
-         AND b.participant_state IS NOT NULL
-       ORDER BY b.thread_id, b.harness_handle_id`) as Array<{
-        readonly threadId: string;
-        readonly turnId: string | null;
-        readonly workspaceId: string;
-      }>;
-      if (
-        memberRows.length === 0 ||
-        memberRows.some((member) => member.workspaceId !== replaceNow.workspaceId) ||
-        new Set(memberRows.map((member) => member.threadId)).size !== memberRows.length
-      ) {
-        throw unavailable('The resident Worker environment sharing group is inconsistent.');
-      }
-      for (const member of memberRows) {
-        requireSourceThread(dependencies.store, member.workspaceId, member.threadId);
-      }
-      const binding = getWorkerStorageBindingForSandbox(
-        { sqlite },
-        {
-          sandboxBindingRef: selected.sandboxBindingRef,
-        }
-      );
-      if (
-        !binding ||
-        binding.workspaceId !== replaceNow.workspaceId ||
-        !['attached', 'unknown'].includes(binding.state) ||
-        binding.currentSandboxBindingRef !== selected.sandboxBindingRef ||
-        binding.contributors.length === 0 ||
-        !binding.contributors.every((contributor) =>
-          contributorIsAuthorized(dependencies.store, actor, replaceNow.workspaceId, contributor)
-        ) ||
-        memberRows.some(
-          (member) =>
-            !binding.contributors.some(
-              (contributor) =>
-                contributor.workspaceId === member.workspaceId &&
-                contributor.threadId === member.threadId &&
-                contributor.responsibleUserId === actor.userId
-            )
-        )
-      ) {
-        throw unavailable('The resident Worker environment source audience is unavailable.');
-      }
-      return {
-        affectedStorage: [{ expectedRevision: binding.revision, storageRef: binding.storageRef }],
-        members: memberRows.map(({ threadId, turnId }) => ({ threadId, turnId })),
-      };
-    },
+    'nanohost.environment-group',
+    [{ workspaceId: replaceNow.workspaceId, threadId: replaceNow.threadId }],
     dependencies.readNanoHost
   );
+  requireWorkspaceAuthority(dependencies.coreDb, actor, replaceNow.workspaceId);
+  requireSourceThread(dependencies.store, replaceNow.workspaceId, replaceNow.threadId);
+  if (!evidence)
+    throw unavailable('The selected Thread has no unique resident Worker environment.');
+  const { selected, memberRows, binding } = evidence;
+  if (
+    memberRows.length === 0 ||
+    memberRows.some((member) => member.workspaceId !== replaceNow.workspaceId) ||
+    new Set(memberRows.map((member) => member.threadId)).size !== memberRows.length
+  ) {
+    throw unavailable('The resident Worker environment sharing group is inconsistent.');
+  }
+  for (const member of memberRows) {
+    requireSourceThread(dependencies.store, member.workspaceId, member.threadId);
+  }
+
+  if (
+    !binding ||
+    binding.workspaceId !== replaceNow.workspaceId ||
+    !['attached', 'unknown'].includes(binding.state) ||
+    binding.currentSandboxBindingRef !== selected.sandboxBindingRef ||
+    binding.contributors.length === 0 ||
+    !binding.contributors.every((contributor) =>
+      contributorIsAuthorized(dependencies.store, actor, replaceNow.workspaceId, contributor)
+    ) ||
+    memberRows.some(
+      (member) =>
+        !binding.contributors.some(
+          (contributor) =>
+            contributor.workspaceId === member.workspaceId &&
+            contributor.threadId === member.threadId &&
+            contributor.responsibleUserId === actor.userId
+        )
+    )
+  ) {
+    throw unavailable('The resident Worker environment source audience is unavailable.');
+  }
+  return {
+    affectedStorage: [{ expectedRevision: binding.revision, storageRef: binding.storageRef }],
+    members: memberRows.map(({ threadId, turnId }) => ({ threadId, turnId })),
+  };
 }
 
 /** Rechecks current access to every source represented by the immutable candidate. */
-function requireCurrentCandidateAudiences(
-  dependencies: Pick<CreateWorkerEnvironmentActivationInput, 'coreDb' | 'store' | 'readNanoHost'>,
+async function requireCurrentCandidateAudiences(
+  dependencies: CreateWorkerEnvironmentActivationInput,
   actor: Actor,
   request: ActivateWorkerEnvironmentRequest
-): void {
+): Promise<void> {
   const replacement = request.replaceNow;
   if (!replacement) return;
   requireWorkspaceAuthority(dependencies.coreDb, actor, replacement.workspaceId);
   requireSourceThread(dependencies.store, replacement.workspaceId, replacement.threadId);
   if (!request.affectedStorage.length) return;
-  observeWorkerEnvironment(
+  const bindings = await requireNanoHostSnapshot(
     dependencies.coreDb,
-    (sqlite) => {
-      for (const affected of request.affectedStorage) {
-        const binding = getWorkerStorageBinding(
-          { sqlite },
-          {
-            storageRef: affected.storageRef,
-          }
-        );
-        if (
-          !binding ||
-          binding.workspaceId !== replacement.workspaceId ||
-          binding.state === 'purged' ||
-          binding.contributors.length === 0 ||
-          !binding.contributors.every((contributor) =>
-            contributorIsAuthorized(dependencies.store, actor, replacement.workspaceId, contributor)
-          )
-        ) {
-          throw new WorkerEnvironmentOperationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            'Worker environment source access is unavailable.'
-          );
-        }
-      }
-    },
+    'nanohost.environment-audiences',
+    [request.affectedStorage.map(({ storageRef }) => storageRef)],
     dependencies.readNanoHost
   );
+  dependencies.requireCurrentAdministrator(actor);
+  requireWorkspaceAuthority(dependencies.coreDb, actor, replacement.workspaceId);
+  requireSourceThread(dependencies.store, replacement.workspaceId, replacement.threadId);
+  if (bindings.length !== request.affectedStorage.length)
+    throw unavailable('Worker environment source access is unavailable.');
+  for (const [index, binding] of bindings.entries()) {
+    if (
+      !binding ||
+      binding.storageRef !== request.affectedStorage[index]?.storageRef ||
+      binding.workspaceId !== replacement.workspaceId ||
+      binding.state === 'purged' ||
+      binding.contributors.length === 0 ||
+      !binding.contributors.every((contributor) =>
+        contributorIsAuthorized(dependencies.store, actor, replacement.workspaceId, contributor)
+      )
+    ) {
+      throw new WorkerEnvironmentOperationError(
+        WORKSPACE_ACCESS_DENIED.code,
+        'Worker environment source access is unavailable.'
+      );
+    }
+  }
 }
 
 /** Requires current Workspace membership and policy for technical replacement. */

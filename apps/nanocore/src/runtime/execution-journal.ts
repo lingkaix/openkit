@@ -123,10 +123,9 @@ export interface ExecutionCandidate {
 export function listExecutionCandidates(
   db: CoreDb,
   after: string | null,
-  nanoHost: Pick<NanoHostCoreReads, 'listDrainingResidents'>
+  page: ReturnType<NanoHostCoreReads['listDrainingResidents']>
 ): { readonly candidates: readonly ExecutionCandidate[]; readonly next: string | null } {
   const limit = 128;
-  const page = nanoHost.listDrainingResidents(after, limit);
   if (
     page.state !== 'ready' ||
     page.value.bindings.length > limit ||

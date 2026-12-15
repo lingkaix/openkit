@@ -57,7 +57,8 @@ async function setup() {
   const client = getControlStoreWorkerClient();
   const f = journal(h, randomUUID());
   await client.runtimePolicyPublication(h.core, { kind: 'inspect' });
-  const owner = client.getOpeningRef(f.database)!;
+  const owner = h.storage.v2?.coreOpening;
+  if (!owner) throw new Error('Core opening is not admitted.');
   return { client, f, h, owner };
 }
 

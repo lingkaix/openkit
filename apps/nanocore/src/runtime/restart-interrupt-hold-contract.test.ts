@@ -85,7 +85,7 @@ describe('convergence_d3_restart_interrupt_hold', () => {
     expect(turn.body).toMatchObject({ id: seeded.heldTurnId, status: 'interrupted' });
     await stopChild(server.child);
 
-    const afterFirst = readRestartInterruptHoldFacts(seeded);
+    const afterFirst = await readRestartInterruptHoldFacts(seeded);
     expect(afterFirst.effected).toMatchObject({
       phase: 'closing',
       terminalCause: 'restart-interrupted',
@@ -112,7 +112,7 @@ describe('convergence_d3_restart_interrupt_hold', () => {
     expect(replay.status, JSON.stringify(replay.body)).toBe(200);
     expect(replay.body).toMatchObject({ id: seeded.heldTurnId, status: 'interrupted' });
     await stopChild(again.child);
-    expect(readRestartInterruptHoldFacts(seeded)).toEqual(afterFirst);
+    expect(await readRestartInterruptHoldFacts(seeded)).toEqual(afterFirst);
   }, 240_000);
 });
 
@@ -159,7 +159,7 @@ async function seedHeldRoot() {
     now,
   });
   const target = await recordTestNativeRuntimeTarget(coreDb);
-  const reserved = mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+  const reserved = await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     const created = createWorkerStorageBinding(
       { sqlite },
       {
@@ -218,7 +218,7 @@ async function seedHeldRoot() {
       receiptId: 'receipt_restart_hold',
     },
   });
-  const persisted = readRestartInterruptHoldFacts({
+  const persisted = await readRestartInterruptHoldFacts({
     dataRoot,
     effectedAttemptId: effected.attemptId,
     noEffectAttemptId: noEffect.attemptId,

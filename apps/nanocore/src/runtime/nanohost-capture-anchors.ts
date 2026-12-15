@@ -3,7 +3,6 @@ import type Database from 'better-sqlite3';
 import type {
   AdmittedNanoHostOwnerV2,
   NanoHostCaptureGateInput,
-  OpeningGeneration,
 } from '../storage/core-write-ports.js';
 import {
   type AbsoluteMonotonicDeadline,
@@ -32,14 +31,10 @@ export async function readNanoHostCaptureGateAsync(
     readonly signal?: AbortSignal;
   }
 ): Promise<AsyncReadResult<readonly VerifiedWorkspaceCapture[]>> {
-  return v2.client.reader.readCaptureGate(
-    {
-      commandClass: 'read',
-      databaseKey: v2.nanoHostOpening.databaseKey,
-      expectedOpeningGeneration: v2.nanoHostOpening.openingGeneration as OpeningGeneration,
-      input,
-      deadline: options?.deadline ?? deadlineFromTimeoutMs(DEFAULT_CAPTURE_GATE_TIMEOUT_MS),
-    },
+  return v2.readNanoHostSnapshot(
+    'nanohost.capture-gate',
+    input,
+    options?.deadline ?? deadlineFromTimeoutMs(DEFAULT_CAPTURE_GATE_TIMEOUT_MS),
     options?.signal
   );
 }

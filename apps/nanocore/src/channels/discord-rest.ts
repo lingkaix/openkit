@@ -16,7 +16,7 @@ export interface DiscordAttentionSend {
   /** Core-selected automation classification; never caller-supplied question content. */
   readonly automation?: boolean;
   /** Rechecks source, recipient, current actor and binding after all asynchronous preparation. */
-  readonly beforeSend: () => boolean;
+  readonly beforeSend: () => Promise<boolean>;
 }
 
 const snowflake = z.string().regex(/^[0-9]{1,20}$/);
@@ -74,7 +74,7 @@ export function createDiscordRestTransport(options: {
         const dm = privateDmSchema.parse(await response.json());
         if (dm.recipients[0]!.id !== input.discordUserId) return noSend('discord_dm_unavailable');
         channelId = dm.id;
-        if (!input.beforeSend()) return noSend('discord_recipient_unavailable');
+        if (!(await input.beforeSend())) return noSend('discord_recipient_unavailable');
       } catch {
         return noSend('discord_preparation_failed');
       }

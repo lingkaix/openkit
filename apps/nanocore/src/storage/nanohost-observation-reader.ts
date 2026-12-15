@@ -1,9 +1,8 @@
 import type Database from 'better-sqlite3';
-import type { CoreWriteOwnerRef, OpeningGeneration, StorageResult } from './core-write-ports.js';
+import type { AdmittedNanoHostOwnerV2, StorageResult } from './core-write-ports.js';
 import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-ports.js';
 import type {
   AsyncReadResult,
-  BoundedSnapshotReader,
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
 } from './core-write-reads.js';
@@ -15,10 +14,9 @@ type NanoHostRead = <Value>(
   query: (sqlite: Database.Database) => Value
 ) => StorageResult<'nanohost', Value>;
 
-type NanoHostSnapshotBinding = {
-  readonly reader: BoundedSnapshotReader;
-  readonly resolveOpening: (dataRoot: string) => CoreWriteOwnerRef | null;
-};
+type NanoHostSnapshotBinding = (
+  dataRoot: string
+) => Pick<AdmittedNanoHostOwnerV2, 'readNanoHostSnapshot'> | null;
 
 let readCurrentOpening: NanoHostRead = () => ({
   state: 'unavailable',
@@ -29,16 +27,10 @@ let readCurrentOpening: NanoHostRead = () => ({
 let snapshotBinding: NanoHostSnapshotBinding | null = null;
 
 /** Binds the off-Main bounded WAL snapshot reader (W6, A1) without coupling projections to worker internals. */
-export function bindNanoHostSnapshotReader(
-  reader: BoundedSnapshotReader,
-  resolveOpening: (dataRoot: string) => CoreWriteOwnerRef | null
-): () => void {
-  const entry: NanoHostSnapshotBinding = { reader, resolveOpening };
-  snapshotBinding = entry;
+export function bindNanoHostSnapshotReader(binding: NanoHostSnapshotBinding): () => void {
+  snapshotBinding = binding;
   return () => {
-    if (snapshotBinding === entry) {
-      snapshotBinding = null;
-    }
+    if (snapshotBinding === binding) snapshotBinding = null;
   };
 }
 
@@ -63,7 +55,7 @@ export async function readNanoHostObservationAsync<QueryName extends CoreWriteRe
       reason: 'NanoHost bounded snapshot reader is not bound.',
     };
   }
-  const opening = binding.resolveOpening(dataRoot);
+  const opening = binding(dataRoot);
   if (!opening) {
     return {
       state: 'unavailable',
@@ -71,15 +63,10 @@ export async function readNanoHostObservationAsync<QueryName extends CoreWriteRe
       reason: 'NanoHost opening is unavailable for the requested data root.',
     };
   }
-  return binding.reader.readSnapshot(
-    {
-      commandClass: 'read',
-      databaseKey: opening.databaseKey,
-      expectedOpeningGeneration: opening.openingGeneration as OpeningGeneration,
-      queryName,
-      params,
-      deadline: options?.deadline ?? deadlineFromTimeoutMs(DEFAULT_SNAPSHOT_READ_TIMEOUT_MS),
-    },
+  return opening.readNanoHostSnapshot(
+    queryName,
+    params,
+    options?.deadline ?? deadlineFromTimeoutMs(DEFAULT_SNAPSHOT_READ_TIMEOUT_MS),
     options?.signal
   );
 }

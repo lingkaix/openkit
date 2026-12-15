@@ -77,7 +77,7 @@ export interface WorkerEnvironmentStorageInspection {
 
 /** Admitted read-only inspection of one exact Core storage association. */
 export type WorkerStorageInspector = (input: {
-  readonly authorize: () => boolean;
+  readonly authorize: () => boolean | Promise<boolean>;
   readonly binding: Pick<
     WorkerStorageBinding,
     'storageRef' | 'attachmentGeneration' | 'scopeDigest' | 'layoutDigest'
@@ -95,13 +95,13 @@ export interface WorkerEnvironmentRuntimeEffects {
     readonly actor: Readonly<ActorRef>;
     /** Canonical publication Turn id, never inferred from an input hash or trace. */
     readonly workId: string;
-    readonly authorize: () => boolean;
+    readonly authorize: () => boolean | Promise<boolean>;
     readonly candidate: WorkerEnvironmentCandidateRef;
     readonly image: AgentEnvironmentPackage['runtime']['image'];
   }): Promise<PreparedWorkerEnvironmentImage>;
   /** Re-inspects a confirmed image without acquisition, building or mutable-reference resolution. */
   inspectImage(input: {
-    readonly authorize: () => boolean;
+    readonly authorize: () => boolean | Promise<boolean>;
     readonly imageDigest: string;
     readonly requestId: string;
   }): Promise<PreparedWorkerEnvironmentImage>;
@@ -114,7 +114,7 @@ export interface WorkerEnvironmentRuntimeEffects {
   readonly inspectStorage: WorkerStorageInspector;
   /** Purges one already-marked exact Core association. */
   purgeStorage(input: {
-    readonly authorize: () => boolean;
+    readonly authorize: () => boolean | Promise<boolean>;
     readonly binding: WorkerStorageBinding;
     readonly commandRequestId: string;
     readonly volumeTarget?: NonNullable<HostStorageRunRequest['volumeTarget']>;
@@ -129,7 +129,8 @@ export function createWorkerEnvironmentRuntimeEffects(
 ): BoundWorkerEnvironmentEffects {
   const effects: BoundWorkerEnvironmentEffects = {
     async prepareImage(input) {
-      requireAuthorized(input.authorize);
+      const assertImage = deliveryAuthority(input.authorize);
+      await assertImage();
       requireMatchingWorkerReleaseIdentity(releaseIdentity, releaseIdentity);
       const image = input.image;
       const preparationId = workerEnvironmentPreparationIdentity(input.candidate, image);
@@ -153,7 +154,7 @@ export function createWorkerEnvironmentRuntimeEffects(
             : null;
         let imageDigest: string;
         if (image.kind === 'reference') {
-          requireAuthorized(input.authorize);
+          await assertImage();
           imageDigest = requireDigest(
             await objectExchange.runImageObject({
               objectId: effectRequestId(preparationId, 'image.acquire'),
@@ -193,7 +194,7 @@ export function createWorkerEnvironmentRuntimeEffects(
             outputLimitBytes: image.outputLimitBytes,
             timeLimitSeconds: image.timeLimitSeconds,
           };
-          requireAuthorized(input.authorize);
+          await assertImage();
           imageDigest = requireDigest(
             await objectExchange.runImageObject({
               objectId: effectRequestId(preparationId, 'image.build'),
@@ -207,7 +208,7 @@ export function createWorkerEnvironmentRuntimeEffects(
             })
           );
         }
-        requireAuthorized(input.authorize);
+        await assertImage();
         const inspection = parseNanoHostImageInspection(
           await objectExchange.runImageObject({
             objectId: effectRequestId(preparationId, 'image.inspect'),
@@ -243,7 +244,7 @@ export function createWorkerEnvironmentRuntimeEffects(
     },
 
     async inspectImage(input) {
-      requireAuthorized(input.authorize);
+      await deliveryAuthority(input.authorize)();
       requireMatchingWorkerReleaseIdentity(releaseIdentity, releaseIdentity);
       const imageDigest = requiredDigest(input.imageDigest, 'image');
       if (!dispatch.objectExchange) {
@@ -282,7 +283,9 @@ export function createWorkerEnvironmentRuntimeEffects(
     },
 
     async inspectStorage(input) {
-      requireAuthorized(input.authorize);
+      const assertInspection = deliveryAuthority(input.authorize);
+      const check = assertInspection();
+      if (check) await check;
       const requestId = effectRequestId(input.commandRequestId, 'storage.inspect');
       if (!dispatch.objectExchange) {
         throw new NanoHostEffectNotEnqueuedError(
@@ -295,7 +298,7 @@ export function createWorkerEnvironmentRuntimeEffects(
         await dispatch.objectExchange.runStorageObject({
           operation: 'storage.inspect',
           objectId: requestId,
-          beforeDelivery: deliveryAuthority(input.authorize),
+          beforeDelivery: () => assertInspection,
           spec: {
             operation: 'inspect',
             attachmentGeneration: input.binding.attachmentGeneration,
@@ -321,7 +324,9 @@ export function createWorkerEnvironmentRuntimeEffects(
     },
 
     async purgeStorage(input) {
-      requireAuthorized(input.authorize);
+      const assertPurge = deliveryAuthority(input.authorize);
+      const check = assertPurge();
+      if (check) await check;
       if (input.binding.state !== 'purge-pending') {
         throw new Error('Worker storage is not reserved for purge.');
       }
@@ -339,7 +344,7 @@ export function createWorkerEnvironmentRuntimeEffects(
         reply = await dispatch.objectExchange.runStorageObject({
           operation: kind,
           objectId: requestId,
-          beforeDelivery: deliveryAuthority(input.authorize),
+          beforeDelivery: () => assertPurge,
           spec: {
             operation: 'purge',
             attachmentGeneration: input.binding.attachmentGeneration,
@@ -413,11 +418,13 @@ async function settleDeletedWorkspaceVolume(input: {
   readonly workspaceId: string;
   readonly storageRef: string;
   readonly effects: Pick<WorkerEnvironmentRuntimeEffects, 'purgeStorage'>;
-  readonly readBinding: () => WorkerStorageBinding | null;
-  readonly readTarget: (runtimeTargetId: string) => VolumeEraseTarget | null;
+  readonly readEvidence: () => Promise<{
+    readonly binding: WorkerStorageBinding | null;
+    readonly target: VolumeEraseTarget | null;
+  }>;
   readonly settle: (binding: WorkerStorageBinding, result: VolumeErasure) => Promise<unknown>;
 }): Promise<boolean> {
-  const binding = input.readBinding();
+  const { binding, target } = await input.readEvidence();
   if (
     !binding ||
     binding.workspaceId !== input.workspaceId ||
@@ -434,7 +441,6 @@ async function settleDeletedWorkspaceVolume(input: {
   const deadline = Date.parse(binding.deleteDeadlineAt ?? '');
   if (!binding.deleteRequestId || !Number.isFinite(deadline) || deadline <= Date.now())
     return lose('unresolved-cleanup');
-  const target = input.readTarget(binding.runtimeTargetId);
   if (target?.fenced) return lose('unresolved-cleanup');
   if (target?.receiptStoreId && target.receiptStoreId !== binding.hostStoreId)
     return lose('store-mismatch');
@@ -452,18 +458,21 @@ async function settleDeletedWorkspaceVolume(input: {
     physicalEpoch: target.physicalEpoch,
     hostStoreId: binding.hostStoreId,
   };
-  const authorize = () => {
-    const current = input.readBinding();
-    const host = input.readTarget(binding.runtimeTargetId);
+  const authorize = async () => {
+    const { binding: current, target: host } = await input.readEvidence();
     return (
       !!current &&
       current.workspaceId === input.workspaceId &&
+      current.runtimeTargetId === target.targetId &&
+      current.deploymentId === target.deploymentId &&
       current.state === 'purge-pending' &&
       current.revision === binding.revision &&
       current.deleteRequestId === binding.deleteRequestId &&
       current.hostStoreId === binding.hostStoreId &&
       current.attachmentGeneration === binding.attachmentGeneration &&
       !!host?.ready &&
+      host.targetId === target.targetId &&
+      host.deploymentId === target.deploymentId &&
       host.predecessorFenced &&
       host.connectionGeneration === target.connectionGeneration &&
       host.physicalEpoch === target.physicalEpoch &&
@@ -487,12 +496,12 @@ async function settleDeletedWorkspaceVolume(input: {
     if (
       error instanceof NanoHostEffectNotEnqueuedError ||
       (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) ||
-      !authorize()
+      !(await authorize())
     )
       return false;
     throw error;
   }
-  if (!authorize()) return false;
+  if (!(await authorize())) return false;
   if (result.storageRef !== binding.storageRef || result.state !== 'purged')
     return lose('unresolved-cleanup');
   await input.settle(binding, {
@@ -632,10 +641,15 @@ function requireDigest(value: unknown): string {
   return requiredDigest(record.digest, 'image');
 }
 
-/** Rejects calls that bypass the current operation owner authorization. */
-/** Carries the initiating environment owner's live check into the synchronous first write. */
-function deliveryAuthority(authorize: () => boolean): () => () => void {
-  return () => () => requireAuthorized(authorize);
+/** Check each storage admission and actual delivery against fresh owner authority. */
+function deliveryAuthority(
+  authorize: () => boolean | Promise<boolean>
+): () => void | Promise<void> {
+  return () => {
+    const allowed = authorize();
+    if (typeof allowed === 'boolean') return requireAuthorized(() => allowed);
+    return allowed.then((current) => requireAuthorized(() => current));
+  };
 }
 
 function requireAuthorized(authorize: () => boolean): void {

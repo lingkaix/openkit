@@ -153,7 +153,6 @@ import {
   type ServerTurnEventEnvelope,
   ServerTurnEventEnvelopeSchema,
   SseEventEnvelopeSchema,
-  ThreadIdSchema,
   ThreadSchema,
   TimestampSchema,
   TurnSchema,
@@ -293,12 +292,12 @@ import {
   ControlProductEntrySchema,
   type ControlProductMutation,
   type ControlProductOwner,
-  type ControlStoreProductReadHandle,
   decode as decodeControlProduct,
   getWorkspaceProductReadHandle,
   openControlStoreProductReadHandle,
   readActiveTurnId,
   readArtifactVersionCommit,
+  readProductSelector,
   workspaceHistoryWrites,
 } from '../storage/control-store-product-records.js';
 import {
@@ -355,11 +354,7 @@ import {
   THREAD_REQUIRED_FEATURES,
 } from '../storage/retained-work-events-v1.js';
 import { StoredItemPayloadV1Schema } from '../storage/retained-work-items-v1.js';
-import {
-  assertServerItemRevision,
-  loadServerThreadRecords,
-  readServerTurnEvents,
-} from '../storage/server-thread-records.js';
+import { assertServerItemRevision } from '../storage/server-thread-records.js';
 import { assertServerTurnEventLineage } from '../storage/server-turn-event-lineage.js';
 import {
   publishServerWorkDraft,
@@ -369,12 +364,11 @@ import {
   serverWorkUnavailable,
   withServerWorkProducer,
 } from '../storage/server-work-command.js';
+import type { ServerTurnAdmission } from '../storage/server-work-intents.js';
 import {
-  readServerTurnAdmission,
-  readStagedServerWork,
-  type ServerTurnAdmission,
-} from '../storage/server-work-intents.js';
-import { serverWorkProductScope } from '../storage/server-work-product-reads.js';
+  type ServerWorkProducts,
+  serverWorkProductScope,
+} from '../storage/server-work-product-reads.js';
 import { storageRequestId } from '../storage/storage-owner.js';
 import {
   assertCanonicalDirectory,
@@ -412,7 +406,7 @@ import {
   readNativeTurnHistory,
   readNativeTurnHistorySteps,
   readNativeTurnItemCounts,
-  readNativeTurnWriteHead,
+  type readNativeTurnWriteHead,
   readWorkspaceArtifacts,
   readWorkspaceKnowledgePage,
   readWorkspaceKnowledgePages,
@@ -770,8 +764,8 @@ export interface FsStoreOptions {
   dataRoot?: string;
   /** Actual admitted Workspace connection, borrowed for the existing native read/compute lifetime. */
   nativeProductScope?: NativeProductScope;
-  /** Borrows the acknowledged Server-work reader for the Store lifetime. */
-  serverWorkReader?: ControlStoreProductReadHandle;
+  /** Boot snapshot and named reads from the same admitted Server-work generation. */
+  serverWorkProducts?: ServerWorkProducts;
   /** Exact existing-only producer and independent Core decision. */
   serverWork?: ServerWorkCommandBinding;
   /** Original Main admission facts supplied only to the native request lifetime. */
@@ -989,15 +983,17 @@ export class FsStore {
   /** A request-scoped existing owner binding; never an owned connection or a second Store. */
   private readonly borrowedProductScope?: NativeProductScope;
   private readonly serverWork: ServerWorkCommandBinding | undefined;
-  private readonly serverWorkReader: ControlStoreProductReadHandle | undefined;
+  private readonly serverWorkProducts: ServerWorkProducts | undefined;
   private readonly suppliedScopeRefusals: readonly ScopeAdmissionFailure[] | undefined;
 
   /** Validates native product closure and file-owned resources after their native journals are present. */
   public static validateFileAuthority(
     dataRoot: string,
-    serverWorkReader?: ControlStoreProductReadHandle
+    serverWorkProducts?: ServerWorkProducts
   ): void {
-    const server = serverWorkReader && loadServerThreadRecords(dataRoot, serverWorkReader);
+    if (serverWorkProducts && serverWorkProducts.dataRoot !== dataRoot)
+      throw serverWorkUnavailable();
+    const server = serverWorkProducts?.records;
     const serverIds = new Set(
       server
         ? [
@@ -1069,7 +1065,9 @@ export class FsStore {
       options.dataRoot ?? (process.env.OPENKIT_DATA_ROOT ? resolveDataRoot(process.env) : null);
 
     this.suppliedScopeRefusals = options.scopeRefusals;
-    this.serverWorkReader = options.serverWorkReader;
+    if (options.serverWorkProducts && options.serverWorkProducts.dataRoot !== this.dataRoot)
+      throw serverWorkUnavailable();
+    this.serverWorkProducts = options.serverWorkProducts;
     this.serverWork = options.serverWork;
     if (options.nativeProductScope) {
       const scope = options.nativeProductScope;
@@ -1094,8 +1092,8 @@ export class FsStore {
       this.liveCaptureCoverage = captureCoverageBindingFromOpenKitConfig(
         loadOpenKitConfig(this.dataRoot)
       );
-      if (this.serverWorkReader) {
-        const serverRecords = loadServerThreadRecords(this.dataRoot, this.serverWorkReader);
+      if (this.serverWorkProducts) {
+        const serverRecords = this.serverWorkProducts.records;
         for (const thread of serverRecords.threads) this.serverThreads.set(thread.id, thread);
         for (const turn of serverRecords.turns) {
           this.serverTurns.set(turn.id, turn);
@@ -2574,7 +2572,11 @@ export class FsStore {
     }
 
     for (const thread of history.threads) {
-      if (this.dataRoot ? this.findNativeOwner('thread', thread.id) : this.threads.has(thread.id)) {
+      if (
+        this.dataRoot
+          ? await this.findNativeOwner('thread', thread.id)
+          : this.threads.has(thread.id)
+      ) {
         throw new Error(`Thread already exists: ${thread.id}`);
       }
     }
@@ -2591,12 +2593,12 @@ export class FsStore {
     const currentItems = history.turns.flatMap((turn) => turn.items);
 
     for (const turn of history.turns) {
-      if (this.dataRoot ? this.findNativeOwner('turn', turn.id) : this.turns.has(turn.id)) {
+      if (this.dataRoot ? await this.findNativeOwner('turn', turn.id) : this.turns.has(turn.id)) {
         throw new Error(`Turn already exists: ${turn.id}`);
       }
     }
     for (const item of history.itemRevisions) {
-      if (this.dataRoot ? this.findNativeOwner('item', item.id) : this.items.has(item.id)) {
+      if (this.dataRoot ? await this.findNativeOwner('item', item.id) : this.items.has(item.id)) {
         throw new Error(`Thread item already exists: ${item.id}`);
       }
     }
@@ -2712,7 +2714,10 @@ export class FsStore {
   }
 
   /** Revalidates and installs one restored target while its existing recovery freeze stays closed. */
-  public reloadRecoveredWorkspace(workspaceId: string, freeze: WorkspaceFrozenAdmission): void {
+  public async reloadRecoveredWorkspace(
+    workspaceId: string,
+    freeze: WorkspaceFrozenAdmission
+  ): Promise<void> {
     WorkspaceIdSchema.parse(workspaceId);
     if (
       !this.dataRoot ||
@@ -2750,10 +2755,16 @@ export class FsStore {
       const kind = identity.slice(0, separator) as keyof typeof nativeKinds;
       const nativeKind = nativeKinds[kind];
       if (!nativeKind) continue;
-      const found = this.findNativeOwner(nativeKind, identity.slice(separator + 1), workspaceId);
+      const found = await this.findNativeOwner(
+        nativeKind,
+        identity.slice(separator + 1),
+        workspaceId
+      );
       if (found?.owner.kind === 'server') throw new Error('Conflicting Server product owner.');
       if (found?.owner.kind === 'workspace') claims.push([found.owner.workspaceId, [identity]]);
     }
+    if (!getControlStoreWorkerClient().ownsWorkspaceFreeze(this.dataRoot, workspaceId, freeze))
+      throw new Error('Workspace recovery freeze is not current.');
     // These maps are the live file publishers' operands, including an unresolved publication claim.
     for (const artifact of this.artifacts.values())
       if (peerIds.has(artifact.workspaceId))
@@ -3296,7 +3307,7 @@ export class FsStore {
   /** Reads one opaque Workspace Item only after resolving its native owner selectors. */
   private workspaceItemById(itemId: string): Item | undefined {
     if (!this.dataRoot) return this.items.get(itemId);
-    const lineage = this.findNativeOwner('item', itemId);
+    const lineage = this.findWorkspaceOwner('item', itemId);
     return lineage?.owner.kind === 'workspace' && lineage.turnId && lineage.threadId
       ? this.getTurn(lineage.owner.workspaceId, lineage.threadId, lineage.turnId).items.find(
           (item) => item.id === itemId
@@ -3318,7 +3329,8 @@ export class FsStore {
           readonly event: AuditEvent & { createdAt: string; occurredAt: string };
         }
       | { readonly kind: 'receipt'; readonly receipt: CommandRequestRecord },
-    revalidatePublication?: () => void
+    revalidatePublication?: () => void,
+    revalidateInfluence?: () => Promise<void>
   ): Promise<void> {
     if (
       !this.dataRoot ||
@@ -3355,6 +3367,7 @@ export class FsStore {
       !revalidatePublication
     )
       throw new NotebookError('recovery_required');
+    if (revalidateInfluence) await revalidateInfluence();
     if (revalidatePublication) {
       const checked: unknown = revalidatePublication();
       if (checked && typeof (checked as { then?: unknown }).then === 'function')
@@ -3414,6 +3427,7 @@ export class FsStore {
     };
     readonly audits: readonly AuditEvent[];
     readonly receipt?: CommandRequestRecord;
+    readonly revalidateInfluence?: () => Promise<void>;
     /** Existing synchronous semantic admission; it selects no SQL or effect. */
     readonly revalidatePublication: () => void;
   }): Promise<void> {
@@ -3453,6 +3467,7 @@ export class FsStore {
         contentMount: scope.contentMount,
       };
       await client.open(command);
+      if (input.revalidateInfluence) await input.revalidateInfluence();
       // The existing semantic owner checks authority again after native opening.
       const admission: unknown = input.revalidatePublication();
       if (admission && typeof (admission as { then?: unknown }).then === 'function')
@@ -3494,8 +3509,7 @@ export class FsStore {
 
   /** Supplies the current admitted Server owner and independent Core authority. */
   public getServerWorkBinding(): ServerWorkCommandBinding | undefined {
-    if (!this.serverWorkReader?.sqlite.open || !serverWorkBindingAvailable(this.serverWork))
-      return undefined;
+    if (!this.serverWorkProducts || !serverWorkBindingAvailable(this.serverWork)) return undefined;
     return this.serverWork;
   }
 
@@ -3505,23 +3519,24 @@ export class FsStore {
   }
 
   /** Carries the original published scope for an admitted Server Turn mutation. */
-  public getServerTurnAdmission(turnId: string): ServerTurnAdmission {
-    const { sqlite } = this.getServerWorkReadScope();
-    const admission = readServerTurnAdmission(sqlite, turnId);
+  public async getServerTurnAdmission(turnId: string): Promise<ServerTurnAdmission> {
+    const admission = await this.getServerWorkProducts().read('server-work.turn-admission', [
+      turnId,
+    ]);
     if (!admission) throw serverWorkUnavailable();
     return admission;
   }
 
-  /** Borrows the existing acknowledged query-only Server work scope. */
-  public getServerWorkReadScope(): ReturnType<typeof serverWorkProductScope> {
-    if (!this.dataRoot) throw serverWorkUnavailable();
-    return serverWorkProductScope(this.dataRoot, this.serverWorkReader);
+  /** Named reads are bound to the generation that supplied the boot snapshot. */
+  public getServerWorkProducts(): ServerWorkProducts {
+    if (!this.serverWorkProducts) throw serverWorkUnavailable();
+    return this.serverWorkProducts;
   }
 
   /** Resolves the real admitted SQLite and private Storage owner, never an alias or synthetic Workspace. */
   private nativeScope(owner: ControlProductOwner): NativeProductScope {
     if (!this.dataRoot) throw new Error('Native product storage is not configured.');
-    if (owner.kind === 'server') return this.getServerWorkReadScope();
+    if (owner.kind === 'server') return serverWorkProductScope(this.dataRoot);
     this.assertWorkspacePublicationAcknowledged(owner.workspaceId);
     const borrowed = this.borrowedProductScope;
     if (borrowed && isDeepStrictEqual(borrowed.owner, owner)) return borrowed;
@@ -3550,7 +3565,9 @@ export class FsStore {
         throw serverWorkUnavailable();
       const turnId = entries[0]?.turnId ?? products.find(({ kind }) => kind === 'turn')?.record.id;
       if (typeof turnId !== 'string') throw serverWorkUnavailable();
-      const applied = await binding.owner.publishTurnProgress(this.getServerTurnAdmission(turnId), {
+      const turnAdmission = await this.getServerTurnAdmission(turnId);
+      if (binding !== this.getServerWorkBinding()) throw serverWorkUnavailable();
+      const applied = await binding.owner.publishTurnProgress(turnAdmission, {
         products,
         entries,
       });
@@ -3624,7 +3641,7 @@ export class FsStore {
 
   /** Synchronizes exact Item bytes for a complete native tuple, without admitting their entries. */
   private async prepareNativeItems(
-    scope: NativeProductScope,
+    scope: NativeProductScope & { serverHistory?: ReturnType<typeof readNativeTurnHistory> },
     items: readonly Item[],
     planned = false,
     ownBody?: (path: string) => void,
@@ -3637,10 +3654,15 @@ export class FsStore {
       const item = ItemSchema.parse(value);
       if (!isDeepStrictEqual(item.owner, scope.owner))
         throw new Error('Native Item owner conflicts.');
-      const existing = readNativeProductEntries(scope, item.turnId, 'item');
+      const server = scope.serverHistory;
+      if (scope.owner.kind === 'server' && server?.turn.id !== item.turnId)
+        throw serverWorkUnavailable();
+      const existing = server
+        ? server.itemRevisions
+        : readNativeProductEntries(scope, item.turnId, 'item');
       const previous = existing.filter((row) => row.id === item.id).at(-1);
       if (previous) {
-        const stored = readNativeTurnHistory(scope, item.turnId)?.turn.items.find(
+        const stored = (server ?? readNativeTurnHistory(scope, item.turnId))?.turn.items.find(
           (candidate) => candidate.id === item.id
         );
         if (!stored || !alreadyDecidedPublicationBytesEqual(stored, item))
@@ -3823,9 +3845,9 @@ export class FsStore {
     const artifactId = securityReportArtifactId(requestId);
     if (
       this.artifacts.has(artifactId) ||
-      this.findNativeOwner('turn', ids.raiseTurnId) ||
-      this.findNativeOwner('item', ids.reportItemId) ||
-      this.findNativeOwner('item', ids.requestItemId)
+      (await this.findNativeOwner('turn', ids.raiseTurnId)) ||
+      (await this.findNativeOwner('item', ids.reportItemId)) ||
+      (await this.findNativeOwner('item', ids.requestItemId))
     )
       throw new ArtifactAuthorityError(
         'recovery_required',
@@ -4515,7 +4537,7 @@ export class FsStore {
     const captureCoverage = this.getLiveCaptureCoverage(workspaceId, taskId);
     const timestamp = options.startedAt ?? now();
     // createTurn's creation-identity rule: the planned Turn's id names no retained Turn.
-    this.assertNewTurnIdentity(workspaceId, options.turnId);
+    await this.assertNewTurnIdentity(workspaceId, options.turnId);
     const turn = this.newWorkspaceTurn(
       workspaceId,
       threadId,
@@ -4581,7 +4603,7 @@ export class FsStore {
     ownBody?: (path: string) => void
   ): Promise<{ group: ControlPendingPlanGroup; acknowledge: () => void }> {
     const owner = { kind: 'workspace' as const, workspaceId };
-    const prepared = this.prepareTurnCompletion(
+    const prepared = await this.prepareTurnCompletion(
       history.turn.id,
       patch,
       publication,
@@ -4652,13 +4674,30 @@ export class FsStore {
   }
 
   /** Discovers opaque identities from native indexed selectors, not cached bodies or a new registry. */
-  private findNativeOwner(
+  private async findNativeOwner(
     kind: 'thread' | 'turn' | 'item',
     id: string,
     excludedWorkspaceId?: string,
     creatingWorkspaceId?: string
-  ): { owner: ControlProductOwner; threadId: string | null; turnId?: string } | undefined {
-    const steps = this.findNativeOwnerSteps(kind, id, excludedWorkspaceId, creatingWorkspaceId);
+  ) {
+    const server = await this.serverWorkProducts?.read('server-work.selector', [kind, id]);
+    return this.findWorkspaceOwner(kind, id, excludedWorkspaceId, creatingWorkspaceId, server);
+  }
+
+  private findWorkspaceOwner(
+    kind: 'thread' | 'turn' | 'item',
+    id: string,
+    excludedWorkspaceId?: string,
+    creatingWorkspaceId?: string,
+    server?: ReturnType<typeof readProductSelector>
+  ) {
+    const steps = this.findNativeOwnerSteps(
+      kind,
+      id,
+      excludedWorkspaceId,
+      creatingWorkspaceId,
+      server
+    );
     for (;;) {
       const step = steps.next();
       if (step.done) return step.value;
@@ -4670,64 +4709,47 @@ export class FsStore {
     kind: 'thread' | 'turn' | 'item',
     id: string,
     excludedWorkspaceId?: string,
-    creatingWorkspaceId?: string
+    creatingWorkspaceId?: string,
+    server?: ReturnType<typeof readProductSelector>
   ): Generator<
     void,
     { owner: ControlProductOwner; threadId: string | null; turnId?: string } | undefined,
     void
   > {
     if (!this.dataRoot) return undefined;
-    const owners: ControlProductOwner[] = [
-      ...(this.serverWorkReader?.sqlite.open ? [{ kind: 'server' as const }] : []),
-      ...listDirectoryNames(join(this.dataRoot, 'workspaces'))
-        // Match startup readers: refused scopes cannot participate in another owner's discovery.
-        .filter(
-          (id) =>
-            id !== '.staging' &&
-            id !== excludedWorkspaceId &&
-            // The creating Workspace answers for itself through its own scoped read.
-            id !== creatingWorkspaceId &&
-            isScopeAdmitted(this.dataRoot!, 'workspace', id, this.suppliedScopeRefusals)
-        )
-        .map((workspaceId) => ({ kind: 'workspace' as const, workspaceId })),
-    ];
+    const owners = listDirectoryNames(join(this.dataRoot, 'workspaces'))
+      // Match startup readers: refused scopes cannot participate in another owner's discovery.
+      .filter(
+        (id) =>
+          id !== '.staging' &&
+          id !== excludedWorkspaceId &&
+          // The creating Workspace answers for itself through its own scoped read.
+          id !== creatingWorkspaceId &&
+          isScopeAdmitted(this.dataRoot!, 'workspace', id, this.suppliedScopeRefusals)
+      )
+      .map((workspaceId) => ({ kind: 'workspace' as const, workspaceId }));
     let result:
       | { owner: ControlProductOwner; threadId: string | null; turnId?: string }
-      | undefined;
+      | undefined = server && { owner: { kind: 'server' }, ...server };
     for (const owner of owners) {
-      const serverScope = owner.kind === 'server' ? this.nativeScope(owner) : undefined;
-      const root =
-        owner.kind === 'workspace'
-          ? join(this.dataRoot, 'workspaces', owner.workspaceId)
-          : join(this.dataRoot, 'server');
-      const path =
-        owner.kind === 'workspace'
-          ? workspaceDbPath(this.dataRoot, owner.workspaceId)
-          : serverScope!.path;
-      let reader: ReturnType<typeof openControlStoreProductReadHandle> | undefined;
+      const root = join(this.dataRoot, 'workspaces', owner.workspaceId);
+      const path = workspaceDbPath(this.dataRoot, owner.workspaceId);
+      let reader: ReturnType<typeof getWorkspaceProductReadHandle>;
       try {
-        if (owner.kind === 'workspace') {
-          assertCanonicalDirectory(root);
-          assertCanonicalDirectory(dirname(path));
-          assertCanonicalRegularFile(path);
-        }
-        reader =
-          owner.kind === 'workspace'
-            ? getWorkspaceProductReadHandle(
-                path,
-                owner,
-                this.borrowedProductScope &&
-                  isDeepStrictEqual(owner, this.borrowedProductScope.owner)
-                  ? this.borrowedProductScope.sqlite
-                  : undefined
-              )
-            : openControlStoreProductReadHandle(path, owner, serverScope?.sqlite);
-        if (owner.kind === 'workspace' && !reader.get('workspace', owner.workspaceId))
+        assertCanonicalDirectory(root);
+        assertCanonicalDirectory(dirname(path));
+        assertCanonicalRegularFile(path);
+        reader = getWorkspaceProductReadHandle(
+          path,
+          owner,
+          this.borrowedProductScope && isDeepStrictEqual(owner, this.borrowedProductScope.owner)
+            ? this.borrowedProductScope.sqlite
+            : undefined
+        );
+        if (!reader.get('workspace', owner.workspaceId))
           throw new Error('The native Workspace identity is unavailable.');
-      } catch (error) {
-        if (owner.kind === 'workspace') closeWorkspaceProductReadHandles(path);
-        else reader?.close();
-        if (owner.kind === 'server') throw error;
+      } catch {
+        closeWorkspaceProductReadHandles(path);
         refuseScope(this.dataRoot, {
           scope: 'workspace',
           id: owner.workspaceId,
@@ -4737,56 +4759,19 @@ export class FsStore {
         continue;
       }
       try {
-        const table = {
-          thread: 'control_threads',
-          turn: 'control_turns',
-          item: 'control_product_entries',
-        }[kind];
-        let row:
-          | { schema_version: number; identity_json: string; turn_id: string }
-          | { schema_version: number; thread_id: string | null }
-          | undefined;
-        let selector: { threadId: string | null; turnId?: string } | undefined;
+        let selector: ReturnType<typeof readProductSelector>;
         try {
-          row =
-            kind === 'item'
-              ? (reader.sqlite
-                  .prepare(
-                    "SELECT schema_version,turn_id,identity_json FROM control_product_entries WHERE kind='item' AND id=? LIMIT 1"
-                  )
-                  .get(id) as
-                  | { schema_version: number; identity_json: string; turn_id: string }
-                  | undefined)
-              : (reader.sqlite
-                  .prepare(
-                    `SELECT schema_version,${kind === 'thread' ? 'id AS thread_id' : 'thread_id'} FROM ${table} WHERE id=?`
-                  )
-                  .get(id) as { schema_version: number; thread_id: string | null } | undefined);
-          if (row && row.schema_version !== 1)
-            throw new Error('Unsupported native product selector format.');
-          // The whole selector decode answers for this owner alone. A second readable owner is a
-          // conflict whatever its key, so only the first one is decoded.
-          if (row && !result) {
-            const threadId =
-              'identity_json' in row ? JSON.parse(row.identity_json).threadId : row.thread_id;
-            selector = {
-              threadId: threadId === null ? null : ThreadIdSchema.parse(threadId),
-              ...('turn_id' in row ? { turnId: row.turn_id as string } : {}),
-            };
-          }
+          selector = readProductSelector(reader.sqlite, kind, id);
         } catch (error) {
-          // A sibling that cannot answer a creation's uniqueness read is held like an unopenable
-          // one; its failure is never charged to the creating Workspace.
-          if (!creatingWorkspaceId || owner.kind !== 'workspace') throw error;
+          if (!creatingWorkspaceId) throw error;
           closeWorkspaceProductReadHandles(path);
           refuseScope(this.dataRoot, {
             scope: 'workspace',
             id: owner.workspaceId,
             check: 'database',
           });
-          row = undefined;
         }
-        if (row) {
+        if (selector) {
           if (result) {
             if (excludedWorkspaceId) {
               const identity = `${kind}:${id}`;
@@ -4799,14 +4784,13 @@ export class FsStore {
             }
             throw new Error('Conflicting native product owner; recovery_required.');
           }
-          if (selector) result = { owner, ...selector };
+          result = { owner, ...selector };
         }
       } catch (error) {
-        if (owner.kind === 'workspace') closeWorkspaceProductReadHandles(path);
+        closeWorkspaceProductReadHandles(path);
         throw error;
       } finally {
-        if (owner.kind === 'server' || reader.sqlite === this.borrowedProductScope?.sqlite)
-          reader.close();
+        if (reader.sqlite === this.borrowedProductScope?.sqlite) reader.close();
       }
       yield;
     }
@@ -4834,12 +4818,10 @@ export class FsStore {
   }
 
   /** Lists Server narratives for a caller already admitted by the Server authority owner. */
-  public listServerThreads(): Thread[] {
-    return this.dataRoot
-      ? listNativeProducts(this.nativeScope({ kind: 'server' }), 'thread').map((row) =>
-          ThreadSchema.parse(row.record)
-        )
-      : structuredClone([...this.serverThreads.values()]);
+  public async listServerThreads(): Promise<Thread[]> {
+    if (!this.dataRoot) return structuredClone([...this.serverThreads.values()]);
+    const rows = await this.getServerWorkProducts().read('server-work.threads', [this.dataRoot]);
+    return rows.map((row) => ThreadSchema.parse(row));
   }
 
   /** Creates a Server narrative with no Workspace anchor or private User audience. */
@@ -4864,7 +4846,7 @@ export class FsStore {
     });
     if (
       this.dataRoot
-        ? this.findNativeOwner('thread', thread.id)
+        ? await this.findNativeOwner('thread', thread.id)
         : this.serverThreads.has(thread.id) || this.threads.has(thread.id)
     )
       throw new Error(`Thread already exists: ${thread.id}`);
@@ -4896,11 +4878,10 @@ export class FsStore {
   }
 
   /** Reads one canonical Server narrative after current Server authority admission. */
-  public getServerThread(threadId: string): Thread {
+  public async getServerThread(threadId: string): Promise<Thread> {
     const thread = this.dataRoot
-      ? (readNativeProduct(this.nativeScope({ kind: 'server' }), 'thread', threadId)?.record as
-          | Thread
-          | undefined)
+      ? (await this.getServerWorkProducts().read('server-work.thread', [this.dataRoot, threadId]))
+          ?.record
       : this.serverThreads.get(threadId);
     if (!thread) throw new StoreRecordNotFoundError(`Server Thread not found: ${threadId}`);
     return ThreadSchema.parse(thread);
@@ -4912,7 +4893,7 @@ export class FsStore {
     input: Partial<Pick<Thread, 'name' | 'status'>>
   ): Promise<Thread> {
     if (this.dataRoot) throw serverWorkUnavailable();
-    const thread = this.getServerThread(threadId);
+    const thread = await this.getServerThread(threadId);
     for (const key of Object.keys(input))
       if (!['name', 'status'].includes(key))
         throw new Error(`Server Thread update cannot change field: ${key}`);
@@ -4955,16 +4936,7 @@ export class FsStore {
     options: CreateServerTurnOptions = {}
   ): Promise<Turn> {
     this.assertServerWorkMutationAvailable();
-    const thread = this.getServerThread(threadId);
-    if (thread.status === 'archived') throw new Error(`Server Thread is archived: ${threadId}`);
     const terminal = isSealedTurnTerminal(options.status ?? 'running');
-    if (
-      !terminal &&
-      this.listServerThreadTurns(threadId).some(
-        (turn) => turn.status === 'pending' || turn.status === 'running'
-      )
-    )
-      throw new Error(`Server Thread has a Turn in flight: ${threadId}`);
     const { serverWorkCredentialRef = null, ...turnOptions } = options;
     const timestamp = turnOptions.startedAt ?? now();
     const turn = TurnSchema.parse({
@@ -4988,14 +4960,29 @@ export class FsStore {
     });
     if (
       this.dataRoot
-        ? this.findNativeOwner('turn', turn.id)
+        ? await this.findNativeOwner('turn', turn.id)
         : this.serverTurns.has(turn.id) || this.turns.has(turn.id)
     )
       throw new Error(`Turn already exists: ${turn.id}`);
-    const updatedThread = { ...thread, preview: input, updatedAt: timestamp };
+    const admission = this.dataRoot
+      ? await this.getServerWorkProducts().read('server-work.thread-admission', [
+          this.dataRoot,
+          threadId,
+        ])
+      : undefined;
+    const thread = this.dataRoot ? admission?.thread.record : this.serverThreads.get(threadId);
+    if (!thread) throw new StoreRecordNotFoundError(`Server Thread not found: ${threadId}`);
+    if (thread.status === 'archived') throw new Error(`Server Thread is archived: ${threadId}`);
+    const inFlight = admission
+      ? admission.inFlight
+      : [...this.serverTurns.values()].some(
+          (turn) =>
+            turn.threadId === threadId && (turn.status === 'pending' || turn.status === 'running')
+        );
+    if (!terminal && inFlight) throw new Error(`Server Thread has a Turn in flight: ${threadId}`);
     if (this.dataRoot) {
-      const scope = this.nativeScope({ kind: 'server' });
-      const previousThread = readNativeProduct(scope, 'thread', threadId)!;
+      if (!admission) throw serverWorkUnavailable();
+      const previousThread = admission.thread;
       const binding = this.getServerWorkBinding();
       if (!binding || terminal) throw serverWorkUnavailable();
       const products = [
@@ -5044,35 +5031,42 @@ export class FsStore {
     this.serverTurns.set(turn.id, turn);
     this.serverStreams.set(turn.id, { sequence: 0, events: [], listeners: new Set() });
     this.turnCaptureCoverage.set(turn.id, options.captureCoverage ?? this.liveCaptureCoverage);
-    this.serverThreads.set(threadId, updatedThread);
+    this.serverThreads.set(
+      threadId,
+      ThreadSchema.parse({ ...thread, preview: input, updatedAt: timestamp })
+    );
     return turn;
   }
 
   /** Reads one Turn only within its exact Server Thread. */
-  public getServerTurn(threadId: string, turnId: string): Turn {
-    const turn = this.getServerTurnById(turnId);
+  public async getServerTurn(threadId: string, turnId: string): Promise<Turn> {
+    const turn = await this.getServerTurnById(turnId);
     if (turn.threadId !== threadId)
       throw new StoreRecordNotFoundError(`Server Turn not found: ${turnId}`);
     return turn;
   }
 
   /** Reads a Server Turn by its opaque identity after Server authority admission. */
-  public getServerTurnById(turnId: string): Turn {
+  public async getServerTurnById(turnId: string): Promise<Turn> {
     const turn = this.dataRoot
-      ? readNativeTurnHistory(this.nativeScope({ kind: 'server' }), turnId)?.turn
+      ? await this.getServerWorkProducts().read('server-work.turn', [this.dataRoot, turnId])
       : this.serverTurns.get(turnId);
     if (!turn) throw new StoreRecordNotFoundError(`Server Turn not found: ${turnId}`);
     return TurnSchema.parse(TurnReaderSchema.parse(turn));
   }
 
   /** Lists only this Server Thread's Turns in durable admission order. */
-  public listServerThreadTurns(threadId: string): Turn[] {
-    this.getServerThread(threadId);
-    return this.dataRoot
-      ? [...readNativeThreadTurnPages(this.nativeScope({ kind: 'server' }), threadId)].flatMap(
-          (page) => page.map((row) => this.getServerTurnById(row.record.id as string))
-        )
-      : [...this.serverTurns.values()].filter((turn) => turn.threadId === threadId);
+  public async listServerThreadTurns(threadId: string): Promise<Turn[]> {
+    if (!this.dataRoot) {
+      await this.getServerThread(threadId);
+      return [...this.serverTurns.values()].filter((turn) => turn.threadId === threadId);
+    }
+    const turns = await this.getServerWorkProducts().read('server-work.thread-turns', [
+      this.dataRoot,
+      threadId,
+    ]);
+    if (!turns) throw new StoreRecordNotFoundError(`Server Thread not found: ${threadId}`);
+    return turns.map((turn) => TurnSchema.parse(TurnReaderSchema.parse(turn)));
   }
 
   /** Updates the existing closed lifecycle without changing immutable Server owner or admission facts. */
@@ -5090,9 +5084,11 @@ export class FsStore {
     input: ServerTurnUpdate
   ): Promise<Turn | { turn: Turn; notify: boolean }> {
     const native = this.dataRoot
-      ? readNativeTurnHistory(this.nativeScope({ kind: 'server' }), turnId)
+      ? await this.getServerWorkProducts().read('server-work.turn-history', [this.dataRoot, turnId])
       : undefined;
-    const turn = native?.turn ?? this.getServerTurnById(turnId);
+    if (this.dataRoot && !native)
+      throw new StoreRecordNotFoundError(`Server Turn not found: ${turnId}`);
+    const turn = native?.turn ?? (await this.getServerTurnById(turnId));
     if (contextInfluenceWasCleared(turn, { ...turn, ...input }))
       throw new Error('Server Turn influence cannot be cleared.');
     for (const key of Object.keys(input))
@@ -5156,10 +5152,19 @@ export class FsStore {
     if (item.owner.kind !== 'server') throw new Error('Server Item requires Server ownership.');
     const native = this.dataRoot
       ? item.type === 'user-input-response'
-        ? readNativeTurnHistory(this.nativeScope(item.owner), item.turnId)
-        : readNativeTurnWriteHead(this.nativeScope(item.owner), item.turnId, item.id)
+        ? await this.getServerWorkProducts().read('server-work.turn-history', [
+            this.dataRoot,
+            item.turnId,
+          ])
+        : await this.getServerWorkProducts().read('server-work.write-head', [
+            this.dataRoot,
+            item.turnId,
+            item.id,
+          ])
       : undefined;
-    const turn = native?.turn ?? this.getServerTurn(item.threadId, item.turnId);
+    if (this.dataRoot && !native)
+      throw new StoreRecordNotFoundError(`Server Turn not found: ${item.turnId}`);
+    const turn = native?.turn ?? (await this.getServerTurn(item.threadId, item.turnId));
     if (turn.threadId !== item.threadId) throw new Error('Server Item Turn lineage mismatch.');
     const existing = turn.items.find((value) => value.id === item.id);
     if (this.items.has(item.id)) throw new Error(`Item already exists: ${item.id}`);
@@ -5185,11 +5190,11 @@ export class FsStore {
   }
 
   /** Reads an Item within Server history after Server authority admission. */
-  public getServerItemById(itemId: string): Item {
+  public async getServerItemById(itemId: string): Promise<Item> {
     if (this.dataRoot) {
-      const lineage = this.findNativeOwner('item', itemId);
+      const lineage = await this.findNativeOwner('item', itemId);
       if (lineage?.owner.kind === 'server' && lineage.turnId) {
-        const item = this.getServerTurnById(lineage.turnId).items.find(
+        const item = (await this.getServerTurnById(lineage.turnId)).items.find(
           (item) => item.id === itemId
         );
         if (item) return item;
@@ -5205,7 +5210,7 @@ export class FsStore {
   public async updateServerItem(
     ...args: Parameters<FsStore['updateServerItemPublication']>
   ): Promise<Item> {
-    const item = this.getServerItemById(args[0]);
+    const item = await this.getServerItemById(args[0]);
     return this.publishTurn({ kind: 'server' }, [item.turnId], args, (owned) =>
       this.updateServerItemPublication(...owned)
     );
@@ -5213,11 +5218,17 @@ export class FsStore {
 
   /** Applies the original checks inside the admitted same-Turn boundary. */
   private async updateServerItemPublication(itemId: string, input: Partial<Item>): Promise<Item> {
-    const item = this.getServerItemById(itemId);
+    const item = await this.getServerItemById(itemId);
     const native = this.dataRoot
-      ? readNativeTurnHistory(this.nativeScope({ kind: 'server' }), item.turnId)
+      ? await this.getServerWorkProducts().read('server-work.turn-history', [
+          this.dataRoot,
+          item.turnId,
+        ])
       : undefined;
-    const current = native?.turn.items.find((candidate) => candidate.id === itemId) ?? item;
+    const current = this.dataRoot
+      ? native?.turn.items.find((candidate) => candidate.id === itemId)
+      : item;
+    if (!current) throw new StoreRecordNotFoundError(`Server Item not found: ${itemId}`);
     const updated = ItemSchema.parse({ ...StoredItemPayloadV1Schema.parse(current), ...input });
     assertServerItemRevision(current, updated);
     return this.dataRoot
@@ -5250,11 +5261,19 @@ export class FsStore {
           ? event.data.itemId
           : undefined;
     const native = this.dataRoot
-      ? readNativeTurnWriteHead(this.nativeScope({ kind: 'server' }), turnId, itemId)
+      ? await this.getServerWorkProducts().read('server-work.write-head', [
+          this.dataRoot,
+          turnId,
+          itemId,
+        ])
       : undefined;
-    const turn = native?.turn ?? this.getServerTurnById(turnId);
+    if (this.dataRoot && !native)
+      throw new StoreRecordNotFoundError(`Server Turn not found: ${turnId}`);
+    const turn = native?.turn ?? (await this.getServerTurnById(turnId));
     const events =
-      native && !isSealedTurnTerminal(turn.status) ? [] : this.getServerTurnTranscript(turnId);
+      native && !isSealedTurnTerminal(turn.status)
+        ? []
+        : await this.getServerTurnTranscript(turnId);
     const stream = { sequence: native?.eventSequence ?? events.at(-1)?.sequence ?? 0, events };
     const envelope = ServerTurnEventEnvelopeSchema.parse({
       ...event,
@@ -5338,21 +5357,27 @@ export class FsStore {
   }
 
   /** Returns the complete canonical Server transcript after current Server authority admission. */
-  public getServerTurnTranscript(turnId: string): ServerTurnEventEnvelope[] {
-    const turn = this.getServerTurnById(turnId);
-    return this.dataRoot
-      ? readServerTurnEvents(this.dataRoot, turn, this.serverWorkReader).map((event) =>
-          ServerTurnEventEnvelopeSchema.parse(StoredServerEventPayloadV1Schema.parse(event))
-        )
-      : [...this.serverTurnStream(turnId).events];
+  public async getServerTurnTranscript(turnId: string): Promise<ServerTurnEventEnvelope[]> {
+    if (!this.dataRoot) {
+      await this.getServerTurnById(turnId);
+      return [...this.serverTurnStream(turnId).events];
+    }
+    const events = await this.getServerWorkProducts().read('server-work.transcript', [
+      this.dataRoot,
+      turnId,
+    ]);
+    if (!events) throw new StoreRecordNotFoundError(`Server Turn not found: ${turnId}`);
+    return events.map((event) =>
+      ServerTurnEventEnvelopeSchema.parse(StoredServerEventPayloadV1Schema.parse(event))
+    );
   }
 
   /** Subscribes to the existing in-process Server Turn stream after Server authority admission. */
-  public addServerTurnListener(
+  public async addServerTurnListener(
     turnId: string,
     listener: (event: ServerTurnEventEnvelope) => void
-  ): () => void {
-    this.getServerTurnById(turnId);
+  ): Promise<() => void> {
+    await this.getServerTurnById(turnId);
     const listeners = this.serverTurnStream(turnId).listeners;
     listeners.add(listener);
     return () => {
@@ -5411,7 +5436,7 @@ export class FsStore {
       const id = threadId ?? allocateEntityId('th');
       if (
         this.dataRoot
-          ? this.findNativeOwner('thread', id)
+          ? await this.findNativeOwner('thread', id)
           : this.threads.has(id) || this.serverThreads.has(id)
       ) {
         throw new Error(`Thread already exists: ${id}`);
@@ -5741,12 +5766,12 @@ export class FsStore {
   }
 
   /** A new Turn's creation identity: no Workspace, Server or sibling already holds it. */
-  private assertNewTurnIdentity(workspaceId: string, turnId: string): void {
+  private async assertNewTurnIdentity(workspaceId: string, turnId: string): Promise<void> {
     if (
       this.dataRoot
         ? // The creating Workspace answers in its own scope; a sibling that cannot answer is held.
           readNativeProduct(this.nativeScope({ kind: 'workspace', workspaceId }), 'turn', turnId) ||
-          this.findNativeOwner('turn', turnId, undefined, workspaceId)
+          (await this.findNativeOwner('turn', turnId, undefined, workspaceId))
         : this.turns.has(turnId) || this.serverTurns.has(turnId)
     ) {
       throw new Error(`Turn already exists: ${turnId}`);
@@ -5845,7 +5870,7 @@ export class FsStore {
       options.captureCoverage ?? this.getLiveCaptureCoverage(workspaceId, taskId);
     const timestamp = options.startedAt ?? now();
     const turnId = options.turnId ?? allocateEntityId('tu');
-    this.assertNewTurnIdentity(workspaceId, turnId);
+    await this.assertNewTurnIdentity(workspaceId, turnId);
 
     const turn = this.newWorkspaceTurn(
       workspaceId,
@@ -6083,11 +6108,17 @@ export class FsStore {
    * @param turnId Turn whose historical pair should be read.
    * @returns Recorded pair, or null when that Turn was never recorded.
    */
-  public getTurnCaptureCoverage(turnId: string): CaptureCoverageBinding | null {
+  public async getTurnCaptureCoverage(turnId: string): Promise<CaptureCoverageBinding | null> {
     if (this.dataRoot) {
-      const lineage = this.findNativeOwner('turn', turnId);
+      const lineage = await this.findNativeOwner('turn', turnId);
       if (!lineage) return null;
-      const record = readNativeProduct(this.nativeScope(lineage.owner), 'turn', turnId)?.record;
+      const record =
+        lineage.owner.kind === 'server'
+          ? await this.getServerWorkProducts().read('server-work.turn-metadata', [
+              this.dataRoot,
+              turnId,
+            ])
+          : readNativeProduct(this.nativeScope(lineage.owner), 'turn', turnId)?.record;
       return record?.captureCoverage
         ? CaptureCoverageBindingSchema.parse(record.captureCoverage)
         : null;
@@ -6178,7 +6209,7 @@ export class FsStore {
       };
     }
     if (this.dataRoot) {
-      const lineage = this.findNativeOwner('turn', turnId);
+      const lineage = this.findWorkspaceOwner('turn', turnId);
       return lineage?.owner.kind === 'workspace' && lineage.threadId
         ? { workspaceId: lineage.owner.workspaceId, threadId: lineage.threadId }
         : null;
@@ -6432,7 +6463,7 @@ export class FsStore {
     ...args: Parameters<FsStore['completeTurnPublication']>
   ): Promise<Turn> {
     const owner = this.dataRoot
-      ? this.findNativeOwner('turn', args[0])?.owner
+      ? (await this.findNativeOwner('turn', args[0]))?.owner
       : (this.serverTurns.get(args[0])?.owner ?? this.turns.get(args[0])?.owner);
     if (!owner) throw new StoreRecordNotFoundError(`Turn not found: ${args[0]}`);
     if (args[2] === undefined) args[2] = {};
@@ -6489,18 +6520,18 @@ export class FsStore {
   }
 
   /** Reuses the original staging frame only for the same Turn metadata and complete event bytes. */
-  private recoverServerTurnSettlement(
+  private async recoverServerTurnSettlement(
     deploymentId: string,
     turn: ControlProductMutation,
     event: { readonly turnId: string; readonly sequence: number; readonly retained: object }
-  ): string | undefined {
+  ): Promise<string | undefined> {
     const requestId = storageRequestId({
       deploymentId,
       sourceOwner: 'server-work',
       verb: 'settle-turn',
       occurrenceKey: event.turnId,
     });
-    const original = readStagedServerWork(this.getServerWorkReadScope().sqlite, requestId);
+    const original = await this.getServerWorkProducts().read('server-work.staged', [requestId]);
     if (!original) return undefined;
 
     const draft = JSON.parse(original.payload) as { turn: unknown; entries: unknown[] };
@@ -6540,7 +6571,7 @@ export class FsStore {
   ): Promise<Record<string, unknown> | undefined> {
     this.getTurn(workspaceId, threadId, turnId);
     const owner = { kind: 'workspace' as const, workspaceId };
-    const { history, turn } = this.prepareTurnCompletion(turnId, patch, {}, owner);
+    const { history, turn } = await this.prepareTurnCompletion(turnId, patch, {}, owner);
     if (!this.dataRoot || !history) return undefined;
     const terminal = decodeControlProduct(
       'turn',
@@ -6565,7 +6596,7 @@ export class FsStore {
   }
 
   /** The original terminal preparation: owner, history, transcript, terminal event and replay check. */
-  private prepareTurnCompletion(
+  private async prepareTurnCompletion(
     turnId: string,
     patch: Parameters<FsStore['updateTurn']>[1],
     publication: TerminalTurnPublication,
@@ -6576,22 +6607,32 @@ export class FsStore {
     const owner =
       knownOwner ??
       (this.dataRoot
-        ? this.findNativeOwner('turn', turnId)?.owner
+        ? (await this.findNativeOwner('turn', turnId))?.owner
         : this.serverTurns.has(turnId)
           ? { kind: 'server' as const }
           : this.turns.get(turnId)?.owner);
     if (!owner) throw new StoreRecordNotFoundError(`Turn not found: ${turnId}`);
     if (owner.kind === 'server') this.assertServerWorkMutationAvailable();
     const scope = this.dataRoot ? this.nativeScope(owner) : undefined;
-    // A grouped decision closes a Turn its earlier group admits: that admission's exact history.
+    const server =
+      scope && owner.kind === 'server'
+        ? await this.getServerWorkProducts().read('server-work.completion', [
+            this.dataRoot!,
+            turnId,
+          ])
+        : undefined;
+    // The Turn and its terminal event must come from one snapshot.
     const history: PlannedTurnHistory | undefined =
-      planned ?? (scope ? readNativeTurnHistory(scope, turnId) : undefined);
-    // A selected Workspace owner answers for its Turn; a miss there is never a sibling's record.
-    if (scope && owner.kind === 'workspace' && !history)
-      throw new StoreRecordNotFoundError(`Turn not found: ${turnId}`);
+      planned ??
+      (scope
+        ? owner.kind === 'server'
+          ? server?.history
+          : readNativeTurnHistory(scope, turnId)
+        : undefined);
+    if (scope && !history) throw new StoreRecordNotFoundError(`Turn not found: ${turnId}`);
     const before =
       history?.turn ??
-      (owner.kind === 'server' ? this.getServerTurnById(turnId) : this.getTurnById(turnId));
+      (owner.kind === 'server' ? await this.getServerTurnById(turnId) : this.getTurnById(turnId));
     if (
       publication.requireUnboundPending &&
       (before.status !== 'pending' || this.getTurnLineage(before)?.launchId)
@@ -6632,7 +6673,11 @@ export class FsStore {
     const events = planned
       ? []
       : owner.kind === 'server'
-        ? this.getServerTurnTranscript(turnId)
+        ? server
+          ? server.events.map((event) =>
+              ServerTurnEventEnvelopeSchema.parse(StoredServerEventPayloadV1Schema.parse(event))
+            )
+          : await this.getServerTurnTranscript(turnId)
         : scope
           ? readWorkspaceTurnEvents(scope, before)
           : this.getTurnEventsForExport(turnId);
@@ -6712,7 +6757,17 @@ export class FsStore {
         !alreadyDecidedPublicationBytesEqual(prior.data.turn, turn))
     )
       throw terminalTurnPublicationConflict(turnId);
-    return { owner, scope, history, before, turn, prior, precedingEvents, event };
+    return {
+      owner,
+      scope,
+      history,
+      before,
+      turn,
+      prior,
+      precedingEvents,
+      event,
+      serverHistory: server?.history,
+    };
   }
 
   /**
@@ -6721,7 +6776,7 @@ export class FsStore {
    */
   private async workspaceCompletionTerminal(
     scope: NativeProductScope,
-    prepared: ReturnType<FsStore['prepareTurnCompletion']>,
+    prepared: Awaited<ReturnType<FsStore['prepareTurnCompletion']>>,
     patch: Parameters<FsStore['updateTurn']>[1],
     publication: TerminalTurnPublication,
     ownBody?: (path: string) => void
@@ -6867,8 +6922,8 @@ export class FsStore {
     publication: TerminalTurnPublication = {},
     knownOwner?: Extract<ControlProductOwner, { kind: 'workspace' }>
   ): Promise<{ turn: Turn; notify: boolean }> {
-    const { owner, scope, history, before, turn, prior, precedingEvents, event } =
-      this.prepareTurnCompletion(turnId, patch, publication, knownOwner);
+    const { owner, scope, history, before, turn, prior, precedingEvents, event, serverHistory } =
+      await this.prepareTurnCompletion(turnId, patch, publication, knownOwner);
     if (scope && owner.kind === 'server') {
       if (
         publication.command ||
@@ -6880,10 +6935,11 @@ export class FsStore {
         publication.precedingEvents?.length
       )
         throw serverWorkUnavailable();
-      if (prior) return { turn: this.getServerTurnById(turnId), notify: false };
+      if (prior) return { turn: await this.getServerTurnById(turnId), notify: false };
       const binding = this.getServerWorkBinding();
       if (!binding || !history) throw serverWorkUnavailable();
-      const admission = this.getServerTurnAdmission(turnId);
+      const admission = await this.getServerTurnAdmission(turnId);
+      if (admission.target.threadId !== turn.threadId) throw serverWorkUnavailable();
       const mutation = {
         kind: 'turn' as const,
         expectedRevision: history.revision,
@@ -6896,13 +6952,16 @@ export class FsStore {
         }),
       };
       const retainedEvent = writeRetainedV1(event);
-      let payload = this.recoverServerTurnSettlement(binding.deploymentId, mutation, {
+      let payload = await this.recoverServerTurnSettlement(binding.deploymentId, mutation, {
         turnId,
         sequence: event.sequence,
         retained: retainedEvent,
       });
       if (payload === undefined) {
-        const entries = await this.prepareNativeItems(scope, publication.items ?? []);
+        const entries = await this.prepareNativeItems(
+          { ...scope, serverHistory },
+          publication.items ?? []
+        );
         entries.push({
           kind: 'event',
           turnId,
@@ -6917,6 +6976,7 @@ export class FsStore {
         });
         payload = JSON.stringify({ turn: mutation, entries });
       }
+      if (this.getServerWorkBinding() !== binding) throw serverWorkUnavailable();
       const { actor, credentialRef } = admission.target;
       await publishServerWorkDraft(
         binding,
@@ -6931,12 +6991,12 @@ export class FsStore {
         payload
       );
       this.acknowledgedTurnEvents.set(event, structuredClone(event));
-      return { turn: this.getServerTurnById(turnId), notify: false };
+      return { turn: await this.getServerTurnById(turnId), notify: false };
     }
     if (scope) {
       const terminal = await this.workspaceCompletionTerminal(
         scope,
-        { owner, scope, history, before, turn, prior, precedingEvents, event },
+        { owner, scope, history, before, turn, prior, precedingEvents, event, serverHistory },
         patch,
         publication
       );
@@ -6974,7 +7034,7 @@ export class FsStore {
     return {
       turn:
         owner.kind === 'server'
-          ? this.getServerTurnById(turnId)
+          ? await this.getServerTurnById(turnId)
           : scope
             ? this.getTurn(owner.workspaceId, turn.threadId, turnId)
             : this.getTurnById(turnId),
@@ -8344,8 +8404,10 @@ export class FsStore {
         (item.turnId === input.turnId || item.lastMutationRequestId === input.requestId)
     );
     if (
-      (this.dataRoot ? this.findNativeOwner('turn', input.turnId) : this.turns.has(input.turnId)) ||
-      (this.dataRoot ? this.findNativeOwner('item', itemId) : this.items.has(itemId)) ||
+      (this.dataRoot
+        ? await this.findNativeOwner('turn', input.turnId)
+        : this.turns.has(input.turnId)) ||
+      (this.dataRoot ? await this.findNativeOwner('item', itemId) : this.items.has(itemId)) ||
       this.streams.has(input.turnId) ||
       matchingReference
     ) {
@@ -9305,7 +9367,7 @@ export class FsStore {
         producer: input.producer,
         authority: { kind: 'proposal', proposalId: id },
         sourceReferences: request.sourceReferences,
-        externallyInfluenced: notebookWriteInfluence({
+        externallyInfluenced: await notebookWriteInfluence({
           notebook,
           store: this,
           producer: input.producer,
@@ -9319,16 +9381,16 @@ export class FsStore {
     await notebook.retainCandidateAsync({
       proposalId: id,
       candidateRevision,
-      beforeRetain: () => {
+      revalidateInfluence: async () => {
         if (
           !notebook.inspectRevision(candidateRevision).metadata.externallyInfluenced &&
-          notebookWriteInfluence({
+          (await notebookWriteInfluence({
             notebook,
             store: this,
             producer: input.producer,
             baseRevision: request.baseRevision,
             ...(input.sourceTurnId !== undefined ? { sourceTurnId: input.sourceTurnId } : {}),
-          })
+          }))
         )
           throw knowledgeProposalAuthorityError('conflict');
       },
@@ -9843,11 +9905,11 @@ export class FsStore {
       if (!ItemDeltaEventSchema.safeParse(data).success) throw new ItemDeltaProtocolError();
       return;
     }
-    const turn =
-      owner.kind === 'server' ? this.getServerTurnById(turnId) : this.getTurnById(turnId);
+    const turn = owner.kind === 'server' ? this.serverTurns.get(turnId) : this.getTurnById(turnId);
+    if (!turn) throw new StoreRecordNotFoundError(`Turn not found: ${turnId}`);
     const events =
       owner.kind === 'server'
-        ? this.getServerTurnTranscript(turnId)
+        ? this.serverTurnStream(turnId).events
         : this.getTurnEventsForExport(turnId);
     // Exact sealed publication replay does not resolve a request a second time.
     if (
@@ -9881,9 +9943,15 @@ export class FsStore {
   private async recordItemDeltaViolation(owner: Turn['owner'], turnId: string): Promise<void> {
     if (!this.dataRoot) return;
     const scope = this.nativeScope(owner);
-    const head = readNativeProduct(scope, 'turn', turnId);
+    const head =
+      owner.kind === 'server'
+        ? await this.getServerWorkProducts().read('server-work.turn-metadata', [
+            this.dataRoot,
+            turnId,
+          ])
+        : readNativeProduct(scope, 'turn', turnId)?.record;
     if (!head) throw new StoreRecordNotFoundError(`Turn not found: ${turnId}`);
-    const turn = TurnReaderSchema.parse({ ...head.record, items: [] });
+    const turn = TurnReaderSchema.parse({ ...head, items: [] });
     const client = getControlStoreWorkerClient();
     const event = prepareAuditEvent({
       workspaceId: owner.kind === 'workspace' ? owner.workspaceId : null,

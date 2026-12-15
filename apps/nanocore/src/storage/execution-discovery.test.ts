@@ -53,12 +53,11 @@ import {
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import type { NanoHostCoreReads } from './control-kernel-port.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
+import type { NanoHostSnapshotRead } from './core-write-reads.js';
 import { openCoreDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
-import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import { prepareNanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-native.js';
 import type { AdmittedNanoHostTransportStorage } from './nanohost-transport-owner.js';
 
@@ -134,12 +133,11 @@ function discoveryIntent(index: number): ExecutionJournalIntent {
   };
 }
 
-const emptyDrainingOwner: NanoHostCoreReads = {
-  readTarget: () => ({ state: 'ready', value: null }),
-  readBackendSession: () => ({ state: 'ready', value: null }),
-  readResident: () => ({ state: 'ready', value: null }),
-  listDrainingResidents: () => ({ state: 'ready', value: { bindings: [], next: null } }),
-  readOriginalStop: () => ({ state: 'ready', value: null }),
+const emptyDrainingOwner: NanoHostSnapshotRead = async (queryName) => {
+  if (queryName === 'nanohost.draining-residents') {
+    return { state: 'ready', value: { bindings: [], next: null } };
+  }
+  return { state: 'ready', value: null };
 };
 
 describe('Core execution candidate discovery', () => {
@@ -272,18 +270,21 @@ describe('Core execution candidate discovery', () => {
     ensureLayout(dataRoot);
     const db = openCoreDb(dataRoot);
     applyMigrations(db);
-    await openAdmittedTestNanoHost(db);
+    const admitted = await openAdmittedTestNanoHost(db);
     const nanoHostPath = join(dataRoot, 'server/extensions/nanohost/state.sqlite');
     mkdirSync(dirname(nanoHostPath), { recursive: true });
     const writer = new Database(nanoHostPath);
-    const readerDb = new Database(nanoHostPath, { readonly: true, fileMustExist: true });
     const owner = { sqlite: writer };
+    const snapshot = admitted.value.owner.readSnapshot;
     function read<Value>(query: (sqlite: Database.Database) => Value) {
-      return { state: 'ready', value: query(readerDb) } as const;
+      return { state: 'ready' as const, value: query(writer) };
     }
-    const nanoHost = createNanoHostCoreReads({ read });
     const advanceIdleCleanup = vi.fn(async () => {});
-    const reconciler = new ExecutionReconciler({ coreDb: db, nanoHost, advanceIdleCleanup });
+    const reconciler = new ExecutionReconciler({
+      coreDb: db,
+      nanoHost: snapshot,
+      advanceIdleCleanup,
+    });
     const sessionAuthority = createNanoHostTransportSessionAuthority();
     const dispatch = createNanoHostSessionDispatch({ coreDb: db, sessionAuthority });
     const connected = Promise.withResolvers<object>();
@@ -408,9 +409,9 @@ describe('Core execution candidate discovery', () => {
       };
       const nativeStorage: AdmittedNanoHostTransportStorage = {
         owner: {
-          read,
+          readSnapshot: snapshot,
           // S5-INGRESS-SEAL: use the admission owner's real decision in the transport double.
-          readIngressSealed: (incarnationId) =>
+          readIngressSealed: async (incarnationId) =>
             read((sqlite) => isRc2SandboxIngressSealed({ sqlite }, incarnationId)),
           transport: unused,
           harnessLifecycle: unused,
@@ -617,11 +618,11 @@ describe('Core execution candidate discovery', () => {
       };
       const bridge = buildIntent('bridge.close', 1000);
       expect(requireSchedulerExecutionAttempt(db, attemptId)).toEqual(attempt);
-      expect(nanoHost.readBackendSession({ attemptId })).toMatchObject({
+      expect(await snapshot('nanohost.backend-session', { attemptId })).toMatchObject({
         state: 'ready',
         value: { ...identity, attemptId, originPhysicalEpoch },
       });
-      expect(nanoHost.readResident(sandboxBindingRef)).toEqual({
+      expect(await snapshot('nanohost.idle-resident', [sandboxBindingRef])).toEqual({
         state: 'ready',
         value: {
           binding: sandboxBindingRef,
@@ -652,10 +653,10 @@ describe('Core execution candidate discovery', () => {
             inspection.state === 'completed' && inspection.control.kind === 'consume-receipt'
         )
       ).toBe(true);
-      const anchor = nanoHost.readBackendSession({ attemptId });
+      const anchor = await snapshot('nanohost.backend-session', { attemptId });
       if (anchor.state !== 'ready' || !anchor.value)
         throw new Error('Missing admitted backend session.');
-      expect(hasIdleCleanupExecution(db, anchor.value)).toBe(true);
+      expect(hasIdleCleanupExecution(db, anchor.value, null)).toBe(true);
 
       // Disallow only the original delete intent before any delete execution can be journaled.
       db.sqlite.exec(`CREATE TRIGGER reject_discovery_delete_intent
@@ -719,7 +720,7 @@ describe('Core execution candidate discovery', () => {
         sandboxBindingRef,
       });
       expect(await reader.readInvocation(bridge.ref)).toEqual(completed);
-      expect(hasIdleCleanupExecution(db, anchor.value)).toBe(true);
+      expect(hasIdleCleanupExecution(db, anchor.value, null)).toBe(true);
       expect(store.getTurnById(entry.turnId)).toEqual(originalTurn);
       expect(requireSchedulerExecutionAttempt(db, attemptId)).toEqual(attempt);
     } finally {
@@ -732,7 +733,6 @@ describe('Core execution candidate discovery', () => {
         await closed;
       }
       await shutdownControlStoreWorkerClient();
-      readerDb.close();
       writer.close();
       db.sqlite.close();
       rmSync(dataRoot, { recursive: true, force: true });

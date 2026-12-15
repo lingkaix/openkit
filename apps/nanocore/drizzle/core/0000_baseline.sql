@@ -82,6 +82,7 @@ CREATE TABLE `host_desired_revisions` (
 	`last_sync_generation` integer,
 	`last_sync_seq` integer,
 	`last_sync_digest` text,
+	`last_sent_revision` integer CHECK (`last_sent_revision` IS NULL OR (`last_sent_revision` BETWEEN 0 AND 9007199254740991)),
 	`updated_at` text NOT NULL,
 	`schema_version` integer DEFAULT 1 NOT NULL CHECK (`schema_version` = 1)
 );

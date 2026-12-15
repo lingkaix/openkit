@@ -197,7 +197,7 @@ const receiptFaults = [
 it.each(receiptFaults)('[B-5] Native fact %s cannot authorize completion', async (_name, sql) => {
   const { f } = await interrupt(true);
   const prior = outbox(f);
-  mutateAdmittedTestNanoHost(f.core, (db) => expect(db.prepare(sql).run().changes).toBe(1));
+  await mutateAdmittedTestNanoHost(f.core, (db) => expect(db.prepare(sql).run().changes).toBe(1));
   await observe(pump(f));
   pending(f);
   expect(outbox(f)).toStrictEqual(prior);

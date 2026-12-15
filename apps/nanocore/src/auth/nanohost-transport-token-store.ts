@@ -19,13 +19,11 @@ import {
 } from './nanohost-transport-codecs.js';
 import {
   createOpenKitAccessTokenSecret,
-  evaluateNanoHostTransportTokenUsability,
   hashOpenKitAccessTokenSecret,
   isOpenKitAccessTokenSecret,
-  NANOHOST_TRANSPORT_TOKEN_SCOPE,
-  NANOHOST_TRANSPORT_TOKEN_TYPE,
+  type NANOHOST_TRANSPORT_TOKEN_SCOPE,
+  type NANOHOST_TRANSPORT_TOKEN_TYPE,
   type NanoHostTransportTokenStatus,
-  verifyOpenKitAccessTokenSecret,
 } from './nanohost-transport-token.js';
 
 /** Input for creating one durable NanoHost transport Token record. */
@@ -137,7 +135,7 @@ export async function prepareNanoHostTransportWriter(
 ): Promise<PreparedNanoHostTransportWriter> {
   if ('submit' in storage) return storage;
   if ('owner' in storage) {
-    if (storage.owner.read(() => undefined).state !== 'ready')
+    if ((await storage.owner.readSnapshot('nanohost.available', [])).state !== 'ready')
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     return {
       async submit(input) {
@@ -285,56 +283,30 @@ export async function enrollNanoHostTransportIdentity(
   );
 }
 
-/** Proves the presented secret on Main, then repeats its exact current hash/owner/usability inside native last-use SQL. */
+/** Hash the presented secret before the Native transaction validates and records its use. */
 export async function verifyNanoHostTransportTokenRecord(
   storage: NanoHostTransportMutationStorage,
   secret: string,
   options: TransportVerificationOptions = {}
 ): Promise<VerifiedNanoHostTransportTokenRecord | null> {
-  const admitted =
-    'owner' in storage
-      ? storage.owner.read((sqlite) =>
-          prepareNanoHostTransportVerification({ sqlite }, secret, options)
-        )
-      : {
-          state: 'ready' as const,
-          value: prepareNanoHostTransportVerification(storage, secret, options),
-        };
-  if (admitted.state !== 'ready')
-    throw new ControlStoreWorkerError('precondition', 'not-committed');
-  const input = admitted.value;
+  const input = prepareNanoHostTransportVerification(secret, options);
   if (!input) return null;
   return nativeResult(await commitNanoHostTransportStage(storage, input), 'record').record;
 }
 
-/** Prepares the hash-only writer tuple from the exact admitted token and active identity. */
+/** Only the hash crosses the worker boundary. The deciding transaction validates the token, identity and clock. */
 export function prepareNanoHostTransportVerification(
-  owner: NanoHostTransportReadDb,
   secret: string,
   options: TransportVerificationOptions = {}
 ): Extract<ControlNanoHostTransportInput, { kind: 'verify' }> | null {
   if (!isOpenKitAccessTokenSecret(secret)) return null;
-  const tokenHash = hashOpenKitAccessTokenSecret(secret);
-  const row = owner.sqlite
-    .prepare('SELECT * FROM nanohost_transport_tokens WHERE token_hash = ?')
-    .get(tokenHash) as NanoHostTransportTokenRow | undefined;
-  if (
-    !row ||
-    !verifyOpenKitAccessTokenSecret(secret, row.token_hash) ||
-    row.token_type !== NANOHOST_TRANSPORT_TOKEN_TYPE ||
-    row.scope !== NANOHOST_TRANSPORT_TOKEN_SCOPE ||
-    !isNanoHostTransportIdentityActive(owner, row.owner_nanohost_identity_id, row.deployment_id) ||
-    !evaluateNanoHostTransportTokenUsability(
-      {
-        expiresAt: row.expires_at,
-        rotationOverlapExpiresAt: row.rotation_overlap_expires_at,
-        status: row.status,
-      },
-      options.now
-    ).usable
-  )
-    return null;
-  return { kind: 'verify', tokenHash, ...options, ...explicitClock(options.now) };
+  return {
+    kind: 'verify',
+    tokenHash: hashOpenKitAccessTokenSecret(secret),
+    ...(options.channel === undefined ? {} : { channel: options.channel }),
+    ...(options.source === undefined ? {} : { source: options.source }),
+    ...explicitClock(options.now),
+  };
 }
 
 /** Revokes one Token in native SQL; repeated/missing results retain their original full-row semantics. */

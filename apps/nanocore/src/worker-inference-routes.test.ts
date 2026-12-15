@@ -2471,7 +2471,7 @@ describe('worker inference routes', () => {
     const heartbeatAt = new Date(Date.parse(deadline) - 1_000).toISOString();
     // Model an acknowledged late heartbeat whose independent 30s liveness window straddles
     // the original absolute grant. Changing the Core deadline would break that grant's lineage.
-    mutateAdmittedTestNanoHost(db, (sqlite) =>
+    await mutateAdmittedTestNanoHost(db, (sqlite) =>
       sqlite
         .prepare(`UPDATE worker_backend_sessions SET worker_recovery_json = json_set(
           worker_recovery_json, '$.heartbeatDeadline', ?, '$.lastAcceptedHeartbeatAt', ?, '$.lastWorkerSequence', 0

@@ -124,7 +124,6 @@ import { drainSecurityNotices } from './security/publication.js';
 import { SecurityTriggerStore } from './security/trigger.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { communicationOwner } from './storage/communication-owner.js';
-import type { ControlStoreProductReadHandle } from './storage/control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -149,7 +148,7 @@ import { rebuildInvalidExistingWorkspaceDerivedIndexes } from './storage/index-r
 import { applyMigrations, listAppliedMigrationIds } from './storage/migrate.js';
 import { nanoHostStoreDescriptor } from './storage/nanohost-store-descriptor.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
-import { openServerWorkProductReadHandle } from './storage/server-work-product-reads.js';
+import { readServerWorkProducts } from './storage/server-work-product-reads.js';
 import { serverWorkStorageDescriptor } from './storage/server-work-schema.js';
 import { prepareVaultHomes } from './storage/vault-homes.js';
 import { appendRecoveredTurnObservation } from './storage/work-observation-recovery.js';
@@ -217,7 +216,6 @@ let bootWorkerControlGateway: ReturnType<typeof createDefaultWorkerControlGatewa
 let workerLifecycleRuntime: ConfiguredWorkerLifecycleRuntime | undefined;
 let runRecoveryMaintenance: SchedulerAttemptMaintenanceInput['runRecoveryMaintenance'] | undefined;
 let sharedStore: FsStore | undefined;
-let serverWorkReader: ControlStoreProductReadHandle | undefined;
 // Attempts unfinished at boot stay held for the life of the process.
 const restartHeld: RestartHeldAttempts = new Map();
 const isRestartHeld = (attemptId: string) => restartHeld.has(attemptId);
@@ -406,12 +404,13 @@ const bootResult = await runBootPhases({
           : await writer.openServerOwner(dataRoot, serverWorkStorageDescriptor);
         const serverWorkRead =
           serverWorkOpen.state === 'ready'
-            ? await openServerWorkProductReadHandle(dataRoot, writer)
+            ? await readServerWorkProducts(dataRoot, writer)
             : serverWorkOpen;
-        if (serverWorkRead.state === 'ready') serverWorkReader = serverWorkRead.value;
+        const serverWorkProducts =
+          serverWorkRead.state === 'ready' ? serverWorkRead.value : undefined;
         await verifyAndMigrateExistingScopedDatabases(dataRoot, () => {
           // File validation cannot query projections that still need their scoped migrations.
-          FsStore.validateFileAuthority(dataRoot, serverWorkReader);
+          FsStore.validateFileAuthority(dataRoot, serverWorkProducts);
         });
         const excludedWorkspaceIds = scopeAdmissionFailures(dataRoot)
           .filter((failure) => failure.scope === 'workspace')
@@ -442,7 +441,7 @@ const bootResult = await runBootPhases({
             : serverWorkRead;
         sharedStore ??= new FsStore({
           dataRoot,
-          ...(serverWorkReader && { serverWorkReader }),
+          ...(serverWorkProducts && { serverWorkProducts }),
           ...(serverWorkBinding.state === 'ready' && { serverWork: serverWorkBinding.value }),
         });
 
@@ -663,11 +662,9 @@ const bootResult = await runBootPhases({
               })) === 'settled'
             );
           },
-          readNanoHostPreEffectEvidence: (read) => {
-            if (nanoHostStorage.state !== 'ready') return false;
-            const proof = nanoHostStorage.value.owner.read(read);
-            return proof.state === 'ready' && proof.value;
-          },
+          ...(nanoHostStorage.state === 'ready'
+            ? { readNanoHostSnapshot: nanoHostStorage.value.owner.readSnapshot }
+            : {}),
           executionBackend: requireBootValue(
             recoveryRuntime.turnExecutor.executionBackend,
             'Execution backend was not initialized.'
@@ -771,7 +768,7 @@ const bootResult = await runBootPhases({
               const targetId = runtimeConfigSnapshot?.openKitConfig.nanohost?.identityId;
               if (targetId && nanoHostStorage.state === 'ready') {
                 const { owner } = nanoHostStorage.value;
-                const target = owner.readRuntimeTarget(targetId);
+                const target = await owner.readRuntimeTarget(targetId);
                 if (target.state === 'ready' && target.value?.ready) {
                   await owner.harnessLifecycle({
                     kind: 'sandbox.expire-allocating',
@@ -1348,12 +1345,8 @@ function releaseProcessResources(): void {
 
 /** Closes the process-owned readers before the corresponding native writers drain. */
 function closeProcessCoreDatabase(): boolean {
-  const readers = [
-    ['Server work', serverWorkReader?.sqlite],
-    ['Core', coreDb?.sqlite],
-  ] as const;
+  const readers = [['Core', coreDb?.sqlite]] as const;
   // Detach ownership before close so the exit handler cannot repeat a failed close.
-  serverWorkReader = undefined;
   coreDb = undefined;
   let closed = true;
   try {

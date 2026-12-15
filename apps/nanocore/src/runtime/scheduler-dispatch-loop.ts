@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { ActivateWorkerEnvironmentResponseSchema } from '@openkit/app-api-schemas';
 import type {
   GatewayConfig,
@@ -50,6 +51,7 @@ import {
   openAdmittedWorkspaceReadDb,
   openWorkspaceReadDb,
 } from '../storage/db.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import { acceptedOccurrence } from '../storage/recurring-records.js';
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import { withTurnDispatchTelemetry } from '../telemetry.js';
@@ -66,7 +68,6 @@ import {
 } from './execution-attempts.js';
 import type { ExecutionBackend } from './execution-backend.js';
 import { applyPreparedHarnessLoginSelection } from './harness-login-selection.js';
-import { hasNoWorkerPlacement } from './nanohost-attempt-records.js';
 import {
   type StartTurnDependencies,
   startTurn,
@@ -808,8 +809,19 @@ async function dispatchSchedulerAdmission(
       current.disposition === 'not_accepted' &&
       current.deadline === null &&
       (!input.turnExecutor.usesSandboxTurnAdmission ||
-        hasNoWorkerPlacement(input.coreDb, current.attemptId))
+        (await requireNanoHostSnapshot(input.coreDb, 'nanohost.core-no-placement', [current])))
     ) {
+      if (
+        !isDeepStrictEqual(
+          requireSchedulerExecutionAttempt(input.coreDb, current.attemptId),
+          current
+        ) ||
+        input.store.getTurnById(entry.turnId).status !== 'pending'
+      )
+        return {
+          startedTurns: [],
+          terminalResult: { status: 'queued', reason: 'recovery-required' },
+        };
       await closeSchedulerExecutionAttemptWithoutEffects(input.coreDb, {
         attemptId: attempt.attemptId,
         noOutstandingEffects: true,

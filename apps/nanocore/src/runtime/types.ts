@@ -285,7 +285,7 @@ export interface PrepareLaunchForTurnInput {
 
 /** Exact released participant and immutable package compared again after dispatch. */
 export type ReleasedResident = NonNullable<
-  ReturnType<typeof import('./nanohost-attempt-records.js').readReleasedResident>
+  Awaited<ReturnType<typeof import('./nanohost-attempt-records.js').readReleasedResidentAsync>>
 >;
 
 /** Runtime-owned launch ID and exact key accepted before lease acquisition. */

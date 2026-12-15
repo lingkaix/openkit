@@ -521,7 +521,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
     expect(removed.deletedCount).toBe(1);
   }
   if (options.mismatchedTargetProof) {
-    storage.mismatchCleanupGeneration(attempt.attemptId);
+    await storage.mismatchCleanupGeneration(attempt.attemptId);
   }
   const root = readExecutionJournalRoot(coreDb, grant.execution);
   const workspaceExecutionId = release.execution.ref.executionId;
@@ -1359,7 +1359,7 @@ describe('administration.attempt-abandon public route', () => {
     const f = await attemptAbandonmentFixture({ acceptedFinal: 'matching' });
     expect((await f.ownerDecision()).state).toBe('settled');
     const before = f.attemptRecord();
-    expect(f.removeNativeTerminalEvent()).toBe(1);
+    expect(await f.removeNativeTerminalEvent()).toBe(1);
     const posts = vi.spyOn(Worker.prototype, 'postMessage');
     const replies = vi.spyOn(Worker.prototype, 'emit');
     try {

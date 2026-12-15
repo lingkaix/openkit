@@ -1,7 +1,7 @@
 import { lstat } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { allocateEntityId } from '@openkit/protocol';
-import type Database from 'better-sqlite3';
+import { OperationError } from '../operation-error.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
 import {
@@ -10,20 +10,15 @@ import {
   LifecycleCommitUnknownError,
   serverStoragePath,
 } from '../storage/lifecycle-commit-p03.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
 import type {
   OriginalAllocationReadbackKey,
   readCommittedAllocationByCreateKey,
 } from '../storage/sandbox-allocation-read.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
-import {
-  getNanoHostRuntimeTarget,
-  type NanoHostRuntimeTargetRecord,
-} from './nanohost-runtime-target-records.js';
+import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-records.js';
 import {
   type AuthorizeWorkerStorageContributor,
-  getWorkerStorageBinding,
   prepareWorkerStorageContributor,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
@@ -108,7 +103,7 @@ export interface AdmittedWorkerStorageAttachment {
   /** Required by the Create path; a binding reserved without this cannot authorize Create. */
   readonly reservation?: { readonly incarnationId: string; readonly sandboxId: string };
   readonly target: NanoHostRuntimeTargetRecord;
-  readonly read: AdmittedNanoHostTransportStorage['owner']['read'];
+  readonly readSnapshot: AdmittedNanoHostTransportStorage['owner']['readSnapshot'];
   readonly write: WriteNanoHostStorageAttachment;
   readonly authorizeContributor: AuthorizeWorkerStorageContributor;
   /** Durable Core attempt lineage checked inside the worker deciding transaction (class a). */
@@ -247,31 +242,31 @@ async function prepareAttachmentPublisher(
 }
 
 /** Captures the current selected revision on the same reader as the attachment writer. */
-function readAttachmentBinding(
+async function readAttachmentBinding(
   coreDb: CoreDb,
   storageRef: string,
   admitted?: AdmittedWorkerStorageAttachment
-): WorkerStorageBinding {
-  const binding = requireNanoHostObservation(
-    coreDb,
-    (sqlite) => {
-      try {
-        return getWorkerStorageBinding({ sqlite }, { storageRef });
-      } catch (error) {
-        if (
-          error instanceof WorkerStorageBindingError ||
-          (error instanceof TypeError && error.message === 'Unsupported retained record format.')
-        )
-          return error;
-        throw error;
-      }
-    },
-    admitted?.read
-  );
-  if (binding instanceof Error) throw binding;
-  if (!binding)
+): Promise<WorkerStorageBinding> {
+  const result = admitted
+    ? await admitted.readSnapshot('nanohost.attachment-evidence', [storageRef])
+    : await getControlStoreWorkerClient().readNanoHostSnapshot(
+        coreDb.dataRoot,
+        'nanohost.attachment-evidence',
+        [storageRef]
+      );
+  if (result.state !== 'ready')
+    throw new OperationError(
+      'operation_storage_unavailable',
+      'NanoHost runtime storage is unavailable.',
+      503
+    );
+  const evidence = result.value;
+  if (evidence.kind === 'unsupported') throw new TypeError('Unsupported retained record format.');
+  if (evidence.kind === 'refused')
+    throw new WorkerStorageBindingError(evidence.code, evidence.message);
+  if (!evidence.binding)
     throw new WorkerStorageBindingError('not_found', 'Worker storage association was not found.');
-  return binding;
+  return evidence.binding;
 }
 
 export interface SandboxVolumeAllocationInput {
@@ -408,7 +403,7 @@ export async function reserveWorkerStorageAttachment(
     coreDb,
     async () => {
       const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
-      const binding = readAttachmentBinding(coreDb, snapshot.storageRef, owner);
+      const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
       const now = snapshot.now ?? new Date().toISOString();
       const admitted = admittedSelection(binding, snapshot, now, binding.attachmentGeneration + 1);
       return publish(
@@ -434,7 +429,7 @@ export async function admitWorkerStorageContributor(
   const { authorizeContributor, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributor };
   const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
-  const binding = readAttachmentBinding(coreDb, snapshot.storageRef, owner);
+  const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
   const now = new Date().toISOString();
   const admitted = admittedSelection(binding, snapshot, now, binding.attachmentGeneration);
   return publish({ ...admitted.input, kind: 'admit-contributor' }, binding, admitted.contributors);
@@ -459,7 +454,7 @@ export async function activateWorkerStorageAttachment(
 ): Promise<WorkerStorageBinding> {
   const snapshot = structuredClone(input);
   const publish = await prepareAttachmentPublisher(coreDb, owner, undefined);
-  const prior = owner ? readAttachmentBinding(coreDb, snapshot.storageRef, owner) : undefined;
+  const prior = owner ? await readAttachmentBinding(coreDb, snapshot.storageRef, owner) : undefined;
   return publish(
     {
       ...snapshot,
@@ -562,7 +557,7 @@ export async function markWorkerStorageAttachmentUnknown(
 export async function markWorkerStoragePurgePending(
   coreDb: CoreDb,
   input: {
-    readonly authorizePurge: () => boolean;
+    readonly authorizePurge: () => boolean | Promise<boolean>;
     readonly purgeAuthority?: Pick<WorkerStoragePurgeAuthority, 'actor' | 'workspaceId'>;
     readonly deleteDeadlineAt?: string;
     readonly deleteRequestId?: string;
@@ -576,18 +571,14 @@ export async function markWorkerStoragePurgePending(
   const { authorizePurge, hasSurvivingReferences, purgeAuthority, ...retained } = input;
   const snapshot = { ...structuredClone(retained), authorizePurge, hasSurvivingReferences };
   const writer = admitted ?? (await bindingWriter(coreDb));
-  if (!snapshot.authorizePurge())
+  if (!(await snapshot.authorizePurge()))
     throw new WorkerStorageBindingError(
       'authorization_denied',
       'Worker storage purge is not authorized.'
     );
   // Bind the native comparison to the state observed before the caller's absence check.
   // A Scheduler admission committed during that check must invalidate purge.
-  const binding = requireNanoHostObservation(coreDb, (sqlite) =>
-    getWorkerStorageBinding({ sqlite }, { storageRef: snapshot.storageRef })
-  );
-  if (!binding)
-    throw new WorkerStorageBindingError('not_found', 'Worker storage association was not found.');
+  const binding = await readAttachmentBinding(coreDb, snapshot.storageRef);
   const schedulerRows = workerStorageSchedulerRows(
     coreDb,
     snapshot.storageRef,

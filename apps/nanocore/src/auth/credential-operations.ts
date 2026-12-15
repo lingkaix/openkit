@@ -166,9 +166,8 @@ function publicOwnedAdminTokens(coreDb: CoreDb, userId: string) {
 export interface CommunicationCredentials {
   readBinding(
     userId: string
-  ): StorageResult<
-    'communication',
-    { readonly revision: string; readonly pairedAt: number } | null
+  ): Promise<
+    StorageResult<'communication', { readonly revision: string; readonly pairedAt: number } | null>
   >;
   unbind(input: {
     readonly actor: Actor;
@@ -280,7 +279,7 @@ export function createCommunicationCredentialOperationImplementations(
           status: session.expiresAt > Date.now() ? 'active' : 'expired',
           current: actor.kind === 'session' && actor.sessionId === session.id,
         });
-      const binding = readBinding(actor.userId);
+      const binding = await readBinding(actor.userId);
       if (binding.state === 'ready' && binding.value)
         items.push({
           kind: 'discord-pairing',
@@ -344,7 +343,7 @@ export function createCommunicationCredentialOperationImplementations(
           return { status: 'revoked' as const };
         }
         case 'discord-pairing': {
-          const binding = readBinding(actor.userId);
+          const binding = await readBinding(actor.userId);
           if (binding.state !== 'ready') throw communicationUnavailable();
           if (binding.value?.revision !== input.id) throw missing();
           const result = await owners.communicationCredentials?.unbind({

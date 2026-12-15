@@ -2220,7 +2220,7 @@ describe('mode command failure diagnostics', () => {
             )
           : await store.createThread('ws_00000000-0000-7000-8000-000000000001', 'Task admission');
       // The generic App fixture admits synthetic defaults; retain acquisition but remove admission.
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
         sqlite.prepare('UPDATE worker_image_settlements SET native_environment_json = NULL').run()
       );
       // Bypass this module's automatic admission wrapper at the actual scheduler preview seam.
@@ -2228,12 +2228,12 @@ describe('mode command failure diagnostics', () => {
         './runtime/agent-environment.js'
       );
       vi.spyOn(executor, 'prepareLaunchForTurn').mockImplementation(async (_store, input) => {
-        actual.resolveSessionCompatibilityKey({
+        await actual.resolveSessionCompatibilityKey({
           ...input,
           launchId: input.freshLaunchId,
           triggerActor: input.turn.triggerActor,
           coreDb,
-          readNanoHostEnvironment: nanoHostStorage.value.owner.read,
+          readNanoHostEnvironment: nanoHostStorage.value.owner.readSnapshot,
           backend: { kind: 'openshell' },
         });
         throw new Error('Missing image admission unexpectedly succeeded.');

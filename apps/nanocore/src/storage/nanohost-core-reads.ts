@@ -1,9 +1,11 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
+import { isMainThread } from 'node:worker_threads';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { z } from 'zod';
 import type { NanoHostTransportTokenRow } from '../auth/nanohost-transport-codecs.js';
 import { readNanoHostTransportTokenRecord } from '../auth/nanohost-transport-codecs.js';
 import {
@@ -23,7 +25,10 @@ import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-r
 import { readExecutionJournalRoot } from '../runtime/execution-journal.js';
 import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import { isRc2SandboxIngressSealed } from '../runtime/nanohost-harness-records.js';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  getNanoHostRuntimeTarget,
+  requireStoredNanoHostPhysicalEpoch,
+} from '../runtime/nanohost-runtime-target-records.js';
 import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
@@ -51,8 +56,10 @@ import {
 import type {
   CurrentHostReadyFacts,
   NanoHostCaptureGateInput,
+  NanoHostCoreReads,
   OpeningGeneration,
   ReaderGeneration,
+  StorageResult,
 } from './core-write-ports.js';
 import { clampRemainingMs, hasRemainingTime } from './core-write-ports.js';
 import type {
@@ -65,7 +72,10 @@ import type {
 } from './core-write-reads.js';
 import { bindCoreSqlite, bindWorkspaceSqlite, readWorkspaceLifecycle } from './db.js';
 import { workspaceDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { readDurableOriginalCommitByRequestId } from './lifecycle-commit-p03.js';
+import {
+  readDurableOriginalCommitByKey,
+  readDurableOriginalCommitByRequestId,
+} from './lifecycle-commit-p03.js';
 import {
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
@@ -139,7 +149,8 @@ function verifyPhysicalFileIdentity(path: string, expectedIdentity: string): boo
   }
 }
 
-function runInVerifiedShortSnapshot<Value>(
+/** Runs a read callback inside a physically verified short read-only WAL snapshot (W6 / D4). */
+export function runInVerifiedShortSnapshot<Value>(
   opening: VerifiedReadOpening,
   expectedOpeningGeneration: OpeningGeneration,
   deadline: BoundedSnapshotReadRequest['deadline'],
@@ -1316,6 +1327,12 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
             readContainmentEvidenceHandoff(core, params.evidenceId)
           ) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
         }
+        default:
+          return {
+            state: 'unavailable',
+            kind: 'recovery-required',
+            reason: 'Unknown bounded snapshot query.',
+          };
       }
     }
   );
@@ -1421,4 +1438,79 @@ export function isAdmittedWorkerStorageContributorAuthorized(
   }
 }
 
-export { createNanoHostCoreReads } from './nanohost-core-reads-factory.js';
+const bindingRef = z.string().min(1);
+const pageLimit = z.number().int().min(1).max(128);
+const resident = z.object({
+  binding: bindingRef,
+  origin: z.string().transform(requireStoredNanoHostPhysicalEpoch),
+  target: z.string().min(1),
+  drain: z.enum(['accepting', 'draining']),
+  refusalDrained: z.union([z.literal(0), z.literal(1)]).transform((value) => value === 1),
+});
+
+/** Worker-local projection over the current verified Native transaction. */
+export function createNanoHostCoreReads(sqlite: Database.Database): NanoHostCoreReads {
+  if (isMainThread) throw new Error('Native journal reads require a storage worker.');
+  function read<Value>(select: () => Value): StorageResult<'nanohost', Value> {
+    try {
+      return { state: 'ready', value: select() };
+    } catch {
+      return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+    }
+  }
+  return {
+    readTarget: (targetId) => read(() => getNanoHostRuntimeTarget({ sqlite }, targetId)),
+    readBackendSession: (key) =>
+      read(() =>
+        'attemptId' in key
+          ? getWorkerBackendSession({ sqlite }, key.attemptId)
+          : getWorkerBackendSessionByPackage({ sqlite }, key.packageSnapshotId)
+      ),
+    readCreator: (session) => read(() => readNanoHostCreatorForSession({ sqlite }, session)),
+    readOriginalStop: (requestId) =>
+      read(() => readDurableOriginalCommitByKey(sqlite, `stop-complete:${requestId}`)),
+    readResident: (binding) =>
+      read(() => {
+        const parsedBinding = bindingRef.parse(binding);
+        const row = drizzle(sqlite).get(sql`
+          SELECT sandbox_binding_ref AS binding, origin_physical_epoch AS origin,
+             runtime_target_id AS target, drain_state AS drain,
+             lifecycle_state='open' AND health_state='ready' AND cleanup_state='clean'
+             AND drain_state='draining' AND NOT EXISTS (
+               SELECT 1 FROM harness_instance_records h
+               WHERE h.sandbox_runtime_id=s.sandbox_runtime_id AND
+                 (h.drain_state <> 'draining' OR h.lifecycle_state <> 'failed')
+             ) AS refusalDrained
+           FROM sandbox_runtime_records s WHERE sandbox_binding_ref = ${parsedBinding}
+        `);
+        return row === undefined ? null : resident.parse(row);
+      }),
+    listDrainingResidents: (after, limit) =>
+      read(() => {
+        const size = pageLimit.parse(limit);
+        const rows =
+          after === null
+            ? drizzle(sqlite).all<{ readonly sandbox_binding_ref: string }>(sql`
+                SELECT sandbox_binding_ref
+                FROM sandbox_runtime_records
+                WHERE drain_state = 'draining' AND lifecycle_state <> 'stopped'
+                ORDER BY sandbox_binding_ref
+                LIMIT ${size + 1}
+              `)
+            : drizzle(sqlite).all<{ readonly sandbox_binding_ref: string }>(sql`
+                SELECT sandbox_binding_ref
+                FROM sandbox_runtime_records
+                WHERE drain_state = 'draining'
+                  AND lifecycle_state <> 'stopped'
+                  AND sandbox_binding_ref > ${bindingRef.parse(after)}
+                ORDER BY sandbox_binding_ref
+                LIMIT ${size + 1}
+              `);
+        const bindings = rows.map((row) => bindingRef.parse(row.sandbox_binding_ref));
+        return {
+          bindings: bindings.slice(0, size),
+          next: bindings.length > size ? bindings[size - 1]! : null,
+        };
+      }),
+  };
+}

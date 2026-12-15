@@ -120,7 +120,7 @@ export interface CreateWorkerEnvironmentPreparationInput {
       input: ImageBinding & {
         actor: { kind: 'user'; id: string };
         workId: string;
-        authorize: () => boolean;
+        authorize: () => boolean | Promise<boolean>;
       }
     ): Promise<void>;
     result(input: DesiredImage): Promise<unknown>;
@@ -151,7 +151,7 @@ export interface CreateWorkerEnvironmentPreparationInput {
   /** Derives the exact current resident association group selected by replaceNow. */
   readonly deriveAffectedStorage: (
     input: DeriveWorkerEnvironmentAffectedStorageInput
-  ) => readonly { readonly expectedRevision: number; readonly storageRef: string }[];
+  ) => Promise<readonly { readonly expectedRevision: number; readonly storageRef: string }[]>;
   /** Supplies the existing current-user configuration service. */
   readonly configFilesForActor: (actor: Actor) => ConfigFiles;
   /** Actual loaded Policy collection; saved candidate bytes alone supply no agent authority. */
@@ -805,9 +805,10 @@ export function createWorkerEnvironmentPreparation(
     try {
       dependencies.shutdown?.throwIfAborted();
       dependencies.requireCurrentAdministrator(actor);
+      await requireCurrentBaseline(actor, body);
+      dependencies.shutdown?.throwIfAborted();
       requirePrivateHome(actor, workspaceId, artifact);
       requireRunningAdministrationTurn(store, workspaceId, turn.threadId, turn.id);
-      requireCurrentBaseline(actor, body);
 
       return await prepareAndPublish(
         { actor },
@@ -969,11 +970,12 @@ export function createWorkerEnvironmentPreparation(
 
     // An unchanged selection may still need exact non-secret default admission. Validate its
     // current revision and target, then retain the ordinary candidate/confirmation lifecycle.
+    const affectedStorage = await currentAffectedStorage(context.actor, request);
+    dependencies.requireCurrentAdministrator(context.actor);
     readWorkerEnvironmentTargetManifest(dependencies.configFilesForActor(context.actor), {
       configuration: request.configuration,
       target: request.target,
     });
-    const affectedStorage = currentAffectedStorage(context.actor, request);
     const authored = WorkerEnvironmentAuthoredCandidateArtifactSchema.parse({
       affectedStorage,
       configuration: request.configuration,
@@ -1048,7 +1050,8 @@ export function createWorkerEnvironmentPreparation(
       );
     }
 
-    requireCurrentBaseline(context.actor, authored);
+    await requireCurrentBaseline(context.actor, authored);
+    requirePrivateHome(context.actor, workspaceId, authoredArtifact);
     const turn = await resolvePublicationTurn(context, {
       causationId: authoredArtifact.origin.requestId,
       requestId: request.requestId,
@@ -1104,7 +1107,7 @@ export function createWorkerEnvironmentPreparation(
     let admitted = await readBoundImage(binding);
     if (!admitted) {
       if (!allowAdmission) throw recoveryRequired('The original image object is missing.');
-      if (input.actor.kind !== 'user' || !input.authorize())
+      if (input.actor.kind !== 'user' || !(await input.authorize()))
         throw recoveryRequired('Preparation authority unavailable.');
       let cause: unknown;
       try {
@@ -1185,17 +1188,20 @@ export function createWorkerEnvironmentPreparation(
       const effect: Parameters<WorkerEnvironmentRuntimeEffects['prepareImage']>[0] = {
         actor: { kind: 'user', id: context.actor.userId },
         workId: publicationTurn.id,
-        authorize: () => {
+        authorize: async () => {
           try {
             dependencies.shutdown?.throwIfAborted();
+
+            dependencies.requireCurrentAdministrator(context.actor);
+            await requireCurrentBaseline(context.actor, authored);
+            dependencies.shutdown?.throwIfAborted();
+            dependencies.requireCurrentAdministrator(context.actor);
             requireRunningAdministrationTurn(
               store,
               workspaceId,
               publicationTurn.threadId,
               publicationTurn.id
             );
-            dependencies.requireCurrentAdministrator(context.actor);
-            requireCurrentBaseline(context.actor, authored);
             const policy = readInvestigationPolicy(
               context,
               publicationTurn.threadId,
@@ -1250,6 +1256,7 @@ export function createWorkerEnvironmentPreparation(
     }
 
     dependencies.requireCurrentAdministrator(context.actor);
+    await requireCurrentBaseline(context.actor, authored);
     requirePrivateHome(context.actor, workspaceId, authoredArtifact);
     requirePrivateTurn(
       context.actor,
@@ -1258,7 +1265,6 @@ export function createWorkerEnvironmentPreparation(
       publicationTurn.id,
       true
     );
-    requireCurrentBaseline(context.actor, authored);
     dependencies.shutdown?.throwIfAborted();
     requireRunningAdministrationTurn(
       store,
@@ -1399,15 +1405,16 @@ export function createWorkerEnvironmentPreparation(
     }
   }
 
-  function requireCurrentBaseline(
+  async function requireCurrentBaseline(
     actor: Actor,
     authored: WorkerEnvironmentAuthoredCandidateArtifact
-  ): void {
+  ): Promise<void> {
+    const current = await currentAffectedStorage(actor, authored);
+    dependencies.requireCurrentAdministrator(actor);
     readWorkerEnvironmentTargetManifest(dependencies.configFilesForActor(actor), {
       configuration: authored.configuration,
       target: authored.target,
     });
-    const current = currentAffectedStorage(actor, authored);
     if (JSON.stringify(current) !== JSON.stringify(authored.affectedStorage)) {
       throw new WorkerEnvironmentOperationError(
         'revision_conflict',
@@ -1416,7 +1423,7 @@ export function createWorkerEnvironmentPreparation(
     }
   }
 
-  function currentAffectedStorage(
+  async function currentAffectedStorage(
     actor: Actor,
     input: Pick<
       WorkerEnvironmentAuthoredCandidateArtifact,
@@ -1424,7 +1431,7 @@ export function createWorkerEnvironmentPreparation(
     >
   ) {
     return canonicalAffectedStorage(
-      dependencies.deriveAffectedStorage({
+      await dependencies.deriveAffectedStorage({
         actor,
         configuration: input.configuration,
         replaceNow: input.replaceNow,

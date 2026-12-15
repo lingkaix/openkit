@@ -110,7 +110,9 @@ export function createServerThreadOperations(
             503
           );
         requireCurrentDeploymentAdmin(coreDb, publicOperationActor(context));
-        return { items: store.listServerThreads() };
+        const items = await store.listServerThreads();
+        requireCurrentDeploymentAdmin(coreDb, publicOperationActor(context));
+        return { items };
       }),
     'thread.server.read': (input, context) =>
       serverOperation(async () => {
@@ -122,10 +124,10 @@ export function createServerThreadOperations(
             503
           );
         requireCurrentDeploymentAdmin(coreDb, publicOperationActor(context));
-        return {
-          thread: store.getServerThread(input.threadId),
-          turns: store.listServerThreadTurns(input.threadId),
-        };
+        const thread = await store.getServerThread(input.threadId);
+        const turns = await store.listServerThreadTurns(input.threadId);
+        requireCurrentDeploymentAdmin(coreDb, publicOperationActor(context));
+        return { thread, turns };
       }),
     'turn.server.interrupt': (input, context) =>
       serverOperation(async () => {
@@ -138,7 +140,9 @@ export function createServerThreadOperations(
           );
         requireCurrentDeploymentAdmin(coreDb, publicOperationActor(context));
         store.assertServerWorkMutationAvailable();
-        store.getServerTurnById(input.turnId);
+        await store.getServerTurnById(input.turnId);
+        requireCurrentDeploymentAdmin(coreDb, publicOperationActor(context));
+        store.assertServerWorkMutationAvailable();
         return {
           turnId: input.turnId,
           interrupted: await interruptKnowledgeManagerTurn(store, input.turnId),

@@ -131,6 +131,8 @@ import {
 } from '../runtime/goal-owner.js';
 import { StoredGoalCompletionCandidateV1Schema } from '../runtime/goal-retained-v1.js';
 import { IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
+import { hasNoWorkerPlacement } from '../runtime/nanohost-attempt-records.js';
+import { hasNanoHostAttemptPreEffectProof } from '../runtime/nanohost-attempt-recovery.js';
 import {
   acknowledgeNanoHostHarnessResult,
   drainNanoHostSandboxAdmission,
@@ -360,6 +362,7 @@ import {
   ControlCoreIdleHarnessConsumptionInputSchema,
   type ControlCoreJournalInput,
   ControlCoreNanoHostFinalInputSchema,
+  ControlNanoHostFirstSubmissionInputSchema,
   CoreJournalRefusal,
   type CoreJournalWorkerHooks,
   isNanoHostResultInput,
@@ -374,6 +377,7 @@ import {
   applyCoreNanoHostRecoveryReleaseInDb,
   applyOriginalNanoHostRetirement,
   applyUndeliveredRefusalSuccessorInDb,
+  captureSecurityCanaryAuditObservation,
   decideUndeliveredRefusalSuccessorInDb,
   detachSandboxReleaseRefusalInDb,
   handoffSandboxReleaseRefusalInDb,
@@ -407,7 +411,13 @@ import type {
   WorkerBarrierEntry,
   WorkerBarrierReply,
 } from './core-write-lifecycle.js';
+import {
+  deriveTableOriginalKey,
+  formatAllocationOccurrenceKey,
+  parseCloseOccurrenceKey,
+} from './core-write-operation-table.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
+import { sameCoreWriteOriginalKey } from './core-write-original-key.js';
 import {
   type CoreWriteClassifiedOutcome,
   classifyOutcomeFromAckEvidence,
@@ -430,6 +440,7 @@ import {
   extractReplayReplyFromReceipt,
   lookupDecidingReceiptInTx,
   pruneSettledDecidingReceiptsInTx,
+  readDecidingReceiptRow,
   readReceiptPruneHorizon,
   recordDecidingReceiptInTx,
 } from './core-write-receipts.js';
@@ -531,7 +542,11 @@ import {
   NanoHostDesiredObjectsRefusal,
   type StoredHostDesiredSyncCoordinates,
 } from './nanohost-desired-objects-codecs.js';
-import { readNanoHostDesiredObject } from './nanohost-desired-objects-native.js';
+import {
+  readNanoHostDesiredObject,
+  readNanoHostLastSync,
+} from './nanohost-desired-objects-native.js';
+import { readNanoHostPhysicalEpochHistory } from './nanohost-epoch-invalidation.js';
 import {
   applyNanoHostRuntimeTargetMutation,
   beginNanoHostEpochRetirement,
@@ -596,7 +611,11 @@ import {
   ControlStandaloneAuditInputSchema,
 } from './standalone-audit-codecs.js';
 import { applyStandaloneAuditInDb } from './standalone-audit-native.js';
-import { readSandboxTurnAdmission, readSandboxTurnSession } from './task-execution-census.js';
+import {
+  readSandboxTurnAdmission,
+  readSandboxTurnSession,
+  readTaskIngressProof,
+} from './task-execution-census.js';
 import {
   THREAD_READ_RECEIPT_INVALID,
   ThreadReadItemIdsSchema,
@@ -906,19 +925,12 @@ interface OwnedDatabase {
       readonly untrackedObjects: readonly HostObjectStatus[];
     }
   >;
-  /** Authoritative per-target Host Sync cursor in Core write worker memory (K6 / A10+A11). */
-  readonly hostSyncCursorByTarget: Map<
+
+  readonly activeConnectionByTarget: Map<string, string>;
+  readonly connectionSlots: Map<
     string,
-    {
-      readonly epoch: string;
-      readonly generation: number;
-      readonly seq: number;
-      readonly digest: string;
-      readonly replyJson: string;
-    }
+    { state: 'active' | 'closed'; readonly issuedBinding: HostTenureBinding }
   >;
-  /** Root-scoped active Ready connection per target, synchronized from this root's publication barrier (K5b). */
-  readonly activeConnectionByTarget: Map<string, HostTenureBinding>;
   closing: boolean;
   immediate: ReturnType<typeof setImmediate> | null;
   poisoned: boolean;
@@ -1268,20 +1280,7 @@ function domainRefusal(
       status: error.status,
       reasonCode: error.code,
     };
-  if (
-    operation === 'core-journal' &&
-    error instanceof CoreWriteReceiptConflictError &&
-    request?.operation === 'core-journal' &&
-    request.input.kind === 'host-desired-objects' &&
-    request.input.mutation.kind === 'apply-sync'
-  )
-    return {
-      operation: 'core-journal',
-      code: 'core_journal_refused',
-      message: error.message,
-      status: 409,
-      reasonCode: 'nanohost_object_sync_rejected',
-    };
+
   if (
     operation === 'worker-image' &&
     error instanceof TypeError &&
@@ -2569,6 +2568,7 @@ function applyNanoHostOwnerMutation(
             input.dbGeneration
           )
             throw new ControlProductPreconditionError();
+          if (readTaskIngressProof(sqlite, input)) return { kind: mutation.kind, value: null };
           // This explicit close command, not the poll/result path, rechecks the original Workspace stop.
           return withCurrentPeerRead(
             workspaceDbPath(coreDb.dataRoot, input.workspaceId),
@@ -2760,7 +2760,7 @@ function applyNanoHostOwnerMutation(
         value: applyControlWorkerImage({ sqlite }, mutation.input),
       };
     case 'prepared-image-result': {
-      const { settlement, target, acquisitionDecisionDigest, originalExecution } = mutation.input;
+      const { settlement, target, acquisitionDecisionDigest } = mutation.input;
       // WB3 / DB14 / UB8: Native prepared-image receipt requires a matching committed Core handoff
       // (including original execution identity when present) for `(target.targetId, settlement.requestId)`.
       if (
@@ -2769,8 +2769,7 @@ function applyNanoHostOwnerMutation(
           openCurrentPeerRead,
           owner.serverOwnerDataRoot,
           target.targetId,
-          settlement,
-          originalExecution
+          settlement
         )
       ) {
         throw new ControlProductPreconditionError();
@@ -4762,7 +4761,7 @@ const transactionHandlers: {
         return sqlite
           .transaction(() => {
             const original = inspectNanoHostIdleCloseConsumption(core, input, { sqlite });
-            if (!original) throw new ServerOwnerAdmissionError('recovery-required');
+            if (!original) return undefined;
             const evidence = ControlCoreIdleHarnessConsumptionInputSchema.parse({
               key: original.key,
               consumer: JSON.parse(original.consumer),
@@ -4881,6 +4880,78 @@ const transactionHandlers: {
   'runtime-target': refuseSplitMutation,
   'worker-storage-binding': refuseSplitMutation,
   'core-journal'(owner, _sqlite, request) {
+    if (!request.v101) throw new ControlProductPreconditionError();
+    const desiredBridge = createCoreJournalDesiredBridge(request.v101.expectedTenure);
+    // Native owns the durable Ready tuple. Only the worker's live slot can add the physical ID.
+    const journalPeers = (native?: Database.Database) => ({
+      verifyNativeHandoffReceipt: createCoreJournalHandoffHooks(openCurrentPeerRead, native)
+        .verifyNativeHandoffReceipt,
+      verifyPhysicalEpochReplacementFence(
+        dataRoot: string,
+        input: Parameters<
+          import('./core-journal-codecs.js').CoreJournalWorkerHooks['verifyPhysicalEpochReplacementFence']
+        >[1]
+      ) {
+        const verify = (sqlite: Database.Database) => {
+          const history = readNanoHostPhysicalEpochHistory(sqlite, {
+            deploymentId: input.deploymentId,
+            runtimeTargetId: input.targetId,
+            physicalEpoch: input.originPhysicalEpoch,
+          });
+          return (
+            history?.fencedByEpoch === input.observingPhysicalEpoch &&
+            history.fenceProofRef === input.fenceRef
+          );
+        };
+        if (native) return verify(native);
+        const path = serverStoragePath(dataRoot, 'nanohost');
+        const peer = databases.get('server-owner:' + path);
+        return (
+          !!peer?.identity &&
+          peer.serverOwner === 'nanohost' &&
+          !peer.closing &&
+          !peer.poisoned &&
+          withCurrentPeerRead(path, peer.identity, verify)
+        );
+      },
+      readAuthoritativeReadyFacts(dataRoot: string, targetId: string): HostTenureBinding | null {
+        const connectionId = owner.activeConnectionByTarget.get(targetId);
+        const slot = connectionId ? owner.connectionSlots.get(connectionId) : undefined;
+        if (!slot || slot.state !== 'active') return null;
+        const issued = slot.issuedBinding;
+        const read = (sqlite: Database.Database) =>
+          readCurrentHostReadyFactsFromNative(sqlite, targetId);
+        const path = serverStoragePath(dataRoot, 'nanohost');
+        const peer = databases.get(`server-owner:${path}`);
+        const facts = native
+          ? read(native)
+          : peer?.identity && peer.serverOwner === 'nanohost' && !peer.closing && !peer.poisoned
+            ? withCurrentPeerRead(path, peer.identity, read)
+            : null;
+        if (
+          !facts?.ready ||
+          !facts.physicalEpoch ||
+          !facts.receiptStoreId ||
+          facts.targetId !== targetId ||
+          issued.targetId !== targetId ||
+          issued.physicalEpoch !== facts.physicalEpoch ||
+          issued.connectionGeneration !== facts.connectionGeneration ||
+          issued.receiptStoreId !== facts.receiptStoreId ||
+          issued.identityId !== facts.identityId ||
+          issued.deploymentId !== facts.deploymentId
+        )
+          return null;
+        return {
+          targetId: facts.targetId,
+          deploymentId: facts.deploymentId,
+          identityId: facts.identityId,
+          physicalEpoch: facts.physicalEpoch,
+          receiptStoreId: facts.receiptStoreId,
+          connectionGeneration: facts.connectionGeneration,
+          connectionId: issued.connectionId,
+        };
+      },
+    });
     if (request.input.kind === 'sandbox-release-refusal')
       throw new ServerOwnerAdmissionError('recovery-required');
     if (isNanoHostResultInput(request.input)) {
@@ -4911,54 +4982,38 @@ const transactionHandlers: {
             sqlite
               .transaction(() => {
                 if (input.kind === 'idle-delete-result')
-                  return applyCoreIdleDeleteResult(
-                    db,
-                    input,
-                    sqlite,
-                    createCoreJournalDesiredBridge()
-                  );
+                  return applyCoreIdleDeleteResult(db, input, sqlite);
                 if (input.kind === 'retirement-inspection-intent') {
                   if (!request.v101) throw new ControlProductPreconditionError();
                   const v101 = request.v101;
-                  return admitRetirementInspectionInDb(
-                    db,
-                    sqlite,
-                    input,
-                    createCoreJournalDesiredBridge(),
-                    {
-                      ...createCoreJournalHandoffHooks(openCurrentPeerRead, sqlite),
-                      beforeWithdrawDecision: () =>
-                        maybePauseSyncAtCutpoint('before-withdraw-decision', {
-                          hostIncarnation: v101.hostIncarnation,
-                          databaseKey: request.database,
-                          commandId: request.id,
-                          operation: request.operation,
-                          originalKey: v101.originalKey,
-                          decisionCell: stageCellFor(v101, 'outer-core-sql'),
-                        }),
-                      withFreshReadOnlyNative: <Value>(
-                        nativePath: string,
-                        read: (freshNative: Database.Database) => Value
-                      ): Value => {
-                        const freshNative = new Database(nativePath, { readonly: true });
-                        try {
-                          drizzle(freshNative).run(sql`PRAGMA query_only = ON`);
-                          return drizzle(freshNative).transaction(() => read(freshNative), {
-                            behavior: 'deferred',
-                          });
-                        } finally {
-                          freshNative.close();
-                        }
-                      },
-                    }
-                  );
+                  return admitRetirementInspectionInDb(db, sqlite, input, desiredBridge, {
+                    ...journalPeers(sqlite),
+                    beforeWithdrawDecision: () =>
+                      maybePauseSyncAtCutpoint('before-withdraw-decision', {
+                        hostIncarnation: v101.hostIncarnation,
+                        databaseKey: request.database,
+                        commandId: request.id,
+                        operation: request.operation,
+                        originalKey: v101.originalKey,
+                        decisionCell: stageCellFor(v101, 'outer-core-sql'),
+                      }),
+                    withFreshReadOnlyNative: <Value>(
+                      nativePath: string,
+                      read: (freshNative: Database.Database) => Value
+                    ): Value => {
+                      const freshNative = new Database(nativePath, { readonly: true });
+                      try {
+                        drizzle(freshNative).run(sql`PRAGMA query_only = ON`);
+                        return drizzle(freshNative).transaction(() => read(freshNative), {
+                          behavior: 'deferred',
+                        });
+                      } finally {
+                        freshNative.close();
+                      }
+                    },
+                  });
                 }
-                return receiveRetirementInspectionInDb(
-                  db,
-                  input,
-                  sqlite,
-                  createCoreJournalDesiredBridge()
-                );
+                return receiveRetirementInspectionInDb(db, input, sqlite, desiredBridge);
               })
               .deferred()
         );
@@ -4976,7 +5031,7 @@ const transactionHandlers: {
     const db = owner.scopeDb;
     const v101 = request.v101;
     const buildJournalHooks = (boundNativeSqlite?: Database.Database): CoreJournalWorkerHooks => ({
-      ...createCoreJournalHandoffHooks(openCurrentPeerRead, boundNativeSqlite),
+      ...journalPeers(boundNativeSqlite),
       beforeWithdrawDecision: () =>
         maybePauseSyncAtCutpoint('before-withdraw-decision', {
           hostIncarnation: v101.hostIncarnation,
@@ -5019,25 +5074,13 @@ const transactionHandlers: {
                   return applyControlCoreJournal(
                     db,
                     journalInput,
-                    createCoreJournalDesiredBridge(owner.hostSyncCursorByTarget),
+                    desiredBridge,
                     buildJournalHooks(sqlite),
                     undefined,
                     undefined,
                     sqlite
                   );
-                const nanoHostReads = createNanoHostCoreReads({
-                  read: (query) => {
-                    try {
-                      return { state: 'ready', value: query(sqlite) };
-                    } catch {
-                      return {
-                        state: 'unavailable',
-                        owner: 'nanohost',
-                        reason: 'recovery-required',
-                      };
-                    }
-                  },
-                });
+                const nanoHostReads = createNanoHostCoreReads(sqlite);
                 const input = journalInput;
                 if (input.kind === 'undelivered-refusal-successor') {
                   if (!request.workspaceOwnerIdentity) throw new ControlProductPreconditionError();
@@ -5078,7 +5121,7 @@ const transactionHandlers: {
                       applyControlCoreJournal(
                         db,
                         input,
-                        createCoreJournalDesiredBridge(owner.hostSyncCursorByTarget),
+                        desiredBridge,
                         buildJournalHooks(sqlite),
                         owner.runtimePolicy,
                         nanoHostReads,
@@ -5091,7 +5134,7 @@ const transactionHandlers: {
                 return applyControlCoreJournal(
                   db,
                   input,
-                  createCoreJournalDesiredBridge(owner.hostSyncCursorByTarget),
+                  desiredBridge,
                   buildJournalHooks(sqlite),
                   owner.runtimePolicy,
                   nanoHostReads,
@@ -5103,7 +5146,7 @@ const transactionHandlers: {
           : applyControlCoreJournal(
               db,
               journalInput,
-              createCoreJournalDesiredBridge(owner.hostSyncCursorByTarget),
+              desiredBridge,
               buildJournalHooks(),
               owner.runtimePolicy,
               undefined,
@@ -5259,7 +5302,20 @@ const transactionHandlers: {
       const identity = request.context?.nanoHostOwnerIdentity;
       if (core.scope !== 'core' || !identity) throw new ControlProductPreconditionError();
       withCurrentPeerRead(serverStoragePath(core.dataRoot, 'nanohost'), identity, (native) =>
-        native.transaction(() => applyStandaloneAuditInDb(core, audit, native)).deferred()
+        native
+          .transaction(() => {
+            if (!audit.canaryLineage || audit.canaryObservation !== undefined)
+              throw new ControlProductPreconditionError();
+            const canaryObservation = captureSecurityCanaryAuditObservation(
+              core,
+              native,
+              audit.canaryLineage,
+              request.context?.authenticatedCapabilityHash
+            );
+            if (!canaryObservation) throw new ControlProductPreconditionError();
+            applyStandaloneAuditInDb(core, { ...audit, canaryObservation }, native);
+          })
+          .deferred()
       );
     } else {
       if (request.context?.nanoHostOwnerIdentity) throw new ControlProductPreconditionError();
@@ -5488,6 +5544,49 @@ const transactionHandlers: {
       );
     } else {
       if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+      // A restart or capacity inspection is only a candidate. Recheck the physical evidence in the deciding turn.
+      if (
+        input.kind === 'close-without-effects' &&
+        (input.cause === 'backend-busy' ||
+          input.cause === 'restart-before-effects' ||
+          input.cause === 'observation_limit_reached')
+      ) {
+        const core = owner.scopeDb;
+        const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
+        const busy = input.cause === 'backend-busy';
+        if (
+          busy &&
+          attempt.backendId === 'nanohost' &&
+          attempt.phase !== 'closed' &&
+          (attempt.phase !== 'open' ||
+            attempt.disposition !== 'not_accepted' ||
+            attempt.operationId !== null ||
+            attempt.deadline !== null ||
+            attempt.terminalCause !== null)
+        )
+          throw new ExecutionAttemptRefusal('Capacity refusal no longer matches the open attempt.');
+        if (attempt.backendId === 'nanohost' && attempt.phase === 'open') {
+          const path = serverStoragePath(core.dataRoot, 'nanohost');
+          const peer = databases.get(`server-owner:${path}`);
+          if (
+            !peer ||
+            peer.serverOwner !== 'nanohost' ||
+            peer.path !== path ||
+            peer.closing ||
+            peer.poisoned ||
+            !withCurrentPeerRead(path, peer.identity, (native) =>
+              drizzle(native).transaction(() =>
+                busy
+                  ? hasNoWorkerPlacement(native, input.attemptId)
+                  : hasNanoHostAttemptPreEffectProof(core, input.attemptId, { sqlite: native })
+              )
+            )
+          )
+            throw new ExecutionAttemptRefusal(
+              'Attempt closure requires current Native no-effect proof.'
+            );
+        }
+      }
       result = request.nanoHostRecoveryClose
         ? applyNanoHostRecoveryClose(owner, request)
         : applyControlExecutionAttempt(owner.scopeDb, input, request.content);
@@ -5792,12 +5891,28 @@ const transactionHandlers: {
       id: request.id,
       status: 'ok',
       operation: 'nanohost-first-submission',
-      result: withNanoHostDecisionPeers(owner, request, (core, nanoHost, workspace) =>
-        admitNanoHostFirstSubmissionInDb(core, request.input, {
+      result: withNanoHostDecisionPeers(owner, request, (core, nanoHost, workspace) => {
+        const original = request.input;
+        const session = getWorkerBackendSession({ sqlite: nanoHost }, original.attemptId);
+        const target =
+          session && getNanoHostRuntimeTarget({ sqlite: nanoHost }, session.runtimeTargetId);
+        if (!target?.physicalEpoch || !target.connectionGeneration || !session)
+          throw new ServerOwnerAdmissionError('recovery-required');
+        const input = ControlNanoHostFirstSubmissionInputSchema.parse({
+          ...original,
+          placement: {
+            runtimeTargetId: session.runtimeTargetId,
+            identityId: target.identityId,
+            deploymentId: session.deploymentId,
+            physicalEpoch: session.originPhysicalEpoch,
+            connectionGeneration: target.connectionGeneration,
+          },
+        });
+        return admitNanoHostFirstSubmissionInDb(core, input, {
           nanoHost: { sqlite: nanoHost },
           workspace,
-        })
-      ),
+        });
+      }),
     };
   },
   'nanohost-terminal-release'(owner, _sqlite, request) {
@@ -6508,10 +6623,6 @@ function flush(owner: OwnedDatabase): void {
           apply(sqlite, [request.protocolAudit!]);
           return refusal!;
         }
-        enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead, {
-          activeByTarget: owner.activeConnectionByTarget,
-          revokedIds: revokedConnectionIds,
-        });
         const ackOwnerKind: CoreWriteReceiptOwnerKind | null =
           isRefusalAudit || isPumpOutbox
             ? null
@@ -6526,61 +6637,41 @@ function flush(owner: OwnedDatabase): void {
         const writeReceiptOwnerKind: CoreWriteReceiptOwnerKind | null = v101.keyless
           ? null
           : ackOwnerKind;
-        // K8 / C4 (UB11 / A4 / R6): advance-want MUST carry an explicit advanceRequestId bound
-        // strictly to its own `(targetId, objectId, advanceRequestId)` and can NEVER occupy the
-        // object's or any sibling object's admission receipt key.
-        if (
-          isAdvanceWant &&
-          request.operation === 'core-journal' &&
-          request.input.kind === 'host-desired-objects' &&
-          request.input.mutation.kind === 'advance-want'
-        ) {
-          const advMut = request.input.mutation;
-          const badAdvanceId =
-            typeof advMut.advanceRequestId !== 'string' ||
-            advMut.advanceRequestId.length === 0 ||
-            advMut.advanceRequestId === advMut.objectId;
-          const badBoundReceiptKey =
-            !v101.keyless &&
-            (v101.originalKey.scope !== advMut.targetId ||
-              v101.originalKey.key !== advMut.advanceRequestId);
-          const collidesWithObjectId =
-            !badAdvanceId &&
-            readNanoHostDesiredObject(sqlite, advMut.targetId, advMut.advanceRequestId) !== null;
-          if (badAdvanceId || badBoundReceiptKey || collidesWithObjectId) {
-            throw new NanoHostDesiredObjectsRefusal(
-              'nanohost_object_protocol_fault',
-              'advance-want requires an explicit advanceRequestId bound to its own receipt key and distinct from any desired object admission key.'
-            );
-          }
+        // A-7: the same operation table owns the address on both sides of the post.
+        const tableKey = deriveTableOriginalKey(request);
+        if (tableKey && (v101.keyless || !sameCoreWriteOriginalKey(v101.originalKey, tableKey))) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            'The mutation must use its operation-table receipt address.'
+          );
         }
-        // K6 (A11 / UA19): Check the worker's authoritative Sync cursor BEFORE receipt lookup so
-        // an older committed receipt (e.g. seq=1) can never revive after a newer heartbeat (seq=2).
+        // A-R2: only the durable coordinate can order Sync calls, including after restart.
+        let equalSync = false;
         if (
-          isApplySync &&
           request.operation === 'core-journal' &&
           request.input.kind === 'host-desired-objects' &&
           request.input.mutation.kind === 'apply-sync'
         ) {
-          const syncCursor = owner.hostSyncCursorByTarget.get(request.input.mutation.targetId);
-          const syncInv = request.input.mutation.inventory;
-          if (syncCursor) {
-            if (syncInv.session.connectionGeneration < syncCursor.generation) {
-              throw new NanoHostDesiredObjectsRefusal(
-                'nanohost_object_sync_rejected',
-                'Host inventory carries a stale connection generation.'
-              );
-            }
-            if (
-              syncCursor.epoch === syncInv.session.physicalEpoch &&
-              syncCursor.generation === syncInv.session.connectionGeneration &&
-              syncInv.seq < syncCursor.seq
-            ) {
-              throw new NanoHostDesiredObjectsRefusal(
-                'nanohost_object_sync_rejected',
-                'Host inventory sequence regressed behind accepted session cursor.'
-              );
-            }
+          const { targetId, inventory } = request.input.mutation;
+          const last = readNanoHostLastSync(sqlite, targetId);
+          equalSync =
+            !!last &&
+            last.epoch === inventory.session.physicalEpoch &&
+            last.generation === inventory.session.connectionGeneration &&
+            last.seq === inventory.seq;
+          if (
+            last &&
+            last.generation !== null &&
+            (inventory.session.connectionGeneration < last.generation ||
+              (last.epoch === inventory.session.physicalEpoch &&
+                inventory.session.connectionGeneration === last.generation &&
+                last.seq !== null &&
+                inventory.seq < last.seq))
+          ) {
+            throw new NanoHostDesiredObjectsRefusal(
+              'nanohost_object_sync_rejected',
+              'Host inventory is older than the last committed Sync.'
+            );
           }
         }
         if (writeReceiptOwnerKind !== null) {
@@ -6679,6 +6770,63 @@ function flush(owner: OwnedDatabase): void {
             return buildReplyNotRetainedOkReply(request);
           }
         }
+        if (equalSync)
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_sync_rejected',
+            'The committed Sync has no retained receipt.'
+          );
+        // A-1: the exact receipt answers first; live tenure checks gate only a new effect.
+        enforceHostTenureInTxHelper(
+          owner,
+          sqlite,
+          request,
+          databases,
+          withCurrentPeerRead,
+          owner.connectionSlots
+        );
+        if (request.operation === 'nanohost-owner') {
+          const { mutation } = request;
+          const close =
+            mutation.kind === 'runtime-target-close'
+              ? mutation
+              : mutation.kind === 'runtime-target' && mutation.input.input.kind === 'close'
+                ? mutation.input.input
+                : null;
+          if (close) {
+            const occurrence = parseCloseOccurrenceKey(v101.originalKey.key);
+            if (
+              !occurrence ||
+              occurrence.targetId !== close.targetId ||
+              (occurrence.generation !== null && occurrence.generation !== close.closedGeneration)
+            ) {
+              throw new RuntimeTargetRefusal(
+                'Close occurrence does not match the target generation.'
+              );
+            }
+            // A-4: an allocation key without an embedded generation must name the exact issuing receipt.
+            if (occurrence.generation === null) {
+              const allocation = readDecidingReceiptRow(sqlite, 'nanohost-native-original-owner', {
+                kind: 'transport-occurrence',
+                scope: close.targetId,
+                key: formatAllocationOccurrenceKey(close.targetId, occurrence.id),
+              });
+              const reply = allocation && extractReplayReplyFromReceipt(allocation);
+              if (
+                !isControlWorkerReply(reply) ||
+                reply.status !== 'ok' ||
+                reply.operation !== 'nanohost-owner' ||
+                reply.result.kind !== 'runtime-target' ||
+                reply.result.value.state !== 'ready' ||
+                reply.result.value.value?.targetId !== close.targetId ||
+                reply.result.value.value.connectionGeneration !== close.closedGeneration
+              ) {
+                throw new RuntimeTargetRefusal(
+                  'Close occurrence has no matching allocation receipt.'
+                );
+              }
+            }
+          }
+        }
         if (
           ackOwnerKind !== null &&
           !isApplySync &&
@@ -6762,10 +6910,13 @@ function flush(owner: OwnedDatabase): void {
     let commitSucceeded = false;
     const checkpointBlocked = txResult.reason === 'checkpoint-pressure';
 
+    // A-R2: the volatile census is diagnostic only. Receipt replay cannot publish it.
     if (
       (txResult.reason === 'committed' || txResult.reason === 'no-write-verified') &&
       txResult.value &&
       isApplySync &&
+      !replayState.exactReplayMatched &&
+      !replayReplyNotRetained &&
       request.operation === 'core-journal' &&
       request.input.kind === 'host-desired-objects' &&
       request.input.mutation.kind === 'apply-sync' &&
@@ -6777,7 +6928,6 @@ function flush(owner: OwnedDatabase): void {
         readonly kind?: unknown;
         readonly lastSync?: StoredHostDesiredSyncCoordinates;
         readonly untrackedObjects?: readonly HostObjectStatus[];
-        readonly exactCursorReplay?: boolean;
       };
       if (
         parsedSync.kind === 'apply-sync' &&
@@ -6798,30 +6948,6 @@ function flush(owner: OwnedDatabase): void {
             lastSync: nextCoords,
             untrackedObjects: parsedSync.untrackedObjects,
           });
-        }
-        if (
-          !parsedSync.exactCursorReplay &&
-          nextCoords.epoch !== null &&
-          nextCoords.generation !== null &&
-          nextCoords.seq !== null &&
-          nextCoords.digest !== null
-        ) {
-          const existingCursor = owner.hostSyncCursorByTarget.get(syncTargetId);
-          const cursorAdvances =
-            !existingCursor ||
-            nextCoords.epoch !== existingCursor.epoch ||
-            nextCoords.generation > existingCursor.generation ||
-            (nextCoords.generation === existingCursor.generation &&
-              nextCoords.seq >= existingCursor.seq);
-          if (cursorAdvances) {
-            owner.hostSyncCursorByTarget.set(syncTargetId, {
-              epoch: nextCoords.epoch,
-              generation: nextCoords.generation,
-              seq: nextCoords.seq,
-              digest: nextCoords.digest,
-              replyJson: txResult.value.result,
-            });
-          }
         }
       }
     }
@@ -8204,8 +8330,9 @@ async function openDatabase(request: OpenRequest): Promise<void> {
         barrierEpoch: request.barrierContext?.barrier.crossPortOrder.barrierEpoch ?? 0,
         completedCommandIds: new Set(),
         hostCensusByTarget: new Map(),
-        hostSyncCursorByTarget: new Map(),
+
         activeConnectionByTarget: new Map(),
+        connectionSlots: new Map(),
         closing: false,
         immediate: null,
         poisoned: false,
@@ -8309,21 +8436,28 @@ function receive(value: unknown, privateResultPort = false): void {
   }
   if (isCoreWriteWireActiveConnectionMessage(value)) {
     if (value.action === 'register' && value.binding && value.dataRoot) {
-      revokedConnectionIds.delete(value.binding.connectionId);
+      if (revokedConnectionIds.has(value.binding.connectionId)) return;
       for (const db of databases.values()) {
         const ownerRoot = db.scopeDb?.dataRoot ?? db.serverOwnerDataRoot;
         if (ownerRoot !== undefined && resolve(ownerRoot) === value.dataRoot) {
-          db.activeConnectionByTarget.set(value.binding.targetId, value.binding);
+          const binding = value.binding;
+          const issued = db.connectionSlots.get(binding.connectionId);
+          if (issued) {
+            if (!isDeepStrictEqual(issued.issuedBinding, binding)) issued.state = 'closed';
+            continue;
+          }
+          const previousId = db.activeConnectionByTarget.get(binding.targetId);
+          const previous = previousId ? db.connectionSlots.get(previousId) : undefined;
+          if (previous) previous.state = 'closed';
+          db.connectionSlots.set(binding.connectionId, { state: 'active', issuedBinding: binding });
+          db.activeConnectionByTarget.set(binding.targetId, binding.connectionId);
         }
       }
     } else if (value.action === 'revoke' && value.connectionId) {
       revokedConnectionIds.add(value.connectionId);
       for (const db of databases.values()) {
-        for (const [tId, binding] of db.activeConnectionByTarget) {
-          if (binding.connectionId === value.connectionId) {
-            db.activeConnectionByTarget.delete(tId);
-          }
-        }
+        const slot = db.connectionSlots.get(value.connectionId);
+        if (slot) slot.state = 'closed';
       }
     }
     return;

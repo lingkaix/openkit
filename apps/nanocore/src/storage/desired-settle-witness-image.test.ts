@@ -506,7 +506,7 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
     );
   }
   if (mode === 'build') {
-    mutateAdmittedTestNanoHost(f.db, (sqlite) =>
+    await mutateAdmittedTestNanoHost(f.db, (sqlite) =>
       sqlite.exec(
         "CREATE TRIGGER reject_build BEFORE INSERT ON worker_image_settlements BEGIN SELECT RAISE(ABORT,'review receipt write failed'); END"
       )
@@ -515,7 +515,7 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
   const first = await exchange.exchange(f.physical, wire).catch((error: unknown) => error);
   if (mode === 'acquire') f.db.sqlite.exec('DROP TRIGGER reject_outcome');
   if (mode === 'build') {
-    mutateAdmittedTestNanoHost(f.db, (sqlite) => sqlite.exec('DROP TRIGGER reject_build'));
+    await mutateAdmittedTestNanoHost(f.db, (sqlite) => sqlite.exec('DROP TRIGGER reject_build'));
   }
   const row = f.db.sqlite
     .prepare(

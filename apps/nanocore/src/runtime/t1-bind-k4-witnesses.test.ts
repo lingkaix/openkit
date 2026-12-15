@@ -135,7 +135,7 @@ if (bindCrashChildRoot) {
       stagePid = saved.pid;
       await killCore();
 
-      const beforeBoot = readC4StoppedFacts(root, saved);
+      const beforeBoot = await readC4StoppedFacts(root, saved);
       expect(beforeBoot.history.t1ForTurn).toBeUndefined();
       expect(beforeBoot.native.bindReceipt).toMatchObject({ committedState: 'Claimed' });
       expect(beforeBoot.native.participant).toMatchObject({
@@ -150,7 +150,7 @@ if (bindCrashChildRoot) {
         threadId: saved.threadId,
         turnId: saved.turnId,
       });
-      const afterBoot = readC4StoppedFacts(root, saved);
+      const afterBoot = await readC4StoppedFacts(root, saved);
       expect(afterBoot.launchRejected).toBe(true);
       expect(afterBoot.history.t1ForTurn).toBeUndefined();
       // Pre-T1 loss settles by T2 or T3, never post-T1 interrupted, and keeps the survivor Claimed.

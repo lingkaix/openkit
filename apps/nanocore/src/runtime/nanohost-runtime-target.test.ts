@@ -24,10 +24,10 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import type { OpeningGeneration, ReaderGeneration } from '../storage/core-write-lifecycle.js';
 import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
@@ -41,9 +41,9 @@ import {
   type AllocateNanoHostRuntimeTargetConnectionGenerationInput,
   getNanoHostRuntimeTarget,
   type RecordNanoHostRuntimeTargetConnectionCloseInput,
-  readConfiguredNanoHostRuntimeTargetStatus,
   type UpsertNanoHostRuntimeTargetInput,
 } from './nanohost-runtime-target.js';
+import { readConfiguredNanoHostRuntimeTargetStatusAsync } from './nanohost-runtime-target-records.js';
 
 const targetId = 'runtime-target-test';
 const physicalEpochA = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
@@ -410,23 +410,47 @@ describe('durable NanoHost RuntimeTarget authority', () => {
 
 describe('configured NanoHost RuntimeTarget redacted status', () => {
   it('returns ready, unready, and missing results with the stored physicalEpoch', async () => {
-    expect(
-      readConfiguredNanoHostRuntimeTargetStatus({ coreDb: undefined, mode: 'local' })
-    ).toMatchObject({ code: 'nanohost_transport_admin_server_mode_required', ok: false });
-    expect(
-      readConfiguredNanoHostRuntimeTargetStatus({ coreDb: undefined, mode: 'server' })
-    ).toMatchObject({ code: 'nanohost_transport_storage_unavailable', ok: false });
+    expect(await readConfiguredNanoHostRuntimeTargetStatusAsync({ mode: 'local' })).toMatchObject({
+      code: 'nanohost_transport_admin_server_mode_required',
+      ok: false,
+    });
+    expect(await readConfiguredNanoHostRuntimeTargetStatusAsync({ mode: 'server' })).toMatchObject({
+      code: 'nanohost_transport_storage_unavailable',
+      ok: false,
+    });
 
     const owner = openNanoHostTestOwner();
-    const readNanoHostTarget = createNanoHostCoreReads(owner.storage.owner).readTarget;
+    const readCurrentTarget = owner.storage.owner.readRuntimeTarget;
+    if (!readCurrentTarget) throw new Error('Fixture target reader is missing.');
+    const readSnapshot = async (targetId: string) => {
+      const result = await readCurrentTarget(targetId);
+      if (result.state !== 'ready') {
+        return {
+          state: 'unavailable' as const,
+          kind: 'recovery-required' as const,
+          reason: result.reason,
+        };
+      }
+      if (result.value === null) {
+        return {
+          state: 'proved-absent' as const,
+          openingGeneration: 1 as OpeningGeneration,
+          readerGeneration: 1 as ReaderGeneration,
+        };
+      }
+      return {
+        state: 'value' as const,
+        value: result.value,
+        openingGeneration: 1 as OpeningGeneration,
+        readerGeneration: 1 as ReaderGeneration,
+      };
+    };
     const config = {
       deploymentId: testEntityId('dep', 'deployment-test'),
       identityId: 'nanohost-test',
     };
     expect(
-      readConfiguredNanoHostRuntimeTargetStatus({
-        coreDb: undefined,
-        readNanoHostTarget,
+      await readConfiguredNanoHostRuntimeTargetStatusAsync({
         mode: 'server',
       })
     ).toMatchObject({
@@ -434,20 +458,22 @@ describe('configured NanoHost RuntimeTarget redacted status', () => {
       ok: false,
     });
     expect(
-      readConfiguredNanoHostRuntimeTargetStatus({
-        coreDb: undefined,
-        readNanoHostTarget,
+      await readConfiguredNanoHostRuntimeTargetStatusAsync({
         mode: 'server',
         nanoHostConfig: config,
+        readSnapshot,
       })
     ).toMatchObject({ code: 'nanohost_runtime_target_not_found', ok: false });
 
     expect(
-      readConfiguredNanoHostRuntimeTargetStatus({
-        coreDb: owner,
+      await readConfiguredNanoHostRuntimeTargetStatusAsync({
         mode: 'server',
         nanoHostConfig: config,
-        readNanoHostTarget: () => ({ state: 'unavailable', owner: 'nanohost', reason: 'missing' }),
+        readSnapshot: async () => ({
+          state: 'unavailable' as const,
+          kind: 'recovery-required' as const,
+          reason: 'missing',
+        }),
       })
     ).toMatchObject({ code: 'nanohost_transport_storage_unavailable', ok: false });
 
@@ -456,11 +482,10 @@ describe('configured NanoHost RuntimeTarget redacted status', () => {
       observedAt: '2026-08-10T00:00:00.000Z',
       targetId: config.identityId,
     });
-    const unready = readConfiguredNanoHostRuntimeTargetStatus({
-      coreDb: undefined,
-      readNanoHostTarget,
+    const unready = await readConfiguredNanoHostRuntimeTargetStatusAsync({
       mode: 'server',
       nanoHostConfig: config,
+      readSnapshot,
     });
     expect(unready).toEqual({
       ok: true,
@@ -484,11 +509,10 @@ describe('configured NanoHost RuntimeTarget redacted status', () => {
       predecessorFenced: true,
       ready: true,
     });
-    const ready = readConfiguredNanoHostRuntimeTargetStatus({
-      coreDb: undefined,
-      readNanoHostTarget,
+    const ready = await readConfiguredNanoHostRuntimeTargetStatusAsync({
       mode: 'server',
       nanoHostConfig: config,
+      readSnapshot,
     });
     expect(ready).toEqual({
       ok: true,
@@ -512,11 +536,10 @@ describe('configured NanoHost RuntimeTarget redacted status', () => {
         .run('deployment-other')
     );
     expect(
-      readConfiguredNanoHostRuntimeTargetStatus({
-        coreDb: undefined,
-        readNanoHostTarget,
+      await readConfiguredNanoHostRuntimeTargetStatusAsync({
         mode: 'server',
         nanoHostConfig: config,
+        readSnapshot,
       })
     ).toMatchObject({ code: 'nanohost_runtime_target_not_found', ok: false });
   });

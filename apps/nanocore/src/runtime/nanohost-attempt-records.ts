@@ -1,13 +1,10 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { Database } from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { OperationError } from '../operation-error.js';
-import {
-  type CoreDb,
-  openAdmittedWorkspaceReadDb,
-  readWorkspaceLifecycleAtRoot,
-} from '../storage/db.js';
-import { readActiveParticipantLaunchesWithJoinCommit } from '../storage/lifecycle-commit-p03.js';
+import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import {
   readNanoHostCleanupOnly,
@@ -18,7 +15,6 @@ import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-le
 import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
 import {
   findNamedAgentEnvironmentPackageSnapshot,
-  findNamedAgentEnvironmentPackageSnapshotAtDataRoot,
   findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync,
   sessionCompatibilityKeyFromPackage,
 } from './aep-snapshot-ledger.js';
@@ -138,36 +134,7 @@ export function readResidentWorker(
 }
 
 /** A successor may only replace or reuse a resident after its original run ended. */
-export function readReleasedResident(
-  core: CoreDb | null,
-  scope: { workspaceId: string; threadId: string },
-  launchId: string | undefined,
-  allowClosing = false
-) {
-  if (!launchId) return null;
-  if (!core) throw new Error('Missing resident Worker owner.');
-  const row = readAttemptEvidence(core, (sqlite) => readResidentWorker(sqlite, scope));
-  if (
-    !row ||
-    row.id !== launchId ||
-    // Host loss closes the participant. The exact run-end receipt still proves Turn release.
-    (row.state !== 'claimed' && !(allowClosing && row.state === 'closing')) ||
-    row.occupiedTurnId ||
-    !row.releasedAt
-  )
-    throw new Error('Missing original participant release.');
-  const pkg = findNamedAgentEnvironmentPackageSnapshotAtDataRoot(
-    core.dataRoot,
-    scope.workspaceId,
-    row.id,
-    row.environmentPackageSnapshotId
-  )?.snapshot;
-  if (!pkg || pkg.scope.threadId !== scope.threadId || pkg.scope.turnId !== row.turnId)
-    throw new Error('Invalid resident Worker package.');
-  return { ...row, sessionCompatibilityKey: sessionCompatibilityKeyFromPackage(pkg) };
-}
 
-/** Off-loop async variant of {@link readReleasedResident} for control-loop callers. */
 export async function readReleasedResidentAsync(
   core: CoreDb | null,
   scope: { workspaceId: string; threadId: string },
@@ -176,7 +143,9 @@ export async function readReleasedResidentAsync(
 ) {
   if (!launchId) return null;
   if (!core) throw new Error('Missing resident Worker owner.');
-  const row = readAttemptEvidence(core, (sqlite) => readResidentWorker(sqlite, scope));
+  const subject = { workspaceId: scope.workspaceId, threadId: scope.threadId };
+  const read = () => requireNanoHostSnapshot(core, 'nanohost.resident-worker', [subject]);
+  const row = await read();
   if (
     !row ||
     row.id !== launchId ||
@@ -195,6 +164,8 @@ export async function readReleasedResidentAsync(
   )?.snapshot;
   if (!pkg || pkg.scope.threadId !== scope.threadId || pkg.scope.turnId !== row.turnId)
     throw new Error('Invalid resident Worker package.');
+  if (!isDeepStrictEqual(row, await read()))
+    throw new Error('Resident Worker changed during package verification.');
   return { ...row, sessionCompatibilityKey: sessionCompatibilityKeyFromPackage(pkg) };
 }
 
@@ -209,23 +180,14 @@ export function receiptWorkspace(core: CoreDb, launchId: string, packageId: stri
 }
 
 /** Read each member in the selected generation, including reservations without a start. */
-export function listResidentWorkers(core: CoreDb, workspaceId: string) {
-  const generation = readWorkspaceLifecycleAtRoot(core.dataRoot, workspaceId)?.generation;
-  if (!generation)
-    throw new OperationError(
-      'operation_storage_unavailable',
-      'Worker generation is unavailable.',
-      503
-    );
-  return readAttemptEvidence(core, (sqlite) => {
-    const rows = readActiveParticipantLaunchesWithJoinCommit(sqlite, workspaceId, generation);
-    if (
-      new Set(rows.map((r) => r.threadId)).size !== rows.length ||
-      rows.some((r) => !r.id || !r.updatedAt)
-    )
-      throw new OperationError('recovery_required', 'Ambiguous Worker inventory.', 409);
-    return rows;
-  });
+export async function listResidentWorkers(core: CoreDb, workspaceId: string) {
+  const rows = await requireNanoHostSnapshot(core, 'nanohost.core-residents', [workspaceId]);
+  if (
+    new Set(rows.map((r) => r.threadId)).size !== rows.length ||
+    rows.some((r) => !r.id || !r.updatedAt)
+  )
+    throw new OperationError('recovery_required', 'Ambiguous Worker inventory.', 409);
+  return rows;
 }
 
 /** A UI projection cannot confer control authority. */
@@ -267,13 +229,11 @@ export function readOccupiedWorker(
 }
 
 /** No other run of this Turn can prove or disprove a capacity refusal. */
-export function hasNoWorkerPlacement(core: CoreDb, attemptId: string) {
-  return readAttemptEvidence(
-    core,
-    (sqlite) =>
-      !drizzle(sqlite).get(sql`SELECT 1 FROM worker_backend_sessions WHERE attempt_id=${attemptId}
- UNION ALL SELECT 1 FROM sandbox_participants WHERE attempt_id=${attemptId} LIMIT 1`)
-  );
+export function hasNoWorkerPlacement(sqlite: Database, attemptId: string) {
+  return !drizzle(
+    sqlite
+  ).get(sql`SELECT 1 FROM worker_backend_sessions WHERE attempt_id=${attemptId}
+ UNION ALL SELECT 1 FROM sandbox_participants WHERE attempt_id=${attemptId} LIMIT 1`);
 }
 
 /** Core-only frames cannot write Native liveness or publish a Native receipt. */

@@ -9,6 +9,8 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join, posix, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript6';
+import { w1EntrySamples } from './check-core-write-recut.entry-samples.mjs';
+import { w1StoreSamples } from './check-core-write-recut.store-samples.mjs';
 import { bindingOrigin, bindSource } from './lib/source-bindings.mjs';
 
 import { scanMainSyncApis } from './validate-main-sync-apis.mjs';
@@ -31,6 +33,23 @@ const rules = {
   c: 'Private Core worker protocol and post only at the entry',
   d: 'Authority table SQL only at its owner',
   e: 'Exactly one production call for each decision',
+  A1a: 'Check Sync and receipt before tenure; no replay cursor update',
+  A1b: 'Only the writer can prove non-commit from connection state',
+  A2i: 'Public operation port only',
+  A2ii: 'Freeze raw input at entry',
+  A2iii: 'No Main SQLite reader injection',
+  A2iv: 'One access ticket and a synchronous transaction',
+  A2v: 'Non-suppressible abort',
+  A3: 'Closed slots, fresh Ready and serialized Sync',
+  A4: 'Single close occurrence codec',
+  A5: 'Entry-owned commit and reopen notices',
+  A6: 'Physical reads only in hold-aware submitRead',
+  A7: 'Table-owned receipt address',
+  'B-1': 'Apply only the decision',
+  'B-2': 'Release proof before Forget',
+  'B-3': 'Exact write cardinality',
+  'B-4': 'Validated admission only',
+  'B-5': 'Independent execution evidence',
 };
 
 // Fixed independently of the exports found during the scan.
@@ -119,6 +138,7 @@ const ownerExports = new Map([
       'reconcileNativeHandoffOutboxInTx',
       'readNanoHostDesiredObject',
       'readNanoHostDesiredSet',
+      'readNanoHostLastSync',
       'readNanoHostObjectBlob',
       'readHostNativeHandoffOutboxRow',
       'HostDesiredSyncObligationHooks',
@@ -512,6 +532,496 @@ function decisionCalls(files, edges, reexports, add) {
 function line(source, node) {
   return source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
 }
+const exchange = 'runtime/nanohost-object-exchange.ts';
+const transport = 'storage/nanohost-transport-owner.ts';
+const admission = 'auth/nanohost-transport-admission.ts';
+const operationTable = 'storage/core-write-operation-table.ts';
+const entryOwners = new Set([entry, client, exchange, transport, admission]);
+const mainEntryModules = new Set([
+  ...entryOwners,
+  'storage/server-owner-bindings.ts',
+  'storage/server-work-product-reads.ts',
+  'storage/core-write-ports.ts',
+]);
+const unrelatedRequests = new Set(['lib/automation-store.ts', 'retrieval-service.ts']);
+const exactWriteOwners = new Set([desired, receipt, 'runtime/worker-image-settlements-records.ts']);
+
+function memberName(expr) {
+  if (ts.isElementAccessExpression(expr)) return literal(expr.argumentExpression);
+  return ts.isIdentifier(expr) ? expr.text : expr.name?.text;
+}
+
+function inside(node, predicate) {
+  return ts.findAncestor(node.parent, predicate);
+}
+function withinFunction(node, name) {
+  return inside(
+    node,
+    (n) =>
+      (ts.isFunctionLike(n) || ts.isVariableDeclaration(n) || ts.isPropertyAssignment(n)) &&
+      n.name?.getText() === name
+  );
+}
+
+// Register the owners, not individual violations. Check every source, including
+// modules newly introduced between an owner and its callers.
+function guardedForget(node) {
+  const choice = node.initializer;
+  if (
+    !ts.isConditionalExpression(choice) ||
+    choice.condition.getText() !== 'forgettable' ||
+    choice.whenTrue.text !== 'forget'
+  )
+    return false;
+  const block = inside(node, ts.isBlock);
+  const gate = block?.statements
+    .flatMap((s) => (ts.isVariableStatement(s) ? [...s.declarationList.declarations] : []))
+    .find((d) => d.pos < node.pos && d.name.getText() === 'forgettable')?.initializer;
+  if (
+    !gate ||
+    !isCallTo(gate, 'canDischargeToForget') ||
+    gate.arguments.length !== 1 ||
+    !ts.isObjectLiteralExpression(gate.arguments[0])
+  )
+    return false;
+  const fields = new Map(
+    gate.arguments[0].properties.map((p) => [
+      p.name?.text,
+      p.initializer?.getText() ?? p.name?.text,
+    ])
+  );
+  if (
+    fields.get('want') !== 'existing.want' ||
+    !['existing.obligations', 'nextObligations', 'allObligations'].includes(
+      fields.get('obligations')
+    )
+  )
+    return false;
+  const pending = fields.get('hasPendingHandoff');
+  const release = fields.get('releaseProofVerified');
+  if (withinFunction(node, 'decideCompleteHandoff')) {
+    const scope = block.getText();
+    return (
+      pending === 'remainingOtherPending' &&
+      release === 'releaseProofVerified' &&
+      scope.includes('state.pendingOutbox.some(') &&
+      scope.includes("existing.lastStatus.phase === 'absent'") &&
+      scope.includes('existing.meta.retainedExactStopProof !== null')
+    );
+  }
+  if (!withinFunction(node, 'decideApplySync')) return false;
+  const phase = (value) =>
+    inside(
+      node,
+      (n) => ts.isIfStatement(n) && n.expression.getText() === `status.phase === '${value}'`
+    );
+  return (
+    (phase('absent') &&
+      pending === 'hasPending' &&
+      release === 'true' &&
+      inside(
+        node,
+        (n) =>
+          ts.isIfStatement(n) &&
+          /^proof\.kind === '(never_started|exact_stop|epoch_replacement)'/.test(
+            n.expression.getText()
+          )
+      )) ||
+    (phase('succeeded') &&
+      pending === 'false' &&
+      release === 'false' &&
+      fields.get('lastStatus') === 'status')
+  );
+}
+
+function checkedOmission(node) {
+  if (withinFunction(node, 'toStoredRecord'))
+    return node.initializer.getText() === 'rec.forgottenAt';
+  const fn = withinFunction(node, 'decideApplySync');
+  if (
+    !fn ||
+    node.initializer.getText() !== 'observedAt' ||
+    !inside(node, (n) => ts.isForOfStatement(n) && n.expression.getText() === 'closableOmittedIds')
+  )
+    return false;
+  const prefix = fn
+    .getText()
+    .slice(0, node.getStart() - fn.getStart())
+    .replace(/\s+/g, ' ');
+  return (
+    prefix.includes(
+      'const reported = reportedById.get(row.objectId); if (reported !== undefined) {'
+    ) &&
+    prefix.includes(
+      "continue; } const forgetWasSent = row.want === 'forget' && row.meta.forgetSentRevision !== null && row.meta.forgetSentRevision >= row.desiredRevision && row.meta.forgetSentRevision <= inventory.appliedRevision; if (forgetWasSent) { closableOmittedIds.add(row.objectId);"
+    ) &&
+    prefix.split('closableOmittedIds.add(').length === 2
+  );
+}
+function checkAuthority(path, node, report) {
+  if (
+    ts.isIdentifier(node) &&
+    node.text === 'registerScopeLifetime' &&
+    path !== 'storage/db.ts' &&
+    path !== 'storage/main-read-handles.ts'
+  )
+    report('A2iii', node, 'only the scope constructor may register a lifetime');
+  if (
+    path === decide &&
+    ts.isVariableDeclaration(node) &&
+    node.initializer?.getText().includes("'forget'") &&
+    node.name.getText() === 'nextWant' &&
+    !guardedForget(node)
+  )
+    report('B-2', node, 'Forget choice bypasses closed release authority');
+  if (
+    path === decide &&
+    ts.isFunctionDeclaration(node) &&
+    node.name?.text === 'canDischargeToForget'
+  ) {
+    const body = node.body.getText().replace(/\s+/g, ' ');
+    if (
+      !body.startsWith(
+        '{ if (input.hasPendingHandoff) return false; if (input.awaitsAttachedStorageDelete) return false; if (input.obligations.some((o) => o.open)) return false;'
+      ) ||
+      !body.includes("input.want === 'run' &&") ||
+      !body.includes("input.lastStatus.phase === 'succeeded'") ||
+      !body.endsWith('return input.releaseProofVerified; }')
+    )
+      report(
+        'B-2',
+        node,
+        'Forget gate must require release or normal success and no remaining duty or handoff'
+      );
+  }
+  if (
+    path === decide &&
+    ts.isPropertyAssignment(node) &&
+    node.name.getText() === 'forgottenAt' &&
+    !['null', 'existing.forgottenAt'].includes(node.initializer.getText())
+  ) {
+    if (!checkedOmission(node))
+      report('B-2', node, 'closure requires sent and applied Forget followed by omission');
+  }
+  if (ts.isCallExpression(node)) {
+    const expr = node.expression;
+    const method = memberName(expr);
+    const receiver = expr.expression;
+    const object = receiver && memberName(receiver);
+    if (method === 'set' && object === 'hostSyncCursorByTarget') {
+      const guarded = inside(
+        node,
+        (n) =>
+          ts.isIfStatement(n) &&
+          n.thenStatement.pos <= node.pos &&
+          n.thenStatement.end >= node.end &&
+          /!replayState\.exactReplayMatched\b/.test(n.expression.getText())
+      );
+      if (path !== worker || !guarded) report('A1a', node, 'cursor update outside a new Sync');
+    }
+    if (path === worker && method === 'commitWithDecisionWord') {
+      const body = node.arguments[1];
+      if (body && /enforceHostTenureInTxHelper|applyRequest/.test(body.getText())) {
+        const calls = new Map();
+        let firstLiveCursor;
+        walk(body, (n) => {
+          if (ts.isIdentifier(n) && n.text === 'hostSyncCursorByTarget') firstLiveCursor ??= n.pos;
+          if (ts.isCallExpression(n)) {
+            const name = memberName(n.expression);
+            if (!calls.has(name)) calls.set(name, n.pos);
+          }
+        });
+        const lookup = calls.get('lookupDecidingReceiptInTx');
+        if (
+          !(
+            calls.get('readNanoHostLastSync') < lookup &&
+            (firstLiveCursor === undefined || lookup < firstLiveCursor) &&
+            lookup < calls.get('enforceHostTenureInTxHelper') &&
+            lookup < calls.get('applyRequest')
+          )
+        )
+          report('A1a', body, 'expected durable Sync coordinate, receipt, tenure, apply in order');
+        if (body.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword))
+          report('A2iv', body, 'async transaction callback');
+      }
+    }
+    if (
+      receiver?.kind === ts.SyntaxKind.ThisKeyword &&
+      method === 'request' &&
+      path !== entry &&
+      !unrelatedRequests.has(path)
+    )
+      report('A2i', node, 'request outside entry');
+    if (entryOwners.has(path)) {
+      if (method === 'structuredClone' && node.arguments[0]) {
+        const arg = node.arguments[0];
+        const fn = inside(node, ts.isFunctionLike);
+        if (fn?.parameters.some((p) => namesOf(p.name).includes(arg.getText().split(/[.[]/)[0])))
+          report('A2ii', node, 'raw parameter clone; use entry freeze');
+      }
+      if (method === 'addEventListener' && node.arguments[0]?.text === 'abort')
+        report('A2v', node, 'suppressible abort');
+      if (method === 'pauseForDataRootBackup') {
+        const fn = inside(node, ts.isFunctionLike);
+        if (fn) {
+          let count = 0;
+          walk(fn, (n) => {
+            if (isCallTo(n, method)) count++;
+          });
+          if (count > 1) report('A2iv', node, 'multiple holds instead of one access ticket');
+        }
+      }
+    }
+    if (object === 'activeConnectionByTarget' && (method === 'delete' || method === 'clear'))
+      report('A3', node, 'connection slots retain closed state');
+    if (
+      method === 'onHealthySync' &&
+      (path !== exchange || !withinFunction(node, 'exchangeSerialized'))
+    )
+      report('A3', node, 'renewal outside serialized Sync');
+    if (
+      method === 'exchangeSerialized' &&
+      (path !== exchange ||
+        !inside(
+          node,
+          (n) =>
+            ts.isTryStatement(n) &&
+            n.finallyBlock?.getText().includes('inFlightExchangeByConnection.delete')
+        ))
+    )
+      report('A3', node, 'unserialized exchange');
+    if (
+      method === 'emitSharedCommitNotice' &&
+      (path !== entry ||
+        !(withinFunction(node, 'receive') || withinFunction(node, 'reattachHostAndReopen')))
+    )
+      report('A5', node, 'only ACK or reopen can publish');
+    if (
+      object === 'readWorkerClient' &&
+      ['readSnapshot', 'readCaptureGate', 'readProductReadback'].includes(method)
+    ) {
+      const fn = withinFunction(node, 'submitRead');
+      if (
+        path !== entry ||
+        !fn ||
+        !fn
+          .getText()
+          .slice(0, node.getStart() - fn.getStart())
+          .includes('waitForDatabaseHoldReleased(')
+      )
+        report('A6', node, 'physical reader bypasses hold-aware submitRead');
+    }
+    if (
+      method === 'decideDesiredObjectTransitionCore' &&
+      (path !== decide ||
+        !withinFunction(node, 'decideDesiredObjectTransition') ||
+        !isCallTo(node.parent, 'finalizeDecisionOutput') ||
+        node.parent.arguments[2] !== node)
+    )
+      report('B-1', node, 'raw transition may feed only the single finalized decision');
+    if (method === 'applyDesiredObjectDecisionInTx') {
+      const args = node.arguments;
+      if (
+        path !== desired ||
+        !(
+          (args.length === 1 && args[0].getText() === 'decision') ||
+          (args.length === 2 &&
+            withinFunction(node, 'runDesiredTransaction') &&
+            args[0].getText() === 'sqlite' &&
+            args[1].getText() === 'decision' &&
+            inside(node, ts.isBlock)
+              ?.getText()
+              .includes('const decision = decideDesiredObjectTransition(state, event);'))
+        )
+      )
+        report('B-1', node, 'unauthorized decision apply or extra patch');
+    }
+    if (
+      exactWriteOwners.has(path) &&
+      ['insert', 'update', 'delete', 'run', 'exec'].includes(method)
+    ) {
+      if (
+        (method === 'run' || method === 'exec' || /^(db|orm)$/.test(object)) &&
+        !inside(node, (n) => isCallTo(n, 'runExactChanges'))
+      )
+        report('B-3', node, 'write without expected row count');
+    }
+    if (
+      path === desired &&
+      ['update', 'insert', 'delete'].includes(method) &&
+      node.arguments[0] &&
+      memberName(node.arguments[0]) === 'hostDesiredObjects' &&
+      !withinFunction(node, 'applyDesiredObjectDecisionInTx')
+    )
+      report('B-1', node, 'host_desired_objects mutation outside the single apply');
+    if (method === 'validateHostDesiredObjectAdmission' && path !== desired)
+      report('B-4', node, 'admission outside Core owner');
+  }
+  if (
+    ts.isPropertyAssignment(node) &&
+    node.name.getText() === '[VALIDATED_DESIRED_ADMISSION_BRAND]' &&
+    (path !== desired || !withinFunction(node, 'validateHostDesiredObjectAdmission'))
+  )
+    report('B-4', node, 'validated brand minted outside admission');
+  if (
+    ts.isPropertyAssignment(node) &&
+    node.name.getText() === 'kind' &&
+    node.initializer.text === 'complete-handoff'
+  ) {
+    const fn = withinFunction(node, 'reconcileNativeHandoffOutboxInner');
+    const before = fn && fn.getText().slice(0, node.getStart() - fn.getStart());
+    const reply = withinFunction(node, 'decideCompleteHandoff');
+    const proof = reply && reply.getText().slice(0, node.getStart() - reply.getStart());
+    const verifiedReply =
+      path === decide &&
+      node.parent.parent.name?.text === 'reply' &&
+      proof &&
+      [
+        "event.receiverDecision === 'pending'",
+        "event.receiverDecision === 'refused'",
+        "event.handoffKind === 'image-prepared' && !event.stepTerminalVerified",
+        "kind: 'complete', handoffId: event.handoffId",
+      ].every((term) => proof.includes(term));
+    if (
+      !verifiedReply &&
+      (path !== desired ||
+        !before ||
+        !['verifyNativeHandoffReceipt', 'isBoundCoreExecutionStepTerminal'].every((x) =>
+          before.includes(x)
+        ))
+    )
+      report('B-5', node, 'completion without Native and Core verification');
+  }
+  if (
+    ts.isObjectLiteralExpression(node) &&
+    entryOwners.has(path) &&
+    node.properties.some(
+      (p) =>
+        p.name?.text === 'provedNotCommitted' && p.initializer?.kind === ts.SyntaxKind.TrueKeyword
+    ) &&
+    (/tenure_mismatch/.test(node.getText()) ||
+      inside(
+        node,
+        (n) =>
+          ts.isIfStatement(n) &&
+          /isOriginalConnectionCurrent|isConnectionCurrent/.test(n.expression.getText())
+      ))
+  )
+    report('A1b', node, 'Main cannot prove non-commit from tenure');
+  if (
+    path === client &&
+    ts.isClassElement(node) &&
+    node.name &&
+    !ts.isPrivateIdentifier(node.name) &&
+    (['entry', 'openings', 'reader', 'reconciler', 'request', 'getOpeningRef'].includes(
+      node.name.text
+    ) ||
+      /@internal\b/.test(node.getFullText().slice(0, node.getLeadingTriviaWidth())))
+  )
+    report('A2i', node, 'implementation member exposed');
+  if (
+    ts.isFunctionDeclaration(node) &&
+    node.name?.text === 'getControlStoreWorkerClient' &&
+    node.type?.getText() !== 'ControlStorePort'
+  )
+    report('a', node, 'expected explicit public port');
+  if (
+    mainEntryModules.has(path) &&
+    ((ts.isParameter(node) &&
+      /^(sqlite|openReadConnection|openServerOwnerReadConnection|openReader)$/.test(
+        node.name.getText()
+      )) ||
+      (ts.isTypeReferenceNode(node) &&
+        /^(?:Database(?:\.Database)?|ServerOwnerReadConnectionOpener)$/.test(
+          node.typeName.getText()
+        )) ||
+      ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
+        memberName(node) === 'sqlite') ||
+      ((ts.isPropertySignature(node) || ts.isBindingElement(node)) &&
+        (node.propertyName ?? node.name).getText() === 'sqlite')) &&
+    !(
+      path === 'storage/core-write-ports.ts' &&
+      inside(
+        node,
+        (n) => ts.isInterfaceDeclaration(n) && n.name.text === 'CoreWriteControlStoreDecisionPort'
+      )
+    )
+  )
+    report('A2iii', node, 'Main SQLite handle, callback or injected opener');
+  if (
+    ts.isVariableDeclaration(node) &&
+    node.name.getText() === 'inFlightExchangeByConnection' &&
+    (path !== exchange || inside(node, ts.isFunctionLike))
+  )
+    report('A3', node, 'Sync lock must be module-wide');
+  if (
+    ts.isMethodDeclaration(node) &&
+    node.name.getText() === 'registerActiveConnection' &&
+    (path !== transport || !node.body?.getText().includes('connectionRevoker'))
+  )
+    report('A3', node, 'replacement must revoke prior connection');
+  if (
+    ts.isObjectLiteralExpression(node) &&
+    withinFunction(node, 'reattachHostAndReopen') &&
+    node.properties.some((p) => p.initializer?.text === 'core-write-active-connection')
+  )
+    report('A3', node, 'reopen cannot restore Ready');
+  if (
+    (ts.isStringLiteralLike(node) || ts.isTemplateHead(node)) &&
+    path !== operationTable &&
+    /^(?:close-disconnected|close-connected|close-allocated):/.test(node.text)
+  )
+    report('A4', node, 'construct occurrence with the shared codec');
+  if (
+    ts.isBinaryExpression(node) &&
+    node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
+    memberName(node.left) === 'originalKey' &&
+    entryOwners.has(path)
+  )
+    report('A7', node, 'caller key cannot override table address');
+  if (
+    ts.isPropertyAssignment(node) &&
+    node.name.getText() === 'want' &&
+    node.initializer.getText().includes('forget') &&
+    (path === decide || path === desired)
+  ) {
+    const fn = inside(node, ts.isFunctionLike);
+    if (
+      path !== decide ||
+      !(
+        (withinFunction(node, 'decideWithdrawRecord') &&
+          inside(
+            node,
+            (n) =>
+              ts.isIfStatement(n) &&
+              n.expression.getText() ===
+                "existing.contactLevel === 0 && existing.handoff.state !== 'pending'" &&
+              n.thenStatement.getText().includes('closeOpenObligations(')
+          )) ||
+        (fn &&
+          ['releaseProof', 'hasBlockingDuty', 'pendingNativeHandoff'].every((p) =>
+            fn.getText().includes(p)
+          ))
+      )
+    )
+      report('B-2', node, 'Forget must pass release, duty and handoff checks');
+  }
+  if (
+    (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) &&
+    node.type.getText() === 'ValidatedDesiredAdmission'
+  )
+    report('B-4', node, 'admission must be validated, not asserted');
+  if (
+    (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) &&
+    node.name.getText() === 'originalExecution' &&
+    (path === exchange ||
+      path === 'runtime/nanohost-session-dispatch.ts' ||
+      path === client ||
+      inside(node, (n) => isCallTo(n, 'settlePreparedImage')))
+  )
+    report('B-5', node, 'Main cannot supply original execution');
+}
+
 function check(input, mainModules = []) {
   const files = new Map([...input].filter(([path]) => production(path)));
   // Use the repository's existing workspace export resolution. Follow modules
@@ -577,6 +1087,7 @@ function check(input, mainModules = []) {
     const deps = [];
     edges.set(path, deps);
     walk(source, (node) => {
+      checkAuthority(path, node, report);
       const ref = references(node, origin);
       if (ref?.[0]) {
         const [spec, live] = ref;
@@ -620,6 +1131,10 @@ function check(input, mainModules = []) {
   const fromMain = reachable(edges, [main, ...mainModules]);
   const fromWorker = reachable(edges, workerRoots);
   const workerOnly = (path) => fromWorker.has(path) && !fromMain.has(path);
+  // The former mixed factory is now an SQL owner. No live Main edge may reach it.
+  const nativeFactory = 'storage/nanohost-core-reads.ts';
+  if (files.has(nativeFactory) && !workerOnly(nativeFactory))
+    add('A2iii', nativeFactory, 1, 'Native journal factory must be worker-only');
   for (const [path, position, detail] of wireAccess) {
     if (!workerOnly(path)) add('c', path, position, detail);
   }
@@ -854,7 +1369,7 @@ function examples() {
     [
       desired,
       stub(desired, 'applyNanoHostDesiredObjectsMutation') +
-        "import * as transitions from './desired-object-decide.js'; export function applyNanoHostDesiredObjectsMutation(){ transitions.decideDesiredObjectTransition(); db.exec('DELETE FROM host_desired_objects'); }",
+        "import * as transitions from './desired-object-decide.js'; export function applyNanoHostDesiredObjectsMutation(){ transitions.decideDesiredObjectTransition(); } function applyDesiredObjectDecisionInTx(){ runExactChanges(1, 'delete', db.delete(schema.hostDesiredObjects)); }",
     ],
     [
       receiptWrites,
@@ -874,6 +1389,8 @@ function examples() {
     ['runtime/misc.test.ts', "import Database from 'better-sqlite3';"],
   ]);
   const samples = [
+    ...w1EntrySamples,
+    ...w1StoreSamples,
     [
       'a',
       receipt,
@@ -1123,7 +1640,7 @@ function examples() {
   ];
   for (const [rule, path, red, control, omit, expectedReason] of samples) {
     const run = (text, drop) =>
-      check(new Map([...green, [path, `${drop ? '' : green.get(path)}\n${text}`]]));
+      check(new Map([...green, [path, `${drop ? '' : (green.get(path) ?? '')}\n${text}`]]));
     assert.deepEqual(run(control, false), [], `${rule} rejected its control`);
     const hits = run(red, omit);
     if (expectedReason) {

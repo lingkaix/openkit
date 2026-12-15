@@ -173,8 +173,8 @@ it.each(['reserved', 'J2 reply lost', 'carried'] as const)(
         t1: ReturnType<typeof readDurableOriginalCommitByRequestId>;
       };
       expect(await killCore()).toEqual([null, 'SIGKILL']);
-      const retained = () =>
-        readStoppedTestNanoHost({ dataRoot: root }, (sqlite) => ({
+      const retained = async () =>
+        await readStoppedTestNanoHost({ dataRoot: root }, (sqlite) => ({
           member: readT1CrashMember(sqlite, saved.attemptId),
           cover: readDurableOriginalCommitByKey(
             sqlite,
@@ -185,7 +185,7 @@ it.each(['reserved', 'J2 reply lost', 'carried'] as const)(
             `participant-never-sent:${saved.member.launchRef}`
           ),
         }));
-      expect(retained()).toEqual({ member: saved.member, neverSent: null, cover: null });
+      expect(await retained()).toEqual({ member: saved.member, neverSent: null, cover: null });
       const history = () => readT1CrashHistory(root, saved, saved.t1?.originalKey);
       const loseJ2Reply = cut === 'J2 reply lost';
       let committedWithoutReply: ReturnType<typeof retained> | undefined;
@@ -193,7 +193,7 @@ it.each(['reserved', 'J2 reply lost', 'carried'] as const)(
         expect(
           await bootT1CrashRoot(root, saved, { attemptId: saved.attemptId, mode: 'hold' })
         ).toBeNull();
-        committedWithoutReply = retained();
+        committedWithoutReply = await retained();
         expect(committedWithoutReply).toMatchObject({
           member: { state: 'disposed', operationId: null },
           cover: { committedState: 'Disposed' },
@@ -212,10 +212,10 @@ it.each(['reserved', 'J2 reply lost', 'carried'] as const)(
         saved,
         loseJ2Reply ? { attemptId: saved.attemptId, mode: 'observe' } : undefined
       );
-      if (committedWithoutReply) expect(retained()).toEqual(committedWithoutReply);
+      if (committedWithoutReply) expect(await retained()).toEqual(committedWithoutReply);
       expect(readT1CrashAttempt(root, saved.attemptId).phase).not.toBe('open');
       expect(() => readT1CrashAttempt(root, saved.attemptId, 'runtime.launch')).toThrow();
-      const after = retained();
+      const after = await retained();
       expect(after.member).toMatchObject({
         participantId: saved.member.participantId,
         launchRef: saved.member.launchRef,
@@ -260,7 +260,7 @@ it.each(['reserved', 'J2 reply lost', 'carried'] as const)(
         expect(product).toMatchObject({ id: saved.turnId, status: 'interrupted' });
       }
       expect(await bootT1CrashRoot(root, saved)).toEqual(product);
-      expect(retained()).toEqual(after);
+      expect(await retained()).toEqual(after);
       expect(history()).toEqual(afterHistory);
     } finally {
       await killCore();

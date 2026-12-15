@@ -993,6 +993,7 @@ export class KnowledgeNotebook {
   async publishAsync(input: {
     readonly baseRevision: string;
     readonly candidateRevision: string;
+    readonly revalidateInfluence?: () => Promise<void>;
     readonly beforePublish?: () => void;
   }): Promise<{ revision: string }> {
     const candidate = await this.inspectRevisionAsync(input.candidateRevision);
@@ -1006,6 +1007,7 @@ export class KnowledgeNotebook {
     ]);
     const current = await this.publishedRevisionAsync();
     if (current !== input.baseRevision) throw new NotebookError('conflict', current);
+    if (input.revalidateInfluence) await input.revalidateInfluence();
     input.beforePublish?.();
     try {
       await this.gitAsync([
@@ -1042,11 +1044,15 @@ export class KnowledgeNotebook {
 
   /** Retains the same exact create-only Proposal ref without blocking Main on Git. */
   async retainCandidateAsync(
-    input: Parameters<KnowledgeNotebook['retainCandidate']>[0] & { beforeRetain?: () => void }
+    input: Parameters<KnowledgeNotebook['retainCandidate']>[0] & {
+      revalidateInfluence?: () => Promise<void>;
+      beforeRetain?: () => void;
+    }
   ): Promise<void> {
     if (!/^[A-Za-z0-9_-]+$/.test(input.proposalId)) throw new NotebookError('invalid_request');
     const candidate = await this.inspectRevisionAsync(input.candidateRevision);
     if (!candidate.parentRevision) throw new NotebookError('invalid_request');
+    if (input.revalidateInfluence) await input.revalidateInfluence();
     input.beforeRetain?.();
     await this.gitAsync([
       'update-ref',

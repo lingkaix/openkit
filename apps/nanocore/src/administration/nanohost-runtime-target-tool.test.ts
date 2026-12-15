@@ -3,10 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { createOperationInvocation } from '../operation-composition.js';
-import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
+import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
+import type { AsyncReadResult } from '../storage/core-write-reads.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -21,14 +22,17 @@ const physicalEpoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 
 function toolFor(
   coreDb: ReturnType<typeof openCoreDb> | undefined,
-  readNanoHostTarget?: NanoHostCoreReads['readTarget']
+  readNanoHostTargetAsync?: (
+    targetId: string,
+    signal?: AbortSignal
+  ) => Promise<AsyncReadResult<NanoHostRuntimeTargetRecord | null>>
 ) {
   return createAdministrationNanoHostRuntimeTargetTool({
     coreDb,
     createOperationInvocation: (dependencies) =>
       createOperationInvocation({
         ...dependencies,
-        ...(readNanoHostTarget ? { readNanoHostTarget } : {}),
+        ...(readNanoHostTargetAsync ? { readNanoHostTargetAsync } : {}),
       }),
     actor: { kind: 'local', userId: 'usr_00000000-0000-7000-8000-000000000001' },
     lineage: {
@@ -47,9 +51,9 @@ describe('administration nanohost.runtime-target Tool', () => {
     onTestFinished(() => disposeTestStore(coreDb.dataRoot, coreDb));
     applyMigrations(coreDb);
     ensureLocalUser(coreDb);
-    const held = await toolFor(coreDb, () => ({
+    const held = await toolFor(coreDb, async () => ({
       state: 'unavailable',
-      owner: 'nanohost',
+      kind: 'recovery-required',
       reason: 'disabled',
     })).execute(
       {},
@@ -81,7 +85,16 @@ describe('administration nanohost.runtime-target Tool', () => {
     applyMigrations(coreDb);
     ensureLocalUser(coreDb);
     const storage = await openAdmittedTestNanoHost(coreDb);
-    const tool = toolFor(coreDb, createNanoHostCoreReads(storage.value.owner).readTarget);
+    const v2 = storage.value.v2;
+    if (!v2) throw new Error('Admitted NanoHost snapshot reader is missing.');
+    const tool = toolFor(coreDb, (targetId, signal) =>
+      v2.readNanoHostSnapshot(
+        'nanohost.runtime-target',
+        { targetId },
+        deadlineFromTimeoutMs(10_000),
+        signal
+      )
+    );
     const context = {
       callId: 'call_target',
       toolOccurrence: 1,

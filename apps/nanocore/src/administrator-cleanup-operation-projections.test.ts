@@ -53,6 +53,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
+import { getCoreWriteTestSeams } from './storage/core-write-test-seams.js';
 import {
   type CoreDb,
   openCoreDb,
@@ -201,8 +202,12 @@ async function fixture() {
   };
   const nanoHostStorage = await openAdmittedTestNanoHost(coreDb);
   const nanoHostCleanupOwner = { state: 'ready', value: nanoHostStorage.value.owner } as const;
-  const nativeReader = nanoHostCleanupOwner.value.read((sqlite) => sqlite);
-  if (nativeReader.state !== 'ready') throw new Error(`NanoHost reader: ${nativeReader.reason}`);
+  const opened = await nanoHostCleanupOwner.value.readSnapshot('nanohost.available', []);
+  if (opened.state !== 'ready') {
+    throw new Error(
+      `NanoHost reader: ${opened.state === 'unavailable' ? opened.reason : opened.state}`
+    );
+  }
   const dependencies = {
     nanoHostCleanupOwner,
     coreDb,
@@ -228,7 +233,6 @@ async function fixture() {
   return {
     ...dependencies,
     nanoHostStorage,
-    nativeSqlite: nativeReader.value,
     token,
     actor,
     invoke,
@@ -457,6 +461,15 @@ async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>
       }
     );
   });
+}
+
+/** The complete native tables, keyed through the admitted owner. The named read is not on this head. */
+async function readNativeTableCensus(owner: {
+  readSnapshot: Fixture['nanoHostCleanupOwner']['value']['readSnapshot'];
+}) {
+  const result = await owner.readSnapshot('nanohost.native-table-census', {});
+  if (result.state !== 'ready') throw new Error('Native table census is unavailable.');
+  return result.value;
 }
 
 /** Captures every table in one owner to detect writes during observation. */
@@ -1293,7 +1306,7 @@ describe('administrator cleanup public operation composition', () => {
   it('reads all four admitted NanoHost sources and withholds them when that owner is unavailable', async () => {
     const f = await fixture();
     await populateRuntime(f, attempt(f.coreDb));
-    const read = vi.spyOn(f.nanoHostCleanupOwner.value, 'read');
+    const read = vi.spyOn(f.nanoHostCleanupOwner.value, 'readSnapshot');
     const response = await f.json();
     expect(response.status).toBe(200);
     const ready = bounded(await response.json());
@@ -1309,7 +1322,7 @@ describe('administrator cleanup public operation composition', () => {
     expect(JSON.stringify(ready)).not.toContain(PRIVATE);
     expect(read).toHaveBeenCalledTimes(1);
 
-    read.mockReturnValue({ state: 'unavailable', owner: 'nanohost', reason: 'missing' });
+    read.mockResolvedValue({ state: 'unavailable', owner: 'nanohost', reason: 'missing' });
     const rejected = await f.json();
     expect(rejected.status).toBe(200);
     const held = bounded(await rejected.json());
@@ -1359,7 +1372,7 @@ describe('administrator cleanup public operation composition', () => {
   ])('refuses nonempty or nonobject input %j before source access', async (input) => {
     const f = await fixture();
     const coreRead = vi.spyOn(f.coreDb.sqlite, 'prepare');
-    const nativeRead = vi.spyOn(f.nanoHostCleanupOwner.value, 'read');
+    const nativeRead = vi.spyOn(f.nanoHostCleanupOwner.value, 'readSnapshot');
     await expect(f.native(input)).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
     expect(coreRead).not.toHaveBeenCalled();
     const http = await f.json(input);
@@ -1371,7 +1384,7 @@ describe('administrator cleanup public operation composition', () => {
   it('refuses caller-supplied authority before source access', async () => {
     const f = await fixture();
     const coreRead = vi.spyOn(f.coreDb.sqlite, 'prepare');
-    const nativeRead = vi.spyOn(f.nanoHostCleanupOwner.value, 'read');
+    const nativeRead = vi.spyOn(f.nanoHostCleanupOwner.value, 'readSnapshot');
     await expect(
       f.native({ actor: 'usr_00000000-0000-7000-8000-000000000001' })
     ).rejects.toMatchObject({
@@ -1523,7 +1536,7 @@ describe('administrator cleanup public operation composition', () => {
         bootstrap: { kind: 'bootstrap' as const },
       };
       const sqlRead = vi.spyOn(f.coreDb.sqlite, 'prepare');
-      const nativeRead = vi.spyOn(f.nanoHostCleanupOwner.value, 'read');
+      const nativeRead = vi.spyOn(f.nanoHostCleanupOwner.value, 'readSnapshot');
       const fileRead = vi.spyOn(fs, 'readFileSync');
       syncBuiltinESMExports();
       const error = await f
@@ -1541,14 +1554,10 @@ describe('administrator cleanup public operation composition', () => {
   it('denies publication when the administrator is revoked during a real source read', async () => {
     const f = await fixture();
     await populate(f);
-    const prepare = f.nativeSqlite.prepare.bind(f.nativeSqlite);
     let revoked = false;
-    vi.spyOn(f.nativeSqlite, 'prepare').mockImplementation((sql: string) => {
-      if (!revoked && /\bFROM\s+worker_storage_bindings\b/i.test(sql)) {
-        revoked = true;
-        revokeOpenKitAccessTokenRecord(f.coreDb, f.token.tokenId);
-      }
-      return prepare(sql);
+    getCoreWriteTestSeams().duringCleanupSourceRead('worker_storage_bindings', () => {
+      revoked = true;
+      revokeOpenKitAccessTokenRecord(f.coreDb, f.token.tokenId);
     });
     await expect(f.native()).rejects.toMatchObject({ status: 403 });
     expect(revoked).toBe(true);
@@ -1610,7 +1619,7 @@ describe('administrator cleanup public operation composition', () => {
     writeWorkspaceDeletionRequest(f.dataRoot, { ...request, phase: 'fenced' });
     writeFileSync(join(f.dataRoot, 'orphan-cleanup-canary'), PRIVATE);
     const beforeCoreRows = rows(f.coreDb.sqlite);
-    const beforeNativeRows = rows(f.nativeSqlite);
+    const beforeNativeRows = await readNativeTableCensus(f.nanoHostCleanupOwner.value);
     const beforeFiles = files(f.dataRoot);
     f.coreDb.sqlite.pragma('query_only = ON');
     const result = bounded(await f.native());
@@ -1630,7 +1639,7 @@ describe('administrator cleanup public operation composition', () => {
       )
     ).rejects.toMatchObject({ code: 'workspace_access_denied' });
     expect(rows(f.coreDb.sqlite)).toEqual(beforeCoreRows);
-    expect(rows(f.nativeSqlite)).toEqual(beforeNativeRows);
+    expect(await readNativeTableCensus(f.nanoHostCleanupOwner.value)).toEqual(beforeNativeRows);
     expect(files(f.dataRoot)).toEqual(beforeFiles);
   });
 
@@ -1651,13 +1660,7 @@ describe('administrator cleanup public operation composition', () => {
         );
         writeFileSync(path, PRIVATE);
       } else {
-        const prepare = f.nativeSqlite.prepare.bind(f.nativeSqlite);
-        vi.spyOn(f.nativeSqlite, 'prepare').mockImplementation((sql: string) => {
-          if (sql.includes('worker_backend_sessions')) {
-            throw new Database.SqliteError('unavailable_backend_sessions', 'SQLITE_ERROR');
-          }
-          return prepare(sql);
-        });
+        await getCoreWriteTestSeams().failCleanupSourceTable('worker_backend_sessions');
       }
       const result = bounded(await f.native());
       expect(result.sources.find((entry) => entry.source === source)).toMatchObject({
@@ -1895,14 +1898,14 @@ describe('administrator cleanup public operation composition', () => {
     const f = await fixture();
     const { execution } = await populate(f);
     const writer = await bindNanoHostWriter(f);
-    const concurrent = new Database(f.nativeSqlite.name, { fileMustExist: true, readonly: true });
     f.coreDb.sqlite.pragma('query_only = ON');
-    const prepare = f.nativeSqlite.prepare.bind(f.nativeSqlite);
     let committedBeforeReaderResumed = false;
     let transition: ReturnType<typeof writer.backendSession> | undefined;
     try {
-      const fault = vi.spyOn(f.nativeSqlite, 'prepare').mockImplementation((sql: string) => {
-        if (!transition && /\bFROM\s+harness_residency\b/i.test(sql)) {
+      const fault = getCoreWriteTestSeams().duringCleanupSourceRead(
+        'harness_residency',
+        async () => {
+          if (transition) return;
           // The reader has already observed the original backend row in its Native snapshot.
           transition = writer.backendSession({
             kind: 'transition',
@@ -1912,18 +1915,21 @@ describe('administrator cleanup public operation composition', () => {
             observedAt: CHANGED,
           });
           const wait = Atomics.wait(gate, 0, 0, 5000);
-          const committed = getWorkerBackendSession({ sqlite: concurrent }, execution.attemptId);
+          const committed = await f.nanoHostCleanupOwner.value.readSnapshot(
+            'nanohost.backend-session',
+            { attemptId: execution.attemptId }
+          );
           committedBeforeReaderResumed =
             wait !== 'timed-out' &&
             Atomics.load(gate, 0) === 1 &&
             Atomics.load(gate, 1) === 2 &&
             f.coreDb.sqlite.inTransaction &&
-            f.nativeSqlite.inTransaction &&
-            committed?.state === 'cleanup-pending' &&
-            committed.updatedAt === CHANGED;
+            getCoreWriteTestSeams().cleanupSnapshotInTransaction() &&
+            committed.state === 'ready' &&
+            committed.value?.state === 'cleanup-pending' &&
+            committed.value.updatedAt === CHANGED;
         }
-        return prepare(sql);
-      });
+      );
       const result = bounded(await f.native());
       expect(committedBeforeReaderResumed).toBe(true);
       expect(result.items.find((item) => item.source === 'backend-session')).toMatchObject({
@@ -1931,13 +1937,12 @@ describe('administrator cleanup public operation composition', () => {
         state: { state: 'materializing' },
         evidence: { kind: 'unknown' },
       });
-      fault.mockRestore();
+      fault.release();
       await transition;
       expect(
         bounded(await f.native()).items.find((item) => item.source === 'backend-session')
       ).toMatchObject({ sourceUpdatedAt: CHANGED, state: { state: 'cleanup-pending' } });
     } finally {
-      concurrent.close();
       await transition;
     }
   });
@@ -2002,7 +2007,9 @@ describe('administrator cleanup public operation composition', () => {
     const { request, execution } = await populate(f);
     bounded(await f.native());
     await shutdownControlStoreWorkerClient();
-    expect(f.nativeSqlite.open).toBe(false);
+    await expect(
+      f.nanoHostCleanupOwner.value.readSnapshot('nanohost.available', [])
+    ).resolves.toMatchObject({ state: 'unavailable' });
     f.coreDb.sqlite.close();
     f.coreDb = openCoreDb(f.dataRoot);
     fixtures[fixtures.length - 1]!.coreDb = f.coreDb;

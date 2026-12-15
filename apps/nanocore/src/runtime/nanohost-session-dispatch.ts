@@ -486,6 +486,10 @@ export function createProductionNanoHostSessionDispatch(
   return createNanoHostSessionDispatch(input);
 }
 
+// The same physical transport can reach more than one dispatcher. A lost Ready
+// acknowledgement cannot authorize another attempt on that transport.
+const claimedReadyConnections = new WeakSet<object>();
+
 /**
  * Creates the direct outer-session dispatcher for transport revision 5 object exchange and semantic routes.
  *
@@ -1242,15 +1246,6 @@ export function createNanoHostSessionDispatch(
       if (!storeId.success)
         throw effectTransportError(409, 'NanoHost readiness receipt store identity is invalid.');
       const receiptStoreId = storeId.data;
-      const previous = readyPhysicalConnections.get(physicalConnection);
-      if (
-        previous &&
-        (previous.physicalEpoch !== physicalEpoch || previous.receiptStoreId !== receiptStoreId)
-      )
-        throw effectTransportError(
-          409,
-          'NanoHost physical Epoch changed on the original connection.'
-        );
       if (!runtimeTarget) {
         throw new Error('NanoHost RuntimeTarget readiness composition is unavailable.');
       }
@@ -1310,6 +1305,9 @@ export function createNanoHostSessionDispatch(
       if (!native) {
         throw effectTransportError(503, 'NanoHost RuntimeTarget readiness is unavailable.');
       }
+      if (claimedReadyConnections.has(physicalConnection))
+        throw effectTransportError(409, 'NanoHost physical connection already claimed Ready.');
+      claimedReadyConnections.add(physicalConnection);
       const applied = await transitionAdmittedNanoHostRuntimeTarget(native, {
         ...observation,
         kind: 'ready',
@@ -1332,6 +1330,7 @@ export function createNanoHostSessionDispatch(
       await native.owner.releaseRefusal?.reconcile();
       requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
       await requireCurrentReadinessAsync(acceptedReadiness);
+      requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
       const tenureBinding = input.sessionAuthority.bindSessionTargetTenure?.(physicalConnection, {
         targetId: runtimeTarget.targetId,
         deploymentId: runtimeTarget.deploymentId,

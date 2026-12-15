@@ -22,7 +22,8 @@ import {
   appendWorkObservation,
   type ControlWorkObservationPreparation,
   ObservationCollectionStoppedError,
-  readControlWorkObservationTurnBinding,
+  type readAdmittedObservationCutoff,
+  type readControlWorkObservationTurnBinding,
   readWorkObservationTurnBinding,
   requireRetainedObservation,
   type WorkObservationDraft,
@@ -32,8 +33,9 @@ import { digestLlmSystemPrompt } from './system-prompt-digest.js';
 
 interface ServerCapture {
   readonly binding: ServerWorkCommandBinding;
-  readonly admission: ReturnType<FsStore['getServerTurnAdmission']>;
-  readonly read: () => ReturnType<typeof readControlWorkObservationTurnBinding>;
+  readonly admission: Awaited<ReturnType<FsStore['getServerTurnAdmission']>>;
+  readonly observation: ReturnType<typeof readControlWorkObservationTurnBinding>;
+  readonly readCutoff: () => Promise<ReturnType<typeof readAdmittedObservationCutoff>>;
   readonly append: (input: ControlWorkObservationPreparation) => Promise<unknown>;
 }
 
@@ -143,17 +145,25 @@ export async function withTurnModelCapture<T>(
     const binding = store.getServerWorkBinding();
     const write = binding?.owner.appendObservation;
     if (!binding || !write) throw serverWorkUnavailable();
-    const admission = store.getServerTurnAdmission(turn.id);
+    const admission = await store.getServerTurnAdmission(turn.id);
     if (admission.target.threadId !== turn.threadId) throw serverWorkUnavailable();
+    const observation = await store
+      .getServerWorkProducts()
+      .read('server-work.observation-binding', [turn.threadId, turn.id]);
+    if (store.getServerWorkBinding() !== binding) throw serverWorkUnavailable();
     serverWork = {
       binding,
       admission,
-      read: () => {
-        const scope = store.getServerWorkReadScope();
-        return readControlWorkObservationTurnBinding(scope.sqlite, owner, {
-          threadId: turn.threadId,
-          turnId: turn.id,
-        });
+      observation,
+      readCutoff: async () => {
+        const cutoff = await store
+          .getServerWorkProducts()
+          .read('server-work.observation-cutoff', [
+            admission.target.threadId,
+            admission.target.turnId,
+          ]);
+        if (store.getServerWorkBinding() !== binding) throw serverWorkUnavailable();
+        return cutoff;
       },
       append: async (draft) => {
         const result = await write.call(binding.owner, admission, draft);
@@ -186,7 +196,7 @@ export async function withTurnModelCapture<T>(
   try {
     try {
       const binding =
-        serverWork?.read() ??
+        serverWork?.observation ??
         readWorkObservationTurnBinding(captureDb, {
           threadId: turn.threadId,
           turnId: turn.id,
@@ -290,7 +300,10 @@ export class ModelCapture {
     if (context.workspaceDb.scope === 'core' && !context.serverWork) throw serverWorkUnavailable();
     try {
       const binding =
-        context.serverWork?.read() ?? readWorkObservationTurnBinding(context.workspaceDb, context);
+        context.serverWork?.observation ??
+        readWorkObservationTurnBinding(context.workspaceDb, context);
+      if (binding.turn.id !== context.turnId || binding.turn.threadId !== context.threadId)
+        throw new ModelCaptureError();
       if (!binding.coverage) throw new ModelCaptureError();
       this.enabled = binding.coverage.value === 'on';
     } catch (error) {

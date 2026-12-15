@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { WorkspaceBackupIdSchema, WorkspaceMoveW1ReceiptSchema } from '@openkit/app-api-schemas';
 import {
   allocateEntityId,
@@ -15,7 +16,7 @@ import {
   syncCanonicalDirectory,
 } from '@openkit/storage';
 import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
+
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { invalidateWorkspaceMembershipSnapshot } from '../auth/identity-port.js';
@@ -59,7 +60,7 @@ import {
   tryOpenImmutableArchivedWorkspaceDb,
 } from './db.js';
 import { readDataRootLayoutMarker, workspaceDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { readSingleFileSnapshot, serverStoragePath } from './lifecycle-commit-p03.js';
+import { serverStoragePath } from './lifecycle-commit-p03.js';
 import { stoppedChatAgentScopes, workspaceAgentsToDrain } from './workspace-agent-native.js';
 import { publishRetainedAgentStart } from './workspace-agent-publication.js';
 
@@ -602,70 +603,18 @@ export function readWorkspaceDrainCensus(
 }
 
 /** Counts the original runtime claims without adopting an unqualified cleanup timestamp as stop proof. */
-function readWorkspaceRuntimeCensus(
-  owner: LifecycleOwner,
+async function readWorkspaceRuntimeCensus(
+  { coreDb, workspaceId }: LifecycleOwner,
   deleting: boolean
-): { incarnations: string[]; liveSandboxes: string[]; volumes: string[] } {
-  const { coreDb, workspaceId } = owner;
-  const native = getControlStoreWorkerClient().readAdmittedNanoHost(coreDb.dataRoot, (sqlite) =>
-    readSingleFileSnapshot(sqlite, () => ({
-      incarnations: sqlite
-        .prepare(
-          'SELECT attempt_id FROM worker_backend_sessions WHERE workspace_id = ? ORDER BY attempt_id'
-        )
-        .pluck()
-        .all(workspaceId) as string[],
-      liveSandboxes: drizzle(sqlite)
-        .values<string[]>(sql`
-          WITH sandbox_owners AS (
-            SELECT sandbox.sandbox_runtime_id, session.workspace_id
-            FROM sandbox_runtime_records sandbox JOIN worker_backend_sessions session
-              ON session.sandbox_binding_ref = sandbox.sandbox_binding_ref
-              AND session.runtime_target_id = sandbox.runtime_target_id
-              AND session.origin_physical_epoch = sandbox.origin_physical_epoch
-            UNION
-            SELECT harness.sandbox_runtime_id, binding.workspace_id
-            FROM harness_instance_records harness JOIN harness_handles binding
-              ON binding.harness_instance_id = harness.harness_instance_id
-          )
-          SELECT sandbox_runtime_id FROM sandbox_runtime_records sandbox
-          WHERE sandbox.lifecycle_state <> 'stopped' AND (NOT EXISTS (
-            SELECT 1 FROM sandbox_owners o WHERE o.sandbox_runtime_id = sandbox.sandbox_runtime_id
-          ) OR EXISTS (
-            SELECT 1 FROM sandbox_owners o WHERE o.sandbox_runtime_id = sandbox.sandbox_runtime_id
-              AND o.workspace_id = ${workspaceId}
-          ))
-          UNION
-          SELECT attempt_id FROM worker_backend_sessions WHERE workspace_id = ${workspaceId}
-            AND (state <> 'cleaned' OR physical_cleaned_at IS NULL)
-          ORDER BY 1
-        `)
-        .flat(),
-      volumes: sqlite
-        .prepare(
-          deleting
-            ? "SELECT storage_ref FROM worker_storage_bindings WHERE workspace_id = ? AND state <> 'purged' ORDER BY storage_ref"
-            : "SELECT storage_ref FROM worker_storage_bindings WHERE workspace_id = ? AND state NOT IN ('idle', 'purged') ORDER BY storage_ref"
-        )
-        .pluck()
-        .all(workspaceId) as string[],
-    }))
+) {
+  const native = await getControlStoreWorkerClient().readNanoHostSnapshot(
+    coreDb.dataRoot,
+    'nanohost.core-archive-census',
+    [workspaceId, deleting]
   );
   if (native.state !== 'ready')
     throw workspaceLifecycleConflict('Workspace runtime census is unavailable.');
-  const submitted = coreDb.sqlite
-    .prepare(`
-    SELECT a.attempt_id FROM scheduler_execution_attempts a
-    JOIN scheduler_admission_entries q ON q.queue_entry_id = a.queue_entry_id
-    WHERE a.workspace_id = ? AND q.backend_id = 'nanohost' AND
-      (a.phase <> 'closed' OR a.disposition <> 'not_accepted')
-  `)
-    .pluck()
-    .all(workspaceId) as string[];
-  return {
-    ...native.value,
-    incarnations: [...new Set([...native.value.incarnations, ...submitted])],
-  };
+  return native.value;
 }
 
 /** Supplies current Workspace authority to the existing native Goal closeout preparation. */
@@ -688,13 +637,14 @@ export function planWorkspaceGoalStops(
 }
 
 /** Builds existing native Goal cancellation and Pending denial tuples from the frozen selected generation. */
-function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor) {
+async function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor) {
   const { coreDb, workspaceId, store } = owner;
   if (!store) throw workspaceLifecycleConflict('Workspace child operations are unavailable.');
-  const runtime = readWorkspaceRuntimeCensus(owner, false);
+  const runtime = await readWorkspaceRuntimeCensus(owner, false);
+  const census = await readLiveWorkspaceDrainCensus(coreDb, coreDb.dataRoot, workspaceId, 'plan');
+  admitWorkspaceLifecycle(owner, actor);
   const db = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
   try {
-    const census = readWorkspaceDrainCensus(db, coreDb, undefined, 'plan');
     // A Turn interrupt can leave its AgentSession and Sandbox resident. U1 has no exact
     // stop command for those live objects. Let their owners settle before retrying W4.
     const unsupported = [
@@ -727,14 +677,56 @@ export function readWorkspaceDrainCensusAtRoot(
   coreDb: CoreDb,
   dataRoot: string,
   workspaceId: string,
-  readNativeEvidence?: ReadCheckpointNativeEvidence
+  readNativeEvidence?: ReadCheckpointNativeEvidence,
+  phase: 'plan' | 'verify' = 'verify'
 ): string[] {
   const db = openWorkspaceReadDb(dataRoot, workspaceId);
   try {
-    return readWorkspaceDrainCensus(db, coreDb, readNativeEvidence);
+    return readWorkspaceDrainCensus(db, coreDb, readNativeEvidence, phase);
   } finally {
     db.sqlite.close();
   }
+}
+
+/** Only unresolved checkpoint decisions need the Native cut. Recheck the exact leases and all
+ * Workspace facts after that read; never hold a Workspace reader over the await. */
+export async function readLiveWorkspaceDrainCensus(
+  coreDb: CoreDb,
+  dataRoot: string,
+  workspaceId: string,
+  phase: 'plan' | 'verify' = 'verify'
+) {
+  const requests: Parameters<ReadCheckpointNativeEvidence>[] = [];
+  const initial = readWorkspaceDrainCensusAtRoot(
+    coreDb,
+    dataRoot,
+    workspaceId,
+    (turnId, leases) => {
+      requests.push([turnId, leases]);
+      return undefined;
+    },
+    phase
+  );
+  if (!requests.length) return initial;
+  const result = await getControlStoreWorkerClient().readNanoHostSnapshot(
+    coreDb.dataRoot,
+    'nanohost.checkpoint-effects',
+    [requests]
+  );
+  if (result.state !== 'ready') return initial;
+  const evidence = new Map(
+    requests.map(([turnId, leases], index) => [turnId, { leases, found: result.value[index] }])
+  );
+  return readWorkspaceDrainCensusAtRoot(
+    coreDb,
+    dataRoot,
+    workspaceId,
+    (turnId, leases) => {
+      const row = evidence.get(turnId);
+      return row && isDeepStrictEqual(row.leases, leases) ? row.found : undefined;
+    },
+    phase
+  );
 }
 
 /** Plans native Goal closeout tuples from an existing read-only Workspace root. */
@@ -762,7 +754,7 @@ async function finishArchive(
   try {
     // U1 has no receiver proof tagged to this generation and frozen membership. A retired
     // incarnation therefore keeps W5 closed until such proof can be consumed.
-    const runtime = readWorkspaceRuntimeCensus(owner, false);
+    const runtime = await readWorkspaceRuntimeCensus(owner, false);
     if (runtime.incarnations.length || runtime.liveSandboxes.length || runtime.volumes.length)
       return fact;
     if (!owner.store || readBlockers({ ...owner, store: owner.store, operation: 'capture' }).length)
@@ -772,7 +764,8 @@ async function finishArchive(
       workspaceId,
       freeze
     );
-    if (readWorkspaceDrainCensusAtRoot(coreDb, coreDb.dataRoot, workspaceId).length) return fact;
+    if ((await readLiveWorkspaceDrainCensus(coreDb, coreDb.dataRoot, workspaceId)).length)
+      return fact;
   } catch {
     // The durable W4 commit survives a failed checkpoint and keeps ordinary admission closed.
     return fact;
@@ -1124,7 +1117,11 @@ export async function reapDeletedWorkspace(
     const client = getControlStoreWorkerClient();
     // The offline boot reaper can remove files without the Native owner. Its later admitted
     // maintenance pass still owes V5/V6, regardless of whether that tree survives.
-    if (client.readAdmittedNanoHost(coreDb.dataRoot, () => true).state !== 'ready') return false;
+    if (
+      (await client.readNanoHostSnapshot(coreDb.dataRoot, 'nanohost.available', [])).state !==
+      'ready'
+    )
+      return false;
     await client.harnessLifecycle(
       `server-owner:${serverStoragePath(coreDb.dataRoot, 'nanohost')}`,
       {
@@ -1222,7 +1219,7 @@ export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, dele
           (fact.state !== 'archiving' || Boolean(fact.deleteAfter) !== deleteAfter)
         )
           throw workspaceLifecycleConflict('Workspace is ineligible for this archive command.');
-        const planned = planArchiveChildCommands(owner, actor);
+        const planned = await planArchiveChildCommands(owner, actor);
         if (fact.state === 'active')
           fact = await commitWorkspaceLifecycle(owner, freeze, 'W4', fact, { actor, deleteAfter });
         const client = getControlStoreWorkerClient();
