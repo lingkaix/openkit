@@ -358,6 +358,91 @@ function validatePreparedImageIdentityFromMeta(meta: Record<string, unknown> | n
 }
 
 /**
+ * B-F7 / B-F9: Locates the durable Core `image.acquire` execution step for `requestId` directly
+ * from `control_executions` + `control_execution_steps` (independent of any mirror in
+ * `host_desired_objects.settlement_meta_json`).
+ */
+function findDurableImageAcquireStepRef(
+  db: CoreDb,
+  requestId: string
+):
+  | { readonly kind: 'none' }
+  | { readonly kind: 'ambiguous' }
+  | { readonly kind: 'found'; readonly executionId: string; readonly stepId: string } {
+  const rows = drizzle(db.sqlite)
+    .select({
+      executionId: controlExecutionSteps.executionId,
+      stepId: controlExecutionSteps.stepId,
+      invocationJson: controlExecutionSteps.invocationJson,
+    })
+    .from(controlExecutionSteps)
+    .innerJoin(controlExecutions, eq(controlExecutions.id, controlExecutionSteps.executionId))
+    .where(eq(controlExecutions.definitionVersion, CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION))
+    .all();
+  const matches: Array<{ readonly executionId: string; readonly stepId: string }> = [];
+  for (const row of rows) {
+    try {
+      const invocation = JSON.parse(row.invocationJson) as {
+        readonly carriage?: { readonly operation?: unknown; readonly requestId?: unknown };
+      };
+      if (
+        invocation.carriage?.operation === 'image.acquire' &&
+        invocation.carriage?.requestId === requestId
+      ) {
+        matches.push({ executionId: row.executionId, stepId: row.stepId });
+      }
+    } catch {
+      // Unparseable invocationJson cannot match by carriage.requestId here.
+    }
+  }
+  if (matches.length === 0) return { kind: 'none' };
+  if (matches.length > 1) return { kind: 'ambiguous' };
+  const match = matches[0]!;
+  return { kind: 'found', executionId: match.executionId, stepId: match.stepId };
+}
+
+function resolveDurableImageAcquireBinding(
+  db: CoreDb,
+  input: {
+    readonly targetId: string;
+    readonly objectId: string;
+    readonly meta: Record<string, unknown> | null;
+  }
+): ReturnType<typeof resolveCoreExecutionStepBinding> {
+  const direct = resolveCoreExecutionStepBinding(db, {
+    kind: 'image.acquire',
+    targetId: input.targetId,
+    objectId: input.objectId,
+    meta: input.meta,
+    requireOpen: false,
+    expectedImageReference: null,
+  });
+  if (direct.kind !== 'none') return direct;
+  const durable = findDurableImageAcquireStepRef(db, input.objectId);
+  if (durable.kind === 'none') return direct;
+  if (durable.kind === 'ambiguous') {
+    return {
+      kind: 'invalid',
+      reason: `Multiple Core image.acquire execution steps exist for requestId ${input.objectId}.`,
+    };
+  }
+  return resolveCoreExecutionStepBinding(db, {
+    kind: 'image.acquire',
+    targetId: input.targetId,
+    objectId: input.objectId,
+    meta: {
+      ...(input.meta ?? {}),
+      originalExecutionRef: {
+        executionId: durable.executionId,
+        stepId: durable.stepId,
+      },
+    },
+    requireOpen: false,
+    expectedImageReference: null,
+  });
+}
+
+/**
  * B-4 / B-5: Resolves `meta.originalExecutionRef` directly against `control_executions` AND
  * `control_execution_steps`. Distinguishes valid absence (`none`), verified fact-table binding
  * (`bound`), and invalid/mismatched/missing reference (`invalid`). Missing step target never matches.
@@ -874,13 +959,10 @@ export function createCoreHostObligationHooks(
       if (!writers.settleImageResult || !observer) return null;
       const validated = validatePreparedImageIdentityFromMeta(meta);
       if (!validated.ok || validated.identity.operation !== 'image.acquire') return null;
-      const binding = resolveCoreExecutionStepBinding(db, {
-        kind: 'image.acquire',
+      const binding = resolveDurableImageAcquireBinding(db, {
         targetId: observer.targetId,
         objectId,
         meta,
-        requireOpen: false,
-        expectedImageReference: null,
       });
       if (binding.kind !== 'bound') return null;
       const imageResultInput: ControlCoreImageResult = {
@@ -1232,13 +1314,10 @@ export function createCoreHostObligationHooks(
         return noSettle();
       }
       if (transition.obligationKind === 'image-acquire') {
-        const binding = resolveCoreExecutionStepBinding(db, {
-          kind: 'image.acquire',
+        const binding = resolveDurableImageAcquireBinding(db, {
           targetId,
           objectId,
           meta,
-          requireOpen: false,
-          expectedImageReference: null,
         });
         if (binding.kind !== 'bound') return noSettle();
         if (terminalState === 'cancelled' || terminalState === 'unknown') {
@@ -1331,26 +1410,25 @@ export function createCoreHostObligationHooks(
       return true;
     },
     hasOpenImageAcquireObligation(meta, expectedObjectId, expectedTargetId) {
-      const binding = resolveCoreExecutionStepBinding(db, {
-        kind: 'image.acquire',
+      const binding = resolveDurableImageAcquireBinding(db, {
         targetId: expectedTargetId,
         objectId: expectedObjectId,
         meta,
-        requireOpen: false,
-        expectedImageReference: null,
       });
+      if (binding.kind === 'invalid') {
+        // Fail closed: a durable image.acquire step exists for this objectId but could not be
+        // cleanly bound to this target/meta; never treat the obligation as closed/absent.
+        return true;
+      }
       return (
         binding.kind === 'bound' && binding.rootPhase !== 'closed' && binding.stepState === 'intent'
       );
     },
     isCancelledImageAcquireStep(meta, expectedObjectId, expectedTargetId) {
-      const binding = resolveCoreExecutionStepBinding(db, {
-        kind: 'image.acquire',
+      const binding = resolveDurableImageAcquireBinding(db, {
         targetId: expectedTargetId,
         objectId: expectedObjectId,
         meta,
-        requireOpen: false,
-        expectedImageReference: null,
       });
       return binding.kind === 'bound' && binding.stepState === 'cancelled';
     },
