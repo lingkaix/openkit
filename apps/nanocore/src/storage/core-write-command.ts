@@ -535,7 +535,7 @@ function cloneAndFreezePlainValue(
     if (!types.isUint8Array(value)) {
       throw new CoreWriteEntryError(
         'forbidden_value',
-        `Unsupported typed-array view "${value.constructor.name}"; only Uint8Array and ArrayBuffer are accepted.`
+        'Unsupported typed-array view; only Uint8Array and ArrayBuffer are accepted.'
       );
     }
     return copyGenuineUint8Array(value, caps, counters);
@@ -1075,56 +1075,12 @@ export function freezeBarrierEntry<Entry extends WorkerBarrierEntry>(
 /** Alias matching the static entry-copy vocabulary for barrier inputs. */
 export const freezeBarrierInput = freezeBarrierEntry;
 
-const LIVE_HANDLE_METHOD_NAMES = new Set<string>([
-  'close',
-  'dispose',
-  'destroy',
-  'write',
-  'read',
-  'submitWrite',
-  'publish',
-  'emit',
-  'send',
-  'open',
-  'transitionRuntimeTarget',
-  'applySync',
-  'readSnapshot',
-  'awaitPublished',
-  'revokeSessionSynchronously',
-  'readTarget',
-]);
-
-function isLiveRuntimeHandlePlainObject(value: Record<PropertyKey, unknown>): boolean {
-  let fnCount = 0;
-  let live = false;
-  for (const key of Reflect.ownKeys(value)) {
-    const desc = Object.getOwnPropertyDescriptor(value, key);
-    if (!desc || 'get' in desc || 'set' in desc || !('value' in desc)) {
-      return false;
-    }
-    const v = desc.value;
-    if (v !== null && (typeof v === 'object' || typeof v === 'function') && types.isProxy(v)) {
-      throw new CoreWriteEntryError('accessor_or_proxy', 'Proxy values are refused at entry.');
-    }
-    if (key === 'inFlightReads' && types.isSet(v)) live = true;
-    if (key === 'buffer' && typeof v === 'object' && v !== null && types.isSharedArrayBuffer(v)) {
-      live = true;
-    }
-    if (typeof v === 'function') {
-      fnCount += 1;
-      if (fnCount >= 2 || (typeof key === 'string' && LIVE_HANDLE_METHOD_NAMES.has(key))) {
-        live = true;
-      }
-    }
-  }
-  return live;
-}
-
 function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unknown {
-  if (value === null || typeof value !== 'object') return value;
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
   if (types.isProxy(value)) {
     throw new CoreWriteEntryError('accessor_or_proxy', 'Entry input must not be a Proxy.');
   }
+  if (typeof value === 'function') return value;
   if (isFrozenCoreWriteCommand(value)) return value;
   if (seen.has(value)) return seen.get(value);
 
@@ -1211,13 +1167,13 @@ function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unkno
       value instanceof Error ||
       value instanceof RegExp ||
       value instanceof URL ||
-      value instanceof Date ||
+      types.isDate(value) ||
       value instanceof Map ||
       value instanceof Set ||
       value instanceof Promise ||
       (typeof MessagePort !== 'undefined' && value instanceof MessagePort)
     ) {
-      return value instanceof Date ? new Date(value.getTime()) : value;
+      return types.isDate(value) ? new Date(Date.prototype.getTime.call(value)) : value;
     }
     // Reject arbitrary non-plain class instances (and any prototype accessors) without reading getters (R2 / RA01).
     throw new CoreWriteEntryError(
@@ -1227,7 +1183,8 @@ function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unkno
   }
 
   const record = value as Record<PropertyKey, unknown>;
-  if (currentScopeLifetime(record) || isLiveRuntimeHandlePlainObject(record)) {
+  // A field name or a method is not evidence that this envelope is an issued live handle.
+  if (currentScopeLifetime(record)) {
     return value;
   }
 
