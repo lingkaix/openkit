@@ -27,14 +27,11 @@ import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import type { FsStore } from '../lib/store.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import { readOriginalTurnRun } from '../storage/turn-launch-records.js';
 import { findNamedAgentEnvironmentPackageSnapshotAsync } from './aep-snapshot-ledger.js';
-import {
-  getWorkerBackendSession,
-  type WorkerBackendSessionRecord,
-} from './worker-backend-session-records.js';
-import { getWorkerStorageBindingForSandbox } from './worker-storage-binding-records.js';
+import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
+
 import { workerStorageScopeDigest } from './worker-storage-bindings.js';
 import {
   listWorkspaceReconciliationRecords,
@@ -228,9 +225,9 @@ export async function hasPendingWorkspaceCapture(
     const metadata = await readWorkspaceCaptureMetadata(db.dataRoot, db.workspaceId, collectionId);
     if (!metadata && !prior) continue;
     fullOwner ??=
-      requireNanoHostObservation(coreDb, (sqlite) =>
-        getWorkerBackendSession({ sqlite }, anchor.attemptId)
-      ) ?? undefined;
+      (await requireNanoHostSnapshot(coreDb, 'nanohost.backend-session', {
+        attemptId: anchor.attemptId,
+      })) ?? undefined;
     const owner = fullOwner;
     if (
       !owner ||
@@ -287,9 +284,9 @@ export async function hasPendingWorkspaceCapture(
       if (!isDeepStrictEqual(coordinates, expected))
         throw new Error('Workspace capture retained original identity conflicts.');
     } else {
-      const hold = requireNanoHostObservation(coreDb, (sqlite) =>
-        getWorkerStorageBindingForSandbox({ sqlite }, owner)
-      );
+      const hold = await requireNanoHostSnapshot(coreDb, 'nanohost.sandbox-storage', [
+        owner.sandboxBindingRef,
+      ]);
       if (hold) {
         if (
           hold.storageRef !== expected.storageRef ||

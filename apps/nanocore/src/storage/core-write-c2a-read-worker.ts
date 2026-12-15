@@ -113,7 +113,10 @@ import {
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
-import { getCommandRequestRecordFromDb } from './command-request-records.js';
+import {
+  getCommandRequestRecordFromDb,
+  readAppliedNanoHostPhysicalEpochFence,
+} from './command-request-records.js';
 import { readCommunicationDisclosure } from './communication-disclosure-native.js';
 import { readChannelInboundProof } from './communication-inbound-native.js';
 import {
@@ -260,6 +263,11 @@ function residentLaunches(sqlite: Database.Database, sandboxBindingRef: string) 
     .flat();
 }
 const localOwnerQueries = {
+  'nanohost.physical-epoch-fence': (
+    sqlite: Database.Database,
+    placement: Parameters<typeof readAppliedNanoHostPhysicalEpochFence>[0],
+    fenceRef: string | null
+  ) => readAppliedNanoHostPhysicalEpochFence(placement, fenceRef, sqlite),
   'nanohost.unknown-close': (
     sqlite: Database.Database,
     binding: {
