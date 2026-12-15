@@ -35,6 +35,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import { observeCoreWriteEntry } from '../storage/core-write-test-points.js';
 import {
   type CoreDb,
   openBootVerifiedWorkspaceDb,
@@ -2562,16 +2563,18 @@ describe('first-release worker faults (real Core crossings)', () => {
           }
           return pause(path);
         });
-      type FinalClient = { workerControlFinalStage(...args: unknown[]): Promise<unknown> };
-      const stages = client as unknown as FinalClient;
-      const finalStage = stages.workerControlFinalStage.bind(stages);
-      const finalSpy = vi
-        .spyOn(stages, 'workerControlFinalStage')
-        .mockImplementation(async (...args) => {
-          const stage = args[2] as { kind: string };
-          if (stage.kind === 'settle') finalPosts += 1;
-          return finalStage(...args);
-        });
+      // v101 posts Native settle as worker-control-final-status on the NanoHost
+      // server-owner database (stage nanohost-native-sql). Intake and observe
+      // post on Core and must not count. The sealed client no longer exposes
+      // workerControlFinalStage.
+      const stopSettleWatch = observeCoreWriteEntry((event) => {
+        if (
+          event.kind === 'enqueue' &&
+          event.operation === 'worker-control-final-status' &&
+          event.databaseKey.startsWith('server-owner:')
+        )
+          finalPosts += 1;
+      });
       // A losing branch cannot clean up an unproved physical state. Keep this refusal independent
       // of Native settle so a mistaken failure post can finish and be detected after reopen.
       const executor = f.turnExecutor as unknown as { cleanupBackendLifecycle(): Promise<void> };
@@ -2733,7 +2736,7 @@ describe('first-release worker faults (real Core crossings)', () => {
         if (!f.isSettled()) await vi.advanceTimersByTimeAsync(600_000);
         await f.close();
         closeSpy.mockRestore();
-        finalSpy.mockRestore();
+        stopSettleWatch();
         pauseSpy.mockRestore();
         cleanup?.mockRestore();
         waitSpy.mockRestore();
@@ -4065,7 +4068,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
       } else {
         // An already admitted original reply can reach this new dispatcher. Do not allocate
         // a second Vault generation for the same Epoch just to present those delayed bytes.
-        const current = nanoHostStorage.value.owner.readRuntimeTarget(target.targetId);
+        const current = await nanoHostStorage.value.owner.readRuntimeTarget(target.targetId);
         if (
           current.state !== 'ready' ||
           !current.value ||
