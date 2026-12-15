@@ -10,7 +10,10 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { withServerWorkProducer } from '../storage/server-work-command.js';
-import { openServerWorkProductReadHandle } from '../storage/server-work-product-reads.js';
+import {
+  readServerWorkProducts,
+  serverWorkProductScope,
+} from '../storage/server-work-product-reads.js';
 import {
   type ControlWorkObservationPreparation,
   readControlWorkObservations,
@@ -23,6 +26,22 @@ import { FsStore } from './store.js';
 
 const actor = { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' } as const;
 
+function readServerWorkDb<T>(dataRoot: string, read: (sqlite: Database.Database) => T): T {
+  const sqlite = new Database(serverWorkProductScope(dataRoot).path, {
+    fileMustExist: true,
+    readonly: true,
+  });
+  try {
+    return read(sqlite);
+  } finally {
+    sqlite.close();
+  }
+}
+
+function openServerWorkMutator(dataRoot: string): Database.Database {
+  return new Database(serverWorkProductScope(dataRoot).path, { fileMustExist: true });
+}
+
 const authority = { actor, credentialRef: null };
 const serverOwner = { kind: 'server' } as const;
 const held = { code: 'operation_storage_unavailable', status: 503 };
@@ -30,31 +49,28 @@ const held = { code: 'operation_storage_unavailable', status: 503 };
 function serverFixture(coreDb: CoreDb) {
   const { dataRoot } = coreDb;
   let opening: Awaited<ReturnType<typeof openTestServerWork>> | undefined;
-  const readers: Array<Awaited<ReturnType<typeof openTestServerWork>>['reader']> = [];
-  const closeReaders = () => {
-    for (const reader of readers.splice(0)) reader.close();
-    opening = undefined;
-  };
   return {
     async open() {
       ensureLocalUser(coreDb);
       opening = await openTestServerWork(coreDb);
-      readers.push(opening.reader);
       return opening.store;
     },
     async reopen() {
       if (!opening) throw new Error('The Server fixture must be open.');
-      const result = await openServerWorkProductReadHandle(dataRoot, getControlStoreWorkerClient());
+      const result = await readServerWorkProducts(dataRoot, getControlStoreWorkerClient());
       if (result.state !== 'ready') throw new Error(result.reason);
-      readers.push(result.value);
-      return new FsStore({ dataRoot, serverWorkReader: result.value, serverWork: opening.binding });
+      return new FsStore({
+        dataRoot,
+        serverWorkProducts: result.value,
+        serverWork: opening.binding,
+      });
     },
     async stop() {
-      closeReaders();
+      opening = undefined;
       await getControlStoreWorkerClient().shutdown();
     },
     async dispose() {
-      closeReaders();
+      opening = undefined;
       await disposeTestStore(dataRoot, coreDb);
     },
   };
@@ -93,7 +109,11 @@ describe('Server-owned canonical history', () => {
         event: 'item.completed',
         threadId: thread.id,
         turnId: turn.id,
-        data: { type: 'item-completed', itemId: item.id, item: store.getServerItemById(item.id) },
+        data: {
+          type: 'item-completed',
+          itemId: item.id,
+          item: await store.getServerItemById(item.id),
+        },
       });
       store.emitServerTurnEvent(turn.id, event);
       await store.updateServerTurn(turn.id, {
@@ -101,41 +121,50 @@ describe('Server-owned canonical history', () => {
         completedAt: new Date().toISOString(),
       });
       const reopened = await fixture.reopen();
-      expect(reopened.getServerThread(thread.id)).toMatchObject({
+      const completedTurn = await reopened.getServerTurnById(turn.id);
+      expect(await reopened.getServerThread(thread.id)).toMatchObject({
         ...thread,
         preview: 'Maintain',
         updatedAt: turn.startedAt,
       });
-      expect(reopened.getServerTurn(thread.id, turn.id).status).toBe('completed');
-      expect(reopened.listServerThreadTurns(thread.id).flatMap((turn) => turn.items)).toEqual([
-        expect.objectContaining({ text: 'Retained' }),
-      ]);
-      expect(reopened.getServerTurnTranscript(turn.id)).toEqual([
+      expect((await reopened.getServerTurn(thread.id, turn.id)).status).toBe('completed');
+      expect(
+        (await reopened.listServerThreadTurns(thread.id)).flatMap((turn) => turn.items)
+      ).toEqual([expect.objectContaining({ text: 'Retained' })]);
+      expect(await reopened.getServerTurnTranscript(turn.id)).toEqual([
         event,
         expect.objectContaining({
           event: 'turn.completed',
           data: {
             type: 'turn-completed',
             stopReason: 'completed',
-            turn: reopened.getServerTurnById(turn.id),
+            turn: completedTurn,
           },
         }),
       ]);
       expect(reopened.listThreads(workspace.id)).toEqual([workspaceThread]);
       expect(reopened.listWorkspaceItemRevisions(workspace.id)).toEqual([]);
-      expect(reopened.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'server', value: 'on' });
+      expect(await reopened.getTurnCaptureCoverage(turn.id)).toEqual({
+        scope: 'server',
+        value: 'on',
+      });
       expect(() => reopened.getTurnById(turn.id)).toThrow('Turn not found');
-      const sqlite = store.getServerWorkReadScope().sqlite;
-      const retained = sqlite
-        .prepare('SELECT record_json FROM control_threads WHERE id=?')
-        .get(thread.id) as { record_json: string };
+      const retained = readServerWorkDb(
+        dataRoot,
+        (sqlite) =>
+          sqlite.prepare('SELECT record_json FROM control_threads WHERE id=?').get(thread.id) as {
+            record_json: string;
+          }
+      );
       expect(retained.record_json).not.toContain('workspaceId');
       expect(
-        sqlite
-          .prepare(
-            "SELECT revision FROM control_product_entries WHERE kind='item' AND id=? ORDER BY revision"
-          )
-          .all(item.id)
+        readServerWorkDb(dataRoot, (sqlite) =>
+          sqlite
+            .prepare(
+              "SELECT revision FROM control_product_entries WHERE kind='item' AND id=? ORDER BY revision"
+            )
+            .all(item.id)
+        )
       ).toEqual([{ revision: 1 }, { revision: 2 }]);
     } finally {
       await fixture.dispose();
@@ -173,7 +202,7 @@ describe('Server-owned canonical history', () => {
         },
       };
       const binding = store.getServerWorkBinding()!;
-      const admission = store.getServerTurnAdmission(turn.id);
+      const admission = await store.getServerTurnAdmission(turn.id);
       const submit = (input: ControlWorkObservationPreparation) =>
         withServerWorkProducer(binding, () => binding.owner.appendObservation!(admission, input));
       const append = async (input: ControlWorkObservationPreparation) => {
@@ -181,8 +210,10 @@ describe('Server-owned canonical history', () => {
         if (result.state !== 'ready') throw new Error(result.reason);
         return result.value;
       };
-      const read = (current: FsStore) =>
-        readControlWorkObservations(current.getServerWorkReadScope().sqlite, serverOwner, owner);
+      const read = () =>
+        readServerWorkDb(dataRoot, (sqlite) =>
+          readControlWorkObservations(sqlite, serverOwner, owner)
+        );
       const first = await append({
         ...owner,
         observation: environment,
@@ -231,18 +262,17 @@ describe('Server-owned canonical history', () => {
         createdAt: '2026-10-20T00:00:02.000Z',
         sha256: createHash('sha256').update(bytes).digest('hex'),
       };
-      const readBody = (current: FsStore) =>
-        readWorkObservationBody(
-          { scope: 'server-work', dataRoot, sqlite: current.getServerWorkReadScope().sqlite },
-          body
+      const readBody = () =>
+        readServerWorkDb(dataRoot, (sqlite) =>
+          readWorkObservationBody({ scope: 'server-work', dataRoot, sqlite }, body)
         );
-      const retained = read(store);
+      const retained = read();
       expect(retained.map((value) => [value.seq, value.type])).toEqual([
         [1, 'env.bound'],
         [2, 'model.observed'],
         [3, 'content.published'],
       ]);
-      expect(Buffer.from(readBody(store)!)).toEqual(bytes);
+      expect(Buffer.from(readBody()!)).toEqual(bytes);
       await expect(
         append({
           ...owner,
@@ -259,9 +289,9 @@ describe('Server-owned canonical history', () => {
           bodies: [],
         })
       ).rejects.toThrow();
-      expect(read(store)).toEqual(retained);
+      expect(read()).toEqual(retained);
       // Deliberate native failure follows genuine public Thread, Turn and observation admission.
-      const mutator = new Database(store.getServerWorkReadScope().path, { fileMustExist: true });
+      const mutator = openServerWorkMutator(dataRoot);
       try {
         mutator.exec(`CREATE TRIGGER refuse_server_observation BEFORE INSERT ON control_work_observations
         BEGIN SELECT RAISE(ABORT, 'injected Server observation refusal'); END`);
@@ -276,19 +306,19 @@ describe('Server-owned canonical history', () => {
         mutator.exec('DROP TRIGGER IF EXISTS refuse_server_observation');
         mutator.close();
       }
-      expect(read(store)).toEqual(retained);
-      expect(Buffer.from(readBody(store)!)).toEqual(bytes);
+      expect(read()).toEqual(retained);
+      expect(Buffer.from(readBody()!)).toEqual(bytes);
       await store.updateServerTurn(turn.id, {
         status: 'completed',
         completedAt: '2026-10-20T00:00:03.000Z',
       });
-      const sealed = read(store);
+      const sealed = read();
       expect(sealed.at(-1)).toMatchObject({ type: 'turn.reap', payload: { reason: 'completed' } });
       await fixture.stop();
       const restarted = await fixture.open();
-      expect(restarted.getServerTurnById(turn.id).status).toBe('completed');
-      expect(read(restarted)).toEqual(sealed);
-      expect(Buffer.from(readBody(restarted)!)).toEqual(bytes);
+      expect((await restarted.getServerTurnById(turn.id)).status).toBe('completed');
+      expect(read()).toEqual(sealed);
+      expect(Buffer.from(readBody()!)).toEqual(bytes);
     } finally {
       await fixture.dispose();
     }
@@ -304,13 +334,13 @@ describe('Server-owned canonical history', () => {
       const thread = await store.createServerThread('Server', undefined, undefined, authority);
       const turn = await store.createServerTurn(thread.id, 'Work', actor);
       const reopened = await fixture.reopen();
-      expect(reopened.getServerTurnById(turn.id).status).toBe('running');
+      expect((await reopened.getServerTurnById(turn.id)).status).toBe('running');
       await expect(
         reopened.createServerTurn(thread.id, 'Skipped: busy', actor, null, {
           status: 'completed',
         })
       ).rejects.toMatchObject(held);
-      expect(reopened.listServerThreadTurns(thread.id)).toEqual([turn]);
+      expect(await reopened.listServerThreadTurns(thread.id)).toEqual([turn]);
 
       await expect(reopened.createServerTurn(thread.id, 'Overlap', actor)).rejects.toThrow(
         'in flight'
@@ -328,7 +358,7 @@ describe('Server-owned canonical history', () => {
       await expect(
         reopened.updateServerThread(thread.id, { status: 'archived' })
       ).rejects.toMatchObject(held);
-      const mutator = new Database(reopened.getServerWorkReadScope().path, { fileMustExist: true });
+      const mutator = openServerWorkMutator(dataRoot);
       try {
         expect(
           mutator
@@ -356,7 +386,7 @@ describe('Server-owned canonical history', () => {
     let mutator: Database.Database | undefined;
     try {
       const store = await fixture.open();
-      mutator = new Database(store.getServerWorkReadScope().path, { fileMustExist: true });
+      mutator = openServerWorkMutator(dataRoot);
       const thread = await store.createServerThread('Server', undefined, undefined, authority);
       const turn = await store.createServerTurn(thread.id, 'Work', actor);
       // Add descriptive fields to the actual native authority, not retired JSON files.
@@ -417,12 +447,13 @@ describe('Server-owned canonical history', () => {
         ).triggerActor.note
       ).toBe('retained actor description');
       // Completion owns the terminal event; later persistence must replay its original envelope.
-      const committedEvents = reopened.getServerTurnTranscript(turn.id);
+      const committedEvents = await reopened.getServerTurnTranscript(turn.id);
+      const completedTurn = await reopened.getServerTurnById(turn.id);
       expect(committedEvents).toHaveLength(1);
       expect(committedEvents[0]?.data).toEqual({
         type: 'turn-completed',
         stopReason: 'completed',
-        turn: reopened.getServerTurnById(turn.id),
+        turn: completedTurn,
       });
       const terminalEvent = await reopened.persistServerTurnEvent(turn.id, {
         event: 'turn.completed',
@@ -431,12 +462,14 @@ describe('Server-owned canonical history', () => {
         data: {
           type: 'turn-completed',
           stopReason: 'completed',
-          turn: reopened.getServerTurnById(turn.id),
+          turn: completedTurn,
         },
       });
       expect(terminalEvent).toEqual(committedEvents[0]);
       reopened.emitServerTurnEvent(turn.id, terminalEvent);
-      expect((await fixture.reopen()).getServerTurnTranscript(turn.id)).toEqual(committedEvents);
+      expect(await (await fixture.reopen()).getServerTurnTranscript(turn.id)).toEqual(
+        committedEvents
+      );
       await expect(
         reopened.persistServerTurnEvent(turn.id, {
           event: 'turn.completed',
@@ -445,7 +478,7 @@ describe('Server-owned canonical history', () => {
           data: {
             type: 'turn-completed',
             stopReason: 'error',
-            turn: reopened.getServerTurnById(turn.id),
+            turn: await reopened.getServerTurnById(turn.id),
           },
         })
       ).rejects.toThrow('is terminal and does not admit this write');
@@ -515,11 +548,13 @@ it.each(['workspace', 'server'] as const)(
       );
       const reopened = await open();
       const threads =
-        scope === 'server' ? reopened.listServerThreads() : reopened.listThreads(workspace.id);
+        scope === 'server'
+          ? await reopened.listServerThreads()
+          : reopened.listThreads(workspace.id);
       expect(threads.map((entry) => entry.id)).toEqual([thread.id]);
       const items =
         scope === 'server'
-          ? reopened.listServerThreadTurns(thread.id).flatMap((turn) => turn.items)
+          ? (await reopened.listServerThreadTurns(thread.id)).flatMap((turn) => turn.items)
           : reopened.listThreadItems(workspace.id, thread.id);
       expect(items).toEqual([item]);
     } finally {
@@ -558,7 +593,7 @@ it.each(['workspace', 'server'] as const)(
       const reopened = await open();
       const retained =
         scope === 'server'
-          ? reopened.listServerThreadTurns(thread.id)
+          ? await reopened.listServerThreadTurns(thread.id)
           : reopened.listThreadTurns(workspace.id, thread.id);
       expect(retained.map((entry) => entry.id)).toEqual(
         results.flatMap((result) => (result.status === 'fulfilled' ? [result.value.id] : []))
