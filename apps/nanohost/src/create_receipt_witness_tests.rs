@@ -1700,8 +1700,8 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
 
 /// W8: an admitted Create whose provider outcome stays unproved leaves `outcome: null` on
 /// disk and exits the Epoch; after restart that Q reports `admitted` and never runs again.
-/// A staged `.<Q>.tmp` without `<Q>.json` and a corrupt `<Q>.json` report `unknown` and
-/// never authorize replay. A missing `.store-identity.json` on an existing Host fails
+/// A staged `.<Q>.tmp` without `<Q>.json` and a corrupt `<Q>.json` read as `unknown`.
+/// B1 keeps the Run queued. A missing `.store-identity.json` on an existing Host fails
 /// closed before readiness.
 #[test]
 fn crash_cuts_reopen_as_admitted_or_unknown_and_never_replay() {
@@ -1780,6 +1780,14 @@ fn crash_cuts_reopen_as_admitted_or_unknown_and_never_replay() {
                         _ => {}
                     }
 
+                    let staged = receipts.join(format!(".{q}.tmp"));
+                    let uncertain = match case {
+                        "staged-tmp" => Some(&staged),
+                        "corrupt-receipt" => Some(&receipt),
+                        _ => None,
+                    };
+                    let retained = uncertain.map(|path| (path, std::fs::read(path).unwrap()));
+
                     // Restart: a fresh coordinator over the same retained receipts.
                     let second = root.run(2);
                     let (client, gateway) =
@@ -1787,14 +1795,21 @@ fn crash_cuts_reopen_as_admitted_or_unknown_and_never_replay() {
                     let mut coordinator = witness_coordinator(&receipts, &second);
                     coordinator.fixture_gateway(client);
                     coordinator.fixture_successor_epoch();
-                    let object = sandbox_object(body, &epoch);
+                    let successor = coordinator.physical_epoch().to_owned();
+                    let object = sandbox_object(body.clone(), &epoch);
                     let mut peer =
                         CorePeer::start(move |s, _| exchange(s, 1, std::slice::from_ref(&object)))
                             .await;
                     let mut host = witness_host(&receipts, &second, &peer.url, coordinator);
                     let waited = host
                         .wait(&mut peer, Duration::from_secs(20), |log| {
-                            log.iter().any(|s| settled(s, INCARNATION).is_some())
+                            log.iter().any(|s| {
+                                if retained.is_some() {
+                                    status(s, INCARNATION).is_some()
+                                } else {
+                                    settled(s, INCARNATION).is_some()
+                                }
+                            })
                         })
                         .await;
                     let seen = peer.seen();
@@ -1811,6 +1826,50 @@ fn crash_cuts_reopen_as_admitted_or_unknown_and_never_replay() {
                             "a missing store identity on an existing Host must fail closed before readiness: {}",
                             describe(&waited)
                         );
+                    } else if let Some((path, before)) = retained {
+                        assert!(matches!(waited, Waited::Met), "{case}: {}", describe(&waited));
+                        let queued = seen.iter().find_map(|s| status(s, INCARNATION)).unwrap();
+                        assert_eq!(queued["phase"], "queued", "{case}: {queued}");
+                        assert_eq!(queued["waitsFor"], json!(["receipt_index"]));
+                        assert_ne!(successor, epoch);
+                        assert_eq!(std::fs::read(path).unwrap(), before);
+                        assert_eq!(receipt.exists(), case == "corrupt-receipt");
+                        assert_eq!(staged.exists(), case == "staged-tmp");
+
+                        // No prior-Epoch worker runs for an uncertain name. Reopen the same
+                        // store after the Host releases its lock and check both read paths.
+                        host.kill();
+                        let inputs = crate::tests::loopback_session_inputs(&root.run(3), &peer.url);
+                        let store = tokio::time::timeout(Duration::from_secs(5), async {
+                            loop {
+                                match ReceiptStore::open(
+                                    &receipts,
+                                    &second.join("unused-receipt-volume-root"),
+                                    &inputs.rebuild_marker,
+                                    &inputs.selection_context,
+                                    &successor,
+                                ) {
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                        tokio::task::yield_now().await;
+                                    }
+                                    result => break result.unwrap(),
+                                }
+                            }
+                        })
+                        .await
+                        .expect("receipt writer did not release the store lock");
+                        let store = SharedReceiptStore::try_new(store).unwrap();
+                        let key = ReceiptStore::create_key(
+                            q.clone(),
+                            body["leaseId"].as_str().unwrap().into(),
+                            body["sandboxId"].as_str().unwrap().into(),
+                            body["incarnationId"].as_str().unwrap().into(),
+                            body["storage"]["storageRef"].as_str().unwrap().into(),
+                            body["storage"]["attachmentGeneration"].as_u64().unwrap(),
+                        );
+                        assert_eq!(store.lookup_receipt(&q).0, "unknown");
+                        assert!(store.snapshot().readback(&key).is_err());
+                        assert_eq!(std::fs::read(path).unwrap(), before);
                     } else {
                         let failed = seen
                             .iter()
@@ -1823,18 +1882,7 @@ fn crash_cuts_reopen_as_admitted_or_unknown_and_never_replay() {
                         assert_eq!(entry["createRequestId"], q);
                         assert_eq!(entry["originPhysicalEpoch"], epoch);
                         assert_ne!(entry["receiptPhysicalEpoch"], epoch);
-                        let expected = if case == "unproved-provider-fault" {
-                            "admitted"
-                        } else {
-                            "unknown"
-                        };
-                        assert_eq!(entry["receiptStatus"], expected, "{case}: {entry}");
-                        if case != "unproved-provider-fault" {
-                            assert!(
-                                !receipt.exists() || case == "corrupt-receipt",
-                                "{case}: a replay recreated `<Q>.json`"
-                            );
-                        }
+                        assert_eq!(entry["receiptStatus"], "admitted", "{case}: {entry}");
                     }
                     host.kill();
                     gateway.peer.abort();
