@@ -1216,6 +1216,18 @@ export function freezeEntry<T>(value: T): T {
   return freezeEntryInner(value, new WeakMap<object, unknown>()) as T;
 }
 
+/** Keep the original HTTP/2 session identity for the physical admission check, never the caller's wrapper. */
+export function freezeTransportAdmission<T extends { readonly physicalConnection: object | null }>(
+  input: T
+): T {
+  const outer = assertPlainOuterObject(input, 'Transport admission');
+  const connection = readOwnDataField(outer, 'physicalConnection');
+  if (connection !== null && (typeof connection !== 'object' || types.isProxy(connection)))
+    throw new CoreWriteEntryError('accessor_or_proxy', 'Invalid physical connection.');
+  const { physicalConnection: _connection, ...facts } = input;
+  return Object.freeze({ ...freezeEntry(facts), physicalConnection: connection }) as T;
+}
+
 /** Inspect both recovery capabilities without cloning the identities checked at admission and post. */
 export function snapshotRecovery<F extends object, B extends object>(call: {
   readonly freeze: F;

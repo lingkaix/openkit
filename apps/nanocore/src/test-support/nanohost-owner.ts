@@ -288,6 +288,30 @@ export function openNanoHostTestOwner(): NanoHostFixtureOwner {
             isNanoHostTransportIdentityActive({ sqlite: reader }, identityId, deploymentId)
           );
         }
+        if (name === 'nanohost.transport-token') {
+          const query = params as { readonly mode?: string; readonly tokenId?: string };
+          if (query.mode !== 'by-id' || !query.tokenId)
+            return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+          return ready(getNanoHostTransportTokenRecord({ sqlite: reader }, query.tokenId));
+        }
+        if (name === 'nanohost.fencing-target') {
+          const [identityId] = params as readonly [string];
+          const rows = reader
+            .prepare(
+              `SELECT target_id AS targetId FROM nanohost_runtime_targets
+               WHERE identity_id = ? LIMIT 2`
+            )
+            .all(identityId) as { targetId: string }[];
+          if (rows.length === 0) return ready(null);
+          if (rows.length !== 1) throw new Error('Ambiguous NanoHost fencing target.');
+          const target = getNanoHostRuntimeTarget({ sqlite: reader }, rows[0]!.targetId);
+          if (!target || target.identityId !== identityId)
+            throw new Error('NanoHost fencing identity changed.');
+          return ready({
+            targetId: target.targetId,
+            connectionGeneration: target.connectionGeneration,
+          });
+        }
         if (name === 'nanohost.transport-delivery') {
           const [tokenId] = params as readonly [string];
           const token = getNanoHostTransportTokenRecord({ sqlite: reader }, tokenId);

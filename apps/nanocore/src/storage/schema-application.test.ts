@@ -73,6 +73,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   ControlPhysicalForecastDecisionSchema,
   ControlSchemaApplicationRefusalSchema,
@@ -3861,27 +3862,59 @@ it.each(['receipt-sql-failure', 'lost-full-ack'] as const)(
         expect(schemaFreshness.sqlFaults).toEqual([
           { id: forecast.id, code: 'SQLITE_CONSTRAINT_TRIGGER' },
         ]);
-        expect(actualFailure).toMatchObject({ code: 'constraint', commit: 'not-committed' });
-        expect(schemaFreshness.failures).toEqual([
-          { id: forecast.id, code: 'constraint', commit: 'not-committed' },
+        // History publication already committed. The whole call is unknown, not not-committed.
+        expect(actualFailure).toBeInstanceOf(ControlStoreWorkerError);
+        const stageFailure = actualFailure as ControlStoreWorkerError;
+        expect(stageFailure.code).toBe('commit-unknown');
+        expect(stageFailure.commit).toBe('unknown');
+        expect(
+          stageFailure.ack?.stages.map((stage) => ({
+            stage: stage.stage,
+            disposition: stage.disposition,
+          }))
+        ).toEqual([
+          { stage: 'history-publication', disposition: 'committed' },
+          { stage: 'workspace-sql', disposition: 'proved-not-committed' },
         ]);
+        expect(schemaFreshness.failures).toEqual([
+          { id: forecast.id, code: 'commit-unknown', commit: 'unknown' },
+        ]);
+        expect(JSON.stringify(failed.body)).not.toMatch(/"commit":"not-committed"/);
         expect(f.select().head).toEqual(before.head);
         expect(f.select().scopeSchemaText).toBe(originalSchema);
         expect(listSqliteAuditEvents(f.workspaceDb.sqlite, f.workspace.id)).toEqual(originalAudits);
-        expect(f.receipt(requestId)).toBeNull();
-        expect(f.audits(requestId)).toEqual([]);
-        // Immutable orphan history is allowed after a definite SQL refusal. There is no
-        // filesystem rollback oracle here; only the selected SQL tuple must roll back.
+        expect(
+          f.workspaceDb.sqlite
+            .prepare(
+              'SELECT request_id, command_name FROM idempotency_requests WHERE request_id = ?'
+            )
+            .all(requestId)
+        ).toEqual([]);
+        expect(
+          f.workspaceDb.sqlite
+            .prepare('SELECT request_id FROM audit_events WHERE request_id = ?')
+            .all(requestId)
+        ).toEqual([]);
+        const publishedHistory = schemaHistoryBytes(historyRoot);
+        expect(publishedHistory[`${reviewed.baseSchemaDigest.slice(7)}.yaml`]).toBeDefined();
+        expect(publishedHistory[`${reviewed.candidateSchemaDigest.slice(7)}.yaml`]).toBeDefined();
+        expect(publishedHistory[`${reportDigest.slice(7)}.json`]).toBeDefined();
         clear();
+        // The same request cannot be replayed as a clean commit: history is already published.
         const replay = await f.call('knowledge.schema.apply', input);
-        expect(replay.status, JSON.stringify(replay.body)).toBe(200);
-        expect(replay.body).toEqual(expectedResult);
-        expect(f.select().scopeSchemaText).toBe(candidate);
-        expect(f.receipt(requestId)?.response).toEqual({
-          kind: 'knowledge_schema_report',
-          id: reportDigest,
-        });
-        expect(f.audits(requestId)).toHaveLength(1);
+        expect(replay.status, JSON.stringify(replay.body)).toBe(503);
+        expect(replay.body.code).toBe('recovery_required');
+        expect(JSON.stringify(replay.body)).not.toMatch(/"commit":"not-committed"/);
+        expect(f.select().head).toEqual(before.head);
+        expect(f.select().scopeSchemaText).toBe(originalSchema);
+        expect(
+          f.workspaceDb.sqlite
+            .prepare(
+              'SELECT request_id, command_name FROM idempotency_requests WHERE request_id = ?'
+            )
+            .all(requestId)
+        ).toEqual([]);
+        expect(schemaHistoryBytes(historyRoot)).toEqual(publishedHistory);
       } else {
         expect(actualFailure).toMatchObject({ code: 'unavailable', commit: 'unknown' });
         expect(JSON.stringify(failed.body)).not.toMatch(/"commit":"not-committed"/);

@@ -658,7 +658,154 @@ function checkedOmission(node) {
     prefix.split('closableOmittedIds.add(').length === 2
   );
 }
+// The client accepts data plus live capabilities. A capability is checked by its
+// issuer, not structurally copied. The first use of a data parameter must be an
+// entry copy, not a property read, deferred capture or unrelated helper.
+const liveParameterTypes = new Set([
+  'InspectBlockers',
+  'AbortSignal',
+  'CoreDb',
+  'WorkspaceDb',
+  'CoreDb | WorkspaceDb',
+  'string | WorkspaceDb',
+  "Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>",
+  'DataRootLock',
+  'FileStorageAdmission',
+  'FileStorageReservation',
+  'WorkspaceFrozenAdmission',
+  'WorkspaceMutationLatePublisher',
+  'ControlWorkspaceLifecycleCall',
+  'NanoHostOwnerReaders',
+  'NanoHostServingGate',
+  'ServerWorkCoreReaders',
+  'ServerWorkOwnerReaders',
+  'ControlStorePublicationGuard',
+  "ServerOwnerDescriptor['owner']",
+]);
+const entryCopies = new Set([
+  'freezeEntry',
+  'freezeCallOptions',
+  'freezePlainEntryValue',
+  'freezeTransportAdmission',
+  'copyPublicInput',
+  'copyTurnPublicationInput',
+  'snapshotRecovery',
+  'freezeBlockers',
+]);
+
+function checkEntryInputs(path, fn, report) {
+  if (!fn.body) return;
+  const name = fn.name?.text ?? fn.parent.name?.text;
+  const clientMethod =
+    path === client &&
+    ts.isClassDeclaration(fn.parent) &&
+    fn.parent.name?.text === 'ControlStoreWorkerClient' &&
+    fn.name &&
+    !ts.isPrivateIdentifier(fn.name);
+  const bound = ts.isPropertyAssignment(fn.parent) || ts.isObjectLiteralExpression(fn.parent);
+  const exchangeMethod =
+    path === exchange &&
+    /^(?:exchange|upsertDesiredObject|(?:admit|run|recover|start|stop|open|close)\w+Object)$/.test(
+      name
+    );
+  if (
+    !clientMethod &&
+    !bound &&
+    !exchangeMethod &&
+    ![
+      'bindAdmittedNanoHostOwnerV2',
+      'transitionAdmittedNanoHostRuntimeTarget',
+      'admitNativeNanoHostTransportConnection',
+      'createTargetPublicationBarrier',
+      'pumpNativeHandoffOutbox',
+    ].includes(name)
+  )
+    return;
+  if ((clientMethod || bound) && name === 'runOperation' && fn.parameters.length > 3)
+    report('A2i', fn, 'internal producer authority exposed');
+  for (const p of fn.parameters) {
+    if (!ts.isIdentifier(p.name)) {
+      if (clientMethod) report('A2ii', p, 'destructuring reads caller data before entry');
+      continue;
+    }
+    const id = p.name.text;
+    if (!p.type && id === 'database') continue;
+    if (
+      !clientMethod &&
+      !/^(?:raw[A-Z]\w*|input|params|payload|request|options|body|closeRawInput|publication|closeout)$/.test(
+        id
+      )
+    )
+      continue;
+    if (
+      (path === client &&
+        bound &&
+        ['openDatabase', 'runProducer', 'closeoutCredit'].includes(name)) ||
+      (path === admission && name === 'verify') ||
+      (name === 'vault' && id === 'kind') ||
+      (['pinWorkspaceCapture', 'finishWorkspaceCapturePin'].includes(name) && id === 'claim')
+    )
+      continue;
+    if (
+      p.type &&
+      (ts.isFunctionTypeNode(p.type) ||
+        ts.isLiteralTypeNode(p.type) ||
+        liveParameterTypes.has(p.type.getText()) ||
+        ['string', 'number', 'bigint', 'boolean', "'ordinary' | 'capture'"].includes(
+          p.type.getText()
+        ))
+    )
+      continue;
+    let first,
+      delayed = false;
+    function visit(n) {
+      if (first || ts.isTypeNode(n)) return;
+
+      if (ts.isIdentifier(n) && n.text === id) {
+        const parent = n.parent;
+        if (parent.name === n && !ts.isShorthandPropertyAssignment(parent)) return;
+        if (
+          ts.isBinaryExpression(parent) &&
+          parent.left === n &&
+          [
+            ts.SyntaxKind.EqualsToken,
+            ts.SyntaxKind.EqualsEqualsEqualsToken,
+            ts.SyntaxKind.ExclamationEqualsEqualsToken,
+          ].includes(parent.operatorToken.kind)
+        )
+          return;
+        if (ts.isConditionalExpression(parent) && parent.condition === n) return;
+        first = n;
+        if (inside(n, ts.isFunctionLike) !== fn) delayed = true;
+        return;
+      }
+      ts.forEachChild(n, visit);
+      if (!first && ts.isAwaitExpression(n) && inside(n, ts.isFunctionLike) === fn) delayed = true;
+    }
+    visit(fn.body);
+    if (!first) continue;
+    const call = first.parent;
+    if (!delayed && ts.isCallExpression(call)) {
+      const callee = memberName(call.expression);
+      // A terminal refusal may inspect and discard its input, but not use it later.
+      const refusal =
+        ts.isBlock(fn.body) &&
+        fn.body.statements.length === 2 &&
+        fn.body.statements[0] === call.parent &&
+        ts.isThrowStatement(fn.body.statements[1]);
+      if (
+        (entryCopies.has(callee) && (!ts.isExpressionStatement(call.parent) || refusal)) ||
+        (name === 'pauseForDataRootBackup' && callee === 'pauseForDataRootBackup') ||
+        (name === 'coreJournalClassified' && callee === 'executeClassified')
+      )
+        continue;
+    }
+    report('A2ii', first, `${name}.${id} needs a first-frame copy`);
+  }
+}
+
 function checkAuthority(path, node, report) {
+  if (entryOwners.has(path) && ts.isFunctionLike(node)) checkEntryInputs(path, node, report);
   if (
     ts.isIdentifier(node) &&
     node.text === 'registerScopeLifetime' &&

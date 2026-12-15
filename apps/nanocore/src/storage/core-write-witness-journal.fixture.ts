@@ -65,9 +65,13 @@ interface JournalOptions {
   originalKey: CoreWriteOriginalKey;
 }
 
+type WitnessHost = Awaited<ReturnType<typeof host>>;
+
 export function journal(
-  f: Pick<Awaited<ReturnType<typeof host>>, 'core' | 'deploymentId' | 'object'>,
-  connectionId = 'witness-session-1'
+  f: Pick<WitnessHost, 'core' | 'deploymentId' | 'object'> & {
+    readonly tenure?: HostTenureBinding;
+  },
+  connectionId?: string
 ) {
   const client = getControlStoreWorkerClient();
   const coreJournal: (
@@ -76,14 +80,15 @@ export function journal(
     options: JournalOptions
   ) => ReturnType<typeof client.coreJournal> = client.coreJournal.bind(client);
   const database = `core:${f.core.sqlite.name}`;
-  const expectedTenure = {
-    deploymentId: f.deploymentId,
-    targetId,
-    identityId: targetId,
-    physicalEpoch,
-    receiptStoreId,
-    connectionGeneration: 1,
-    connectionId,
+  const registered = f.tenure;
+  const expectedTenure: HostTenureBinding = {
+    deploymentId: registered?.deploymentId ?? f.deploymentId,
+    targetId: registered?.targetId ?? targetId,
+    identityId: registered?.identityId ?? targetId,
+    physicalEpoch: registered?.physicalEpoch ?? physicalEpoch,
+    receiptStoreId: registered?.receiptStoreId ?? receiptStoreId,
+    connectionGeneration: registered?.connectionGeneration ?? 1,
+    connectionId: connectionId ?? registered?.connectionId ?? 'witness-session-1',
   };
   const key = (id: string): CoreWriteOriginalKey => ({
     kind: 'host-desired-object',
@@ -218,7 +223,7 @@ export async function abortPending(
   operation: string,
   submit: (signal: AbortSignal) => Promise<unknown>
 ) {
-  const id = 'hold-' + operation;
+  const id = `hold-${operation}`;
   const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(id)));
   const hold = f.submit(id, undefined, 12000);
   const controller = new AbortController();

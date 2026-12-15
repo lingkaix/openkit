@@ -334,7 +334,8 @@ interface PendingEntry<TRecovery = unknown> {
     | undefined;
   readonly productPublication?:
     | {
-        readonly guard: ControlStorePublicationGuard;
+        readonly deadline: number;
+        readonly output: Pick<ControlStorePublicationGuard, 'postedSettlement'>;
         readonly receipt: ReturnType<typeof Promise.withResolvers<void>>;
         readonly detach: () => void;
       }
@@ -396,10 +397,12 @@ interface CoreWriteEntryDeps<
   };
   readonly nanoHostStoreDescriptor: ServerOwnerDescriptor;
   readonly reserveScopeReadAcquisition: (path: string) => () => void;
-  readonly runUserOperation: (
-    resource: Omit<OpenCommand, 'operation'>,
-    operation: () => Promise<null>
-  ) => Promise<null>;
+  readonly runProducer: <T>(
+    resource: Omit<OpenCommand, 'operation'> | undefined,
+    operation: () => Promise<T>,
+    publication?: PublicationIdentity,
+    closeout?: CloseoutIdentity
+  ) => Promise<T>;
   readonly serverOwnerUnavailable: <
     Owner extends 'server-work' | 'communication' | 'nanohost' | 'user',
   >(
@@ -487,6 +490,17 @@ interface CoreWriteEntryDeps<
   readonly resumeNanoHostJournalReceivers: () => void;
 }
 
+interface PublicationIdentity {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly turnId: string;
+}
+
+interface CloseoutIdentity {
+  readonly database: string;
+  readonly callId: string;
+}
+
 /** Sealed Core write entry instance owned exclusively by `ControlStoreWorkerClient`. */
 export interface CoreWriteEntry<
   TOpening extends CoreWriteEntryOpening = CoreWriteEntryOpening,
@@ -495,6 +509,11 @@ export interface CoreWriteEntry<
   readonly hostPlacement: CoreHostPlacementRule;
   readonly reconciler: CoreWriteC1Reconciler;
   readonly reader: BoundedSnapshotReader;
+  runOperation<T>(
+    operation: () => Promise<T>,
+    publication?: PublicationIdentity,
+    closeout?: CloseoutIdentity
+  ): Promise<T>;
   readUserSnapshot<Name extends Extract<CoreWriteReadQueryName, `user.${string}`>>(
     dataRoot: string,
     userId: string,
@@ -2718,7 +2737,7 @@ export function createCoreWriteEntry<
     const isNanoHostResult =
       entry.command.operation === 'core-journal' &&
       isNanoHostResultCoreJournalKind(entry.command.input.kind);
-    if (publication && performance.now() >= publication.guard.deadline) {
+    if (publication && performance.now() >= publication.deadline) {
       complete(
         entry.request.id,
         undefined,
@@ -2837,7 +2856,7 @@ export function createCoreWriteEntry<
       return;
     }
     if (publication) {
-      publication.guard.postedSettlement = Promise.race([
+      publication.output.postedSettlement = Promise.race([
         publication.receipt.promise,
         entry.host.exited.promise,
       ]);
@@ -2997,7 +3016,9 @@ export function createCoreWriteEntry<
     const recovery = args?.recovery;
     const preparedCapacity = args?.preparedCapacity ?? [];
     const schemaApplicationFacts = args?.schemaApplicationFacts;
-    const publicationGuard = args?.publicationGuard;
+    // Only the settlement destination is live. A queued guard cannot extend its own deadline.
+    const publicationOutput = args?.publicationGuard;
+    const publicationGuard = freezeEntry(publicationOutput);
     const schedulerWorkspaceId = args?.schedulerWorkspaceId;
     const internalReattachOpen = internalFlags?.internalReattachOpen === true;
 
@@ -3434,10 +3455,11 @@ export function createCoreWriteEntry<
           ...(fundsProgress ? { progressCopy: { credit: fundsProgress, bytes: inputBytes } } : {}),
           ...(schemaApplicationFacts ? { schemaApplicationFacts } : {}),
           ...(schedulerWorkspaceId === undefined ? {} : { schedulerWorkspaceId }),
-          ...(publicationGuard && cancelUnposted
+          ...(publicationOutput && publicationGuard && cancelUnposted
             ? {
                 productPublication: {
-                  guard: publicationGuard,
+                  deadline: publicationGuard.deadline,
+                  output: publicationOutput,
                   receipt: Promise.withResolvers<void>(),
                   detach: () => publicationAbort?.[Symbol.dispose](),
                 },
@@ -4887,6 +4909,15 @@ export function createCoreWriteEntry<
         return deps.serverOwnerUnavailable(owner, error);
       }
     },
+    /** Public producers carry identities only. Credits and leases never come from callers. */
+    async runOperation(operation, publication, closeout) {
+      return deps.runProducer(
+        undefined,
+        operation,
+        freezeEntry(publication),
+        freezeEntry(closeout)
+      );
+    },
     /** One User journal stage, with the receipt and its Audit in the same deciding transaction. */
     async userNotebookStage(
       dataRoot: string,
@@ -4897,7 +4928,7 @@ export function createCoreWriteEntry<
       const path = userDbPath(dataRoot, input.userId);
       const database = `user:${path}`;
       const command = { database, path, create: false, initialize: 'user' as const };
-      return deps.runUserOperation(command, async () => {
+      return deps.runProducer(command, async () => {
         await deps.openDatabase(command);
         assertScopeAdmitted(dataRoot, 'user', input.userId);
         const reply = await executeInternal({

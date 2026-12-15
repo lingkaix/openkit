@@ -1,8 +1,11 @@
 /** Composes original native credential tuples with separately owned file/process/readiness effects. */
 import { randomUUID } from 'node:crypto';
-import { freezeEntry } from '../storage/core-write-command.js';
 import type { ExactCloseIdentity } from '../storage/core-write-ports.js';
-import { deadlineFromTimeoutMs, formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
+import {
+  deadlineFromTimeoutMs,
+  formatCloseOccurrenceKey,
+  freezeEntry,
+} from '../storage/core-write-ports.js';
 
 import {
   type AdmittedNanoHostTransportStorage,

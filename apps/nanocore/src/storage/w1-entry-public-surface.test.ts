@@ -163,7 +163,7 @@ it('[A2ii] every public write inspects descriptors in the first frame without in
     transferWorkspaceDeletionRecovery: [root, ws, undefined, input],
     restoreWorkspaceRecoveryClosed: [root, ws, input],
     bindWorkspaceRecovery: [root, ws, undefined, input],
-    runOperation: [noop, undefined, undefined, input],
+    runOperation: [noop, undefined, input],
     runTurnPublication: [input, [], input, noop],
     open: [input],
     openServerOwner: [root, input],
@@ -497,7 +497,13 @@ it('[A2ii] every public write inspects descriptors in the first frame without in
     if (getters || !inspected)
       violations.push(`${path}: getters=${getters}, synchronous inspection=${inspected}`);
   }
-  expect(violations).toEqual([]);
+  // Public surface: operation, publication, closeout. Reservation, closeout credit,
+  // progressCopy, workspaceLease and the resource slot stay inside the client.
+  const publicRunOperationParameters: Parameters<typeof client.runOperation>['length'] = 3;
+  expect({ parameters: client.runOperation.length, violations }).toEqual({
+    parameters: publicRunOperationParameters,
+    violations: [],
+  });
 });
 
 // SUP-W1-TESTS-A-1215. These are structural checks of W1 Main, not the separate
