@@ -557,7 +557,7 @@ export async function markWorkerStorageAttachmentUnknown(
 export async function markWorkerStoragePurgePending(
   coreDb: CoreDb,
   input: {
-    readonly authorizePurge: () => boolean;
+    readonly authorizePurge: () => boolean | Promise<boolean>;
     readonly purgeAuthority?: Pick<WorkerStoragePurgeAuthority, 'actor' | 'workspaceId'>;
     readonly deleteDeadlineAt?: string;
     readonly deleteRequestId?: string;
@@ -571,7 +571,7 @@ export async function markWorkerStoragePurgePending(
   const { authorizePurge, hasSurvivingReferences, purgeAuthority, ...retained } = input;
   const snapshot = { ...structuredClone(retained), authorizePurge, hasSurvivingReferences };
   const writer = admitted ?? (await bindingWriter(coreDb));
-  if (!snapshot.authorizePurge())
+  if (!(await snapshot.authorizePurge()))
     throw new WorkerStorageBindingError(
       'authorization_denied',
       'Worker storage purge is not authorized.'

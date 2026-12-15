@@ -77,7 +77,7 @@ export interface WorkerEnvironmentStorageInspection {
 
 /** Admitted read-only inspection of one exact Core storage association. */
 export type WorkerStorageInspector = (input: {
-  readonly authorize: () => boolean;
+  readonly authorize: () => boolean | Promise<boolean>;
   readonly binding: Pick<
     WorkerStorageBinding,
     'storageRef' | 'attachmentGeneration' | 'scopeDigest' | 'layoutDigest'
@@ -282,7 +282,9 @@ export function createWorkerEnvironmentRuntimeEffects(
     },
 
     async inspectStorage(input) {
-      requireAuthorized(input.authorize);
+      const assertInspection = deliveryAuthority(input.authorize);
+      const check = assertInspection();
+      if (check) await check;
       const requestId = effectRequestId(input.commandRequestId, 'storage.inspect');
       if (!dispatch.objectExchange) {
         throw new NanoHostEffectNotEnqueuedError(
@@ -295,7 +297,7 @@ export function createWorkerEnvironmentRuntimeEffects(
         await dispatch.objectExchange.runStorageObject({
           operation: 'storage.inspect',
           objectId: requestId,
-          beforeDelivery: deliveryAuthority(input.authorize),
+          beforeDelivery: () => assertInspection,
           spec: {
             operation: 'inspect',
             attachmentGeneration: input.binding.attachmentGeneration,
@@ -321,11 +323,7 @@ export function createWorkerEnvironmentRuntimeEffects(
     },
 
     async purgeStorage(input) {
-      const assertPurge = () => {
-        const allowed = input.authorize();
-        if (typeof allowed === 'boolean') return requireAuthorized(() => allowed);
-        return allowed.then((current) => requireAuthorized(() => current));
-      };
+      const assertPurge = deliveryAuthority(input.authorize);
       const check = assertPurge();
       if (check) await check;
       if (input.binding.state !== 'purge-pending') {
@@ -642,10 +640,15 @@ function requireDigest(value: unknown): string {
   return requiredDigest(record.digest, 'image');
 }
 
-/** Rejects calls that bypass the current operation owner authorization. */
-/** Carries the initiating environment owner's live check into the synchronous first write. */
-function deliveryAuthority(authorize: () => boolean): () => () => void {
-  return () => () => requireAuthorized(authorize);
+/** Check each storage admission and actual delivery against fresh owner authority. */
+function deliveryAuthority(
+  authorize: () => boolean | Promise<boolean>
+): () => void | Promise<void> {
+  return () => {
+    const allowed = authorize();
+    if (typeof allowed === 'boolean') return requireAuthorized(() => allowed);
+    return allowed.then((current) => requireAuthorized(() => current));
+  };
 }
 
 function requireAuthorized(authorize: () => boolean): void {
