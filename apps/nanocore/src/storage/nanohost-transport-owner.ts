@@ -590,12 +590,13 @@ export interface AdmittedNanoHostTransportStorage {
       readonly target: NanoHostRuntimeTargetRecord;
       closeDisconnected(authoritativeGeneration: number | null): Promise<void>;
     }>;
+    readonly readSnapshot: import('./core-write-reads.js').NanoHostSnapshotRead;
     /** Reads the original incarnation's durable ingress decision through the admitted owner. */
-    readIngressSealed(incarnationId: string): StorageResult<'nanohost', boolean>;
+    readIngressSealed(incarnationId: string): Promise<StorageResult<'nanohost', boolean>>;
     /** Reads only the admitted RuntimeTarget when a separate Native write is awaiting its ACK. */
     readRuntimeTarget?(
       targetId: string
-    ): StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>;
+    ): Promise<StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>>;
     readonly releaseRefusal?: NanoHostReleaseRefusal;
     transport(input: ControlNanoHostTransportInput): Promise<ControlNanoHostTransportResult>;
     harnessLifecycle(

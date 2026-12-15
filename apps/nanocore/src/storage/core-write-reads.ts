@@ -384,6 +384,20 @@ export interface CoreWriteReadQueryMap {
 
 export type CoreWriteReadQueryName = keyof CoreWriteReadQueryMap;
 
+export type NanoHostSnapshotQuery = Exclude<
+  Extract<CoreWriteReadQueryName, `nanohost.${string}`>,
+  'nanohost.desired-object' | 'nanohost.desired-set' | 'nanohost.object-blob'
+>;
+
+/** An admitted Native reader accepts a name and plain parameters, never a database callback. */
+export type NanoHostSnapshotRead = <Name extends NanoHostSnapshotQuery>(
+  queryName: Name,
+  params: Readonly<CoreWriteReadQueryMap[Name]['params']>,
+  signal?: AbortSignal
+) => Promise<
+  import('./storage-owner.js').StorageResult<'nanohost', CoreWriteReadQueryMap[Name]['result']>
+>;
+
 /** Bounded off-Main read descriptor targeting an admitted opening's query-only WAL snapshot pool (W6, A1). */
 export interface BoundedSnapshotReadRequest<
   QueryName extends CoreWriteReadQueryName = CoreWriteReadQueryName,
