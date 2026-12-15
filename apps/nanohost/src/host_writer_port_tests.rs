@@ -756,7 +756,11 @@ async fn r2_02_quarantined_settlement_cannot_replay_on_retry() {
     .await;
     assert_eq!(receipt_answers(&store, &key), ("unknown", "unknown"));
     assert!(
-        !matches!(retry.kind(), DispositionKind::ProvedOutcome { .. }),
-        "retry returned proof for an unsynced settlement"
+        matches!(
+            retry.kind(),
+            DispositionKind::PendingRecovery { key: Some(pending), .. } if pending == &key
+        ),
+        "retry must preserve uncertainty for the original request: {:?}",
+        retry.kind()
     );
 }
