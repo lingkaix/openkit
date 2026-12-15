@@ -18,6 +18,7 @@ import {
   resolveWorkspaceKnowledgeRetrievalPages,
 } from '../storage/index-rebuild.js';
 import { readThreadRetrievalTraces, readTurnRetrievalTraces } from '../storage/retrieval-traces.js';
+import type { MemoryUser } from '../storage/user-memory-records.js';
 import {
   type AssistantHistoryAuthority,
   assertConversationRetrievalTraceReadable,
@@ -41,6 +42,8 @@ export function readInternalContextEvidence(
     readonly items: readonly Item[];
     readonly strategy?: 'rolling' | 'compaction';
     readonly notebookReads?: ReadonlyMap<string, WorkspaceNotebookRead> | undefined;
+    /** An absent projection must never cause a synchronous User database open. */
+    readonly memoryUser: MemoryUser | null;
     /** KM queries alone verify their content-free-exclusion selection projection. */
     readonly knowledgeProjection?: 'selection';
     /** Trusted retained asking lineage for a query; maintenance defaults to its source Turn. */
@@ -181,6 +184,7 @@ function contextEvidenceInventory(input: Parameters<typeof readInternalContextEv
           ? { requestActor: input.actor ?? input.nativeAuthority?.requestActor }
           : {}),
         ...(input.serverKnowledgeActor ? { serverKnowledgeActor: input.serverKnowledgeActor } : {}),
+        ...(input.memoryUser ? { userDb: input.memoryUser } : {}),
         outputThreadId:
           input.strategy === 'compaction'
             ? contexts.find((context) => scopeFor(context) === reference.scopeId)!.threadId

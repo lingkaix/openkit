@@ -22,10 +22,11 @@ import {
   runIdempotentCommand,
 } from '../runtime/idempotent-command.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
-import type { CoreDb, UserDb, WorkspaceDb } from '../storage/db.js';
+import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import type { MemoryUser } from '../storage/user-memory-records.js';
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import { admitControlMaintenance } from './knowledge-agent-maintenance.js';
-import { admitMemoryContext } from './memory-lifecycle.js';
+import { admitMemoryContext, readMemorySnapshot } from './memory-lifecycle.js';
 import { readMemorySuppressions } from './memory-maintenance.js';
 import { KnowledgeNotebook, NotebookError } from './notebook.js';
 import {
@@ -75,7 +76,7 @@ export interface UserMemoryMaintenanceInput {
 /** Existing User content/receipt owners and ordinary bounded role runner. */
 export interface UserMemoryMaintenanceDependencies {
   readonly coreDb: CoreDb;
-  readonly userDb: UserDb;
+  readonly userDb: MemoryUser;
   readonly store: FsStore;
   readonly runtimeConfigManager: RuntimeConfigManager;
   readonly openWorkspace: (workspaceId: string) => WorkspaceDb;
@@ -116,14 +117,12 @@ export async function prepareUserMemoryMaintenance(
   admitMemoryContext(context, 'knowledge.write');
   input.signal.throwIfAborted();
   if (!lstatSync(owner.notebookRoot, { throwIfNoEntry: false })) {
-    if (
-      userDb.sqlite
-        .prepare(
-          "SELECT 1 FROM audit_events WHERE action = 'knowledge.notebook.initialize' LIMIT 1"
-        )
-        .get()
-    )
+    if (await readMemorySnapshot(userDb.dataRoot, userDb.userId, 'user.memory-initialized', []))
       throw new NotebookError('recovery_required');
+    input.signal.throwIfAborted();
+    admitMemoryContext(context, 'knowledge.write');
+    if (lstatSync(owner.notebookRoot, { throwIfNoEntry: false }))
+      throw new NotebookError('conflict');
     await initializeScopedNotebookNative(
       {
         ...context,
@@ -807,6 +806,7 @@ export async function prepareUserMemoryMaintenance(
             ],
             readEvidence: (items) =>
               readInternalContextEvidence({
+                memoryUser: userDb,
                 store,
                 coreDb,
                 workspaceId,

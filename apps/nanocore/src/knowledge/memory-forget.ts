@@ -29,7 +29,13 @@ import {
 import { commandInputHash } from '../storage/control-store-input.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
 
-import { type MemoryWriter, readMemoryPage, recordMemorySuppression } from './memory-lifecycle.js';
+import type { MemoryUser } from '../storage/user-memory-records.js';
+import {
+  type MemoryWriter,
+  readMemoryPage,
+  readMemoryUser,
+  recordMemorySuppression,
+} from './memory-lifecycle.js';
 import { MemorySourceFingerprintSchema, readMemorySuppressions } from './memory-maintenance.js';
 import { NotebookError } from './notebook.js';
 import type { NotebookPublication } from './notebook-publication.js';
@@ -155,10 +161,35 @@ function admitContext(
   return undefined;
 }
 
+/** Load existing-only Source evidence before synchronous disclosure or grant checks. */
+export async function prepareMemoryForgetEvidence(
+  record: PendingRequestRecord,
+  dataRoot: string,
+  actor: Actor
+): Promise<MemoryUser | null> {
+  if (
+    record.governedIntent?.operation !== 'memory.forget' ||
+    actor.userId !== record.responsibleUserId
+  )
+    return null;
+  try {
+    const intent = readMemoryForgetIntent(record);
+    if (!intent.sourceFingerprints.length) return null;
+    return await readMemoryUser(dataRoot, actor.userId);
+  } catch {
+    // The final synchronous check must parse the intent and refuse missing Source evidence.
+    return null;
+  }
+}
+
 /** Validates the exact retained effect; disclosure, grant and apply also request current Source-version facts from the native owner. */
 export function readMemoryForgetIntent(
   record: PendingRequestRecord,
-  sources?: { readonly coreDb: CoreDb; readonly actor: Actor }
+  sources?: {
+    readonly coreDb: CoreDb;
+    readonly actor: Actor;
+    readonly memoryUser: MemoryUser | null;
+  }
 ): ForgetIntent {
   const parsed = IntentSchema.safeParse(record.governedIntent);
   if (
@@ -179,7 +210,12 @@ export function readMemoryForgetIntent(
 }
 
 /** Rechecks the exact captured page and its current Source versions; existing databases are never initialized or replaced. */
-function checkTarget(coreDb: CoreDb, actor: Actor, record: PendingRequestRecord) {
+function checkTarget(
+  coreDb: CoreDb,
+  actor: Actor,
+  record: PendingRequestRecord,
+  memoryUser: MemoryUser | null
+) {
   const intent = readMemoryForgetIntent(record);
   const self = actor.userId === intent.ownerScope.userId;
   const context = {
@@ -203,7 +239,7 @@ function checkTarget(coreDb: CoreDb, actor: Actor, record: PendingRequestRecord)
     pin.read([`${intent.pageId}.md`]).files[`${intent.pageId}.md`] !== intent.content
   )
     refuse('grant_conflict', 'The exact Memory target changed after confirmation.');
-  readMemoryForgetIntent(record, { coreDb, actor });
+  readMemoryForgetIntent(record, { coreDb, actor, memoryUser });
 }
 
 /** Binds native database handles to the authenticated owner before any retained request is inspected. */
@@ -389,7 +425,11 @@ export async function prepareMemoryForget(
         'idempotency_key_conflict',
         'The request id already names a different Memory confirmation.'
       );
-    readMemoryForgetIntent(record, { coreDb: writer.coreDb, actor: writer.actor! });
+    readMemoryForgetIntent(record, {
+      coreDb: writer.coreDb,
+      actor: writer.actor!,
+      memoryUser: writer.userDb,
+    });
     return prepared(record, intent);
   }
   if (turn.status !== 'running')
@@ -421,7 +461,8 @@ export function checkMemoryForgetIntent(
   record: PendingRequestRecord,
   actor: Actor,
   coreDb: CoreDb,
-  store: FsStore
+  store: FsStore,
+  memoryUser: MemoryUser | null
 ): void {
   const canonical = requireUsableRecord(
     store,
@@ -432,7 +473,7 @@ export function checkMemoryForgetIntent(
   );
   const intent = readMemoryForgetIntent(canonical);
   admitContext(coreDb, store, actor, canonical, intent.ownerScope.userId, 'approval.respond');
-  checkTarget(coreDb, actor, canonical);
+  checkTarget(coreDb, actor, canonical, memoryUser);
 }
 
 /** Replays only a complete content-free result that matches this exact original captured effect. */
@@ -539,7 +580,7 @@ export async function applyMemoryForget(
     refuse('grant_conflict', 'The Memory grant is no longer available for execution.');
   try {
     checkProtectedPage(writer, intent.pageId);
-    checkTarget(writer.coreDb, writer.actor!, record);
+    checkTarget(writer.coreDb, writer.actor!, record, writer.userDb);
     if (
       !record.decidingActorContext ||
       record.decidingActor?.kind !== 'user' ||
@@ -551,7 +592,8 @@ export async function applyMemoryForget(
       record,
       record.decidingActorContext,
       writer.coreDb,
-      writer.store
+      writer.store,
+      writer.userDb
     );
   } catch (error) {
     await writer.store.applyPendingRequestCommand(input.workspaceId, {
@@ -594,6 +636,11 @@ export async function applyMemoryForget(
   });
   if (claimed.applied !== 'claimed' || !claimed.requestIds.includes(record.requestId))
     refuse('grant_conflict', 'The Memory confirmation was already consumed or invalidated.');
+  const claimedUser = await prepareMemoryForgetEvidence(
+    record,
+    writer.coreDb.dataRoot,
+    writer.actor!
+  );
   record = requireUsableRecord(
     writer.store,
     writer.workspaceDb.sqlite,
@@ -613,7 +660,7 @@ export async function applyMemoryForget(
     // Suppression is the first effect; recheck both current actors after the native claim ACK.
     admitWriter(writer, input);
     checkProtectedPage(writer, intent.pageId);
-    checkTarget(writer.coreDb, writer.actor!, record);
+    checkTarget(writer.coreDb, writer.actor!, record, claimedUser);
     if (
       !record.decidingActorContext ||
       record.decidingActor?.kind !== 'user' ||
@@ -625,7 +672,8 @@ export async function applyMemoryForget(
       record,
       record.decidingActorContext,
       writer.coreDb,
-      writer.store
+      writer.store,
+      claimedUser
     );
     effectAttempted = true;
     recordMemorySuppression(writer, {
