@@ -1,9 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type Database from 'better-sqlite3';
+
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { abandonCoreImageJournal } from '../runtime/core-journal-records.js';
+import {
+  abandonCoreImageJournal,
+  settleCoreIdleDeleteReceipt,
+} from '../runtime/core-journal-records.js';
 import {
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
   decodeExecutionJournalSpan,
@@ -44,7 +47,6 @@ import {
 } from './host-desired-obligations.js';
 import {
   applyNanoHostDesiredObjectsMutation,
-  type HostDesiredSyncObligationHooks,
   readNanoHostDesiredObject,
   reconcileNativeHandoffOutboxInTx,
 } from './nanohost-desired-objects-native.js';
@@ -382,15 +384,13 @@ export function verifyFreshNativeIdleResident(params: {
   }
 }
 
-export function settleIdleDeleteWithDecision(
+function settleIdleDelete(
   db: CoreDb,
   intent: ExecutionJournalIntent,
   outcome: Record<string, unknown>,
-  receipt: CoreIdleDeleteReceipt,
-  _decision: DesiredStepTransition,
-  settleIdleDelete: Parameters<typeof createCoreHostObligationHooks>[1]['settleIdleDelete']
+  receipt: CoreIdleDeleteReceipt
 ): void {
-  settleIdleDelete(
+  settleCoreIdleDeleteReceipt(
     db,
     { ...intent, control: { ...intent.control, outputRefs: [] } },
     'failureCode' in outcome ? 'failed' : 'completed',
@@ -398,15 +398,6 @@ export function settleIdleDeleteWithDecision(
     executionJournalProcessWitness(),
     receipt
   );
-}
-
-export function abandonCoreImageWithDecision(
-  db: CoreDb,
-  ref: ExecutionStepRef,
-  accepted: boolean,
-  decision: DesiredStepTransition
-): void {
-  abandonCoreImageJournal(db, ref, accepted, decision);
 }
 
 /** Builds the frozen worker-only desired-object and obligation bridge for Core journal handlers. */
@@ -428,7 +419,7 @@ export function createCoreJournalDesiredBridge(
       applyNanoHostDesiredObjectsMutation(
         sqlite,
         rawInput,
-        obligationHooks as HostDesiredSyncObligationHooks,
+        obligationHooks,
         pinnedReady,
         observedAt,
         rawInput.kind === 'apply-sync'
@@ -436,12 +427,7 @@ export function createCoreJournalDesiredBridge(
           : null
       ),
     readDesiredObject: readNanoHostDesiredObject,
-    reconcileOutbox: (sqlite, input, obligationHooks) =>
-      reconcileNativeHandoffOutboxInTx(
-        sqlite,
-        input,
-        obligationHooks as HostDesiredSyncObligationHooks | undefined
-      ),
+    reconcileOutbox: reconcileNativeHandoffOutboxInTx,
     buildObligationHooks: (db, writers, nanoHost, hooks) =>
       buildCoreHostObligationHooksForJournal(
         db,
@@ -457,25 +443,12 @@ export function createCoreJournalDesiredBridge(
         expectedTarget as Parameters<typeof applyCoreImageResultInDb>[3],
         decision
       ),
-    abandonCoreImage: abandonCoreImageWithDecision,
-    settleIdleDelete: (db, intent, outcome, receipt, decision, settleIdleDelete) =>
-      settleIdleDeleteWithDecision(
-        db,
-        intent,
-        outcome,
-        receipt,
-        decision,
-        settleIdleDelete as Parameters<typeof settleIdleDeleteWithDecision>[5]
-      ),
+    abandonCoreImage: abandonCoreImageJournal,
+    settleIdleDelete,
     verifyFreshNativeIdleResident,
     evaluateRetainedExactStopForIdleDelete,
     isImageDesiredObjectAlreadyObservable,
-    withdrawCancelledImageDesiredObject: (db, ref, obligationHooks) =>
-      withdrawCancelledImageDesiredObject(
-        db,
-        ref,
-        obligationHooks as HostDesiredSyncObligationHooks
-      ),
+    withdrawCancelledImageDesiredObject,
     commitRetirementInspectionSettlement: (core, original, receipt, writers) =>
       commitRetirementInspectionSettlementInDb(
         core,

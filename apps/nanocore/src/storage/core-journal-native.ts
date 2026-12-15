@@ -29,7 +29,6 @@ import type { Actor } from '../auth/identity.js';
 import { validatePolicyDocument } from '../policy/statements.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
-  abandonCoreImageJournal,
   hasCoreIdleCleanupConsumption,
   isIdleDeleteReceiptFor,
   isSandboxReleaseRefusalFenced,
@@ -217,7 +216,7 @@ import {
   SECURITY_CONTAINMENT_LIMITS,
   type UndeliveredRefusalSuccessorSchema,
 } from './core-journal-codecs.js';
-import type { CoreWritePerCallContext, DesiredStepTransition } from './core-write-ports.js';
+import type { CoreWritePerCallContext } from './core-write-ports.js';
 import {
   type CoreDb,
   openAdmittedWorkspaceReadDb,
@@ -4256,23 +4255,7 @@ export function reserveCoreIdleCleanupInDb(
         const written = writeExecutionJournalIntent(db, intent, input.processWitness);
         if (expectedKind === 'release') {
           const { requestId: _ignoredReqId, ...outcome } = coveredReceipt.result;
-          const settledAt = new Date().toISOString();
-          const stepTransition: DesiredStepTransition = {
-            obligationId: intent.carriage.requestId,
-            obligationKind: 'idle-delete',
-            outcome:
-              'failureCode' in outcome
-                ? { state: 'failed', owner: 'host', reason: outcome.failureCode, settledAt }
-                : { state: 'succeeded', settledAt },
-          };
-          desiredBridge.settleIdleDelete(
-            db,
-            intent,
-            outcome,
-            coveredReceipt,
-            stepTransition,
-            settleCoreIdleDeleteReceipt
-          );
+          desiredBridge.settleIdleDelete(db, intent, outcome, coveredReceipt);
         }
         return encodeExecutionJournalValue(written);
       }
@@ -4966,23 +4949,7 @@ export function applyCoreIdleDeleteResult(
   if (input.resultOnly)
     throw new CoreJournalRefusal('Core idle Delete has no retained authenticated receipt.');
   const intent = readRetainedExecutionJournalIntent(db, occurrence.original.ref);
-  const settledAt = new Date().toISOString();
-  const stepTransition: DesiredStepTransition = {
-    obligationId: intent.carriage.requestId,
-    obligationKind: 'idle-delete',
-    outcome:
-      'failureCode' in outcome
-        ? { state: 'failed', owner: 'host', reason: outcome.failureCode, settledAt }
-        : { state: 'succeeded', settledAt },
-  };
-  desiredBridge.settleIdleDelete(
-    db,
-    intent,
-    outcome,
-    receipt,
-    stepTransition,
-    settleCoreIdleDeleteReceipt
-  );
+  desiredBridge.settleIdleDelete(db, intent, outcome, receipt);
   return 'consumed';
 }
 
@@ -5092,17 +5059,7 @@ export function applyControlCoreJournal(
     // RB31 / WB1: When an image acquisition is already observable to Host (contactLevel >= 1),
     // local withdrawal (`accepted: false`) MUST leave the execution step `'intent'` and `settledAt: null`,
     // only advancing desired-object `want -> 'absent'`.
-    if (!alreadyObservable) {
-      const settledAt = new Date().toISOString();
-      const abandonDecision: DesiredStepTransition = {
-        obligationId: input.ref.stepId,
-        obligationKind: 'image-acquire',
-        outcome: input.accepted
-          ? { state: 'unknown', reason: 'Image acquisition outcome is unknown.', settledAt }
-          : { state: 'cancelled', reason: 'Image acquisition was not delivered.', settledAt },
-      };
-      desiredBridge.abandonCoreImage(db, input.ref, input.accepted, abandonDecision);
-    }
+    if (!alreadyObservable) desiredBridge.abandonCoreImage(db, input.ref, input.accepted);
     if (!input.accepted) {
       desiredBridge.withdrawCancelledImageDesiredObject(
         db,

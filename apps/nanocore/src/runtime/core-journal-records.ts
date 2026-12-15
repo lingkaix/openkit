@@ -10,7 +10,6 @@ import {
   CoreJournalRefusal,
   matchesIdleDeleteScopeRefs,
 } from '../storage/core-journal-codecs.js';
-import type { DesiredStepTransition } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   CORE_HARNESS_CONSUME_EXECUTION_DEFINITION,
@@ -548,8 +547,7 @@ function settleIdleJournal(
 export function abandonCoreImageJournal(
   db: CoreDb,
   ref: ExecutionStepRef,
-  accepted: boolean,
-  _decision?: DesiredStepTransition
+  accepted: boolean
 ): void {
   const row = db.sqlite
     .prepare(`SELECT s.state, s.span_json, r.revision FROM control_execution_steps s
