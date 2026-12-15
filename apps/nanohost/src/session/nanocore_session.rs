@@ -1443,6 +1443,7 @@ struct SessionLivenessInner {
     closed: Arc<AtomicBool>,
     observation_active: Option<Arc<AtomicBool>>,
     epoch_cancel: EpochCancelToken,
+    first_failure: OnceLock<OuterSessionFailure>,
     failure_tx: tokio::sync::watch::Sender<Option<OuterSessionFailure>>,
 }
 
@@ -1460,6 +1461,7 @@ impl SessionLiveness {
                 closed: Arc::new(AtomicBool::new(false)),
                 observation_active,
                 epoch_cancel: epoch_cancel.clone(),
+                first_failure: OnceLock::new(),
                 failure_tx,
             }),
         };
@@ -1519,51 +1521,50 @@ impl SessionLiveness {
     }
 
     /// Monotonically trips the level-triggered latch lock-free (R2-4 CR2 Rules 1, 4, 7):
-    /// clears observation availability, marks closed, transitions `state` to `LIVENESS_ENDED`
-    /// on the same atomic that `try_publish` CASes, and records the first end failure class
-    /// unconditionally via `send_replace` so an end before any subscriber is never lost.
+    /// publishes the FIRST end failure class into `first_failure` BEFORE `state` transitions to
+    /// `LIVENESS_ENDED` (single atomic linearization point shared with `try_publish`), so no
+    /// reader can ever observe ended state without its exact first class; then wakes `failure_tx`.
     pub fn trip(&self, failure: OuterSessionFailure) {
+        let is_first = self.inner.first_failure.set(failure).is_ok();
+        self.inner.state.store(LIVENESS_ENDED, Ordering::SeqCst);
+        self.inner.closed.store(true, Ordering::SeqCst);
         if let Some(active) = &self.inner.observation_active {
             active.store(false, Ordering::Release);
         }
-        self.inner.closed.store(true, Ordering::SeqCst);
-        let prev = self.inner.state.swap(LIVENESS_ENDED, Ordering::SeqCst);
-        if prev != LIVENESS_ENDED {
+        if is_first {
+            let winning = self
+                .inner
+                .first_failure
+                .get()
+                .expect("first_failure initialized before LIVENESS_ENDED")
+                .clone();
             #[cfg(test)]
-            let reason = failure.reason();
+            let reason = winning.reason();
             #[cfg(test)]
             {
                 cr2::record_first_session_end(
                     reason,
-                    failure.disposition() == OuterSessionDisposition::Terminal,
+                    winning.disposition() == OuterSessionDisposition::Terminal,
                 );
                 cr2::cr2_end(cr2::cr2_id(&self.inner.closed));
                 cr2::hit_session_end_publish(false, reason);
             }
-            self.inner.failure_tx.send_replace(Some(failure));
+            self.inner.failure_tx.send_replace(Some(winning));
             #[cfg(test)]
             cr2::hit_session_end_publish(true, reason);
         }
     }
 
-    pub fn closed_failure(&self, generation: u64) -> Option<OuterSessionFailure> {
+    pub fn closed_failure(&self, _generation: u64) -> Option<OuterSessionFailure> {
         if !self.is_closed() {
             return None;
         }
         Some(
             self.inner
-                .failure_tx
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| {
-                    OuterSessionFailure::reconnect(
-                        OuterSessionStage::Connect,
-                        OuterSessionOperation::None,
-                        None,
-                        "outer-session physical connection closed",
-                        Some(generation),
-                    )
-                }),
+                .first_failure
+                .get()
+                .expect("first_failure initialized before LIVENESS_ENDED")
+                .clone(),
         )
     }
 
@@ -1590,6 +1591,9 @@ impl SessionLiveness {
                 self.closed_failure(generation).unwrap_or_else(|| member_failure_terminal(Some(generation)))
             }
             res = rx.wait_for(|value| value.is_some()) => {
+                if let Some(failure) = self.inner.first_failure.get() {
+                    return failure.clone();
+                }
                 res.ok().and_then(|value| value.clone()).unwrap_or_else(|| {
                     OuterSessionFailure::reconnect(
                         OuterSessionStage::Connect,
@@ -2363,8 +2367,9 @@ impl EstablishedOuterSession {
         (ex_rx, handle.abort_handle())
     }
 
-    /// Spawns `"commit-readiness"` through the Rule 2 guard, tripping this session's liveness
-    /// latch on Err, panic, or drop strictly BEFORE releasing the blocking result.
+    /// Spawns `"commit-readiness"` through the ONE Rule 2 `spawn_guarded_attempt_task` helper
+    /// (executing the blocking closure via `spawn_epoch_blocking`), tripping this session's
+    /// liveness latch on Err, panic, or drop strictly BEFORE releasing the result.
     pub fn spawn_commit_readiness<E, F>(
         &self,
         work: F,
@@ -2374,29 +2379,67 @@ impl EstablishedOuterSession {
         F: FnOnce() -> Result<(), (OuterSessionFailure, E)> + Send + 'static,
     {
         let generation = self.generation;
-        let liveness = self.liveness.clone();
-        crate::exec_core::AttemptRuntime::spawn_epoch_blocking("commit-readiness", move || {
-            let mut guard = AttemptTaskGuard::new(
-                liveness.clone(),
-                false,
-                move || {
-                    OuterSessionFailure::terminal(
-                        OuterSessionStage::Readiness,
-                        OuterSessionOperation::None,
-                        None,
-                        "readiness commit task dropped",
-                    )
-                    .with_reconnect_after(Some(generation))
-                },
-                || {},
-            );
-            let res = work();
-            guard.disarm();
-            if let Err((err, _)) = &res {
-                liveness.trip(err.clone().with_reconnect_after(Some(generation)));
-            }
-            res
-        })
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _handle = spawn_guarded_attempt_task(
+            "session.commit_readiness",
+            self.liveness.clone(),
+            AttemptTaskTripPolicy::OnErrorOrAbort {
+                invalidate_epoch: false,
+            },
+            move || {
+                OuterSessionFailure::terminal(
+                    OuterSessionStage::Readiness,
+                    OuterSessionOperation::None,
+                    None,
+                    "readiness commit task dropped",
+                )
+                .with_reconnect_after(Some(generation))
+            },
+            move |res: &Result<(), Option<(OuterSessionFailure, E)>>| match res {
+                Err(Some((err, _))) => err.clone().with_reconnect_after(Some(generation)),
+                Err(None) => OuterSessionFailure::terminal(
+                    OuterSessionStage::Readiness,
+                    OuterSessionOperation::None,
+                    None,
+                    "readiness commit task dropped",
+                )
+                .with_reconnect_after(Some(generation)),
+                Ok(()) => OuterSessionFailure::reconnect(
+                    OuterSessionStage::Readiness,
+                    OuterSessionOperation::None,
+                    None,
+                    "readiness commit ended",
+                    Some(generation),
+                ),
+            },
+            || {},
+            async move {
+                match crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                    "commit-readiness",
+                    work,
+                )
+                .await
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err_with_proof)) => Err(Some(err_with_proof)),
+                    Err(_) => Err(None),
+                }
+            },
+            move |res| match res {
+                Ok(()) => {
+                    let _ = tx.send(Ok(()));
+                }
+                Err(Some(err_with_proof)) => {
+                    let _ = tx.send(Err(err_with_proof));
+                }
+                Err(None) => {
+                    // Blocking task panicked/dropped: drop `tx` unsent so driver observes TaskDropped.
+                    drop(tx);
+                }
+            },
+            || async {},
+        );
+        rx
     }
 
     /// Explicitly trips the latch and stops the HTTP/2 connection driver.
@@ -2527,6 +2570,18 @@ struct EstablishScopeGuard {
     reconnect_after: Option<u64>,
     admitted_generation: Arc<AtomicU64>,
     completed: bool,
+}
+
+impl EstablishScopeGuard {
+    /// Trips `SessionLiveness` with the exact returned failure class and aborts the pre-admission
+    /// H2 driver, disarming the generic no-result reconnect drop fallback (R2-4 CR2 Rule 4).
+    fn fail_with(&mut self, failure: OuterSessionFailure) {
+        self.completed = true;
+        self.liveness.trip(failure);
+        if let Some(abort) = self.h2_driver_abort.get() {
+            abort.abort();
+        }
+    }
 }
 
 impl Drop for EstablishScopeGuard {
@@ -3193,18 +3248,12 @@ where
             std::future::pending::<()>().await;
         }
     };
-    let (
-        generation,
-        sender,
-        admission_request,
-        admission_response,
-        inspection_lifetime,
-    ) = tokio::select! {
+    let outcome = tokio::select! {
         biased;
-        result = &mut exchange => result?,
+        result = &mut exchange => result,
         () = startup_timeout => {
             let generation = admitted_generation.load(Ordering::Acquire);
-            return Err(startup_failure().with_reconnect_after((generation != 0).then_some(generation).or(reconnect_after)));
+            Err(startup_failure().with_reconnect_after((generation != 0).then_some(generation).or(reconnect_after)))
         },
         result = &mut connection => {
             if let Err(error) = result {
@@ -3220,16 +3269,31 @@ where
                 ));
             }
             let generation = admitted_generation.load(Ordering::Acquire);
-            return Err(OuterSessionFailure::reconnect(
+            Err(OuterSessionFailure::reconnect(
                 OuterSessionStage::Connect,
                 OuterSessionOperation::None,
                 None,
                 "outer-session physical connection closed",
                 (generation != 0).then_some(generation).or(reconnect_after),
-            ));
+            ))
         }
     };
-    scope_guard.completed = true;
+    let (
+        generation,
+        sender,
+        admission_request,
+        admission_response,
+        inspection_lifetime,
+    ) = match outcome {
+        Ok(parts) => {
+            scope_guard.completed = true;
+            parts
+        }
+        Err(err) => {
+            scope_guard.fail_with(err.clone());
+            return Err(err);
+        }
+    };
     Ok(EstablishedOuterSession {
         generation,
         sender,
