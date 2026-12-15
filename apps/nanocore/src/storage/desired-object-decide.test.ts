@@ -741,6 +741,17 @@ describe('[B-1] complete persistence decisions', () => {
     }
   );
 
+  it('refuses a mismatched handoffId both before and after completion', () => {
+    const event = { ...complete('committed'), handoffId };
+    const wrong = { ...event, handoffId: `${handoffId}-other` };
+    refused(withMeta, wrong);
+    const done = mutation(withMeta, event);
+    expect(done).toMatchObject({ handoffsToComplete: [completion] });
+    const closed = committedState(withMeta, done);
+    expect(decide(closed, event).disposition).toBe('no-change');
+    refused(closed, wrong);
+  });
+
   it('missing handoffId cannot complete only the desired side', () => {
     const event = complete('committed');
     const result = decide(withMeta, event);
@@ -758,6 +769,30 @@ describe('[B-1] complete persistence decisions', () => {
     });
   });
 });
+
+it.each([
+  { label: 'missing', sentRevision: undefined, closes: false },
+  { label: 'stale', sentRevision: 11, closes: false },
+  { label: 'current', sentRevision: 17, closes: true },
+])(
+  '[B-2] $label sent revision: only an emitted Forget authorizes closure',
+  ({ sentRevision, closes }) => {
+    // Forget first exists at r12. The Host later acknowledges the whole set at r17.
+    const forgotten = {
+      want: 'forget' as const,
+      desiredRevision: 12,
+      contactLevel: 2 as const,
+      obligations: [],
+      releaseProved: true,
+      settlementMeta: null,
+    };
+    const state = stored('image', forgotten);
+    const event = sentRevision === undefined ? emit : { ...emit, sentRevision };
+    const sent = decide(state, event);
+    const closure = decide(committedState(state, sent), report('image', null, 17));
+    expect(closure.nextObject?.forgottenAt).toBe(closes ? observedAt : null);
+  }
+);
 
 describe('adjacent orders and rollback', () => {
   it.each(kinds)('%s exposure before and after withdrawal', (kind) => {
