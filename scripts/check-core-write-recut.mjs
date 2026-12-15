@@ -1066,6 +1066,8 @@ function examples() {
       worker,
       'owner.writer.commitWithDecisionWord({}, (sqlite) => { enforceWorkspaceLifecycleInTxHelper(); });',
       '// Only one production commitWithDecisionWord call',
+      false,
+      'commitWithDecisionWord has 2 production calls',
     ],
     [
       'd',
@@ -1073,6 +1075,7 @@ function examples() {
       "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import './receipt-table-writes.js'; import '../runtime/mixed.js'; import '../runtime/step-reader.js'; import './sandbox-participant-native.js'; import '../workspace-materials.js'; owner.writer.commitWithDecisionWord({}, (sqlite) => { if (isRefusalAudit) { apply(sqlite); return; } enforceWorkspaceLifecycleInTxHelper(); }); if (request.operation === 'checkpoint') { try { enforceWorkspaceLifecycleInTxHelper(); } catch { return; } owner.writer.checkpoint(); }",
       '// Gate is first statement of commitWithDecisionWord callback',
       true,
+      'commitWithDecisionWord SQLite callback must call enforceWorkspaceLifecycleInTxHelper as its first statement',
     ],
     [
       'd',
@@ -1080,6 +1083,20 @@ function examples() {
       "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import './receipt-table-writes.js'; import '../runtime/mixed.js'; import '../runtime/step-reader.js'; import './sandbox-participant-native.js'; import '../workspace-materials.js'; owner.writer.commitWithDecisionWord({}, (sqlite) => { enforceWorkspaceLifecycleInTxHelper(); }); if (request.operation === 'checkpoint') { if (request.requireWorkspaceArchiving) enforceWorkspaceLifecycleInTxHelper(); if (request.truncate) drainWorkspaceAgents(); owner.writer.checkpoint(); }",
       '// Checkpoint gate runs unconditionally before drainWorkspaceAgents/checkpoint',
       true,
+      'checkpoint operation must call enforceWorkspaceLifecycleInTxHelper unconditionally',
+    ],
+    [
+      'd',
+      worker,
+      green
+        .get(worker)
+        .replace(
+          'enforceWorkspaceLifecycleInTxHelper();',
+          'if (request.recover) { writeRecoveryRow(sqlite); } enforceWorkspaceLifecycleInTxHelper();'
+        ),
+      '// A recovery branch must not write before the lifecycle gate',
+      true,
+      'commitWithDecisionWord SQLite callback must call enforceWorkspaceLifecycleInTxHelper as its first statement',
     ],
     [
       'e',
@@ -1104,11 +1121,17 @@ function examples() {
       true,
     ],
   ];
-  for (const [rule, path, red, control, omit] of samples) {
+  for (const [rule, path, red, control, omit, expectedReason] of samples) {
     const run = (text, drop) =>
       check(new Map([...green, [path, `${drop ? '' : green.get(path)}\n${text}`]]));
     assert.deepEqual(run(control, false), [], `${rule} rejected its control`);
     const hits = run(red, omit);
+    if (expectedReason) {
+      assert(
+        hits.length > 0 && hits.every((hit) => hit.detail.startsWith(expectedReason)),
+        `Expected ${expectedReason}, got ${JSON.stringify(hits)}`
+      );
+    }
     if (path === 'storage/command-request-records.ts' && red.includes("import './db.js'")) {
       assert(hits.some((hit) => hit.detail.startsWith('b1 ')));
       assert(hits.some((hit) => hit.detail.startsWith('b2 ')));
