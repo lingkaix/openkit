@@ -21,6 +21,7 @@ import {
   receiptStoreId,
   targetId,
 } from '../storage/core-write-witness-host.fixture.js';
+import { openRejectedSyncSession } from '../storage/core-write-witness-image.fixture.js';
 import { journal, observe, within } from '../storage/core-write-witness-journal.fixture.js';
 import { transport } from '../storage/core-write-witness-transport.fixture.js';
 import { openCoreDb, openWorkspaceReadDb } from '../storage/db.js';
@@ -220,14 +221,18 @@ it('B01 S4 S8 a conflicting same-sequence Sync cannot publish a Native build rec
   expect(f.receipt()).toBeNull();
 });
 
-it('B02 S7 a schema-valid image success without a digest fails only its own step', async () => {
-  const f = await open();
+it('B02 A9 image success without a digest rejects the Sync and preserves the acquisition intent', async () => {
+  const f = await openRejectedSyncSession();
   const a = await acquire(f);
   const admitted = await a.send();
   expect(a.steps()).toMatchObject([{ state: 'intent' }]);
-  await expect(f.sync(1, admitted.revision, success({}))).resolves.toHaveProperty('objects');
-  expect(a.steps()).toMatchObject([{ state: 'failed' }]);
-  expect(f.object(objectId)?.want).toBe('absent');
+  await f.rejectSync(1, admitted.revision, success({}));
+  expect(a.steps()).toMatchObject([{ state: 'intent' }]);
+  expect(f.object(objectId)).toMatchObject({
+    want: 'run',
+    lastStatus: null,
+    lastObservedSeq: null,
+  });
 });
 
 it('B03 S3 an unknown image report cannot forget an open acquisition step', async () => {
@@ -258,8 +263,8 @@ it('B04 W1 the image intent keeps the original Turn after the caller mutates ima
   expect(a.steps()).toMatchObject([{ state: 'intent', work: original }]);
 });
 
-it('B05 S7 wrong-incarnation exact Stop must not reject the whole authenticated exchange', async () => {
-  const f = await open();
+it('B05 A9 wrong-incarnation exact Stop rejects the whole authenticated exchange', async () => {
+  const f = await openRejectedSyncSession();
   const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
   const rev = await f.exchange.upsertDesiredObject(targetId, {
     kind: 'sandbox',
@@ -268,21 +273,19 @@ it('B05 S7 wrong-incarnation exact Stop must not reject the whole authenticated 
     spec,
   });
   const other = 'sbxi_01950000-0000-7000-8000-000000000304';
-  await expect(
-    f.sync(1, rev, {
-      id: sandbox,
-      kind: 'sandbox',
-      phase: 'absent',
-      proof: {
-        kind: 'exact_stop',
-        sandboxId: other,
-        incarnationId: other,
-        originPhysicalEpoch: physicalEpoch,
-        observingPhysicalEpoch: physicalEpoch,
-        writerObservation: {},
-      },
-    })
-  ).resolves.toHaveProperty('objects');
+  await f.rejectSync(1, rev, {
+    id: sandbox,
+    kind: 'sandbox',
+    phase: 'absent',
+    proof: {
+      kind: 'exact_stop',
+      sandboxId: other,
+      incarnationId: other,
+      originPhysicalEpoch: physicalEpoch,
+      observingPhysicalEpoch: physicalEpoch,
+      writerObservation: {},
+    },
+  });
   expect(f.object(sandbox)?.want).toBe('absent');
 });
 

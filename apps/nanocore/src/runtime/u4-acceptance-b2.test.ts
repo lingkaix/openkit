@@ -31,6 +31,7 @@ import {
   imageDigest,
   objectId,
   openImageSession as open,
+  openRejectedSyncSession,
   success,
 } from '../storage/core-write-witness-image.fixture.js';
 import { arm, journal, observe, within } from '../storage/core-write-witness-journal.fixture.js';
@@ -684,14 +685,11 @@ it('D19 B20 S3 a dedicated withdrawal cannot publish Forget at the former Run re
   expect(first.revision).toBeGreaterThan(old);
 });
 
-it('D20 B02 S7 consumers must see the adjudicated image failure rather than wait for another report', async () => {
-  const f = await open();
+it('D20 B02 A9 invalid success cannot finish the image waiter before a corrected report', async () => {
+  const f = await openRejectedSyncSession();
   const a = await acquire(f);
   const admitted = await a.send();
   expect(a.steps()).toMatchObject([{ state: 'intent' }]);
-  await expect(f.sync(1, admitted.revision, success({}))).resolves.toHaveProperty('objects');
-  expect(a.steps()).toMatchObject([{ state: 'failed' }]);
-  expect(f.object(objectId)?.want).toBe('absent');
   const caller = new AbortController();
   const waiter = observe(
     f.exchange.waitForImageObject({
@@ -702,10 +700,18 @@ it('D20 B02 S7 consumers must see the adjudicated image failure rather than wait
     })
   );
   try {
-    expect(await Promise.race([waiter, delay(1000, 'waiting')])).toMatchObject({
-      ok: false,
-      error: { code: 'effect_failed' },
+    await f.rejectSync(1, admitted.revision, success({}));
+    expect(a.steps()).toMatchObject([{ state: 'intent' }]);
+    expect(f.object(objectId)).toMatchObject({
+      want: 'run',
+      lastStatus: null,
+      lastObservedSeq: null,
     });
+    expect(await Promise.race([waiter, delay(1000, 'waiting')])).toBe('waiting');
+    const before = f.renewals();
+    await f.sync(1, admitted.revision, success({ digest: imageDigest }));
+    expect(f.renewals()).toBe(before + 1);
+    expect(await within(waiter)).toMatchObject({ ok: true, value: { digest: imageDigest } });
   } finally {
     caller.abort();
     await waiter;
@@ -965,7 +971,7 @@ it('D25 B10 W8 a caller metadata patch cannot assert that another aborted advanc
 });
 
 it('D26 B05 B16 S6 rejected exact Stop cannot become a successful Delete via the waiter', async () => {
-  const f = await open();
+  const f = await openRejectedSyncSession();
   const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
   const rev = await f.exchange.upsertDesiredObject(targetId, {
     kind: 'sandbox',
@@ -974,21 +980,19 @@ it('D26 B05 B16 S6 rejected exact Stop cannot become a successful Delete via the
     spec,
   });
   const other = 'sbxi_01950000-0000-7000-8000-000000000304';
-  await expect(
-    f.sync(1, rev, {
-      id: sandbox,
-      kind: 'sandbox',
-      phase: 'absent',
-      proof: {
-        kind: 'exact_stop',
-        sandboxId: other,
-        incarnationId: other,
-        originPhysicalEpoch: physicalEpoch,
-        observingPhysicalEpoch: physicalEpoch,
-        writerObservation: {},
-      },
-    })
-  ).resolves.toHaveProperty('objects');
+  await f.rejectSync(1, rev, {
+    id: sandbox,
+    kind: 'sandbox',
+    phase: 'absent',
+    proof: {
+      kind: 'exact_stop',
+      sandboxId: other,
+      incarnationId: other,
+      originPhysicalEpoch: physicalEpoch,
+      observingPhysicalEpoch: physicalEpoch,
+      writerObservation: {},
+    },
+  });
   expect(f.object(sandbox)?.want).toBe('absent');
   const signal = AbortSignal.timeout(400);
   const deleted = await observe(

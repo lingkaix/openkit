@@ -19,7 +19,7 @@ import {
   receiptStoreId,
   targetId,
 } from './core-write-witness-host.fixture.js';
-import { transport } from './core-write-witness-transport.fixture.js';
+import { observeHostLeaseRenewals, transport } from './core-write-witness-transport.fixture.js';
 
 export const objectId = '1'.repeat(64);
 export const imageDigest = `sha256:${'d'.repeat(64)}`;
@@ -145,3 +145,28 @@ export const success = (result: object) => ({
   attempt: 1,
   result,
 });
+
+/** A9: consumer validation is atomic with the Host cursor, desired objects and lease. */
+export async function openRejectedSyncSession() {
+  const ttl = 79131;
+  const renewals = observeHostLeaseRenewals(ttl);
+  const f = await openImageSession(undefined, ttl);
+  expect(renewals()).toBeGreaterThan(0);
+  const snapshot = () => [
+    f.core.sqlite.prepare('SELECT * FROM host_desired_revisions').all(),
+    f.core.sqlite.prepare('SELECT * FROM host_desired_objects').all(),
+    f.core.sqlite.prepare('SELECT * FROM host_native_handoff_outbox').all(),
+    f.core.sqlite.prepare('SELECT * FROM control_execution_steps').all(),
+    f.receipt(),
+    renewals(),
+  ];
+  async function rejectSync(seq: number, revision: number, ...objects: unknown[]) {
+    const before = snapshot();
+    await expect(f.sync(seq, revision, ...objects)).rejects.toMatchObject({
+      status: 409,
+      code: 'nanohost_object_protocol_fault',
+    });
+    expect(snapshot()).toEqual(before);
+  }
+  return { ...f, rejectSync, renewals };
+}
