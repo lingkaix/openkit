@@ -174,6 +174,7 @@ import {
 } from '../runtime/worker-runtime-provenance.js';
 import {
   getWorkerStorageBindingForSandbox,
+  readWorkspaceStorageCleanupCensus,
   WorkerStorageBindingError,
 } from '../runtime/worker-storage-binding-records.js';
 import { WorkspaceCollectionError } from '../runtime/workspace-collect-wire.js';
@@ -6218,6 +6219,40 @@ const transactionHandlers: {
     };
   },
   write(owner, sqlite, request) {
+    const receipt =
+      request.receiptAction?.kind === 'workspace-lifecycle-receipts'
+        ? request.receiptAction.insert
+        : undefined;
+    if (receipt?.command === 'workspace.lifecycle-delete') {
+      const core = owner.scopeDb;
+      const live = request.nanoHostPeers;
+      const stopped = request.stoppedNanoHostIdentity;
+      if (
+        core?.scope !== 'core' ||
+        !!live === !!stopped ||
+        (live && live.coreIdentity !== owner.identity)
+      )
+        throw new ControlProductPreconditionError();
+      const result = JSON.parse(receipt.responseJson);
+      if (
+        !Array.isArray(result?.volumeRefs) ||
+        (stopped && !result.move) ||
+        !isDeepStrictEqual(JSON.parse(receipt.scopeJson), {
+          coreId: 'server',
+          targetWorkspaceId: receipt.responseId,
+        })
+      )
+        throw new ControlProductPreconditionError();
+      // Live deletion holds both writers. A stopped MOVE instead holds the original root lock.
+      const actual = withCurrentPeerRead(
+        serverStoragePath(core.dataRoot, 'nanohost'),
+        live?.nanoHostIdentity ?? stopped!,
+        (native) => readWorkspaceStorageCleanupCensus({ sqlite: native }, receipt.responseId)
+      );
+      if (!isDeepStrictEqual(actual, result.volumeRefs))
+        throw new ControlProductPreconditionError();
+    } else if (request.nanoHostPeers || request.stoppedNanoHostIdentity)
+      throw new ControlProductPreconditionError();
     if (request.workspaceRestore) {
       if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
       applyWorkspaceRestorePublicationInDb(owner.scopeDb, request.workspaceRestore);

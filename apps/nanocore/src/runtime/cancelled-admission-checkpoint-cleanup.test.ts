@@ -39,7 +39,6 @@ import {
 import { workspaceDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
-import { readStagedServerWork } from '../storage/server-work-intents.js';
 import { serverWorkStorageDescriptor } from '../storage/server-work-schema.js';
 import { archiveWorkspace } from '../storage/workspace-lifecycle.js';
 import { reopenAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
@@ -1668,7 +1667,6 @@ describe('cancelled-admission cleanup global native absence', () => {
       writeCancelledAdmission(fixture.coreDb, { ...identity, requestId });
       await writeFailedCheckpoint(fixture.workspaceDb, { ...identity, requestId });
       const server = evidenceOwner === 'Server' ? await openTestServerWork(fixture.coreDb) : null;
-      if (server) onTestFinished(() => server.reader.close());
       const threadId = server
         ? (
             await server.store.createServerThread('Retained Server history', undefined, undefined, {
@@ -1734,7 +1732,6 @@ describe('cancelled-admission cleanup global native absence', () => {
         identity.turnId
       );
       expect(checkpointBefore).not.toBeNull();
-      server?.reader.close();
       await closeFixture(fixture);
       const corePath = join(fixture.dataRoot, 'server', 'db', 'core.sqlite');
       const serverPath = serverStoragePath(fixture.dataRoot, 'server-work');
@@ -1868,48 +1865,44 @@ describe('cancelled-admission cleanup global native absence', () => {
 
       const commitUnpublishedAdmission = async (coreDb: CoreDb) => {
         const server = await openTestServerWork(coreDb);
+        const thread = await server.store.createServerThread(
+          'Server admission collision',
+          undefined,
+          undefined,
+          { actor: ACTOR, credentialRef: null }
+        );
+        // Let the real Core writer commit its decision and withhold only the local publication.
+        const settle = vi.spyOn(server.binding.owner, 'settle').mockResolvedValueOnce({
+          state: 'unavailable',
+          owner: 'server-work',
+          reason: 'recovery-required',
+        });
         try {
-          const thread = await server.store.createServerThread(
-            'Server admission collision',
-            undefined,
-            undefined,
-            { actor: ACTOR, credentialRef: null }
-          );
-          // Let the real Core writer commit its decision and withhold only the local publication.
-          const settle = vi.spyOn(server.binding.owner, 'settle').mockResolvedValueOnce({
-            state: 'unavailable',
-            owner: 'server-work',
-            reason: 'recovery-required',
+          await expect(
+            server.store.createServerTurn(
+              thread.id,
+              'An applied admission contradicts checkpoint absence',
+              ACTOR,
+              null,
+              { turnId: identity.turnId }
+            )
+          ).rejects.toMatchObject({ code: 'operation_storage_unavailable' });
+          expect(settle).toHaveBeenCalledTimes(1);
+          const receipt = settle.mock.calls[0]![0];
+          expect(receipt).toMatchObject({
+            disposition: 'applied',
+            intent: { verb: 'admit-turn', target: { turnId: identity.turnId } },
           });
-          try {
-            await expect(
-              server.store.createServerTurn(
-                thread.id,
-                'An applied admission contradicts checkpoint absence',
-                ACTOR,
-                null,
-                { turnId: identity.turnId }
-              )
-            ).rejects.toMatchObject({ code: 'operation_storage_unavailable' });
-            expect(settle).toHaveBeenCalledTimes(1);
-            const receipt = settle.mock.calls[0]![0];
-            expect(receipt).toMatchObject({
-              disposition: 'applied',
-              intent: { verb: 'admit-turn', target: { turnId: identity.turnId } },
-            });
-            expect(inspectServerWorkReceipt(coreDb, receipt.intent, true)).toEqual({
-              state: 'settled',
-              receipt,
-            });
-            expect(
-              readStagedServerWork(server.reader.sqlite, receipt.intent.requestId)?.receipt
-            ).toBeNull();
-            expect(server.store.listServerThreadTurns(thread.id)).toEqual([]);
-          } finally {
-            settle.mockRestore();
-          }
+          expect(inspectServerWorkReceipt(coreDb, receipt.intent, true)).toEqual({
+            state: 'settled',
+            receipt,
+          });
+          expect(
+            (await server.products.read('server-work.staged', [receipt.intent.requestId]))?.receipt
+          ).toBeNull();
+          expect(await server.store.listServerThreadTurns(thread.id)).toEqual([]);
         } finally {
-          server.reader.close();
+          settle.mockRestore();
         }
       };
       if (timing === 'before inspection') await commitUnpublishedAdmission(fixture.coreDb);
@@ -2001,7 +1994,6 @@ describe('cancelled-admission cleanup global native absence', () => {
       const retainedRoot = join(fixture.dataRoot, 'preserved-history-root');
       if (kind === 'Server Turn') {
         const server = await openTestServerWork(fixture.coreDb);
-        onTestFinished(() => server.reader.close());
         const serverThread = await server.store.createServerThread(
           'Retained Server service',
           undefined,
@@ -2019,8 +2011,7 @@ describe('cancelled-admission cleanup global native absence', () => {
         expect(serverTurn.owner).toEqual({ kind: 'server' });
         expect(serverTurn).not.toHaveProperty('workspaceId');
         expect(serverTurn.status).toBe('running');
-        expect(server.store.getServerTurnById(serverTurn.id)).toEqual(serverTurn);
-        server.reader.close();
+        expect(await server.store.getServerTurnById(serverTurn.id)).toEqual(serverTurn);
       } else {
         const unrelated = await publishUnrelatedTurn(fixture.store, fixture.dataRoot);
         recordWorkspaceOwnerMembership({

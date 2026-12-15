@@ -109,15 +109,12 @@ async function fixture(enabled: boolean, baseline = closedInitialNotebook()) {
   const userId = baseline.userId;
   const actor = { kind: 'user' as const, id: userId };
   const requestActor = { kind: 'local' as const, userId };
-  let closeServerReader: (() => void) | undefined;
   onTestFinished(async () => {
-    closeServerReader?.();
     await shutdownControlStoreWorkerClient();
     if (coreDb.sqlite.open) coreDb.sqlite.close();
     rmSync(dataRoot, { recursive: true, force: true });
   });
-  const { store, reader } = await openTestServerWork(coreDb);
-  closeServerReader = () => reader.close();
+  const { store } = await openTestServerWork(coreDb);
   const notebook = new KnowledgeNotebook({
     repositoryPath: join(dataRoot, 'server', 'knowledge', 'notebook.git'),
   });
@@ -196,7 +193,6 @@ async function fixture(enabled: boolean, baseline = closedInitialNotebook()) {
     signal: new AbortController().signal,
   };
   return {
-    closeServerReader,
     dependencies,
     input,
     run,
@@ -252,7 +248,6 @@ async function fixtureWithCitationTarget(enabled: boolean) {
       },
     });
     f.notebook.publish({ baseRevision: sourceBaseRevision, candidateRevision: baseRevision });
-    f.closeServerReader();
     await shutdownControlStoreWorkerClient();
     closeWorkspaceProductReadHandles(f.coreDb.dataRoot);
     f.coreDb.sqlite.close();
@@ -473,7 +468,7 @@ it.each([true, false])(
     expect(f.run).toHaveBeenCalledTimes(1);
     expect(await runServerKnowledgeMaintenanceCommand(f.dependencies, f.input)).toEqual(result);
     expect(f.run).toHaveBeenCalledTimes(1);
-    const turn = f.store.getServerTurnById(result.turnId);
+    const turn = await f.store.getServerTurnById(result.turnId);
     const sourceBaseRevision = turn.internalExecution!.knowledge!.baseRevision!;
     expect(f.notebook.inspectRevision(sourceBaseRevision).parentRevision).toBe(f.human);
     expect(Object.keys(f.notebook.readSourcePointers(sourceBaseRevision))).toHaveLength(1);
@@ -655,7 +650,7 @@ it('retains skipped active-writer and missing-authority schedule outcomes withou
   ).execute();
   expect(skipped.outcome).toBe('skipped');
   expect(f.run).not.toHaveBeenCalled();
-  expect(f.store.getServerTurnById(active.id).status).toBe('running');
+  expect((await f.store.getServerTurnById(active.id)).status).toBe('running');
   await f.store.updateServerTurn(active.id, {
     status: 'failed',
     completedAt: new Date().toISOString(),
@@ -671,7 +666,7 @@ it('retains skipped active-writer and missing-authority schedule outcomes withou
   ).execute();
   expect(failed.outcome).toBe('failed');
   expect(f.run).not.toHaveBeenCalled();
-  expect(f.store.getServerTurnById(failed.turnId).items).toContainEqual(
+  expect((await f.store.getServerTurnById(failed.turnId)).items).toContainEqual(
     expect.objectContaining({ type: 'status', knowledgeMaintenanceResult: failed })
   );
 });
@@ -696,8 +691,8 @@ it.each([true, false])(
     expect(result.proposalId !== undefined).toBe(!enabled);
     expect(await runServerKnowledgeMaintenanceCommand(f.dependencies, f.input)).toEqual(result);
     expect(f.run).toHaveBeenCalledTimes(1);
-    expect(f.store.getServerTurnById(result.turnId)).toMatchObject({ status: 'failed' });
-    expect(f.store.getServerTurnById(result.turnId).items).toContainEqual(
+    expect(await f.store.getServerTurnById(result.turnId)).toMatchObject({ status: 'failed' });
+    expect((await f.store.getServerTurnById(result.turnId)).items).toContainEqual(
       expect.objectContaining({ type: 'status', knowledgeMaintenanceResult: result })
     );
   },

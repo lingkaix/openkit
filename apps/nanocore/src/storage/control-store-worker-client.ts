@@ -577,6 +577,7 @@ interface ControlWorkspaceLifecycleRegistryEntry {
     | Extract<ControlPrivateWorkspaceInput, { action: 'activate' | 'bind' }>
     | undefined;
   readonly receiptAction?: ControlWriteReceiptAction | undefined;
+  readonly stoppedMoveLock?: DataRootLock;
 }
 const recoveryTargetRegistrationCall = Symbol('recovery-target-registration-call');
 /** The current live freeze, or the original stopped root-lock lifetime, bound to one exact Core selection. */
@@ -6817,7 +6818,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     assertCurrent: () => void,
     workspaceRestore?: ControlWorkspaceLifecycleRegistryEntry['workspaceRestore'],
     workspaceInitialization?: ControlWorkspaceLifecycleRegistryEntry['workspaceInitialization'],
-    receiptAction?: ControlWriteReceiptAction
+    receiptAction?: ControlWriteReceiptAction,
+    stoppedMoveLock?: DataRootLock
   ): ControlWorkspaceLifecycleCall {
     workspaceRestore = freezeEntry(workspaceRestore);
     workspaceInitialization = freezeEntry(workspaceInitialization);
@@ -6844,6 +6846,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       assertCurrent,
       workspaceRestore,
       workspaceInitialization,
+      ...(stoppedMoveLock ? { stoppedMoveLock } : {}),
       ...(receiptAction ? { receiptAction } : {}),
     });
     return Object.freeze({
@@ -6912,17 +6915,54 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         ? this.#workspaceLifecycleRegistry.get(recovery.token)
         : undefined;
     const workspaceRestore = lifecycleEntry?.workspaceRestore;
+    if (
+      lifecycleEntry?.receiptAction &&
+      receiptAction &&
+      !isDeepStrictEqual(lifecycleEntry.receiptAction, receiptAction)
+    )
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
     const effectiveReceiptAction = receiptAction ?? lifecycleEntry?.receiptAction;
-    return this.#entry.executeSqlWrite(
-      {
-        operation: 'write',
-        database,
-        statements,
-        ...(workspaceRestore ? { workspaceRestore } : {}),
-        ...(effectiveReceiptAction ? { receiptAction: effectiveReceiptAction } : {}),
-      },
-      { recovery, callOptions }
-    );
+    const deletion =
+      effectiveReceiptAction?.kind === 'workspace-lifecycle-receipts' &&
+      effectiveReceiptAction.insert?.command === 'workspace.lifecycle-delete'
+        ? effectiveReceiptAction.insert
+        : undefined;
+    let nanoHostPeers: NanoHostProofPeers | undefined;
+    let stoppedNanoHostIdentity: string | undefined;
+    let release: (() => void) | null = null;
+    try {
+      if (deletion) {
+        if (
+          !lifecycleEntry ||
+          lifecycleEntry.workspaceId !== deletion.responseId ||
+          lifecycleEntry.database !== database
+        )
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+        const root = lifecycleEntry.dataRoot;
+        if (lifecycleEntry.stoppedMoveLock) {
+          release = retainDataRootLock(lifecycleEntry.stoppedMoveLock, root);
+          if (!release) throw new ControlStoreWorkerError('precondition', 'not-committed');
+          const native = await lstat(serverStoragePath(root, 'nanohost'));
+          if (!native.isFile() || native.nlink !== 1)
+            throw new ControlStoreWorkerError('precondition', 'not-committed');
+          stoppedNanoHostIdentity = `${native.dev}:${native.ino}`;
+        } else nanoHostPeers = this.#entry.nanoHostProofPeers(database, root);
+      }
+      return await this.#entry.executeSqlWrite(
+        {
+          operation: 'write',
+          database,
+          statements,
+          ...(workspaceRestore ? { workspaceRestore } : {}),
+          ...(nanoHostPeers ? { nanoHostPeers } : {}),
+          ...(stoppedNanoHostIdentity ? { stoppedNanoHostIdentity } : {}),
+          ...(effectiveReceiptAction ? { receiptAction: effectiveReceiptAction } : {}),
+        },
+        { recovery, callOptions }
+      );
+    } finally {
+      release?.();
+    }
   }
 
   /** Advances one original captured history unit and acknowledges only its native covering commit. */
