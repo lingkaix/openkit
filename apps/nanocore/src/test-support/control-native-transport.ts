@@ -2,6 +2,27 @@ import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { Worker as NativeWorker, WorkerOptions } from 'node:worker_threads';
 import { expect, vi } from 'vitest';
+import type {
+  ControlWorkerReply,
+  ControlWorkerRequest,
+} from '../storage/control-store-worker-protocol.js';
+import type {
+  CoreWriteWireCommandEnvelope,
+  CoreWriteWireReplyEnvelope,
+} from '../storage/core-write-ports.js';
+
+/** Observe only ordinary command payloads; lifecycle barriers have a separate protocol. */
+export function controlWorkerRequest(value: unknown): ControlWorkerRequest | undefined {
+  const wire = value as CoreWriteWireCommandEnvelope | undefined;
+  if (wire?.kind !== 'core-write-command') return undefined;
+  return { ...wire.command, version: wire.protocolVersion, id: wire.id } as ControlWorkerRequest;
+}
+
+/** Keep the envelope intact for forwarding, including the real decision ACK. */
+export function controlWorkerReply(value: unknown): ControlWorkerReply | undefined {
+  const wire = value as CoreWriteWireReplyEnvelope | undefined;
+  return wire?.kind === 'core-write-reply' ? (wire.reply as ControlWorkerReply) : undefined;
+}
 
 /** Only current family facts select an ACK; no SQL, callback or response body crosses the wire. */
 type ServerPermissionAckSelection =
@@ -35,8 +56,9 @@ export function nativeCommitWorker(Worker: typeof NativeWorker): typeof NativeWo
       transferList?: readonly import('node:worker_threads').Transferable[]
     ): void {
       const hold = interception.policyAck;
-      if (hold && value && typeof value === 'object') {
-        const request = value as {
+      const command = hold && controlWorkerRequest(value);
+      if (hold && command) {
+        const request = command as {
           id?: number;
           operation?: string;
           database?: string;
@@ -84,7 +106,7 @@ export function nativeCommitWorker(Worker: typeof NativeWorker): typeof NativeWo
     }
     override emit(event: string | symbol, ...args: unknown[]): boolean {
       const selected = this.policyRequest;
-      const value = args[0] as { id?: number; status?: string; operation?: string } | undefined;
+      const value = controlWorkerReply(args[0]);
       if (
         event === 'message' &&
         selected &&
@@ -115,9 +137,10 @@ export function nativeCommitWorker(Worker: typeof NativeWorker): typeof NativeWo
         parentPort.on = function(event, listener) {
           if (event !== 'message') return on.call(this, event, listener);
           return on.call(this, event, function(value, ...args) {
-            if (Atomics.load(bootEntropy, 0) === 1 && value?.operation === 'capability' &&
-                value.input?.kind === 'server-permission' &&
-                value.input.stage?.kind === 'boot' && value.input.stage.bootId === 'boot_entropy') {
+            const command = value?.kind === 'core-write-command' ? value.command : undefined;
+            if (Atomics.load(bootEntropy, 0) === 1 && command?.operation === 'capability' &&
+                command.input?.kind === 'server-permission' &&
+                command.input.stage?.kind === 'boot' && command.input.stage.bootId === 'boot_entropy') {
               Atomics.add(bootEntropy, 1, 1);
               selectedBootEntropy = true;
             }
