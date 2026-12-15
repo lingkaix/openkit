@@ -254,27 +254,42 @@ vi.mock('node:worker_threads', async (load) => {
           const sqlFaultGate=new Int32Array(workerData.schemaSqlFaultGate);
           const post=parentPort.postMessage.bind(parentPort);
           let forecast;
+          const v101Command=value=> value && value.kind==='core-write-command' &&
+            value.operation==='schema-application' ? value : undefined;
+          const v101Reply=value=> value && value.kind==='core-write-reply' && value.reply
+            ? value.reply : undefined;
+          const v101Forecast=value=> {
+            const message=value && value.kind==='core-write-original-slot' ? value.message : undefined;
+            return message && message.slotKind==='forecast' ? message : undefined;
+          };
           parentPort.on('message',value=> {
             const mode=Atomics.load(preparationGate,0);
-            if((mode===1 || mode===2) && value && value.operation==='schema-application') {
+            const command=v101Command(value);
+            if((mode===1 || mode===2) && command) {
               if(mode===2) {
-                if(earlyWinnerId===undefined) earlyWinnerId=value.id;
-                else if(earlyLoserId===undefined && value.id!==earlyWinnerId) {
-                  earlyLoserId=value.id;
+                if(earlyWinnerId===undefined) earlyWinnerId=command.id;
+                else if(earlyLoserId===undefined && command.id!==earlyWinnerId) {
+                  earlyLoserId=command.id;
                 }
               }
-              preparationId=value.id;
-              preparationDatabase=value.database.startsWith('workspace:')
-                ? value.database.slice('workspace:'.length) : undefined;
+              preparationId=command.id;
+              const database=typeof command.database==='string' ? command.database
+                : command.command && command.command.database;
+              preparationDatabase=typeof database==='string' && database.startsWith('workspace:')
+                ? database.slice('workspace:'.length) : undefined;
               targetHeadSelected=false;
             }
           });
           parentPort.postMessage=function(value,...args) {
-            if(value && value.id===preparationId &&
-              (value.status==='physical-forecast' || value.status==='error' || value.status==='ok'))
+            const forecastSlot=v101Forecast(value);
+            const reply=v101Reply(value);
+            const id=forecastSlot ? forecastSlot.id : reply && reply.id;
+            const status=forecastSlot ? 'physical-forecast' : reply && reply.status;
+            if(id===preparationId &&
+              (status==='physical-forecast' || status==='error' || status==='ok'))
               preparationId=undefined;
-            if((Atomics.load(gate,0)===1 || Atomics.load(sqlFaultGate,0)===1) &&
-              value && value.status==='physical-forecast') forecast=value;
+            if((Atomics.load(gate,0)===1 || Atomics.load(sqlFaultGate,0)===1) && forecastSlot)
+              forecast=forecastSlot;
             return post(value,...args);
           };
           // Observe only a genuine targeted SQLite trigger failure; execute the original
@@ -385,7 +400,31 @@ vi.mock('node:worker_threads', async (load) => {
         this.emit = ((event: string | symbol, ...args: unknown[]) => {
           const value = args[0];
           if (event === 'message' && value !== null && typeof value === 'object') {
-            const row = value as Record<string, unknown>;
+            const frame = value as Record<string, unknown>;
+            const reply =
+              frame.kind === 'core-write-reply' &&
+              frame.reply !== null &&
+              typeof frame.reply === 'object'
+                ? (frame.reply as Record<string, unknown>)
+                : undefined;
+            const slot =
+              frame.kind === 'core-write-original-slot' &&
+              frame.message !== null &&
+              typeof frame.message === 'object'
+                ? (frame.message as Record<string, unknown>)
+                : undefined;
+            // The held forecast, the dropped ACK and the SQL observation read this view.
+            // emit() below still forwards the original v101 frame.
+            const row: Record<string, unknown> =
+              reply ??
+              (slot?.slotKind === 'forecast'
+                ? {
+                    status: 'physical-forecast',
+                    id: slot.id,
+                    database: slot.database,
+                    files: slot.files,
+                  }
+                : frame);
             if (
               schemaFreshness.disclosurePath !== undefined &&
               row.status === 'error' &&
@@ -544,8 +583,37 @@ vi.mock('node:worker_threads', async (load) => {
         const postMessage = this.postMessage.bind(this);
         this.postMessage = ((...args: Parameters<native.Worker['postMessage']>) => {
           const value = args[0];
+          let viewed: unknown = value;
           if (value !== null && typeof value === 'object') {
-            const row = value as Record<string, unknown>;
+            const frame = value as Record<string, unknown>;
+            const command =
+              frame.kind === 'core-write-command' &&
+              frame.command !== null &&
+              typeof frame.command === 'object'
+                ? ({
+                    ...(frame.command as Record<string, unknown>),
+                    version: frame.protocolVersion,
+                    id: frame.id,
+                  } as Record<string, unknown>)
+                : undefined;
+            const slot =
+              frame.kind === 'core-write-original-slot' &&
+              frame.message !== null &&
+              typeof frame.message === 'object'
+                ? (frame.message as Record<string, unknown>)
+                : undefined;
+            const decision =
+              slot?.slotKind === 'forecast-decision'
+                ? {
+                    version: frame.protocolVersion,
+                    id: slot.id,
+                    database: slot.database,
+                    operation: 'physical-forecast',
+                    decision: slot.decision,
+                  }
+                : undefined;
+            const row = (decision ?? command ?? frame) as Record<string, unknown>;
+            viewed = row;
             if (
               schemaFreshness.phase !== 'idle' &&
               row.database === schemaFreshness.database &&
@@ -574,7 +642,8 @@ vi.mock('node:worker_threads', async (load) => {
               }
             }
           }
-          if (schemaFreshness.holdPost?.(value, () => postMessage(...args))) return;
+          // Held POST sees the admitted command or forecast decision. forward posts the v101 frame.
+          if (schemaFreshness.holdPost?.(viewed, () => postMessage(...args))) return;
           return postMessage(...args);
         }) as native.Worker['postMessage'];
       }
