@@ -141,7 +141,6 @@ import type {
   CoreWriteSqlOutcome,
 } from './core-write-types.js';
 import { coreDbPath, resolveDataRootPath, serverStoragePath } from './fs-layout.js';
-import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
 import type { StorageResult } from './storage-owner.js';
 import { takeVaultUserHomes } from './vault-home-readers.js';
 import type {
@@ -242,7 +241,7 @@ interface WriterHost {
 
 export interface CoreWriteDatabaseHold<TRecovery = unknown> {
   readonly ticketId: string;
-  readonly database: string | undefined;
+  readonly databases: ReadonlySet<string> | undefined;
   state: 'waiting' | 'draining' | 'held' | 'released' | 'cancelled';
   readonly released: Promise<void>;
   readonly resolveReleased: () => void;
@@ -546,7 +545,10 @@ export interface CoreWriteEntry<
   hasDatabaseHold(database: string): boolean;
   waitForDatabaseHoldReleased(database: string, options?: CoreWriteCallOptions): Promise<void>;
   hasConflictingBackupTicket(databases: readonly string[]): boolean;
-  pauseForDataRootBackup(database?: string, rawOptions?: CoreWriteCallOptions): Promise<() => void>;
+  pauseForDataRootBackup(
+    database?: string | readonly string[],
+    rawOptions?: CoreWriteCallOptions
+  ): Promise<() => void>;
   drainAndUnregisterOpeningReads(
     databaseKey: string,
     openingGeneration: OpeningGeneration
@@ -677,6 +679,7 @@ export function createCoreWriteEntry<
   const outstanding = new Map<string, number>();
   const backing = new Map<string | undefined, DatabaseBacking>();
   const backupTickets = new Map<string, CoreWriteDatabaseHold<TRecovery>>();
+  const transientInFlightReads = new Map<string, Set<Promise<unknown>>>();
   const nanoHostResultPorts = new WeakMap<WriterHost, MessagePort>();
   const armedWorkerSeamMessages = new Map<string, CoreWriteTestSeamControlMessage>();
   const connectionRegistry = new CoreWriteC1ConnectionRegistry();
@@ -747,10 +750,26 @@ export function createCoreWriteEntry<
     else outstanding.set(database, remaining);
   };
 
+  const ticketCoversDatabase = (
+    ticket: CoreWriteDatabaseHold<TRecovery>,
+    database: string
+  ): boolean => ticket.databases === undefined || ticket.databases.has(database);
+
+  const ticketConflictsWithTargets = (
+    ticket: CoreWriteDatabaseHold<TRecovery>,
+    targetDatabases: ReadonlySet<string> | undefined
+  ): boolean => {
+    if (targetDatabases === undefined || ticket.databases === undefined) return true;
+    for (const db of targetDatabases) {
+      if (ticket.databases.has(db)) return true;
+    }
+    return false;
+  };
+
   const hasRootBackupHold = (): boolean => {
     for (const ticket of backupTickets.values()) {
       if (
-        ticket.database === undefined &&
+        ticket.databases === undefined &&
         (ticket.state === 'draining' || ticket.state === 'held')
       ) {
         return true;
@@ -762,7 +781,8 @@ export function createCoreWriteEntry<
   const activeDatabaseHold = (database: string): CoreWriteDatabaseHold<TRecovery> | undefined => {
     for (const ticket of backupTickets.values()) {
       if (
-        ticket.database === database &&
+        ticket.databases !== undefined &&
+        ticket.databases.has(database) &&
         (ticket.state === 'draining' || ticket.state === 'held')
       ) {
         return ticket;
@@ -788,7 +808,19 @@ export function createCoreWriteEntry<
     const dbSet = new Set(databases);
     for (const ticket of backupTickets.values()) {
       if (ticket.state !== 'draining' && ticket.state !== 'held') continue;
-      if (ticket.database === undefined || dbSet.has(ticket.database)) return true;
+      if (ticketConflictsWithTargets(ticket, dbSet)) return true;
+    }
+    return false;
+  };
+
+  const hasInFlightReadsForTicket = (ticket: CoreWriteDatabaseHold<TRecovery>): boolean => {
+    for (const opening of deps.openings.values()) {
+      if (opening.inFlightReads.size === 0) continue;
+      if (ticketCoversDatabase(ticket, opening.command.database)) return true;
+    }
+    for (const [databaseKey, reads] of transientInFlightReads) {
+      if (reads.size === 0) continue;
+      if (ticketCoversDatabase(ticket, databaseKey)) return true;
     }
     return false;
   };
@@ -801,9 +833,10 @@ export function createCoreWriteEntry<
         [...pending.values()].some(
           (entry) =>
             entry.posted &&
-            (ticket.database === undefined ||
-              ('database' in entry.command && entry.command.database === ticket.database))
-        )
+            (ticket.databases === undefined ||
+              ('database' in entry.command && ticket.databases.has(entry.command.database)))
+        ) ||
+        hasInFlightReadsForTicket(ticket)
       )
         continue;
       const done = ticket.drain;
@@ -1291,6 +1324,7 @@ export function createCoreWriteEntry<
     } finally {
       opening.inFlightReads.delete(readPromise);
       opening.activeReaders = Math.max(0, opening.activeReaders - 1);
+      completeBackupDrain();
     }
   };
 
@@ -1366,6 +1400,7 @@ export function createCoreWriteEntry<
     } finally {
       opening.inFlightReads.delete(readPromise);
       opening.activeReaders = Math.max(0, opening.activeReaders - 1);
+      completeBackupDrain();
     }
   };
 
@@ -3837,12 +3872,34 @@ export function createCoreWriteEntry<
   };
 
   const pauseForDataRootBackup = async (
-    database?: string,
+    rawDatabase?: string | readonly string[],
     rawOptions?: CoreWriteCallOptions
   ): Promise<() => void> => {
     let options: CoreWriteCallOptions | undefined;
+    let targetDatabases: ReadonlySet<string> | undefined;
     try {
       options = freezeCallOptions(rawOptions);
+      if (rawDatabase !== undefined) {
+        const frozenDatabase = freezePlainEntryValue(rawDatabase);
+        if (typeof frozenDatabase === 'string') {
+          if (frozenDatabase.length === 0) {
+            throw new CoreWriteEntryError('Backup target database must be non-empty.');
+          }
+          targetDatabases = new Set([frozenDatabase]);
+        } else if (Array.isArray(frozenDatabase)) {
+          if (
+            frozenDatabase.length === 0 ||
+            !frozenDatabase.every(
+              (item): item is string => typeof item === 'string' && item.length > 0
+            )
+          ) {
+            throw new CoreWriteEntryError('Backup target databases must be non-empty strings.');
+          }
+          targetDatabases = new Set(frozenDatabase);
+        } else {
+          throw new CoreWriteEntryError('Backup target database must be a string or string array.');
+        }
+      }
     } catch (error) {
       if (error instanceof CoreWriteEntryError) {
         throw new ControlStoreWorkerError(
@@ -3859,12 +3916,15 @@ export function createCoreWriteEntry<
     assertAdmitted(options);
     deps.assertAccepting();
     const failed = () => {
-      if (database === undefined) return hosts.some((host) => host.failed);
-      const opening = deps.openings.get(database);
-      return opening !== undefined && hosts[opening.hostIndex]!.failed;
+      if (targetDatabases === undefined) return hosts.some((host) => host.failed);
+      for (const db of targetDatabases) {
+        const opening = deps.openings.get(db);
+        if (opening !== undefined && hosts[opening.hostIndex]!.failed) return true;
+      }
+      return false;
     };
     if (failed()) throw new ControlStoreWorkerError('unavailable', 'not-committed');
-    if (database === undefined && hasRootBackupHold()) {
+    if (targetDatabases === undefined && hasRootBackupHold()) {
       throw new ControlStoreWorkerError('busy', 'not-committed');
     }
     let resumeCommunication: (() => void) | null = null;
@@ -3872,13 +3932,9 @@ export function createCoreWriteEntry<
     const collectActiveDependencies = (): Promise<void>[] => {
       const depsList: Promise<void>[] = [];
       for (const existing of backupTickets.values()) {
-        // RA21: A waiting ticket holds nothing and must not block non-conflicting captures or holds.
+        // RA21 / A03: A waiting ticket holds nothing and must not block non-conflicting captures or holds.
         if (existing.state !== 'draining' && existing.state !== 'held') continue;
-        if (
-          database === undefined ||
-          existing.database === undefined ||
-          existing.database === database
-        ) {
+        if (ticketConflictsWithTargets(existing, targetDatabases)) {
           depsList.push(existing.released);
         }
       }
@@ -3890,7 +3946,7 @@ export function createCoreWriteEntry<
     });
     const ticket: CoreWriteDatabaseHold<TRecovery> = {
       ticketId: `pause-${++nextBackupTicketId}`,
-      database,
+      databases: targetDatabases,
       state: 'waiting',
       released,
       resolveReleased,
@@ -3904,52 +3960,70 @@ export function createCoreWriteEntry<
       ticket.state = finalState;
       ticket.drain = undefined;
       backupTickets.delete(ticket.ticketId);
-      if (wasActive && database === undefined) {
+      if (wasActive && targetDatabases === undefined) {
         deps.resumeNanoHostJournalReceivers();
       }
       resolveReleased();
       if (wasActive) {
         for (const entry of pending.values()) if (!entry.posted) post(entry);
       }
-      resumeCommunication?.();
+      const releaseComm = resumeCommunication;
+      resumeCommunication = null;
+      releaseComm?.();
     };
 
     try {
-      let activeDeps = collectActiveDependencies();
-      while (activeDeps.length > 0) {
-        await awaitWithinBudget(Promise.all(activeDeps));
-        activeDeps = collectActiveDependencies();
-      }
-      assertAdmitted(options);
-      deps.assertAccepting();
-      if (failed()) throw new ControlStoreWorkerError('unavailable', 'not-committed');
-      if (database === undefined && hasRootBackupHold()) {
-        throw new ControlStoreWorkerError('busy', 'not-committed');
-      }
-      if (database === undefined) {
-        resumeCommunication = deps.holdCommunicationProducers();
-        if (!resumeCommunication) {
+      // A03 + A04: Wait while holding NOTHING; recheck all conflicting active holds after any await
+      // (including Communication producer drain) so grant is atomic and all-or-nothing.
+      for (;;) {
+        const activeDeps = collectActiveDependencies();
+        if (activeDeps.length > 0) {
+          if (resumeCommunication) {
+            const releaseComm = resumeCommunication;
+            resumeCommunication = null;
+            releaseComm();
+          }
+          await awaitWithinBudget(Promise.all(activeDeps));
+          continue;
+        }
+        assertAdmitted(options);
+        deps.assertAccepting();
+        if (failed()) throw new ControlStoreWorkerError('unavailable', 'not-committed');
+        if (targetDatabases === undefined && hasRootBackupHold()) {
           throw new ControlStoreWorkerError('busy', 'not-committed');
         }
-        if (deps.hasActiveCommunicationProducers()) {
-          await awaitWithinBudget(deps.awaitCommunicationProducers());
-          if (failed()) {
-            throw new ControlStoreWorkerError('unavailable', 'not-committed');
+        if (targetDatabases === undefined) {
+          if (!resumeCommunication) {
+            resumeCommunication = deps.holdCommunicationProducers();
+            if (!resumeCommunication) {
+              throw new ControlStoreWorkerError('busy', 'not-committed');
+            }
+          }
+          if (deps.hasActiveCommunicationProducers()) {
+            await awaitWithinBudget(deps.awaitCommunicationProducers());
+            if (failed()) {
+              throw new ControlStoreWorkerError('unavailable', 'not-committed');
+            }
+            continue;
+          }
+          if (deps.hasActiveServerWorkProducers()) {
+            throw new ControlStoreWorkerError('busy', 'not-committed');
           }
         }
-        if (deps.hasActiveServerWorkProducers()) {
-          throw new ControlStoreWorkerError('busy', 'not-committed');
+        if (collectActiveDependencies().length > 0) {
+          continue;
         }
+        break;
       }
       ticket.state = 'draining';
-      if (database === undefined) {
+      if (targetDatabases === undefined) {
         deps.suspendNanoHostJournalReceivers();
       }
       for (const entry of pending.values()) {
         if (
           entry.checkingPost &&
-          (database === undefined ||
-            ('database' in entry.command && entry.command.database === database))
+          (targetDatabases === undefined ||
+            ('database' in entry.command && targetDatabases.has(entry.command.database)))
         ) {
           entry.checkingPost.obsolete = true;
         }
@@ -4239,25 +4313,35 @@ export function createCoreWriteEntry<
       }
       const openingGeneration = 1 as OpeningGeneration;
       const transientKey = `cold-read:${coreKey}:${physical.identity}`;
+      let transientSet = transientInFlightReads.get(coreKey);
+      if (!transientSet) {
+        transientSet = new Set();
+        transientInFlightReads.set(coreKey, transientSet);
+      }
+      const readPromise = readWorkerClient.readSnapshot(
+        {
+          databaseKey: transientKey,
+          path: physical.path,
+          identity: physical.identity,
+          openingGeneration,
+          dataRoot,
+        },
+        {
+          commandClass: 'read',
+          databaseKey: transientKey,
+          expectedOpeningGeneration: openingGeneration,
+          queryName,
+          params,
+          deadline: deadlineFromTimeoutMs(timeoutMs),
+        }
+      );
+      transientSet.add(readPromise);
       try {
-        return await readWorkerClient.readSnapshot(
-          {
-            databaseKey: transientKey,
-            path: physical.path,
-            identity: physical.identity,
-            openingGeneration,
-            dataRoot,
-          },
-          {
-            commandClass: 'read',
-            databaseKey: transientKey,
-            expectedOpeningGeneration: openingGeneration,
-            queryName,
-            params,
-            deadline: deadlineFromTimeoutMs(timeoutMs),
-          }
-        );
+        return await readPromise;
       } finally {
+        transientSet.delete(readPromise);
+        if (transientSet.size === 0) transientInFlightReads.delete(coreKey);
+        completeBackupDrain();
         await readWorkerClient
           .drainAndUnregisterOpening(transientKey, openingGeneration)
           .catch(() => undefined);

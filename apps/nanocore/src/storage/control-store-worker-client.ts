@@ -9796,12 +9796,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       this.entry.hasRootBackupHold()
     )
       throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-    const releaseNativeRead = reserveMainScopeReadAcquisition(native.path);
-    const resumeHost0Core = allowCoreWrites
-      ? undefined
-      : await this.pauseForDataRootBackup(coreKey);
-    const resumeHost0Native = await this.pauseForDataRootBackup(nativeKey);
+    const resumeHost0 = await this.pauseForDataRootBackup(
+      allowCoreWrites ? nativeKey : [coreKey, nativeKey]
+    );
+    let releaseNativeRead: (() => void) | undefined;
     try {
+      releaseNativeRead = reserveMainScopeReadAcquisition(native.path);
       const currentCore = readPhysicalDatabaseIdentity(corePath);
       const currentNative = readPhysicalDatabaseIdentity(native.path);
       if (
@@ -9820,9 +9820,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       throw error;
     } finally {
       if (this.entry.isOpeningHostFailed(writer)) await this.entry.awaitOpeningHostExited(writer);
-      resumeHost0Native();
-      resumeHost0Core?.();
-      releaseNativeRead();
+      resumeHost0();
+      releaseNativeRead?.();
     }
   }
 
@@ -11095,38 +11094,34 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           }
         : undefined;
     if (capture) capture.root.captureReads = capture;
-    return Promise.allSettled(
-      keys.map(async (key) => {
-        const release = await this.pauseForDataRootBackup(key, options);
-        acquired.push(release);
+    return this.pauseForDataRootBackup(keys, options).then(
+      (releaseHold) => {
+        acquired.push(releaseHold);
+        let released = false;
+        const release = () => {
+          if (released) return;
+          released = true;
+          if (capture) {
+            capture.postingHeld = false;
+            capture.enumerating = false;
+            capture.copyingPath = undefined;
+            this.wakeCaptureReads(capture);
+          }
+          for (const release of acquired) release();
+        };
+        claim?.(this.entry.activeDatabaseHold(database)!);
         return release;
-      })
-    ).then(async (results) => {
-      const failed = results.find((result) => result.status === 'rejected');
-      if (failed?.status === 'rejected') {
+      },
+      async (reason) => {
         await this.finishCaptureReads(database);
         for (const release of acquired) release();
-        throw failed.reason;
+        throw reason;
       }
-      let released = false;
-      const release = () => {
-        if (released) return;
-        released = true;
-        if (capture) {
-          capture.postingHeld = false;
-          capture.enumerating = false;
-          capture.copyingPath = undefined;
-          this.wakeCaptureReads(capture);
-        }
-        for (const release of acquired) release();
-      };
-      claim?.(this.entry.activeDatabaseHold(database)!);
-      return release;
-    });
+    );
   }
 
   async pauseForDataRootBackup(
-    database?: string,
+    database?: string | readonly string[],
     rawOptions?: CoreWriteCallOptions
   ): Promise<() => void> {
     return this.entry.pauseForDataRootBackup(database, rawOptions);
