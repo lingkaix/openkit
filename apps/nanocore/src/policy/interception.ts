@@ -30,8 +30,8 @@ import type { VaultBindingRequester } from '../storage/vault-native-codecs.js';
 import { readAdmittedPolicyDocument } from './configuration.js';
 import { createGoalTaskPolicyService } from './goal-task-policy.js';
 import {
-  type PermissionPublication,
   type PolicyUseDecision,
+  type RecordProductPermissionDecisionInput,
   readPolicyStatementUseCount,
   recordProductPermissionDecision,
 } from './permission-decisions.js';
@@ -158,7 +158,7 @@ interface InterceptionFacts {
     readonly approvalId: string;
   };
   /** Current finite grants used by the native mandatory Kernel adapter, not participant results. */
-  readonly authorizationUses?: PermissionPublication['uses'];
+  readonly authorizationUses?: RecordProductPermissionDecisionInput<UserScope>['uses'];
   /** Exact human response context supplied only by the existing captured approval owner. */
   readonly humanApproval?: {
     readonly requestId: string;
@@ -453,7 +453,7 @@ export class PolicyInterception {
     input: InterceptionInput,
     prepared: ReturnType<PolicyInterception['prepareDecision']>
   ): {
-    readonly record: PermissionPublication;
+    readonly record: RecordProductPermissionDecisionInput<UserScope>;
     readonly decision: InterceptionDecision;
   } {
     const { results, used, advice, policyRevision, proposalDigest, invocations } = prepared;
@@ -544,7 +544,7 @@ export class PolicyInterception {
           ]
         : [];
     const finalInput = decisionInput(input, policyRevision);
-    const record: PermissionPublication = {
+    const record: RecordProductPermissionDecisionInput<UserScope> = {
       ...finalInput,
       contextSummary: {
         ...finalInput.contextSummary,

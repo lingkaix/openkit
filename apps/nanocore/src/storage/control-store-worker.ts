@@ -16,7 +16,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, MessagePort, parentPort, workerData } from 'node:worker_threads';
 import { PROTOCOL_VERSION, RequestIdSchema, writeRetainedV1 } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   changeVerifiedFileMode,
   copyFileForCut,
@@ -538,6 +538,7 @@ import {
   createNanoHostCoreReads,
   isAdmittedWorkerStorageContributorAuthorized,
   readCurrentHostReadyFactsFromNative,
+  readWorkerStorageAudience,
 } from './nanohost-core-reads.js';
 import {
   NanoHostDesiredObjectsRefusal,
@@ -3229,6 +3230,11 @@ function applyNanoHostOwnerMutation(
           const attempt = requireSchedulerExecutionAttempt(coreDb, original.attemptId);
           const workspace = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId);
           const pre = authority?.precondition;
+          if (
+            'authorizedContributorRefs' in mutation.input &&
+            !pre?.expectedContributors?.contributors.length
+          )
+            throw new ControlProductPreconditionError();
           if (pre) {
             if (
               (pre.expectedAttemptOperationId !== undefined &&
@@ -3268,17 +3274,18 @@ function applyNanoHostOwnerMutation(
               }
             }
             if (pre.expectedContributors) {
+              const { contributors, proof } = pre.expectedContributors;
               if (
                 mutation.input.kind !== 'activate' &&
                 'authorizedContributorRefs' in mutation.input &&
-                mutation.input.authorizedContributorRefs.length !== pre.expectedContributors.length
+                mutation.input.authorizedContributorRefs.length !== contributors.length
               ) {
                 throw new WorkerStorageBindingError(
                   'authorization_denied',
                   'Worker storage contributor is not currently authorized.'
                 );
               }
-              if (pre.expectedContributors.length > 0) {
+              if (contributors.length > 0) {
                 if (workspace?.state !== 'active') {
                   throw new WorkerStorageBindingError(
                     'authorization_denied',
@@ -3288,7 +3295,51 @@ function applyNanoHostOwnerMutation(
                 let wsRead: ReturnType<typeof openAdmittedWorkspaceReadDb> | undefined;
                 try {
                   wsRead = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
-                  for (const contributor of pre.expectedContributors) {
+                  if ('authorizedContributorRefs' in mutation.input) {
+                    // The Core opening owns the installed policy revision. The selection only supplies its candidate document.
+                    const publication = databases.get(
+                      `core:${coreDbPath(coreDb.dataRoot)}`
+                    )?.runtimePolicy;
+                    const lineage = proof?.lineage;
+                    if (
+                      !proof ||
+                      !lineage ||
+                      proof.attemptId !== attempt.attemptId ||
+                      lineage.workspaceId !== attempt.workspaceId ||
+                      lineage.threadId !== attempt.threadId ||
+                      lineage.turnId !== attempt.turnId ||
+                      lineage.launchId !== attempt.launchId ||
+                      lineage.packageSnapshotId !== attempt.inputRef ||
+                      mutation.input.workspaceId !== attempt.workspaceId ||
+                      mutation.input.threadId !== attempt.threadId ||
+                      publication?.state !== 'active' ||
+                      publication.identity?.workspaceRevisions.find(
+                        (row) => row.workspaceId === attempt.workspaceId
+                      )?.revision !== policyDigest(proof.policy)
+                    )
+                      throw new ControlProductPreconditionError();
+                    const current = readWorkerStorageAudience(
+                      { core: coreDb, workspaceDb: wsRead },
+                      attempt.workspaceId,
+                      lineage,
+                      proof.policy,
+                      contributors.map(({ workspaceId, threadId, contributorRef }) => ({
+                        workspaceId,
+                        threadId,
+                        contributorRef,
+                      }))
+                    );
+                    if (
+                      !current.proof ||
+                      current.proof.digest !== proof.digest ||
+                      !isDeepStrictEqual(
+                        current.authorizedContributorRefs,
+                        mutation.input.authorizedContributorRefs
+                      )
+                    )
+                      throw new ControlProductPreconditionError();
+                  }
+                  for (const contributor of contributors) {
                     if (
                       contributor.workspaceId !== attempt.workspaceId ||
                       !isCanonicalUserActive(coreDb, contributor.responsibleUserId)
