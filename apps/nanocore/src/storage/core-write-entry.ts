@@ -965,6 +965,7 @@ export function createCoreWriteEntry<
     'nanohost.core-workspace-never-submitted': true,
     'nanohost.core-workspace-image-release': true,
     'nanohost.core-workspace-slot': true,
+    'nanohost.core-workspace-run': true,
     'nanohost.core-workspace-epoch': true,
   } satisfies Record<Extract<CoreWriteReadQueryName, `nanohost.core-workspace-${string}`>, true>;
 

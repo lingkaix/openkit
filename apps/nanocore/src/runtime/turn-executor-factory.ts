@@ -106,12 +106,10 @@ import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-cod
 import { readWorkObservations } from '../storage/work-observations.js';
 import {
   type FrozenThreadContinuityBasis,
-  readQueuedSandboxTurn,
   readThreadResumeProof,
-  reconstructDurableHarnessSessionSelection,
 } from '../storage/work-turn-admission-read.js';
 import { nativeProductMetadataScope } from '../storage/workspace-file-records.js';
-import { readWorkspaceTaskForTurn } from '../storage/workspace-task-native.js';
+
 import { withLifecycleStageTelemetry } from '../telemetry.js';
 import type { VaultBackend } from '../vault/vault-backend.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
@@ -265,7 +263,6 @@ import {
 } from './nanohost-transfer-objects.js';
 import type { NanoHostEnvironmentRead } from './native-environment.js';
 import {
-  captureThreadContinuityInSnapshot,
   type ExecutableThreadSessionPlan,
   resolveThreadSessionPlanFromContinuityAsync,
   type ThreadBindResident,
@@ -7020,35 +7017,23 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       }
       await yieldToMain();
       if (beforeRun && session.sessionPlan) {
-        const preflightAttempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
-        const durableOriginal = await this.observations.snapshot('nanohost.run-reservation', [
-          preflightAttempt.attemptId,
+        const preflight = await this.observations.snapshot('nanohost.core-workspace-run', [
+          beforeRun.workspaceDb.workspaceId,
+          { attemptId: session.attemptId, mode: 'preflight' },
         ]);
-        if (
-          !isDeepStrictEqual(
-            preflightAttempt,
-            requireSchedulerExecutionAttempt(this.coreDb, session.attemptId)
-          )
-        )
-          throw new Error('Participant reservation execution changed before launch.');
-        if (!durableOriginal) {
+        if (!preflight.durable) {
           const preflightSelected = {
             agentId: session.environmentPackage.agent.agentId,
             runtimeKind: session.environmentPackage.agent.runtimeKind,
             adapter: session.sharedHarness.adapterId,
           };
-          const preflightSnapshot = readQueuedSandboxTurn(
-            beforeRun.workspaceDb.sqlite,
-            preflightAttempt,
-            () =>
-              captureThreadContinuityInSnapshot(beforeRun.workspaceDb, preflightAttempt.threadId)
-          );
+          const preflightSnapshot = preflight.queued;
           if (!preflightSnapshot) {
             throw new Error('Sandbox run reservation requires its original Queued Turn.');
           }
           const preflightPlan = preflightSnapshot.observed
             ? await resolveThreadSessionPlanFromContinuityAsync(
-                preflightAttempt.threadId,
+                preflight.threadId,
                 preflightSelected,
                 beforeRun.workspaceDb,
                 preflightSnapshot.observed,
@@ -10966,8 +10951,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             operationId: commandInputHash({ attemptId: session.attemptId, operation, body }),
           })
         : null;
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
     const closeOwner = this.harnessHandleCloseOwners.get(session.harnessHandleId);
+    const attempt = await this.observations.snapshot('nanohost.core-harness-attempt', [
+      session.attemptId,
+    ]);
+    if (
+      session.pendingHarnessOperation ||
+      this.harnessHandleCloseOwners.get(session.harnessHandleId) !== closeOwner ||
+      session.attemptId !== attempt.attemptId ||
+      Date.now() < admittedUnixMs
+    )
+      throw new Error('NanoHost Harness producer changed before admission.');
     if (
       operation === 'session.close' &&
       attempt.phase === 'closed' &&
@@ -11038,14 +11032,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         launchId: session.environmentPackage.scope.launchId,
         harnessHandleId: session.harnessHandleId,
       };
-      const consumerReceipt = await this.readIdleCloseAuthority(identity);
+      const consumerReceipt = await this.observations.snapshot('nanohost.core-idle-close', [
+        identity,
+        attempt,
+      ]);
       if (
         session.pendingHarnessOperation ||
-        this.harnessHandleCloseOwners.get(session.harnessHandleId) !== closeOwner ||
-        !isDeepStrictEqual(
-          attempt,
-          requireSchedulerExecutionAttempt(this.coreDb, session.attemptId)
-        )
+        this.harnessHandleCloseOwners.get(session.harnessHandleId) !== closeOwner
       )
         throw new Error('NanoHost idle close producer changed during inspection.');
       if (consumerReceipt === null)
@@ -11241,6 +11234,22 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             throw error;
           }
         }
+        await yieldToMain();
+        const run =
+          operation === 'session.open' || beforeRun
+            ? await this.observations.snapshot('nanohost.core-workspace-run', [
+                attempt.workspaceId,
+                {
+                  attemptId: attempt.attemptId,
+                  expected: attempt,
+                  mode: beforeRun ? 'reserve' : 'task',
+                  sandboxBindingRef:
+                    operation === 'session.inspect'
+                      ? session.sharedHarness.sandbox.sandboxBindingRef
+                      : null,
+                },
+              ])
+            : null;
         if (
           session.pendingHarnessOperation !== pending ||
           Date.now() < admittedUnixMs ||
@@ -11248,10 +11257,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           performance.now() >= pending.deadlineMonotonicMs
         )
           throw new Error('NanoHost original Harness allowance ended before queue publication.');
-        const task =
-          operation === 'session.open' || beforeRun
-            ? readWorkspaceTaskForTurn(this.coreDb.dataRoot, attempt.workspaceId, attempt.turnId)
-            : null;
+        const task = run?.task;
         if (task && task.state !== 'Active')
           throw new Error('Task ingress no longer admits its Harness operation.');
         const participantClaim =
@@ -11266,7 +11272,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                       task: {
                         taskId: task.taskId,
                         dbGeneration: task.dbGeneration,
-                        goalId: task.parent.kind === 'goal' ? task.parent.goalId : null,
+                        goalId: task.goalId,
                       },
                     }
                   : {}),
@@ -11279,7 +11285,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           operation,
           timestamp: new Date().toISOString(),
         };
-        await yieldToMain();
+
         let original: SandboxTurnAdmission | undefined;
         let expectedContinuityBasis: FrozenThreadContinuityBasis | undefined;
         const freezeContinuityBasis = (
@@ -11295,16 +11301,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           retainedStorage: basis.retainedStorage,
         });
         if (beforeRun) {
-          const durableReservation = await this.observations.snapshot('nanohost.run-reservation', [
-            attempt.attemptId,
-          ]);
+          if (
+            !run ||
+            beforeRun.workspaceDb.workspaceId !== attempt.workspaceId ||
+            beforeRun.workspaceDb.dataRoot !== this.coreDb.dataRoot
+          )
+            throw new Error('Participant Workspace changed before reservation.');
+          const durableReservation = run.durable;
           if (durableReservation) {
             const { participantId: _retainedParticipantId, ...durableAdmission } =
               durableReservation;
-            const rebuilt = reconstructDurableHarnessSessionSelection(
-              beforeRun.workspaceDb.sqlite,
-              durableAdmission
-            );
+            const rebuilt = run.rebuilt;
+            if (!rebuilt) throw new Error('Original participant selection is unavailable.');
             const expectedResume =
               operation === 'session.open' ? ((body.resume as unknown) ?? null) : null;
             if (
@@ -11329,12 +11337,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               runtimeKind: session.environmentPackage.agent.runtimeKind,
               adapter: session.sharedHarness.adapterId,
             };
-            const storageBinding =
-              operation === 'session.inspect'
-                ? await this.observations.snapshot('nanohost.sandbox-storage', [
-                    session.sharedHarness.sandbox.sandboxBindingRef,
-                  ])
-                : null;
+            const storageBinding = run.storage;
             const liveResident: ThreadBindResident | null =
               operation === 'session.inspect'
                 ? (() => {
@@ -11358,10 +11361,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                     };
                   })()
                 : null;
-            const snapshot = readQueuedSandboxTurn(beforeRun.workspaceDb.sqlite, attempt, () =>
-              captureThreadContinuityInSnapshot(beforeRun.workspaceDb, attempt.threadId)
-            );
-            const workspace = readWorkspaceLifecycle(this.coreDb.sqlite, attempt.workspaceId);
+            const { queued: snapshot, workspace } = run;
             if (!snapshot || workspace?.state !== 'active' || workspace.generation === null)
               throw new Error('Sandbox run reservation requires its original Queued Turn.');
             const { observed: capturedContinuity, ...selection } = snapshot;

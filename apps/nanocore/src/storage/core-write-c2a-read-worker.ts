@@ -123,6 +123,7 @@ import {
   requireNanoHostPhysicalEpoch,
   requireStoredNanoHostPhysicalEpoch,
 } from '../runtime/nanohost-runtime-target-records.js';
+import { captureThreadContinuityInSnapshot } from '../runtime/native-resume-selection.js';
 import type { WorkerProviderCredentialBinding } from '../runtime/provider-credential-binding.js';
 import type { RuntimeCredentialWithdrawal } from '../runtime/types.js';
 import {
@@ -276,7 +277,10 @@ import {
   readThreadReadReceiptByteSize,
 } from './thread-read-membership-native.js';
 import { userProductQueries } from './user-memory-records.js';
-import { reconstructDurableHarnessSessionSelection } from './work-turn-admission-read.js';
+import {
+  readQueuedSandboxTurn,
+  reconstructDurableHarnessSessionSelection,
+} from './work-turn-admission-read.js';
 import { readWorkerFinalEvidenceOrNull } from './worker-control-final-status-codecs.js';
 import {
   AgentEnvironmentSnapshotReadError,
@@ -284,6 +288,7 @@ import {
   readNativeProduct,
   readNativeThreadItem,
 } from './workspace-file-records.js';
+import { readAdmittedTaskForTurn } from './workspace-task-native.js';
 
 /** Only this worker can associate an owner query with an executable reader. */
 function requireIdleEvidence<Value>(
@@ -723,7 +728,7 @@ const localOwnerQueries = {
         binding.runtimeTargetId === runtimeTargetId
     ),
   'nanohost.resident-launches': residentLaunches,
-  'nanohost.run-reservation': readParticipantRunReservation,
+
   'nanohost.run-admission': readSandboxTurnAdmission,
   'nanohost.previous-session': (
     sqlite: Database.Database,
@@ -2096,10 +2101,20 @@ const pairedQueries = {
     { core, sqlite }: NativeCorePair,
     input: Parameters<typeof readNanoHostHarnessSlot>[2]
   ) => readNanoHostHarnessSlot(core, { sqlite }, input),
+  'nanohost.core-harness-attempt': ({ core }: NativeCorePair, attemptId: string) =>
+    requireSchedulerExecutionAttempt(core, attemptId),
   'nanohost.core-idle-close': (
     { core, sqlite }: NativeCorePair,
-    input: Parameters<typeof readNanoHostIdleCloseAuthority>[1]
-  ) => readNanoHostIdleCloseAuthority(core, input, { sqlite }),
+    input: Parameters<typeof readNanoHostIdleCloseAuthority>[1],
+    expected?: SchedulerExecutionAttemptRecord
+  ) => {
+    if (
+      expected &&
+      !isDeepStrictEqual(requireSchedulerExecutionAttempt(core, expected.attemptId), expected)
+    )
+      throw new Error('NanoHost idle close producer changed during inspection.');
+    return readNanoHostIdleCloseAuthority(core, input, { sqlite });
+  },
   'nanohost.core-dispatched-close': (
     { core, sqlite }: NativeCorePair,
     input: Parameters<typeof readNanoHostIdleCloseAuthority>[1],
@@ -3467,6 +3482,65 @@ const workspaceQueries = {
       ? cleanupObservation(evidence, attempt, unenqueued, evidence.workspaceDb)
       : null,
   'nanohost.core-workspace-epoch': readPriorEpochQualification,
+  'nanohost.core-workspace-run': (
+    { core, sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    request:
+      | { attemptId: string; mode: 'preflight' }
+      | {
+          attemptId: string;
+          mode: 'task' | 'reserve';
+          expected: SchedulerExecutionAttemptRecord;
+          sandboxBindingRef: string | null;
+        }
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, request.attemptId);
+    if (
+      attempt.workspaceId !== workspaceId ||
+      (request.mode !== 'preflight' && !isDeepStrictEqual(request.expected, attempt))
+    )
+      throw new Error('Participant reservation execution changed before launch.');
+    const task =
+      request.mode === 'preflight'
+        ? null
+        : readAdmittedTaskForTurn(workspaceDb.sqlite, workspaceId, attempt.turnId);
+    const taskClaim = task
+      ? {
+          state: task.state,
+          taskId: task.taskId,
+          dbGeneration: task.dbGeneration,
+          goalId: task.parent.kind === 'goal' ? task.parent.goalId : null,
+        }
+      : null;
+    const durable =
+      request.mode === 'task' ? null : readParticipantRunReservation(sqlite, request.attemptId);
+    const rebuilt =
+      durable && request.mode === 'reserve'
+        ? reconstructDurableHarnessSessionSelection(workspaceDb, durable)
+        : null;
+    const queued =
+      !durable && request.mode !== 'task'
+        ? readQueuedSandboxTurn(workspaceDb.sqlite, attempt, () =>
+            captureThreadContinuityInSnapshot(workspaceDb, attempt.threadId)
+          )
+        : null;
+    const storage =
+      request.mode === 'reserve' && !durable && request.sandboxBindingRef
+        ? getWorkerStorageBindingForSandbox(
+            { sqlite },
+            { sandboxBindingRef: request.sandboxBindingRef }
+          )
+        : null;
+    return {
+      threadId: attempt.threadId,
+      task: taskClaim,
+      durable,
+      rebuilt: rebuilt ? { operation: rebuilt.operation, resume: rebuilt.resume } : null,
+      queued,
+      storage,
+      workspace: queued ? readWorkspaceLifecycle(core.sqlite, workspaceId) : null,
+    };
+  },
   'nanohost.core-workspace-slot': (
     { core, sqlite, workspaceDb: workspace }: WorkspaceEvidence,
     workspaceId: string,
