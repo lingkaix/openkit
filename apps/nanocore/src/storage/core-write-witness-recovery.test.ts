@@ -13,7 +13,10 @@ it('X6 W8 worker exit after COMMIT recovers the original key without ending the 
   const peer = await owner.connectPeer();
   expect(await peer.admit()).toMatchObject({ ok: true, connectionGeneration: 1 });
   await peer.ready(1);
-  const f = journal(owner);
+  const connectionId = owner.authority.connectionId?.(peer.physical);
+  expect(connectionId).toBeTruthy();
+  if (!connectionId) throw new Error('Ready peer lacks an authenticated connection ID.');
+  const f = journal(owner, connectionId);
   const wire = f.observePosts();
   const id = 'exit-after-commit';
   const kill = arm((seams) => seams.armKillAfterCommitBeforeReply(f.target(id)));

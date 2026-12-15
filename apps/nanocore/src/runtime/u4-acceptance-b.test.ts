@@ -763,6 +763,7 @@ it('B20 S3 S10 a Core-only Sandbox withdrawal cannot leave its bound allocation 
     kind: 'host-desired-objects',
     mutation: {
       kind: 'advance-want',
+      advanceRequestId: 'withdraw-core-only-sandbox',
       targetId,
       objectId: sandboxId,
       want: 'absent',

@@ -2,7 +2,6 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import type { ClientHttp2Session } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Worker as NativeWorker } from 'node:worker_threads';
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   createInMemoryRuntimeConfigSnapshot,
@@ -80,12 +79,24 @@ async function createFactoryCoreDb() {
 
 describe('desired-settle S6 bridge order', () => {
   async function settleBridgeOrder(bridgeCut: 'early' | 'releasing') {
-    const scenario = 'ordered' as const;
     const modeled = await import('../test-support/modeled-nanohost-exchange.js');
     const witness = await import('../test-support/desired-settle-witness-modeled.js');
+    let peerSession:
+      | {
+          dispatch: import('./nanohost-session-dispatch.js').NanoHostSessionDispatch;
+          client: ClientHttp2Session;
+          connectionId: string;
+        }
+      | undefined;
+    const currentPeer = () => {
+      if (!peerSession) throw new Error('Stock peer has not authenticated.');
+      return peerSession;
+    };
     const replace = vi
       .spyOn(modeled, 'createRealBackedModeledNanoHostExchange')
-      .mockImplementation(witness.createRealBackedModeledNanoHostExchange);
+      .mockImplementation((config) =>
+        witness.createRealBackedModeledNanoHostExchange(config, () => currentPeer().connectionId)
+      );
     (globalThis as { reviewBridgeCut?: 'early' | 'releasing' }).reviewBridgeCut = bridgeCut;
     onTestFinished(() => {
       replace.mockRestore();
@@ -120,16 +131,16 @@ describe('desired-settle S6 bridge order', () => {
     const release = Promise.withResolvers<void>();
     const native = await createNativeTaskAdmissionFixture(coreDb, store, {
       shareDesiredLifecycle: true,
+      readIdlePeer: currentPeer,
       readRuntimeConfig: () => snapshot,
       afterHarnessQueue: async (command) => {
-        if (scenario !== 'ordered' || command.operation !== 'session.open') return;
+        if (command.operation !== 'session.open') return;
         joined.resolve(command);
         await release.promise;
       },
     });
     onTestFinished(() => native.restore());
-    let pollPeer: ClientHttp2Session | undefined;
-    if (scenario === 'ordered') {
+    {
       const target = await recordTestNativeRuntimeTarget(coreDb);
       if (!target.physicalEpoch) throw new Error('Missing original Host readiness.');
       const ready = Promise.withResolvers<ClientHttp2Session>();
@@ -138,7 +149,9 @@ describe('desired-settle S6 bridge order', () => {
       const peer = withStockNanoHostStopPeer(
         coreDb,
         { ...target, physicalEpoch: target.physicalEpoch },
-        async (_dispatcher, client) => {
+        async (dispatch, client, _reconnect, authenticatedId) => {
+          if (!authenticatedId) throw new Error('Missing stock peer connection ID.');
+          peerSession = { dispatch, client, connectionId: authenticatedId };
           ready.resolve(client);
           await finish.promise;
         },
@@ -157,10 +170,10 @@ describe('desired-settle S6 bridge order', () => {
         finish.resolve();
         await peer;
       });
-      pollPeer = await ready.promise;
+      await ready.promise;
     }
-    const turnId = testEntityId('tu', `original-t1-placement-${scenario}`);
-    const requestId = testEntityId('tu', `original-t1-command-${scenario}`).slice(3);
+    const turnId = testEntityId('tu', 'original-t1-placement-ordered');
+    const requestId = testEntityId('tu', 'original-t1-command-ordered').slice(3);
     let published = false;
     const text = 'Only the original reserved run may reach this Harness.';
     const createdAt = new Date().toISOString();
@@ -186,59 +199,6 @@ describe('desired-settle S6 bridge order', () => {
         db.sqlite.close();
       }
     };
-    const requests = new WeakMap<NativeWorker, number>();
-    const lost = Promise.withResolvers<NonNullable<ReturnType<typeof cut>['t1']>>();
-    let dropped = false;
-    const post = NativeWorker.prototype.postMessage;
-    const emit = NativeWorker.prototype.emit;
-    const posts = vi.spyOn(NativeWorker.prototype, 'postMessage').mockImplementation(function (
-      this: NativeWorker,
-      ...args: Parameters<NativeWorker['postMessage']>
-    ) {
-      const frame = args[0];
-      const tuple = frame?.transition ?? frame?.input;
-      if (
-        scenario === 'lost T1 ACK' &&
-        frame?.database?.startsWith('workspace:') &&
-        ((frame.operation === 'journal' &&
-          tuple?.kind === 'admit-sandbox-turn' &&
-          tuple.reservation?.turnId === turnId) ||
-          tuple?.products?.some(
-            (item: { requestedTurnState?: string; record?: { id?: string } }) =>
-              item.requestedTurnState === 'Running' && item.record?.id === turnId
-          ))
-      )
-        requests.set(this, frame.id);
-      return Reflect.apply(post, this, args);
-    });
-    const replies = vi.spyOn(NativeWorker.prototype, 'emit').mockImplementation(function (
-      this: NativeWorker,
-      event,
-      ...args
-    ) {
-      const reply = args[0];
-      if (
-        event === 'message' &&
-        reply?.status === 'ok' &&
-        typeof reply.id === 'number' &&
-        requests.get(this) === reply.id &&
-        !dropped
-      ) {
-        const committed = cut().t1;
-        if (committed?.edgeId === 'T1') {
-          dropped = true;
-          lost.resolve(committed);
-          return emit.call(this, event, {
-            version: reply.version,
-            id: reply.id,
-            status: 'error',
-            code: 'unavailable',
-            commit: 'unknown',
-          });
-        }
-      }
-      return emit.call(this, event, ...args);
-    });
     const pending = productOwners.startProductTurn({
       coreDb,
       store,
@@ -274,47 +234,6 @@ describe('desired-settle S6 bridge order', () => {
       }
     };
     try {
-      if (scenario === 'lost T1 ACK') {
-        await vi.waitFor(
-          () => expect(dropped, 'Expected a real Workspace T1 COMMIT reply.').toBe(true),
-          { timeout: 15_000 }
-        );
-        const committed = await lost.promise;
-        await vi.waitFor(
-          () =>
-            expect(
-              native.executor.nativeLineage?.turnId,
-              'Original T1 committed but there was no recovered Host launch.'
-            ).toBe(turnId),
-          { timeout: 15_000 }
-        );
-        await native.executionFor(turnId).launched.promise;
-        const selected = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite
-            .prepare('SELECT participant_id FROM sandbox_participants WHERE turn_id=?')
-            .all(turnId)
-        );
-        expect(selected).toHaveLength(1);
-        expect(native.executor.launches).toBe(1);
-        expect(attempts.listSchedulerExecutionAttemptsByTurnId(coreDb, turnId)).toHaveLength(1);
-        native.executionFor(turnId).completion.resolve();
-        expect((await pending).turn.status).toBe('completed');
-        const reopened = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
-        try {
-          expect(readDurableOriginalCommitByKey(reopened.sqlite, committed.originalKey)).toEqual(
-            committed
-          );
-          expect(
-            reopened.sqlite
-              .prepare(`SELECT COUNT(*) AS count FROM lifecycle_original_commits
-            WHERE edge_id='T1' AND request_id=?`)
-              .get(turnId)
-          ).toEqual({ count: 1 });
-        } finally {
-          reopened.sqlite.close();
-        }
-        return;
-      }
       const command = await Promise.race([
         joined.promise,
         pending.then(() => {
@@ -367,6 +286,7 @@ describe('desired-settle S6 bridge order', () => {
         });
         if (!target?.physicalEpoch || !storage)
           throw new Error('Missing original Host or Volume readback.');
+        const pollPeer = currentPeer().client;
         if (!pollPeer) throw new Error('Missing original Host poll connection.');
         const reply = await postStockNanoHost(
           pollPeer,
@@ -413,11 +333,7 @@ describe('desired-settle S6 bridge order', () => {
     } finally {
       release.resolve();
       if (published) native.executionFor(turnId).completion.resolve();
-      // A missing continuation after the true lost ACK must not keep the disposable fixture waiting.
-      if (scenario !== 'lost T1 ACK' || native.executor.launches > 0)
-        await pending.catch(() => undefined);
-      replies.mockRestore();
-      posts.mockRestore();
+      await pending.catch(() => undefined);
     }
   }
 

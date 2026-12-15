@@ -41,6 +41,10 @@ import {
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
+import {
+  observedWorkerCommand,
+  observedWorkerReply,
+} from '../test-support/control-worker-observation.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import {
   ControlStoreWorkerError,
@@ -62,6 +66,7 @@ const interception = vi.hoisted(() => ({
   workers: [] as NativeWorker[],
   replies: [] as Array<() => void>,
   gate: undefined as SharedArrayBuffer | undefined,
+  targetAck: undefined as 'runtime-target' | 'runtime-target-close' | undefined,
   lostReply: false,
 }));
 
@@ -72,17 +77,15 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const message = args[0] as { operation?: string; status?: string } | undefined;
+        const message = observedWorkerReply(args[0]);
         const gate = interception.gate && new Int32Array(interception.gate);
         if (
           event === 'message' &&
-          (message?.operation === 'nanohost-transport' ||
-            message?.operation === 'runtime-target' ||
-            message?.operation === 'nanohost-owner') &&
-          message.status === 'ok' &&
+          message?.status === 'ok' &&
+          message.operation === 'nanohost-owner' &&
           gate &&
           Atomics.load(gate, 3) === 5 &&
-          Atomics.load(gate, 2) === Atomics.load(gate, 4) &&
+          (message.result as { kind: string }).kind === interception.targetAck &&
           Atomics.compareExchange(gate, 0, 0, 1) === 0
         ) {
           // Hold only this actual Main delivery; the real Worker can finish a later request.
@@ -438,6 +441,7 @@ afterEach(async () => {
       f.close();
     }
     interception.gate = undefined;
+    interception.targetAck = undefined;
     interception.lostReply = false;
     for (const count of writes) expect(count).toBe(0);
   }
@@ -445,6 +449,11 @@ afterEach(async () => {
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 /** Arms actual SQL or Main ACK delivery without a product callback. */
+function armTargetAck(f: Fixture, kind: 'allocate' | 'close') {
+  // Opening and readback transactions also advance the SQLite counter.
+  interception.targetAck = kind === 'allocate' ? 'runtime-target' : 'runtime-target-close';
+  arm(f, 5);
+}
 function arm(f: Fixture, point: 1 | 2 | 3 | 5, ordinal = f.commits() + 1): void {
   Atomics.store(f.gate, 0, 0);
   Atomics.store(f.gate, 1, 0);
@@ -583,14 +592,15 @@ async function upsertTarget(
 }
 /** Whether a message to the control-store worker is the original RuntimeTarget tuple of this kind. */
 function runtimeTargetPost(message: unknown, kind: 'allocate' | 'close'): boolean {
-  const request = message as {
+  const request = observedWorkerCommand(message) as {
     operation?: string;
     mutation?: { kind?: string; input?: { input?: { kind?: string } } };
   };
   return (
-    request.operation === 'nanohost-owner' &&
-    request.mutation?.kind === 'runtime-target' &&
-    request.mutation.input?.input?.kind === kind
+    request?.operation === 'nanohost-owner' &&
+    (kind === 'close'
+      ? request.mutation?.kind === 'runtime-target-close'
+      : request.mutation?.kind === 'runtime-target' && request.mutation.input?.input?.kind === kind)
   );
 }
 async function failed(work: Promise<unknown>): Promise<void> {
@@ -618,7 +628,7 @@ describe('NanoHost native credential ownership', () => {
         transportRevision: String(transportRevision),
       });
     // Token verification commits first; hold the real allocation's covering ACK on Main.
-    arm(f, 5, f.commits() + 2);
+    armTargetAck(f, 'allocate');
     const winner = await held(f, admit);
     expect(allocatePosts()).toBe(1);
     expect(f.authority.authoritativeGeneration(identityId)).toBeNull();
@@ -675,7 +685,7 @@ describe('NanoHost native credential ownership', () => {
         });
       if (kind === 'refused') fault(f, 'nanohost_runtime_targets', 'INSERT');
       if (kind === 'unknown') {
-        arm(f, 5, f.commits() + 2);
+        armTargetAck(f, 'allocate');
         const pending = await held(f, () => admit(physical));
         expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)?.connectionGeneration).toBe(1);
         expect(f.authority.authoritativeGeneration(identityId)).toBeNull();
@@ -733,7 +743,7 @@ describe('NanoHost native credential ownership', () => {
       physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
       observedAt: new Date().toISOString(),
     });
-    arm(f, 5);
+    armTargetAck(f, 'close');
     const close = await held(f, () =>
       Promise.resolve(f.authority.closePhysicalConnection(physical))
     );
@@ -760,7 +770,7 @@ describe('NanoHost native credential ownership', () => {
     // The accepted close producer must join before shutdown is posted, not merely before its reply.
     expect(
       posted.mock.calls.some(
-        ([message]) => (message as { operation?: string }).operation === 'shutdown'
+        ([message]) => observedWorkerCommand(message)?.operation === 'shutdown'
       )
     ).toBe(false);
     expect(close.settled()).toBe(false);
@@ -1869,7 +1879,7 @@ async function disconnectedAllocation(
   }
   const hosts = interception.workers.map((worker) => vi.spyOn(worker, 'postMessage'));
   const posted = hosts.at(-1)!;
-  arm(f, 5, f.commits() + 2);
+  armTargetAck(f, 'allocate');
   const admit = (connection = physical) =>
     admitNativeNanoHostTransportConnection(f.storage.value, f.authority, {
       secret: issued.secret,
@@ -1883,7 +1893,7 @@ async function disconnectedAllocation(
   const releaseAllocation = () => {
     const deliver = interception.replies.shift();
     if (!deliver) throw new Error('The original allocation ACK is absent.');
-    arm(f, 5);
+    armTargetAck(f, 'close');
     deliver();
   };
   const waitForClose = () =>
@@ -1935,7 +1945,9 @@ async function verifyDisconnectedAllocationDrain(
     expect(completed).toBe(false);
     expect(commands().filter((value) => runtimeTargetPost(value, 'close'))).toHaveLength(1);
     expect(
-      hosts.flatMap((host) => host.mock.calls).some(([value]) => value.operation === 'shutdown')
+      hosts
+        .flatMap((host) => host.mock.calls)
+        .some(([value]) => observedWorkerCommand(value)?.operation === 'shutdown')
     ).toBe(false);
     if (early) expect(writer.shutdown()).toBe(writer.shutdown());
     release(f.gate);
@@ -1946,11 +1958,15 @@ async function verifyDisconnectedAllocationDrain(
   });
   expect.soft(await (early ?? stop())).toBe('joined');
   const closeIndex = commands().findIndex((value) => runtimeTargetPost(value, 'close'));
-  const shutdownIndex = commands().findIndex((value) => value.operation === 'shutdown');
+  const shutdownIndex = commands().findIndex(
+    (value) => observedWorkerCommand(value)?.operation === 'shutdown'
+  );
   expect(closeIndex).toBeGreaterThanOrEqual(0);
   expect(shutdownIndex).toBeGreaterThan(closeIndex);
   for (const host of hosts) {
-    expect(host.mock.calls.filter(([value]) => value.operation === 'shutdown')).toHaveLength(1);
+    expect(
+      host.mock.calls.filter(([value]) => observedWorkerCommand(value)?.operation === 'shutdown')
+    ).toHaveLength(1);
   }
   expect(f.authority.authoritativeGeneration(identityId)).toBeNull();
   expect(f.authority.mayCarryWork(physical)).toBe(false);
@@ -2033,7 +2049,7 @@ it('refuses new, borrowed and repeated transport closes during shutdown', async 
   }
 });
 
-it.each(['before close preparation', 'after close preparation'] as const)(
+it.each(['before close preparation', 'after close COMMIT before ACK'] as const)(
   'preserves a successor generation installed %s',
   async (successorAt) => {
     const { writer, f, admission, commands, releaseAllocation, waitForClose } =
@@ -2048,33 +2064,10 @@ it.each(['before close preparation', 'after close preparation'] as const)(
     const installSuccessor = () =>
       f
         .nativeSql(
-          "UPDATE nanohost_runtime_targets SET connection_generation=2, lifecycle_state='Online', ready=1, fresh_empty=1, physical_epoch=?"
+          "UPDATE nanohost_runtime_targets SET connection_generation=2, predecessor_fenced=0, lifecycle_state='Online', ready=1, fresh_empty=1, physical_epoch=?"
         )
         .run(physicalEpoch);
-    const prepare = vi.mocked(Database.prototype.prepare);
-    const originalPrepare = prepare.getMockImplementation()!;
-    let advanced = false;
-    if (successorAt === 'before close preparation') {
-      installSuccessor();
-      advanced = true;
-    } else {
-      // Take the original target snapshot, then give its inspector a different durable generation.
-      prepare.mockImplementation(function (this: Database.Database, sql: string) {
-        const statement = originalPrepare.call(this, sql);
-        if (!advanced && sql.includes('vault_epoch_fence_json AS epochFence')) {
-          const get = statement.get.bind(statement);
-          statement.get = (...args) => {
-            const original = get(...args);
-            if (!advanced) {
-              installSuccessor();
-              advanced = true;
-            }
-            return original;
-          };
-        }
-        return statement;
-      });
-    }
+    if (successorAt === 'before close preparation') installSuccessor();
     const stop = writer.shutdown().then(
       () => ({ joined: true }) as const,
       (error: AggregateError) => ({ joined: false, error }) as const
@@ -2082,31 +2075,26 @@ it.each(['before close preparation', 'after close preparation'] as const)(
     try {
       releaseAllocation();
       await waitForClose();
-      release(f.gate);
-      if (successorAt === 'before close preparation') {
-        await expect(admission.result).resolves.toEqual({
-          ok: true,
-          value: { ok: false, reason: 'rejected' },
+      if (successorAt === 'after close COMMIT before ACK') {
+        expect(interception.replies).toHaveLength(1);
+        expect(admission.settled()).toBe(false);
+        expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)).toMatchObject({
+          connectionGeneration: 1,
+          ready: false,
+          predecessorFenced: true,
         });
-        expect(await stop).toEqual({ joined: true });
-        expect(commands().filter((command) => runtimeTargetPost(command, 'close'))).toHaveLength(1);
-      } else {
-        await expect(admission.result).resolves.toEqual({
-          ok: true,
-          value: { ok: false, reason: 'storage_unavailable' },
-        });
-        expect(await stop).toMatchObject({
-          joined: false,
-          error: { errors: [expect.objectContaining({ commit: 'not-committed' })] },
-        });
-        expect(commands().filter((command) => runtimeTargetPost(command, 'close'))).toHaveLength(0);
-        getControlStoreWorkerClient(); // This failed shutdown has finished. Teardown needs a fresh owner.
+        installSuccessor();
       }
-      expect(advanced).toBe(true);
-      expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)).toMatchObject(successor);
     } finally {
-      prepare.mockImplementation(originalPrepare);
+      release(f.gate);
     }
+    await expect(admission.result).resolves.toEqual({
+      ok: true,
+      value: { ok: false, reason: 'rejected' },
+    });
+    expect(await stop).toEqual({ joined: true });
+    expect(commands().filter((command) => runtimeTargetPost(command, 'close'))).toHaveLength(1);
+    expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)).toMatchObject(successor);
   }
 );
 
@@ -2156,7 +2144,7 @@ it.each(['refused', 'host failure', 'deadline'] as const)(
           expect(
             hosts
               .flatMap((host) => host.mock.calls)
-              .some(([value]) => value.operation === 'shutdown')
+              .some(([value]) => observedWorkerCommand(value)?.operation === 'shutdown')
           ).toBe(false);
         }
         await loseReply();

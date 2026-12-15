@@ -453,6 +453,7 @@ it('RA10 an advance under an admission key must not bypass digest conflict', asy
         kind: 'host-desired-objects',
         mutation: {
           kind: 'advance-want',
+          advanceRequestId: 'advance-same-key',
           targetId,
           objectId: id,
           want: 'absent',

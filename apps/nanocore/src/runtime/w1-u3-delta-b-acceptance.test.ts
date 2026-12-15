@@ -237,7 +237,13 @@ it('UB11 R6: expiry does not turn the original admission key into an advance key
       f.core,
       {
         kind: 'host-desired-objects',
-        mutation: { kind: 'advance-want', targetId, objectId, want: 'absent' },
+        mutation: {
+          kind: 'advance-want',
+          advanceRequestId: 'advance-after-prune',
+          targetId,
+          objectId,
+          want: 'absent',
+        },
       },
       options
     )
