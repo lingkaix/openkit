@@ -30,6 +30,7 @@ import {
 } from './core-journal-codecs.js';
 import type {
   DesiredStepTransition,
+  HostTenureBinding,
   NanoHostCoreReads,
   StorageResult,
 } from './core-write-ports.js';
@@ -314,8 +315,8 @@ export function buildCoreHostObligationHooksForJournal(
     settleInspectionResult: callbacks.settleInspectionResult,
     writeAllocationStep: writeExecutionJournalIntent,
     readWorkspaceLifecycle,
-    readAuthoritativeTargetEpoch: (targetId: string) =>
-      hooks.readAuthoritativeTargetEpoch(db.dataRoot, targetId),
+    readAuthoritativeReadyFacts: (targetId: string) =>
+      hooks.readAuthoritativeReadyFacts(db.dataRoot, targetId),
     verifyNativeHandoffReceipt: (input) => hooks.verifyNativeHandoffReceipt(db.dataRoot, input),
   });
 }
@@ -410,7 +411,8 @@ export function abandonCoreImageWithDecision(
 
 /** Builds the frozen worker-only desired-object and obligation bridge for Core journal handlers. */
 export function createCoreJournalDesiredBridge(
-  workerSyncCursorByTarget?: ReadonlyMap<
+  pinnedReady: HostTenureBinding | null,
+  workerSyncCursorByTarget: ReadonlyMap<
     string,
     {
       readonly epoch: string;
@@ -426,11 +428,12 @@ export function createCoreJournalDesiredBridge(
       applyNanoHostDesiredObjectsMutation(
         sqlite,
         rawInput,
-        obligationHooks as HostDesiredSyncObligationHooks | undefined,
+        obligationHooks as HostDesiredSyncObligationHooks,
+        pinnedReady,
         observedAt,
-        rawInput.kind === 'apply-sync' && workerSyncCursorByTarget !== undefined
+        rawInput.kind === 'apply-sync'
           ? (workerSyncCursorByTarget.get(rawInput.targetId) ?? null)
-          : undefined
+          : null
       ),
     readDesiredObject: readNanoHostDesiredObject,
     reconcileOutbox: (sqlite, input, obligationHooks) =>

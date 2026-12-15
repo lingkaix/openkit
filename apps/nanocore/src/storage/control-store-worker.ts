@@ -4900,6 +4900,46 @@ const transactionHandlers: {
   'runtime-target': refuseSplitMutation,
   'worker-storage-binding': refuseSplitMutation,
   'core-journal'(owner, _sqlite, request) {
+    if (!request.v101) throw new ControlProductPreconditionError();
+    const desiredBridge = createCoreJournalDesiredBridge(
+      request.v101.expectedTenure,
+      owner.hostSyncCursorByTarget
+    );
+    // Native owns the durable Ready tuple. Only the worker's live slot can add the physical ID.
+    const journalPeers = (native?: Database.Database) => ({
+      verifyNativeHandoffReceipt: createCoreJournalHandoffHooks(openCurrentPeerRead, native)
+        .verifyNativeHandoffReceipt,
+      readAuthoritativeReadyFacts(dataRoot: string, targetId: string): HostTenureBinding | null {
+        const slot = owner.activeConnectionByTarget.get(targetId);
+        if (!slot || slot.state !== 'active' || revokedConnectionIds.has(slot.connectionId))
+          return null;
+        const read = (sqlite: Database.Database) =>
+          readCurrentHostReadyFactsFromNative(sqlite, targetId);
+        const path = serverStoragePath(dataRoot, 'nanohost');
+        const peer = databases.get(`server-owner:${path}`);
+        const facts = native
+          ? read(native)
+          : peer?.identity && peer.serverOwner === 'nanohost' && !peer.closing && !peer.poisoned
+            ? withCurrentPeerRead(path, peer.identity, read)
+            : null;
+        if (
+          !facts?.ready ||
+          !facts.physicalEpoch ||
+          !facts.receiptStoreId ||
+          facts.targetId !== targetId
+        )
+          return null;
+        return {
+          targetId: facts.targetId,
+          deploymentId: facts.deploymentId,
+          identityId: facts.identityId,
+          physicalEpoch: facts.physicalEpoch,
+          receiptStoreId: facts.receiptStoreId,
+          connectionGeneration: facts.connectionGeneration,
+          connectionId: slot.connectionId,
+        };
+      },
+    });
     if (request.input.kind === 'sandbox-release-refusal')
       throw new ServerOwnerAdmissionError('recovery-required');
     if (isNanoHostResultInput(request.input)) {
@@ -4930,54 +4970,38 @@ const transactionHandlers: {
             sqlite
               .transaction(() => {
                 if (input.kind === 'idle-delete-result')
-                  return applyCoreIdleDeleteResult(
-                    db,
-                    input,
-                    sqlite,
-                    createCoreJournalDesiredBridge()
-                  );
+                  return applyCoreIdleDeleteResult(db, input, sqlite, desiredBridge);
                 if (input.kind === 'retirement-inspection-intent') {
                   if (!request.v101) throw new ControlProductPreconditionError();
                   const v101 = request.v101;
-                  return admitRetirementInspectionInDb(
-                    db,
-                    sqlite,
-                    input,
-                    createCoreJournalDesiredBridge(),
-                    {
-                      ...createCoreJournalHandoffHooks(openCurrentPeerRead, sqlite),
-                      beforeWithdrawDecision: () =>
-                        maybePauseSyncAtCutpoint('before-withdraw-decision', {
-                          hostIncarnation: v101.hostIncarnation,
-                          databaseKey: request.database,
-                          commandId: request.id,
-                          operation: request.operation,
-                          originalKey: v101.originalKey,
-                          decisionCell: stageCellFor(v101, 'outer-core-sql'),
-                        }),
-                      withFreshReadOnlyNative: <Value>(
-                        nativePath: string,
-                        read: (freshNative: Database.Database) => Value
-                      ): Value => {
-                        const freshNative = new Database(nativePath, { readonly: true });
-                        try {
-                          drizzle(freshNative).run(sql`PRAGMA query_only = ON`);
-                          return drizzle(freshNative).transaction(() => read(freshNative), {
-                            behavior: 'deferred',
-                          });
-                        } finally {
-                          freshNative.close();
-                        }
-                      },
-                    }
-                  );
+                  return admitRetirementInspectionInDb(db, sqlite, input, desiredBridge, {
+                    ...journalPeers(sqlite),
+                    beforeWithdrawDecision: () =>
+                      maybePauseSyncAtCutpoint('before-withdraw-decision', {
+                        hostIncarnation: v101.hostIncarnation,
+                        databaseKey: request.database,
+                        commandId: request.id,
+                        operation: request.operation,
+                        originalKey: v101.originalKey,
+                        decisionCell: stageCellFor(v101, 'outer-core-sql'),
+                      }),
+                    withFreshReadOnlyNative: <Value>(
+                      nativePath: string,
+                      read: (freshNative: Database.Database) => Value
+                    ): Value => {
+                      const freshNative = new Database(nativePath, { readonly: true });
+                      try {
+                        drizzle(freshNative).run(sql`PRAGMA query_only = ON`);
+                        return drizzle(freshNative).transaction(() => read(freshNative), {
+                          behavior: 'deferred',
+                        });
+                      } finally {
+                        freshNative.close();
+                      }
+                    },
+                  });
                 }
-                return receiveRetirementInspectionInDb(
-                  db,
-                  input,
-                  sqlite,
-                  createCoreJournalDesiredBridge()
-                );
+                return receiveRetirementInspectionInDb(db, input, sqlite, desiredBridge);
               })
               .deferred()
         );
@@ -4995,7 +5019,7 @@ const transactionHandlers: {
     const db = owner.scopeDb;
     const v101 = request.v101;
     const buildJournalHooks = (boundNativeSqlite?: Database.Database): CoreJournalWorkerHooks => ({
-      ...createCoreJournalHandoffHooks(openCurrentPeerRead, boundNativeSqlite),
+      ...journalPeers(boundNativeSqlite),
       beforeWithdrawDecision: () =>
         maybePauseSyncAtCutpoint('before-withdraw-decision', {
           hostIncarnation: v101.hostIncarnation,
@@ -5038,7 +5062,7 @@ const transactionHandlers: {
                   return applyControlCoreJournal(
                     db,
                     journalInput,
-                    createCoreJournalDesiredBridge(owner.hostSyncCursorByTarget),
+                    desiredBridge,
                     buildJournalHooks(sqlite),
                     undefined,
                     undefined,
@@ -5097,7 +5121,7 @@ const transactionHandlers: {
                       applyControlCoreJournal(
                         db,
                         input,
-                        createCoreJournalDesiredBridge(owner.hostSyncCursorByTarget),
+                        desiredBridge,
                         buildJournalHooks(sqlite),
                         owner.runtimePolicy,
                         nanoHostReads,
@@ -5110,7 +5134,7 @@ const transactionHandlers: {
                 return applyControlCoreJournal(
                   db,
                   input,
-                  createCoreJournalDesiredBridge(owner.hostSyncCursorByTarget),
+                  desiredBridge,
                   buildJournalHooks(sqlite),
                   owner.runtimePolicy,
                   nanoHostReads,
@@ -5122,7 +5146,7 @@ const transactionHandlers: {
           : applyControlCoreJournal(
               db,
               journalInput,
-              createCoreJournalDesiredBridge(owner.hostSyncCursorByTarget),
+              desiredBridge,
               buildJournalHooks(),
               owner.runtimePolicy,
               undefined,
