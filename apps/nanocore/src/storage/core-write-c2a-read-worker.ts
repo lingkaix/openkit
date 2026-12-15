@@ -115,6 +115,16 @@ const ownerQueries = {
     page: Parameters<typeof pageAttentionForRecipientInDb>[2]
   ) => pageAttentionForRecipientInDb(sqlite, userId, page, () => true),
   'nanohost.available': (_db: Database.Database) => true,
+  'nanohost.resident-placement': (sqlite: Database.Database, storageRef: string) => {
+    const binding = getWorkerStorageBinding({ sqlite }, { storageRef });
+    const ref = binding?.currentSandboxBindingRef;
+    const placement = ref
+      ? drizzle(sqlite).get<{ imageDigest: string; health: string; cleanup: string }>(sql`
+      SELECT image_digest AS imageDigest, health_state AS health, cleanup_state AS cleanup
+      FROM sandbox_runtime_records WHERE sandbox_binding_ref = ${ref}`)
+      : undefined;
+    return { binding, placement };
+  },
   'nanohost.attachment-evidence': (sqlite: Database.Database, storageRef: string) => {
     try {
       return {
