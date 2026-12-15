@@ -231,15 +231,23 @@ export function submitTestNanoHostWorkerLease(
     readonly exclusionRefs?: readonly string[];
     /** Reuse a target opened by the real placement producer so its epoch can later retire. */
     readonly readyTarget?: NanoHostRuntimeTargetRecord;
+    /**
+     * The admitted `nanohost.runtime-target` row for `readyTarget`.
+     * When set, the lease uses this row and does not open a callback reader.
+     */
+    readonly admittedTarget?: NanoHostRuntimeTargetRecord | null;
     /** Deployment of the production placement. The submit always carries its placement digest. */
     readonly placementDeploymentId?: string;
   } = {}
 ) {
   const readyTarget = fixture.readyTarget;
   if (readyTarget) {
-    const current = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      getNanoHostRuntimeTarget({ sqlite }, readyTarget.targetId)
-    );
+    const current =
+      fixture.admittedTarget !== undefined
+        ? fixture.admittedTarget
+        : readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            getNanoHostRuntimeTarget({ sqlite }, readyTarget.targetId)
+          );
     if (
       !current?.ready ||
       !current.freshEmpty ||
