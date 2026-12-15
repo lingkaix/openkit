@@ -18,11 +18,11 @@ use crate::durable_store::{ImageStore, PersistentVolumeStore};
 
 use super::{
     DockerImageBackend, EpochCoordinator, EpochFault, EpochIncarnationBindings,
-    EpochMemberMonitor, FenceCompletionLatch, FileEffectRequest, LifecycleEffectError,
-    LifecycleEffectKind, LifecycleEffectOutput, LifecycleEffectRequest, MemberFailureSignal,
-    NanoHostOpenShellClient, OpenSandboxBridge, OuterRouteProjection, ReservedCreate,
-    RetainedExportResult, StopIncarnationError, StorageMount, WorkerBootstrapMonitor,
-    WorkerBootstrapRequest, observe_fresh_writer_renewal, openshell_create_gateway_fixture_for,
+    EpochMemberMonitor, FenceCompletionLatch, LifecycleEffectError, LifecycleEffectKind,
+    LifecycleEffectOutput, LifecycleEffectRequest, MemberFailureSignal, NanoHostOpenShellClient,
+    OpenSandboxBridge, OuterRouteProjection, ReservedCreate, StopIncarnationError, StorageMount,
+    WorkerBootstrapMonitor, WorkerBootstrapRequest, observe_fresh_writer_renewal,
+    openshell_create_gateway_fixture_for,
 };
 
 impl EpochCoordinator {
