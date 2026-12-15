@@ -160,13 +160,11 @@ import { requireExecutionCredentialReceipts } from './execution-backend.js';
 import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
-  createExecutionStepJournalReader,
   decodeExecutionJournalIntent,
   type ExecutionCandidate,
   encodeExecutionJournalValue,
   executionJournalProcessWitness,
   nanoHostCreateReservationRef,
-  readExecutionJournalInvocation,
 } from './execution-journal.js';
 import {
   ExecutionReconciler,
@@ -176,6 +174,7 @@ import {
 import type {
   ExecutionJournalIntent,
   ExecutionStepJournalReader,
+  ExecutionStepRef,
 } from './execution-step-journal.js';
 import type { HarnessLoginContext } from './harness-login-authority.js';
 import {
@@ -969,7 +968,7 @@ interface PendingNanoHostHarnessOperation {
     parent: ExecutionJournalIntent;
     child?: ExecutionJournalIntent;
     prepared?: PreparedNanoHostHarnessOperation;
-    reader?: ExecutionStepJournalReader;
+    reader?: Pick<ExecutionStepJournalReader, 'readInvocation'>;
     consume?: ExecutionJournalIntent;
     resultFingerprint?: string;
     consumerReceipt?: string;
@@ -977,27 +976,34 @@ interface PendingNanoHostHarnessOperation {
   };
 }
 
-/** Keeps pending Harness history addressable without a Main reader across a private effect wait. */
+/** Each invocation uses its original owner's registered Worker cut, not a borrowed Main handle. */
 function createScopedHarnessJournalReader(
-  scope: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
+  scope: { readonly dataRoot: string; readonly workspaceId?: string },
   owner: WorkOwner
-): ExecutionStepJournalReader {
+): Pick<ExecutionStepJournalReader, 'readInvocation'> {
+  const { dataRoot, workspaceId } = scope;
+  if (
+    workspaceId === undefined
+      ? owner.kind !== 'server'
+      : owner.kind !== 'workspace' || owner.workspaceId !== workspaceId
+  )
+    throw new Error('Execution journal scope or owner conflicts.');
   return {
-    async readExecution(ref) {
-      const db = borrowAdmittedWorkspaceReadDb(scope.dataRoot, scope.workspaceId);
-      return await createExecutionStepJournalReader(db, owner).readExecution(ref);
-    },
     async readInvocation(ref) {
-      const db = borrowAdmittedWorkspaceReadDb(scope.dataRoot, scope.workspaceId);
-      return await createExecutionStepJournalReader(db, owner).readInvocation(ref);
-    },
-    async readEndedSteps(ref) {
-      const db = borrowAdmittedWorkspaceReadDb(scope.dataRoot, scope.workspaceId);
-      return await createExecutionStepJournalReader(db, owner).readEndedSteps(ref);
-    },
-    async readLinkedInspections(ref) {
-      const db = borrowAdmittedWorkspaceReadDb(scope.dataRoot, scope.workspaceId);
-      return await createExecutionStepJournalReader(db, owner).readLinkedInspections(ref);
+      if (!isDeepStrictEqual(ref.execution.owner, owner))
+        throw new Error('Execution reader owner conflicts.');
+      const client = getControlStoreWorkerClient();
+      const result =
+        workspaceId === undefined
+          ? await client.readCoreSnapshotAtRoot(dataRoot, 'core.idle-invocation', ref)
+          : await client.readWorkspaceSnapshotAtRoot(
+              dataRoot,
+              workspaceId,
+              'workspace.harness-invocation',
+              ref
+            );
+      if (result.state !== 'value') throw new Error('Original journal invocation is unavailable.');
+      return result.value;
     },
   };
 }
@@ -9582,7 +9588,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       operation === 'reference.import' && request.input.providerBinding !== undefined
         ? WorkerProviderEffectIntentSchema.parse(request.input.providerBinding)
         : null;
-    const readEffect = async () => {
+    const readEffect = async (journalRef: ExecutionStepRef | null = null) => {
       const subject = {
         attemptId,
         backendId: this.id,
@@ -9596,6 +9602,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         captureReadOnly: !!cleanupCarriage?.captureReadOnly,
         checkClaim: cleanupIncarnation !== null && !cleanupCarriage,
         collectionStorageRef,
+        journalRef,
       };
       // The final storage wait must not separate Provider revocation from the Native proof.
       if (providerIntent) {
@@ -9640,7 +9647,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (checked.facts.claimed) throw new NanoHostCleanupFencePendingError();
         return checked.facts;
       }
-      const facts = await this.observations.snapshot('nanohost.core-fixed-effect', [subject]);
+      const owner = journalRef?.execution.owner;
+      const facts =
+        owner?.kind === 'workspace'
+          ? await this.observations.snapshot('nanohost.core-workspace-fixed-effect', [
+              owner.workspaceId,
+              subject,
+            ])
+          : await this.observations.snapshot('nanohost.core-fixed-effect', [subject]);
       if (!facts || facts.claimed) throw new NanoHostCleanupFencePendingError();
       return facts;
     };
@@ -9701,9 +9715,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             predecessor,
             incomingRetirementClaim
           ));
-    const reader = workspaceScope
-      ? createScopedHarnessJournalReader(workspaceScope, journal.execution.ref.owner)
-      : createExecutionStepJournalReader(this.coreDb, journal.execution.ref.owner);
+    const reader = createScopedHarnessJournalReader(
+      workspaceScope ?? { dataRoot: this.coreDb.dataRoot },
+      journal.execution.ref.owner
+    );
     const ref = { execution: journal.execution.ref, stepId: journal.stepId };
     // S6: A late sandbox.delete whose exact_stop was already retained during idle-intent admission
     // settles immediately in Core without dispatching a second delete to NanoHost.
@@ -9765,7 +9780,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       return async () => {
         effectSignal.throwIfAborted();
         await cleanupCarriage?.assertCurrent();
-        const native = await readEffect();
+        const native = await readEffect(ref);
         effectSignal.throwIfAborted();
         assertCapture?.(native.anchors);
         if (
@@ -9858,29 +9873,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           )
             throw new Error('NanoHost Create has no matching atomic original reservation pin.');
         }
-        // An unwritten Create may wait across readiness changes after its original grant.
-        if (
-          operation === 'sandbox.create' &&
-          !currentSchedulerAdmissionWorkspaceAuthority(
-            this.coreDb,
-            requireSchedulerExecutionAttemptAdmissionContext(this.coreDb, attemptId),
-            'runtime.launch',
-            true
-          )
-        )
-          throw new Error('NanoHost Create launch authority was revoked before delivery.');
-
-        const db = workspaceScope
-          ? borrowAdmittedWorkspaceReadDb(workspaceScope.dataRoot, workspaceScope.workspaceId)
-          : this.coreDb;
-        const current = readExecutionJournalInvocation(db, ref);
-        // The Workspace writer's ACK attests its boot witness. Across threads, hrtime
-        // uses the same process monotonic clock. The Main read checks the same durable anchor.
-        const expiry = current.control.deadlineUnixNano;
+        // Workspace uses the original writer ACK. Core idle roots have no parent and must
+        // retain this producer's process witness; the read Worker has a different witness.
+        const current = native.invocation;
+        if (!current) throw new Error('NanoHost fixed effect lost its original intent.');
+        const expiry = current.deadlineUnixNano;
         const elapsed = process.hrtime.bigint() - current.clock.admittedMonotonicNano;
         const wall = BigInt(Date.now()) * 1_000_000n;
         if (
-          acknowledged.remainingMs <= 0 ||
+          (workspaceScope
+            ? acknowledged.remainingMs <= 0
+            : acknowledged.parent !== null ||
+              acknowledged.clock.processWitness !== executionJournalProcessWitness() ||
+              acknowledged.control.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION) ||
           current.state !== 'intent' ||
           !isDeepStrictEqual(current.clock, acknowledged.clock) ||
           expiry === null ||
@@ -9889,6 +9894,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           wall < current.clock.admittedUnixNano ||
           wall >= expiry ||
           current.clock.admittedUnixNano + elapsed >= expiry ||
+          (!workspaceScope &&
+            (expiry - wall < 1_000_000n ||
+              expiry - current.clock.admittedUnixNano - elapsed < 1_000_000n)) ||
           Date.now() >= deadlineUnixMs
         )
           throw new Error('NanoHost fixed-effect original native allowance is unavailable.');

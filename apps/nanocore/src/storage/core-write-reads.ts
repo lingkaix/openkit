@@ -1,7 +1,10 @@
 import type { NanoHostTransportTokenRecord } from '../auth/nanohost-transport-token-store.js';
 import type { isCurrentDeploymentAdministrator } from '../auth/operation-authorizer.js';
 import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
-import type { readExecutionJournalRoot } from '../runtime/execution-journal.js';
+import type {
+  readExecutionJournalInvocation,
+  readExecutionJournalRoot,
+} from '../runtime/execution-journal.js';
 import type {
   NanoHostHarnessContinuityInspection,
   NanoHostParticipantOwner,
@@ -278,6 +281,14 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
     readonly result: { readonly workspaceId: string | null };
   };
   // 13. Off-Main execution step reads (SUP-W1-RULEB-SCOPE-1214 b3)
+  readonly 'core.idle-invocation': {
+    readonly params: Parameters<typeof readExecutionJournalInvocation>[1];
+    readonly result: ReturnType<typeof readExecutionJournalInvocation>;
+  };
+  readonly 'workspace.harness-invocation': {
+    readonly params: Parameters<typeof readExecutionJournalInvocation>[1];
+    readonly result: ReturnType<typeof readExecutionJournalInvocation>;
+  };
   readonly 'core.execution-step-raw': {
     readonly params: { readonly executionId: string; readonly stepId: string };
     readonly result: {

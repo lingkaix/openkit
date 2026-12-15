@@ -951,6 +951,7 @@ export function createCoreWriteEntry<
     'nanohost.core-workspace-comparison': true,
     'nanohost.core-workspace-file-authority': true,
     'nanohost.core-workspace-file-effect': true,
+    'nanohost.core-workspace-fixed-effect': true,
     'nanohost.core-workspace-provider-authority': true,
     'nanohost.core-workspace-provider-effect': true,
     'nanohost.core-workspace-member-close': true,

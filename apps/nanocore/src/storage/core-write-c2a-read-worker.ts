@@ -16,6 +16,7 @@ import {
   isNanoHostTransportIdentityActive,
 } from '../auth/nanohost-transport-token-store.js';
 import {
+  currentSchedulerAdmissionWorkspaceAuthority,
   currentWorkerLineageWorkspaceAuthority,
   DeploymentAdminRequiredError,
 } from '../auth/operation-authorizer.js';
@@ -2100,7 +2101,7 @@ const pairedQueries = {
   },
   'nanohost.core-cleanup-claimed': hasCleanupClaim,
   'nanohost.core-fixed-effect': (
-    pair: NativeCorePair,
+    pair: NativeCorePair & { workspaceDb?: WorkspaceDb },
     input: {
       attemptId: string;
       backendId: string;
@@ -2114,6 +2115,7 @@ const pairedQueries = {
       checkPlacement: boolean;
       checkClaim: boolean;
       collectionStorageRef: string | null;
+      journalRef: Parameters<typeof readExecutionJournalInvocation>[1] | null;
     }
   ) => {
     const { core, sqlite } = pair;
@@ -2191,7 +2193,36 @@ const pairedQueries = {
     const storageRef =
       input.collectionStorageRef ??
       (placement?.attachment.kind === 'attached' ? placement.attachment.storageRef : null);
+    const ref = input.journalRef;
+    let invocation = null;
+    if (ref) {
+      const journalDb = ref.execution.owner.kind === 'server' ? core : pair.workspaceDb;
+      if (
+        !journalDb ||
+        (journalDb.scope === 'workspace' && journalDb.workspaceId !== attempt.workspaceId)
+      )
+        throw new Error('Fixed effect lost its original journal owner.');
+      const current = readExecutionJournalInvocation(journalDb, ref);
+      // Recheck Create access on the same generation as the original intent and placement.
+      if (
+        input.checkPlacement &&
+        (journalDb.scope !== 'workspace' ||
+          !currentSchedulerAdmissionWorkspaceAuthority(
+            core,
+            requireSchedulerExecutionAttemptAdmissionContext(core, attemptId),
+            'runtime.launch',
+            true
+          ))
+      )
+        throw new Error('NanoHost Create launch authority was revoked before delivery.');
+      invocation = {
+        state: current.state,
+        clock: current.clock,
+        deadlineUnixNano: current.control.deadlineUnixNano,
+      };
+    }
     return {
+      invocation,
       cleanupTarget,
       attempt,
       refusalFence:
@@ -2915,6 +2946,16 @@ const membershipQueries = {
       text,
       binding: { ...binding, resultAvailable: !!result, consumed },
     };
+  },
+  'nanohost.core-workspace-fixed-effect': (
+    pair: WorkspaceEvidence,
+    workspaceId: string,
+    subject: Parameters<(typeof pairedQueries)['nanohost.core-fixed-effect']>[1]
+  ) => {
+    const owner = subject.journalRef?.execution.owner;
+    if (owner?.kind !== 'workspace' || owner.workspaceId !== workspaceId)
+      throw new Error('Fixed effect requires its original Workspace.');
+    return pairedQueries['nanohost.core-fixed-effect'](pair, subject);
   },
   'nanohost.core-workspace-comparison': (
     pair: WorkspaceEvidence,
@@ -3797,6 +3838,39 @@ function executeSnapshot(
             );
           }
         )
+    );
+  }
+  if (
+    request.queryName === 'workspace.harness-invocation' ||
+    request.queryName === 'core.idle-invocation'
+  ) {
+    const root = opening.dataRoot;
+    const ref = request.params as CoreWriteReadQueryMap['workspace.harness-invocation']['params'];
+    const owner = ref.execution.owner;
+    if (
+      !root ||
+      (request.queryName === 'core.idle-invocation'
+        ? owner.kind !== 'server' ||
+          opening.path !== coreDbPath(root) ||
+          !ref.execution.executionId.startsWith('idle-cleanup:')
+        : owner.kind !== 'workspace' || opening.path !== workspaceDbPath(root, owner.workspaceId))
+    )
+      return { state: 'failed-verification' as const, reason: 'Invalid invocation owner.' };
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => ({
+        state: 'value',
+        openingGeneration: opening.openingGeneration,
+        readerGeneration,
+        value: readExecutionJournalInvocation(
+          owner.kind === 'workspace'
+            ? bindWorkspaceSqlite(sqlite, root, owner.workspaceId)
+            : bindCoreSqlite(sqlite, root),
+          ref
+        ),
+      })
     );
   }
   if (request.queryName === 'core.cleanup-view') {
