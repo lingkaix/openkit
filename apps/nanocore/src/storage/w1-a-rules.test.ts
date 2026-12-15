@@ -105,27 +105,32 @@ it('[A-F2] Sync 1, heartbeat 2, then Sync 1 is refused as an older durable seque
   const h = await host();
   const beat = inventory(2, 1, 51);
   const sync = (seq: number) => h.exchange.exchange(h.connection, inventory(seq));
-  await sync(1);
+  const first = await sync(1);
   const heartbeat = await h.exchange.exchange(h.connection, beat);
+  const durableBefore = await durableSeq(owner(h.storage));
   h.renew.mockClear();
   const older = await observe(sync(1));
   expect({
     code: older.ok ? 'accepted' : refusalCode(older.error),
     renewals: h.renew.mock.calls.length,
-    durable: await durableSeq(owner(h.storage)),
+    durableBefore,
+    durableAfter: await durableSeq(owner(h.storage)),
   }).toEqual({
     code: 'nanohost_object_sync_rejected',
     renewals: 0,
-    durable: 2,
+    durableBefore: 2,
+    durableAfter: 2,
   });
   const again = await observe(h.exchange.exchange(h.connection, beat));
   if (!again.ok) expect.fail(message(again.error));
   expect({
     reply: canonicalJsonText(again.value),
+    revision: again.value.revision,
     renewals: h.renew.mock.calls.length,
     durable: await durableSeq(owner(h.storage)),
   }).toEqual({
     reply: canonicalJsonText(heartbeat),
+    revision: first.revision,
     renewals: 0,
     durable: 2,
   });
