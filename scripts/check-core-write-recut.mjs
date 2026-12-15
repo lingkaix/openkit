@@ -566,7 +566,64 @@ function withinFunction(node, name) {
 
 // Register the owners, not individual violations. Check every source, including
 // modules newly introduced between an owner and its callers.
+function checkedForget(node) {
+  const condition = node.initializer.condition.getText();
+  const branch = inside(node, ts.isCaseClause)?.expression.text;
+  if (branch === 'complete-handoff') {
+    const body = inside(node, ts.isBlock)?.getText() ?? '';
+    return (
+      condition === 'canForget' &&
+      body.includes('!hasOpenDuty && releaseSatisfied') &&
+      body.includes('existing.releaseProved === true') &&
+      body.includes('handoff: completedHandoff')
+    );
+  }
+  if (!['sync-report', 'qualify-epoch-closure'].includes(branch)) return false;
+  const proof = node.parent.properties
+    .find((p) => p.name?.text === 'releaseProved')
+    ?.initializer?.getText();
+  const block = inside(
+    node,
+    (n) =>
+      ts.isBlock(n) &&
+      n.statements.some(
+        (s) =>
+          ts.isVariableStatement(s) &&
+          s.declarationList.declarations.some((d) => d.name.getText() === condition)
+      )
+  );
+  if (condition === 'normalNonWithdrawn')
+    return (
+      proof === condition &&
+      block?.getText().includes("normalNonWithdrawn = existing.want === 'run'")
+    );
+  return (
+    condition === 'canForget' &&
+    proof === 'true' &&
+    block?.getText().includes("existing.handoff.state !== 'pending'")
+  );
+}
+
 function checkAuthority(path, node, report) {
+  if (
+    path === decide &&
+    ts.isPropertyAssignment(node) &&
+    node.name.getText() === 'forgottenAt' &&
+    !['null', 'existing.forgottenAt'].includes(node.initializer.getText())
+  ) {
+    const omission = inside(
+      node,
+      (n) => ts.isIfStatement(n) && n.expression.getText() === 'event.status === null'
+    );
+    const gate = inside(node, ts.isIfStatement)?.expression.getText();
+    if (
+      !omission ||
+      !gate?.includes("existing.want === 'forget'") ||
+      !gate.includes('existing.forgetSentRevision >= existing.desiredRevision') ||
+      !gate.includes('event.appliedDesiredRevision >= existing.forgetSentRevision')
+    )
+      report('B-2', node, 'closure requires sent and applied Forget followed by omission');
+  }
   if (ts.isCallExpression(node)) {
     const expr = node.expression;
     const method = memberName(expr);
@@ -672,17 +729,24 @@ function checkAuthority(path, node, report) {
       )
         report('A6', node, 'physical reader bypasses hold-aware submitRead');
     }
+    if (
+      method === 'decideDesiredObjectTransitionCore' &&
+      (path !== decide ||
+        !withinFunction(node, 'decideDesiredObjectTransition') ||
+        !isCallTo(node.parent, 'finalizeDecisionOutput') ||
+        node.parent.arguments[2] !== node)
+    )
+      report('B-1', node, 'raw transition may feed only the single finalized decision');
     if (method === 'applyDesiredObjectDecisionInTx') {
       const args = node.arguments;
       if (
         path !== desired ||
         !(
           (args.length === 1 && args[0].getText() === 'decision') ||
-          (args.length === 3 &&
+          (args.length === 2 &&
             withinFunction(node, 'commitDesiredObjectBatchInTx') &&
             args[0].getText() === 'orm' &&
-            args[1].getText() === 'decision' &&
-            args[2].getText() === 'entry.applyContext')
+            args[1].getText() === 'decision')
         )
       )
         report('B-1', node, 'unauthorized decision apply or extra patch');
@@ -827,9 +891,9 @@ function checkAuthority(path, node, report) {
     if (
       path !== decide ||
       !(
-        (withinFunction(node, 'decideDesiredObjectTransition') &&
+        (withinFunction(node, 'decideDesiredObjectTransitionCore') &&
           (ts.isConditionalExpression(node.initializer)
-            ? ['canForget', 'normalNonWithdrawn'].includes(node.initializer.condition.getText())
+            ? checkedForget(node)
             : inside(
                 node,
                 (n) =>
