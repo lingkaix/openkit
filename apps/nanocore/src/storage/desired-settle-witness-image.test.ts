@@ -198,6 +198,9 @@ async function preparationFixture() {
     get db() {
       return db;
     },
+    get storage() {
+      return storage.value;
+    },
     get dispatch() {
       return dispatch;
     },
@@ -275,13 +278,17 @@ async function authorizeImage(mode: 'sent' | 'unsent' | 'snapshot' | 'keep' | 'r
     const ack = await post(...args);
     const input = args[1] as { kind?: string };
     if (input.kind === 'image-intent' && mode === 'snapshot') {
-      const reader = client.reader;
-      const read = reader.readSnapshot.bind(reader);
-      const hook = vi
-        .spyOn(reader, 'readSnapshot')
-        .mockImplementationOnce(async (request, signal) => {
-          const snapshot = await read(request, signal);
-          expect(request.queryName).toBe('nanohost.desired-object');
+      const owner = f.storage;
+      const v2 = owner.v2;
+      if (!v2) throw new Error('Missing admitted desired-object reader');
+      const wrapped = {
+        ...v2,
+        readCoreSnapshot: async (
+          ...args: Parameters<typeof v2.readCoreSnapshot>
+        ): ReturnType<typeof v2.readCoreSnapshot> => {
+          const snapshot = await v2.readCoreSnapshot(...args);
+          if (args[0] !== 'nanohost.desired-object') return snapshot;
+          Object.defineProperty(owner, 'v2', { value: v2, configurable: true });
           expect(snapshot).toMatchObject({
             state: 'value',
             value: { objectId, want: 'run', contactLevel: 0 },
@@ -289,10 +296,9 @@ async function authorizeImage(mode: 'sent' | 'unsent' | 'snapshot' | 'keep' | 'r
           snapshots++;
           controller.abort();
           return snapshot;
-        });
-      onTestFinished(() => {
-        hook.mockRestore();
-      });
+        },
+      };
+      Object.defineProperty(owner, 'v2', { value: wrapped, configurable: true });
     }
     if (input.kind === 'image-intent' && (mode === 'sent' || mode === 'unsent')) {
       if (mode === 'sent') {
@@ -442,7 +448,7 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
   const turn = await store.createServerTurn(thread.id, 'Prepare image', actor);
   const dockerfileBody = Buffer.from('FROM scratch\n');
   const dockerfileDigest = `sha256:${createHash('sha256').update(dockerfileBody).digest('hex')}`;
-  const admitted = mode.startsWith('acquire')
+  await (mode.startsWith('acquire')
     ? await exchange.admitImageObject({
         objectId,
         operation: 'image.acquire',
@@ -476,18 +482,32 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
           timeLimitSeconds: 60,
         },
         settlementMeta: { ...identity, operation: 'image.build' },
-      });
+      }));
+  const session = {
+    physicalEpoch: f.target.physicalEpoch,
+    connectionGeneration: 1,
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+  };
+  const published = await exchange.exchange(
+    f.physical,
+    Buffer.from(
+      JSON.stringify({
+        schemaVersion: 1,
+        session,
+        seq: 1,
+        appliedRevision: 0,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [],
+      })
+    )
+  );
   const before = desiredTables(f.db.sqlite);
   const wire = Buffer.from(
     JSON.stringify({
       schemaVersion: 1,
-      session: {
-        physicalEpoch: f.target.physicalEpoch,
-        connectionGeneration: 1,
-        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-      },
-      seq: 1,
-      appliedRevision: admitted.revision,
+      session,
+      seq: 2,
+      appliedRevision: published.revision,
       health: { status: 'healthy', ownerReviewLagMs: 0 },
       objects: [
         {
@@ -526,8 +546,13 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
   const unchanged = before === desiredTables(f.db.sqlite);
   const pendingBeforeReplay =
     mode === 'build'
-      ? readNanoHostDesiredObject(f.db.sqlite, f.target.targetId, objectId)?.settlementMeta
-          ?.pendingNativeHandoff
+      ? f.db.sqlite
+          .prepare(
+            `SELECT handoff_kind AS handoffKind, original_key AS originalKey,
+                    result_digest AS resultDigest, state
+             FROM host_native_handoff_outbox WHERE object_id=?`
+          )
+          .get(objectId)
       : undefined;
   const stepsBeforeReplay = imageSteps(f.db.sqlite);
   const settledBeforeReplay = readSettlement(f.db, objectId);
@@ -564,11 +589,12 @@ it('S8 an aborted Native build receipt leaves Core pending and identical replay 
     await settleImage('build');
   expect(first).toBeInstanceOf(Error);
   expect(unchanged).toBe(false);
-  expect(row).toMatchObject({ want: 'run', last_observed_seq: 1, settled: 1 });
+  expect(row).toMatchObject({ want: 'run', last_observed_seq: 2, settled: 0 });
   const handoff = {
     handoffKind: 'image-prepared',
     originalKey: objectId,
     resultDigest: imageDigest,
+    state: 'pending',
   };
   expect(pendingBeforeReplay).toMatchObject(handoff);
   expect(settledBeforeReplay).toBeNull();
@@ -576,8 +602,12 @@ it('S8 an aborted Native build receipt leaves Core pending and identical replay 
   expect(again).not.toBeInstanceOf(Error);
   const completed = readNanoHostDesiredObject(f.db.sqlite, f.target.targetId, objectId);
   expect(completed?.want).toBe('forget');
-  expect(completed?.settlementMeta?.pendingNativeHandoff).toBeUndefined();
-  expect(completed?.settlementMeta?.completedNativeHandoff).toMatchObject(handoff);
+  expect(completed?.settledAt).not.toBeNull();
+  expect(
+    f.db.sqlite
+      .prepare('SELECT state FROM host_native_handoff_outbox WHERE object_id=?')
+      .get(objectId)
+  ).toEqual({ state: 'completed' });
   expect(readSettlement(f.db, objectId)).toMatchObject({
     operation: 'image.build',
     outcome: { kind: 'success', imageDigest },
@@ -705,10 +735,16 @@ it.each(['upsert', 'patch'] as const)(
         )
         .get()
     );
-    const same = await exchange.advanceDesiredWant(f.target.targetId, objectId, 'run', {
-      originalExecutionRef: before,
-    });
-    expect(same).toBe(snapshot.revision);
+    const revision = () =>
+      f.db.sqlite.prepare('SELECT revision FROM host_desired_revisions').pluck().get();
+    const rev = revision();
+    // A stage-transfer patch cannot carry originalExecutionRef, even when the value matches the stored ref.
+    await expect(
+      exchange.advanceDesiredWant(f.target.targetId, objectId, 'run', {
+        originalExecutionRef: before,
+      })
+    ).rejects.toThrow(/Unrecognized key: "originalExecutionRef"/);
+    expect(revision()).toBe(rev);
     expect(await read()).toEqual(before);
     for (const originalExecutionRef of [
       before,
@@ -716,12 +752,32 @@ it.each(['upsert', 'patch'] as const)(
       null,
       undefined,
     ]) {
-      await (route === 'patch'
-        ? exchange.advanceDesiredWant(f.target.targetId, objectId, 'run', { originalExecutionRef })
-        : exchange.upsertDesiredObject(f.target.targetId, snapshot.objects[0]!, {
-            originalExecutionRef,
-          })
-      ).catch(() => undefined);
+      const attempt =
+        route === 'patch'
+          ? exchange.advanceDesiredWant(f.target.targetId, objectId, 'run', {
+              originalExecutionRef,
+            })
+          : exchange.upsertDesiredObject(f.target.targetId, snapshot.objects[0]!, {
+              originalExecutionRef,
+            });
+      let refused = false;
+      try {
+        await attempt;
+      } catch (error) {
+        refused = true;
+        const message = error instanceof Error ? error.message : String(error);
+        expect(message, `${route} ${JSON.stringify(originalExecutionRef)}`).toMatch(
+          /Unrecognized key: "originalExecutionRef"|invalid prepared image settlement metadata|explicit undefined/
+        );
+      }
+      // advanceDesiredWant drops an explicit undefined patch key before the closed parse.
+      if (!refused) {
+        expect(
+          originalExecutionRef,
+          `${route} accepted a present originalExecutionRef`
+        ).toBeUndefined();
+      }
+      expect(revision()).toBe(rev);
       expect(await read()).toEqual(before);
     }
   }

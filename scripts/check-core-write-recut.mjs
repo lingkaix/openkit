@@ -1097,7 +1097,7 @@ function checkAuthority(path, node, report) {
     report('A2iii', node, 'Main SQLite handle, callback or injected opener');
   if (
     ts.isVariableDeclaration(node) &&
-    node.name.getText() === 'inFlightExchangeByConnection' &&
+    ['inFlightExchangeByConnection', 'inFlightExchangeByTarget'].includes(node.name.getText()) &&
     (path !== exchange || inside(node, ts.isFunctionLike))
   )
     report('A3', node, 'Sync lock must be module-wide');

@@ -9385,6 +9385,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         let input: typeof rawInput;
         try {
           input = this.#entry.copyPublicInput(database, rawInput);
+          signal = freezeCallOptions({ signal }).signal;
         } catch (error) {
           return Promise.reject(error);
         }

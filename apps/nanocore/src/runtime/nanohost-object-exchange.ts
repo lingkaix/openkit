@@ -44,9 +44,14 @@ import {
   type RetirementInspectionIntent,
 } from '../storage/nanohost-transport-owner.js';
 import type { CoreDb } from '../storage/vault-homes.js';
-import { WorkerImageSettlementIdentitySchema } from './worker-image-settlements-records.js';
+import {
+  WorkerImageSettlementDeferred,
+  WorkerImageSettlementIdentitySchema,
+} from './worker-image-settlements-records.js';
 
-// A physical connection owns one complete Sync round, including observers and H1 renewal.
+// A replacement connection can arrive while its predecessor still delivers a committed handoff.
+// Serialize the complete Sync round for each Core target across connections and exchange instances.
+const inFlightExchangeByTarget = new Map<string, Promise<void>>();
 const inFlightExchangeByConnection = new WeakMap<object, Promise<void>>();
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
@@ -1545,16 +1550,25 @@ export function createNanoHostObjectExchange(
     }
     const readiness = Object.freeze({ ...deps.requireExchangeReadiness(physicalConnection) });
     const exchangeDeadline = deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS);
-    const prior = inFlightExchangeByConnection.get(physicalConnection);
+    const coreDb = requireCoreDb();
+    const targetKey = canonicalJsonText([coreDb.dataRoot, readiness.targetId]);
+    // Capture both predecessor chains before publishing either tail. A connection
+    // cannot overtake its earlier round even if its target has been replaced.
+    const priorTarget = inFlightExchangeByTarget.get(targetKey);
+    const priorConnection = inFlightExchangeByConnection.get(physicalConnection);
     const turn = Promise.withResolvers<void>();
+    inFlightExchangeByTarget.set(targetKey, turn.promise);
     inFlightExchangeByConnection.set(physicalConnection, turn.promise);
     try {
-      await prior;
+      await Promise.all([priorConnection, priorTarget]);
       const current = deps.requireExchangeReadiness(physicalConnection);
       if (
         current.connectionId !== readiness.connectionId ||
         current.connectionGeneration !== readiness.connectionGeneration ||
         current.targetId !== readiness.targetId ||
+        current.identityId !== readiness.identityId ||
+        current.deploymentId !== readiness.deploymentId ||
+        current.receiptStoreId !== readiness.receiptStoreId ||
         current.physicalEpoch !== readiness.physicalEpoch
       ) {
         throw new NanoHostObjectExchangeError(
@@ -1563,16 +1577,26 @@ export function createNanoHostObjectExchange(
           'Sync connection changed while waiting.'
         );
       }
-      return await exchangeSerialized(physicalConnection, body, readiness, exchangeDeadline);
+      return await exchangeSerialized(
+        coreDb,
+        physicalConnection,
+        body,
+        readiness,
+        exchangeDeadline
+      );
     } finally {
       if (inFlightExchangeByConnection.get(physicalConnection) === turn.promise) {
         inFlightExchangeByConnection.delete(physicalConnection);
+      }
+      if (inFlightExchangeByTarget.get(targetKey) === turn.promise) {
+        inFlightExchangeByTarget.delete(targetKey);
       }
       turn.resolve();
     }
   }
 
   async function exchangeSerialized(
+    coreDb: CoreDb,
     physicalConnection: object,
     body: Uint8Array,
     readiness: NanoHostExchangeReadiness,
@@ -1616,7 +1640,6 @@ export function createNanoHostObjectExchange(
       );
     }
 
-    const coreDb = requireCoreDb();
     const observedAt = now();
     const tenure = buildHostTenureBinding(readiness);
     const barrier =
@@ -1676,7 +1699,9 @@ export function createNanoHostObjectExchange(
         `Desired set snapshot (${encodedBytes} bytes) exceeds ${NANOHOST_OBJECT_EXCHANGE_MAX_BYTES} bytes.`
       );
     }
-    if (syncResult.exactCursorReplay) return desired;
+
+    const handoffs = syncResult.pendingNativeHandoffs ?? [];
+    if (syncResult.exactCursorReplay && handoffs.length === 0) return desired;
 
     const recordById = new Map<string, StoredNanoHostDesiredObject>();
     for (const record of syncResult.records) {
@@ -1685,7 +1710,7 @@ export function createNanoHostObjectExchange(
     for (const update of syncResult.observedUpdates) {
       recordById.set(update.record.objectId, structuredClone(update.record));
     }
-    for (const update of syncResult.observedUpdates) {
+    for (const update of syncResult.exactCursorReplay ? [] : syncResult.observedUpdates) {
       await runBuiltinStatusObserver(
         structuredClone(update.record),
         structuredClone(update.status),
@@ -1695,11 +1720,7 @@ export function createNanoHostObjectExchange(
       );
     }
 
-    const completeOutboxHandoff = async (handoffInput: {
-      readonly targetId: string;
-      readonly objectId: string;
-      readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
-    }) => {
+    const deliverOutboxHandoff = async (handoff: (typeof handoffs)[number]) => {
       const storage = readiness.nativeStorage ?? deps.readNativeStorage();
       const v2 = storage?.v2;
       if (!v2) {
@@ -1709,34 +1730,24 @@ export function createNanoHostObjectExchange(
           'NanoHost Core V2 storage entry is unavailable for outbox reconciliation.'
         );
       }
-      const rawValue = await v2.client.pumpNativeHandoffOutbox({
-        databaseKey: v2.coreOpening.databaseKey,
-        targetId: handoffInput.targetId,
-        objectId: handoffInput.objectId,
-        handoffKind: handoffInput.handoffKind,
-      });
-      if (rawValue === null) {
-        return;
-      }
-      const completed = JSON.parse(rawValue) as {
-        readonly revision: number;
-        readonly record: StoredNanoHostDesiredObject;
-      };
-      recordById.set(completed.record.objectId, completed.record);
-    };
-
-    // B-P5 / R8 / SUP-W1-OUTBOX-SEAL-1214 / SUP-W1-PUMP-NO-RECEIPT-1214: Drain pending outbox rows
-    // strictly via the sealed entry key-only pump carrying `(targetId, objectId, handoffKind)`;
-    // Core verifies all Native/Core facts in-tx with zero receipts and zero writes on no-op.
-    for (const handoff of syncResult.pendingNativeHandoffs ?? []) {
       const record =
         recordById.get(handoff.objectId) ??
         (await readDesiredObject(readiness.targetId, handoff.objectId));
-      if (!record) continue;
+      if (!record) return;
       if (handoff.handoffKind === 'image-prepared' && record.kind === 'image') {
         if (deps.settlePreparedImage) {
           const meta = parseImageSettlementMeta(record.settlementMeta);
-          if (meta) {
+          // Replay retains the original pending list. A later Sync can also pick up a row
+          // whose Native receipt committed before the Core pump ran.
+          const receipt = await v2.readNanoHostSnapshot(
+            'nanohost.image-settlement',
+            { requestId: record.objectId },
+            exchangeDeadline
+          );
+          if (receipt.state !== 'value' && receipt.state !== 'proved-absent') {
+            throw new WorkerImageSettlementDeferred();
+          }
+          if (meta && (receipt.state === 'proved-absent' || receipt.value === null)) {
             const outcome =
               handoff.resultDigest === 'failure:effect_failed'
                 ? { kind: 'failure' as const, failureCode: 'effect_failed' as const }
@@ -1756,28 +1767,52 @@ export function createNanoHostObjectExchange(
             });
           }
         }
-        await completeOutboxHandoff({
-          targetId: readiness.targetId,
-          objectId: handoff.objectId,
-          handoffKind: 'image-prepared',
-        }).catch((error) => translateRefusal(error));
       } else if (handoff.handoffKind === 'sandbox-runtime' && record.kind === 'sandbox') {
         const parsedSpec = HostSandboxObjectSpecSchema.safeParse(record.spec);
         const status = committedStatusOf(record);
         if (
-          parsedSpec.success &&
-          status?.kind === 'sandbox' &&
-          status.phase === 'absent' &&
-          status.proof.kind === 'exact_stop'
+          !parsedSpec.success ||
+          status?.kind !== 'sandbox' ||
+          status.phase !== 'absent' ||
+          status.proof.kind !== 'exact_stop'
         ) {
-          await completeOutboxHandoff({
-            targetId: readiness.targetId,
-            objectId: handoff.objectId,
-            handoffKind: 'sandbox-runtime',
-          }).catch((error) => translateRefusal(error));
+          return;
         }
+      } else {
+        return;
+      }
+
+      // The Core pump takes only the key and verifies Native evidence before completing a row.
+      const rawValue = await v2.client
+        .pumpNativeHandoffOutbox({
+          databaseKey: v2.coreOpening.databaseKey,
+          targetId: readiness.targetId,
+          objectId: handoff.objectId,
+          handoffKind: handoff.handoffKind,
+        })
+        .catch(translateRefusal);
+      if (rawValue === null) {
+        return;
+      }
+      const completed = JSON.parse(rawValue) as {
+        readonly revision: number;
+        readonly record: StoredNanoHostDesiredObject;
+      };
+      recordById.set(completed.record.objectId, completed.record);
+    };
+
+    // Each pending row gets an attempt, even if an earlier delivery failed.
+    let firstFailure: { error: unknown } | undefined;
+    for (const handoff of handoffs) {
+      try {
+        await deliverOutboxHandoff(handoff);
+      } catch (error) {
+        firstFailure ??= { error };
       }
     }
+    // An exact replay still owes the original reply if a delivery remains pending.
+    if (syncResult.exactCursorReplay) return desired;
+    if (firstFailure) throw firstFailure.error;
 
     // RB13 / Ruling 8: Pass an independent deep clone to every status consumer so no consumer can
     // mutate or replace the committed answer delivered to durable waiters.

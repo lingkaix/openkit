@@ -1139,7 +1139,7 @@ export function createCoreWriteEntry<
                 }));
           // A result belongs to the exact registered opening set, not a successor on the same path.
           if (
-            input.kind === 'snapshot' &&
+            input.kind !== 'product-readback' &&
             !transient &&
             (!opening ||
               deps.openings.get(trackKey) !== opening ||
@@ -1535,65 +1535,6 @@ export function createCoreWriteEntry<
     return nextId++;
   };
 
-  const executeBoundedCaptureGateRead = async (
-    request: CaptureGateReadRequest,
-    signal?: AbortSignal
-  ): Promise<AsyncReadResult<readonly VerifiedWorkspaceCapture[]>> => {
-    if (signal?.aborted) {
-      return { state: 'unavailable', kind: 'closing', reason: 'Capture-gate read signal aborted.' };
-    }
-    if (!hasRemainingTime(request.deadline, nowMonotonicMs())) {
-      return {
-        state: 'unavailable',
-        kind: 'busy-timeout',
-        reason: 'Capture-gate read deadline expired.',
-      };
-    }
-    const opening = deps.openings.get(request.databaseKey);
-    if (!opening?.acknowledged || opening.openingRequestId === undefined) {
-      return { state: 'unavailable', kind: 'not-open', reason: 'NanoHost opening is not ready.' };
-    }
-    if (opening.retirement || opening.closing) {
-      return { state: 'unavailable', kind: 'closing', reason: 'NanoHost opening is retiring.' };
-    }
-    if (opening.openingGeneration !== request.expectedOpeningGeneration) {
-      return {
-        state: 'unavailable',
-        kind: 'opening-mismatch',
-        reason: 'Capture-gate opening generation mismatch.',
-      };
-    }
-    const host = hosts[opening.hostIndex]!;
-    if (host.failed || reconciler.isHostIsolated(host.index)) {
-      return {
-        state: 'unavailable',
-        kind: 'recovery-required',
-        reason: 'Owning host requires recovery.',
-      };
-    }
-    const readerGeneration = ++nextReaderGeneration as ReaderGeneration;
-    opening.readerGeneration = readerGeneration;
-    opening.activeReaders += 1;
-    try {
-      return await submitRead(
-        {
-          kind: 'capture-gate',
-          opening: {
-            databaseKey: opening.command.database,
-            path: opening.path,
-            identity: opening.identity,
-            openingGeneration: opening.openingGeneration,
-            dataRoot: opening.command.dataRoot,
-          },
-          request,
-        },
-        signal
-      );
-    } finally {
-      opening.activeReaders = Math.max(0, opening.activeReaders - 1);
-    }
-  };
-
   // Check the runtime call too: JavaScript callers do not carry the port's query union.
   const snapshotOwner = (name: CoreWriteReadQueryName) => {
     if (typeof name !== 'string') return null;
@@ -1657,31 +1598,38 @@ export function createCoreWriteEntry<
     opening.readerGeneration = readerGeneration;
     opening.activeReaders += 1;
     try {
+      const binding = {
+        databaseKey: opening.command.database,
+        path: opening.path,
+        identity: opening.identity,
+        openingGeneration: opening.openingGeneration,
+        dataRoot: opening.command.dataRoot,
+      };
       if (request.queryName === 'nanohost.capture-gate') {
-        const result = await executeBoundedCaptureGateRead(
+        if (opening.openingRequestId === undefined)
+          return {
+            state: 'unavailable',
+            kind: 'not-open',
+            reason: 'NanoHost opening is not ready.',
+          };
+        const result = await submitRead(
           {
-            commandClass: 'read',
-            databaseKey: request.databaseKey,
-            expectedOpeningGeneration: request.expectedOpeningGeneration,
-            input: request.params as CoreWriteReadQueryMap['nanohost.capture-gate']['params'],
-            deadline: request.deadline,
+            kind: 'capture-gate',
+            opening: binding,
+            request: {
+              commandClass: 'read',
+              databaseKey: request.databaseKey,
+              expectedOpeningGeneration: request.expectedOpeningGeneration,
+              input: request.params as CoreWriteReadQueryMap['nanohost.capture-gate']['params'],
+              deadline: request.deadline,
+            },
           },
           signal
         );
         return result as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
       }
       return await submitRead(
-        {
-          kind: 'snapshot',
-          opening: {
-            databaseKey: opening.command.database,
-            path: opening.path,
-            identity: opening.identity,
-            openingGeneration: opening.openingGeneration,
-            dataRoot: opening.command.dataRoot,
-          },
-          request,
-        },
+        { kind: 'snapshot', opening: binding, request },
         signal,
         admittedUser
       );
@@ -1696,15 +1644,18 @@ export function createCoreWriteEntry<
     ) => {
       try {
         const request = freezePlainEntryValue(rawRequest);
-        return executeBoundedSnapshotRead(request, signal);
+        return executeBoundedSnapshotRead(request, freezeCallOptions({ signal }).signal);
       } catch (error) {
         return Promise.reject(error);
       }
     },
     readCaptureGate: (rawRequest: CaptureGateReadRequest, signal?: AbortSignal) => {
       try {
-        const request = freezePlainEntryValue(rawRequest);
-        return executeBoundedCaptureGateRead(request, signal);
+        const { input, ...request } = freezePlainEntryValue(rawRequest);
+        return executeBoundedSnapshotRead(
+          { ...request, queryName: 'nanohost.capture-gate', params: input },
+          freezeCallOptions({ signal }).signal
+        );
       } catch (error) {
         return Promise.reject(error);
       }

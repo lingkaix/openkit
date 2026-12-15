@@ -2384,13 +2384,16 @@ const pairedQueries = {
     lineage: WorkerControlLineage
   ) => {
     const original = readRetainedNanoHostSubmission(core, attemptId);
-    if (!original) throw new Error('Missing worker submission.');
+    if (!original) return null;
     return {
       attempt: original.lease.attempt,
+      deadline: original.lease.grant.deadline,
+      requestId: original.requestId,
       accepted: getWorkerControlAcceptedFinalStatus({ sqlite }, lineage),
       native: readNanoHostRecoveryLease(sqlite, original.lease).attempt,
     };
   },
+
   'nanohost.core-no-placement': (
     { core, sqlite }: NativeCorePair,
     original: ReturnType<typeof requireSchedulerExecutionAttempt>
@@ -3089,11 +3092,6 @@ export type CoreWriteReadWorkerRequest =
       readonly attemptStartedAtMs?: number | undefined;
     }
   | {
-      readonly kind: 'read-drain';
-      readonly id: number;
-      readonly databaseKey?: string | undefined;
-    }
-  | {
       readonly kind: 'read-shutdown';
       readonly id: number;
     };
@@ -3126,11 +3124,6 @@ export type CoreWriteReadWorkerReply =
       readonly kind: 'read-product-readback-reply';
       readonly id: number;
       readonly evidence: CoreWriteReadbackEvidence;
-    }
-  | {
-      readonly kind: 'read-drain-ok';
-      readonly id: number;
-      readonly drainedReaderGeneration: ReaderGeneration;
     }
   | {
       readonly kind: 'read-shutdown-ok';
@@ -3290,19 +3283,7 @@ export function createCoreWriteReadWorkerState(
           evidence,
         };
       }
-      case 'read-drain': {
-        if (message.databaseKey !== undefined) {
-          const existing = openings.get(message.databaseKey);
-          if (existing) {
-            openings.set(message.databaseKey, { ...existing, closing: true });
-          }
-        }
-        return {
-          kind: 'read-drain-ok',
-          id: message.id,
-          drainedReaderGeneration: nextReaderGeneration as ReaderGeneration,
-        };
-      }
+
       case 'read-shutdown': {
         openings.clear();
         return {

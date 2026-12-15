@@ -1,9 +1,10 @@
 // openkit-test-platform: posix
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -11,13 +12,17 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
 import { publishCoreJournal } from '../runtime/core-journal-owner.js';
+import { mutateAdmittedTestNanoHost, readTestEvidence } from '../test-support/admitted-nanohost.js';
 import {
   acquire,
+  build,
+  identity,
   imageDigest,
   objectId,
   openImageSession,
   success,
 } from '../test-support/core-write-witness-image.fixture.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { controlStoreFor } from './control-store.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import {
@@ -791,17 +796,220 @@ describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, a
     const admission = await request.send();
     await f.sync(1, 0);
     const sent = f.object(objectId)?.desiredRevision ?? admission.revision;
-    await f.sync(2, sent, success({ digest: imageDigest }));
+    const status = success({ digest: imageDigest });
+    const reply = await f.sync(2, sent, status);
     if (!delivery) throw new Error('Native delivery was never attempted');
     const expected = f.object(objectId);
     expect(expected?.want).toBe('forget');
     const receipt = await f.receipt();
     expect(receipt).toMatchObject({ outcome: { kind: 'success', imageDigest } });
-    // Replay the original delivery. It cannot create a second effect or change the revision.
-    await settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, delivery);
+    const outbox = f.core.sqlite
+      .prepare(
+        `SELECT handoff_kind, original_key, result_digest, state
+         FROM host_native_handoff_outbox WHERE object_id = ?`
+      )
+      .get(objectId);
+    // The receipt owns this seq. The same public Sync returns the original reply and writes nothing.
+    const replay = await f.sync(2, sent, status);
+    expect(replay).toEqual(reply);
     expect(await f.receipt()).toEqual(receipt);
     expect(f.object(objectId)).toEqual(expected);
+    expect(
+      f.core.sqlite
+        .prepare(
+          `SELECT handoff_kind, original_key, result_digest, state
+           FROM host_native_handoff_outbox WHERE object_id = ?`
+        )
+        .get(objectId)
+    ).toEqual(outbox);
   }, 20000);
+
+  it('delivers a prepared build when the acquire settlement insert is deferred, then finishes the acquire on the same Sync', async () => {
+    const buildId = '2'.repeat(64);
+    const f = await openImageSession();
+    await (await acquire(f)).send();
+    const dockerfileBody = Buffer.from('FROM scratch\n');
+    const dockerfileDigest = `sha256:${createHash('sha256').update(dockerfileBody).digest('hex')}`;
+    await f.exchange.admitImageObject({
+      objectId: buildId,
+      operation: 'image.build',
+      dockerfileBody,
+      spec: {
+        operation: 'build',
+        contextRef: 'source',
+        contextDigest: imageDigest,
+        dockerfileDigest,
+        dockerfileByteLength: dockerfileBody.length,
+        arguments: {},
+        argumentsDigest: imageDigest,
+        egress: [],
+        layerLimit: 4,
+        outputLimitBytes: 1048576,
+        timeLimitSeconds: 60,
+      },
+      settlementMeta: { ...identity, operation: 'image.build' },
+    });
+    const emitted = await f.sync(1, 0);
+    expect(emitted.objects).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: objectId, want: 'run' }),
+        expect.objectContaining({ id: buildId, want: 'run' }),
+      ])
+    );
+    const reported = (id: string) => ({ ...success({ digest: imageDigest }), id });
+    const report = (seq: number, appliedRevision: number) =>
+      f.sync(seq, appliedRevision, reported(objectId), reported(buildId));
+    const coreRows = () =>
+      f.core.sqlite
+        .prepare(
+          `SELECT object_id AS objectId, want, last_observed_seq AS seq,
+                  json_extract(last_status_json, '$.phase') AS phase
+           FROM host_desired_objects WHERE object_id IN (?, ?) ORDER BY object_id`
+        )
+        .all(objectId, buildId);
+    const outbox = () =>
+      f.core.sqlite
+        .prepare(
+          `SELECT object_id AS objectId, state
+           FROM host_native_handoff_outbox WHERE object_id IN (?, ?) ORDER BY object_id`
+        )
+        .all(objectId, buildId);
+    const settlement = (id: string) =>
+      readTestEvidence(f.core, (sqlite) =>
+        sqlite
+          .prepare(
+            'SELECT request_id AS requestId, outcome FROM worker_image_settlements WHERE request_id = ?'
+          )
+          .get(id)
+      );
+    await mutateAdmittedTestNanoHost(f.core, (sqlite) => {
+      sqlite.exec(
+        `CREATE TRIGGER reject_acquire_settlement BEFORE INSERT ON worker_image_settlements
+         WHEN NEW.request_id = '${objectId}'
+         BEGIN SELECT RAISE(ABORT, 'acquire settlement insert refused'); END`
+      );
+    });
+    try {
+      try {
+        await report(2, emitted.revision);
+      } catch {
+        // A deferred acquire does not cancel the committed Sync or the build delivery.
+      }
+      expect(coreRows()).toEqual([
+        { objectId, want: 'run', seq: 2, phase: 'succeeded' },
+        { objectId: buildId, want: 'forget', seq: 2, phase: 'succeeded' },
+      ]);
+      expect(outbox()).toEqual([
+        { objectId, state: 'pending' },
+        { objectId: buildId, state: 'completed' },
+      ]);
+      expect(settlement(objectId)).toBeUndefined();
+      expect(settlement(buildId)).toEqual({ requestId: buildId, outcome: 'success' });
+    } finally {
+      await mutateAdmittedTestNanoHost(f.core, (sqlite) => {
+        sqlite.exec('DROP TRIGGER IF EXISTS reject_acquire_settlement');
+      });
+    }
+    await report(2, emitted.revision);
+    expect(coreRows()).toEqual([
+      { objectId, want: 'forget', seq: 2, phase: 'succeeded' },
+      { objectId: buildId, want: 'forget', seq: 2, phase: 'succeeded' },
+    ]);
+    expect(outbox()).toEqual([
+      { objectId, state: 'completed' },
+      { objectId: buildId, state: 'completed' },
+    ]);
+    expect(settlement(objectId)).toEqual({ requestId: objectId, outcome: 'success' });
+    expect(
+      f.core.sqlite.prepare('SELECT last_sync_seq FROM host_desired_revisions').pluck().get()
+    ).toBe(2);
+  }, 30000);
+
+  it('a generation-2 Sync waits for a held generation-1 image drive and does not move the Core cursor backward', async () => {
+    let releaseDrive!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseDrive = resolve;
+    });
+    let calls = 0;
+    let secondEntered = false;
+    const held = Promise.withResolvers<void>();
+    const f = await openImageSession(async () => {
+      calls += 1;
+      if (calls === 1) {
+        held.resolve();
+        await released;
+        return;
+      }
+      secondEntered = true;
+    });
+    await build(f);
+    const emitted = await f.sync(1, 0);
+    const first = f.sync(2, emitted.revision, success({ digest: imageDigest }));
+    await Promise.race([
+      held.promise,
+      delay(5_000).then(() => {
+        throw new Error('Generation 1 did not reach the image callback.');
+      }),
+    ]);
+    await f.peer.close();
+    const next = await f.connectPeer();
+    expect(await next.admit()).toMatchObject({ ok: true, connectionGeneration: 2 });
+    await f.dispatch.readiness!(
+      next.physical,
+      Buffer.from(JSON.stringify(testNanoHostReadiness(physicalEpoch, 2, receiptStoreId))),
+      {
+        coreDb: f.core,
+        nativeStorage: f.storage,
+        deploymentId: f.deploymentId,
+        identityId: targetId,
+        targetId,
+      }
+    );
+    let secondSettled = false;
+    const second = f.exchange.exchange(next.physical, inventory(1, 2)).then(
+      (reply) => {
+        secondSettled = true;
+        return { ok: true as const, reply };
+      },
+      (error: unknown) => {
+        secondSettled = true;
+        return { ok: false as const, error };
+      }
+    );
+    void first.catch(() => undefined);
+    const cursor = () => {
+      const sqlite = new Database(f.core.sqlite.name, { readonly: true, fileMustExist: true });
+      try {
+        return sqlite
+          .prepare(
+            `SELECT last_sync_generation AS generation, last_sync_seq AS seq
+             FROM host_desired_revisions WHERE target_id = ?`
+          )
+          .get(targetId) as { generation: number; seq: number };
+      } finally {
+        sqlite.close();
+      }
+    };
+    const whileHeld: { generation: number; seq: number }[] = [];
+    const until = Date.now() + 900;
+    while (Date.now() < until) {
+      whileHeld.push(cursor());
+      if (secondEntered || secondSettled) break;
+      await delay(50);
+    }
+    let secondResult: Awaited<typeof second> | undefined;
+    try {
+      expect(secondEntered).toBe(false);
+      expect(secondSettled).toBe(false);
+      expect(whileHeld.length).toBeGreaterThan(0);
+      expect(whileHeld).toEqual(whileHeld.map(() => ({ generation: 1, seq: 2 })));
+    } finally {
+      releaseDrive();
+      secondResult = await second;
+    }
+    expect(secondResult.ok).toBe(true);
+    expect(cursor()).not.toEqual({ generation: 1, seq: 1 });
+  }, 30000);
 });
 
 describe('Lane C2b — W8/X6 unified product readback', () => {

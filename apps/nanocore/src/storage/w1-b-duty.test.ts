@@ -81,14 +81,27 @@ it.each(['decidedStepOutcome', 'releaseProved'] as const)(
       contactLevel: 2,
       settledAt: expect.any(String),
     });
-    // A committed success with no Host status must not invent a cancelled step or a release flag.
+    // A contact-2 row with no Host status is not a legal stored record. The next command refuses it.
     if (key === 'decidedStepOutcome') {
       expect(
         f.core.sqlite
           .prepare('UPDATE host_desired_objects SET last_status_json=NULL WHERE object_id=?')
           .run(objectId).changes
       ).toBe(1);
-      expect(f.object(objectId)?.lastStatus).toBeNull();
+      const desired = () =>
+        f.core.sqlite.prepare('SELECT * FROM host_desired_objects WHERE object_id=?').get(objectId);
+      const revision = () => f.core.sqlite.prepare('SELECT * FROM host_desired_revisions').all();
+      const beforeDesired = desired();
+      const beforeRevision = revision();
+      const beforeOutbox = outbox(f);
+      expect(beforeDesired).toMatchObject({ want: 'forget', last_status_json: null });
+      const next = await f.request(f.inventory(0));
+      expect(next.ok, next.error).toBe(false);
+      expect(next.code).toBe('nanohost_object_protocol_fault');
+      expect(desired()).toEqual(beforeDesired);
+      expect(revision()).toEqual(beforeRevision);
+      expect(outbox(f)).toStrictEqual(beforeOutbox);
+      return;
     }
     const retained = outbox(f);
     expect(retained).toMatchObject({
@@ -102,7 +115,6 @@ it.each(['decidedStepOutcome', 'releaseProved'] as const)(
     const row = f.object(objectId);
     expect(row?.settlementMeta).not.toHaveProperty(key);
     expect(row?.want).toBe('forget');
-    if (key === 'decidedStepOutcome') expect(row?.lastStatus).toBeNull();
   }
 );
 

@@ -55,7 +55,7 @@ import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
@@ -431,14 +431,16 @@ it('W8/V6 (lane-E 04): an idle hostless Volume survives archive and is deleted a
     )
   );
   const reread = () =>
-    readAdmittedTestNanoHost(f.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, volume));
+    readAdmittedNanoHostNamed(f.coreDb, 'nanohost.storage-binding-by-ref', {
+      storageRef: volume.storageRef,
+    });
   expect(volume).toMatchObject({
     state: 'idle',
     attachmentGeneration: 0,
     targets: [{ initialized: false }],
   });
   await expectLifecycleResponse(await archiveWorkspace(f), 'archived');
-  expect(reread()).toEqual(volume);
+  expect(await reread()).toEqual(volume);
   const archived = readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId)!;
   const requestId = randomUUID();
   const receipt = () =>
@@ -458,9 +460,9 @@ it('W8/V6 (lane-E 04): an idle hostless Volume survives archive and is deleted a
   expect(readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId)?.state).toBe('deleted');
   expect(receipt()).toEqual(expect.any(String));
   // V6 requires no Host erase; a background reaper may publish it after the HTTP reply.
-  await vi.waitFor(() =>
-    expect(reread()).toMatchObject({ storageRef: volume.storageRef, state: 'purged' })
-  );
+  await vi.waitFor(async () => {
+    expect(await reread()).toMatchObject({ storageRef: volume.storageRef, state: 'purged' });
+  });
 });
 
 it.each(['store-unpinned', 'store-mismatch'] as const)(
@@ -610,11 +612,15 @@ it.each(['store-unpinned', 'store-mismatch'] as const)(
       )
     ).toBeDefined();
     const read = () =>
-      readAdmittedTestNanoHost(f.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, volume));
-    await vi.waitFor(() => expect(read()).toMatchObject({ state: 'purge-pending' }));
+      readAdmittedNanoHostNamed(f.coreDb, 'nanohost.storage-binding-by-ref', {
+        storageRef: volume.storageRef,
+      });
+    await vi.waitFor(async () => {
+      expect(await read()).toMatchObject({ state: 'purge-pending' });
+    });
     if (!settle) throw new Error('W8 did not install the production Volume settler.');
     await expect(settle(workspaceId, volume.storageRef)).resolves.toBe(true);
-    expect(read()).toMatchObject({
+    expect(await read()).toMatchObject({
       storageRef: volume.storageRef,
       state: 'unknown',
       purgedAt: null,
@@ -1004,6 +1010,67 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
       blocked.id,
       resumed.id,
     ]);
+  }, 120_000);
+
+  it('[C-W1,W7] a deciding-step restore refusal does not occupy the next restore or its exact replay', async () => {
+    const f = await fixture();
+    const thread = await f.store.createThread(workspaceId, 'U1 W7 deciding key');
+    const actor = { kind: 'user', id: f.ownerId } as const;
+    const blocked = await f.store.createTurn(workspaceId, thread.id, 'Blocked Task', actor);
+    const admittedAt = new Date().toISOString();
+    await f.store.createItem({
+      id: deriveEntityId('it', ['task-user', blocked.id]),
+      type: 'user-message',
+      owner: blocked.owner,
+      threadId: thread.id,
+      turnId: blocked.id,
+      actor,
+      createdAt: admittedAt,
+      completedAt: admittedAt,
+      status: 'completed',
+      text: 'Blocked Task',
+    });
+    await f.store.completeTurn(
+      blocked.id,
+      { status: 'completed', completedAt: new Date().toISOString() },
+      { stopReason: 'budget_exhausted' }
+    );
+    const refusedCapture = await captureBackup(f);
+    const resumed = await f.store.createTurn(workspaceId, thread.id, 'Completed Task', actor);
+    await f.store.completeTurn(
+      resumed.id,
+      { status: 'completed', completedAt: new Date().toISOString() },
+      { stopReason: 'completed' }
+    );
+    const validCapture = await captureBackup(f);
+    await expectLifecycleResponse(await archiveWorkspace(f), 'archived');
+    const before = generationFact(f.coreDb, workspaceId);
+    const restore = (backupId: string, requestId: string) =>
+      request(f.app, 'workspace.backup-restore', {
+        workspaceId,
+        backupId,
+        requestId,
+        acknowledgeLostSafety: false,
+      });
+
+    const refused = await restore(refusedCapture.backupId, randomUUID());
+    expect(refused.status, await refused.clone().text()).toBe(409);
+    expectRegistryStatus(f.coreDb, workspaceId, 'archived');
+    expect(generationFact(f.coreDb, workspaceId)).toEqual(before);
+
+    const validRequestId = randomUUID();
+    const admitted = await restore(validCapture.backupId, validRequestId);
+    expect(admitted.status, await admitted.clone().text()).toBe(200);
+    const admittedBody = await admitted.json();
+    expectRegistryStatus(f.coreDb, workspaceId, 'active');
+    const restored = generationFact(f.coreDb, workspaceId);
+    expect(restored.generation).toBe((before.generation as number) + 1);
+
+    const replay = await restore(validCapture.backupId, validRequestId);
+    expect(replay.status, await replay.clone().text()).toBe(200);
+    expect(await replay.json()).toEqual(admittedBody);
+    expectRegistryStatus(f.coreDb, workspaceId, 'active');
+    expect(generationFact(f.coreDb, workspaceId)).toEqual(restored);
   }, 120_000);
 
   it('[C-W1,W8] carries a quarantine legal hold added after capture into the restored generation', async () => {

@@ -75,7 +75,7 @@ function coreProjectionStage(field: string): string {
     return 'projection disagrees with row keys';
   }
   if (field === 'acquisitionDecisionDigest') {
-    return 'bound Core execution step is not verified terminal';
+    return 'disagrees with its terminal Core acquisition decision';
   }
   return 'disagrees with the desired prepared-image metadata';
 }
@@ -144,7 +144,7 @@ const substitutions = [
   ['authoredContentDigest', alternate],
   ['inputDigest', alternate],
   ['resultDigest', alternate],
-  ['acquisitionDecisionDigest', 'c'.repeat(64)],
+  ['acquisitionDecisionDigest', `sha256:${'c'.repeat(64)}`],
   ['originalExecutionRef.executionId', randomUUID()],
   ['originalExecutionRef.stepId', randomUUID()],
   ['paired outbox binding loss', null],
