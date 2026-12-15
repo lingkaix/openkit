@@ -303,6 +303,9 @@ interface CoreWriteEntryExecuteArgs<TRecovery = unknown> {
 }
 
 interface PendingEntry<TRecovery = unknown> {
+  /** Primary write and every peer read; acquired as one ticket only when posted. */
+  readonly databases: ReadonlySet<string>;
+  waitingForPeer?: boolean;
   readonly counted: boolean;
   readonly host: WriterHost;
   readonly hostIncarnation: string;
@@ -857,10 +860,7 @@ export function createCoreWriteEntry<
         ticket.state !== 'draining' ||
         !ticket.drain ||
         [...pending.values()].some(
-          (entry) =>
-            entry.posted &&
-            (ticket.databases === undefined ||
-              ('database' in entry.command && ticket.databases.has(entry.command.database)))
+          (entry) => entry.posted && ticketConflictsWithTargets(ticket, entry.databases)
         ) ||
         hasInFlightReadsForTicket(ticket)
       )
@@ -1719,6 +1719,11 @@ export function createCoreWriteEntry<
     }
     if (entry.host.pending === 0) entry.host.worker?.unref();
     completeBackupDrain();
+    if (entry.posted && [...pending.values()].some((other) => other.waitingForPeer)) {
+      queueMicrotask(() => {
+        for (const other of pending.values()) if (other.waitingForPeer) post(other);
+      });
+    }
   };
 
   const fail = (host: WriterHost): void => {
@@ -1737,13 +1742,13 @@ export function createCoreWriteEntry<
     }
     for (const [id, entry] of pending) {
       if (entry.host !== host) continue;
-      const posted = entry.posted;
-      complete(
-        id,
-        undefined,
-        new ControlStoreWorkerError('unavailable', posted ? 'unknown' : 'not-committed'),
-        !posted
-      );
+      if (!entry.posted) {
+        complete(id, undefined, new ControlStoreWorkerError('unavailable', 'not-committed'));
+      } else if (!entry.callerSettledEarly) {
+        // Keep the posted ticket and its physical capacity until the real exit.
+        entry.callerSettledEarly = true;
+        entry.reject(new ControlStoreWorkerError('unavailable', 'unknown'));
+      }
     }
     for (const [queryId, query] of pendingHostCensusQueries) {
       if (query.host !== host) continue;
@@ -2302,6 +2307,9 @@ export function createCoreWriteEntry<
     host.worker.on('exit', () => {
       nanoHostResultPorts.get(host)?.close();
       fail(host);
+      for (const [id, entry] of pending) {
+        if (entry.host === host) complete(id, undefined, undefined, false);
+      }
       for (const [database, bytes] of host.backing) {
         adjustBacking(database, -bytes.inputBytes, -bytes.materialBytes);
       }
@@ -2336,13 +2344,112 @@ export function createCoreWriteEntry<
     return host.worker;
   };
 
+  const commandDatabases = (
+    command: ControlWorkerCommand,
+    opening: TOpening | undefined
+  ): ReadonlySet<string> => {
+    const keys = new Set<string>();
+    if (!('database' in command)) return keys;
+    keys.add(command.database);
+    const root = opening?.command.dataRoot;
+    if (!root || command.operation === 'open' || command.operation === 'close') return keys;
+    const core = `core:${coreDbPath(root)}`;
+    const native = `server-owner:${serverStoragePath(root, 'nanohost')}`;
+    // The Workspace lifecycle predicate reads Core even when the payload names no peers.
+    if (opening.command.initialize === 'workspace') keys.add(core);
+    if (
+      ('nanoHostPeers' in command && command.nanoHostPeers) ||
+      ('nanoHostFinalGuard' in command && command.nanoHostFinalGuard)
+    ) {
+      keys.add(core);
+      keys.add(native);
+    }
+    if (
+      ('nanoHostPeer' in command && command.nanoHostPeer) ||
+      ('nanoHostAckPeer' in command && command.nanoHostAckPeer) ||
+      ('context' in command && command.context?.nanoHostOwnerIdentity)
+    )
+      keys.add(native);
+    let workspaceIdentity: string | undefined;
+    switch (command.operation) {
+      case 'nanohost-terminal-release':
+      case 'nanohost-first-submission':
+        keys.add(native);
+        workspaceIdentity = command.peers.workspaceIdentity;
+        break;
+      case 'core-journal':
+        if (
+          command.input.kind === 'host-desired-objects' ||
+          command.input.kind === '__internal-pump-native-handoff-outbox'
+        )
+          keys.add(native);
+        workspaceIdentity = command.workspaceOwnerIdentity;
+        break;
+      case 'nanohost-owner': {
+        const mutation = command.mutation;
+        if (
+          'coreIdentity' in mutation ||
+          mutation.kind === 'prepared-image-result' ||
+          mutation.kind === 'worker-storage-binding' ||
+          mutation.kind === 'recovery-classification' ||
+          mutation.kind === 'cleanup-only-classification'
+        )
+          keys.add(core);
+        if ('workspaceIdentity' in mutation) workspaceIdentity = mutation.workspaceIdentity;
+        if (
+          mutation.kind === 'recovery-classification' ||
+          mutation.kind === 'cleanup-only-classification'
+        )
+          workspaceIdentity = mutation.input.workspaceIdentity;
+        break;
+      }
+      case 'schema-application':
+        if (command.nativeHandoffOpening) keys.add(native);
+        break;
+      case 'backend-session':
+      case 'execution-attempt':
+        if (command.simulatorCoreIdentity) keys.add(core);
+        break;
+    }
+    if (workspaceIdentity) {
+      const peer = [...deps.openings.values()].find(
+        (candidate) =>
+          candidate.command.dataRoot === root &&
+          candidate.command.initialize === 'workspace' &&
+          candidate.identity === workspaceIdentity
+      );
+      if (!peer?.acknowledged || peer.retirement || peer.closing)
+        throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+      keys.add(peer.command.database);
+    }
+    return keys;
+  };
+
   const postingAllowed = (entry: PendingEntry<TRecovery>): boolean => {
     const { posted, ready, command, recovery } = entry;
-    if (posted || !ready || hasRootBackupHold()) return false;
-    if (!('database' in command) || !hasDatabaseHold(command.database)) return true;
-    if (!recovery) return false;
-    if (deps.isCaptureReadRecovery(recovery) !== null) return true;
-    return deps.isWorkspaceCapturePinPost(command, recovery, activeDatabaseHold(command.database));
+    if (posted || !ready || hasRootBackupHold() || entry.host.failed) return false;
+    entry.waitingForPeer = false;
+    if (!('database' in command)) return true;
+    for (const key of entry.databases) {
+      const hold = activeDatabaseHold(key);
+      if (!hold) continue;
+      if (
+        key !== command.database ||
+        !recovery ||
+        (deps.isCaptureReadRecovery(recovery) === null &&
+          !deps.isWorkspaceCapturePinPost(command, recovery, hold))
+      )
+        return false;
+    }
+    // Commands sharing a writer run serially. Across writers, stable peer reads exclude writes.
+    for (const other of pending.values()) {
+      if (!other.posted || other.host === entry.host || !('database' in other.command)) continue;
+      if (entry.databases.has(other.command.database) || other.databases.has(command.database)) {
+        entry.waitingForPeer = true;
+        return false;
+      }
+    }
+    return true;
   };
 
   const postChecked = (entry: PendingEntry<TRecovery>): void => {
@@ -3015,12 +3122,9 @@ export function createCoreWriteEntry<
         originalKey,
         payload: requestPayload,
       });
+      const databases = commandDatabases(command, opening);
       let admittedRequest = request;
-      if (
-        hasRootBackupHold() ||
-        (database !== undefined && hasDatabaseHold(database)) ||
-        ready !== undefined
-      ) {
+      if (hasConflictingBackupTicket([...databases]) || ready !== undefined) {
         try {
           admittedRequest = structuredClone(request, {
             transfer: 'content' in request && request.content ? [request.content] : [],
@@ -3113,6 +3217,7 @@ export function createCoreWriteEntry<
           host: targetHost,
           hostIncarnation: targetHost.incarnation,
           command: admittedRequest,
+          databases,
           request: admittedRequest,
           ...(recovery !== undefined ? { recovery } : {}),
           posted: false,
@@ -4225,11 +4330,7 @@ export function createCoreWriteEntry<
         deps.suspendNanoHostJournalReceivers();
       }
       for (const entry of pending.values()) {
-        if (
-          entry.checkingPost &&
-          (targetDatabases === undefined ||
-            ('database' in entry.command && targetDatabases.has(entry.command.database)))
-        ) {
+        if (entry.checkingPost && ticketConflictsWithTargets(ticket, entry.databases)) {
           entry.checkingPost.obsolete = true;
         }
       }

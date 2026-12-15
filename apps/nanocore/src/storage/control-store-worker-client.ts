@@ -485,11 +485,8 @@ import {
   ControlVaultInputSchema,
   type ControlVaultMainInputMap,
   type ControlVaultResultMap,
-  getVaultGrant,
-  getVaultReference,
   isControlVaultRefusal,
   VaultGrantNarrowingError,
-  vaultCredentialWriterOf,
   vaultNanoHostPeerScope,
 } from './vault-native-codecs.js';
 import type {
@@ -3573,9 +3570,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         verifyPhysicalInWorker = false
       ): Promise<Value> => {
         assertCurrent();
-        if (!verifyPhysicalInWorker) readCurrent(() => undefined);
-        if (!opening.identity || this.#entry.hasRootBackupHold())
-          throw new ControlStoreWorkerError('busy', 'not-committed');
+        if (!opening.identity) throw new ControlStoreWorkerError('busy', 'not-committed');
         const nativeIdentity = opening.identity;
         const corePath = coreDbPath(root);
         const coreKey = `core:${corePath}`;
@@ -3591,25 +3586,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             readPhysicalDatabaseIdentity(corePath).identity !== core.identity)
         )
           throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-        await this.#entry.waitForDatabaseHoldReleased(coreKey);
-        assertCurrent();
-        if (!opening.identity || this.#entry.hasRootBackupHold())
-          throw new ControlStoreWorkerError('busy', 'not-committed');
-        if (
-          this.#openings.get(coreKey) !== core ||
-          this.#entry.isOpeningHostFailed(core) ||
-          core.retirement ||
-          (!verifyPhysicalInWorker &&
-            readPhysicalDatabaseIdentity(corePath).identity !== core.identity)
-        )
-          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-        const releaseNative = reserveMainScopeReadAcquisition(opening.path);
-        try {
-          return await run(core, coreOpeningRequestId, nativeIdentity);
-        } finally {
-          if (this.#entry.isOpeningHostFailed(core)) await this.#entry.awaitOpeningHostExited(core);
-          releaseNative();
-        }
+        return run(core, coreOpeningRequestId, nativeIdentity);
       };
 
       const admitRetirementInspection: NanoHostOwnerBinding['admitRetirementInspection'] = (
@@ -3754,22 +3731,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               )
                 throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
 
-              const resume = await this.pauseForDataRootBackup(workspaceKey);
-              try {
-                const current = readPhysicalDatabaseIdentity(scope.path);
-                if (
-                  this.#openings.get(workspaceKey) !== workspace ||
-                  this.#entry.isOpeningHostFailed(workspace) ||
-                  workspace.retirement ||
-                  current.path !== physical.path ||
-                  current.identity !== physical.identity ||
-                  current.file.nlink !== 1
-                )
-                  throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-                return await run(physical.identity);
-              } finally {
-                resume();
-              }
+              return await run(physical.identity);
             },
             undefined,
             database,
@@ -7204,29 +7166,24 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         );
         if (!db.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
         try {
-          let peerScope = vaultNanoHostPeerScope(input);
-          if (!peerScope && db.scope === 'core' && input.kind === 'receipt-create') {
-            // A preflight selects the read pin, not authority. The writer checks the actual holder.
-            const grant = getVaultGrant(db, input.record.grantId);
-            const reference = grant && getVaultReference(db, grant.vaultReferenceId);
-            const writer = reference && vaultCredentialWriterOf(reference);
-            if (writer && writer.mode === 'gateway' && writer.placement) peerScope = 'core';
-          }
-          const reply = peerScope
-            ? await this.postWithNanoHostProof(
-                database,
-                db.dataRoot,
-                (nanoHostPeers) =>
-                  this.#entry.execute(
-                    { operation: 'vault', database, input, nanoHostPeers },
-                    { callOptions: options }
-                  ),
-                peerScope === 'core'
-              )
-            : await this.#entry.execute(
-                { operation: 'vault', database, input },
-                { callOptions: options }
-              );
+          // The writer, not a Main grant preflight, decides whether the receipt needs Native proof.
+          const peerScope = vaultNanoHostPeerScope(input);
+          const mayUseNative =
+            db.scope === 'core' &&
+            input.kind === 'receipt-create' &&
+            this.#openings.get(`server-owner:${serverStoragePath(db.dataRoot, 'nanohost')}`)
+              ?.acknowledged;
+          const reply = await this.#entry.execute(
+            {
+              operation: 'vault',
+              database,
+              input,
+              ...(peerScope || mayUseNative
+                ? { nanoHostPeers: this.nanoHostProofPeers(database, db.dataRoot) }
+                : {}),
+            },
+            { callOptions: options }
+          );
           const result = (reply as Extract<Success, { operation: 'vault' }>).result;
           if (result.kind !== kind) throw new ControlStoreWorkerError('invalid-request', 'unknown');
           return result.value as ControlVaultResultMap[K];
@@ -7684,7 +7641,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         physicalIdentity: file.workspaceIdentity,
       };
       await this.admitOpen(command, lease);
-      return await this.postWithNanoHostProof(database, dataRoot, async (nanoHostPeers) => {
+      const nanoHostPeers = this.nanoHostProofPeers(database, dataRoot);
+      {
         const writer = this.#openings.get(database);
         try {
           const reply = await this.#entry.execute({
@@ -7721,7 +7679,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             throw error;
           }
         }
-      });
+      }
     } finally {
       release();
     }
@@ -9673,6 +9631,31 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     }
   }
 
+  /** Bind the peer identities without acquiring a partial ticket. The entry grants the entire set at post. */
+  private nanoHostProofPeers(
+    database: string,
+    root = this.#openings.get(database)?.command.dataRoot
+  ): NanoHostProofPeers {
+    if (!root || this.#openings.get(database)?.command.dataRoot !== root)
+      throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+    const identity = (key: string) => {
+      const opening = this.#openings.get(key);
+      if (
+        !opening?.acknowledged ||
+        !opening.identity ||
+        opening.retirement ||
+        this.#entry.isOpeningHostFailed(opening)
+      ) {
+        throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+      }
+      return opening.identity;
+    };
+    return {
+      coreIdentity: identity(`core:${coreDbPath(root)}`),
+      nanoHostIdentity: identity(`server-owner:${serverStoragePath(root, 'nanohost')}`),
+    };
+  }
+
   /**
    * Acknowledges only the exact original capture/recovery tuple; unknown replies remain unknown.
    * With `guard`, the Workspace commit rechecks that accepted-final commitment in the pinned Core and
@@ -9700,15 +9683,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         });
       let reply: Success;
       if (guard) {
-        reply = await this.postWithNanoHostProof(database, guard.dataRoot, (pins) =>
-          post({ ...pins, attemptId: guard.attemptId, commitmentHash: guard.commitmentHash })
-        );
+        const pins = this.nanoHostProofPeers(database, guard.dataRoot);
+        reply = await post({
+          ...pins,
+          attemptId: guard.attemptId,
+          commitmentHash: guard.commitmentHash,
+        });
       } else if (input.action === 'claim') {
-        reply = await this.postWithNanoHostProof(
-          database,
-          this.#openings.get(database)?.command.dataRoot,
-          (pins) => post(undefined, pins)
-        );
+        reply = await post(undefined, this.nanoHostProofPeers(database));
       } else reply = await post();
       return (reply as Extract<Success, { operation: 'workspace-capture' }>).result;
     } catch (error) {
@@ -9807,7 +9789,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           ...(nanoHostPeers ? { nanoHostPeers } : {}),
         });
       if (continueReleasedPredecessorAt) {
-        await this.postWithNanoHostProof(database, continueReleasedPredecessorAt, post);
+        await post(this.nanoHostProofPeers(database, continueReleasedPredecessorAt));
       } else await post();
     } catch (error) {
       if (
