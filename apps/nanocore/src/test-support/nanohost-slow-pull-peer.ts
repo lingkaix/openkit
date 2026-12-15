@@ -85,7 +85,7 @@ const dispatch = createProductionNanoHostSessionDispatch({
   },
   settlePreparedImage: (request) => settlePreparedNanoHostImage(coreDb, nativeStorage, request),
 });
-registerNanoHostTransportAdmissionRoutes({ app, coreDb, nativeStorage, sessionAuthority });
+registerNanoHostTransportAdmissionRoutes({ app, nativeStorage, sessionAuthority });
 registerNanoHostSessionSemanticRoutes({
   app,
   coreDb,

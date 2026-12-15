@@ -138,7 +138,6 @@ app.use('/api/nanohost/transport/session/readiness', async (context, next) => {
 });
 registerNanoHostTransportAdmissionRoutes({
   app,
-  coreDb,
   nativeStorage,
   sessionAuthority: authority,
 });
