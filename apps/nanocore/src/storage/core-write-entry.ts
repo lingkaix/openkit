@@ -685,8 +685,8 @@ export function createCoreWriteEntry<
   const nanoHostResultPorts = new WeakMap<WriterHost, MessagePort>();
   const armedWorkerSeamMessages = new Map<string, CoreWriteTestSeamControlMessage>();
   const connectionRegistry = new CoreWriteC1ConnectionRegistry();
-  const activeConnectionsByTarget = new Map<string, HostTenureBinding>();
-  const boundPublicationBarriers = new Set<
+  const publicationBarrierByDataRoot = new Map<
+    string,
     BindAdmittedNanoHostOwnerV2Input['publicationBarrier']
   >();
 
@@ -1481,11 +1481,6 @@ export function createCoreWriteEntry<
   };
 
   const revokeConnectionCommands = (connectionId: string): number => {
-    for (const [tId, active] of activeConnectionsByTarget) {
-      if (active.connectionId === connectionId) {
-        activeConnectionsByTarget.delete(tId);
-      }
-    }
     syncActiveConnectionToHost0({
       kind: 'core-write-active-connection',
       protocolVersion: CONTROL_WORKER_VERSION,
@@ -2101,6 +2096,19 @@ export function createCoreWriteEntry<
           opening.openingGeneration = nextOpeningGeneration;
           opening.openingRequestId = reply.id;
         }
+        if (host === hosts[0]) {
+          for (const [rootKey, barrier] of publicationBarrierByDataRoot.entries()) {
+            for (const binding of barrier.listActiveConnections?.() ?? []) {
+              syncActiveConnectionToHost0({
+                kind: 'core-write-active-connection',
+                protocolVersion: CONTROL_WORKER_VERSION,
+                action: 'register',
+                dataRoot: rootKey,
+                binding,
+              });
+            }
+          }
+        }
         reconciler.markHostReattached(host.index, failedIncarnation);
         return true;
       } catch {
@@ -2219,16 +2227,6 @@ export function createCoreWriteEntry<
         // Ignore if worker exited immediately.
       }
     }
-    if (host === hosts[0]) {
-      for (const binding of activeConnectionsByTarget.values()) {
-        syncActiveConnectionToHost0({
-          kind: 'core-write-active-connection',
-          protocolVersion: CONTROL_WORKER_VERSION,
-          action: 'register',
-          binding,
-        });
-      }
-    }
     return host.worker;
   };
 
@@ -2250,23 +2248,23 @@ export function createCoreWriteEntry<
     const requiresLiveConn = family === null || requiresCurrentReadyTenure(family);
     if (requiresLiveConn && expectedTenure?.connectionId) {
       const revoked = connectionRegistry.isRevoked(expectedTenure.connectionId);
-      let barrierRejected = false;
-      for (const barrier of boundPublicationBarriers) {
-        if (!barrier.isOriginalConnectionCurrent(expectedTenure)) {
-          barrierRejected = true;
-          break;
-        }
-      }
-      const active = activeConnectionsByTarget.get(expectedTenure.targetId);
-      const activeMismatch =
-        active !== undefined &&
-        active.connectionGeneration === expectedTenure.connectionGeneration &&
-        active.physicalEpoch === expectedTenure.physicalEpoch &&
-        active.connectionId !== expectedTenure.connectionId;
-      if (revoked || barrierRejected || activeMismatch) {
+      const opening = 'database' in command ? deps.openings.get(command.database) : undefined;
+      const rootKey = opening?.command.dataRoot ? resolve(opening.command.dataRoot) : undefined;
+      const barrier = rootKey ? publicationBarrierByDataRoot.get(rootKey) : undefined;
+      const barrierRejected =
+        barrier !== undefined && !barrier.isOriginalConnectionCurrent(expectedTenure);
+      if (revoked || barrierRejected) {
         if ('stages' in cell) tryMainRevokeStagePlan(cell);
         else tryMainRevoke(cell);
-        return new ControlStoreWorkerError('precondition', 'not-committed');
+        return new ControlStoreWorkerError('precondition', 'not-committed', {
+          operation: command.operation,
+          code: 'tenure_mismatch',
+          reasonCode: 'tenure_mismatch',
+          status: 409,
+          message: revoked
+            ? `Host connection ${expectedTenure.connectionId} has been revoked.`
+            : `Host connection ${expectedTenure.connectionId} is no longer current for target ${expectedTenure.targetId}.`,
+        });
       }
     }
     return null;
@@ -3629,13 +3627,14 @@ export function createCoreWriteEntry<
         return { opening, ownerRef };
       };
       const publicationBarrier = input.publicationBarrier;
-      boundPublicationBarriers.add(publicationBarrier);
+      const rootKey = resolve(root);
+      publicationBarrierByDataRoot.set(rootKey, publicationBarrier);
       publicationBarrier.bindActiveConnectionObserver?.((binding) => {
-        activeConnectionsByTarget.set(binding.targetId, binding);
         syncActiveConnectionToHost0({
           kind: 'core-write-active-connection',
           protocolVersion: CONTROL_WORKER_VERSION,
           action: 'register',
+          dataRoot: rootKey,
           binding,
         });
       });
@@ -4280,8 +4279,7 @@ export function createCoreWriteEntry<
       testSeamsController.dispose();
       unbindTestSeams();
       connectionRegistry.clear();
-      activeConnectionsByTarget.clear();
-      boundPublicationBarriers.clear();
+      publicationBarrierByDataRoot.clear();
       reconciler.clear();
       for (const ticket of backupTickets.values()) {
         ticket.state = 'cancelled';
@@ -4422,6 +4420,15 @@ export function createCoreWriteEntry<
       const corePath = coreDbPath(dataRoot);
       const coreKey = `core:${corePath}`;
       const existing = deps.openings.get(coreKey);
+      const existingHost = existing ? hosts[existing.hostIndex] : undefined;
+      if (existing?.acknowledged && existingHost?.reattachPromise) {
+        await awaitSupervised(
+          existingHost.reattachPromise.catch(() => false),
+          {
+            deadline: deadlineFromTimeoutMs(timeoutMs),
+          }
+        );
+      }
       if (existing?.acknowledged) {
         return reader.readSnapshot({
           commandClass: 'read',

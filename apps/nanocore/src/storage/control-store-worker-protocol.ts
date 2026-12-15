@@ -2827,6 +2827,7 @@ export interface CoreWriteWireActiveConnectionMessage {
   readonly kind: 'core-write-active-connection';
   readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
   readonly action: 'register' | 'revoke';
+  readonly dataRoot?: string | undefined;
   readonly binding?: HostTenureBinding | undefined;
   readonly connectionId?: string | undefined;
 }
@@ -3211,6 +3212,8 @@ export function isCoreWriteWireActiveConnectionMessage(
   if (value.action === 'register') {
     const b = value.binding;
     return (
+      typeof value.dataRoot === 'string' &&
+      value.dataRoot.length > 0 &&
       isRecord(b) &&
       typeof b.targetId === 'string' &&
       b.targetId.length > 0 &&
@@ -3220,7 +3223,9 @@ export function isCoreWriteWireActiveConnectionMessage(
       typeof b.physicalEpoch === 'string' &&
       typeof b.deploymentId === 'string' &&
       typeof b.identityId === 'string' &&
-      typeof b.receiptStoreId === 'string'
+      (b.receiptStoreId === undefined ||
+        b.receiptStoreId === null ||
+        typeof b.receiptStoreId === 'string')
     );
   }
   return false;

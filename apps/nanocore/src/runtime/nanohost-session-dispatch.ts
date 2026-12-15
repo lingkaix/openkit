@@ -1348,7 +1348,10 @@ export function createNanoHostSessionDispatch(
         receiptStoreId,
       });
       if (tenureBinding) {
-        native.publicationBarrier?.registerActiveConnection(tenureBinding);
+        native.publicationBarrier?.registerActiveConnection({
+          ...tenureBinding,
+          connectionGeneration,
+        });
       }
       readyPhysicalConnections.set(physicalConnection, acceptedReadiness);
       currentReadiness = acceptedReadiness;

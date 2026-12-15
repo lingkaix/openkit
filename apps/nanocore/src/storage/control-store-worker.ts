@@ -915,6 +915,8 @@ interface OwnedDatabase {
       readonly replyJson: string;
     }
   >;
+  /** Root-scoped active Ready connection per target, synchronized from this root's publication barrier (K5b). */
+  readonly activeConnectionByTarget: Map<string, HostTenureBinding>;
   closing: boolean;
   immediate: ReturnType<typeof setImmediate> | null;
   poisoned: boolean;
@@ -922,7 +924,6 @@ interface OwnedDatabase {
 
 const workLifecycleOwner = createWorkLifecycleOwner();
 const databases = new Map<string, OwnedDatabase>();
-const activeConnectionByTarget = new Map<string, HostTenureBinding>();
 const revokedConnectionIds = new Set<string>();
 const paths = new Set<string>();
 const identities = new Set<string>();
@@ -6488,7 +6489,7 @@ function flush(owner: OwnedDatabase): void {
           return refusal!;
         }
         enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead, {
-          activeByTarget: activeConnectionByTarget,
+          activeByTarget: owner.activeConnectionByTarget,
           revokedIds: revokedConnectionIds,
         });
         const ackOwnerKind: CoreWriteReceiptOwnerKind | null =
@@ -8176,6 +8177,7 @@ async function openDatabase(request: OpenRequest): Promise<void> {
         completedCommandIds: new Set(),
         hostCensusByTarget: new Map(),
         hostSyncCursorByTarget: new Map(),
+        activeConnectionByTarget: new Map(),
         closing: false,
         immediate: null,
         poisoned: false,
@@ -8267,14 +8269,21 @@ function receive(value: unknown, privateResultPort = false): void {
     return;
   }
   if (isCoreWriteWireActiveConnectionMessage(value)) {
-    if (value.action === 'register' && value.binding) {
+    if (value.action === 'register' && value.binding && value.dataRoot) {
       revokedConnectionIds.delete(value.binding.connectionId);
-      activeConnectionByTarget.set(value.binding.targetId, value.binding);
+      for (const db of databases.values()) {
+        const ownerRoot = db.scopeDb?.dataRoot ?? db.serverOwnerDataRoot;
+        if (ownerRoot !== undefined && resolve(ownerRoot) === value.dataRoot) {
+          db.activeConnectionByTarget.set(value.binding.targetId, value.binding);
+        }
+      }
     } else if (value.action === 'revoke' && value.connectionId) {
       revokedConnectionIds.add(value.connectionId);
-      for (const [tId, binding] of activeConnectionByTarget) {
-        if (binding.connectionId === value.connectionId) {
-          activeConnectionByTarget.delete(tId);
+      for (const db of databases.values()) {
+        for (const [tId, binding] of db.activeConnectionByTarget) {
+          if (binding.connectionId === value.connectionId) {
+            db.activeConnectionByTarget.delete(tId);
+          }
         }
       }
     }
