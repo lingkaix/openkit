@@ -135,6 +135,7 @@ export interface CoreWriteV101Context {
   verifiedNoWrite?: boolean | undefined;
   exactReplay?: boolean | undefined;
   replyNotRetained?: boolean | undefined;
+  acknowledgedReceiptsCommitted?: boolean | undefined;
   workerCountersDelta?:
     | {
         coreWrites: number;
@@ -246,8 +247,68 @@ export function buildCommandFinalAck(
     auditWritten: v101.auditWritten,
     ...(v101.exactReplay ? { exactReplay: true } : {}),
     ...(v101.replyNotRetained ? { replyNotRetained: true } : {}),
+    ...(v101.acknowledgedReceiptsCommitted ? { acknowledgedReceiptsCommitted: true } : {}),
     observedAtMs: nowMonotonicMs(),
   };
+}
+
+/**
+ * Builds a minimal typed `ok` worker reply for an exact replay whose original reply body exceeded
+ * the 16 KiB UTF-8 retention bound (K8 / UB9 / R6).
+ */
+export function buildReplyNotRetainedOkReply(request: ControlWorkerRequest): ControlWorkerReply {
+  if (request.operation === 'write') {
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'write',
+      results: [],
+    };
+  }
+  if (request.operation === 'nanohost-owner') {
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'nanohost-owner',
+      result: { kind: request.mutation.kind, value: null },
+    } as ControlWorkerReply;
+  }
+  if (request.operation === 'server-work-owner') {
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'server-work-owner',
+      result: { kind: request.mutation.kind, value: null },
+    } as ControlWorkerReply;
+  }
+  if (request.operation === 'communication-owner') {
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'communication-owner',
+      result: { stage: request.stage },
+    } as ControlWorkerReply;
+  }
+  if (request.operation === 'shutdown-readers') {
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'shutdown-readers',
+      vaultUsers: [],
+    };
+  }
+  return {
+    version: CONTROL_WORKER_VERSION,
+    id: request.id,
+    status: 'ok',
+    operation: request.operation,
+    result: null,
+  } as ControlWorkerReply;
 }
 
 /** Projects a worker error into a F258-strict `CoreWriteClassifiedOutcome` candidate (W9, D1-W9, A12). */

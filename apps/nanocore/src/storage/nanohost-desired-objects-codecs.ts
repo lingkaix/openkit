@@ -85,7 +85,7 @@ export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('ki
       objectId: z.string().min(1),
       want: HostExternalDesiredWantSchema,
       settlementMetaPatch: z.record(z.string(), z.unknown()).nullable().optional(),
-      advanceRequestId: z.string().min(1).optional(),
+      advanceRequestId: z.string().min(1),
     })
     .strict(),
   z

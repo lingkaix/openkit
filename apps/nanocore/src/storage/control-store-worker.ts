@@ -455,6 +455,7 @@ import {
 import {
   ALWAYS_TRUE,
   buildCandidateClassifiedOutcome,
+  buildReplyNotRetainedOkReply,
   type CoreWriteV101Context,
   createCoreJournalHandoffHooks,
   createVerifiedNoWritePredicate,
@@ -6450,6 +6451,7 @@ function flush(owner: OwnedDatabase): void {
 
     let receiptInsertedInTx = false;
     let coreWriteCommittedInTx = false;
+    let piggybackedAcksAppliedInTx = false;
     const txResult = owner.writer.commitWithDecisionWord<ControlWorkerReply>(
       {
         cell: stageCell,
@@ -6503,15 +6505,25 @@ function flush(owner: OwnedDatabase): void {
         const writeReceiptOwnerKind: CoreWriteReceiptOwnerKind | null = v101.keyless
           ? null
           : ackOwnerKind;
+        // K8 (UB11 / R6): advance-want MUST carry an explicit advanceRequestId and MUST NOT reuse
+        // the object's admission key even after the original admission receipt has been pruned.
         if (
-          ackOwnerKind !== null &&
-          !(isApplySync || isAdvanceWant) &&
-          v101.acknowledgedReceipts &&
-          v101.acknowledgedReceipts.length > 0
+          isAdvanceWant &&
+          request.operation === 'core-journal' &&
+          request.input.kind === 'host-desired-objects' &&
+          request.input.mutation.kind === 'advance-want'
         ) {
-          // R6 / RA08 / RA09: Piggyback caller ACK stamps inside the existing transaction BEFORE
-          // maintenance or domain work runs (zero extra FULL transactions per ACK).
-          acknowledgeDecidingReceiptsInTx(sqlite, ackOwnerKind, v101.acknowledgedReceipts);
+          const advMut = request.input.mutation;
+          if (
+            typeof advMut.advanceRequestId !== 'string' ||
+            advMut.advanceRequestId.length === 0 ||
+            v101.originalKey.key === advMut.objectId
+          ) {
+            throw new NanoHostDesiredObjectsRefusal(
+              'nanohost_object_protocol_fault',
+              'advance-want requires an explicit advanceRequestId and an originalKey distinct from the admission objectId.'
+            );
+          }
         }
         // K6 (A11 / UA19): Check the worker's authoritative Sync cursor BEFORE receipt lookup so
         // an older committed receipt (e.g. seq=1) can never revive after a newer heartbeat (seq=2).
@@ -6632,19 +6644,25 @@ function flush(owner: OwnedDatabase): void {
               structuredClone(replayedReply);
               return replayedReply;
             }
-            // R6 / RA07: Exact replay whose reply was not retained (> 16 KiB) MUST NEVER re-run the handler.
+            // R6 / RA07 / K8 (UB9): Exact replay whose reply was not retained (> 16 KiB UTF-8)
+            // MUST NEVER re-run the handler and returns committed + replyNotRetained for ANY operation.
             replayReplyNotRetained = true;
-            if (request.operation === 'write') {
-              return {
-                version: CONTROL_WORKER_VERSION,
-                id: request.id,
-                status: 'ok',
-                operation: 'write',
-                results: [],
-              };
-            }
-            throw new Error('Committed receipt matched; original reply body is not retained.');
+            return buildReplyNotRetainedOkReply(request);
           }
+        }
+        if (
+          ackOwnerKind !== null &&
+          !isApplySync &&
+          !isAdvanceWant &&
+          !isPumpOutbox &&
+          v101.acknowledgedReceipts &&
+          v101.acknowledgedReceipts.length > 0
+        ) {
+          // R6 / RA08 / RA09 / K8 (UB2): Piggyback caller ACK stamps AFTER exact-replay lookup
+          // (so replays never consume or drop another request's ACK) and BEFORE maintenance/domain
+          // work (so maintenance sees all already-delivered ACKs in the same transaction).
+          acknowledgeDecidingReceiptsInTx(sqlite, ackOwnerKind, v101.acknowledgedReceipts);
+          piggybackedAcksAppliedInTx = true;
         }
         const changesBefore =
           isApplySync || isAdvanceWant || isPumpOutbox
@@ -6666,41 +6684,13 @@ function flush(owner: OwnedDatabase): void {
           } else {
             coreWriteCommittedInTx = true;
             if (
+              !piggybackedAcksAppliedInTx &&
               ackOwnerKind !== null &&
-              (isApplySync || isAdvanceWant) &&
               v101.acknowledgedReceipts &&
               v101.acknowledgedReceipts.length > 0
             ) {
               acknowledgeDecidingReceiptsInTx(sqlite, ackOwnerKind, v101.acknowledgedReceipts);
-            }
-            // K6 (A11 / UA19): Check the worker's authoritative Sync cursor BEFORE receipt lookup so
-            // an older committed receipt (e.g. seq=1) can never revive after a newer heartbeat (seq=2).
-            if (
-              isApplySync &&
-              request.operation === 'core-journal' &&
-              request.input.kind === 'host-desired-objects' &&
-              request.input.mutation.kind === 'apply-sync'
-            ) {
-              const syncCursor = owner.hostSyncCursorByTarget.get(request.input.mutation.targetId);
-              const syncInv = request.input.mutation.inventory;
-              if (syncCursor) {
-                if (syncInv.session.connectionGeneration < syncCursor.generation) {
-                  throw new NanoHostDesiredObjectsRefusal(
-                    'nanohost_object_sync_rejected',
-                    'Host inventory carries a stale connection generation.'
-                  );
-                }
-                if (
-                  syncCursor.epoch === syncInv.session.physicalEpoch &&
-                  syncCursor.generation === syncInv.session.connectionGeneration &&
-                  syncInv.seq < syncCursor.seq
-                ) {
-                  throw new NanoHostDesiredObjectsRefusal(
-                    'nanohost_object_sync_rejected',
-                    'Host inventory sequence regressed behind accepted session cursor.'
-                  );
-                }
-              }
+              piggybackedAcksAppliedInTx = true;
             }
             if (writeReceiptOwnerKind !== null) {
               recordDecidingReceiptInTx(sqlite, {
@@ -6810,6 +6800,9 @@ function flush(owner: OwnedDatabase): void {
     if (txResult.reason === 'committed' && txResult.value) {
       commitSucceeded = true;
       outcome = txResult.value;
+      if (piggybackedAcksAppliedInTx) {
+        v101.acknowledgedReceiptsCommitted = true;
+      }
       if (isRefusalAudit) {
         v101.decisionState = 'NOT_COMMITTED';
         v101.productWritten = false;

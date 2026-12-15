@@ -4296,6 +4296,7 @@ export function reserveCoreIdleCleanupInDb(
         targetId: target.targetId,
         objectId: sandboxId,
         want: 'absent',
+        advanceRequestId: `idle-cleanup:${intent.execution.ref.executionId}:${intent.stepId}`,
         settlementMetaPatch:
           expectedKind === 'release'
             ? { stopMode: 'idle', idleDeleteReceiptRequired: true }

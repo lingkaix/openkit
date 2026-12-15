@@ -103,15 +103,15 @@ const MAX_POSTED_INCARNATION_KEYS = 10_000;
 export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   private readonly isolatedHosts = new Map<number, IsolatedHostRecord>();
   private readonly reattachFailedHosts = new Set<number>();
-  private readonly postedIncarnationByKey = new Map<
+  private readonly postedAttemptsByKey = new Map<
     string,
-    {
+    Array<{
       readonly hostIncarnation: string;
       readonly startedAtMs: number;
       readonly decisionCell?: DecisionCellRef | undefined;
       readonly stagePlan?: MultiStageDecisionPlan | null | undefined;
       readonly inputDigest?: string | undefined;
-    }
+    }>
   >();
   private readonly settledLateAcks = new Set<string>();
   private readonly settledLateAckCells = new WeakSet<object>();
@@ -121,7 +121,11 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     this.productReadbackExecutor = hooks.executeProductReadback;
   }
 
-  /** Records which exact writer incarnation received a posted command's original key (WA4/DA19/A12). */
+  /**
+   * Records which exact writer incarnation received a posted command's original key (WA4/DA19/A12, K8/UB10).
+   * Appends each attempt without replacing earlier attempts so a later failed retry can NEVER overwrite
+   * the original attempt's start time or decision cell.
+   */
   recordPostedIncarnation(
     databaseKey: string,
     originalKey: CoreWriteOriginalKey,
@@ -133,13 +137,8 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     }
   ): void {
     const key = postedIncarnationKey(databaseKey, originalKey);
-    if (this.postedIncarnationByKey.has(key)) {
-      this.postedIncarnationByKey.delete(key);
-    } else if (this.postedIncarnationByKey.size >= MAX_POSTED_INCARNATION_KEYS) {
-      const oldest = this.postedIncarnationByKey.keys().next().value;
-      if (oldest !== undefined) this.postedIncarnationByKey.delete(oldest);
-    }
-    this.postedIncarnationByKey.set(key, {
+    const existing = this.postedAttemptsByKey.get(key);
+    const record = {
       hostIncarnation,
       startedAtMs: Date.now(),
       ...(attempt
@@ -149,7 +148,16 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
             inputDigest: attempt.inputDigest,
           }
         : {}),
-    });
+    };
+    if (existing) {
+      existing.push(record);
+      return;
+    }
+    if (this.postedAttemptsByKey.size >= MAX_POSTED_INCARNATION_KEYS) {
+      const oldest = this.postedAttemptsByKey.keys().next().value;
+      if (oldest !== undefined) this.postedAttemptsByKey.delete(oldest);
+    }
+    this.postedAttemptsByKey.set(key, [record]);
   }
 
   /** Wires or replaces the product readback router (off-Main read worker). */
@@ -248,29 +256,46 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     const liveInFlight =
       hostIndex !== undefined &&
       this.hooks.hasLiveInFlight?.(hostIndex, input.databaseKey, input.originalKey) === true;
-    const posted = this.postedIncarnationByKey.get(
-      postedIncarnationKey(input.databaseKey, input.originalKey)
-    );
+    const attempts =
+      this.postedAttemptsByKey.get(postedIncarnationKey(input.databaseKey, input.originalKey)) ??
+      [];
+    const originalAttempt = attempts[0];
     const workerRealExitObserved =
-      !liveInFlight && posted !== undefined && this.hooks.isHostExited(posted.hostIncarnation);
-    const attemptCells: readonly DecisionCellRef[] = posted?.stagePlan
-      ? posted.stagePlan.stages.map((stage) => stage.cell)
-      : posted?.decisionCell
-        ? [posted.decisionCell]
-        : [];
-    const cellStates = attemptCells.map((cell) => readDecisionWord(cell).state);
-    const anyReachedDecidingOrCommitted = cellStates.some(
-      (state) => state === 'DECIDING' || state === 'COMMITTED' || state === 'UNKNOWN'
-    );
-    const allEndedWithoutDeciding =
-      cellStates.length > 0 &&
-      cellStates.every(
-        (state) =>
-          state === 'NOT_COMMITTED' ||
-          (workerRealExitObserved && (state === 'OPEN' || state === 'REVOKED'))
-      );
-    const allFinalizedCommitted =
-      cellStates.length > 0 && cellStates.every((state) => state === 'COMMITTED');
+      !liveInFlight &&
+      attempts.length > 0 &&
+      attempts.every((attempt) => this.hooks.isHostExited(attempt.hostIncarnation));
+    const attemptCells: DecisionCellRef[] = [];
+    let anyReachedDecidingOrCommitted = false;
+    let allEndedWithoutDeciding = attempts.length > 0;
+    let allAttemptsEnded = attempts.length > 0;
+    let anyFinalizedCommitted = false;
+    for (const attempt of attempts) {
+      const cells = attempt.stagePlan
+        ? attempt.stagePlan.stages.map((stage) => stage.cell)
+        : attempt.decisionCell
+          ? [attempt.decisionCell]
+          : [];
+      const states = cells.map((cell) => readDecisionWord(cell).state);
+      const exited = !liveInFlight && this.hooks.isHostExited(attempt.hostIncarnation);
+      attemptCells.push(...cells);
+      if (states.some((s) => s === 'DECIDING' || s === 'COMMITTED' || s === 'UNKNOWN')) {
+        anyReachedDecidingOrCommitted = true;
+      }
+      const attemptEndedWithoutDeciding =
+        states.length > 0 &&
+        states.every((s) => s === 'NOT_COMMITTED' || (exited && (s === 'OPEN' || s === 'REVOKED')));
+      const attemptFinalizedCommitted = states.length > 0 && states.every((s) => s === 'COMMITTED');
+      if (attemptFinalizedCommitted) {
+        anyFinalizedCommitted = true;
+      }
+      if (!attemptEndedWithoutDeciding) {
+        allEndedWithoutDeciding = false;
+      }
+      if (!exited && !attemptEndedWithoutDeciding && !attemptFinalizedCommitted) {
+        allAttemptsEnded = false;
+      }
+    }
+    const allFinalizedCommitted = anyFinalizedCommitted && allAttemptsEnded;
     // Ruling 4a (16:50Z / 17:19Z): Read receipt + prune horizon FIRST; a durable receipt answers
     // committed/input-conflict even while an isolated worker is alive. An isolated live worker only
     // means attempt-running when its cell is still OPEN (or absent in-process); a final cell is ended.
@@ -281,7 +306,7 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
       (workerRealExitObserved ||
         allEndedWithoutDeciding ||
         allFinalizedCommitted ||
-        (posted === undefined && !liveInFlight));
+        (attempts.length === 0 && !liveInFlight));
     if (!this.productReadbackExecutor) {
       return {
         kind: 'still-unknown',
@@ -299,7 +324,7 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
       inputDigest: input.inputDigest,
       originalCommand: null,
       workerRealExitObserved: attemptEnded && !liveInFlight,
-      attemptStartedAtMs: posted?.startedAtMs,
+      attemptStartedAtMs: originalAttempt?.startedAtMs,
     });
     // Ruling 4a Step 1 & 2 results (committed, input-conflict, pruned-history) return directly.
     if (
@@ -341,7 +366,10 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
           reason: 'attempt-running',
         };
       }
-      if (posted?.inputDigest !== undefined && posted.inputDigest !== input.inputDigest) {
+      if (
+        originalAttempt?.inputDigest !== undefined &&
+        originalAttempt.inputDigest !== input.inputDigest
+      ) {
         return {
           kind: 'still-unknown',
           originalKey: input.originalKey,
@@ -371,7 +399,7 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   clear(): void {
     this.isolatedHosts.clear();
     this.reattachFailedHosts.clear();
-    this.postedIncarnationByKey.clear();
+    this.postedAttemptsByKey.clear();
     this.settledLateAcks.clear();
   }
 }

@@ -324,6 +324,7 @@ export function withdrawCancelledImageDesiredObject(
       targetId,
       objectId: requestId,
       want: 'absent',
+      advanceRequestId: `withdraw-image:${ref.execution.executionId}:${ref.stepId}`,
     },
     obligationHooks,
     new Date().toISOString()
@@ -1046,6 +1047,7 @@ export function withdrawCoreOnlySandboxAllocationInDb(
       targetId: record.targetId,
       objectId: record.incarnationId,
       want: 'absent',
+      advanceRequestId: `withdraw-allocation:${input.createRequestId}`,
     },
     obligationHooks,
     input.observedAt

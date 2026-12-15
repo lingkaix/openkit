@@ -1935,6 +1935,10 @@ export function createCoreWriteEntry<
       observeDecisionCellWorkerSettlement(entry.stagePlan ?? entry.decisionCell, ack);
     };
     if (entry.callerSettledEarly) {
+      if (entry.piggybackedReceiptAcks && ack.acknowledgedReceiptsCommitted !== true) {
+        requeueReceiptAcks(entryDbKey, entry.piggybackedReceiptAcks);
+      }
+      entry.piggybackedReceiptAcks = undefined;
       if (reconciler.settleLateAckOnce(ack, entry.decisionCell)) {
         emitAckTransitions();
         testSeamsController.emitAck(ack);
@@ -2014,12 +2018,10 @@ export function createCoreWriteEntry<
                 )
       );
     } else {
-      if (entry.piggybackedReceiptAcks && ack.decisionState !== 'COMMITTED') {
+      if (entry.piggybackedReceiptAcks && ack.acknowledgedReceiptsCommitted !== true) {
         requeueReceiptAcks(entryDbKey, entry.piggybackedReceiptAcks);
-        entry.piggybackedReceiptAcks = undefined;
-      } else {
-        entry.piggybackedReceiptAcks = undefined;
       }
+      entry.piggybackedReceiptAcks = undefined;
       // R6 / RA08 / RA09: Record explicit caller ACK ONLY when final ACK is actually delivered
       // to a live caller (never on lost ACK or killed worker).
       if (
@@ -2384,8 +2386,17 @@ export function createCoreWriteEntry<
           }
         }
       }
+      const isWriteFreeCandidate =
+        request.operation === 'core-journal' &&
+        (request.input.kind === '__internal-pump-native-handoff-outbox' ||
+          (request.input.kind === 'host-desired-objects' &&
+            (request.input.mutation.kind === 'apply-sync' ||
+              request.input.mutation.kind === 'advance-want')));
       const acknowledgedReceipts =
-        'database' in request && request.operation !== 'open' && request.operation !== 'close'
+        'database' in request &&
+        request.operation !== 'open' &&
+        request.operation !== 'close' &&
+        !isWriteFreeCandidate
           ? drainReceiptAcks(request.database)
           : undefined;
       entry.piggybackedReceiptAcks = acknowledgedReceipts;
