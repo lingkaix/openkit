@@ -150,12 +150,14 @@ export async function authenticateHarnessLoginRequest(input: {
   };
   const readCurrentPackage = async () => {
     if (input.request.signal.aborted) return unavailable();
-    input.physical.assertCurrent();
+    await input.physical.assertCurrent();
+    input.request.signal.throwIfAborted();
     const authenticated = await input.gateway.authenticatePackageToken(authorization, {
       tokenFamily: 'worker-control',
     });
     input.request.signal.throwIfAborted();
-    input.physical.assertCurrent();
+    await input.physical.assertCurrent();
+    input.request.signal.throwIfAborted();
     const scope = nativeProductScope(input.coreDb.dataRoot, {
       kind: 'workspace',
       workspaceId: authenticated.scope.workspaceId,
@@ -229,7 +231,8 @@ export async function authenticateHarnessLoginRequest(input: {
     );
     if (binding.state !== 'ready' || !binding.value) return unavailable();
     input.request.signal.throwIfAborted();
-    input.physical.assertCurrent();
+    await input.physical.assertCurrent();
+    input.request.signal.throwIfAborted();
   };
   await recheck();
   return { environmentPackage: original.environmentPackage, context, request, recheck };

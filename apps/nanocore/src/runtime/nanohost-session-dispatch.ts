@@ -332,7 +332,7 @@ export interface NanoHostHarnessLoginPhysical {
   readonly physicalEpoch: string;
   readonly connectionGeneration: number;
   /** Repeats both process-local fencing and the actual durable physical generation. */
-  readonly assertCurrent: () => void;
+  readonly assertCurrent: () => Promise<void>;
 }
 
 /** Closed private lifecycle hook; its Core owner still authenticates tokens and canonical consumer binding. */
@@ -933,8 +933,6 @@ export function createNanoHostSessionDispatch(
         coreDb: physicalReadiness.runtimeTarget.coreDb,
         target: physicalReadiness.runtimeTarget,
         currentPhysicalEpoch: readiness.physicalEpoch,
-        readNative: (read) =>
-          readRuntimeTargetOwner(physicalReadiness.runtimeTarget, ({ sqlite }) => read(sqlite)),
         exactRequestId: spec.createRequestId,
         retained: [{ requestId: spec.createRequestId, attemptId: spec.attemptId }],
         seen: new Set(),
@@ -1190,17 +1188,19 @@ export function createNanoHostSessionDispatch(
     },
     async harnessLogin(physicalConnection, request) {
       const readiness = readyPhysicalConnections.get(physicalConnection);
-      const assertCurrent = () => {
+      const assertCurrent = async () => {
         try {
           requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
           if (!readiness || readyPhysicalConnections.get(physicalConnection) !== readiness)
             throw new Error('Physical readiness changed.');
-          requireCurrentReadiness(readiness);
+          await requireCurrentReadinessAsync(readiness);
+          assertCurrentCarriage(physicalConnection, readiness, true);
         } catch {
           throw effectTransportError(409, 'Native Login physical authority is unavailable.');
         }
       };
-      assertCurrent();
+      await assertCurrent();
+      request.signal.throwIfAborted();
       if (request.method !== 'POST' || new URL(request.url).pathname !== HARNESS_LOGIN_PATH)
         throw effectTransportError(400, 'Native Login route does not match its private boundary.');
       const handler = harnessLoginHandler;
@@ -1221,10 +1221,10 @@ export function createNanoHostSessionDispatch(
           assertCurrent,
         });
       } catch {
-        assertCurrent();
+        await assertCurrent();
         throw effectTransportError(503, 'Native Login lifecycle failed.');
       }
-      assertCurrent();
+      await assertCurrent();
       return response;
     },
 
@@ -1496,19 +1496,19 @@ async function requireCurrentReadinessAsync(readiness: NanoHostPhysicalReadiness
     }
     return assertCurrentReadiness(readiness, observed.value);
   }
+  const owner = runtimeTarget.nativeStorage?.owner;
+  if (owner?.readRuntimeTarget) {
+    const result = await owner.readRuntimeTarget(runtimeTarget.targetId);
+    if (result.state !== 'ready')
+      throw effectTransportError(503, 'NanoHost RuntimeTarget storage is unavailable.');
+    return assertCurrentReadiness(readiness, result.value);
+  }
   return requireCurrentReadiness(readiness);
 }
 
 /** Rechecks one process-local readiness observation against its durable current owner. */
 function requireCurrentReadiness(readiness: NanoHostPhysicalReadiness): string {
   const { runtimeTarget } = readiness;
-  const owner = runtimeTarget.nativeStorage?.owner;
-  if (owner?.readRuntimeTarget) {
-    const result = owner.readRuntimeTarget(runtimeTarget.targetId);
-    if (result.state !== 'ready')
-      throw effectTransportError(503, 'NanoHost RuntimeTarget storage is unavailable.');
-    return assertCurrentReadiness(readiness, result.value);
-  }
   return assertCurrentReadiness(
     readiness,
     readRuntimeTargetOwner(runtimeTarget, (owner) =>
