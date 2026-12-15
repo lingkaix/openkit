@@ -97,10 +97,13 @@ it('[B-3] short Native settlement leaves Native unchanged and the earlier Core d
     expect(hits()).toBe(1);
     expect.soft(result.ok).toBe(false);
     expect(read()).toStrictEqual(before);
-    expect(f.object(objectId)).toMatchObject({
-      want: 'run',
-      settlementMeta: { pendingNativeHandoff: { handoffKind: 'image-prepared' } },
-    });
+    expect(f.object(objectId)).toMatchObject({ want: 'run' });
+    expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
+    expect(
+      f.core.sqlite
+        .prepare('SELECT handoff_kind, state FROM host_native_handoff_outbox WHERE object_id=?')
+        .get(objectId)
+    ).toMatchObject({ handoff_kind: 'image-prepared', state: 'pending' });
   } finally {
     mutateAdmittedTestNanoHost(f.core, (db) => removeCounters(db, event));
   }
@@ -115,7 +118,12 @@ it('[B-3] completion short by one rolls back only the final Core command', async
   await expect(f.sync(1, admitted.revision, succeeded)).rejects.toThrow();
   const receipt = f.receipt();
   expect(receipt?.outcome).toEqual({ kind: 'success', imageDigest });
-  expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toBeDefined();
+  expect(
+    f.core.sqlite
+      .prepare('SELECT state FROM host_native_handoff_outbox WHERE object_id=?')
+      .get(objectId)
+  ).toMatchObject({ state: 'pending' });
+  expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
   await shortCore(f, 'UPDATE ON host_native_handoff_outbox', () =>
     getControlStoreWorkerClient().pumpNativeHandoffOutbox({
       databaseKey: `core:${f.core.sqlite.name}`,

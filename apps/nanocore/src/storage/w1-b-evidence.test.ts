@@ -31,7 +31,14 @@ const otherArtifact = 'ar_00000000-0000-7ce7-b2d8-9d02176fb5b6';
 function outbox(f: Session) {
   return f.core.sqlite
     .prepare('SELECT * FROM host_native_handoff_outbox WHERE object_id=?')
-    .get(objectId) as { state: string; projection_json: string; completed_at: string | null };
+    .get(objectId) as
+    | {
+        state: string;
+        projection_json: string;
+        completed_at: string | null;
+        original_key: string;
+      }
+    | undefined;
 }
 function pump(f: Session) {
   return getControlStoreWorkerClient().pumpNativeHandoffOutbox({
@@ -42,12 +49,16 @@ function pump(f: Session) {
   });
 }
 function pending(f: Session) {
-  expect(outbox(f)).toMatchObject({ state: 'pending', completed_at: null });
+  expect(outbox(f)).toMatchObject({
+    state: 'pending',
+    completed_at: null,
+    original_key: objectId,
+  });
   const row = f.object(objectId)!;
   expect(row.want).not.toBe('forget');
   expect(row.forgottenAt).toBeNull();
-  expect(row.settlementMeta?.pendingNativeHandoff).toMatchObject({ originalKey: objectId });
-  expect(row.settlementMeta?.completedNativeHandoff).toBeUndefined();
+  expect(row.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
+  expect(row.settlementMeta).not.toHaveProperty('completedNativeHandoff');
 }
 function deliver(f: Session, input: Delivery) {
   return settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, input);
@@ -83,10 +94,14 @@ async function interrupt(afterNative: boolean, failedBuild = false) {
   return { f, input };
 }
 function completed(f: Session) {
-  expect(outbox(f)).toMatchObject({ state: 'completed', completed_at: expect.any(String) });
+  expect(outbox(f)).toMatchObject({
+    state: 'completed',
+    completed_at: expect.any(String),
+    original_key: objectId,
+  });
   const row = f.object(objectId)!;
-  expect(row.settlementMeta?.pendingNativeHandoff).toBeUndefined();
-  expect(row.settlementMeta?.completedNativeHandoff).toMatchObject({ originalKey: objectId });
+  expect(row.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
+  expect(row.settlementMeta).not.toHaveProperty('completedNativeHandoff');
 }
 
 it('[B-5] no caller execution echo crosses the Main to Native delivery boundary', async () => {
@@ -116,7 +131,7 @@ it.each(projections)(
   async ({ boundary, field, value }) => {
     const afterNative = boundary === 'Core completion';
     const { f, input } = await interrupt(afterNative);
-    const original = outbox(f).projection_json;
+    const original = outbox(f)!.projection_json;
     const projection = JSON.parse(original);
 
     const update = f.core.sqlite.prepare(
@@ -129,10 +144,8 @@ it.each(projections)(
       const { originalExecutionRef, acquisitionDecisionDigest, ...unbound } = projection;
       expect(originalExecutionRef.stepId).toBeTruthy();
       expect(acquisitionDecisionDigest).toBeTruthy();
-      expect(f.object(objectId)?.settlementMeta).toMatchObject({
-        originalExecutionRef,
-        pendingNativeHandoff: { acquisitionDecisionDigest },
-      });
+      expect(f.object(objectId)?.settlementMeta).toMatchObject({ originalExecutionRef });
+      expect(JSON.parse(original).acquisitionDecisionDigest).toBe(acquisitionDecisionDigest);
       changed = JSON.stringify(unbound);
     } else {
       const [key, child] = field.split('.');
@@ -258,7 +271,9 @@ it('[B-5] Native cannot fall back to caller metadata with no committed outbox', 
   const attempt = await observe(deliver(f, input));
   expect.soft(attempt.ok).toBe(false);
   expect(f.receipt()).toBeNull();
-  expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toBeDefined();
+  expect(outbox(f)).toBeUndefined();
+  expect(f.object(objectId)?.want).not.toBe('forget');
+  expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
 });
 
 it.each([false, true])(

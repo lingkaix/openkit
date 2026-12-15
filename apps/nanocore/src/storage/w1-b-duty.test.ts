@@ -21,66 +21,47 @@ function step(f: Fixture, requestId = objectId) {
  WHERE json_extract(invocation_json,'$.carriage.requestId')=?`)
     .get(requestId);
 }
-// Delete only a desired-row copy. Do not alter the journal, Host status or real outbox.
-function removeCopy(f: Fixture, key: string) {
-  expect(f.object(objectId)?.settlementMeta?.[key]).toBeDefined();
-  expect(
-    f.core.sqlite
-      .prepare(
-        'UPDATE host_desired_objects SET settlement_meta_json=json_remove(settlement_meta_json,?) WHERE object_id=?'
-      )
-      .run(`$.${key}`, objectId).changes
-  ).toBe(1);
-  expect(f.object(objectId)?.settlementMeta?.[key]).toBeUndefined();
-}
 
-it.each([true, false])(
-  '[B-F7] no Forget alongside the live outbox (mirror lost: %s)',
-  async (lost) => {
-    const f = await owner();
-    await f.send(buildInput);
-    const sent = await f.sync(0);
-    await f.sync(sent.revision, failed);
-    expect(f.object(objectId)?.want).toBe('absent');
-    const retained = outbox(f);
-    expect(retained).toMatchObject({ completed_at: null });
-    if (lost) removeCopy(f, 'pendingNativeHandoff');
-    else expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toBeDefined();
-    const result = await f.request(
-      f.inventory(sent.revision, {
-        id: objectId,
-        kind: 'image',
-        phase: 'absent',
-        proof: { kind: 'operator_fence', attestationRef: 'operator/1' },
-      })
-    );
-    expect(outbox(f)).toStrictEqual(retained);
-    // The same fence report must not bypass the duty, even if it is accepted.
-    if (result.ok) expect(result.value?.pendingNativeHandoffs).toHaveLength(1);
-    expect
-      .soft(result.value?.objects)
-      .not.toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));
-    expect(f.object(objectId)?.want).toBe('absent');
-  }
-);
+it('[B-F7] no Forget while the live outbox row is pending', async () => {
+  const f = await owner();
+  await f.send(buildInput);
+  const sent = await f.sync(0);
+  await f.sync(sent.revision, failed);
+  expect(f.object(objectId)?.want).toBe('absent');
+  const retained = outbox(f);
+  expect(retained).toMatchObject({ state: 'pending', completed_at: null });
+  expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
+  const result = await f.request(
+    f.inventory(sent.revision, {
+      id: objectId,
+      kind: 'image',
+      phase: 'absent',
+      proof: { kind: 'operator_fence', attestationRef: 'operator/1' },
+    })
+  );
+  expect(outbox(f)).toStrictEqual(retained);
+  // The same fence report must not bypass the duty, even if it is accepted.
+  if (result.ok) expect(result.value?.pendingNativeHandoffs).toHaveLength(1);
+  expect
+    .soft(result.value?.objects)
+    .not.toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));
+  expect(f.object(objectId)?.want).toBe('absent');
+});
 
-it('[B-F7] the next mutation cannot erase completed outbox identity with its mirror', async () => {
+it('[B-F7] the next mutation cannot erase completed outbox identity', async () => {
   const f = await owner();
   await f.send(buildInput);
   const sent = await f.sync(0);
   await f.sync(sent.revision, success({ digest: imageDigest }));
   expect((await f.pump(true)).value).not.toBeNull();
   const retained = outbox(f);
-  expect(retained).toMatchObject({ completed_at: expect.any(String) });
-  const completion = f.object(objectId)?.settlementMeta?.completedNativeHandoff;
-  removeCopy(f, 'completedNativeHandoff');
-  const result = await f.request(f.inventory(sent.revision));
+  expect(retained).toMatchObject({ state: 'completed', completed_at: expect.any(String) });
+  await f.request(f.inventory(sent.revision));
   expect(outbox(f)).toStrictEqual(retained);
-  if (result.ok)
-    expect(f.object(objectId)?.settlementMeta?.completedNativeHandoff).toStrictEqual(completion);
+  expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('completedNativeHandoff');
 });
 
-it.each(['decidedStepOutcome', 'releaseProved'])(
+it.each(['decidedStepOutcome', 'releaseProved'] as const)(
   '[B-F7] no inferred %s from a retained Forget timestamp',
   async (key) => {
     const f = await owner();
@@ -93,24 +74,20 @@ it.each(['decidedStepOutcome', 'releaseProved'])(
       contactLevel: 2,
       settledAt: expect.any(String),
     });
-    // Simulate a retained status-less row, with a committed successful delivery.
-    // No release evidence or cancellation was supplied.
+    // A committed success with no Host status must not invent a cancelled step or a release flag.
     if (key === 'decidedStepOutcome') {
-      removeCopy(f, key);
       expect(
         f.core.sqlite
           .prepare('UPDATE host_desired_objects SET last_status_json=NULL WHERE object_id=?')
           .run(objectId).changes
       ).toBe(1);
       expect(f.object(objectId)?.lastStatus).toBeNull();
-    } else if (f.object(objectId)?.settlementMeta?.releaseProved !== undefined) removeCopy(f, key);
+    }
     await f.request(f.inventory(sent.revision));
-    const meta = f.object(objectId)?.settlementMeta;
-    if (key === 'releaseProved') expect(meta?.releaseProved).not.toBe(true);
-    else
-      expect(meta?.decidedStepOutcome).not.toMatchObject({
-        state: 'cancelled',
-      });
+    const row = f.object(objectId);
+    expect(row?.settlementMeta).not.toHaveProperty(key);
+    expect(row?.want).toBe('forget');
+    if (key === 'decidedStepOutcome') expect(row?.lastStatus).toBeNull();
   }
 );
 
@@ -148,10 +125,12 @@ it.each(['failure', 'success'])(
     const allowed = await f.pump(true);
     expect(allowed.calls.native).toBe(1);
     expect(step(f)).toEqual(terminal);
-    expect.soft(outbox(f)).toMatchObject({ completed_at: expect.any(String) });
-    expect(f.object(objectId)?.settlementMeta?.completedNativeHandoff).toMatchObject({
-      resultDigest: outcome === 'failure' ? 'failure:effect_failed' : imageDigest,
+    expect(outbox(f)).toMatchObject({
+      state: 'completed',
+      completed_at: expect.any(String),
+      result_digest: outcome === 'failure' ? 'failure:effect_failed' : imageDigest,
     });
+    expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('completedNativeHandoff');
   }
 );
 

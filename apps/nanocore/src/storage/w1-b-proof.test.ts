@@ -11,6 +11,14 @@ import {
 import { physicalEpoch, targetId } from './core-write-witness-host.fixture.js';
 import { acquireInput, buildInput, failed, owner, sandboxSpec } from './w1-b-owner.fixture.js';
 
+function handoff(f: Awaited<ReturnType<typeof owner>>) {
+  return f.core.sqlite
+    .prepare(
+      'SELECT state, result_digest, completed_at FROM host_native_handoff_outbox WHERE object_id=?'
+    )
+    .get(objectId);
+}
+
 it('[B-F3] never_started cannot acknowledge an unsent withdrawal', async () => {
   const f = await owner();
   await f.send(acquireInput);
@@ -36,9 +44,11 @@ it.each(['withdraw first', 'withdraw before pump', 'normal success', 'failed bui
       sent.revision,
       order === 'failed build' ? failed : success({ digest: imageDigest })
     );
-    expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toMatchObject({
-      resultDigest: order === 'failed build' ? 'failure:effect_failed' : imageDigest,
+    expect(handoff(f)).toMatchObject({
+      state: 'pending',
+      result_digest: order === 'failed build' ? 'failure:effect_failed' : imageDigest,
     });
+    expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
     if (order === 'withdraw before pump') {
       await f.advance();
       expect(f.object(objectId)?.want).toBe('absent');
@@ -46,7 +56,8 @@ it.each(['withdraw first', 'withdraw before pump', 'normal success', 'failed bui
     const result = await f.pump(true);
     expect(result.calls.native).toBe(1);
     expect(result.value).not.toBeNull();
-    expect(f.object(objectId)?.settlementMeta?.completedNativeHandoff).toBeDefined();
+    expect(handoff(f)).toMatchObject({ state: 'completed', completed_at: expect.any(String) });
+    expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('completedNativeHandoff');
     expect(f.object(objectId)?.want).toBe(order === 'normal success' ? 'forget' : 'absent');
   }
 );

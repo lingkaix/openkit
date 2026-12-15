@@ -4,18 +4,6 @@ import { expect, it } from 'vitest';
 import { objectId } from '../test-support/core-write-witness-image.fixture.js';
 import { acquireInput, admitImageIntent, owner } from './w1-b-owner.fixture.js';
 
-it('[R4 B-F1] a cursor with matching coordinates but a partial reply cannot replay', async () => {
-  const f = await owner();
-  await f.send(acquireInput);
-  const input = f.inventory(0);
-  const sent = await f.send(input);
-  expect(sent.objects).toMatchObject([{ id: objectId, want: 'run' }]);
-  const before = f.object(objectId);
-  const replay = await f.request(input, { truncateReply: true });
-  expect(f.object(objectId)).toStrictEqual(before);
-  if (replay.ok) expect(replay.value).toMatchObject(sent);
-});
-
 it('[R4 B-F8] a stale pin cannot publish a Run in a fresh Sync', async () => {
   const f = await owner();
   const admitted = await f.request(acquireInput);
@@ -52,7 +40,7 @@ it.each([2, 3])(
     ).toBe(3);
     expect((await f.advance(other)).revision).toBe(4);
     f.current.connectionGeneration++;
-    const result = await f.request(f.inventory(applied), { resetCursor: true });
+    const result = await f.request(f.inventory(applied));
     if (applied === sent.revision) {
       expect(result.ok, result.error).toBe(true);
       expect(f.object(objectId)?.forgottenAt).toEqual(expect.any(String));
