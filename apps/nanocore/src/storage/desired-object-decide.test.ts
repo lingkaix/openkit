@@ -713,6 +713,21 @@ describe('complete-handoff', () => {
     return { ...target(subject), pendingOutbox: [pendingOutbox] };
   }
 
+  it('a receiverDecision outside the closed union refuses before any write', () => {
+    const state = pendingImage();
+    const malformed = decide(state, {
+      ...complete('pending'),
+      receiverDecision: 'omitted' as 'pending',
+    });
+    expect(malformed.disposition).toBe('refused');
+    expect(malformed.refusalError).toMatchObject({
+      code: 'invalid_event_input',
+      wireCode: 'nanohost_object_protocol_fault',
+    });
+    expect(malformed.objectOps).toEqual([]);
+    expect(malformed.outboxOps).toEqual([]);
+  });
+
   it('pending and refused receiver decisions do not complete the outbox', () => {
     const state = pendingImage();
     const pending = decide(state, complete('pending'));
