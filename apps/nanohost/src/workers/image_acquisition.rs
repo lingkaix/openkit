@@ -2671,6 +2671,21 @@ pub async fn run_image_acquire_attempt(
         },
     )
     .await;
+    #[cfg(test)]
+    crate::exec_core::test_points::record_image_acquire_disposition(match disposition.kind() {
+        DispositionKind::ProvedOutcome {
+            value: Some(Err(Err(reason))),
+            ..
+        }
+        | DispositionKind::NoIssue {
+            abort: Some(reason),
+            ..
+        } => crate::exec_core::test_points::ImageAcquireDispositionKind::ProvedAbort(*reason),
+        DispositionKind::PendingRecovery { .. } => {
+            crate::exec_core::test_points::ImageAcquireDispositionKind::PendingRecovery
+        }
+        _ => crate::exec_core::test_points::ImageAcquireDispositionKind::Other,
+    });
     let contacted = backend_contacted.load(Ordering::SeqCst);
     if let Err(reason) = grant.ctx.check() {
         return image_abort_result("image.acquire", contacted, reason, returns);

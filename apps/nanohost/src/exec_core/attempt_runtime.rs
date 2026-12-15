@@ -735,9 +735,14 @@ impl AttemptHandle {
         let label_worker = label.clone();
         let job = move || {
             #[cfg(test)]
+            let _worker_return_guard =
+                super::test_points::BlockingWorkerReturnGuard::new(label_worker.clone());
+            #[cfg(test)]
             if is_metadata {
                 super::test_points::hit_worker_metadata_dispatch_blocking();
             }
+            #[cfg(test)]
+            super::test_points::hit_blocking_worker_before_claim(&label_worker);
             // Observe the latched withdrawal before claiming STARTED so a withdrawn queued job
             // releases its join ticket and never enters `f`.
             if let Err(abort) = permitted(&ctx_worker, abort_on_epoch) {
@@ -776,6 +781,15 @@ impl AttemptHandle {
             if is_metadata {
                 super::test_points::record_worker_metadata_started();
             }
+            #[cfg(test)]
+            let outcome = {
+                let label_for_entry = label_worker.clone();
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    super::test_points::hit_blocking_callback_entry(&label_for_entry);
+                    f()
+                }))
+            };
+            #[cfg(not(test))]
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
             let ticket = ticket_slot_worker
                 .lock()
@@ -810,6 +824,8 @@ impl AttemptHandle {
                 super::test_points::record_blocking_job_queued();
             }
         }
+        #[cfg(test)]
+        super::test_points::record_blocking_label_queued(&label);
 
         let wait_started = |rx: tokio::sync::oneshot::Receiver<Result<T, BlockingError>>,
                             label: String| async move {
@@ -1362,17 +1378,21 @@ impl AttemptRuntime {
                 let rx_worker = Arc::clone(&rx);
                 let _ = std::thread::Builder::new()
                     .name(format!("nanohost-release-worker-{idx}"))
-                    .spawn(move || loop {
-                        let job = {
-                            let guard = rx_worker
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.recv()
-                        };
-                        let Ok(job) = job else {
-                            break;
-                        };
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    .spawn(move || {
+                        #[cfg(test)]
+                        super::test_points::hit_release_worker_startup_blocking();
+                        loop {
+                            let job = {
+                                let guard = rx_worker
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard.recv()
+                            };
+                            let Ok(job) = job else {
+                                break;
+                            };
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        }
                     });
             }
             tx

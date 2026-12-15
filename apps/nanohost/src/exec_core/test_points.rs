@@ -6,13 +6,14 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types, dead_code)]
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use super::attempt_runtime::AttemptLoans;
+use super::attempt_runtime::{AttemptLoans, AttemptRuntime};
 use super::capabilities::{
     AttemptOp, SandboxStorageTuple, StandingCustodyHandle, StandingCustodyId,
 };
@@ -114,11 +115,16 @@ impl PauseController {
 
     /// Waits asynchronously until at least one caller arrives at this pause point.
     pub(crate) async fn wait_arrived(&self) {
+        self.wait_arrived_n(1).await;
+    }
+
+    /// Waits asynchronously until at least `target` callers have arrived at this pause point.
+    pub(crate) async fn wait_arrived_n(&self, target: usize) {
         loop {
             let notified = self.inner.async_arrived.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.inner.arrived.load(Ordering::SeqCst) > 0 {
+            if self.inner.arrived.load(Ordering::SeqCst) >= target {
                 return;
             }
             notified.await;
@@ -127,21 +133,26 @@ impl PauseController {
 
     /// Waits synchronously up to `timeout` until at least one caller arrives.
     pub(crate) fn wait_arrived_blocking(&self, timeout: Duration) -> bool {
+        self.wait_arrived_n_blocking(1, timeout)
+    }
+
+    /// Waits synchronously up to `timeout` until at least `target` callers have arrived.
+    pub(crate) fn wait_arrived_n_blocking(&self, target: usize, timeout: Duration) -> bool {
         let mut count = self
             .inner
             .sync_arrived_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if *count > 0 {
+        if *count >= target {
             return true;
         }
         let (guard, _) = self
             .inner
             .sync_arrived_cv
-            .wait_timeout_while(count, timeout, |c| *c == 0)
+            .wait_timeout_while(count, timeout, |c| *c < target)
             .unwrap_or_else(|e| e.into_inner());
         count = guard;
-        *count > 0
+        *count >= target
     }
 
     /// Releases all callers blocked at this pause point.
@@ -794,4 +805,317 @@ pub(crate) fn secret_zero_now_try_lock_count() -> usize {
 
 pub(crate) fn reset_secret_zero_now_try_lock_count() {
     SECRET_ZERO_NOW_TRY_LOCKS.with(|c| c.set(0));
+}
+
+// === 16. R2-3 claim-gate observation & pause points ===
+
+static RELEASE_WORKER_STARTUP_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static BLOCKING_WORKER_BEFORE_CLAIM_SLOTS: OnceLock<Mutex<BTreeMap<String, Arc<PauseInner>>>> =
+    OnceLock::new();
+static BLOCKING_CALLBACK_ENTRY_SLOTS: OnceLock<Mutex<BTreeMap<String, Arc<PauseInner>>>> =
+    OnceLock::new();
+
+struct LabelCounterTable {
+    counts: Mutex<BTreeMap<String, usize>>,
+    cv: Condvar,
+    notify: Notify,
+}
+
+impl LabelCounterTable {
+    fn new() -> Self {
+        Self {
+            counts: Mutex::new(BTreeMap::new()),
+            cv: Condvar::new(),
+            notify: Notify::new(),
+        }
+    }
+
+    fn increment(&self, label: &str) {
+        {
+            let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+            *counts.entry(label.to_owned()).or_insert(0) += 1;
+            self.cv.notify_all();
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn count(&self, label: &str) -> usize {
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(label)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn reset(&self) {
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn reset_label(&self, label: &str) {
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(label);
+    }
+
+    async fn wait_async(&self, label: &str, min_count: usize) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.count(label) >= min_count {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn wait_blocking(&self, label: &str, min_count: usize, timeout: Duration) -> bool {
+        let counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if counts.get(label).copied().unwrap_or(0) >= min_count {
+            return true;
+        }
+        let (guard, _) = self
+            .cv
+            .wait_timeout_while(counts, timeout, |c| {
+                c.get(label).copied().unwrap_or(0) < min_count
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(label).copied().unwrap_or(0) >= min_count
+    }
+}
+
+static BLOCKING_LABEL_QUEUED: OnceLock<LabelCounterTable> = OnceLock::new();
+static BLOCKING_LABEL_WORKER_RETURNED: OnceLock<LabelCounterTable> = OnceLock::new();
+static BLOCKING_LABEL_CALLBACK_ENTERED: OnceLock<LabelCounterTable> = OnceLock::new();
+
+fn label_table(cell: &'static OnceLock<LabelCounterTable>) -> &'static LabelCounterTable {
+    cell.get_or_init(LabelCounterTable::new)
+}
+
+fn label_pause_map(
+    cell: &'static OnceLock<Mutex<BTreeMap<String, Arc<PauseInner>>>>,
+) -> &'static Mutex<BTreeMap<String, Arc<PauseInner>>> {
+    cell.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// RAII guard that disarms a label-keyed pause point and releases parked waiters on drop.
+pub(crate) struct LabelPauseGuard {
+    map: &'static Mutex<BTreeMap<String, Arc<PauseInner>>>,
+    label: String,
+    inner: Arc<PauseInner>,
+}
+
+impl Drop for LabelPauseGuard {
+    fn drop(&mut self) {
+        self.inner.release();
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&self.label)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.inner))
+        {
+            guard.remove(&self.label);
+        }
+    }
+}
+
+fn arm_label_slot(
+    map: &'static Mutex<BTreeMap<String, Arc<PauseInner>>>,
+    label: &str,
+) -> (LabelPauseGuard, PauseController) {
+    let inner = Arc::new(PauseInner::new());
+    {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.insert(label.to_owned(), Arc::clone(&inner)) {
+            prev.release();
+        }
+    }
+    let controller = PauseController {
+        inner: Arc::clone(&inner),
+    };
+    let guard = LabelPauseGuard {
+        map,
+        label: label.to_owned(),
+        inner,
+    };
+    (guard, controller)
+}
+
+fn current_label_slot(
+    map: &'static Mutex<BTreeMap<String, Arc<PauseInner>>>,
+    label: &str,
+) -> Option<Arc<PauseInner>> {
+    map.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(label)
+        .cloned()
+}
+
+/// Returns the configured release worker thread count for `runtime`.
+pub(crate) fn release_worker_count(runtime: &AttemptRuntime) -> usize {
+    runtime.lane_config().configured_slots.max(2)
+}
+
+/// Pauses all release worker threads at startup before their first `recv()`.
+pub(crate) fn arm_release_worker_startup() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&RELEASE_WORKER_STARTUP_SLOT))
+}
+
+pub(super) fn hit_release_worker_startup_blocking() {
+    if let Some(p) = current_slot(slot(&RELEASE_WORKER_STARTUP_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+/// Resets all per-label blocking handover counters (`queued`, `worker_returned`, `callback_entered`).
+pub(crate) fn reset_blocking_label_counts() {
+    label_table(&BLOCKING_LABEL_QUEUED).reset();
+    label_table(&BLOCKING_LABEL_WORKER_RETURNED).reset();
+    label_table(&BLOCKING_LABEL_CALLBACK_ENTERED).reset();
+}
+
+/// Resets per-label blocking handover counters for one `label`.
+pub(crate) fn reset_blocking_label_counts_for(label: &str) {
+    label_table(&BLOCKING_LABEL_QUEUED).reset_label(label);
+    label_table(&BLOCKING_LABEL_WORKER_RETURNED).reset_label(label);
+    label_table(&BLOCKING_LABEL_CALLBACK_ENTERED).reset_label(label);
+}
+
+pub(super) fn record_blocking_label_queued(label: &str) {
+    label_table(&BLOCKING_LABEL_QUEUED).increment(label);
+}
+
+pub(crate) fn blocking_label_queued_count(label: &str) -> usize {
+    label_table(&BLOCKING_LABEL_QUEUED).count(label)
+}
+
+pub(crate) async fn wait_blocking_label_queued(label: &str, min_count: usize) {
+    label_table(&BLOCKING_LABEL_QUEUED)
+        .wait_async(label, min_count)
+        .await;
+}
+
+pub(crate) fn wait_blocking_label_queued_blocking(
+    label: &str,
+    min_count: usize,
+    timeout: Duration,
+) -> bool {
+    label_table(&BLOCKING_LABEL_QUEUED).wait_blocking(label, min_count, timeout)
+}
+
+/// Pauses a blocking worker for `label` before its first permission/claim check.
+pub(crate) fn arm_blocking_worker_before_claim(label: &str) -> (LabelPauseGuard, PauseController) {
+    arm_label_slot(label_pause_map(&BLOCKING_WORKER_BEFORE_CLAIM_SLOTS), label)
+}
+
+pub(super) fn hit_blocking_worker_before_claim(label: &str) {
+    if let Some(p) = current_label_slot(label_pause_map(&BLOCKING_WORKER_BEFORE_CLAIM_SLOTS), label)
+    {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+/// Drop guard created at worker entry so every exit path (including abort/revoked/panic) records return.
+pub(super) struct BlockingWorkerReturnGuard {
+    label: String,
+}
+
+impl BlockingWorkerReturnGuard {
+    pub(super) fn new(label: String) -> Self {
+        Self { label }
+    }
+}
+
+impl Drop for BlockingWorkerReturnGuard {
+    fn drop(&mut self) {
+        label_table(&BLOCKING_LABEL_WORKER_RETURNED).increment(&self.label);
+    }
+}
+
+pub(crate) fn blocking_label_worker_returned_count(label: &str) -> usize {
+    label_table(&BLOCKING_LABEL_WORKER_RETURNED).count(label)
+}
+
+pub(crate) async fn wait_blocking_label_worker_returned(label: &str, min_count: usize) {
+    label_table(&BLOCKING_LABEL_WORKER_RETURNED)
+        .wait_async(label, min_count)
+        .await;
+}
+
+pub(crate) fn wait_blocking_label_worker_returned_blocking(
+    label: &str,
+    min_count: usize,
+    timeout: Duration,
+) -> bool {
+    label_table(&BLOCKING_LABEL_WORKER_RETURNED).wait_blocking(label, min_count, timeout)
+}
+
+/// Pauses at the first line of `f` (inside `catch_unwind`) for `label`.
+pub(crate) fn arm_blocking_callback_entry(label: &str) -> (LabelPauseGuard, PauseController) {
+    arm_label_slot(label_pause_map(&BLOCKING_CALLBACK_ENTRY_SLOTS), label)
+}
+
+pub(super) fn hit_blocking_callback_entry(label: &str) {
+    label_table(&BLOCKING_LABEL_CALLBACK_ENTERED).increment(label);
+    if let Some(p) = current_label_slot(label_pause_map(&BLOCKING_CALLBACK_ENTRY_SLOTS), label) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+pub(crate) fn blocking_label_callback_entered_count(label: &str) -> usize {
+    label_table(&BLOCKING_LABEL_CALLBACK_ENTERED).count(label)
+}
+
+pub(crate) async fn wait_blocking_label_callback_entered(label: &str, min_count: usize) {
+    label_table(&BLOCKING_LABEL_CALLBACK_ENTERED)
+        .wait_async(label, min_count)
+        .await;
+}
+
+pub(crate) fn wait_blocking_label_callback_entered_blocking(
+    label: &str,
+    min_count: usize,
+    timeout: Duration,
+) -> bool {
+    label_table(&BLOCKING_LABEL_CALLBACK_ENTERED).wait_blocking(label, min_count, timeout)
+}
+
+/// Observed disposition kind immediately after `GuardedMutation::guarded_without_receipt`
+/// in `run_image_acquire_attempt` (before `grant.ctx.check()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageAcquireDispositionKind {
+    ProvedAbort(super::exec_ctx::ExecAbortReason),
+    PendingRecovery,
+    Other,
+}
+
+static IMAGE_ACQUIRE_DISPOSITIONS: OnceLock<Mutex<Vec<ImageAcquireDispositionKind>>> =
+    OnceLock::new();
+
+pub(crate) fn record_image_acquire_disposition(kind: ImageAcquireDispositionKind) {
+    IMAGE_ACQUIRE_DISPOSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(kind);
+}
+
+pub(crate) fn observed_image_acquire_dispositions() -> Vec<ImageAcquireDispositionKind> {
+    IMAGE_ACQUIRE_DISPOSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(crate) fn clear_image_acquire_dispositions() {
+    IMAGE_ACQUIRE_DISPOSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
