@@ -842,6 +842,21 @@ function refuseCommand(message: string): never {
   );
 }
 
+/**
+ * A settlementMetaPatch that names a reserved protocol field is a protocol fault; any other
+ * field outside the closed patch shape is a spec conflict. Neither depends on a stored row.
+ */
+function refusePatch(rawPatch: Record<string, unknown>, what: string, detail: string): never {
+  const reserved = Object.keys(rawPatch).find((key) => PROTOCOL_ONLY_META_KEYS.has(key));
+  if (reserved !== undefined) {
+    refuseCommand(`${what} settlementMetaPatch cannot set reserved protocol field ${reserved}`);
+  }
+  throw new NanoHostDesiredObjectsRefusal(
+    'nanohost_object_spec_conflict',
+    `Invalid desired-object command: ${what} settlementMetaPatch is invalid: ${detail}.`
+  );
+}
+
 /** Closed parsed desired-object command (B-R1): every field present, no `undefined`, no raw patch. */
 export type ParsedDesiredObjectsCommand =
   | {
@@ -969,9 +984,7 @@ function parseWithdrawPatchShape(
   if (rawPatch === null) return null;
   const parsed = SandboxWithdrawPatchRawSchema.safeParse(rawPatch);
   if (!parsed.success) {
-    refuseCommand(
-      `withdrawal settlementMetaPatch is invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}`
-    );
+    refusePatch(rawPatch, 'withdrawal', parsed.error.issues[0]?.message ?? 'schema mismatch');
   }
   const data = parsed.data;
   if (
@@ -980,7 +993,7 @@ function parseWithdrawPatchShape(
     data.bridgeCloseObligationRegistered === undefined &&
     data.deleteObligationRegistered === undefined
   ) {
-    refuseCommand('withdrawal settlementMetaPatch names no field');
+    return null;
   }
   return {
     stopMode: data.stopMode === undefined ? null : data.stopMode,
@@ -1001,15 +1014,12 @@ function parseStagePatchShape(
   if (rawPatch === null) return null;
   const parsed = TransferStagePatchRawSchema.safeParse(rawPatch);
   if (!parsed.success) {
-    refuseCommand(
-      `stage-transfer settlementMetaPatch is invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}`
-    );
+    refusePatch(rawPatch, 'stage-transfer', parsed.error.issues[0]?.message ?? 'schema mismatch');
   }
   const { stagedExport, stagedCollect } = parsed.data;
-  if ((stagedExport === undefined) === (stagedCollect === undefined)) {
-    refuseCommand(
-      'stage-transfer settlementMetaPatch must name exactly one of stagedExport, stagedCollect'
-    );
+  if (stagedExport === undefined && stagedCollect === undefined) return null;
+  if (stagedExport !== undefined && stagedCollect !== undefined) {
+    refusePatch(rawPatch, 'stage-transfer', 'it names both stagedExport and stagedCollect');
   }
   if (stagedExport !== undefined) {
     return { kind: 'export', stagedExport: closeStagedExport(stagedExport) };
