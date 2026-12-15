@@ -74,6 +74,7 @@ import {
   pairedQueries,
   projectRuntimeCleanupView,
   retainedWorkspaceQueries,
+  workerRefusalPredecessor,
   workspaceQueries,
 } from './core-write-reads.js';
 import {
@@ -682,6 +683,7 @@ function executeSnapshot(
   if (
     request.queryName === 'core.scheduler-attempt' ||
     request.queryName === 'core.worker-attempt-status' ||
+    request.queryName === 'core.worker-refusal-predecessor' ||
     request.queryName === 'core.worker-refused-submission' ||
     request.queryName === 'core.worker-failure-close'
   ) {
@@ -704,6 +706,8 @@ function executeSnapshot(
         if (request.queryName === 'core.worker-failure-close')
           return { ...reply, value: readCoreWorkerFailureClose(core, attemptId) };
         const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+        if (request.queryName === 'core.worker-refusal-predecessor')
+          return { ...reply, value: workerRefusalPredecessor(core, attempt)?.attemptId ?? null };
         if (request.queryName === 'core.worker-attempt-status')
           return {
             ...reply,

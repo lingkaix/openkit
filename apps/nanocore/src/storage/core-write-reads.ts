@@ -270,6 +270,7 @@ import {
 } from './task-execution-census.js';
 import { readControlWorkObservations } from './work-observations.js';
 import {
+  readPublishedTurnRun,
   readQueuedSandboxTurn,
   readThreadResumeProof,
   reconstructDurableHarnessSessionSelection,
@@ -675,6 +676,10 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
       readonly attempt: SchedulerExecutionAttemptRecord;
       readonly finalIntake: boolean;
     };
+  };
+  readonly 'core.worker-refusal-predecessor': {
+    readonly params: { readonly attemptId: string; readonly path: string };
+    readonly result: string | null;
   };
   readonly 'core.worker-refused-submission': {
     readonly params: { readonly attemptId: string; readonly path: string };
@@ -1445,14 +1450,6 @@ export const nanoHostQueries = {
   'nanohost.launch-committed': hasParticipantLaunchOriginalCommit,
   'nanohost.worker-events': (sqlite: Database.Database, lineage: WorkerControlLineage) =>
     listWorkerControlAcceptedEvents({ sqlite }, lineage),
-  'nanohost.refusal-anchor': (
-    sqlite: Database.Database,
-    attemptId: string,
-    storageRef: string | null
-  ) => ({
-    anchor: getWorkerBackendSession({ sqlite }, attemptId),
-    hold: storageRef === null ? null : getWorkerStorageBinding({ sqlite }, { storageRef }),
-  }),
   'nanohost.image-environment': (
     sqlite: Database.Database,
     input: {
@@ -4224,8 +4221,45 @@ export const retainedWorkspaceQueries = {
     return { report, predecessor };
   },
 } as const;
+export function workerRefusalPredecessor(core: CoreDb, attempt: SchedulerExecutionAttemptRecord) {
+  return attempt.phase === 'open'
+    ? readReleasedSandboxRefusalPredecessor(core, attempt, attempt.attemptId)
+    : null;
+}
+
 export const workspaceQueries = {
   ...retainedWorkspaceQueries,
+  'nanohost.core-workspace-refusal-anchor': (
+    { core, sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    threadId: string,
+    turnId: string,
+    attemptId: string
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    const predecessor = workerRefusalPredecessor(core, attempt);
+    if (
+      !predecessor ||
+      attempt.workspaceId !== workspaceId ||
+      attempt.threadId !== threadId ||
+      attempt.turnId !== turnId
+    )
+      throw new Error('Release-refusal admission changed.');
+    const run = readPublishedTurnRun(workspaceDb.sqlite, { workspaceId, threadId, turnId });
+    if (!run || run.reservation.attemptId !== predecessor.attemptId)
+      throw new Error('No original refusal admission.');
+    const storage = run.launch.retainedStorage;
+    return {
+      predecessor,
+      launch: run.launch,
+      anchor: getWorkerBackendSession({ sqlite }, predecessor.attemptId),
+      hold: storage
+        ? getWorkerStorageBinding({ sqlite }, { storageRef: storage.storageRef })
+        : null,
+      original: requireSchedulerExecutionAttemptAdmissionContext(core, attemptId)
+        .workerStorageChoice,
+    };
+  },
   'nanohost.core-workspace-close-replay': (
     { core, sqlite, workspaceDb }: WorkspaceEvidence,
     workspaceId: string,
