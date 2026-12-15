@@ -1,10 +1,9 @@
 // W1-B clean room. Call the real Core store on its own thread. No Main journal
 // bridge or receipt cache: the subject is the B transaction, including load and apply.
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { Worker } from 'node:worker_threads';
-import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, expect } from 'vitest';
 import {
   identity,
@@ -237,68 +236,7 @@ export async function admitImageIntent(f: Awaited<ReturnType<typeof owner>>) {
   return meta!;
 }
 
-export const acquireInput = {
-  kind: 'upsert',
-  targetId,
-  object: {
-    id: objectId,
-    kind: 'image',
-    want: 'run',
-    spec: { operation: 'acquire', imageReference: imageDigest },
-  },
-};
-const body = Buffer.from('FROM scratch\n');
-const digest = `sha256:${createHash('sha256').update(body).digest('hex')}`;
-export const buildInput = {
-  kind: 'upsert',
-  targetId,
-  object: {
-    id: objectId,
-    kind: 'image',
-    want: 'run',
-    spec: {
-      operation: 'build',
-      contextRef: 'source',
-      contextDigest: imageDigest,
-      dockerfileDigest: digest,
-      dockerfileByteLength: body.length,
-      arguments: {},
-      argumentsDigest: imageDigest,
-      egress: [],
-      layerLimit: 4,
-      outputLimitBytes: 1048576,
-      timeLimitSeconds: 60,
-    },
-  },
-  blob: { digest, byteLength: body.length, contentBase64: body.toString('base64') },
-  settlementMeta: { ...identity, operation: 'image.build' },
-};
-export const sandboxSpec = (deleteRequestId = 'a'.repeat(64)) => {
-  const incarnationId = allocateEntityId('sbxi');
-  const attemptId = allocateEntityId('attempt');
-  return {
-    incarnationId,
-    sandboxId: incarnationId,
-    attemptId,
-    leaseId: attemptId,
-    packageSnapshotId: 'pkg_ds',
-    backendSessionId: incarnationId,
-    originPhysicalEpoch: physicalEpoch,
-    createRequestId: createHash('sha256').update(incarnationId).digest('hex'),
-    deleteRequestId,
-    imageDigest,
-    sandboxBindingRef: `bind-${incarnationId}`,
-    sandboxIntegrationBindingRef: `int-${incarnationId}`,
-    policyIntent: { additionalNetworkEndpoints: [], additionalFilesystemGrants: [] },
-    storage: {
-      attachmentGeneration: 1,
-      layoutDigest: imageDigest,
-      scopeDigest: imageDigest,
-      storageRef: `wst_${incarnationId}`,
-      targets: [{ target: '/openkit/threads', volumeRef: `vol_${incarnationId}` }],
-    },
-  };
-};
+export { acquireInput, buildInput, sandboxSpec } from './w1-b-inputs.fixture.js';
 export const failed = {
   id: objectId,
   kind: 'image',
