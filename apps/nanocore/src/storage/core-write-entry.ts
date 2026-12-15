@@ -902,6 +902,7 @@ export function createCoreWriteEntry<
   };
 
   const workspacePeerQueries = {
+    'nanohost.core-workspace-unknown-image': true,
     'nanohost.core-workspace-provenance': true,
     'nanohost.core-workspace-release-proof': true,
     'nanohost.core-workspace-create-proof': true,

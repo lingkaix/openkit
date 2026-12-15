@@ -162,15 +162,15 @@ export function scheduledHistoryPublicationIssue(
 }
 
 /** Check the original poll, including its exact live launch and package, on both delivery and recovery. */
-export function validatePollSource(
+export async function validatePollSource(
   input: Pick<Dependencies, 'store' | 'schedules'>,
   source: PollSource,
   entry: CoreSchedulerQueueEntry,
   occurrence: RecurringOccurrence
 ) {
   const coreDb = input.schedules.coreDb;
+  const session = await readOccupiedWorker(coreDb, source);
   const turn = readScheduledTurn(input.store, entry);
-  const session = readOccupiedWorker(coreDb, source);
   if (
     occurrence.snapshot.threadId !== source.threadId ||
     occurrence.turnId !== source.turnId ||
@@ -289,7 +289,7 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
   }
   if (r.outcome) return r;
   let externalAdmission: Start['externalAdmission'];
-  let recheckPoll: (() => void) | undefined;
+  let recheckPoll: (() => Promise<void>) | undefined;
   if (r.source.kind === 'event') {
     const latest = await schedules.occurrence(workspaceId, { queueEntryId: r.queueEntryId });
     if (!latest || !isDeepStrictEqual({ ...latest, outcome: null }, r)) throw hold();
@@ -297,7 +297,7 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
     const originalPoll = await readOriginalEventPoll(schedules, r);
     if (originalPoll) {
       const { pollEntry, poll } = originalPoll;
-      const resident = input.pollSource ? null : readOccupiedWorker(db, pollEntry);
+      const resident = input.pollSource ? null : await readOccupiedWorker(db, pollEntry);
       const source =
         input.pollSource ??
         (resident?.environmentPackageSnapshotId
@@ -340,10 +340,10 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
       throw hold();
     checkVisibility = true;
   };
-  const validateAdmissionSource = () => {
+  const validateAdmissionSource = async () => {
     if (r.source.kind === 'event') {
       if (!recheckPoll) throw deniedPoll();
-      recheckPoll();
+      await recheckPoll();
     }
     if (
       !currentWorkspaceAuthority(

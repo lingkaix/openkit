@@ -11,7 +11,6 @@ import {
   StoredTaskSteerDispositionV1ReaderSchema,
   type TaskSteerDisposition,
 } from '../storage/retained-work-items-v1.js';
-import { requireNanoHostExecutionAttempt } from './nanohost-attempt-records.js';
 
 /** Retains one definite pre-dispatch failure with its existing public error semantics. */
 export function taskSteerRefusal(
@@ -44,7 +43,7 @@ export function readTaskSteerState(
     readonly coreDb?: CoreDb | undefined;
     readonly inputHash?: string | undefined;
     readonly evidence?:
-      | import('../storage/core-write-reads.js').CoreWriteReadQueryMap['nanohost.steer-evidence']['result']
+      | import('../storage/core-write-reads.js').CoreWriteReadQueryMap['nanohost.core-steer-evidence']['result']
       | undefined;
   } = {}
 ) {
@@ -79,7 +78,8 @@ export function readTaskSteerState(
           ['queued', 'dispatched', 'settled'].includes(row.state)
         ) {
           const command = JSON.parse(row.command) as Record<string, unknown>;
-          const attempt = requireNanoHostExecutionAttempt(live.coreDb, row.attempt);
+          const attempt = row.lease;
+          if (!attempt) return unknown;
           const deadline =
             attempt.lastAcceptedHeartbeatAt === null
               ? attempt.startupDeadline

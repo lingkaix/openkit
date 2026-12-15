@@ -566,31 +566,7 @@ const localOwnerQueries = {
     isWorkspaceWorkerStorageProvedAbsent({ sqlite }, workspaceId),
   'nanohost.rejected-evidence': (sqlite: Database.Database, workspaceId: string) =>
     listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, workspaceId),
-  'nanohost.steer-evidence': (sqlite: Database.Database, workspaceId: string, threadId: string) =>
-    drizzle(
-      sqlite
-    ).all(sql`SELECT b.occupied_turn_id AS turnId, h.schema_version AS version,h.operation,h.operation_state AS state,
-          h.command_body_json AS command,h.result_json AS result,
-          b.occupied_attempt_id AS attempt,b.harness_handle_id AS binding,b.launch_id AS session,
-          b.next_turn_sequence AS sequence
-          FROM harness_residency b
-          JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
-          JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-          JOIN nanohost_runtime_targets t ON t.target_id=s.runtime_target_id
-          WHERE b.workspace_id=${workspaceId} AND b.thread_id=${threadId} AND h.operation='turn.steer' AND b.occupied_turn_id IS NOT NULL
-            AND t.ready=1 AND t.fresh_empty=1 AND t.predecessor_fenced=1
-            AND t.physical_epoch=s.origin_physical_epoch AND h.lifecycle_state='open'`) as {
-      turnId: string;
-      version: number;
-      operation: string;
-      state: string;
-      command: string;
-      result: string | null;
-      attempt: string;
-      binding: string;
-      session: string;
-      sequence: number;
-    }[],
+
   'communication.binding': readCommunicationBinding,
   'communication.account': readCommunicationBindingForAccount,
   'communication.challenge-user': readPairingChallengeUser,
@@ -1268,6 +1244,66 @@ function releaseProof(
   return physical;
 }
 const pairedQueries = {
+  'nanohost.core-steer-evidence': (pair: NativeCorePair, workspaceId: string, threadId: string) => {
+    const { sqlite } = pair;
+    const rows = drizzle(
+      sqlite
+    ).all(sql`SELECT b.occupied_turn_id AS turnId, h.schema_version AS version,h.operation,h.operation_state AS state,
+          h.command_body_json AS command,h.result_json AS result,
+          b.occupied_attempt_id AS attempt,b.harness_handle_id AS binding,b.launch_id AS session,
+          b.next_turn_sequence AS sequence
+          FROM harness_residency b
+          JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
+          JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
+          JOIN nanohost_runtime_targets t ON t.target_id=s.runtime_target_id
+          WHERE b.workspace_id=${workspaceId} AND b.thread_id=${threadId} AND h.operation='turn.steer' AND b.occupied_turn_id IS NOT NULL
+            AND t.ready=1 AND t.fresh_empty=1 AND t.predecessor_fenced=1
+            AND t.physical_epoch=s.origin_physical_epoch AND h.lifecycle_state='open'`) as {
+      turnId: string;
+      version: number;
+      operation: string;
+      state: string;
+      command: string;
+      result: string | null;
+      attempt: string;
+      binding: string;
+      session: string;
+      sequence: number;
+    }[];
+    return rows.map((row) => {
+      try {
+        const {
+          lastAcceptedHeartbeatAt,
+          startupDeadline,
+          heartbeatDeadline,
+          phase,
+          recoveryState,
+          workspaceId,
+          threadId,
+          turnId,
+          launchId,
+          inputRef,
+        } = submittedAttempt(pair, row.attempt);
+        return {
+          ...row,
+          lease: {
+            lastAcceptedHeartbeatAt,
+            startupDeadline,
+            heartbeatDeadline,
+            phase,
+            recoveryState,
+            workspaceId,
+            threadId,
+            turnId,
+            launchId,
+            inputRef,
+          },
+        };
+      } catch {
+        return { ...row, lease: null };
+      }
+    });
+  },
   'nanohost.core-provenance': harnessProvenance,
   'nanohost.core-release-proof': (
     pair: NativeCorePair,
@@ -2122,6 +2158,39 @@ const pairedQueries = {
 } as const;
 type WorkspaceEvidence = NativeCorePair & { workspaceDb: WorkspaceDb };
 const workspaceQueries = {
+  'nanohost.core-workspace-unknown-image': (
+    { core, sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    attempt: ReturnType<typeof requireSchedulerExecutionAttempt>
+  ) => {
+    if (
+      attempt.workspaceId !== workspaceId ||
+      !isDeepStrictEqual(attempt, requireSchedulerExecutionAttempt(core, attempt.attemptId))
+    )
+      throw new Error('Original image attempt changed.');
+    const retained = readNanoHostCleanupOnly(sqlite, attempt);
+    if (!retained) return false;
+    const { session } = retained;
+    const target = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
+    if (!target) return false;
+    const pkg = findNamedAgentEnvironmentPackageSnapshot(
+      workspaceDb,
+      workspaceId,
+      session.launchId,
+      session.packageSnapshotId
+    );
+    return (
+      !!pkg &&
+      readNanoHostInitialImageDecision(
+        workspaceDb,
+        pkg.snapshot,
+        attempt,
+        session,
+        target,
+        new Date().toISOString()
+      ) === 'unknown-hold'
+    );
+  },
   'nanohost.core-workspace-release-proof': (
     pair: WorkspaceEvidence,
     workspaceId: string,
