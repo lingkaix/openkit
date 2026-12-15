@@ -2689,10 +2689,11 @@ function decideApplySync(
     observedUpdates.push({ record: toStoredRecord(nextRecord), status, wasSettled });
   }
 
-  // 6. Close omitted previously-sent `Forget` rows (`forgottenAt = observedAt`).
+  // 6. Close omitted previously-sent `Forget` rows (`forgottenAt = observedAt`) and bump revision when membership changes.
   for (const objectId of closableOmittedIds) {
     const row = workingById.get(objectId);
     if (row === undefined || row.forgottenAt !== null) continue;
+    bumpRevisionOnce();
     const closedRecord: DesiredObjectRecordState = {
       ...row,
       forgottenAt: observedAt,
@@ -2707,6 +2708,18 @@ function decideApplySync(
     ) {
       blobPruneDigests.push(row.spec.dockerfileDigest);
     }
+  }
+
+  // B-R4: Same physical Epoch with a new connectionGeneration changes the canonical desired-set bytes
+  // (session.connectionGeneration is part of canonical_bytes in host_kernel.rs:538-544).
+  // Bump revision whenever the reply would reuse an older sent revision so the Host never flags desired_revision_conflict.
+  if (
+    lastSync !== null &&
+    lastSync.epoch === inventory.session.physicalEpoch &&
+    lastSync.generation !== inventory.session.connectionGeneration &&
+    nextRevision <= lastSync.sentRevision
+  ) {
+    nextRevision = Math.max(nextRevision, lastSync.sentRevision) + 1;
   }
 
   // 7. Build emitted snapshot, stamp first-emission sent revisions and exposure (0 -> 1) in ONE pass.
