@@ -35,6 +35,10 @@ use crate::epoch_runtime::tests::{
 };
 use crate::durable_store::tests::{stored_layout, test_store};
 
+#[cfg(target_os = "linux")]
+#[path = "host_u3_session_tests.rs"]
+mod host_u3_session_tests;
+
 const ADMIT: &str = "/api/nanohost/transport/session/admit";
 const READINESS: &str = "/api/nanohost/transport/session/readiness";
 const EXCHANGE: &str = "/api/nanohost/transport/objects/exchange";
@@ -461,6 +465,9 @@ pub(crate) enum Reply {
     /// Delay one exchange ACK without blocking other HTTP/2 streams.
     Held(tokio::sync::oneshot::Receiver<()>, Value),
 
+    /// Keep this stream open without replying. Other streams can still progress.
+    Pending,
+    Reset,
     /// Closes the physical connection without an answer: the response is lost.
     Close,
 }
@@ -475,6 +482,13 @@ pub(crate) struct CorePeer {
     pub(crate) version: tokio::sync::watch::Receiver<usize>,
     accept: tokio::task::JoinHandle<()>,
     first_connection: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
+    // Count physical dials, not just requests which got as far as admission.
+    dials: Arc<Mutex<Vec<AcceptedDial>>>,
+}
+
+struct AcceptedDial {
+    connection: tokio::task::AbortHandle,
+    commits_returned: usize,
 }
 
 impl CorePeer {
@@ -487,6 +501,29 @@ impl CorePeer {
     /// Reopens the peer without lowering the durable connection generation.
     async fn start_after(
         previous_generation: usize,
+        mut script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
+    ) -> Self {
+        Self::start_scripted(previous_generation, move |request, prior| {
+            if request.path == READINESS {
+                Reply::Status(204)
+            } else {
+                script(request, prior)
+            }
+        })
+        .await
+    }
+
+    /// Keep real admission but let the test choose the readiness response too.
+    async fn start_scripted(
+        previous_generation: usize,
+        script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
+    ) -> Self {
+        Self::listen(previous_generation, false, script).await
+    }
+
+    async fn listen(
+        previous_generation: usize,
+        single: bool,
         script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -498,10 +535,13 @@ impl CorePeer {
         let log = seen.clone();
         let first_connection = Arc::new(std::sync::OnceLock::new());
         let first = first_connection.clone();
+        let dials = Arc::new(Mutex::new(Vec::new()));
+        let accepted = dials.clone();
         let accept = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             let mut index = 0;
             while let Ok((socket, _)) = listener.accept().await {
+                let commits_returned = crate::exec_core::test_points::readiness_commit_return_count();
                 let task = connections.spawn(serve_connection(
                     socket,
                     index,
@@ -510,8 +550,16 @@ impl CorePeer {
                     changed.clone(),
                     script.clone(),
                 ));
+                accepted.lock().unwrap().push(AcceptedDial {
+                    connection: task.clone(),
+                    commits_returned,
+                });
                 if index == 0 {
                     first.set(task).unwrap();
+                }
+                // Do not let a successor ACK overwrite the generation under test.
+                if single {
+                    std::future::pending::<()>().await;
                 }
                 index += 1;
             }
@@ -522,6 +570,7 @@ impl CorePeer {
             version,
             accept,
             first_connection,
+            dials,
         }
     }
 
@@ -589,8 +638,6 @@ async fn serve_connection(
                             "mayCarryWork": true,
                             "role": "authoritative"
                         }))
-                    } else if path == READINESS {
-                        Reply::Status(204)
                     } else {
                         let previous = log.lock().unwrap().clone();
                         let mut script = script.lock().unwrap();
@@ -599,6 +646,11 @@ async fn serve_connection(
                     log.lock().unwrap().push(seen);
                     changed.send_modify(|version| *version += 1);
                 let (status, payload) = match reply {
+                    Reply::Pending => std::future::pending().await,
+                    Reply::Reset => {
+                        respond.send_reset(h2::Reason::CANCEL);
+                        return false;
+                    }
                     Reply::Close => return true,
                     Reply::Status(status) => (status, None),
                     Reply::Json(body) => (200, Some(body)),
@@ -2179,7 +2231,8 @@ pub(crate) fn start(
     assert_eq!(session.control.kernel_exec_id_for(&grant.key), Some(attempt));
     let observed = DispatchedAttempt::from(&grant);
     let spawn = ControlAction::SpawnAttempt { grant, loans };
-    assert!(session.apply_control_actions(vec![spawn], authority, sender).is_ok());
+    let sender = sender.cloned().map(crate::epoch_runtime::SessionSender::for_test);
+    assert!(session.apply_control_actions(vec![spawn], authority, sender.as_ref()).is_ok());
     observed
 }
 

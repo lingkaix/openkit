@@ -33,11 +33,11 @@ use crate::workers::{OpenShellTransferClient, TransferImportFetcher, TransferImp
         FixtureRoot(path)
     }
 
-    fn session(label: &str) -> (FixtureRoot, crate::SessionControlLoop) {
+    fn session(label: &str) -> (FixtureRoot, EpochCoordinator, crate::SessionControlLoop) {
         let dir = root(label);
         let (host, _) = EpochCoordinator::collection_fixture(&dir.0);
         let s = f::open_session(&dir.0, &dir.0.join("receipts"), &host);
-        (dir, s)
+        (dir, host, s)
     }
 
     fn withdraw(s: &mut crate::SessionControlLoop, grant: &f::DispatchedAttempt) {
@@ -180,7 +180,7 @@ use crate::workers::{OpenShellTransferClient, TransferImportFetcher, TransferImp
     fn approved_stop_can_close_ingress_with_ordinary_pool_busy() {
         tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1)
             .build().unwrap().block_on(async {
-            let (dir, mut s) = session("release");
+            let (dir, _host, mut s) = session("release");
             let ingress = crate::epoch_runtime::DockerIngress::start(
                 &dir.0.join("gate"), &dir.0.join("unused")).unwrap();
             ingress.finish_startup().unwrap();
@@ -243,7 +243,7 @@ use crate::workers::{OpenShellTransferClient, TransferImportFetcher, TransferImp
 
     #[tokio::test]
     async fn local_staging_refusal_is_not_a_sent_import() {
-        let (_dir, mut s) = session("local");
+        let (_dir, _host, mut s) = session("local");
         f::resident(&mut s, "native-id".into());
         let name = crate::contract::sandbox_name(ID).unwrap();
         let (sdk, gateway) = crate::epoch_runtime::tests::create_gateway_fixture_for(
@@ -286,7 +286,7 @@ use crate::workers::{OpenShellTransferClient, TransferImportFetcher, TransferImp
     async fn settled_stop_with_spare_capacity_does_not_consume_aggregate() {
         use crate::exec_core::GuardedReceiptSettlement;
         use crate::exec_core::ControlAction;
-        let (_dir, mut s) = session("spare");
+        let (_dir, _host, mut s) = session("spare");
         f::resident(&mut s, "native-id".into());
         let object = crate::boundary_tests::release_recut_tests::sandbox(ID, HostObjectWant::Absent);
         let key = ReceiptKey::Stop {

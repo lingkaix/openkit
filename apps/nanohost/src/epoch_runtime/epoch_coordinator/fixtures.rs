@@ -18,11 +18,11 @@ use crate::durable_store::{ImageStore, PersistentVolumeStore};
 
 use super::{
     DockerImageBackend, EpochCoordinator, EpochFault, EpochIncarnationBindings,
-    EpochMemberMonitor, FenceCompletionLatch, FileEffectRequest, LifecycleEffectError,
-    LifecycleEffectKind, LifecycleEffectOutput, LifecycleEffectRequest, MemberFailureSignal,
-    NanoHostOpenShellClient, OpenSandboxBridge, OuterRouteProjection, ReservedCreate,
-    RetainedExportResult, StopIncarnationError, StorageMount, WorkerBootstrapMonitor,
-    WorkerBootstrapRequest, observe_fresh_writer_renewal, openshell_create_gateway_fixture_for,
+    EpochMemberMonitor, FenceCompletionLatch, LifecycleEffectError, LifecycleEffectKind,
+    LifecycleEffectOutput, LifecycleEffectRequest, MemberFailureSignal, NanoHostOpenShellClient,
+    OpenSandboxBridge, OuterRouteProjection, ReservedCreate, StopIncarnationError, StorageMount,
+    WorkerBootstrapMonitor, WorkerBootstrapRequest, observe_fresh_writer_renewal,
+    openshell_create_gateway_fixture_for,
 };
 
 impl EpochCoordinator {
@@ -131,7 +131,7 @@ impl EpochCoordinator {
                     .unwrap(),
                 image_backend: DockerImageBackend::new(root.join("missing-docker")),
                 persistent_volumes,
-                renewed_writer_proof: None,
+                enable_state: super::EpochEnableState::Done,
                 credential_carrier: None,
                 static_provider_bindings: Vec::new(),
                 physical_epoch: "hepoch_019af584-0000-7abc-8123-456789abcdef".into(),
@@ -421,6 +421,23 @@ impl EpochCoordinator {
         );
     }
 
+    /// Transfers a real monitored child and live `InspectionState` directly to the shipping Epoch
+    /// monitor without dropping an older monitor holding the same `InspectionState`.
+    #[allow(dead_code)]
+    pub(crate) fn fixture_invalidation_reports_with_inspection(
+        &mut self,
+        marker: PathBuf,
+        child: Child,
+        inspection: Arc<crate::observe::InspectionState>,
+    ) {
+        self.monitor = EpochMemberMonitor::start_with_namespaces(
+            vec![child],
+            None,
+            marker,
+            Some(inspection),
+        );
+    }
+
     /// Installs an InspectionState so a transport-only fixture can report live Sandboxes across reconnect.
     pub(crate) fn fixture_attach_inspection_state(
         &mut self,
@@ -511,16 +528,6 @@ impl EpochCoordinator {
         )
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn export_file(
-        &mut self,
-        request: &FileEffectRequest,
-        terminal_barrier_proved: bool,
-        final_status: bool,
-    ) -> Result<Option<RetainedExportResult>, &'static str> {
-        self.export_file_inner(request, terminal_barrier_proved, final_status)
-    }
-
     // Boundary-test fixture helpers for the six Epoch scenarios in boundary_tests/epoch_scenario_tests.rs.
 
     pub(crate) fn fixture_create_ready_timeout(&mut self, timeout: Duration) {
@@ -543,7 +550,7 @@ impl EpochCoordinator {
             deadline,
         )?;
         if install {
-            self.renewed_writer_proof = Some(proof);
+            self.enable_state = super::EpochEnableState::Pending(proof);
         }
         Ok(())
     }

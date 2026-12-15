@@ -11,10 +11,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use bytes::Bytes;
 use serde_json::{Value, json};
 
-use crate::exec_core::{AttemptHandle, AttemptWorkResult};
+use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
 use crate::exec_core::{ExecAbortReason, ExecCtx};
 use crate::exec_core::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
 use crate::exec_core::{
@@ -135,7 +134,7 @@ pub trait TransferImportFetcher: Send + Sync {
 #[derive(Clone)]
 pub struct H2TransferImportFetcher {
     pub authority: String,
-    pub sender: h2::client::SendRequest<Bytes>,
+    pub sender: crate::session::SessionSender,
 }
 
 impl TransferImportFetcher for H2TransferImportFetcher {
@@ -147,12 +146,12 @@ impl TransferImportFetcher for H2TransferImportFetcher {
         staging_root: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<(RawImportEntry, Option<Value>), &'static str>> + Send + 'a>> {
         let authority = self.authority.clone();
-        let mut sender = self.sender.clone();
+        let sender = self.sender.clone();
         Box::pin(async move {
             crate::session::EstablishedOuterSession::fetch_transfer_import_bytes(
                 ctx,
                 &authority,
-                &mut sender,
+                &sender,
                 object_id,
                 staging_root,
                 false,
@@ -179,7 +178,7 @@ pub trait TransferExportUploader: Send + Sync {
 #[derive(Clone)]
 pub struct H2TransferExportUploader {
     pub authority: String,
-    pub sender: h2::client::SendRequest<Bytes>,
+    pub sender: crate::session::SessionSender,
 }
 
 impl TransferExportUploader for H2TransferExportUploader {
@@ -191,12 +190,12 @@ impl TransferExportUploader for H2TransferExportUploader {
         retained: &'a RetainedExportResult,
     ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>> {
         let authority = self.authority.clone();
-        let mut sender = self.sender.clone();
+        let sender = self.sender.clone();
         Box::pin(async move {
             crate::session::EstablishedOuterSession::upload_transfer_export_bytes(
                 ctx,
                 &authority,
-                &mut sender,
+                &sender,
                 object_id,
                 max_byte_length,
                 retained,
@@ -241,6 +240,7 @@ pub trait SandboxTransferClient: Send + Sync {
 
     fn observe_credential_mounts<'a>(
         &'a self,
+        handle: &'a AttemptHandle,
         ctx: &'a ExecCtx,
         sandbox_id: &'a str,
         sandbox_name: &'a str,
@@ -334,13 +334,14 @@ impl SandboxTransferClient for OpenShellTransferClient {
 
     fn observe_credential_mounts<'a>(
         &'a self,
+        handle: &'a AttemptHandle,
         ctx: &'a ExecCtx,
         sandbox_id: &'a str,
         sandbox_name: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, ExecAbortReason>> + Send + 'a>> {
         Box::pin(async move {
             ctx.run_cancellable(crate::observe::Observation::credential_mounts(
-                ctx,
+                handle,
                 &self.docker_socket,
                 sandbox_id,
                 sandbox_name,
@@ -493,7 +494,7 @@ impl TransferImportWorkerDeps {
         owner_bridge: super::sandbox_worker::OwnerControlBridge,
         file_staging_root: PathBuf,
         vault: StandingResourceVault,
-        h2_endpoint: Option<(&str, &h2::client::SendRequest<Bytes>)>,
+        h2_endpoint: Option<(&str, &crate::session::SessionSender)>,
     ) -> Self {
         let sandbox_client = Arc::new(OpenShellTransferClient {
             client,
@@ -531,7 +532,7 @@ impl TransferExportWorkerDeps {
         physical_epoch: String,
         docker_socket: PathBuf,
         file_staging_root: PathBuf,
-        h2_endpoint: Option<(&str, &h2::client::SendRequest<Bytes>)>,
+        h2_endpoint: Option<(&str, &crate::session::SessionSender)>,
     ) -> Self {
         let sandbox_client = Arc::new(OpenShellTransferClient {
             client,
@@ -1316,7 +1317,7 @@ pub async fn run_transfer_import_attempt(
                                     |_ctx| async { ValidateDecision::Proceed(()) },
                                     move |_ctx, ()| async move {
                                         let mut carrier_guard = carrier_guard;
-                                        let Some(mut carrier) = carrier_guard.carrier.take() else {
+                                        let Some(carrier) = carrier_guard.carrier.take() else {
                                             return IssueResult::ProvedPreDispatchFailure {
                                                 cause: "credential carrier proof unavailable"
                                                     .to_owned(),
@@ -1325,9 +1326,11 @@ pub async fn run_transfer_import_attempt(
                                                 outcome_digest: String::new(),
                                             };
                                         };
-                                        let deliver_res = handle_for_deliver
-                                            .run_blocking("transfer.import.credential", move || {
-                                                let res = match replace_parts {
+                                        let (returned_carrier, deliver_res) = handle_for_deliver
+                                            .run_blocking_with_loan(
+                                                "transfer.import.credential",
+                                                carrier,
+                                                move |carrier| match replace_parts {
                                                     Some((addr, expected_rcpt, rcpt)) => {
                                                         carrier.replace_secret(
                                                             &sandbox_name_for_deliver,
@@ -1344,31 +1347,26 @@ pub async fn run_transfer_import_attempt(
                                                         &view_for_deliver,
                                                         &digest_for_deliver,
                                                     ),
-                                                };
-                                                (carrier, res)
-                                            })
+                                                },
+                                            )
                                             .await;
+                                        carrier_guard.carrier = Some(returned_carrier);
                                         match deliver_res {
-                                            Ok((returned_carrier, Ok(mount))) => {
+                                            Ok(Ok(mount)) => {
                                                 started_for_deliver.store(true, Ordering::SeqCst);
-                                                carrier_guard.carrier = Some(returned_carrier);
                                                 IssueResult::Proved {
-                                                    value: mount,
+                                                    value: Ok(mount),
                                                     settlement: None,
                                                 }
                                             }
-                                            Ok((returned_carrier, Err(err)))
-                                                if err.is_post_write_uncertain() =>
-                                            {
+                                            Ok(Err(err)) if err.is_post_write_uncertain() => {
                                                 started_for_deliver.store(true, Ordering::SeqCst);
-                                                carrier_guard.carrier = Some(returned_carrier);
                                                 IssueResult::Uncertain {
                                                     what: err.message().to_owned(),
                                                     inspection: "inspect_sandbox_state".to_owned(),
                                                 }
                                             }
-                                            Ok((returned_carrier, Err(err))) => {
-                                                carrier_guard.carrier = Some(returned_carrier);
+                                            Ok(Err(err)) => {
                                                 IssueResult::ProvedPreDispatchFailure {
                                                     cause: err.message().to_owned(),
                                                     storage_evidence:
@@ -1376,7 +1374,13 @@ pub async fn run_transfer_import_attempt(
                                                     outcome_digest: String::new(),
                                                 }
                                             }
-                                            Err(_) => {
+                                            Err(BlockingError::Aborted(abort)) => {
+                                                IssueResult::Proved {
+                                                    value: Err(abort),
+                                                    settlement: None,
+                                                }
+                                            }
+                                            Err(BlockingError::Failed(_)) => {
                                                 started_for_deliver.store(true, Ordering::SeqCst);
                                                 IssueResult::Uncertain {
                                                     what: "transfer.import credential worker panicked"
@@ -1392,10 +1396,14 @@ pub async fn run_transfer_import_attempt(
                                 loans.carrier = Some(carrier_handle);
                                 let delivered = match disposition.into_kind() {
                                     DispositionKind::ProvedOutcome {
-                                        value: Some(mount),
+                                        value: Some(Ok(mount)),
                                         ..
                                     } => Ok(mount),
-                                    DispositionKind::NoIssue {
+                                    DispositionKind::ProvedOutcome {
+                                        value: Some(Err(abort)),
+                                        ..
+                                    }
+                                    | DispositionKind::NoIssue {
                                         abort: Some(abort), ..
                                     } => {
                                         verify_view.zero_now();
@@ -1427,6 +1435,7 @@ pub async fn run_transfer_import_attempt(
                                         let rows = match deps
                                             .sandbox_client
                                             .observe_credential_mounts(
+                                                &handle,
                                                 &grant.ctx,
                                                 &sandbox.id,
                                                 &sandbox.name,
@@ -2377,6 +2386,7 @@ mod tests {
 
         fn observe_credential_mounts<'a>(
             &'a self,
+            _handle: &'a AttemptHandle,
             _ctx: &'a ExecCtx,
             _sandbox_id: &'a str,
             _sandbox_name: &'a str,

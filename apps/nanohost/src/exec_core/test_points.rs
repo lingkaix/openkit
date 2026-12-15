@@ -6,13 +6,14 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types, dead_code)]
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use super::attempt_runtime::AttemptLoans;
+use super::attempt_runtime::{AttemptLoans, AttemptRuntime};
 use super::capabilities::{
     AttemptOp, SandboxStorageTuple, StandingCustodyHandle, StandingCustodyId,
 };
@@ -112,51 +113,18 @@ impl PauseController {
         self.inner.arrived.load(Ordering::SeqCst)
     }
 
-    /// Waits synchronously until at least `count` callers have arrived, or `timeout` elapses.
-    pub(crate) fn wait_arrived_count_blocking(&self, count: usize, timeout: Duration) -> bool {
-        let mut arrived = self
-            .inner
-            .sync_arrived_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let deadline = std::time::Instant::now() + timeout;
-        while *arrived < count {
-            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
-                return false;
-            };
-            let (next, res) = self
-                .inner
-                .sync_arrived_cv
-                .wait_timeout(arrived, rem)
-                .unwrap_or_else(|e| e.into_inner());
-            arrived = next;
-            if res.timed_out() && *arrived < count {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Waits asynchronously until at least `count` callers arrive at this pause point.
-    pub(crate) async fn wait_arrived_count(&self, count: usize) {
-        loop {
-            let notified = self.inner.async_arrived.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.inner.arrived.load(Ordering::SeqCst) >= count {
-                return;
-            }
-            notified.await;
-        }
-    }
-
     /// Waits asynchronously until at least one caller arrives at this pause point.
     pub(crate) async fn wait_arrived(&self) {
+        self.wait_arrived_n(1).await;
+    }
+
+    /// Waits asynchronously until at least `target` callers have arrived at this pause point.
+    pub(crate) async fn wait_arrived_n(&self, target: usize) {
         loop {
             let notified = self.inner.async_arrived.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.inner.arrived.load(Ordering::SeqCst) > 0 {
+            if self.inner.arrived.load(Ordering::SeqCst) >= target {
                 return;
             }
             notified.await;
@@ -165,21 +133,26 @@ impl PauseController {
 
     /// Waits synchronously up to `timeout` until at least one caller arrives.
     pub(crate) fn wait_arrived_blocking(&self, timeout: Duration) -> bool {
+        self.wait_arrived_n_blocking(1, timeout)
+    }
+
+    /// Waits synchronously up to `timeout` until at least `target` callers have arrived.
+    pub(crate) fn wait_arrived_n_blocking(&self, target: usize, timeout: Duration) -> bool {
         let mut count = self
             .inner
             .sync_arrived_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if *count > 0 {
+        if *count >= target {
             return true;
         }
         let (guard, _) = self
             .inner
             .sync_arrived_cv
-            .wait_timeout_while(count, timeout, |c| *c == 0)
+            .wait_timeout_while(count, timeout, |c| *c < target)
             .unwrap_or_else(|e| e.into_inner());
         count = guard;
-        *count > 0
+        *count >= target
     }
 
     /// Releases all callers blocked at this pause point.
@@ -867,92 +840,160 @@ pub(crate) fn reset_secret_zero_now_try_lock_count() {
     SECRET_ZERO_NOW_TRY_LOCKS.with(|c| c.set(0));
 }
 
-// === 16. R2-3 claim-vs-withdrawal points (release worker startup + per-label blocking lifecycle) ===
+// === 16. R2-3 claim-gate observation & pause points ===
 
 static RELEASE_WORKER_STARTUP_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
-static BLOCKING_LABEL_BEFORE_CLAIM_SLOTS: OnceLock<
-    Mutex<std::collections::BTreeMap<String, Arc<PauseInner>>>,
-> = OnceLock::new();
-static BLOCKING_LABEL_CALLBACK_ENTRY_SLOTS: OnceLock<
-    Mutex<std::collections::BTreeMap<String, Arc<PauseInner>>>,
-> = OnceLock::new();
+static BLOCKING_WORKER_BEFORE_CLAIM_SLOTS: OnceLock<Mutex<BTreeMap<String, Arc<PauseInner>>>> =
+    OnceLock::new();
+static BLOCKING_CALLBACK_ENTRY_SLOTS: OnceLock<Mutex<BTreeMap<String, Arc<PauseInner>>>> =
+    OnceLock::new();
 
-#[derive(Default)]
-struct BlockingLabelCounters {
-    queued: std::collections::BTreeMap<String, usize>,
-    returned: std::collections::BTreeMap<String, usize>,
-    callback_entered: std::collections::BTreeMap<String, usize>,
+struct LabelCounterTable {
+    counts: Mutex<BTreeMap<String, usize>>,
+    cv: Condvar,
+    notify: Notify,
 }
 
-static BLOCKING_LABEL_COUNTERS: OnceLock<(Mutex<BlockingLabelCounters>, Condvar)> = OnceLock::new();
+impl LabelCounterTable {
+    fn new() -> Self {
+        Self {
+            counts: Mutex::new(BTreeMap::new()),
+            cv: Condvar::new(),
+            notify: Notify::new(),
+        }
+    }
 
-fn blocking_label_counters() -> &'static (Mutex<BlockingLabelCounters>, Condvar) {
-    BLOCKING_LABEL_COUNTERS.get_or_init(|| (Mutex::new(BlockingLabelCounters::default()), Condvar::new()))
+    fn increment(&self, label: &str) {
+        {
+            let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+            *counts.entry(label.to_owned()).or_insert(0) += 1;
+            self.cv.notify_all();
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn count(&self, label: &str) -> usize {
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(label)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn reset(&self) {
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn reset_label(&self, label: &str) {
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(label);
+    }
+
+    async fn wait_async(&self, label: &str, min_count: usize) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.count(label) >= min_count {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn wait_blocking(&self, label: &str, min_count: usize, timeout: Duration) -> bool {
+        let counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if counts.get(label).copied().unwrap_or(0) >= min_count {
+            return true;
+        }
+        let (guard, _) = self
+            .cv
+            .wait_timeout_while(counts, timeout, |c| {
+                c.get(label).copied().unwrap_or(0) < min_count
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(label).copied().unwrap_or(0) >= min_count
+    }
 }
 
+static BLOCKING_LABEL_QUEUED: OnceLock<LabelCounterTable> = OnceLock::new();
+static BLOCKING_LABEL_WORKER_RETURNED: OnceLock<LabelCounterTable> = OnceLock::new();
+static BLOCKING_LABEL_CALLBACK_ENTERED: OnceLock<LabelCounterTable> = OnceLock::new();
+
+fn label_table(cell: &'static OnceLock<LabelCounterTable>) -> &'static LabelCounterTable {
+    cell.get_or_init(LabelCounterTable::new)
+}
+
+fn label_pause_map(
+    cell: &'static OnceLock<Mutex<BTreeMap<String, Arc<PauseInner>>>>,
+) -> &'static Mutex<BTreeMap<String, Arc<PauseInner>>> {
+    cell.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// RAII guard that disarms a label-keyed pause point and releases parked waiters on drop.
 pub(crate) struct LabelPauseGuard {
-    map: &'static OnceLock<Mutex<std::collections::BTreeMap<String, Arc<PauseInner>>>>,
+    map: &'static Mutex<BTreeMap<String, Arc<PauseInner>>>,
     label: String,
     inner: Arc<PauseInner>,
 }
 
 impl Drop for LabelPauseGuard {
     fn drop(&mut self) {
-        if let Some(lock) = self.map.get() {
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .get(&self.label)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &self.inner))
-            {
-                guard.remove(&self.label);
-            }
-        }
         self.inner.release();
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&self.label)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.inner))
+        {
+            guard.remove(&self.label);
+        }
     }
 }
 
 fn arm_label_slot(
-    map: &'static OnceLock<Mutex<std::collections::BTreeMap<String, Arc<PauseInner>>>>,
-    label: String,
+    map: &'static Mutex<BTreeMap<String, Arc<PauseInner>>>,
+    label: &str,
 ) -> (LabelPauseGuard, PauseController) {
     let inner = Arc::new(PauseInner::new());
-    let lock = map.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(prev) = guard.insert(label.clone(), Arc::clone(&inner)) {
-        prev.release();
+    {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.insert(label.to_owned(), Arc::clone(&inner)) {
+            prev.release();
+        }
     }
-    (
-        LabelPauseGuard {
-            map,
-            label,
-            inner: Arc::clone(&inner),
-        },
-        PauseController { inner },
-    )
+    let controller = PauseController {
+        inner: Arc::clone(&inner),
+    };
+    let guard = LabelPauseGuard {
+        map,
+        label: label.to_owned(),
+        inner,
+    };
+    (guard, controller)
 }
 
 fn current_label_slot(
-    map: &'static OnceLock<Mutex<std::collections::BTreeMap<String, Arc<PauseInner>>>>,
+    map: &'static Mutex<BTreeMap<String, Arc<PauseInner>>>,
     label: &str,
 ) -> Option<Arc<PauseInner>> {
-    map.get()?
-        .lock()
+    map.lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(label)
         .cloned()
 }
 
-/// Number of release worker threads spawned by `AttemptRuntime::dispatch_release_blocking` for
-/// `configured_slots` (`configured_slots.max(2)`).
-pub(crate) const fn release_worker_count_for_slots(configured_slots: usize) -> usize {
-    if configured_slots > 2 {
-        configured_slots
-    } else {
-        2
-    }
+/// Returns the configured release worker thread count for `runtime`.
+pub(crate) fn release_worker_count(runtime: &AttemptRuntime) -> usize {
+    runtime.lane_config().configured_slots.max(2)
 }
 
-/// Arms a startup barrier hit by every release worker thread before its first `recv()`.
+/// Pauses all release worker threads at startup before their first `recv()`.
 pub(crate) fn arm_release_worker_startup() -> (PauseGuard, PauseController) {
     arm_slot(slot(&RELEASE_WORKER_STARTUP_SLOT))
 }
@@ -963,98 +1004,32 @@ pub(super) fn hit_release_worker_startup_blocking() {
     }
 }
 
-/// Arms a per-label pause inside `run_blocking_cancellable`'s worker closure before permission/claim.
-pub(crate) fn arm_blocking_label_before_claim(
-    label: impl Into<String>,
-) -> (LabelPauseGuard, PauseController) {
-    arm_label_slot(&BLOCKING_LABEL_BEFORE_CLAIM_SLOTS, label.into())
+/// Resets all per-label blocking handover counters (`queued`, `worker_returned`, `callback_entered`).
+pub(crate) fn reset_blocking_label_counts() {
+    label_table(&BLOCKING_LABEL_QUEUED).reset();
+    label_table(&BLOCKING_LABEL_WORKER_RETURNED).reset();
+    label_table(&BLOCKING_LABEL_CALLBACK_ENTERED).reset();
 }
 
-pub(super) fn hit_blocking_label_before_claim_blocking(label: &str) {
-    if let Some(p) = current_label_slot(&BLOCKING_LABEL_BEFORE_CLAIM_SLOTS, label) {
-        p.arrive_and_wait_blocking();
-    }
-}
-
-/// Arms a per-label pause at the first line inside `catch_unwind` before calling `f()`.
-pub(crate) fn arm_blocking_label_callback_entry(
-    label: impl Into<String>,
-) -> (LabelPauseGuard, PauseController) {
-    arm_label_slot(&BLOCKING_LABEL_CALLBACK_ENTRY_SLOTS, label.into())
-}
-
-pub(super) fn hit_blocking_label_callback_entry_blocking(label: &str) {
-    let (lock, cv) = blocking_label_counters();
-    {
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *guard.callback_entered.entry(label.to_owned()).or_insert(0) += 1;
-        cv.notify_all();
-    }
-    if let Some(p) = current_label_slot(&BLOCKING_LABEL_CALLBACK_ENTRY_SLOTS, label) {
-        p.arrive_and_wait_blocking();
-    }
+/// Resets per-label blocking handover counters for one `label`.
+pub(crate) fn reset_blocking_label_counts_for(label: &str) {
+    label_table(&BLOCKING_LABEL_QUEUED).reset_label(label);
+    label_table(&BLOCKING_LABEL_WORKER_RETURNED).reset_label(label);
+    label_table(&BLOCKING_LABEL_CALLBACK_ENTERED).reset_label(label);
 }
 
 pub(super) fn record_blocking_label_queued(label: &str) {
-    let (lock, cv) = blocking_label_counters();
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    *guard.queued.entry(label.to_owned()).or_insert(0) += 1;
-    cv.notify_all();
-}
-
-pub(super) struct BlockingLabelReturnGuard {
-    label: String,
-}
-
-impl BlockingLabelReturnGuard {
-    pub(super) fn new(label: String) -> Self {
-        Self { label }
-    }
-}
-
-impl Drop for BlockingLabelReturnGuard {
-    fn drop(&mut self) {
-        let (lock, cv) = blocking_label_counters();
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *guard.returned.entry(self.label.clone()).or_insert(0) += 1;
-        cv.notify_all();
-    }
-}
-
-pub(crate) fn reset_blocking_label_observations() {
-    let (lock, cv) = blocking_label_counters();
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = BlockingLabelCounters::default();
-    cv.notify_all();
+    label_table(&BLOCKING_LABEL_QUEUED).increment(label);
 }
 
 pub(crate) fn blocking_label_queued_count(label: &str) -> usize {
-    let (lock, _) = blocking_label_counters();
-    lock.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .queued
-        .get(label)
-        .copied()
-        .unwrap_or(0)
+    label_table(&BLOCKING_LABEL_QUEUED).count(label)
 }
 
-pub(crate) fn blocking_label_returned_count(label: &str) -> usize {
-    let (lock, _) = blocking_label_counters();
-    lock.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .returned
-        .get(label)
-        .copied()
-        .unwrap_or(0)
-}
-
-pub(crate) fn blocking_label_callback_entered_count(label: &str) -> usize {
-    let (lock, _) = blocking_label_counters();
-    lock.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .callback_entered
-        .get(label)
-        .copied()
-        .unwrap_or(0)
+pub(crate) async fn wait_blocking_label_queued(label: &str, min_count: usize) {
+    label_table(&BLOCKING_LABEL_QUEUED)
+        .wait_async(label, min_count)
+        .await;
 }
 
 pub(crate) fn wait_blocking_label_queued_blocking(
@@ -1062,48 +1037,152 @@ pub(crate) fn wait_blocking_label_queued_blocking(
     min_count: usize,
     timeout: Duration,
 ) -> bool {
-    let (lock, cv) = blocking_label_counters();
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let deadline = std::time::Instant::now() + timeout;
-    while guard.queued.get(label).copied().unwrap_or(0) < min_count {
-        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
-            return false;
-        };
-        let (next, res) = cv
-            .wait_timeout(guard, rem)
-            .unwrap_or_else(|e| e.into_inner());
-        guard = next;
-        if res.timed_out() && guard.queued.get(label).copied().unwrap_or(0) < min_count {
-            return false;
-        }
-    }
-    true
+    label_table(&BLOCKING_LABEL_QUEUED).wait_blocking(label, min_count, timeout)
 }
 
-pub(crate) fn wait_blocking_label_returned_blocking(
+/// Pauses a blocking worker for `label` before its first permission/claim check.
+pub(crate) fn arm_blocking_worker_before_claim(label: &str) -> (LabelPauseGuard, PauseController) {
+    arm_label_slot(label_pause_map(&BLOCKING_WORKER_BEFORE_CLAIM_SLOTS), label)
+}
+
+pub(super) fn hit_blocking_worker_before_claim(label: &str) {
+    if let Some(p) = current_label_slot(label_pause_map(&BLOCKING_WORKER_BEFORE_CLAIM_SLOTS), label)
+    {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+/// Drop guard created at worker entry so every exit path (including abort/revoked/panic) records return.
+pub(super) struct BlockingWorkerReturnGuard {
+    label: String,
+}
+
+impl BlockingWorkerReturnGuard {
+    pub(super) fn new(label: String) -> Self {
+        Self { label }
+    }
+}
+
+impl Drop for BlockingWorkerReturnGuard {
+    fn drop(&mut self) {
+        label_table(&BLOCKING_LABEL_WORKER_RETURNED).increment(&self.label);
+    }
+}
+
+pub(crate) fn blocking_label_worker_returned_count(label: &str) -> usize {
+    label_table(&BLOCKING_LABEL_WORKER_RETURNED).count(label)
+}
+
+pub(crate) async fn wait_blocking_label_worker_returned(label: &str, min_count: usize) {
+    label_table(&BLOCKING_LABEL_WORKER_RETURNED)
+        .wait_async(label, min_count)
+        .await;
+}
+
+pub(crate) fn wait_blocking_label_worker_returned_blocking(
     label: &str,
     min_count: usize,
     timeout: Duration,
 ) -> bool {
-    let (lock, cv) = blocking_label_counters();
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let deadline = std::time::Instant::now() + timeout;
-    while guard.returned.get(label).copied().unwrap_or(0) < min_count {
-        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
-            return false;
-        };
-        let (next, res) = cv
-            .wait_timeout(guard, rem)
-            .unwrap_or_else(|e| e.into_inner());
-        guard = next;
-        if res.timed_out() && guard.returned.get(label).copied().unwrap_or(0) < min_count {
-            return false;
-        }
-    }
-    true
+    label_table(&BLOCKING_LABEL_WORKER_RETURNED).wait_blocking(label, min_count, timeout)
 }
 
-// --- One-shot receipt-store fault points (R2-2 Part A) ---
+/// Pauses at the first line of `f` (inside `catch_unwind`) for `label`.
+pub(crate) fn arm_blocking_callback_entry(label: &str) -> (LabelPauseGuard, PauseController) {
+    arm_label_slot(label_pause_map(&BLOCKING_CALLBACK_ENTRY_SLOTS), label)
+}
+
+pub(super) fn hit_blocking_callback_entry(label: &str) {
+    label_table(&BLOCKING_LABEL_CALLBACK_ENTERED).increment(label);
+    if let Some(p) = current_label_slot(label_pause_map(&BLOCKING_CALLBACK_ENTRY_SLOTS), label) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+pub(crate) fn blocking_label_callback_entered_count(label: &str) -> usize {
+    label_table(&BLOCKING_LABEL_CALLBACK_ENTERED).count(label)
+}
+
+pub(crate) async fn wait_blocking_label_callback_entered(label: &str, min_count: usize) {
+    label_table(&BLOCKING_LABEL_CALLBACK_ENTERED)
+        .wait_async(label, min_count)
+        .await;
+}
+
+pub(crate) fn wait_blocking_label_callback_entered_blocking(
+    label: &str,
+    min_count: usize,
+    timeout: Duration,
+) -> bool {
+    label_table(&BLOCKING_LABEL_CALLBACK_ENTERED).wait_blocking(label, min_count, timeout)
+}
+
+/// Observed disposition kind immediately after `GuardedMutation::guarded_without_receipt`
+/// in `run_image_acquire_attempt` (before `grant.ctx.check()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageAcquireDispositionKind {
+    ProvedAbort(super::exec_ctx::ExecAbortReason),
+    PendingRecovery,
+    Other,
+}
+
+static IMAGE_ACQUIRE_DISPOSITIONS: OnceLock<Mutex<Vec<ImageAcquireDispositionKind>>> =
+    OnceLock::new();
+
+pub(crate) fn record_image_acquire_disposition(kind: ImageAcquireDispositionKind) {
+    IMAGE_ACQUIRE_DISPOSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(kind);
+}
+
+pub(crate) fn observed_image_acquire_dispositions() -> Vec<ImageAcquireDispositionKind> {
+    IMAGE_ACQUIRE_DISPOSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(crate) fn clear_image_acquire_dispositions() {
+    IMAGE_ACQUIRE_DISPOSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+// === 17. R2-3 follow-up metadata cap handoff & waiter pause points ===
+
+static METADATA_CAP_HANDOFF_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static METADATA_WAITER_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+
+/// Pauses on entry to `AttemptHandle::run_blocking_capped` (after caller evaluates `cap`,
+/// before deriving/reading `effective_ctx`).
+pub(crate) fn arm_metadata_cap_handoff() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&METADATA_CAP_HANDOFF_SLOT))
+}
+
+pub(super) fn hit_metadata_cap_handoff_blocking() {
+    if let Some(p) = current_slot(slot(&METADATA_CAP_HANDOFF_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+/// Pauses in `run_blocking_inner` immediately after `record_blocking_label_queued` and before
+/// the waiter `select!` when `is_metadata` is true.
+pub(crate) fn arm_metadata_waiter() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&METADATA_WAITER_SLOT))
+}
+
+pub(super) fn hit_metadata_waiter_blocking() {
+    if let Some(p) = current_slot(slot(&METADATA_WAITER_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+// === 18. One-shot receipt-store fault points (R2-2 Part A) ===
 
 struct OneShotFaultInner {
     armed: AtomicBool,
@@ -1764,5 +1843,792 @@ pub(super) fn intercept_fs_read_dir(dir: &std::path::Path) -> Option<std::io::Re
     match intercept_receipt_fs_call(ReceiptFsOp::ReadDirNames, dir) {
         ReceiptFsAction::FailEio => Some(Err(std::io::Error::from_raw_os_error(libc::EIO))),
         _ => None,
+    }
+}
+
+// === 19. R2-4 session observation, fault, diagnostic, and pre-send points ===
+
+struct AtomicCounterGate {
+    count: AtomicUsize,
+    sync_lock: Mutex<usize>,
+    sync_cv: Condvar,
+    async_notify: Notify,
+}
+
+impl AtomicCounterGate {
+    fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            sync_lock: Mutex::new(0),
+            sync_cv: Condvar::new(),
+            async_notify: Notify::new(),
+        }
+    }
+
+    fn increment(&self) {
+        let next = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = next;
+        self.sync_cv.notify_all();
+        drop(guard);
+        self.async_notify.notify_waiters();
+    }
+
+    fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    fn reset(&self) {
+        self.count.store(0, Ordering::SeqCst);
+        let mut guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = 0;
+    }
+
+    fn wait_blocking(&self, min_count: usize, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.count.load(Ordering::SeqCst) < min_count {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (next, res) = self
+                .sync_cv
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if res.timed_out() && self.count.load(Ordering::SeqCst) < min_count {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn wait_async(&self, min_count: usize) {
+        loop {
+            let notified = self.async_notify.notified();
+            if self.count.load(Ordering::SeqCst) >= min_count {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+static H2_DRIVER_EXIT_GATE: OnceLock<AtomicCounterGate> = OnceLock::new();
+
+fn h2_driver_exit_gate() -> &'static AtomicCounterGate {
+    H2_DRIVER_EXIT_GATE.get_or_init(AtomicCounterGate::new)
+}
+
+/// Records H2 driver exit immediately after `connection.await` (and after latch trip in R2-4).
+pub(crate) fn record_h2_driver_exit() {
+    h2_driver_exit_gate().increment();
+}
+
+pub(crate) fn h2_driver_exit_count() -> usize {
+    h2_driver_exit_gate().count()
+}
+
+pub(crate) fn reset_h2_driver_exit_count() {
+    h2_driver_exit_gate().reset();
+}
+
+pub(crate) fn wait_h2_driver_exit_blocking(min_count: usize, timeout: Duration) -> bool {
+    h2_driver_exit_gate().wait_blocking(min_count, timeout)
+}
+
+pub(crate) async fn wait_h2_driver_exit(min_count: usize) {
+    h2_driver_exit_gate().wait_async(min_count).await;
+}
+
+/// Ordered session connection/disconnection transitions observed at `HostControl::step`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionTransitionEvent {
+    Connected(u64),
+    Disconnected(u64),
+}
+
+static SESSION_TRANSITIONS: OnceLock<Mutex<Vec<SessionTransitionEvent>>> = OnceLock::new();
+
+pub(crate) fn record_session_transition_connected(generation: u64) {
+    SESSION_TRANSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(SessionTransitionEvent::Connected(generation));
+}
+
+pub(crate) fn record_session_transition_disconnected(generation: u64) {
+    SESSION_TRANSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(SessionTransitionEvent::Disconnected(generation));
+}
+
+pub(crate) fn observed_session_transitions() -> Vec<SessionTransitionEvent> {
+    SESSION_TRANSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(crate) fn clear_session_transitions() {
+    SESSION_TRANSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Readiness-commit proof-bearing enable attempt counter, one-shot release fault, and return counter.
+static READINESS_ENABLE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+static FAIL_READINESS_WRITER_RELEASE_ONCE_SLOT: OnceLock<Mutex<Option<Arc<OneShotFaultInner>>>> =
+    OnceLock::new();
+static READINESS_COMMIT_RETURN_GATE: OnceLock<AtomicCounterGate> = OnceLock::new();
+
+fn readiness_commit_return_gate() -> &'static AtomicCounterGate {
+    READINESS_COMMIT_RETURN_GATE.get_or_init(AtomicCounterGate::new)
+}
+
+pub(crate) type ReadinessFaultGuard = ReceiptFaultGuard;
+pub(crate) type ReadinessFaultHandle = ReceiptFaultHandle;
+
+pub(crate) fn record_readiness_enable_attempt() {
+    READINESS_ENABLE_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn readiness_enable_attempt_count() -> usize {
+    READINESS_ENABLE_ATTEMPTS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_readiness_enable_attempt_count() {
+    READINESS_ENABLE_ATTEMPTS.store(0, Ordering::SeqCst);
+}
+
+/// Arms a one-shot error right before `persistent_volumes.release_writer(&proof)` in `commit-readiness`.
+pub(crate) fn arm_fail_readiness_writer_release_once() -> (ReadinessFaultGuard, ReadinessFaultHandle)
+{
+    arm_fault_slot(fault_slot(&FAIL_READINESS_WRITER_RELEASE_ONCE_SLOT))
+}
+
+pub(crate) fn consume_fail_readiness_writer_release_once() -> bool {
+    consume_fault_slot(fault_slot(&FAIL_READINESS_WRITER_RELEASE_ONCE_SLOT))
+}
+
+/// RAII drop guard placed at entry of the `commit-readiness` closure so every return path
+/// (success, error, panic, or dropped receiver) increments `readiness_commit_return_count`.
+pub(crate) struct ReadinessCommitReturnGuard;
+
+impl ReadinessCommitReturnGuard {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+impl Drop for ReadinessCommitReturnGuard {
+    fn drop(&mut self) {
+        readiness_commit_return_gate().increment();
+    }
+}
+
+pub(crate) fn readiness_commit_return_count() -> usize {
+    readiness_commit_return_gate().count()
+}
+
+pub(crate) fn reset_readiness_commit_return_count() {
+    readiness_commit_return_gate().reset();
+}
+
+pub(crate) fn wait_readiness_commit_return_blocking(min_count: usize, timeout: Duration) -> bool {
+    readiness_commit_return_gate().wait_blocking(min_count, timeout)
+}
+
+pub(crate) async fn wait_readiness_commit_return(min_count: usize) {
+    readiness_commit_return_gate().wait_async(min_count).await;
+}
+
+/// Actual T24 queued-deadline expiry observation emitted inside `HostKernel::expire_queued_deadlines`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct T24ExpiryObservation {
+    pub object_id: String,
+    pub deadline_ms: u64,
+    pub now_ms: u64,
+}
+
+static T24_EXPIRIES: OnceLock<Mutex<Vec<T24ExpiryObservation>>> = OnceLock::new();
+
+pub(super) fn record_t24_expiry(object_id: String, deadline_ms: u64, now_ms: u64) {
+    T24_EXPIRIES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(T24ExpiryObservation {
+            object_id,
+            deadline_ms,
+            now_ms,
+        });
+}
+
+pub(crate) fn observed_t24_expiries() -> Vec<T24ExpiryObservation> {
+    T24_EXPIRIES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(crate) fn clear_t24_expiries() {
+    T24_EXPIRIES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Diagnostic queue observations and test-only bounded capacity override (R2-4 C3).
+pub(crate) const DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY: usize = 64;
+static DIAGNOSTIC_QUEUE_CAPACITY_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+static DIAGNOSTIC_DROPPED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DIAGNOSTIC_WRITER_ENTRY_GATE: OnceLock<AtomicCounterGate> = OnceLock::new();
+
+fn diagnostic_writer_entry_gate() -> &'static AtomicCounterGate {
+    DIAGNOSTIC_WRITER_ENTRY_GATE.get_or_init(AtomicCounterGate::new)
+}
+
+pub(crate) fn diagnostic_queue_capacity() -> usize {
+    let custom = DIAGNOSTIC_QUEUE_CAPACITY_OVERRIDE.load(Ordering::SeqCst);
+    if custom > 0 {
+        custom
+    } else {
+        DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY
+    }
+}
+
+/// Overrides the bounded diagnostic queue capacity for an isolated child test (must be called
+/// before the diagnostic queue initializes).
+pub(crate) fn set_diagnostic_queue_capacity_for_test(capacity: usize) {
+    DIAGNOSTIC_QUEUE_CAPACITY_OVERRIDE.store(capacity.max(1), Ordering::SeqCst);
+}
+
+pub(crate) fn record_diagnostic_dropped() {
+    DIAGNOSTIC_DROPPED_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn diagnostic_dropped_count() -> usize {
+    DIAGNOSTIC_DROPPED_COUNT.load(Ordering::SeqCst)
+}
+
+pub(crate) fn record_diagnostic_writer_entry() {
+    diagnostic_writer_entry_gate().increment();
+}
+
+pub(crate) fn diagnostic_writer_entry_count() -> usize {
+    diagnostic_writer_entry_gate().count()
+}
+
+pub(crate) fn wait_diagnostic_writer_entry_blocking(min_count: usize, timeout: Duration) -> bool {
+    diagnostic_writer_entry_gate().wait_blocking(min_count, timeout)
+}
+
+pub(crate) fn reset_diagnostic_observations() {
+    DIAGNOSTIC_DROPPED_COUNT.store(0, Ordering::SeqCst);
+    diagnostic_writer_entry_gate().reset();
+}
+
+/// Async pause point immediately before `sender.clone().ready()` in `fetch_object_build_input`
+/// (R2-4 C2).
+static BUILD_INPUT_BEFORE_SEND_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static BUILD_INPUT_BEFORE_SEND_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_build_input_before_send() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&BUILD_INPUT_BEFORE_SEND_SLOT))
+}
+
+pub(crate) async fn hit_build_input_before_send_async() {
+    BUILD_INPUT_BEFORE_SEND_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&BUILD_INPUT_BEFORE_SEND_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn build_input_before_send_hits() -> usize {
+    BUILD_INPUT_BEFORE_SEND_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_build_input_before_send_hits() {
+    BUILD_INPUT_BEFORE_SEND_HITS.store(0, Ordering::SeqCst);
+}
+
+// === 19. R2-4 B review follow-up observation & pause points ===
+
+static READINESS_WRITE_BEFORE_RECORD_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> =
+    OnceLock::new();
+static READINESS_WRITE_BEFORE_RECORD_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_readiness_write_before_record() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&READINESS_WRITE_BEFORE_RECORD_SLOT))
+}
+
+pub(crate) async fn hit_readiness_write_before_record_async() {
+    READINESS_WRITE_BEFORE_RECORD_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&READINESS_WRITE_BEFORE_RECORD_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn readiness_write_before_record_hits() -> usize {
+    READINESS_WRITE_BEFORE_RECORD_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_readiness_write_before_record_hits() {
+    READINESS_WRITE_BEFORE_RECORD_HITS.store(0, Ordering::SeqCst);
+}
+
+static READINESS_WRITE_BEFORE_WAIT_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static READINESS_WRITE_BEFORE_WAIT_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_readiness_write_before_wait() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&READINESS_WRITE_BEFORE_WAIT_SLOT))
+}
+
+pub(crate) async fn hit_readiness_write_before_wait_async() {
+    READINESS_WRITE_BEFORE_WAIT_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&READINESS_WRITE_BEFORE_WAIT_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn readiness_write_before_wait_hits() -> usize {
+    READINESS_WRITE_BEFORE_WAIT_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_readiness_write_before_wait_hits() {
+    READINESS_WRITE_BEFORE_WAIT_HITS.store(0, Ordering::SeqCst);
+}
+
+static MEMBER_MONITOR_AFTER_FAIL_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static MEMBER_MONITOR_AFTER_FAIL_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_member_monitor_after_fail() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&MEMBER_MONITOR_AFTER_FAIL_SLOT))
+}
+
+pub(crate) fn hit_member_monitor_after_fail_blocking() {
+    MEMBER_MONITOR_AFTER_FAIL_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&MEMBER_MONITOR_AFTER_FAIL_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+pub(crate) fn member_monitor_after_fail_hits() -> usize {
+    MEMBER_MONITOR_AFTER_FAIL_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_member_monitor_after_fail_hits() {
+    MEMBER_MONITOR_AFTER_FAIL_HITS.store(0, Ordering::SeqCst);
+}
+
+/// Read-only view over `SessionLiveness`'s single atomic `AtomicU64` state word (`u64::MAX` = ended).
+#[derive(Clone)]
+pub(crate) struct SessionLivenessClosedView(Arc<std::sync::atomic::AtomicU64>);
+
+impl SessionLivenessClosedView {
+    pub(crate) fn load(&self, ordering: Ordering) -> bool {
+        self.0.load(ordering) == u64::MAX
+    }
+}
+
+static SESSION_LIVENESS_CLOSED_FLAGS: OnceLock<Mutex<Vec<SessionLivenessClosedView>>> =
+    OnceLock::new();
+
+pub(crate) fn record_session_liveness_closed_flag(state: Arc<std::sync::atomic::AtomicU64>) {
+    SESSION_LIVENESS_CLOSED_FLAGS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(SessionLivenessClosedView(state));
+}
+
+pub(crate) fn first_session_liveness_closed_flag() -> Option<SessionLivenessClosedView> {
+    SESSION_LIVENESS_CLOSED_FLAGS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .first()
+        .cloned()
+}
+
+pub(crate) fn observed_session_liveness_closed_flags() -> Vec<SessionLivenessClosedView> {
+    SESSION_LIVENESS_CLOSED_FLAGS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(crate) fn clear_session_liveness_closed_flags() {
+    SESSION_LIVENESS_CLOSED_FLAGS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+static MEMBER_FAILURE_COORDINATOR_WAIT_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn record_member_failure_coordinator_wait_entry() {
+    MEMBER_FAILURE_COORDINATOR_WAIT_ENTRIES.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn member_failure_coordinator_wait_entries() -> usize {
+    MEMBER_FAILURE_COORDINATOR_WAIT_ENTRIES.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_member_failure_coordinator_wait_entries() {
+    MEMBER_FAILURE_COORDINATOR_WAIT_ENTRIES.store(0, Ordering::SeqCst);
+}
+
+// === 20. R2-4 round 2 handshake-handoff observation & pause points ===
+
+static HANDSHAKE_BEFORE_RECV_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static HANDSHAKE_BEFORE_RECV_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_handshake_before_recv() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&HANDSHAKE_BEFORE_RECV_SLOT))
+}
+
+pub(crate) async fn hit_handshake_before_recv_async() {
+    HANDSHAKE_BEFORE_RECV_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&HANDSHAKE_BEFORE_RECV_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn handshake_before_recv_hits() -> usize {
+    HANDSHAKE_BEFORE_RECV_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_handshake_before_recv_hits() {
+    HANDSHAKE_BEFORE_RECV_HITS.store(0, Ordering::SeqCst);
+}
+
+static HANDSHAKE_AFTER_RECV_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static HANDSHAKE_AFTER_RECV_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_handshake_after_recv() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&HANDSHAKE_AFTER_RECV_SLOT))
+}
+
+pub(crate) async fn hit_handshake_after_recv_async() {
+    HANDSHAKE_AFTER_RECV_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&HANDSHAKE_AFTER_RECV_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn handshake_after_recv_hits() -> usize {
+    HANDSHAKE_AFTER_RECV_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_handshake_after_recv_hits() {
+    HANDSHAKE_AFTER_RECV_HITS.store(0, Ordering::SeqCst);
+}
+
+static HANDSHAKE_RESULTS_SENT_OK: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn record_handshake_result_sent_ok() {
+    HANDSHAKE_RESULTS_SENT_OK.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn handshake_results_sent_ok() -> usize {
+    HANDSHAKE_RESULTS_SENT_OK.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_handshake_results_sent_ok() {
+    HANDSHAKE_RESULTS_SENT_OK.store(0, Ordering::SeqCst);
+}
+
+// === 21. R2-4 R3 stage-named observation & pause points ===
+
+static MEMBER_EXIT_OBSERVED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn record_member_exit_observed() {
+    if let Some(probe) = CR2.get() {
+        let _ = probe.member.set(std::time::Instant::now());
+    }
+    MEMBER_EXIT_OBSERVED.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn member_exit_observed_count() -> usize {
+    MEMBER_EXIT_OBSERVED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_member_exit_observed_count() {
+    MEMBER_EXIT_OBSERVED.store(0, Ordering::SeqCst);
+}
+
+static READINESS_RESULT_SENT_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static READINESS_RESULT_SENT_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_readiness_result_sent() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&READINESS_RESULT_SENT_SLOT))
+}
+
+pub(crate) async fn hit_readiness_result_sent_async() {
+    if let Some(probe) = CR2.get() {
+        let _ = probe.writer.set(std::time::Instant::now());
+    }
+    READINESS_RESULT_SENT_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&READINESS_RESULT_SENT_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn readiness_result_sent_hits() -> usize {
+    READINESS_RESULT_SENT_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_readiness_result_sent_hits() {
+    READINESS_RESULT_SENT_HITS.store(0, Ordering::SeqCst);
+}
+
+static READINESS_ERROR_RECEIVED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn record_readiness_error_received() {
+    READINESS_ERROR_RECEIVED.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn readiness_error_received_count() -> usize {
+    READINESS_ERROR_RECEIVED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_readiness_error_received_count() {
+    READINESS_ERROR_RECEIVED.store(0, Ordering::SeqCst);
+}
+
+static READINESS_BEFORE_SEND_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static READINESS_BEFORE_SEND_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_readiness_before_send() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&READINESS_BEFORE_SEND_SLOT))
+}
+
+pub(crate) async fn hit_readiness_before_send_async() {
+    READINESS_BEFORE_SEND_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&READINESS_BEFORE_SEND_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn readiness_before_send_hits() -> usize {
+    READINESS_BEFORE_SEND_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_readiness_before_send_hits() {
+    READINESS_BEFORE_SEND_HITS.store(0, Ordering::SeqCst);
+}
+
+static ACK_HOOK_CONSUMED_GENERATIONS: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
+
+pub(crate) fn record_ack_hook_consumed(generation: u64) {
+    ACK_HOOK_CONSUMED_GENERATIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(generation);
+}
+
+pub(crate) fn observed_ack_hook_consumed_generations() -> Vec<u64> {
+    ACK_HOOK_CONSUMED_GENERATIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(crate) fn ack_hook_consumed_count() -> usize {
+    ACK_HOOK_CONSUMED_GENERATIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+}
+
+pub(crate) fn clear_ack_hook_consumed() {
+    ACK_HOOK_CONSUMED_GENERATIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+// One matrix cell per process. Only the selected attempt can release the
+// observer or contribute an end timestamp; unrelated tasks are never paused.
+static CR2_ID: AtomicUsize = AtomicUsize::new(0);
+static CR2_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static CR2: OnceLock<Cr2> = OnceLock::new();
+
+#[derive(Default)]
+struct Cr2 {
+    key: (usize, u8, bool),
+    closed: OnceLock<Arc<std::sync::atomic::AtomicU64>>,
+    verified: AtomicBool,
+    detected: OnceLock<std::time::Instant>,
+    member: OnceLock<std::time::Instant>,
+    writer: OnceLock<std::time::Instant>,
+    ended: OnceLock<std::time::Instant>,
+}
+
+pub(crate) fn cr2_arm(attempt: usize, p: u8, after: bool) -> (PauseGuard, PauseController) {
+    assert!(CR2.set(Cr2 { key: (attempt, p, after), ..Default::default() }).is_ok());
+    arm_slot(slot(&CR2_SLOT))
+}
+
+pub(crate) fn cr2_next_attempt() -> usize {
+    CR2_ID.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn cr2_target(id: usize) -> Option<&'static Cr2> {
+    CR2.get().filter(|probe| probe.key.0 == id)
+}
+
+pub(crate) fn cr2_attach(id: usize, state: Arc<std::sync::atomic::AtomicU64>) {
+    if let Some(probe) = cr2_target(id) {
+        assert!(probe.closed.set(state).is_ok());
+    }
+}
+
+pub(crate) fn cr2_id(state: &Arc<std::sync::atomic::AtomicU64>) -> usize {
+    CR2.get()
+        .filter(|probe| probe.closed.get().is_some_and(|s| Arc::ptr_eq(s, state)))
+        .map_or(0, |probe| probe.key.0)
+}
+
+fn cr2_pause(id: usize, p: u8, after: bool) -> Option<Arc<PauseInner>> {
+    let probe = cr2_target(id)?;
+    if p == 6 && !after {
+        probe.verified.store(true, Ordering::SeqCst);
+    }
+    if probe.key == (id, p, after) {
+        current_slot(slot(&CR2_SLOT))
+    } else {
+        None
+    }
+}
+
+pub(crate) async fn cr2_hit(id: usize, p: u8, after: bool) {
+    if let Some(gate) = cr2_pause(id, p, after) {
+        gate.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn cr2_hit_sync(id: usize, p: u8, after: bool) {
+    if let Some(gate) = cr2_pause(id, p, after) {
+        // Keep the synchronous handshake parked, not its Tokio worker:
+        // after P6 the newly registered writer may still be in its local queue.
+        tokio::task::block_in_place(|| gate.arrive_and_wait_blocking());
+    }
+}
+
+pub(crate) fn cr2_detect(id: usize) {
+    if let Some(probe) = cr2_target(id) {
+        let _ = probe.detected.set(std::time::Instant::now());
+    }
+}
+
+pub(crate) fn cr2_end(id: usize) {
+    if let Some(probe) = cr2_target(id) {
+        let _ = probe.ended.set(std::time::Instant::now());
+    }
+}
+
+pub(crate) fn cr2_verified(id: usize) -> bool {
+    cr2_target(id).unwrap().verified.load(Ordering::SeqCst)
+}
+
+pub(crate) fn cr2_detected(id: usize) -> Option<std::time::Instant> {
+    cr2_target(id)?.detected.get().copied()
+}
+
+pub(crate) fn cr2_member_at(id: usize) -> std::time::Instant {
+    *cr2_target(id).unwrap().member.get().unwrap()
+}
+
+pub(crate) fn cr2_writer_at(id: usize) -> std::time::Instant {
+    *cr2_target(id).unwrap().writer.get().unwrap()
+}
+
+pub(crate) fn cr2_ended(id: usize) -> Option<std::time::Instant> {
+    cr2_target(id)?.ended.get().copied()
+}
+
+static FIRST_SESSION_END: OnceLock<(&'static str, bool)> = OnceLock::new();
+static SESSION_END_PUBLISH_BEFORE_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static SESSION_END_PUBLISH_AFTER_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+
+pub(crate) fn record_first_session_end(reason: &'static str, is_terminal: bool) {
+    let _ = FIRST_SESSION_END.set((reason, is_terminal));
+}
+
+pub(crate) fn first_session_end() -> Option<(&'static str, bool)> {
+    FIRST_SESSION_END.get().copied()
+}
+
+pub(crate) fn arm_session_end_publish(after: bool) -> (PauseGuard, PauseController) {
+    if after {
+        arm_slot(slot(&SESSION_END_PUBLISH_AFTER_SLOT))
+    } else {
+        arm_slot(slot(&SESSION_END_PUBLISH_BEFORE_SLOT))
+    }
+}
+
+pub(crate) fn hit_session_end_publish(after: bool, reason: &'static str) {
+    if reason != "object exchange rejected" {
+        return;
+    }
+    let gate = if after {
+        current_slot(slot(&SESSION_END_PUBLISH_AFTER_SLOT))
+    } else {
+        current_slot(slot(&SESSION_END_PUBLISH_BEFORE_SLOT))
+    };
+    if let Some(gate) = gate {
+        if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(|| gate.arrive_and_wait_blocking());
+        } else {
+            gate.arrive_and_wait_blocking();
+        }
+    }
+}
+
+static SESSION_END_STEP_SLOTS: [OnceLock<Mutex<Option<Arc<PauseInner>>>>; 3] = [
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+];
+
+pub(crate) fn arm_session_end_step(step: u8) -> (PauseGuard, PauseController) {
+    let idx = usize::from(step);
+    assert!(idx < SESSION_END_STEP_SLOTS.len(), "unknown session end step {step}");
+    arm_slot(slot(&SESSION_END_STEP_SLOTS[idx]))
+}
+
+pub(crate) fn hit_session_end_step(step: u8, check: impl FnOnce()) {
+    let idx = usize::from(step);
+    if let Some(gate) = SESSION_END_STEP_SLOTS
+        .get(idx)
+        .and_then(|s| current_slot(slot(s)))
+    {
+        check();
+        if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(|| gate.arrive_and_wait_blocking());
+        } else {
+            gate.arrive_and_wait_blocking();
+        }
     }
 }

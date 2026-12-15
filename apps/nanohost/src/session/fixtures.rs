@@ -12,6 +12,7 @@ use crate::exec_core::CredentialSelectionContext;
 
 use super::nanocore_session::{
     CredentialPresentationOutcome, EstablishedOuterSession, OuterSessionFailure, RawImportEntry,
+    SessionSender,
 };
 
 pub(crate) async fn run_outer_session<IO, R, D, F>(
@@ -54,12 +55,26 @@ pub(crate) async fn fetch_transfer_import_bytes(
     staging_root: &Path,
     seal_on_complete: bool,
 ) -> Result<(RawImportEntry, Option<serde_json::Value>), &'static str> {
-    EstablishedOuterSession::fetch_transfer_import_bytes_fixture(
+    super::nanocore_session::fetch_transfer_import_bytes_inner(
+        None,
         authority,
-        sender,
+        &SessionSender::for_test(sender.clone()),
         object_id,
         staging_root,
         seal_on_complete,
+    )
+    .await
+}
+
+pub(crate) async fn exchange_objects(
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    inventory: &crate::contract::HostObjectInventory,
+) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
+    super::nanocore_session::exchange_objects_inner(
+        authority,
+        &SessionSender::for_test(sender.clone()),
+        inventory,
     )
     .await
 }

@@ -1141,7 +1141,24 @@ mod tests {
                 });
                 let (outer_sender, outer_connection) = h2::client::handshake(outer_client_io).await.unwrap();
                 let outer_driver = tokio::spawn(outer_connection);
-                projection.bind(1, "http://core.test", outer_sender);
+                projection.bind_transport(
+                    1,
+                    "http://core.test",
+                    std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                    crate::exec_core::EpochCancelToken::new(),
+                    move |request, end_of_stream| {
+                        let outer_sender = outer_sender.clone();
+                        async move {
+                            let mut ready = outer_sender
+                                .ready()
+                                .await
+                                .map_err(|_| "outer session connection closed")?;
+                            ready
+                                .send_request(request, end_of_stream)
+                                .map_err(|_| "outer session send failed")
+                        }
+                    },
+                );
 
                 // Reuse the stock-frame adapter and in-memory H2 facilities from the admission regression below.
                 let (inbound_tx, inbound_rx) = mpsc::channel(16);

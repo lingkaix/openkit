@@ -3,7 +3,10 @@
 // Owner of outer route projection readiness clocks.
 #![allow(clippy::disallowed_methods)]
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::io::Write;
 use bytes::{Bytes, BytesMut};
@@ -12,6 +15,7 @@ use http::{HeaderMap, Method, Request, Response, StatusCode};
 use tokio::sync::{Semaphore, watch};
 
 use crate::contract::RouteFamily;
+use crate::exec_core::EpochCancelToken;
 
 const CAPABILITY_BODY_MAX_BYTES: usize = 512 * 1024;
 const SANDBOX_BINDING_HEADER: &str = "x-openkit-sandbox-binding";
@@ -19,20 +23,44 @@ const SANDBOX_INTEGRATION_BINDING_HEADER: &str = "x-openkit-integration-binding"
 const HARNESS_POLL_PATH: &str = "/worker-control/harness/poll";
 const HARNESS_RESULT_PATH: &str = "/worker-control/harness/result";
 
+type OuterSendFuture = Pin<
+    Box<
+        dyn Future<
+                Output = Result<
+                    (h2::client::ResponseFuture, h2::SendStream<Bytes>),
+                    &'static str,
+                >,
+            > + Send,
+    >,
+>;
+
+type OuterSendFn = dyn Fn(Request<()>, bool) -> OuterSendFuture + Send + Sync;
+
 /// Cloneable route projection bound to one authoritative outer H2 connection.
 #[derive(Clone)]
 pub struct OuterRouteProjection {
     target: Arc<watch::Sender<Option<Arc<OuterRouteTarget>>>>,
 }
 
+const SESSION_LIVENESS_ENDED: u64 = u64::MAX;
+
 /// Current authoritative outer target replaced in place across reconnects.
 struct OuterRouteTarget {
     generation: u64,
     authority: String,
     predecessor_fenced: watch::Sender<bool>,
-    sender: h2::client::SendRequest<Bytes>,
+    liveness_state: Arc<AtomicU64>,
+    epoch_cancel: EpochCancelToken,
+    send: Arc<OuterSendFn>,
     /// Outgoing route permits shared by every nested bridge on this physical session.
     route_permits: [Arc<Semaphore>; 3],
+}
+
+impl OuterRouteTarget {
+    fn is_closed(&self) -> bool {
+        self.liveness_state.load(Ordering::SeqCst) == SESSION_LIVENESS_ENDED
+            || self.epoch_cancel.is_invalidated()
+    }
 }
 
 impl OuterRouteProjection {
@@ -45,19 +73,37 @@ impl OuterRouteProjection {
     }
 
     /// Rebinds route carriage synchronously on the session loop to one admitted authoritative
-    /// successor connection, strictly monotonic by `generation` (U8 / R2).
+    /// successor connection, strictly monotonic by `generation` (U8 / R2 / R2-4 P3).
     ///
-    /// Ignores stale (`generation == 0` or `<= current.generation`) binds without altering or
-    /// fencing the active target.
-    pub fn bind(
+    /// Restricted to `session::ConnectedSession::bind_route` (enforced by static rule; raw
+    /// `h2::client::SendRequest` never leaves `session`). Ignores stale (`generation == 0` or
+    /// `<= current.generation`) or already-closed binds without altering or fencing the active target.
+    pub fn bind_transport<F, Fut>(
         &self,
         generation: u64,
         authority: &str,
-        sender: h2::client::SendRequest<Bytes>,
-    ) -> bool {
-        if generation == 0 {
+        liveness_state: Arc<AtomicU64>,
+        epoch_cancel: EpochCancelToken,
+        send: F,
+    ) -> bool
+    where
+        F: Fn(Request<()>, bool) -> Fut + Send + Sync + 'static,
+        Fut: Future<
+                Output = Result<
+                    (h2::client::ResponseFuture, h2::SendStream<Bytes>),
+                    &'static str,
+                >,
+            > + Send
+            + 'static,
+    {
+        if generation == 0
+            || liveness_state.load(Ordering::SeqCst) == SESSION_LIVENESS_ENDED
+            || epoch_cancel.is_invalidated()
+        {
             return false;
         }
+        let send: Arc<OuterSendFn> =
+            Arc::new(move |request, end_of_stream| Box::pin(send(request, end_of_stream)));
         let mut bound = false;
         self.target.send_if_modified(|slot| {
             if slot
@@ -74,7 +120,9 @@ impl OuterRouteProjection {
                 generation,
                 authority: authority.trim_end_matches('/').to_string(),
                 predecessor_fenced,
-                sender,
+                liveness_state: Arc::clone(&liveness_state),
+                epoch_cancel: epoch_cancel.clone(),
+                send: Arc::clone(&send),
                 route_permits: [
                     RouteFamily::WorkerControl,
                     RouteFamily::Inference,
@@ -134,6 +182,9 @@ impl OuterRouteProjection {
             .borrow()
             .clone()
             .ok_or("outer route connection unavailable")?;
+        if target.is_closed() {
+            return Err("outer route connection closed");
+        }
         if request.method() != Method::POST {
             send_nested_status(&mut respond, StatusCode::METHOD_NOT_ALLOWED)?;
             return Err("sandbox route method rejected");
@@ -215,7 +266,7 @@ impl OuterRouteProjection {
             .body(())
             .map_err(|_| "outer route request invalid")?;
         let mut predecessor_fenced = target.predecessor_fenced.subscribe();
-        let outer_sender = target.sender.clone();
+        let outer_target = Arc::clone(&target);
         tokio::select! {
             biased;
             _ = predecessor_fenced.wait_for(|fenced| *fenced) => {
@@ -230,11 +281,15 @@ impl OuterRouteProjection {
                         return Err("nested route cancelled");
                     }
                     result = async move {
-                        let mut ready = outer_sender.ready().await
-                            .map_err(|_| "outer route connection closed")?;
-                        let (outer_response, mut outer_body) = ready
-                            .send_request(outer_request, body.is_empty())
-                            .map_err(|_| "outer route send failed")?;
+                        if outer_target.is_closed() {
+                            return Err("outer route connection closed");
+                        }
+                        let (outer_response, mut outer_body) = (outer_target.send)(
+                            outer_request,
+                            body.is_empty(),
+                        )
+                        .await
+                        .map_err(|_| "outer route connection closed")?;
                         if !body.is_empty() {
                             send_h2_bytes(&mut outer_body, body.freeze(), true).await?;
                         }
@@ -380,4 +435,7 @@ pub fn is_initial_harness_poll(method: &Method, path: &str, headers: &HeaderMap,
             })
         })
 }
+
+#[cfg(test)]
+mod fixtures;
 

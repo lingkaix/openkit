@@ -72,6 +72,8 @@ pub(crate) use openshell_client::{
 
 pub(crate) use route_projection::OuterRouteProjection;
 #[cfg(test)]
+pub(crate) use crate::session::SessionSender;
+#[cfg(test)]
 pub(crate) use route_projection::{is_initial_harness_poll, send_h2_bytes};
 
 pub(crate) use sandbox_bridge::{FileEffectRequest, OpenSandboxBridge, RetainedExportResult};

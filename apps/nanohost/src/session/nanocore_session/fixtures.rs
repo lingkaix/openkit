@@ -2,7 +2,6 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::future::Future;
-use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -11,8 +10,20 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::exec_core::CredentialSelectionContext;
 
 use super::{
-    CredentialPresentationOutcome, EstablishedOuterSession, OuterSessionFailure, RawImportEntry,
+    CredentialPresentationOutcome, EstablishedOuterSession, OuterSessionFailure, SessionSender,
 };
+
+impl SessionSender {
+    /// Wraps a raw test H2 sender in an open `SessionSender` for unit/boundary fixtures.
+    #[allow(dead_code)]
+    pub(crate) fn for_test(sender: h2::client::SendRequest<Bytes>) -> Self {
+        Self::new(
+            sender,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            crate::exec_core::EpochCancelToken::new(),
+        )
+    }
+}
 
 impl EstablishedOuterSession {
     pub(crate) async fn run_outer_session_fixture<IO, R, D, F>(
@@ -44,23 +55,6 @@ impl EstablishedOuterSession {
             reconnect_after,
             readiness,
             dispatch,
-        )
-        .await
-    }
-
-    pub(crate) async fn fetch_transfer_import_bytes_fixture(
-        authority: &str,
-        sender: &mut h2::client::SendRequest<Bytes>,
-        object_id: &str,
-        staging_root: &Path,
-        seal_on_complete: bool,
-    ) -> Result<(RawImportEntry, Option<serde_json::Value>), &'static str> {
-        super::fetch_transfer_import_bytes(
-            authority,
-            sender,
-            object_id,
-            staging_root,
-            seal_on_complete,
         )
         .await
     }

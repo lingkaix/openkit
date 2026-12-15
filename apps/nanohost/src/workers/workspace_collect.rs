@@ -20,11 +20,10 @@ use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::exec_core::{AttemptHandle, AttemptWorkResult};
+use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
 use crate::exec_core::{ExecAbortReason, ExecCtx, ExecDeadline, RegisteredChild};
 #[cfg(test)]
 use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
@@ -149,7 +148,7 @@ pub trait CollectChecksFetcher: Send + Sync {
 #[derive(Clone)]
 pub struct H2CollectChecksFetcher {
     pub authority: String,
-    pub sender: h2::client::SendRequest<Bytes>,
+    pub sender: crate::session::SessionSender,
 }
 
 impl CollectChecksFetcher for H2CollectChecksFetcher {
@@ -159,12 +158,12 @@ impl CollectChecksFetcher for H2CollectChecksFetcher {
         object_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Value, &'static str>> + Send + 'a>> {
         let authority = self.authority.clone();
-        let mut sender = self.sender.clone();
+        let sender = self.sender.clone();
         Box::pin(async move {
             crate::session::EstablishedOuterSession::fetch_transfer_collect_checks(
                 ctx,
                 &authority,
-                &mut sender,
+                &sender,
                 object_id,
             )
             .await
@@ -188,7 +187,7 @@ pub trait CollectCandidateUploader: Send + Sync {
 #[derive(Clone)]
 pub struct H2CollectCandidateUploader {
     pub authority: String,
-    pub sender: h2::client::SendRequest<Bytes>,
+    pub sender: crate::session::SessionSender,
 }
 
 impl CollectCandidateUploader for H2CollectCandidateUploader {
@@ -199,12 +198,12 @@ impl CollectCandidateUploader for H2CollectCandidateUploader {
         delivery: &'a WorkspaceCollectDelivery,
     ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>> {
         let authority = self.authority.clone();
-        let mut sender = self.sender.clone();
+        let sender = self.sender.clone();
         Box::pin(async move {
             crate::session::EstablishedOuterSession::upload_transfer_collect_candidate(
                 ctx,
                 &authority,
-                &mut sender,
+                &sender,
                 object_id,
                 delivery,
             )
@@ -231,7 +230,7 @@ impl TransferCollectWorkerDeps {
         docker_socket: PathBuf,
         persistent_volumes: PersistentVolumeStore,
         collection_scan_root: PathBuf,
-        h2_endpoint: Option<(&str, &h2::client::SendRequest<Bytes>)>,
+        h2_endpoint: Option<(&str, &crate::session::SessionSender)>,
     ) -> Self {
         let sandbox_client = Arc::new(super::file_transfer::OpenShellTransferClient {
             client,
@@ -548,24 +547,10 @@ pub async fn run_transfer_collect_attempt(
         .await
     {
         Ok(delivery) => delivery,
-        Err(err)
-            if err.contains("revoked before start") || err.contains("aborted before queue") =>
-        {
-            if let Err(abort) = grant.ctx.check() {
-                return collect_abort_result(abort, returns);
-            }
-            return AttemptWorkResult {
-                outcome: ExecutorOutcome::Unknown {
-                    what: "transfer.collect worker task panicked".to_string(),
-                    inspection: "retry_collect".to_string(),
-                    detail: None,
-                },
-                returns,
-                residue: AttemptResidue::Unknown,
-                proof: None,
-            };
+        Err(BlockingError::Aborted(abort)) => {
+            return collect_abort_result(abort, returns);
         }
-        Err(_) => {
+        Err(BlockingError::Failed(_)) => {
             return AttemptWorkResult {
                 outcome: ExecutorOutcome::Unknown {
                     what: "transfer.collect worker task panicked".to_string(),
@@ -4013,6 +3998,7 @@ mod tests {
 
         fn observe_credential_mounts<'a>(
             &'a self,
+            _handle: &'a AttemptHandle,
             _ctx: &'a ExecCtx,
             _sandbox_id: &'a str,
             _sandbox_name: &'a str,

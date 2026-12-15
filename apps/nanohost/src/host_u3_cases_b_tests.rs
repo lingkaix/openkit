@@ -430,6 +430,7 @@ pub(super) async fn start_import(s: &mut SessionControlLoop, provider: bool, par
     tokio::spawn(connection);
     let event = frame(s, 2, vec![sandbox(ID, Run), object.clone()]).await;
     let actions = s.control.step(event, s.clock.now());
+    let sender = crate::epoch_runtime::SessionSender::for_test(sender);
     s.apply_control_actions(actions, Some("http://core:80"), Some(&sender))
         .unwrap();
     let mut server = h2::server::handshake(server).await.unwrap();

@@ -24,7 +24,7 @@ use opentelemetry::{Context as OtelContext, KeyValue};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::exec_core::{AttemptHandle, AttemptWorkResult};
+use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
 use crate::epoch_runtime::{
     CredentialCarrier, DockerIngressHandle, IncarnationCreate,
     IncarnationCreateFailure, NanoHostOpenShellClient, OuterRouteProjection, SourceProjection,
@@ -406,7 +406,7 @@ impl SandboxWorkerDeps {
         self,
         grant: AttemptGrant,
         loans: AttemptLoans,
-        handle: AttemptHandle,
+        handle: AttemptHandle<true>,
     ) -> AttemptWorkResult {
         run_sandbox_start_attempt(self, grant, loans, handle).await
     }
@@ -788,7 +788,7 @@ pub async fn run_sandbox_start_attempt(
     deps: SandboxWorkerDeps,
     grant: AttemptGrant,
     loans: AttemptLoans,
-    handle: AttemptHandle,
+    handle: AttemptHandle<true>,
 ) -> AttemptWorkResult {
     let mut observation = start_effect_observation("sandbox.run", &deps.startup_context);
     let result =
@@ -801,7 +801,7 @@ async fn run_sandbox_start_inner(
     deps: &SandboxWorkerDeps,
     grant: &AttemptGrant,
     has_live_sandbox_named: bool,
-    handle: &AttemptHandle,
+    handle: &AttemptHandle<true>,
 ) -> AttemptWorkResult {
     let spec = match crate::contract::Contract::parse_sandbox_spec(&grant.spec) {
         Ok(spec) => spec,
@@ -1493,7 +1493,7 @@ async fn run_sandbox_start_inner(
 
 async fn issue_sandbox_create(
     deps: &SandboxWorkerDeps,
-    handle: &AttemptHandle,
+    handle: &AttemptHandle<true>,
     spec: &HostSandboxObjectSpec,
     prepared: ValidatedCreateInput,
     has_live_sandbox_named: bool,
@@ -1734,7 +1734,16 @@ async fn issue_sandbox_create(
                 outcome_digest: None,
             };
         }
-        Err(_) => {
+        Err(BlockingError::Aborted(_)) => {
+            return classify_pre_dispatch_storage_failure(
+                deps,
+                handle,
+                has_live_sandbox_named,
+                &storage,
+            )
+            .await;
+        }
+        Err(BlockingError::Failed(_)) => {
             return IssueResult::Uncertain {
                 what: "sandbox create worker panicked".to_owned(),
                 inspection: "required".to_owned(),
@@ -1919,9 +1928,10 @@ async fn issue_sandbox_create(
     match create_res {
         Ok(IncarnationCreate::Ready(sandbox)) => {
             if let Some(carrier_ref) = carrier.as_ref() {
+                let obs_handle = handle.without_create_unwind();
                 let mounts_ok = ctx
                     .run_cancellable(crate::observe::Observation::credential_mounts(
-                        ctx,
+                        &obs_handle,
                         &deps.docker_socket,
                         &sandbox.id,
                         &sandbox.name,
@@ -1942,16 +1952,25 @@ async fn issue_sandbox_create(
             let volumes = deps.persistent_volumes.clone();
             let sref = storage.storage_ref.clone();
             let sgen = storage.attachment_generation;
-            let Ok(inspection) = handle
+            let inspection = match handle
                 .run_blocking("sandbox-create-inspect-storage", move || {
                     volumes.inspect(&sref, sgen)
                 })
                 .await
-            else {
-                return IssueResult::Uncertain {
-                    what: "sandbox create storage inspection panicked".to_owned(),
-                    inspection: "required".to_owned(),
-                };
+            {
+                Ok(inspection) => inspection,
+                Err(BlockingError::Aborted(_)) => {
+                    return IssueResult::Uncertain {
+                        what: "sandbox create storage inspection aborted".to_owned(),
+                        inspection: "required".to_owned(),
+                    };
+                }
+                Err(BlockingError::Failed(_)) => {
+                    return IssueResult::Uncertain {
+                        what: "sandbox create storage inspection panicked".to_owned(),
+                        inspection: "required".to_owned(),
+                    };
+                }
             };
             if inspection["state"] != "attached"
                 || inspection["attachment"]["sandboxId"] != name
@@ -1986,6 +2005,7 @@ async fn issue_sandbox_create(
         Ok(IncarnationCreate::Rejected(resident)) => {
             let absent = resident.is_none();
             let resident_id = resident.map(|s| s.id);
+            let stop_handle = handle.without_create_unwind();
             let stopped = execute_physical_stop_once(
                 PhysicalStopPorts {
                     client: &deps.client,
@@ -1997,7 +2017,7 @@ async fn issue_sandbox_create(
                     #[cfg(test)]
                     fixture_stop_cgroup_root: &deps.fixture_stop_cgroup_root,
                 },
-                handle,
+                &stop_handle,
                 &name,
                 resident_id.as_deref(),
                 &storage,
@@ -2038,33 +2058,181 @@ async fn issue_sandbox_create(
     }
 }
 
+/// Closed set of the five pre-Gateway Create unwind and failure-inspection actions (R2-3 item 5).
+///
+/// Encapsulated in a private submodule with module-private variants and constructors requiring
+/// `&SandboxWorkerDeps`, so neither Stop (`SandboxStopWorkerDeps`) nor any other worker can
+/// construct or submit a Create unwind action.
+mod create_unwind {
+    use super::{
+        AttemptHandle, CredentialCarrier, DockerIngressHandle, PersistentVolumeStore,
+        SandboxWorkerDeps, SourceProjection, StorageAttachmentRequest, StorageEvidence,
+        WriterAbsenceProof, inspect_create_failure,
+    };
+
+    enum Kind {
+        FailureInspect {
+            volumes: PersistentVolumeStore,
+            has_no_live: bool,
+            storage: StorageAttachmentRequest,
+        },
+        CloseIngress {
+            ingress: DockerIngressHandle,
+            name: String,
+        },
+        WithdrawProjection {
+            sources: SourceProjection,
+            name: String,
+        },
+        UnwindCarrier {
+            carrier: CredentialCarrier,
+        },
+        ReleaseStorage {
+            volumes: PersistentVolumeStore,
+            name: String,
+            storage: StorageAttachmentRequest,
+        },
+    }
+
+    pub(super) struct CreateUnwind(Kind);
+
+    pub(super) enum Output {
+        FailureInspect(Result<(StorageEvidence, String), &'static str>),
+        OkFlag(bool),
+        Carrier(Result<(), &'static str>, CredentialCarrier),
+    }
+
+    impl CreateUnwind {
+        pub(super) fn failure_inspect(
+            deps: &SandboxWorkerDeps,
+            has_live_sandbox_named: bool,
+            storage: &StorageAttachmentRequest,
+        ) -> Self {
+            Self(Kind::FailureInspect {
+                volumes: deps.persistent_volumes.clone(),
+                has_no_live: !has_live_sandbox_named,
+                storage: storage.clone(),
+            })
+        }
+
+        pub(super) fn close_ingress(deps: &SandboxWorkerDeps, name: &str) -> Option<Self> {
+            deps.docker_ingress.clone().map(|ingress| {
+                Self(Kind::CloseIngress {
+                    ingress,
+                    name: name.to_owned(),
+                })
+            })
+        }
+
+        pub(super) fn withdraw_projection(deps: &SandboxWorkerDeps, name: &str) -> Option<Self> {
+            deps.source_projection.clone().map(|sources| {
+                Self(Kind::WithdrawProjection {
+                    sources,
+                    name: name.to_owned(),
+                })
+            })
+        }
+
+        pub(super) fn unwind_carrier(
+            _deps: &SandboxWorkerDeps,
+            carrier: CredentialCarrier,
+        ) -> Self {
+            Self(Kind::UnwindCarrier { carrier })
+        }
+
+        pub(super) fn release_storage(
+            deps: &SandboxWorkerDeps,
+            name: &str,
+            storage: &StorageAttachmentRequest,
+        ) -> Self {
+            Self(Kind::ReleaseStorage {
+                volumes: deps.persistent_volumes.clone(),
+                name: name.to_owned(),
+                storage: storage.clone(),
+            })
+        }
+
+        fn label(&self) -> &'static str {
+            match &self.0 {
+                Kind::FailureInspect { .. } => "sandbox-create-failure-inspect",
+                Kind::CloseIngress { .. } => "sandbox-unwind-ingress",
+                Kind::WithdrawProjection { .. } => "sandbox-unwind-projection",
+                Kind::UnwindCarrier { .. } => "sandbox-unwind-carrier",
+                Kind::ReleaseStorage { .. } => "sandbox-unwind-storage",
+            }
+        }
+
+        fn execute(self) -> Output {
+            match self.0 {
+                Kind::FailureInspect {
+                    volumes,
+                    has_no_live,
+                    storage,
+                } => Output::FailureInspect(inspect_create_failure(
+                    &volumes,
+                    has_no_live,
+                    &storage,
+                )),
+                Kind::CloseIngress { ingress, name } => Output::OkFlag(matches!(
+                    ingress.close(&name),
+                    Ok(Some(admitted)) if admitted.is_empty()
+                )),
+                Kind::WithdrawProjection { sources, name } => Output::OkFlag(
+                    sources
+                        .withdraw(&name)
+                        .and_then(|()| sources.require_absent(&name))
+                        .is_ok(),
+                ),
+                Kind::UnwindCarrier { mut carrier } => {
+                    let res = carrier
+                        .withdraw_sources()
+                        .and_then(|()| carrier.remove_after_absence());
+                    Output::Carrier(res, carrier)
+                }
+                Kind::ReleaseStorage {
+                    mut volumes,
+                    name,
+                    storage,
+                } => Output::OkFlag(
+                    volumes
+                        .release_unsubmitted_writer(
+                            &WriterAbsenceProof::for_sandbox(&name),
+                            &storage,
+                        )
+                        .is_ok(),
+                ),
+            }
+        }
+
+        pub(super) async fn run(self, handle: &AttemptHandle<true>) -> Result<Output, String> {
+            let label = self.label();
+            handle.run_create_unwind(label, move || self.execute()).await
+        }
+    }
+}
+
 async fn classify_pre_dispatch_storage_failure<T>(
     deps: &SandboxWorkerDeps,
-    handle: &AttemptHandle,
+    handle: &AttemptHandle<true>,
     has_live_sandbox_named: bool,
     storage: &StorageAttachmentRequest,
 ) -> IssueResult<T> {
     #[cfg(test)]
     crate::exec_core::test_points::hit_after_layout_refusal_async().await;
-    let has_no_live = !has_live_sandbox_named;
-    let volumes = deps.persistent_volumes.clone();
-    let storage_clone = storage.clone();
-    match handle
-        .run_blocking_cleanup("sandbox-create-failure-inspect", move || {
-            inspect_create_failure(&volumes, has_no_live, &storage_clone)
-        })
-        .await
-    {
-        Ok(Ok((storage_evidence, outcome_digest))) => IssueResult::ProvedPreDispatchFailure {
-            cause: "effect_failed".to_owned(),
-            storage_evidence,
-            outcome_digest,
-        },
-        Ok(Err(reason)) => IssueResult::Uncertain {
+    let action = create_unwind::CreateUnwind::failure_inspect(deps, has_live_sandbox_named, storage);
+    match action.run(handle).await {
+        Ok(create_unwind::Output::FailureInspect(Ok((storage_evidence, outcome_digest)))) => {
+            IssueResult::ProvedPreDispatchFailure {
+                cause: "effect_failed".to_owned(),
+                storage_evidence,
+                outcome_digest,
+            }
+        }
+        Ok(create_unwind::Output::FailureInspect(Err(reason))) => IssueResult::Uncertain {
             what: reason.to_owned(),
             inspection: "required".to_owned(),
         },
-        Err(_) => IssueResult::Uncertain {
+        Ok(_) | Err(_) => IssueResult::Uncertain {
             what: "sandbox create worker panicked".to_owned(),
             inspection: "required".to_owned(),
         },
@@ -2073,7 +2241,7 @@ async fn classify_pre_dispatch_storage_failure<T>(
 
 async fn unwind_pre_gateway_create(
     deps: &SandboxWorkerDeps,
-    handle: &AttemptHandle,
+    handle: &AttemptHandle<true>,
     name: &str,
     storage: &StorageAttachmentRequest,
     carrier: &mut Option<CredentialCarrier>,
@@ -2081,71 +2249,47 @@ async fn unwind_pre_gateway_create(
 ) -> bool {
     let mut all_ok = true;
     if facts.ingress_admitted
-        && let Some(ingress) = deps.docker_ingress.clone()
+        && let Some(action) = create_unwind::CreateUnwind::close_ingress(deps, name)
+        && !matches!(
+            action.run(handle).await,
+            Ok(create_unwind::Output::OkFlag(true))
+        )
     {
-        let name_c = name.to_owned();
-        if !matches!(
-            handle
-                .run_blocking_cleanup("sandbox-unwind-ingress", move || ingress.close(&name_c))
-                .await,
-            Ok(Ok(Some(admitted))) if admitted.is_empty()
-        ) {
-            all_ok = false;
-        }
+        all_ok = false;
     }
     if facts.projection_prepared
-        && let Some(sources) = deps.source_projection.clone()
+        && let Some(action) = create_unwind::CreateUnwind::withdraw_projection(deps, name)
+        && !matches!(
+            action.run(handle).await,
+            Ok(create_unwind::Output::OkFlag(true))
+        )
     {
-        let name_c = name.to_owned();
-        if !matches!(
-            handle
-                .run_blocking_cleanup("sandbox-unwind-projection", move || {
-                    sources.withdraw(&name_c)?;
-                    sources.require_absent(&name_c)
-                })
-                .await,
-            Ok(Ok(()))
-        ) {
-            all_ok = false;
-        }
+        all_ok = false;
     }
-    if let Some(mut taken_carrier) = carrier.take() {
-        let res = handle
-            .run_blocking_cleanup("sandbox-unwind-carrier", move || {
-                let res = taken_carrier
-                    .withdraw_sources()
-                    .and_then(|()| taken_carrier.remove_after_absence());
-                (res, taken_carrier)
-            })
-            .await;
-        match res {
-            Ok((Ok(()), _)) => {}
-            Ok((Err(_), back)) => {
+    if let Some(taken_carrier) = carrier.take() {
+        match create_unwind::CreateUnwind::unwind_carrier(deps, taken_carrier)
+            .run(handle)
+            .await
+        {
+            Ok(create_unwind::Output::Carrier(Ok(()), _)) => {}
+            Ok(create_unwind::Output::Carrier(Err(_), back)) => {
                 *carrier = Some(back);
                 all_ok = false;
             }
-            Err(_) => {
+            Ok(_) | Err(_) => {
                 all_ok = false;
             }
         }
     }
-    if facts.storage_attached {
-        let mut volumes = deps.persistent_volumes.clone();
-        let name_c = name.to_owned();
-        let storage_c = storage.clone();
-        if !matches!(
-            handle
-                .run_blocking_cleanup("sandbox-unwind-storage", move || {
-                    volumes.release_unsubmitted_writer(
-                        &WriterAbsenceProof::for_sandbox(&name_c),
-                        &storage_c,
-                    )
-                })
+    if facts.storage_attached
+        && !matches!(
+            create_unwind::CreateUnwind::release_storage(deps, name, storage)
+                .run(handle)
                 .await,
-            Ok(Ok(()))
-        ) {
-            all_ok = false;
-        }
+            Ok(create_unwind::Output::OkFlag(true))
+        )
+    {
+        all_ok = false;
     }
     all_ok
 }
@@ -2209,7 +2353,10 @@ async fn execute_physical_stop_once(
             let joined = handle
                 .run_blocking("sandbox-stop-close-ingress", move || ingress_c.close(&name_c))
                 .await
-                .map_err(|_| "sandbox stop ingress close panicked")??;
+                .map_err(|err| match err {
+                    BlockingError::Aborted(_) => "original Sandbox stop allowance ended",
+                    BlockingError::Failed(_) => "sandbox stop ingress close panicked",
+                })??;
             if let Some(admitted) = joined {
                 break admitted;
             }
@@ -2239,30 +2386,16 @@ async fn execute_physical_stop_once(
         ctx.check()
             .map_err(|_| "original Sandbox stop allowance ended")?;
 
-        // Step C: Bounded pre-delete resource summary observation (at most 1s of remaining budget).
+        // Step C: Bounded pre-delete resource summary observation (single 1s cap from entry context).
         let resource_summary = match native {
             Some(native_id) => {
-                let cap = Duration::from_secs(1).min(ctx.remaining());
-                if cap.is_zero() {
-                    None
-                } else {
-                    let obs_deadline = crate::exec_core::ExecDeadline::from_std_deadline(
-                        Instant::now() + cap,
-                    );
-                    ctx.run_cancellable(obs_deadline.run_cancellable(
-                        crate::observe::Observation::before_delete(
-                            handle,
-                            ctx,
-                            deps.docker_socket,
-                            native_id,
-                            name,
-                        ),
-                    ))
-                    .await
-                    .map_err(|_| "original Sandbox stop allowance ended")?
-                    .ok()
-                    .flatten()
-                }
+                crate::observe::Observation::before_delete(
+                    handle,
+                    deps.docker_socket,
+                    native_id,
+                    name,
+                )
+                .await
             }
             None => None,
         };
@@ -2277,7 +2410,10 @@ async fn execute_physical_stop_once(
             handle
                 .run_blocking("sandbox-stop-freeze", move || c.freeze_with_ctx(&ctx_c))
                 .await
-                .map_err(|_| "sandbox stop freeze panicked")??;
+                .map_err(|err| match err {
+                    BlockingError::Aborted(_) => "original Sandbox stop allowance ended",
+                    BlockingError::Failed(_) => "sandbox stop freeze panicked",
+                })??;
         }
         ctx.check()
             .map_err(|_| "original Sandbox stop allowance ended")?;
@@ -2288,18 +2424,22 @@ async fn execute_physical_stop_once(
                     sources_c.withdraw(&name_c)
                 })
                 .await
-                .map_err(|_| "sandbox stop source withdraw panicked")??;
+                .map_err(|err| match err {
+                    BlockingError::Aborted(_) => "original Sandbox stop allowance ended",
+                    BlockingError::Failed(_) => "sandbox stop source withdraw panicked",
+                })??;
         }
         if let Some(taken_carrier) = carrier.take() {
-            let res = handle
-                .run_blocking("sandbox-stop-withdraw-carrier", move || {
-                    let out = taken_carrier.withdraw_sources();
-                    (out, taken_carrier)
+            let (returned, res) = handle
+                .run_blocking_with_loan("sandbox-stop-withdraw-carrier", taken_carrier, |c| {
+                    c.withdraw_sources()
                 })
-                .await
-                .map_err(|_| "sandbox stop carrier withdraw panicked")?;
-            *carrier = Some(res.1);
-            res.0?;
+                .await;
+            *carrier = Some(returned);
+            res.map_err(|err| match err {
+                BlockingError::Aborted(_) => "original Sandbox stop allowance ended",
+                BlockingError::Failed(_) => "sandbox stop carrier withdraw panicked",
+            })??;
         }
         ctx.check()
             .map_err(|_| "original Sandbox stop allowance ended")?;
@@ -2309,21 +2449,33 @@ async fn execute_physical_stop_once(
             handle
                 .run_blocking("sandbox-stop-kill-join", move || c.kill_join_with_ctx(&ctx_c))
                 .await
-                .map_err(|_| "sandbox stop kill panicked")??;
+                .map_err(|err| match err {
+                    BlockingError::Aborted(_) => "original Sandbox stop allowance ended",
+                    BlockingError::Failed(_) => "sandbox stop kill panicked",
+                })??;
         }
         ctx.check()
             .map_err(|_| "original Sandbox stop allowance ended")?;
-        if let Some(mut taken_carrier) = carrier.take() {
-            let res = handle
-                .run_blocking("sandbox-stop-remove-carrier", move || {
-                    let out = taken_carrier.remove_after_absence();
-                    (out, taken_carrier)
+        if let Some(taken_carrier) = carrier.take() {
+            let (returned, res) = handle
+                .run_blocking_with_loan("sandbox-stop-remove-carrier", taken_carrier, |c| {
+                    c.remove_after_absence()
                 })
-                .await
-                .map_err(|_| "sandbox stop carrier removal panicked")?;
-            if let Err(err) = res.0 {
-                *carrier = Some(res.1);
-                return Err(err.into());
+                .await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    *carrier = Some(returned);
+                    return Err(err.into());
+                }
+                Err(BlockingError::Aborted(_)) => {
+                    *carrier = Some(returned);
+                    return Err("original Sandbox stop allowance ended".into());
+                }
+                Err(BlockingError::Failed(_)) => {
+                    *carrier = Some(returned);
+                    return Err("sandbox stop carrier removal panicked".into());
+                }
             }
         }
         if let Some(sources_c) = sources.clone() {
@@ -2335,7 +2487,10 @@ async fn execute_physical_stop_once(
                     sources_c.require_carrier_absent(&run_root, &name_c)
                 })
                 .await
-                .map_err(|_| "sandbox stop source check panicked")??;
+                .map_err(|err| match err {
+                    BlockingError::Aborted(_) => "original Sandbox stop allowance ended",
+                    BlockingError::Failed(_) => "sandbox stop source check panicked",
+                })??;
         }
         ctx.check()
             .map_err(|_| "original Sandbox stop allowance ended")?;
@@ -2353,7 +2508,10 @@ async fn execute_physical_stop_once(
                     volumes.detach_stopped_writer(&name_c, &storage_c)
                 })
                 .await
-                .map_err(|_| "sandbox stop volume detach panicked")??;
+                .map_err(|err| match err {
+                    BlockingError::Aborted(_) => "original Sandbox stop allowance ended",
+                    BlockingError::Failed(_) => "sandbox stop volume detach panicked",
+                })??;
         }
 
         // Step F: Remove static providers after exact Sandbox absence.
@@ -2914,7 +3072,12 @@ async fn issue_sandbox_stop(
                             ingress.closed_mutations(&name_c)
                         })
                         .await
-                        .map_err(|_| "sandbox stop re-proof ingress panicked")??
+                        .map_err(|err| match err {
+                            BlockingError::Aborted(_) => {
+                                "original Sandbox stop re-proof allowance ended"
+                            }
+                            BlockingError::Failed(_) => "sandbox stop re-proof ingress panicked",
+                        })??
                         .ok_or("original Docker mutations remain unproved")?;
                     if !admitted.is_empty() {
                         return Err("rejected Create has retained Docker mutations");
@@ -2936,7 +3099,14 @@ async fn issue_sandbox_stop(
                                 sources.require_carrier_absent(&run_root, &name_c)
                             })
                             .await
-                            .map_err(|_| "sandbox stop re-proof source check panicked")??;
+                            .map_err(|err| match err {
+                                BlockingError::Aborted(_) => {
+                                    "original Sandbox stop re-proof allowance ended"
+                                }
+                                BlockingError::Failed(_) => {
+                                    "sandbox stop re-proof source check panicked"
+                                }
+                            })??;
                     }
                     ctx.check()
                         .map_err(|_| "original Sandbox stop re-proof allowance ended")?;
@@ -2988,7 +3158,14 @@ async fn issue_sandbox_stop(
                             volumes.require_stopped_writer_detached(&name_c, &storage_c)
                         })
                         .await
-                        .map_err(|_| "sandbox stop re-proof volume check panicked")??;
+                        .map_err(|err| match err {
+                            BlockingError::Aborted(_) => {
+                                "original Sandbox stop re-proof allowance ended"
+                            }
+                            BlockingError::Failed(_) => {
+                                "sandbox stop re-proof volume check panicked"
+                            }
+                        })??;
                     Ok(())
                 }
                 .await;
@@ -3312,7 +3489,7 @@ mod tests {
             .expect("spawn sandbox start");
 
         assert!(matches!(
-            runtime.spawn(grant, loans, move |g, l, h| run_sandbox_start_attempt(
+            runtime.spawn_sandbox_create(grant, loans, move |g, l, h| run_sandbox_start_attempt(
                 deps, g, l, h
             )),
             SpawnOutcome::Registered { .. }
@@ -3437,9 +3614,13 @@ mod tests {
         );
         let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
-            runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                run_sandbox_start_attempt(deps, g, l, h)
-            }),
+            runtime.spawn_sandbox_create(
+                grant,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| {
+                    run_sandbox_start_attempt(deps, g, l, h)
+                },
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice = done_rx.recv().await.expect("invalid spec exit");

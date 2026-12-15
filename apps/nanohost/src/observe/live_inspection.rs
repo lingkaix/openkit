@@ -16,7 +16,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener as StdListener};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -126,12 +126,13 @@ struct Binding {
     generation: u64,
 }
 
+const SESSION_LIVENESS_ENDED: u64 = u64::MAX;
+
 /// Mutex scope is only observation-state access, never OS measurement or await.
 struct Current {
-    alive: bool,
     version: u64,
     binding: Option<Binding>,
-    active: Option<Arc<AtomicBool>>,
+    liveness_state: Option<Arc<AtomicU64>>,
 }
 
 /// Read-only projection retained by the real coordinator and its fence monitor.
@@ -147,6 +148,9 @@ pub struct InspectionState {
     epoch: String,
     coordinator: ProcessStamp,
     gateway: ProcessStamp,
+    /// Lock-free liveness flag (R2-4 CR2 Rule 8): `close()` stores `false` first without ever
+    /// blocking on `self.current.lock()`.
+    alive: AtomicBool,
     current: Mutex<Current>,
     readiness_inventory: watch::Sender<ReadinessInventory>,
 }
@@ -164,11 +168,11 @@ impl InspectionState {
             epoch,
             coordinator,
             gateway,
+            alive: AtomicBool::new(true),
             current: Mutex::new(Current {
-                alive: true,
                 version: 0,
                 binding: None,
-                active: None,
+                liveness_state: None,
             }),
             readiness_inventory,
         }))
@@ -200,52 +204,40 @@ impl InspectionState {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear(&self) {
         if let Ok(mut current) = self.current.lock() {
-            Self::advance(&mut current);
+            Self::advance(&mut current, &self.alive);
         }
     }
 
-    /// Clears availability only if `expected` is still the active observation token, so a delayed
-    /// off-loop cleanup from an ended generation can never clear a live successor (U8 / R2-6).
-    fn clear_if_active(&self, expected: &Arc<AtomicBool>) {
-        if let Ok(mut current) = self.current.lock()
-            && current
-                .active
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, expected))
-        {
-            Self::advance(&mut current);
-        }
-    }
-
-    /// Permanently closes this owner before fencing or teardown.
+    /// Permanently closes this owner lock-free before fencing or teardown (R2-4 CR2 Rule 8).
+    /// Stores `alive = false` without taking any lock; all readers check `alive`.
     pub fn close(&self) {
-        if let Ok(mut current) = self.current.lock() {
-            Self::advance(&mut current);
-            current.alive = false;
-        }
+        self.alive.store(false, Ordering::SeqCst);
     }
 
     /// Prevents ABA and refuses a theoretical observation-version overflow.
-    fn advance(current: &mut Current) {
+    fn advance(current: &mut Current, alive: &AtomicBool) {
         current.binding = None;
-        current.active = None;
+        current.liveness_state = None;
         match current.version.checked_add(1) {
             Some(version) => current.version = version,
-            None => current.alive = false,
+            None => alive.store(false, Ordering::SeqCst),
         }
     }
 
     /// Captures the current connection without allowing measurement to own it.
     fn snapshot(&self) -> Result<(u64, Binding), Failure> {
+        if !self.alive.load(Ordering::SeqCst) {
+            return Err(Failure::ConnectionUnavailable);
+        }
         let current = self
             .current
             .lock()
             .map_err(|_| Failure::ConnectionUnavailable)?;
-        if !current.alive
+        if !self.alive.load(Ordering::SeqCst)
             || current
-                .active
+                .liveness_state
                 .as_ref()
-                .is_some_and(|active| !active.load(Ordering::Acquire))
+                .is_some_and(|s| s.load(Ordering::SeqCst) == SESSION_LIVENESS_ENDED)
         {
             return Err(Failure::ConnectionUnavailable);
         }
@@ -268,79 +260,61 @@ impl InspectionState {
     }
 }
 
-/// Clears observation on every native-session return or future cancellation without locking on
-/// the session loop (U8 / R2-6).
+/// Observes one native outer-session attempt by reading `SessionLiveness`'s single atomic
+/// `AtomicU64` state word directly without locking on the session loop (U8 / R2-6 / R2-4 CR2 R7).
 pub struct ConnectionObservation {
     state: Arc<InspectionState>,
     version: Option<u64>,
-    active: Arc<AtomicBool>,
+    liveness_state: Arc<AtomicU64>,
 }
 
 impl ConnectionObservation {
-    /// Starts a non-ready attempt; only the native readiness ACK can admit it.
-    pub fn new(state: Arc<InspectionState>) -> Self {
-        let active = Arc::new(AtomicBool::new(true));
+    /// Starts a non-ready attempt reading `SessionLiveness`'s single atomic `AtomicU64` state
+    /// word directly (R2-4 CR2 Rule 7: zero separate `observation_active` store).
+    pub fn new_with_liveness_state(
+        state: Arc<InspectionState>,
+        liveness_state: Arc<AtomicU64>,
+    ) -> Self {
         let version = state.current.lock().ok().map(|mut current| {
-            InspectionState::advance(&mut current);
-            current.active = Some(Arc::clone(&active));
+            InspectionState::advance(&mut current, &state.alive);
+            current.liveness_state = Some(Arc::clone(&liveness_state));
             current.version
         });
         Self {
             state,
             version,
-            active,
+            liveness_state,
         }
-    }
-
-    /// Returns a generation-scoped off-loop clear closure for the physical H2 driver task so a
-    /// delayed predecessor driver exit can never clear a live successor admission (U8 / R2-6).
-    pub fn clear_handle(&self) -> Box<dyn FnOnce() + Send> {
-        let state = Arc::clone(&self.state);
-        let expected = Arc::clone(&self.active);
-        Box::new(move || {
-            expected.store(false, Ordering::Release);
-            state.clear_if_active(&expected);
-        })
     }
 
     /// A transport that ended before readiness cannot republish a stale binding.
     pub fn record_admission(&self, identity: &str, deployment: &str, generation: u64) {
-        if !self.active.load(Ordering::Acquire) {
+        if !self.state.alive.load(Ordering::SeqCst)
+            || self.liveness_state.load(Ordering::SeqCst) == SESSION_LIVENESS_ENDED
+        {
             return;
         }
         if let Ok(mut current) = self.state.current.lock()
-            && current.alive
+            && self.state.alive.load(Ordering::SeqCst)
             && self.version == Some(current.version)
-            && self.active.load(Ordering::Acquire)
+            && self.liveness_state.load(Ordering::SeqCst) != SESSION_LIVENESS_ENDED
             && !identity.is_empty()
             && !deployment.is_empty()
             && generation > 0
             && generation <= 9_007_199_254_740_991
         {
-            InspectionState::advance(&mut current);
-            if current.alive {
+            InspectionState::advance(&mut current, &self.state.alive);
+            if self.state.alive.load(Ordering::SeqCst)
+                && self.liveness_state.load(Ordering::SeqCst) != SESSION_LIVENESS_ENDED
+            {
                 current.binding = Some(Binding {
                     identity: identity.into(),
                     deployment: deployment.into(),
                     generation,
                 });
-                current.active = Some(Arc::clone(&self.active));
+                current.liveness_state = Some(Arc::clone(&self.liveness_state));
             }
         }
-    }
-}
-
-impl Drop for ConnectionObservation {
-    /// Invalidates observation lock-free on the session loop and hands state cleanup to its owner
-    /// off the loop (U8 / R2-6).
-    fn drop(&mut self) {
-        self.active.store(false, Ordering::Release);
-        let state = Arc::clone(&self.state);
-        let expected = Arc::clone(&self.active);
-        drop(crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
-            "inspection.clear",
-            move || state.clear_if_active(&expected),
-        ));
     }
 }
 
@@ -527,17 +501,20 @@ async fn write_reply(
             .map_err(|_| Failure::MeasurementUnavailable)?;
         let guard = match current {
             Some((state, version)) => {
+                if !state.alive.load(Ordering::SeqCst) {
+                    return Err(Failure::ConnectionUnavailable);
+                }
                 let guard = state
                     .current
                     .lock()
                     .map_err(|_| Failure::ConnectionUnavailable)?;
-                if !guard.alive
+                if !state.alive.load(Ordering::SeqCst)
                     || guard.binding.is_none()
                     || guard.version != version
                     || guard
-                        .active
+                        .liveness_state
                         .as_ref()
-                        .is_some_and(|active| !active.load(Ordering::Acquire))
+                        .is_some_and(|s| s.load(Ordering::SeqCst) == SESSION_LIVENESS_ENDED)
                 {
                     return Err(Failure::ConnectionUnavailable);
                 }

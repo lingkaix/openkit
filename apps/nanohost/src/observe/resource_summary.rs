@@ -89,21 +89,19 @@ fn keyed_counter(raw: Option<&str>, key: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-/// Observes only the current Sandbox on the Epoch-private Docker connection through `ctx` (R5).
+/// Observes only the current Sandbox on the Epoch-private Docker connection through `handle` (R5 / R2-3).
 ///
 /// The lifecycle owner finishes or drops this future before starting SDK deletion,
-/// within the existing operation deadline. Its own one-second cap also bounds direct
-/// collection. Every subprocess spawns through `ExecCtx::spawn_pgid`.
-pub async fn observe_before_delete(
+/// within the lesser of one second and the original attempt deadline (computed once from
+/// `handle`'s entry context). Every subprocess spawns through `ExecCtx::spawn_pgid`.
+pub(super) async fn observe_before_delete(
     handle: &crate::exec_core::AttemptHandle,
-    ctx: &crate::exec_core::ExecCtx,
     socket: &std::path::Path,
     sandbox_id: &str,
     sandbox_name: &str,
 ) -> Option<serde_json::Value> {
-    observe_from_sources_with_handle(
-        Some(handle),
-        ctx,
+    observe_from_sources(
+        handle,
         socket,
         sandbox_id,
         sandbox_name,
@@ -112,6 +110,55 @@ pub async fn observe_before_delete(
         std::path::Path::new("/sys/fs/cgroup"),
     )
     .await
+}
+
+#[cfg(test)]
+async fn run_with_test_handle<F, Fut>(
+    ctx: &crate::exec_core::ExecCtx,
+    work: F,
+) -> Option<serde_json::Value>
+where
+    F: FnOnce(crate::exec_core::AttemptHandle) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Option<serde_json::Value>> + Send + 'static,
+{
+    let (runtime, mut done_rx, _reaper_rx) =
+        crate::exec_core::AttemptRuntime::new(crate::exec_core::LaneConfig::new(1, 1));
+    let key = crate::exec_core::AttemptKey {
+        object_id: "observe-test".to_owned(),
+        attempt_id: ctx.attempt_id(),
+    };
+    let grant = crate::exec_core::AttemptGrant::for_unit_test(
+        key,
+        crate::contract::HostObjectKind::Sandbox,
+        crate::exec_core::AttemptOp::StartObject,
+        serde_json::Value::Null,
+        crate::exec_core::OwnerBudget::new(ctx.remaining().as_millis().max(1) as u64, None, None),
+        std::time::Instant::now(),
+        ctx.deadline_at(),
+        ctx.clone(),
+        None,
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let outcome = runtime.spawn(
+        grant,
+        crate::exec_core::test_points::empty_loans_for_test(),
+        move |_g, _l, handle| async move {
+            let value = work(handle).await;
+            let _ = tx.send(value);
+            crate::exec_core::AttemptWorkResult::simple(
+                crate::exec_core::ExecutorOutcome::Succeeded {
+                    result: serde_json::Value::Null,
+                },
+                crate::exec_core::AttemptResidue::None,
+            )
+        },
+    );
+    if !matches!(outcome, crate::exec_core::SpawnOutcome::Registered { .. }) {
+        return None;
+    }
+    let result = rx.await.ok().flatten();
+    let _ = done_rx.recv().await;
+    result
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -124,19 +171,44 @@ pub async fn observe_from_sources_with_ctx(
     proc_root: &std::path::Path,
     cgroup_root: &std::path::Path,
 ) -> Option<serde_json::Value> {
-    observe_from_sources_with_handle(
-        None,
-        ctx,
-        socket,
-        sandbox_id,
-        sandbox_name,
-        docker_binary,
-        proc_root,
-        cgroup_root,
-    )
-    .await
+    #[cfg(test)]
+    {
+        let socket = socket.to_path_buf();
+        let sandbox_id = sandbox_id.to_owned();
+        let sandbox_name = sandbox_name.to_owned();
+        let docker_binary = docker_binary.to_path_buf();
+        let proc_root = proc_root.to_path_buf();
+        let cgroup_root = cgroup_root.to_path_buf();
+        run_with_test_handle(ctx, move |handle| async move {
+            observe_from_sources(
+                &handle,
+                &socket,
+                &sandbox_id,
+                &sandbox_name,
+                &docker_binary,
+                &proc_root,
+                &cgroup_root,
+            )
+            .await
+        })
+        .await
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (
+            ctx,
+            socket,
+            sandbox_id,
+            sandbox_name,
+            docker_binary,
+            proc_root,
+            cgroup_root,
+        );
+        None
+    }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub async fn observe_from_sources_with_handle(
     handle: Option<&crate::exec_core::AttemptHandle>,
@@ -148,20 +220,71 @@ pub async fn observe_from_sources_with_handle(
     proc_root: &std::path::Path,
     cgroup_root: &std::path::Path,
 ) -> Option<serde_json::Value> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-    let bounded_ctx = ctx.with_capped_deadline(deadline.into_std());
-    bounded_ctx.run_cancellable(async {
-        let id = exact_container_id(handle, &bounded_ctx, docker_binary, socket, sandbox_id, sandbox_name).await?;
+    if let Some(handle) = handle {
+        observe_from_sources(
+            handle,
+            socket,
+            sandbox_id,
+            sandbox_name,
+            docker_binary,
+            proc_root,
+            cgroup_root,
+        )
+        .await
+    } else {
+        #[cfg(test)]
+        {
+            observe_from_sources_with_ctx(
+                ctx,
+                socket,
+                sandbox_id,
+                sandbox_name,
+                docker_binary,
+                proc_root,
+                cgroup_root,
+            )
+            .await
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (
+                ctx,
+                socket,
+                sandbox_id,
+                sandbox_name,
+                docker_binary,
+                proc_root,
+                cgroup_root,
+            );
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn observe_from_sources(
+    handle: &crate::exec_core::AttemptHandle,
+    socket: &std::path::Path,
+    sandbox_id: &str,
+    sandbox_name: &str,
+    docker_binary: &std::path::Path,
+    proc_root: &std::path::Path,
+    cgroup_root: &std::path::Path,
+) -> Option<serde_json::Value> {
+    let cap = std::time::Duration::from_secs(1);
+    let capped = handle.with_cap(cap);
+    capped.effective_ctx().run_cancellable(async {
+        let id = exact_container_id(&capped, cap, docker_binary, socket, sandbox_id, sandbox_name).await?;
         let id = id.as_str();
         // Project no environment, logs, arbitrary labels or State.Error into private stdout.
         let args = ["container", "inspect", "--format",
             r#"[{"Id":{{json .Id}},"State":{"Pid":{{json .State.Pid}},"Status":{{json .State.Status}},"OOMKilled":{{json .State.OOMKilled}}},"Config":{"Labels":{"openshell.ai/managed-by":{{json (index .Config.Labels "openshell.ai/managed-by")}},"openshell.ai/sandbox-namespace":{{json (index .Config.Labels "openshell.ai/sandbox-namespace")}},"openshell.ai/sandbox-id":{{json (index .Config.Labels "openshell.ai/sandbox-id")}},"openshell.ai/sandbox-name":{{json (index .Config.Labels "openshell.ai/sandbox-name")}}}}}]"#,
             id];
-        let inspect = docker_metadata(handle, &bounded_ctx, docker_binary, socket, &args).await?;
+        let inspect = docker_metadata(&capped, cap, docker_binary, socket, &args).await?;
         let container = exact_container(&inspect, id, sandbox_id, sandbox_name)?;
         let pid = container["State"]["Pid"].as_u64().filter(|pid| *pid > 0);
         let cgroup = pid.and_then(|pid| {
-            let membership = kernel_metadata(&proc_root.join(format!("{pid}/cgroup")), deadline)?;
+            let membership = kernel_metadata(&proc_root.join(format!("{pid}/cgroup")), capped.effective_ctx())?;
             let mut paths = membership.lines().filter_map(|line| line.strip_prefix("0::"));
             let path = paths.next()?;
             if paths.next().is_some() || !path.starts_with('/') { return None; }
@@ -174,22 +297,22 @@ pub async fn observe_from_sources_with_handle(
             Some(cgroup_root.join(relative))
         });
         let values = ["memory.peak", "memory.events", "cpu.stat", "pids.peak"]
-            .map(|file| cgroup.as_ref().and_then(|root| kernel_metadata(&root.join(file), deadline)));
+            .map(|file| cgroup.as_ref().and_then(|root| kernel_metadata(&root.join(file), capped.effective_ctx())));
         // A gone or replaced container must not leave a partial stale observation.
-        let final_inspect = docker_metadata(handle, &bounded_ctx, docker_binary, socket, &args).await?;
+        let final_inspect = docker_metadata(&capped, cap, docker_binary, socket, &args).await?;
         let final_container = exact_container(&final_inspect, id, sandbox_id, sandbox_name)?;
         let same_pid = final_container["State"]["Pid"].as_u64() == pid;
         let fields = values.each_ref().map(|value| if same_pid { value.as_deref() } else { None });
         let summary = summary_from_observation(final_inspect.as_bytes(), fields[0], fields[1], fields[2], fields[3]);
         (!summary.as_object()?.is_empty() && serde_json::to_vec(&summary).ok()?.len() <= 1024
-            && tokio::time::Instant::now() < deadline).then_some(summary)
+            && capped.effective_ctx().is_live()).then_some(summary)
     }).await.ok().flatten()
 }
 
 /// Resolves one exact workload using the stock identity labels and split runtime role.
 async fn exact_container_id(
-    handle: Option<&crate::exec_core::AttemptHandle>,
-    ctx: &crate::exec_core::ExecCtx,
+    handle: &crate::exec_core::AttemptHandle,
+    cap: std::time::Duration,
     binary: &std::path::Path,
     socket: &std::path::Path,
     sandbox_id: &str,
@@ -199,7 +322,7 @@ async fn exact_container_id(
     let name_filter = format!("label=openshell.ai/sandbox-name={sandbox_name}");
     let ids = docker_metadata(
         handle,
-        ctx,
+        cap,
         binary,
         socket,
         &[
@@ -230,22 +353,22 @@ async fn exact_container_id(
     .then(|| id.to_string())
 }
 
-/// Observes only mount facts and the same exact native identity used by deletion.
-/// It excludes environment values and logs even from the private command output.
-pub async fn observe_credential_mounts(
-    ctx: &crate::exec_core::ExecCtx,
+/// Observes only mount facts and the same exact native identity used by deletion, ticketed under
+/// `handle` and capped once to `min(entry_deadline, now + 5s)` on the attempt's `Clock` (R2-3).
+pub(super) async fn observe_credential_mounts_with_handle(
+    handle: &crate::exec_core::AttemptHandle,
     socket: &std::path::Path,
     sandbox_id: &str,
     sandbox_name: &str,
 ) -> Option<serde_json::Value> {
     let binary = std::path::Path::new("/usr/bin/docker");
-    let bounded_ctx = ctx.with_capped_deadline(
-        std::time::Instant::now() + std::time::Duration::from_secs(5),
-    );
-    bounded_ctx
+    let cap = std::time::Duration::from_secs(5);
+    let capped = handle.with_cap(cap);
+    capped
+        .effective_ctx()
         .run_cancellable(async {
-            let id = exact_container_id(None, &bounded_ctx, binary, socket, sandbox_id, sandbox_name).await?;
-            let raw = docker_metadata(None, &bounded_ctx, binary, socket, &["container", "inspect", "--format",
+            let id = exact_container_id(&capped, cap, binary, socket, sandbox_id, sandbox_name).await?;
+            let raw = docker_metadata(&capped, cap, binary, socket, &["container", "inspect", "--format",
                 r#"[{"Id":{{json .Id}},"Mounts":{{json .Mounts}},"Config":{"Labels":{"openshell.ai/managed-by":{{json (index .Config.Labels "openshell.ai/managed-by")}},"openshell.ai/sandbox-namespace":{{json (index .Config.Labels "openshell.ai/sandbox-namespace")}},"openshell.ai/sandbox-id":{{json (index .Config.Labels "openshell.ai/sandbox-id")}},"openshell.ai/sandbox-name":{{json (index .Config.Labels "openshell.ai/sandbox-name")}}}}}]"#, &id]).await?;
             let row = exact_container(&raw, &id, sandbox_id, sandbox_name)?;
             row.get("Mounts").cloned()
@@ -255,12 +378,37 @@ pub async fn observe_credential_mounts(
         .flatten()
 }
 
-/// Runs only bounded metadata commands through `ExecCtx::spawn_pgid` (U5):
-/// when `handle` is present, registers in the parent attempt slot BEFORE enqueue and runs on
-/// dedicated release capacity for Stop; revoking before claim voids the item so it never starts.
-async fn docker_metadata(
-    handle: Option<&crate::exec_core::AttemptHandle>,
+/// Test-only no-handle entry point retained for legacy test fixtures; production always passes `&AttemptHandle`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn observe_credential_mounts(
     ctx: &crate::exec_core::ExecCtx,
+    socket: &std::path::Path,
+    sandbox_id: &str,
+    sandbox_name: &str,
+) -> Option<serde_json::Value> {
+    #[cfg(test)]
+    {
+        let socket = socket.to_path_buf();
+        let sandbox_id = sandbox_id.to_owned();
+        let sandbox_name = sandbox_name.to_owned();
+        run_with_test_handle(ctx, move |handle| async move {
+            observe_credential_mounts_with_handle(&handle, &socket, &sandbox_id, &sandbox_name)
+                .await
+        })
+        .await
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (ctx, socket, sandbox_id, sandbox_name);
+        None
+    }
+}
+
+/// Runs only bounded metadata commands through `AttemptHandle::run_blocking_capped` and
+/// `ExecCtx::spawn_pgid` (U5 / R2-3). Reads the absolute cap stored on `handle` (never recomputes).
+async fn docker_metadata(
+    handle: &crate::exec_core::AttemptHandle,
+    cap: std::time::Duration,
     binary: &std::path::Path,
     socket: &std::path::Path,
     args: &[&str],
@@ -274,7 +422,6 @@ async fn docker_metadata(
     let binary = binary.to_path_buf();
     let host = format!("unix://{}", socket.display());
     let owned_args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-    let ctx_owned = ctx.clone();
     let dropped = Arc::new(AtomicBool::new(false));
     struct DropCancel(Arc<AtomicBool>);
     impl Drop for DropCancel {
@@ -285,74 +432,65 @@ async fn docker_metadata(
     let _drop_guard = DropCancel(Arc::clone(&dropped));
     let dropped_worker = Arc::clone(&dropped);
 
-    let run_cmd = move || {
-        // U5: check revoke/drop/cancel BEFORE spawning the OS command so voided items never start.
-        if dropped_worker.load(Ordering::SeqCst) || ctx_owned.check().is_err() {
-            return None;
-        }
-        let mut cmd = crate::exec_core::ExecCtx::command_pgid(&binary);
-        cmd.args(["--host", &host])
-            .args(&owned_args)
-            .env_remove("DOCKER_CONTEXT")
-            .env_remove("DOCKER_TLS_VERIFY")
-            .env_remove("DOCKER_CERT_PATH")
-            .env_remove("DOCKER_TLS")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut registered = ctx_owned.spawn_pgid(&mut cmd).ok()?.ok()?;
-        let mut stdout = registered.take_stdout()?;
-        // SAFETY: fcntl acts on our owned pipe fd; O_NONBLOCK avoids blocking past cancel/drop.
-        if unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-            let _ = registered.kill_and_reap();
-            return None;
-        }
-        let mut output = Vec::new();
-        let mut buf = [0_u8; 4096];
-        loop {
+    handle
+        .run_blocking_capped(cap, "docker-metadata", move |ctx_owned| {
+            // U5: check revoke/drop/cancel BEFORE spawning the OS command so voided items never start.
             if dropped_worker.load(Ordering::SeqCst) || ctx_owned.check().is_err() {
+                return None;
+            }
+            let mut cmd = crate::exec_core::ExecCtx::command_pgid(&binary);
+            cmd.args(["--host", &host])
+                .args(&owned_args)
+                .env_remove("DOCKER_CONTEXT")
+                .env_remove("DOCKER_TLS_VERIFY")
+                .env_remove("DOCKER_CERT_PATH")
+                .env_remove("DOCKER_TLS")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut registered = ctx_owned.spawn_pgid(&mut cmd).ok()?.ok()?;
+            let mut stdout = registered.take_stdout()?;
+            // SAFETY: fcntl acts on our owned pipe fd; O_NONBLOCK avoids blocking past cancel/drop.
+            if unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
                 let _ = registered.kill_and_reap();
                 return None;
             }
-            match stdout.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    output.extend_from_slice(&buf[..n]);
-                    if output.len() > 8192 {
+            let mut output = Vec::new();
+            let mut buf = [0_u8; 4096];
+            loop {
+                if dropped_worker.load(Ordering::SeqCst) || ctx_owned.check().is_err() {
+                    let _ = registered.kill_and_reap();
+                    return None;
+                }
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        output.extend_from_slice(&buf[..n]);
+                        if output.len() > 8192 {
+                            let _ = registered.kill_and_reap();
+                            return None;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        ctx_owned.sleep_blocking_bounded(std::time::Duration::from_millis(5));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
                         let _ = registered.kill_and_reap();
                         return None;
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    ctx_owned.sleep_blocking_bounded(std::time::Duration::from_millis(5));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    let _ = registered.kill_and_reap();
-                    return None;
-                }
             }
-        }
-        drop(stdout);
-        let status = registered.wait_blocking().ok()?;
-        if !status.success() || dropped_worker.load(Ordering::SeqCst) {
-            return None;
-        }
-        String::from_utf8(output).ok()
-    };
-
-    if let Some(handle) = handle {
-        handle
-            .run_metadata_blocking(ctx, "docker-metadata", run_cmd)
-            .await
-            .ok()
-            .flatten()
-    } else {
-        crate::exec_core::AttemptRuntime::spawn_epoch_blocking("docker-metadata", run_cmd)
-            .await
-            .ok()
-            .flatten()
-    }
+            drop(stdout);
+            let status = registered.wait_blocking().ok()?;
+            if !status.success() || dropped_worker.load(Ordering::SeqCst) {
+                return None;
+            }
+            String::from_utf8(output).ok()
+        })
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Rejects ambiguous or changed backend identity before reading kernel counters.
@@ -377,10 +515,13 @@ fn exact_container(raw: &str, id: &str, sandbox_id: &str, name: &str) -> Option<
 }
 
 /// Reads only small nonblocking kernel metadata, with no blocking-pool task to outlive deletion.
-fn kernel_metadata(path: &std::path::Path, deadline: tokio::time::Instant) -> Option<String> {
+fn kernel_metadata(
+    path: &std::path::Path,
+    ctx: &crate::exec_core::ExecCtx,
+) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    if tokio::time::Instant::now() >= deadline {
+    if ctx.check().is_err() {
         return None;
     }
     let file = std::fs::OpenOptions::new()
@@ -393,7 +534,7 @@ fn kernel_metadata(path: &std::path::Path, deadline: tokio::time::Instant) -> Op
     }
     let mut output = String::new();
     file.take(4097).read_to_string(&mut output).ok()?;
-    (output.len() <= 4096 && tokio::time::Instant::now() < deadline).then_some(output)
+    (output.len() <= 4096 && ctx.is_live()).then_some(output)
 }
 
 #[cfg(test)]
