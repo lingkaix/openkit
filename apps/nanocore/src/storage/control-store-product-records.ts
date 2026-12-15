@@ -10,6 +10,7 @@ import {
   ItemTypeSchema,
   KnowledgeBaseIdSchema,
   readRetainedV1,
+  ThreadIdSchema,
   UserIdSchema,
 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -968,6 +969,37 @@ export function getWorkspaceProductReadHandle(
   }
 }
 
+/** Reads only the identity needed to detect conflicting native owners, without Item bodies. */
+export function readProductSelector(
+  sqlite: Database.Database,
+  kind: 'thread' | 'turn' | 'item',
+  id: string
+): { threadId: string | null; turnId?: string } | undefined {
+  const row =
+    kind === 'item'
+      ? (sqlite
+          .prepare(
+            "SELECT schema_version,turn_id,identity_json FROM control_product_entries WHERE kind='item' AND id=? LIMIT 1"
+          )
+          .get(id) as
+          | { schema_version: number; identity_json: string; turn_id: string }
+          | undefined)
+      : (sqlite
+          .prepare(
+            kind === 'thread'
+              ? 'SELECT schema_version,id AS thread_id FROM control_threads WHERE id=?'
+              : 'SELECT schema_version,thread_id FROM control_turns WHERE id=?'
+          )
+          .get(id) as { schema_version: number; thread_id: string | null } | undefined);
+  if (!row) return undefined;
+  if (row.schema_version !== 1) throw new Error('Unsupported native product selector format.');
+  const threadId = 'identity_json' in row ? JSON.parse(row.identity_json).threadId : row.thread_id;
+  return {
+    threadId: threadId === null ? null : ThreadIdSchema.parse(threadId),
+    ...('turn_id' in row ? { turnId: row.turn_id } : {}),
+  };
+}
+
 const admittedServerWorkReaders = new WeakSet<Database.Database>();
 
 /** Identifies an acknowledged Server-work reader independently of the caller's owner label. */
@@ -1034,11 +1066,8 @@ export function openControlStoreProductReadHandle(
   return bindProductReadHandle(sqlite, owner, !borrowed);
 }
 
-/** Binds the read-only connection returned by the exact Server-work generation. */
-export function bindServerWorkProductReadHandle(
-  path: string,
-  sqlite: Database.Database
-): ControlStoreProductReadHandle {
+/** Verifies the Server-work worker's borrowed snapshot without taking ownership of its connection. */
+export function admitServerWorkProductReader(path: string, sqlite: Database.Database): void {
   if (
     !sqlite.open ||
     !sqlite.readonly ||
@@ -1047,6 +1076,14 @@ export function bindServerWorkProductReadHandle(
   )
     throw new ControlProductPreconditionError();
   admittedServerWorkReaders.add(sqlite);
+}
+
+/** Binds the stopped owner's read-only connection for maintenance. */
+export function bindServerWorkProductReadHandle(
+  path: string,
+  sqlite: Database.Database
+): ControlStoreProductReadHandle {
+  admitServerWorkProductReader(path, sqlite);
   return bindProductReadHandle(sqlite, { kind: 'server' }, true);
 }
 

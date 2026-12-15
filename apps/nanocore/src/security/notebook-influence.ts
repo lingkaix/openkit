@@ -9,13 +9,13 @@ import {
 } from './context-influence.js';
 
 /** Resolves revision provenance only from the exact inherited revision and the trusted writing context. */
-export function notebookWriteInfluence(input: {
+export async function notebookWriteInfluence(input: {
   readonly notebook: KnowledgeNotebook;
   readonly baseRevision: string;
   readonly producer: ActorRef;
   readonly store?: FsStore;
   readonly sourceTurnId?: string | null;
-}): boolean {
+}): Promise<boolean> {
   const inherited = contextIsExternallyInfluenced(
     input.notebook.inspectRevision(input.baseRevision).metadata
   );
@@ -44,15 +44,15 @@ export function notebookOperationWritingContext(context: AdmittedOperationContex
 }
 
 /** Resolves a first revision's provenance without inventing a clear inherited revision. */
-export function notebookWritingContextInfluence(input: {
+export async function notebookWritingContextInfluence(input: {
   readonly producer: ActorRef;
   readonly store?: FsStore;
   readonly sourceTurnId?: string | null;
-}): boolean {
+}): Promise<boolean> {
   if (input.sourceTurnId === null) return true;
   if (!input.sourceTurnId) return input.producer.kind !== 'user';
   if (!input.store) throw new Error('Notebook writing context is unavailable.');
-  const turn = readContextInfluenceTurn(input.store, input.sourceTurnId);
+  const turn = await readContextInfluenceTurn(input.store, input.sourceTurnId);
   return contextIsExternallyInfluenced(turn);
 }
 
@@ -93,7 +93,7 @@ export async function receiveNotebookOperationDisclosure(
   visit(result);
   // Source metadata and first-class Memory lists use the current selected Notebook without a revision in their output.
   if (!revisions.size) revisions.add(notebook.publishedRevision());
-  const turn = readContextInfluenceTurn(store, sourceTurnId);
+  const turn = await readContextInfluenceTurn(store, sourceTurnId);
   for (const revision of revisions)
     await receiveContextInfluence(
       { store, outputThreadId: turn.threadId, outputTurnId: turn.id },

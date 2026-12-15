@@ -24,7 +24,6 @@ import {
   mcpToolContactUsage,
 } from '../storage/control-store-capability.js';
 import { presentControlFacts } from '../storage/control-store-input.js';
-import type { ControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
@@ -33,7 +32,7 @@ import type { StorageResult } from '../storage/core-write-ports.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { CapabilityCallFamily } from '../storage/schema/index.js';
 import { serverWorkUnavailable } from '../storage/server-work-command.js';
-import { serverWorkProductScope } from '../storage/server-work-product-reads.js';
+import type { ServerWorkProducts } from '../storage/server-work-product-reads.js';
 
 import {
   assertWorkspaceCapabilityActor,
@@ -739,25 +738,23 @@ export function listWorkspaceUsageRecords(
 }
 
 /** Reads Server calls from the admitted owner after Server audience authorization. */
-export function listServerCapabilityCalls(
+export async function listServerCapabilityCalls(
   core: Pick<CoreDb, 'dataRoot'>,
-  reader?: ControlStoreProductReadHandle
-): CapabilityCallLedgerRecord[] {
-  return serverWorkProductScope(core.dataRoot, reader)
-    .sqlite.prepare('SELECT * FROM capability_calls ORDER BY started_at, call_id')
-    .all()
-    .map((row) => capabilityCallFromRow(row, true));
+  products?: ServerWorkProducts
+): Promise<CapabilityCallLedgerRecord[]> {
+  if (!products || products.dataRoot !== core.dataRoot) throw serverWorkUnavailable();
+  const rows = await products.read('server-work.calls', []);
+  return rows.map((row) => capabilityCallFromRow(row, true));
 }
 
 /** Reads Server measurements after Server audience authorization. */
-export function listServerUsageRecords(
+export async function listServerUsageRecords(
   core: Pick<CoreDb, 'dataRoot'>,
-  reader?: ControlStoreProductReadHandle
-): ServerUsageRecord[] {
-  return serverWorkProductScope(core.dataRoot, reader)
-    .sqlite.prepare('SELECT * FROM usage_records ORDER BY recorded_at, usage_id')
-    .all()
-    .map((row) => usageRecordFromRow(row, true) as ServerUsageRecord);
+  products?: ServerWorkProducts
+): Promise<ServerUsageRecord[]> {
+  if (!products || products.dataRoot !== core.dataRoot) throw serverWorkUnavailable();
+  const rows = await products.read('server-work.usage', []);
+  return rows.map((row) => usageRecordFromRow(row, true) as ServerUsageRecord);
 }
 
 /** Latest current-session LLM usage joined to a family=llm capability call. */

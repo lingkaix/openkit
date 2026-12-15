@@ -186,9 +186,11 @@ export async function prepareServerKnowledgeMaintenance(
     return original;
   });
   if (admitted.replayed) throw new NotebookError('recovery_required');
-  const thread = store.getServerThread(admitted.intent.target.threadId);
-  const turn = store.getServerTurnById(admitted.intent.target.turnId);
-  const history = store.listServerThreadTurns(thread.id).filter((prior) => prior.id !== turn.id);
+  const thread = await store.getServerThread(admitted.intent.target.threadId);
+  const turns = await store.listServerThreadTurns(thread.id);
+  const turn = turns.find((candidate) => candidate.id === admitted.intent.target.turnId);
+  if (!turn) throw new NotebookError('recovery_required');
+  const history = turns.filter((prior) => prior.id !== turn.id);
   const busy = admitted.busy;
   const git = new KnowledgeNotebook({
     repositoryPath: join(coreDb.dataRoot, 'server', 'knowledge', 'notebook.git'),
@@ -242,7 +244,7 @@ export async function prepareServerKnowledgeMaintenance(
     return value;
   };
   const fail = async () => {
-    const current = store.getServerTurnById(turn.id);
+    const current = await store.getServerTurnById(turn.id);
     const retained = current.items.findLast(
       (item) => item.type === 'status' && item.knowledgeMaintenanceResult
     );
@@ -396,6 +398,7 @@ export async function prepareServerKnowledgeMaintenance(
             .scopeSchemaText,
           { kind: 'server' }
         );
+        let deadlineMs: number | undefined;
         const editor = createNotebookAgentEditing({
           notebook: git,
           baseRevision,
@@ -405,7 +408,8 @@ export async function prepareServerKnowledgeMaintenance(
           signal: input.signal,
           /** The editor exists before pinning; Tool access reads the actual admitted budget. */
           get deadlineMs() {
-            return notebookEditingDeadline(store.getServerTurnById(turn.id));
+            if (deadlineMs === undefined) throw new NotebookError('recovery_required');
+            return deadlineMs;
           },
           revalidate: assertCurrent,
           submit: async (edit) => {
@@ -543,6 +547,10 @@ export async function prepareServerKnowledgeMaintenance(
           },
           execute: async (value) => {
             assertCurrent();
+            const current = await store.getServerTurn(thread.id, turn.id);
+            assertCurrent();
+            if (current.status !== 'running') throw new NotebookError('invalid_request');
+            deadlineMs = notebookEditingDeadline(current);
             const text = (value as Record<string, string>)[key]!;
             return { content: [{ type: 'text', text: JSON.stringify(await execute(text)) }] };
           },
@@ -713,8 +721,15 @@ export async function runServerKnowledgeMaintenanceCommand(
       });
       return prepared.execute();
     },
-    replay: (receipt) => {
-      const turn = dependencies.store.getServerTurnById(receipt.response.id);
+    replay: async (receipt) => {
+      const turn = await dependencies.store.getServerTurnById(receipt.response.id);
+      requireAdministratorOperation(
+        dependencies.coreDb,
+        input.requestActor,
+        'knowledge.write',
+        undefined,
+        'knowledge'
+      );
       const item = turn.items.findLast(
         (item) => item.type === 'status' && item.knowledgeMaintenanceResult
       );
@@ -748,8 +763,8 @@ export async function recoverServerKnowledgeManagerTurns(
 ): Promise<StorageResult<'server-work', void>> {
   if (store.getDataRoot())
     return { state: 'unavailable', owner: 'server-work', reason: 'disabled' };
-  for (const thread of store.listServerThreads())
-    for (const turn of store.listServerThreadTurns(thread.id)) {
+  for (const thread of await store.listServerThreads())
+    for (const turn of await store.listServerThreadTurns(thread.id)) {
       if (turn.agentId !== 'knowledge-manager' || !['pending', 'running'].includes(turn.status))
         continue;
       await store.completeTurn(turn.id, {

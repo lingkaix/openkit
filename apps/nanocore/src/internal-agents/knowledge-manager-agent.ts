@@ -107,7 +107,10 @@ export interface ServerKnowledgeManagerAgentRun
 type AnyKnowledgeManagerAgentRun = KnowledgeManagerAgentRun | ServerKnowledgeManagerAgentRun;
 
 /** Selects the original canonical owner without a Workspace alias. */
-function runTurn(store: FsStore, input: Pick<AnyKnowledgeManagerAgentRun, 'turn'>): Turn {
+async function runTurn(
+  store: FsStore,
+  input: Pick<AnyKnowledgeManagerAgentRun, 'turn'>
+): Promise<Turn> {
   return input.turn.owner.kind === 'server'
     ? store.getServerTurnById(input.turn.id)
     : store.getTurnById(input.turn.id);
@@ -136,7 +139,7 @@ export async function pinKnowledgeManagerExecution(
   dependencies: KnowledgeManagerAgentDependencies,
   input: Pick<AnyKnowledgeManagerAgentRun, 'turn' | 'inputs'>
 ) {
-  const turn = runTurn(dependencies.store, input);
+  const turn = await runTurn(dependencies.store, input);
   const userId = responsibleUserIdForActor(turn.triggerActor);
   if (!userId || !input.inputs || turn.agentId !== 'knowledge-manager' || turn.status !== 'running')
     throw new Error('Knowledge Manager input is unavailable.');
@@ -262,7 +265,7 @@ async function executeKnowledgeManagerAgent(
 ): Promise<{ readonly turnId: string; readonly text: string }> {
   const { store } = dependencies;
   const interruptSignal = controller.signal;
-  const turn = runTurn(store, input);
+  const turn = await runTurn(store, input);
   if (turn.agentId !== 'knowledge-manager' || turn.status !== 'running')
     throw new Error('Knowledge Manager Turn is not admitted.');
   let deadlineSignal: AbortSignal | undefined;
@@ -331,7 +334,7 @@ async function executeKnowledgeManagerAgent(
       'kind' in input
         ? {
             store,
-            turn: store.getServerTurnById(turn.id),
+            turn: await store.getServerTurnById(turn.id),
             coreDb: input.coreDb,
             environment: { systemPrompt, tools },
             onCollectionStop: (error) => controller.abort(error),
@@ -497,7 +500,7 @@ async function executeKnowledgeManagerAgent(
             message: 'knowledge_manager_timeout: Knowledge Manager reached its run deadline.',
           }
         : undefined;
-    if (!isSealedTurnTerminal(runTurn(store, input).status)) {
+    if (!isSealedTurnTerminal((await runTurn(store, input)).status)) {
       const collectionStop =
         input.signal.reason instanceof ObservationCollectionStoppedError
           ? input.signal.reason
@@ -620,7 +623,9 @@ export function createKnowledgeManagerTranscript(
     // Native publication outcomes can be committed between a call and its loop result.
     // Include that accepted canonical prefix so exact history ranges and summary source counts agree.
     return (
-      turn.owner.kind === 'server' ? store.getServerTurnById(turn.id) : store.getTurnById(turn.id)
+      turn.owner.kind === 'server'
+        ? await store.getServerTurnById(turn.id)
+        : store.getTurnById(turn.id)
     ).items.filter(
       (item) =>
         item.type !== 'context-summary' &&

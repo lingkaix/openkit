@@ -294,7 +294,10 @@ export async function retainNotebookProposalCandidate(input: {
       producer,
       authority: { kind: 'proposal', proposalId: id },
       sourceReferences: [...sourceReferences],
-      externallyInfluenced: notebookWriteInfluence({ ...input, baseRevision: edit.baseRevision }),
+      externallyInfluenced: await notebookWriteInfluence({
+        ...input,
+        baseRevision: edit.baseRevision,
+      }),
     },
   });
   const current = await git.publishedRevisionAsync();
@@ -302,11 +305,11 @@ export async function retainNotebookProposalCandidate(input: {
   await git.retainCandidateAsync({
     proposalId: id,
     candidateRevision,
-    beforeRetain: () => {
-      input.revalidate();
+    beforeRetain: input.revalidate,
+    revalidateInfluence: async () => {
       if (
         !git.inspectRevision(candidateRevision).metadata.externallyInfluenced &&
-        notebookWriteInfluence({ ...input, baseRevision: edit.baseRevision })
+        (await notebookWriteInfluence({ ...input, baseRevision: edit.baseRevision }))
       )
         throw new NotebookError('conflict');
     },
@@ -987,7 +990,10 @@ async function publishAdmittedNotebook(
             sourceReferences: [...validated.sourceReferences],
             externallyInfluenced:
               operation === 'knowledge.package.import' ||
-              notebookWriteInfluence({ ...dependencies, baseRevision: request.baseRevision }),
+              (await notebookWriteInfluence({
+                ...dependencies,
+                baseRevision: request.baseRevision,
+              })),
           },
         }));
       await dependencies.notebook.preloadRevisionAsync(candidateRevision);
@@ -1010,13 +1016,15 @@ async function publishAdmittedNotebook(
           : undefined;
       // Immutable preparation finishes before this check; Store repeats it after native opening.
       // Both observed SQL identities remain predicates of the worker's deciding savepoint.
-      const revalidatePublication = (): void => {
+      const revalidateInfluence = async () => {
         if (
           !dependencies.reviewedCandidate &&
           !dependencies.notebook.inspectRevision(candidateRevision).metadata.externallyInfluenced &&
-          notebookWriteInfluence({ ...dependencies, baseRevision: request.baseRevision })
+          (await notebookWriteInfluence({ ...dependencies, baseRevision: request.baseRevision }))
         )
           throw new NotebookError('conflict');
+      };
+      const revalidatePublication = (): void => {
         const finalAdmission = dependencies.revalidate();
         if (workspaceDb && workspaceSelection) {
           const current = readWorkspaceNotebookSelection({
@@ -1052,6 +1060,7 @@ async function publishAdmittedNotebook(
         )
           throw new NotebookError('invalid_request');
       };
+      await revalidateInfluence();
       revalidatePublication();
       const evidence: KnowledgeNotebookAdmission = {
         ownerScope,
@@ -1082,7 +1091,8 @@ async function publishAdmittedNotebook(
         await dependencies.store.commitScopedNotebookStage(
           db,
           { kind: 'audit', event: prepareAuditEvent({ ...event, workspaceId: null }) },
-          revalidate
+          revalidate,
+          revalidate ? revalidateInfluence : undefined
         );
       };
       if (dependencies.reviewedCandidate) {
@@ -1140,16 +1150,19 @@ async function publishAdmittedNotebook(
             })
           ),
           receipt: { ...originalReceipt, response: { kind: responseKind, id: candidateRevision } },
+          revalidateInfluence,
           revalidatePublication,
         });
         return project(candidateRevision, evidence);
       }
       await audit('knowledge.notebook.admit', revalidatePublication);
       // Current execution authority and source facts can change during the original admission ACK.
+      await revalidateInfluence();
       revalidatePublication();
       await dependencies.notebook.publishAsync({
         baseRevision: request.baseRevision,
         candidateRevision,
+        revalidateInfluence,
         beforePublish: revalidatePublication,
       });
       await audit(operation);
