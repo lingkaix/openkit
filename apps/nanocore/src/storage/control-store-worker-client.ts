@@ -2214,6 +2214,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     workspaceLease?: WorkspaceMutationLease,
     resource?: CoreDb | UserDb | WorkspaceDb | Omit<OpenCommand, 'operation'>
   ): Promise<T> {
+    publication = freezeEntry(publication);
     closeout = freezeEntry(closeout);
     this.#assertAccepting();
     const reservedDatabase = typeof reservation === 'string' ? reservation : reservation?.database;
@@ -2585,6 +2586,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
 
   /** Observes only an exact live original admission; absence never authorizes publication or replay. */
   async waitForPublication(publication: ControlPublicationIdentity): Promise<void> {
+    publication = freezeEntry(publication);
     if (
       this.#operationContext.getStore()?.active &&
       isDeepStrictEqual(this.#operationContext.getStore()?.publication, publication)
@@ -7107,6 +7109,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     mcpCall?: ControlMcpItemCall
   ): Promise<Extract<ControlItemAppend, { item: unknown }>['item']> {
     input = freezeEntry(input);
+    mcpCall = freezeEntry(mcpCall);
     try {
       const reply = await this.#entry.execute({
         operation: 'item',
@@ -7726,6 +7729,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     proof: import('../runtime/nanohost-create-journal.js').NanoHostRetirementProof
   ): Promise<void> {
     attempt = freezeEntry(attempt);
+    proof = freezeEntry(proof);
     const result = await this.#postOriginalWorkspaceStop(dataRoot, attempt, {
       kind: 'retain-original-stop',
       attemptId: attempt.attemptId,

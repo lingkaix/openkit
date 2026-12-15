@@ -334,7 +334,8 @@ interface PendingEntry<TRecovery = unknown> {
     | undefined;
   readonly productPublication?:
     | {
-        readonly guard: ControlStorePublicationGuard;
+        readonly deadline: number;
+        readonly output: Pick<ControlStorePublicationGuard, 'postedSettlement'>;
         readonly receipt: ReturnType<typeof Promise.withResolvers<void>>;
         readonly detach: () => void;
       }
@@ -2718,7 +2719,7 @@ export function createCoreWriteEntry<
     const isNanoHostResult =
       entry.command.operation === 'core-journal' &&
       isNanoHostResultCoreJournalKind(entry.command.input.kind);
-    if (publication && performance.now() >= publication.guard.deadline) {
+    if (publication && performance.now() >= publication.deadline) {
       complete(
         entry.request.id,
         undefined,
@@ -2837,7 +2838,7 @@ export function createCoreWriteEntry<
       return;
     }
     if (publication) {
-      publication.guard.postedSettlement = Promise.race([
+      publication.output.postedSettlement = Promise.race([
         publication.receipt.promise,
         entry.host.exited.promise,
       ]);
@@ -2997,7 +2998,9 @@ export function createCoreWriteEntry<
     const recovery = args?.recovery;
     const preparedCapacity = args?.preparedCapacity ?? [];
     const schemaApplicationFacts = args?.schemaApplicationFacts;
-    const publicationGuard = args?.publicationGuard;
+    // Only the settlement destination is live. A queued guard cannot extend its own deadline.
+    const publicationOutput = args?.publicationGuard;
+    const publicationGuard = freezeEntry(publicationOutput);
     const schedulerWorkspaceId = args?.schedulerWorkspaceId;
     const internalReattachOpen = internalFlags?.internalReattachOpen === true;
 
@@ -3434,10 +3437,11 @@ export function createCoreWriteEntry<
           ...(fundsProgress ? { progressCopy: { credit: fundsProgress, bytes: inputBytes } } : {}),
           ...(schemaApplicationFacts ? { schemaApplicationFacts } : {}),
           ...(schedulerWorkspaceId === undefined ? {} : { schedulerWorkspaceId }),
-          ...(publicationGuard && cancelUnposted
+          ...(publicationOutput && publicationGuard && cancelUnposted
             ? {
                 productPublication: {
-                  guard: publicationGuard,
+                  deadline: publicationGuard.deadline,
+                  output: publicationOutput,
                   receipt: Promise.withResolvers<void>(),
                   detach: () => publicationAbort?.[Symbol.dispose](),
                 },
