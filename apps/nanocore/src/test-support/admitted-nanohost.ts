@@ -78,8 +78,8 @@ export async function assertAdmittedNanoHostReady(coreDb: Pick<CoreDb, 'dataRoot
     case 'unavailable':
       throw new Error(`NanoHost fixture read: ${ready.reason}`);
     default: {
-      const state: never = ready.state;
-      throw new Error(`NanoHost fixture read: ${String(state)}`);
+      const unreachable: never = ready;
+      throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
     }
   }
 }
@@ -101,8 +101,8 @@ export async function readAdmittedBackendSession(
     case 'unavailable':
       throw new Error(`NanoHost fixture read: ${result.reason}`);
     default: {
-      const state: never = result.state;
-      throw new Error(`NanoHost fixture read: ${String(state)}`);
+      const unreachable: never = result;
+      throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
     }
   }
 }
@@ -161,8 +161,8 @@ export async function readAdmittedTestNanoHostSettled<Value>(
         if (ready.state === 'unavailable') {
           throw new Error(`NanoHost fixture read: ${ready.reason}`);
         }
-        const state: never = ready.state;
-        throw new Error(`NanoHost fixture read: ${String(state)}`);
+        const unreachable: never = ready;
+        throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
       }
     } else if (attempt >= 1000) {
       throw new Error('NanoHost fixture read: missing');
