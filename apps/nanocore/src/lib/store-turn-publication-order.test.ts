@@ -25,6 +25,10 @@ import { workspaceDbPath } from '../storage/fs-layout.js';
 import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { nativeProductScope, readNativeProduct } from '../storage/workspace-file-records.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
@@ -62,12 +66,12 @@ vi.mock('node:worker_threads', async (load) => {
         transport.workers.push(this);
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
-        const request = args[0] as {
+        const request = controlWorkerRequest(args[0]) as {
           id?: number;
           operation?: string;
           input?: { item?: { id?: string } };
         };
-        if (request.operation === 'item' && request.input?.item?.id) {
+        if (request?.operation === 'item' && request.input?.item?.id) {
           transport.postedItemIds.push(request.input.item.id);
           if (request.id !== undefined)
             transport.postedItemRpcIds.set(request.id, request.input.item.id);
@@ -76,7 +80,7 @@ vi.mock('node:worker_threads', async (load) => {
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
         if (event === 'exit') transport.beforeExit?.(this);
-        const reply = args[0],
+        const reply = controlWorkerReply(args[0]),
           hold = transport.hold;
         if (
           event === 'message' &&
@@ -1019,13 +1023,13 @@ it('does not wait for progress queued behind its own durable predecessor under c
     let entered;
     const held = new Promise(resolve => { entered = resolve; });
     Worker.prototype.postMessage = function (...args) {
-      const request = args[0];
-      if (request?.operation === 'item' && request.input.item.id === p0.id) selected = request.id;
+      const request = args[0]?.command;
+      if (request?.operation === 'item' && request.input.item.id === p0.id) selected = args[0].id;
       return Reflect.apply(originalPost, this, args);
     };
     Worker.prototype.emit = function (event, ...args) {
-      const reply = args[0];
-      if (event === 'message' && reply?.id === selected && reply.operation === 'item' && reply.status === 'ok') {
+      const reply = args[0]?.reply;
+      if (event === 'message' && reply?.id === selected && reply?.operation === 'item' && reply.status === 'ok') {
         release = () => Reflect.apply(originalEmit, this, [event, ...args]);
         entered(); return true;
       }

@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 // The stdio termination oracle requires POSIX process-probe ESRCH semantics.
+
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,6 +20,7 @@ import { createOperationInvocation } from '../operation-composition.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { controlWorkerReply } from '../test-support/control-native-transport.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -848,7 +850,7 @@ it.each(['administrator', 'catalog', 'grant', 'material', 'deadline'] as const)(
       event: string | symbol,
       ...args: unknown[]
     ) {
-      const reply = args[0] as
+      const reply = controlWorkerReply(args[0]) as
         | {
             operation?: string;
             status?: string;

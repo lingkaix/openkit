@@ -34,6 +34,10 @@ import {
   createTestAgentSetup,
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -335,7 +339,7 @@ describe('bounded scheduled poll event admission', () => {
         this: Worker,
         ...args
       ) {
-        const request: unknown = args[0];
+        const request: unknown = controlWorkerRequest(args[0]);
         if (
           held.id === undefined &&
           isControlWorkerRequest(request) &&
@@ -354,7 +358,7 @@ describe('bounded scheduled poll event admission', () => {
         event,
         ...args
       ) {
-        const reply = args[0];
+        const reply = controlWorkerReply(args[0]);
         if (
           this === held.worker &&
           event === 'message' &&

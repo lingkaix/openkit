@@ -20,6 +20,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import { controlWorkerRequest } from '../test-support/control-native-transport.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import {
   boundedKernelResponse,
@@ -515,7 +516,7 @@ describe('Light App migration recovery', () => {
       this: Worker,
       ...args: Parameters<Worker['postMessage']>
     ) {
-      const message = args[0];
+      const message = controlWorkerRequest(args[0]);
       if (
         !substituted &&
         message?.operation === 'app-kernel' &&

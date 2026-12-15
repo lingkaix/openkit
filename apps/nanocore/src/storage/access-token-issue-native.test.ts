@@ -18,7 +18,11 @@ import { evaluateProductAuthorization } from '../auth/operation-authorizer.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { createOperationInvocation } from '../operation-composition.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { armCommit, releaseCommit } from '../test-support/control-native-transport.js';
+import {
+  armCommit,
+  controlWorkerRequest,
+  releaseCommit,
+} from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestCoreDb, createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -58,22 +62,22 @@ vi.mock('node:worker_threads', async (load) => {
       value: unknown,
       transferList?: readonly import('node:worker_threads').Transferable[]
     ): void {
-      const request = value as
-        | { operation?: string; input?: { kind?: string; stage?: string } }
-        | undefined;
+      const request = controlWorkerRequest(value);
       if (request?.operation === 'access-token-lifecycle' && request.input?.kind === 'issue') {
         interception.issueWorker = this;
-        interception.issueInputs.push(JSON.stringify(value));
+        interception.issueInputs.push(
+          JSON.stringify(value, (_key, part) => (typeof part === 'bigint' ? String(part) : part))
+        );
         if (interception.holdIssue) {
           interception.holdIssue = false;
           interception.forward = () => super.postMessage(value, transferList);
           return;
         }
       }
-      if (isControlWorkerRequest(value) && value.operation === 'standalone-audit') {
+      if (isControlWorkerRequest(request) && request.operation === 'standalone-audit') {
         const input = ControlStandaloneAuditInputSchema.parse(
           JSON.parse(
-            readControlScalarText(ControlScalarTextSchema.parse(value.input), value.content)
+            readControlScalarText(ControlScalarTextSchema.parse(request.input), request.content)
           )
         );
         if (input.stage === 'auth.token.issue') interception.audits += 1;

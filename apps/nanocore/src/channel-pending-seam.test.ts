@@ -51,6 +51,10 @@ import { shutdownControlStoreWorkerClient } from './storage/control-store-worker
 import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from './storage/db.js';
 import { ensureLayout } from './storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from './test-support/control-native-transport.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './test-support/local-user.js';
@@ -82,7 +86,7 @@ vi.mock('node:worker_threads', async (load) => {
     },
     Worker: class extends actual.Worker {
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const frame: unknown = args[0];
+        const frame: unknown = controlWorkerRequest(args[0]);
         if (isRecord(frame) && frame.operation === 'communication-owner') {
           if (frame.stage === 'enqueue-attention') enqueueAck.enqueues += 1;
           if (frame.stage === 'claim-attention') enqueueAck.claims += 1;
@@ -90,7 +94,7 @@ vi.mock('node:worker_threads', async (load) => {
         return super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const reply = args[0];
+        const reply: unknown = controlWorkerReply(args[0]);
         if (
           event === 'message' &&
           isRecord(reply) &&

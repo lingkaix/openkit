@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 // Policy-only increment: the separately frozen strict cold normal-close F oracle remains unresolved.
+
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -23,6 +24,10 @@ import { openCoreDb } from './storage/db.js';
 import { userDbPath, workspaceDbPath } from './storage/fs-layout.js';
 import { applyMigrations } from './storage/migrate.js';
 import { createApp } from './test-support/app.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from './test-support/control-native-transport.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from './test-support/demo-store.js';
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import { ensureLocalUser } from './test-support/local-user.js';
@@ -192,7 +197,7 @@ function observePreviewUserNative(path: string) {
     this: Worker,
     ...args: Parameters<Worker['postMessage']>
   ) {
-    const message = args[0] as {
+    const message = controlWorkerRequest(args[0]) as {
       id?: number;
       operation?: string;
       database?: string;
@@ -207,7 +212,7 @@ function observePreviewUserNative(path: string) {
       if (!pending.has(this)) {
         pending.set(this, new Map());
         const listener = (reply: unknown) => {
-          const row = reply as { id?: number; status?: string } | null;
+          const row = controlWorkerReply(reply);
           if (!row || typeof row.id !== 'number') return;
           const request = pending.get(this)?.get(row.id);
           if (!request) return;
