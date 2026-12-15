@@ -15,6 +15,7 @@ import {
   deadlineFromTimeoutMs,
   formatAllocationOccurrenceKey,
   formatCloseOccurrenceKey,
+  freezeTransportAdmission,
   projectOutcomeForRoute,
 } from '../storage/core-write-ports.js';
 
@@ -145,6 +146,7 @@ export async function admitNativeNanoHostTransportConnection(
   authority: NanoHostTransportSessionAuthority,
   input: AdmitNanoHostTransportConnectionInput
 ): Promise<AdmitNanoHostTransportConnectionResult> {
+  input = freezeTransportAdmission(input);
   const { owner, v2 } = storage;
   const barrier = resolveTargetPublicationBarrier(storage);
   const tracker = createAdmissionPublicationTracker(barrier, input.signal);
@@ -339,9 +341,8 @@ export async function admitNativeNanoHostTransportConnection(
 async function admitTransportConnection(
   storage: TransportAdmissionStorage,
   authority: NanoHostTransportSessionAuthority,
-  input: AdmitNanoHostTransportConnectionInput
+  request: AdmitNanoHostTransportConnectionInput
 ): Promise<AdmitNanoHostTransportConnectionResult> {
-  const request = { ...input, ...(input.now ? { now: new Date(input.now.getTime()) } : {}) };
   const verified = await storage.verify(request.secret, {
     channel: request.channel ?? 'nanohost-transport',
     source: request.source ?? 'session-admit',
