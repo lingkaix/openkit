@@ -132,6 +132,29 @@ export async function readAdmittedNanoHostNamed<Name extends NanoHostSnapshotQue
 }
 
 /**
+ * Reads the sandbox runtime rows of one target through the admitted named snapshot.
+ * The row is `SandboxRuntimeSnapshotRow`: targetId, sandboxBindingRef, incarnationId,
+ * physicalEpoch, ingressSealed. It does not include lifecycle_state or the raw table columns.
+ */
+export async function readAdmittedSandboxRuntimeRecords(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  targetId: string
+) {
+  return readAdmittedNanoHostNamed(coreDb, 'nanohost.sandbox-runtime-records', { targetId });
+}
+
+/**
+ * Reads the resident Worker of one thread through the admitted named snapshot.
+ * Replaces `readAdmittedTestNanoHost(core, (sqlite) => readResidentWorker(sqlite, scope))`.
+ */
+export async function readAdmittedResidentWorker(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  scope: { readonly workspaceId: string; readonly threadId: string }
+) {
+  return readAdmittedNanoHostNamed(coreDb, 'nanohost.resident-worker', [scope]);
+}
+
+/**
  * The callback reader is not an admitted owner read.
  * A zero-argument callback is the readiness fence; callers use `assertAdmittedNanoHostReady`.
  * A callback that needs rows needs a named snapshot.

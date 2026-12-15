@@ -17,10 +17,10 @@ import type { OpeningGeneration } from './storage/core-write-lifecycle.js';
 import { deadlineFromTimeoutMs } from './storage/core-write-time.js';
 import { serverStoragePath } from './storage/db.js';
 import * as observations from './storage/nanohost-observation.js';
+import { joinSandboxParticipantInTransaction } from './storage/sandbox-participant-native.js';
 import { vaultFixtureFile } from './storage/test-support/vault-owner-files.js';
 import { importWorkspaceVaultGrants } from './storage/test-support/vault-retained-fixtures.js';
 import { admitTestMcpApproval } from './test-support/mcp-tool-policy.js';
-import { sandboxFixture } from './test-support/sandbox-fixture.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from './test-support/stock-nanohost-peer.js';
 
@@ -152,7 +152,7 @@ import {
 } from './runtime/mcp-tool-schema-snapshots.js';
 import {
   openNanoHostHarnessHandle,
-  readNanoHostThreadHandleLaunch,
+  type readNanoHostThreadHandleLaunch,
 } from './runtime/nanohost-harness.js';
 import { createNanoHostSessionDispatch } from './runtime/nanohost-session-dispatch.js';
 import { projectApprovalEffect } from './runtime/pending-request-disclosure.js';
@@ -198,7 +198,8 @@ import { verifyAndMigrateExistingScopedDatabases } from './storage/workspace-sto
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
+  readTestEvidence,
 } from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';
 import { createAppWithLocalIdentity as createApp } from './test-support/app.js';
@@ -319,13 +320,11 @@ function admitMcpRun(coreDb: ReturnType<typeof openCoreDb>, pkg: AgentEnvironmen
 }
 
 /** Observes the admitted physical binding for a suite-owned Thread fixture. */
-function readFixtureThreadBinding(
+async function readFixtureThreadBinding(
   coreDb: ReturnType<typeof openCoreDb>,
   input: Parameters<typeof readNanoHostThreadHandleLaunch>[1]
 ) {
-  return readAdmittedTestNanoHost(coreDb, (sqlite) =>
-    readNanoHostThreadHandleLaunch({ sqlite }, input)
-  );
+  return readAdmittedNanoHostNamed(coreDb, 'nanohost.thread-handle', [input]);
 }
 
 /** One closed Demo data root. MCP route fixtures copy it instead of migrating and seeding again. */
@@ -2402,7 +2401,7 @@ describe('worker MCP routes', () => {
         const first = native.executionFor(caller.id);
         await first.launched.promise;
         await native.waitForStartup(native.executor.nativeLineage!.turnId);
-        const firstPackage = native.workerControlGateway.authenticatePackageToken(
+        const firstPackage = await native.workerControlGateway.authenticatePackageToken(
           `Bearer ${native.executor.capabilityToken}`,
           { tokenFamily: 'capability' }
         );
@@ -2431,7 +2430,7 @@ describe('worker MCP routes', () => {
           id: testEntityId('launch', `as_native_${thread.name}`),
         }));
         const residency = () =>
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 'SELECT * FROM harness_residency WHERE workspace_id=? ORDER BY harness_handle_id'
@@ -2604,8 +2603,8 @@ describe('worker MCP routes', () => {
                 originalLaunchRef: binding.launchId,
               });
             });
+            for (const claim of claims) joinSandboxParticipantInTransaction(snapshot, claim);
             snapshot.close();
-            sandboxFixture(snapshotPath)('peers', claims);
             const stat = lstatSync(snapshotPath, { bigint: true });
             const readWorker = createCoreWriteReadWorkerState();
             const openingGeneration = 1 as OpeningGeneration;
@@ -2706,8 +2705,10 @@ describe('worker MCP routes', () => {
           ),
           requests: listThreadPendingRequests(workspaceDb.sqlite, workspaceId, peer.threadId),
           residency: residency(),
-          bindings: threads.map((thread) =>
-            readFixtureThreadBinding(coreDb, { workspaceId, threadId: thread.id })
+          bindings: await Promise.all(
+            threads.map((thread) =>
+              readFixtureThreadBinding(coreDb, { workspaceId, threadId: thread.id })
+            )
           ),
           commands: commands.mock.calls.length,
           effects: native.effects.length,
@@ -2874,8 +2875,10 @@ describe('worker MCP routes', () => {
           ),
           requests: listThreadPendingRequests(workspaceDb.sqlite, workspaceId, peer.threadId),
           residency: residency(),
-          bindings: threads.map((thread) =>
-            readFixtureThreadBinding(coreDb, { workspaceId, threadId: thread.id })
+          bindings: await Promise.all(
+            threads.map((thread) =>
+              readFixtureThreadBinding(coreDb, { workspaceId, threadId: thread.id })
+            )
           ),
           commands: commands.mock.calls.length,
           effects: native.effects.length,
@@ -2928,7 +2931,7 @@ describe('worker MCP routes', () => {
         });
         await openNanoHostHarnessHandle(nativeStorage.value.owner, bindingInputs[3]!);
         expect(
-          readFixtureThreadBinding(coreDb, {
+          await readFixtureThreadBinding(coreDb, {
             workspaceId,
             threadId: threads[3]!.id,
           })
@@ -2937,8 +2940,10 @@ describe('worker MCP routes', () => {
         const beforeAudience = {
           ...before,
           residency: residency(),
-          bindings: threads.map((thread) =>
-            readFixtureThreadBinding(coreDb, { workspaceId, threadId: thread.id })
+          bindings: await Promise.all(
+            threads.map((thread) =>
+              readFixtureThreadBinding(coreDb, { workspaceId, threadId: thread.id })
+            )
           ),
           commands: commands.mock.calls.length,
           effects: native.effects.length,
@@ -2957,7 +2962,7 @@ describe('worker MCP routes', () => {
           activeTurn: true,
         });
         expect(laterPeer.handle).not.toBe(readable.handle);
-        const currentPackage = native.workerControlGateway.authenticatePackageToken(
+        const currentPackage = await native.workerControlGateway.authenticatePackageToken(
           `Bearer ${native.executor.capabilityToken}`,
           { tokenFamily: 'capability' }
         );
@@ -3079,8 +3084,10 @@ describe('worker MCP routes', () => {
           ),
           requests: listThreadPendingRequests(workspaceDb.sqlite, workspaceId, peer.threadId),
           residency: residency(),
-          bindings: threads.map((thread) =>
-            readFixtureThreadBinding(coreDb, { workspaceId, threadId: thread.id })
+          bindings: await Promise.all(
+            threads.map((thread) =>
+              readFixtureThreadBinding(coreDb, { workspaceId, threadId: thread.id })
+            )
           ),
           commands: commands.mock.calls.length,
           effects: native.effects.length,
@@ -3114,7 +3121,7 @@ describe('worker MCP routes', () => {
           expect(changes).toBe(1);
         });
         expect(
-          readFixtureThreadBinding(coreDb, { workspaceId, threadId: threads[2]!.id })
+          await readFixtureThreadBinding(coreDb, { workspaceId, threadId: threads[2]!.id })
         ).toBeNull();
         await expect(
           laterClient.callTool({ name: 'work_peer_read', arguments: { handle: withdrawnHandle } })
@@ -3260,7 +3267,7 @@ describe('worker MCP routes', () => {
         detachStartupFailure();
         detachStartupFailure = undefined;
         await native.waitForStartup(turn.id);
-        const authenticated = native.workerControlGateway.authenticatePackageToken(
+        const authenticated = await native.workerControlGateway.authenticatePackageToken(
           `Bearer ${native.executor.capabilityToken}`,
           { tokenFamily: 'capability' }
         );
@@ -3422,7 +3429,7 @@ describe('worker MCP routes', () => {
         detachStartupFailure();
         detachStartupFailure = undefined;
         await native.waitForStartup(turn.id);
-        const original = native.workerControlGateway.authenticatePackageToken(
+        const original = await native.workerControlGateway.authenticatePackageToken(
           `Bearer ${native.executor.capabilityToken}`,
           { tokenFamily: 'capability' }
         );
@@ -3725,7 +3732,7 @@ describe('worker MCP routes', () => {
         detachStartupFailure = undefined;
         await native.waitForStartup(turn.id);
         const capabilityToken = native.executor.capabilityToken;
-        const original = native.workerControlGateway.authenticatePackageToken(
+        const original = await native.workerControlGateway.authenticatePackageToken(
           `Bearer ${capabilityToken}`,
           { tokenFamily: 'capability' }
         );
@@ -4053,7 +4060,7 @@ describe('worker MCP routes', () => {
             const write = canonicalWrites.writeFileAtomic;
             const observed = vi
               .spyOn(canonicalWrites, 'writeFileAtomic')
-              .mockImplementation((...args) => {
+              .mockImplementation(async (...args) => {
                 if (args[0] === join(dataRoot, 'config/server.jsonc')) {
                   const value = parse(String(args[1]));
                   const document = PolicyDocumentV1Schema.safeParse(value?.policy?.mediation);
@@ -4066,9 +4073,11 @@ describe('worker MCP routes', () => {
                     // Read the actual owning journal BEFORE forwarding the real canonical write.
                     // This observes, but never synthesizes, changes or acknowledges an owner receipt.
                     expect(
-                      native.workerControlGateway.authenticatePackageToken(
-                        `Bearer ${capabilityToken}`,
-                        { tokenFamily: 'capability' }
+                      (
+                        await native.workerControlGateway.authenticatePackageToken(
+                          `Bearer ${capabilityToken}`,
+                          { tokenFamily: 'capability' }
+                        )
                       ).snapshotId
                     ).toBe(original.snapshotId);
                     expect(store.getTurnById(turn.id).status).toBe('running');
@@ -4540,7 +4549,7 @@ describe('worker MCP routes', () => {
         throw new Error('The actual first Turn has no full scheduler closeout claim.');
       await native.waitForStartup(native.executor.nativeLineage!.turnId);
       capabilityToken = native.executor.capabilityToken;
-      let environmentPackage = native.workerControlGateway.authenticatePackageToken(
+      let environmentPackage = await native.workerControlGateway.authenticatePackageToken(
         `Bearer ${capabilityToken}`,
         { tokenFamily: 'capability' }
       );
@@ -4651,7 +4660,7 @@ describe('worker MCP routes', () => {
       await second.launched.promise;
       await native.waitForStartup(native.executor.nativeLineage!.turnId);
       capabilityToken = native.executor.capabilityToken;
-      environmentPackage = native.workerControlGateway.authenticatePackageToken(
+      environmentPackage = await native.workerControlGateway.authenticatePackageToken(
         `Bearer ${capabilityToken}`,
         { tokenFamily: 'capability' }
       );
@@ -5150,7 +5159,7 @@ describe('worker MCP routes', () => {
         const first = native.executionFor(turn.id);
         await first.launched.promise;
         await native.waitForStartup(native.executor.nativeLineage!.turnId);
-        const environmentPackage = native.workerControlGateway.authenticatePackageToken(
+        const environmentPackage = await native.workerControlGateway.authenticatePackageToken(
           `Bearer ${native.executor.capabilityToken}`,
           { tokenFamily: 'capability' }
         );
@@ -5296,7 +5305,7 @@ describe('worker MCP routes', () => {
         // Let the current producer bind the second attempt and package through T1.
         await native.executionFor(secondTurn.id).launched.promise;
         await native.waitForStartup(secondTurn.id);
-        const secondPackage = native.workerControlGateway.authenticatePackageToken(
+        const secondPackage = await native.workerControlGateway.authenticatePackageToken(
           `Bearer ${native.executor.capabilityToken}`,
           { tokenFamily: 'capability' }
         );
@@ -5798,7 +5807,7 @@ describe('worker MCP routes', () => {
         const { turn } = StartTaskModeResponseSchema.parse(await started.json());
         await native.executor.launched.promise;
         await native.waitForStartup(native.executor.nativeLineage!.turnId);
-        const environmentPackage = native.workerControlGateway.authenticatePackageToken(
+        const environmentPackage = await native.workerControlGateway.authenticatePackageToken(
           `Bearer ${native.executor.capabilityToken}`,
           { tokenFamily: 'capability' }
         );
