@@ -15,7 +15,9 @@ import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-ow
 import { nativeProductScope } from './workspace-file-records.js';
 
 // Keep raw SQLite values (including JSON bytes) for rollback and replay comparisons.
-export function snapshot(db: Awaited<ReturnType<typeof host>>['core']['sqlite']) {
+export function snapshot(
+  db: Awaited<ReturnType<typeof host>>['core']['sqlite']
+): Record<string, unknown[]> {
   return Object.fromEntries(
     [
       'host_desired_objects',

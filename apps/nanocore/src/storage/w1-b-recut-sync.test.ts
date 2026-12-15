@@ -191,7 +191,11 @@ it('[B-R3] omitting an applied active Run is a protocol fault', async () => {
   expect(sent.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'run' }));
   expect(sent.revision).toBeGreaterThan(0);
   const before = snapshot(f.db);
-  await f.refuse(f.report(2, sent.revision));
+  const refused = await observe(f.raw(f.report(2, Number(sent.revision))));
+  expect(refused.ok).toBe(false);
+  if (!refused.ok) {
+    expect(refused.error).toMatchObject({ code: 'nanohost_object_protocol_fault' });
+  }
   expect(snapshot(f.db)).toStrictEqual(before);
   expect(f.object(objectId)?.want).toBe('run');
 });
