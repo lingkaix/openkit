@@ -704,7 +704,7 @@ function finalizeDecisionOutput(
   const baseMeta: Readonly<Record<string, unknown>> | null =
     event.kind === 'admit'
       ? event.initialSettlementMeta
-      : state.existing !== null && state.existing.settlementMeta !== undefined
+      : state.existing !== null
         ? state.existing.settlementMeta
         : null;
   const patch: Readonly<Record<string, unknown>> | null =
@@ -882,6 +882,35 @@ function decideDesiredObjectTransitionCore(
   state: DesiredObjectDecisionState,
   event: DesiredObjectDecideEvent
 ): RawDesiredObjectDecideOutput {
+  if (state.existing !== null) {
+    const existing = state.existing;
+    if (
+      (existing.settlementMeta !== null && !isPlainObject(existing.settlementMeta)) ||
+      typeof existing.releaseProved !== 'boolean' ||
+      (existing.forgetSentRevision !== null &&
+        (typeof existing.forgetSentRevision !== 'number' ||
+          !Number.isSafeInteger(existing.forgetSentRevision))) ||
+      (existing.lastSentRevision !== null &&
+        (typeof existing.lastSentRevision !== 'number' ||
+          !Number.isSafeInteger(existing.lastSentRevision))) ||
+      (existing.retainedExactStopProof !== null &&
+        !isPlainObject(existing.retainedExactStopProof)) ||
+      (existing.incarnationId !== null && typeof existing.incarnationId !== 'string') ||
+      (existing.createRequestId !== null && typeof existing.createRequestId !== 'string') ||
+      (existing.lastObservedEpoch !== null && typeof existing.lastObservedEpoch !== 'string') ||
+      (existing.lastObservedSeq !== null && typeof existing.lastObservedSeq !== 'number') ||
+      (existing.lastObservedAttempt !== null && typeof existing.lastObservedAttempt !== 'number') ||
+      (existing.lastStatus !== null && !isPlainObject(existing.lastStatus)) ||
+      (existing.settledAt !== null && typeof existing.settledAt !== 'string') ||
+      (existing.forgottenAt !== null && typeof existing.forgottenAt !== 'string')
+    ) {
+      return refusedOutput(
+        state,
+        'invalid_event_input',
+        'Existing desired-object decision state requires explicit closed fields (null when absent, never undefined).'
+      );
+    }
+  }
   switch (event.kind) {
     case 'admit': {
       if (
