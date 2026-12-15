@@ -195,8 +195,6 @@ import {
 import { requireExecutionCredentialReceipts } from './execution-backend.js';
 import {
   decodeExecutionJournalSpan,
-  readExecutionJournalInvocation,
-  readExecutionJournalRoot,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
 import type {
@@ -4115,7 +4113,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             { attemptId: recycle.predecessor.attemptId, keepOpen: true }
           );
         }
-        const journalIntents = prepareWorkerTurnJournalIntents(
+        const journalIntents = await prepareWorkerTurnJournalIntents(
           workspaceDb,
           launchPackage,
           executionAttempt,
@@ -7206,13 +7204,13 @@ export async function workerStorageWorkSlotRef(
 }
 
 /** Creates only actual pre-effect obligations; the first Turn binding commits these intents atomically. */
-export function prepareWorkerTurnJournalIntents(
+export async function prepareWorkerTurnJournalIntents(
   workspaceDb: WorkspaceDb,
   environmentPackage: AgentEnvironmentPackage,
   attempt: ReturnType<typeof requireSchedulerExecutionAttempt>,
   target: ExecutionStepControl['target'],
   predecessor?: ReturnType<typeof requireSchedulerExecutionAttempt>
-): ExecutionJournalIntent[] {
+): Promise<ExecutionJournalIntent[]> {
   const turnId = environmentPackage.scope.turnId;
   if (
     attempt.turnId !== turnId ||
@@ -7222,38 +7220,26 @@ export function prepareWorkerTurnJournalIntents(
     attempt.phase !== 'open'
   )
     throw new Error('Worker journal requires its original unexecuted admission.');
-  const rows = workspaceDb.sqlite
-    .prepare('SELECT id FROM control_executions WHERE work_id=?')
-    .all(turnId) as { id: string }[];
-  let original: ReturnType<typeof readExecutionJournalRoot> | undefined;
-  if (predecessor) {
-    if (rows.length !== 1) throw new Error('Successor requires one original Workspace execution.');
-    const execution = {
-      owner: { kind: 'workspace' as const, workspaceId: workspaceDb.workspaceId },
-      executionId: rows[0]!.id,
-    };
-    original = readExecutionJournalRoot(workspaceDb, execution);
-    const steps = workspaceDb.sqlite
-      .prepare(
-        `SELECT step_id AS stepId FROM control_execution_steps
-       WHERE execution_id=? AND json_extract(control_json,'$.kind')='terminal-publication'`
-      )
-      .all(execution.executionId) as { stepId: string }[];
-    const terminal =
-      steps.length === 1
-        ? readExecutionJournalInvocation(workspaceDb, { execution, stepId: steps[0]!.stepId })
-        : null;
-    if (
-      original.phase !== 'open' ||
-      original.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
-      terminal?.state !== 'cancelled' ||
-      terminal.control.attemptId !== predecessor.attemptId ||
-      !isDeepStrictEqual(terminal.control.outputRefs, [predecessor.fenceRef])
-    )
-      throw new Error('Successor requires the exact predecessor Workspace fence.');
-  } else if (rows.length !== 0) {
-    throw new Error('Worker journal requires its original unexecuted admission.');
-  }
+  const opening = currentScopeLifetime(workspaceDb, true);
+  if (!opening || (predecessor && !predecessor.fenceRef))
+    throw new Error('Worker journal requires its original Workspace and predecessor fence.');
+  const { dataRoot, workspaceId } = workspaceDb;
+  const result = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+    dataRoot,
+    workspaceId,
+    'workspace.worker-turn-root',
+    {
+      workspaceId,
+      path: opening.path,
+      turnId,
+      predecessor: predecessor
+        ? { attemptId: predecessor.attemptId, fenceRef: predecessor.fenceRef! }
+        : null,
+    }
+  );
+  if (result.state !== 'value' || currentScopeLifetime(workspaceDb, true) !== opening)
+    throw new Error('Worker Turn journal admission is unavailable.');
+  const original = result.value;
   const startTimeUnixNano = BigInt(Date.now()) * 1_000_000n;
   const newSpan: ExecutionJournalAdmission['span'] = {
     traceId: randomBytes(16).toString('hex'),

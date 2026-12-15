@@ -4206,10 +4206,37 @@ export type OwnerReadQueries = {
   };
 };
 
-function workerTurnJournal(
+function workerTurnAdmissionRoot(
   db: WorkspaceDb,
-  { turnId, selection }: CoreWriteReadQueryMap['workspace.worker-turn-journal']['params']
-): CoreWriteReadQueryMap['workspace.worker-turn-journal']['result'] {
+  { turnId, predecessor }: CoreWriteReadQueryMap['workspace.worker-turn-root']['params']
+): CoreWriteReadQueryMap['workspace.worker-turn-root']['result'] {
+  if (!predecessor) {
+    if (listWorkspaceExecutionIdsByWorkId(db, turnId).length !== 0)
+      throw new Error('Worker journal requires its original unexecuted admission.');
+    return null;
+  }
+  const root = workerTurnRoot(db, turnId);
+  const steps = db.sqlite
+    .prepare(
+      `SELECT step_id AS stepId FROM control_execution_steps
+       WHERE execution_id=? AND json_extract(control_json,'$.kind')='terminal-publication' LIMIT 2`
+    )
+    .all(root.ref.executionId) as { stepId: string }[];
+  const terminal =
+    steps.length === 1
+      ? readExecutionJournalInvocation(db, { execution: root.ref, stepId: steps[0]!.stepId })
+      : null;
+  if (
+    root.phase !== 'open' ||
+    terminal?.state !== 'cancelled' ||
+    terminal.control.attemptId !== predecessor.attemptId ||
+    !isDeepStrictEqual(terminal.control.outputRefs, [predecessor.fenceRef])
+  )
+    throw new Error('Successor requires the exact predecessor Workspace fence.');
+  return root;
+}
+
+function workerTurnRoot(db: WorkspaceDb, turnId: string) {
   const executions = listWorkspaceExecutionIdsByWorkId(db, turnId);
   if (executions.length !== 1)
     throw new Error('Worker Turn requires exactly one admitted execution.');
@@ -4223,6 +4250,15 @@ function workerTurnJournal(
     root.workId !== turnId
   )
     throw new Error('Worker Turn journal definition or owner conflicts.');
+  return root;
+}
+
+function workerTurnJournal(
+  db: WorkspaceDb,
+  { turnId, selection }: CoreWriteReadQueryMap['workspace.worker-turn-journal']['params']
+): CoreWriteReadQueryMap['workspace.worker-turn-journal']['result'] {
+  const root = workerTurnRoot(db, turnId);
+  const ref = root.ref;
   if (selection.kind === 'root') return { kind: 'root', root };
   if (selection.kind === 'ended') {
     if (selection.executionId !== ref.executionId)
@@ -4629,9 +4665,13 @@ function executeSnapshot(
       })
     );
   }
-  if (request.queryName === 'workspace.worker-turn-journal') {
-    const params =
-      request.params as CoreWriteReadQueryMap['workspace.worker-turn-journal']['params'];
+  if (
+    request.queryName === 'workspace.worker-turn-journal' ||
+    request.queryName === 'workspace.worker-turn-root'
+  ) {
+    const params = request.params as CoreWriteReadQueryMap[
+      | 'workspace.worker-turn-journal'
+      | 'workspace.worker-turn-root']['params'];
     const root = opening.dataRoot;
     if (
       !root ||
@@ -4650,7 +4690,16 @@ function executeSnapshot(
         state: 'value',
         openingGeneration: opening.openingGeneration,
         readerGeneration,
-        value: workerTurnJournal(bindWorkspaceSqlite(sqlite, root, params.workspaceId), params),
+        value:
+          request.queryName === 'workspace.worker-turn-root'
+            ? workerTurnAdmissionRoot(
+                bindWorkspaceSqlite(sqlite, root, params.workspaceId),
+                params as CoreWriteReadQueryMap['workspace.worker-turn-root']['params']
+              )
+            : workerTurnJournal(
+                bindWorkspaceSqlite(sqlite, root, params.workspaceId),
+                params as CoreWriteReadQueryMap['workspace.worker-turn-journal']['params']
+              ),
       })
     );
   }

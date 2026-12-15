@@ -1,46 +1,22 @@
 import { isDeepStrictEqual } from 'node:util';
-import {
-  AuditEventSchema,
-  KnowledgeNotebookAdmissionSchema,
-  UserIdSchema,
-} from '@openkit/protocol';
-import { z } from 'zod';
+import { KnowledgeNotebookAdmissionSchema } from '@openkit/protocol';
+import type Database from 'better-sqlite3';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import {
   assertControlProductWriter,
   ControlProductPreconditionError,
 } from './control-product-writer.js';
 import { applyControlAdmission } from './control-store-admission.js';
-import { CommandReceiptSchema } from './control-store-admission-codecs.js';
 import { applyControlUserPolicyCommand } from './control-store-capability.js';
-import { nativeUserDatabasePath } from './control-store-products.js';
+import { nativeUserDb } from './control-store-products.js';
+import {
+  CONTROL_WORKER_VERSION,
+  type ControlWorkerReply,
+  type ControlWorkerRequest,
+} from './control-store-worker-protocol.js';
 import type { UserDb } from './db.js';
+import { type UserNotebookStage, UserNotebookStageSchema } from './scoped-notebook-sql-codecs.js';
 import { readNotebookAdmissionRows } from './user-memory-records.js';
-
-const audit = {
-  userId: UserIdSchema,
-  event: AuditEventSchema.strict().extend({
-    workspaceId: z.null(),
-    category: z.literal('knowledge'),
-    outcome: z.literal('succeeded'),
-    createdAt: z.string().datetime(),
-    occurredAt: z.string().datetime(),
-  }),
-};
-
-/** Each variant is exactly one native Unit. Git publication remains between admit and complete. */
-export const UserNotebookStageSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('admit'), ...audit }),
-  z.strictObject({ kind: z.literal('initialize'), ...audit }),
-  z.strictObject({ kind: z.literal('review'), ...audit }),
-  z.strictObject({ kind: z.literal('complete'), ...audit, receipt: CommandReceiptSchema }),
-  z.strictObject({
-    kind: z.literal('maintenance'),
-    userId: UserIdSchema,
-    receipt: CommandReceiptSchema,
-  }),
-]);
-export type UserNotebookStage = z.infer<typeof UserNotebookStageSchema>;
 
 function requireFact(value: unknown): asserts value {
   if (!value) throw new ControlProductPreconditionError();
@@ -110,10 +86,24 @@ function checkRevision(
 }
 
 /** Called only inside the verified User writer savepoint. A refused receipt rolls back its Audit. */
-export function applyUserNotebookStage(db: UserDb, input: UserNotebookStage): null {
+export function handleUserNotebookStage(
+  owner: Parameters<typeof nativeUserDb>[0],
+  _sqlite: Database.Database,
+  request: Extract<ControlWorkerRequest, { operation: 'user-notebook-stage' }>
+): ControlWorkerReply {
+  const input = UserNotebookStageSchema.parse(request.input);
+  const db = nativeUserDb(owner, input.userId);
+  return {
+    version: CONTROL_WORKER_VERSION,
+    id: request.id,
+    status: 'ok',
+    operation: 'user-notebook-stage',
+    result: applyUserNotebookStage(db, input),
+  };
+}
+
+function applyUserNotebookStage(db: UserDb, input: UserNotebookStage): null {
   assertControlProductWriter(db.sqlite);
-  requireFact(db.userId === input.userId);
-  nativeUserDatabasePath(db);
   if (input.kind === 'maintenance') {
     requireFact(
       input.receipt.command === 'knowledge.maintain' || input.receipt.command === 'knowledge.tell'
