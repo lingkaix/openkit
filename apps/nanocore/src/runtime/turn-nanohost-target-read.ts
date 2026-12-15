@@ -53,9 +53,14 @@ export class TurnNanoHostReads {
       owner?.value.readSnapshot
     );
   }
+  async requirePackageAttempt(packageSnapshotId: string) {
+    const attempt = await this.snapshot('nanohost.core-package-attempt', [packageSnapshotId]);
+    if (!attempt) throw new Error('NanoHost effect lineage has no durable execution attempt.');
+    return attempt;
+  }
   readHandleEvidence(session: TurnHarnessSubject) {
     const { workspaceId, threadId, launchId } = session.environmentPackage.scope;
-    return this.snapshot('nanohost.handle-evidence', [
+    return this.snapshot('nanohost.core-handle-evidence', [
       {
         harnessHandleId: session.harnessHandleId,
         harnessInstanceId: session.harnessInstanceId,

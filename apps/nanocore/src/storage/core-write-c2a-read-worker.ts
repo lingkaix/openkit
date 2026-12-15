@@ -718,37 +718,6 @@ const localOwnerQueries = {
                 AND origin_physical_epoch=${input.originPhysicalEpoch}
                 AND NOT EXISTS (${releasedPreT1Bind(sql`w.attempt_id`)})
               ORDER BY created_at DESC, attempt_id DESC LIMIT 1`),
-  'nanohost.handle-evidence': (
-    sqlite: Database.Database,
-    input: {
-      harnessHandleId: string;
-      harnessInstanceId: string;
-      launchId: string;
-      workspaceId: string;
-      threadId: string;
-    }
-  ) => {
-    const row = sqlite
-      .prepare(`SELECT schema_version AS schemaVersion,runtime_env_check_versions_json AS versions,
-      inference_loopback_credential_digest AS inference,capability_loopback_credential_digest AS capability
-      FROM harness_handles WHERE harness_handle_id=? AND harness_instance_id=? AND launch_id=? AND workspace_id=? AND thread_id=?`)
-      .get(
-        input.harnessHandleId,
-        input.harnessInstanceId,
-        input.launchId,
-        input.workspaceId,
-        input.threadId
-      ) as
-      | {
-          schemaVersion: unknown;
-          versions: string | null;
-          inference: string | null;
-          capability: string | null;
-        }
-      | undefined;
-    if (row) readRetainedV1(row, () => row);
-    return row;
-  },
   'nanohost.create-intent': (sqlite: Database.Database, exactRequestId: string) => {
     const original = readDurableOriginalCommitByKey(sqlite, `create:${exactRequestId}`);
     if (!original) return null;
@@ -1521,6 +1490,45 @@ function releaseProof(
   return physical;
 }
 const pairedQueries = {
+  'nanohost.core-handle-evidence': (
+    { core, sqlite }: NativeCorePair,
+    input: {
+      harnessHandleId: string;
+      harnessInstanceId: string;
+      launchId: string;
+      workspaceId: string;
+      threadId: string;
+    }
+  ) => {
+    const row = sqlite
+      .prepare(`SELECT schema_version AS schemaVersion,runtime_env_check_versions_json AS versions,
+      inference_loopback_credential_digest AS inference,capability_loopback_credential_digest AS capability
+      FROM harness_handles WHERE harness_handle_id=? AND harness_instance_id=? AND launch_id=? AND workspace_id=? AND thread_id=?`)
+      .get(
+        input.harnessHandleId,
+        input.harnessInstanceId,
+        input.launchId,
+        input.workspaceId,
+        input.threadId
+      ) as
+      | {
+          schemaVersion: unknown;
+          versions: string | null;
+          inference: string | null;
+          capability: string | null;
+        }
+      | undefined;
+    if (row) readRetainedV1(row, () => row);
+    if (!row) return undefined;
+    const helperProduced = !!drizzle(core.sqlite).get(sql`
+      SELECT 1 FROM vault_injection_receipts WHERE launch_id = ${input.launchId}
+      AND backend_summary LIKE 'credential-helper:%:get-produced' LIMIT 1`);
+    return { ...row, helperProduced };
+  },
+  'nanohost.core-idle-started': ({ core }: NativeCorePair, requestId: string) =>
+    !!drizzle(core.sqlite).get(
+      sql`SELECT 1 FROM control_executions WHERE id = ${'idle-cleanup:' + requestId}`
+    ),
   'nanohost.core-package-attempt': ({ core }: NativeCorePair, snapshotId: string) => {
     const id = packageAttemptId(core, snapshotId);
     if (!id) return null;

@@ -1806,6 +1806,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     };
     signal?.throwIfAborted();
     await requireCurrentCommand();
+    signal?.throwIfAborted();
+    requireCurrentInvocation();
     if (mayLaunch || pending.requiresTurnAdmission) setLaunchCheck?.(requireCurrentCommand);
     command = { ...command, body: journal.prepared.wireBody };
     if (command.operation === 'session.open' && session?.runtimeCredentialValues === null) {
@@ -1831,14 +1833,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (!this.workerControlGateway) {
           throw new Error('NanoHost dispatched Turn requires the worker-control gateway.');
         }
-        const lease = this.coreDb.sqlite
-          .prepare(
-            'SELECT binding_ref AS sandboxBindingRef FROM scheduler_execution_attempts WHERE attempt_id = ?'
-          )
-          .get(session.attemptId) as { readonly sandboxBindingRef: string } | undefined;
-        if (!lease) {
-          throw new Error('NanoHost dispatched Turn lease binding is unavailable.');
-        }
+        // requireCurrentCommand matched this exact binding to the open scheduler lease.
         const tokens: [string, string, string] = [
           workerControlToken,
           workerInferenceToken,
@@ -1848,7 +1843,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           throw new Error('NanoHost repeated delivery conflicts with live route-token binding.');
         if (session.liveRouteTokens === null) {
           this.workerControlGateway.registerSession(session.environmentPackage, {
-            sandboxBindingRef: lease.sandboxBindingRef,
+            sandboxBindingRef: session.sharedHarness.sandbox.sandboxBindingRef,
             workerCapabilityToken,
             workerControlToken,
             workerInferenceToken,
@@ -3054,8 +3049,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         !input.admissionLaunchId ||
         !input.admissionAttemptId ||
         input.environmentPackage.scope.launchId !== input.admissionLaunchId ||
-        (await this.requirePackageAttempt(input.environmentPackage.snapshotId)).attemptId !==
-          input.admissionAttemptId
+        (await this.observations.requirePackageAttempt(input.environmentPackage.snapshotId))
+          .attemptId !== input.admissionAttemptId
       ) {
         throw new Error('NanoHost exact retirement lacks admission package lineage.');
       }
@@ -3260,12 +3255,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     identity: WorkerGovernanceBackendSessionIdentity,
     carriage: NanoHostCleanupCarriage
   ): Promise<NanoHostClaimedCleanupResult> {
-    const { attemptId } = await this.requirePackageAttempt(identity.packageSnapshotId);
+    const { attemptId } = await this.observations.requirePackageAttempt(identity.packageSnapshotId);
     const { anchor, creator } = await this.observations.snapshot('nanohost.cleanup-anchor', [
       attemptId,
       false,
     ]);
-    const current = await this.requirePackageAttempt(identity.packageSnapshotId);
+    const current = await this.observations.requirePackageAttempt(identity.packageSnapshotId);
     await carriage.assertCurrent();
     if (
       !anchor ||
@@ -3338,12 +3333,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): Promise<void> {
     const recovery = options?.recovery;
     await recovery?.carriage.assertCurrent();
-    const { attemptId } = await this.requirePackageAttempt(identity.packageSnapshotId);
+    const { attemptId } = await this.observations.requirePackageAttempt(identity.packageSnapshotId);
     const { anchor, creator, stopped } = await this.observations.snapshot(
       'nanohost.cleanup-anchor',
       [attemptId, !!options?.wholeSandbox]
     );
-    const currentAttempt = await this.requirePackageAttempt(identity.packageSnapshotId);
+    const currentAttempt = await this.observations.requirePackageAttempt(
+      identity.packageSnapshotId
+    );
     await recovery?.carriage.assertCurrent();
     if (
       currentAttempt.attemptId !== attemptId ||
@@ -3968,13 +3965,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         this.cleanupRecoveryResults.delete(identity.packageSnapshotId);
         // Clearing a posted original can expose its committed continuation. A pre-intent
         // refusal has no commit to rediscover and must not schedule its own retry.
-        if (
-          this.coreDb.sqlite.open &&
-          this.coreDb.sqlite
-            .prepare('SELECT 1 FROM control_executions WHERE id = ?')
-            .get(`idle-cleanup:${request.requestId}`)
-        )
-          this.idleCleanup.onCommit();
+        // This wake-up is advisory. Owner shutdown must not replace the original result.
+        const started = await this.observations
+          .snapshot('nanohost.core-idle-started', [request.requestId])
+          .catch(() => false);
+        if (started) this.idleCleanup.onCommit();
       }
     }
   }
@@ -3984,7 +3979,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const { identity, candidate, originPhysicalEpoch, sandboxBindingRef } = selection;
     // This includes the original first delivery and registered result-only waiters.
     if (this.cleanupRecoveryResults.has(identity.packageSnapshotId)) return;
-    const { attemptId } = await this.requirePackageAttempt(identity.packageSnapshotId);
+    const { attemptId } = await this.observations.requirePackageAttempt(identity.packageSnapshotId);
     const anchor = await this.observations.snapshot('nanohost.backend-session', { attemptId });
     if (this.cleanupRecoveryResults.has(identity.packageSnapshotId)) return;
     const resident = await this.findDurableSandboxBinding(identity);
@@ -5945,7 +5940,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     environmentPackage: AgentEnvironmentPackage,
     context: WorkerGovernanceMaterializationContext = { workspaceRoots: [] }
   ): Promise<WorkerGovernanceMaterializationRecord> {
-    const attempt = await this.requirePackageAttempt(environmentPackage.snapshotId);
+    const attempt = await this.observations.requirePackageAttempt(environmentPackage.snapshotId);
     const { attemptId } = attempt;
     if (attempt.phase !== 'open')
       throw new WorkerStorageBindingError(
@@ -8857,15 +8852,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const cached = session.runtimeCredentialValues;
       // Restart cannot reconstruct already-exposed helper scalars from an empty static tuple.
       // Existing produced receipts are evidence of incomplete comparison, never serving authority.
-      if (
-        cached === null &&
-        this.coreDb.sqlite
-          .prepare(
-            `SELECT 1 FROM vault_injection_receipts WHERE launch_id = ?
-         AND backend_summary LIKE 'credential-helper:%:get-produced' LIMIT 1`
-          )
-          .get(consumer.scope.launchId)
-      )
+      if (cached === null && row?.helperProduced)
         throw new Error('Helper comparison evidence is unavailable.');
       // Native evidence can wait behind withdrawal; reuse the original complete deciding read.
       const verify = (item: (typeof versions)[number]) => {
@@ -10415,7 +10402,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return this.observations
       .snapshot('nanohost.member-creator', [identity.backendSessionId, attemptId])
       .then(async (creator) => {
-        const current = await this.requirePackageAttempt(identity.packageSnapshotId);
+        const current = await this.observations.requirePackageAttempt(identity.packageSnapshotId);
         if (current.attemptId !== attemptId || current.phase === 'closed')
           throw new NanoHostCleanupFencePendingError();
         const request = createNanoHostMemberEffectRequest(
@@ -10530,15 +10517,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new Error('NanoHost backend physical Epoch changed during materialization.');
     }
     return session.originPhysicalEpoch;
-  }
-
-  /** Reads the exact execution attempt that owns one immutable package snapshot. */
-  private async requirePackageAttempt(packageSnapshotId: string) {
-    const attempt = await this.observations.snapshot('nanohost.core-package-attempt', [
-      packageSnapshotId,
-    ]);
-    if (!attempt) throw new Error('NanoHost effect lineage has no durable execution attempt.');
-    return attempt;
   }
 
   /** Reads the live backend session retained after successful materialization. */
