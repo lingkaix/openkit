@@ -653,8 +653,10 @@ function canDischargeToForget(input: {
   readonly obligations: readonly DesiredBoundObligation[];
   readonly hasPendingHandoff: boolean;
   readonly releaseProofVerified: boolean;
+  readonly awaitsAttachedStorageDelete: boolean;
 }): boolean {
   if (input.hasPendingHandoff) return false;
+  if (input.awaitsAttachedStorageDelete) return false;
   if (input.obligations.some((o) => o.open)) return false;
   if (
     input.want === 'run' &&
@@ -1511,6 +1513,7 @@ function decideApplySync(
     const forgetWasSent =
       row.want === 'forget' &&
       row.meta.forgetSentRevision !== null &&
+      row.meta.forgetSentRevision >= row.desiredRevision &&
       row.meta.forgetSentRevision <= inventory.appliedRevision;
     if (forgetWasSent) {
       closableOmittedIds.add(row.objectId);
@@ -1744,16 +1747,23 @@ function decideApplySync(
     if (status.phase === 'absent') {
       const proof = status.proof;
       if (proof.kind === 'never_started') {
+        const hasOpenIdleDelete = existing.obligations.some(
+          (o) => o.kind === 'idle-delete' && o.open
+        );
         const validNeverStarted =
           existing.want !== 'run' &&
           existing.contactLevel < 2 &&
+          !hasOpenIdleDelete &&
           existing.meta.absentSentRevision !== null &&
+          existing.meta.absentSentRevision >= existing.desiredRevision &&
           inventory.appliedRevision >= existing.meta.absentSentRevision;
         if (!validNeverStarted) {
           recordNonProof(
-            existing.contactLevel >= 2
-              ? `never_started refused after Host already reported ${existing.objectId}.`
-              : `never_started refused because appliedRevision ${inventory.appliedRevision} does not cover absentSentRevision ${String(existing.meta.absentSentRevision)}.`
+            hasOpenIdleDelete
+              ? `never_started refused while idle-delete obligation is open for ${existing.objectId}.`
+              : existing.contactLevel >= 2
+                ? `never_started refused after Host already reported ${existing.objectId}.`
+                : `never_started refused because appliedRevision ${inventory.appliedRevision} does not cover absentSentRevision ${String(existing.meta.absentSentRevision)}.`
           );
           continue;
         }
@@ -1786,6 +1796,7 @@ function decideApplySync(
           obligations: allObligations,
           hasPendingHandoff: hasPending,
           releaseProofVerified: true,
+          awaitsAttachedStorageDelete: false,
         });
         const nextWant: DesiredObjectWant = forgettable ? 'forget' : existing.want;
         const desiredRev =
@@ -1963,16 +1974,15 @@ function decideApplySync(
             ? [{ createRequestId, nextState: 'released', observedAt }]
             : [];
         const hasPending = nextHandoff.state === 'pending';
-        const forgettable =
-          !fact.awaitsAttachedStorageDelete &&
-          canDischargeToForget({
-            kind: existing.kind,
-            want: existing.want,
-            lastStatus: existing.stepOutcome.state === 'open' ? status : existing.lastStatus,
-            obligations: existing.obligations,
-            hasPendingHandoff: hasPending,
-            releaseProofVerified: true,
-          });
+        const forgettable = canDischargeToForget({
+          kind: existing.kind,
+          want: existing.want,
+          lastStatus: existing.stepOutcome.state === 'open' ? status : existing.lastStatus,
+          obligations: existing.obligations,
+          hasPendingHandoff: hasPending,
+          releaseProofVerified: true,
+          awaitsAttachedStorageDelete: fact.awaitsAttachedStorageDelete,
+        });
         const nextWant: DesiredObjectWant = forgettable
           ? 'forget'
           : existing.want === 'run'
@@ -2058,6 +2068,7 @@ function decideApplySync(
           obligations: nextObligations,
           hasPendingHandoff: hasPending,
           releaseProofVerified: true,
+          awaitsAttachedStorageDelete: false,
         });
         const nextWant: DesiredObjectWant = forgettable
           ? 'forget'
@@ -2124,6 +2135,12 @@ function decideApplySync(
     }
 
     if (status.phase === 'succeeded') {
+      if (existing.meta.runSentRevision === null) {
+        recordNonProof(
+          `Host reported succeeded for ${existing.objectId} whose Run was never emitted.`
+        );
+        continue;
+      }
       if (existing.kind === 'sandbox') {
         recordNonProof(`Standing Sandbox ${existing.objectId} cannot report phase succeeded.`);
         continue;
@@ -2233,6 +2250,7 @@ function decideApplySync(
           obligations: nextObligations,
           hasPendingHandoff: false,
           releaseProofVerified: false,
+          awaitsAttachedStorageDelete: false,
         });
         const nextWant: DesiredObjectWant = forgettable ? 'forget' : existing.want;
         const desiredRev =
@@ -2305,6 +2323,7 @@ function decideApplySync(
           obligations: nextObligations,
           hasPendingHandoff: false,
           releaseProofVerified: false,
+          awaitsAttachedStorageDelete: false,
         });
         const nextWant: DesiredObjectWant = forgettable ? 'forget' : existing.want;
         const desiredRev =
@@ -2387,6 +2406,7 @@ function decideApplySync(
           obligations: existing.obligations,
           hasPendingHandoff: false,
           releaseProofVerified: false,
+          awaitsAttachedStorageDelete: false,
         });
         const nextWant: DesiredObjectWant = forgettable ? 'forget' : existing.want;
         const desiredRev =
@@ -2607,6 +2627,12 @@ function decideApplySync(
     }
 
     if (status.phase === 'running') {
+      if (existing.meta.runSentRevision === null) {
+        recordNonProof(
+          `Host reported running for ${existing.objectId} whose Run was never emitted.`
+        );
+        continue;
+      }
       if (existing.kind !== 'sandbox') {
         recordNonProof(`Non-sandbox object ${existing.objectId} cannot report phase running.`);
         continue;
@@ -2702,15 +2728,18 @@ function decideApplySync(
   for (const row of remainingActive) {
     const nextContactLevel: DesiredContactLevel = row.contactLevel === 0 ? 1 : row.contactLevel;
     const nextRunSent =
-      row.want === 'run' && row.meta.runSentRevision === null
+      row.want === 'run' &&
+      (row.meta.runSentRevision === null || row.meta.runSentRevision < row.desiredRevision)
         ? nextRevision
         : row.meta.runSentRevision;
     const nextAbsentSent =
-      row.want === 'absent' && row.meta.absentSentRevision === null
+      row.want === 'absent' &&
+      (row.meta.absentSentRevision === null || row.meta.absentSentRevision < row.desiredRevision)
         ? nextRevision
         : row.meta.absentSentRevision;
     const nextForgetSent =
-      row.want === 'forget' && row.meta.forgetSentRevision === null
+      row.want === 'forget' &&
+      (row.meta.forgetSentRevision === null || row.meta.forgetSentRevision < row.desiredRevision)
         ? nextRevision
         : row.meta.forgetSentRevision;
     const changedEmission =
@@ -2886,6 +2915,13 @@ function decideCompleteHandoff(
   const releaseProofVerified =
     (existing.lastStatus !== null && existing.lastStatus.phase === 'absent') ||
     (existing.meta.metaKind === 'sandbox' && existing.meta.retainedExactStopProof !== null);
+  const awaitsAttachedStorageDelete =
+    existing.meta.metaKind === 'sandbox' &&
+    existing.meta.deleteObligationRegistered &&
+    existing.meta.retainedExactStopProof !== null &&
+    Object.keys(existing.meta.retainedExactStopProof.writerObservation).length === 0 &&
+    isPlainObject(existing.spec.storage) &&
+    !existing.obligations.some((o) => o.kind === 'idle-delete');
   const forgettable = canDischargeToForget({
     kind: existing.kind,
     want: existing.want,
@@ -2893,6 +2929,7 @@ function decideCompleteHandoff(
     obligations: nextObligations,
     hasPendingHandoff: remainingOtherPending,
     releaseProofVerified,
+    awaitsAttachedStorageDelete,
   });
   const nextWant: DesiredObjectWant = forgettable ? 'forget' : existing.want;
   const nextRevision =
