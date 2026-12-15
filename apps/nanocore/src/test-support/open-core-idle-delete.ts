@@ -135,4 +135,5 @@ export async function writeOpenCoreIdleDeleteIntent(
     intent,
     witness: executionJournalProcessWitness(),
   });
+  return intent;
 }

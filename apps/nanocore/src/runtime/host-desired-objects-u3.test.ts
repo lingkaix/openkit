@@ -1419,7 +1419,6 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         },
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
-        settleSandboxStopReceipt: async () => true,
         createNotEnqueuedError: (_op, _id, message) => new Error(message),
       });
 

@@ -5,32 +5,29 @@ import { join } from 'node:path';
 import { canonicalJsonText } from '@openkit/protocol';
 import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
 import { afterEach, expect, it, onTestFinished } from 'vitest';
-import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import {
+  observeReceiptPump,
+  refuseIdleReceipt,
+} from '../storage/core-write-idle-receipt.fixture.js';
 import { openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { readNanoHostDesiredSet } from '../storage/nanohost-desired-objects-native.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { currentAdmittedTestNanoHostStorage } from '../test-support/admitted-nanohost.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
-import { createTestStore, disposeTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { writeOpenCoreIdleDeleteIntent } from '../test-support/open-core-idle-delete.js';
+import { disposeTestStore } from '../test-support/store.js';
 import { localCoreJournalIntent, readCoreIdleDeleteReceipt } from './core-journal-records.js';
-import { createSchedulerExecutionAttempt } from './execution-attempt-records.js';
 import {
-  CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
-  executionJournalProcessWitness,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
   retirementInspectionRef,
-  writeExecutionJournalIntent,
   writeRetirementInspectionStep,
 } from './execution-journal.js';
-import type { ExecutionJournalIntent } from './execution-step-journal.js';
 import { workerEnvironmentEffectRequestId } from './nanohost-effect-identity.js';
 import { createNanoHostObjectExchange } from './nanohost-object-exchange.js';
 
@@ -94,7 +91,7 @@ function coreSnapshot(sqlite: ReturnType<typeof openCoreDb>['sqlite']): string {
   return JSON.stringify(rows);
 }
 
-async function openExchange(label: string, settleSandboxStopReceipt?: () => Promise<boolean>) {
+async function openExchange(label: string) {
   const dir = mkdtempSync(join(tmpdir(), `openkit-ds-${label}-`));
   tempDirs.push(dir);
   const coreDb = openCoreDb(dir);
@@ -134,9 +131,6 @@ async function openExchange(label: string, settleSandboxStopReceipt?: () => Prom
     readSettledPreparedImage: async () => null,
     settlePreparedImage: async () => {},
     createNotEnqueuedError: (_op, _id, message) => new Error(message),
-    ...(settleSandboxStopReceipt
-      ? { settleSandboxStopReceipt: async () => settleSandboxStopReceipt() }
-      : {}),
   });
   return {
     coreDb,
@@ -172,136 +166,28 @@ function inventory(
   );
 }
 
-async function openReceiverIdleDelete(
-  coreDb: ReturnType<typeof openCoreDb>,
-  targetId: string,
-  spec: HostSandboxObjectSpec
-) {
-  const { incarnationId, attemptId, deleteRequestId, sandboxBindingRef } = spec;
-  const { deploymentId } = readDataRootLayoutMarker(coreDb.dataRoot);
-  const ownerUserId = ensureLocalUser(coreDb);
-  const store = createTestStore({ dataRoot: coreDb.dataRoot });
-  const workspace = await store.createWorkspace('S7 idle delete witness');
-  const thread = await store.createThread(workspace.id, 'S7 idle delete thread');
-  recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId });
-  const turnId = 'tu_01950000-0000-7000-8000-000000000301';
-  const queueEntryId = 'q_01950000-0000-7000-8000-000000000301';
-  const entry = createSchedulerAdmissionEntry(coreDb, {
-    queueEntryId,
-    requestId: 'req_s7_test',
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    turnId,
-    backendId: 'nanohost',
-    requestedAgentId: 'agent_s7_test',
-    inputRef: {
-      owner: { kind: 'workspace', workspaceId: workspace.id },
-      inputId: 'in_s7_test',
-      digest: '1'.repeat(64),
-    },
-    triggerActor: { kind: 'user', id: ownerUserId },
-  });
-  createSchedulerExecutionAttempt(coreDb, {
-    entry,
-    attemptId,
-    preparationInput: { admission: entry },
-  });
-  const nowNs = BigInt(Date.now()) * 1_000_000n;
-  const makeSpan = (spanId: string, name: string, parentSpanId?: string) => ({
-    traceId: '1'.repeat(32),
-    spanId,
-    ...(parentSpanId ? { parentSpanId } : {}),
-    flags: 0,
-    name,
-    kind: 'INTERNAL' as const,
-    startTimeUnixNano: nowNs,
-    endTimeUnixNano: null,
-    status: { code: 'UNSET' as const },
-    attributes: [],
-    droppedAttributesCount: 0,
-    events: [],
-    droppedEventsCount: 0,
-    links: [],
-    droppedLinksCount: 0,
-    instrumentationScope: {
-      name: 'openkit.execution',
-      version: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-      attributes: [],
-      droppedAttributesCount: 0,
-    },
-    resource: { attributes: [], droppedAttributesCount: 0 },
-  });
-  const fingerprint = commandInputHash({
-    operation: 'sandbox.delete',
-    requestId: deleteRequestId,
-    incarnationId,
-  });
-  const intent: ExecutionJournalIntent = {
-    execution: {
-      ref: { owner: { kind: 'server' }, executionId: `idle-cleanup:${deleteRequestId}` },
-      definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-      workId: deleteRequestId,
-      fingerprint,
-      exclusionRefs: [],
-      span: makeSpan('2'.repeat(16), 'Core idle cleanup'),
-    },
-    stepId: `effect:${deleteRequestId}`,
-    parentStepId: null,
-    parent: null,
-    inspectedStep: null,
-    carriage: {
-      operation: 'sandbox.delete',
-      requestId: deleteRequestId,
-      sequence: null,
-      bindingRef: sandboxBindingRef,
-    },
-    control: {
-      definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-      kind: 'release',
-      target: {
-        backendKind: 'nanohost',
-        targetId,
-        allocationRef: sandboxBindingRef,
-      },
-      workId: deleteRequestId,
-      operationId: deleteRequestId,
-      attemptId,
-      invocationId: `inv:${deleteRequestId}`,
-      actor: { kind: 'user', id: ownerUserId },
-      inputRefs: [commandInputHash({ attemptId, sandboxId: incarnationId })],
-      outputRefs: [],
-      fingerprint,
-      permittingDecisionRef: null,
-      authorityRefs: [`nanohost-target/v1:${deploymentId}:${targetId}:1:${TEST_EPOCH}`],
-      retryDeclarationRef: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-      retryPermitted: false,
-      deadlineUnixNano: nowNs + 900_000_000_000n,
-      physicalFenceRefs: [TEST_EPOCH],
-    },
-    span: makeSpan('3'.repeat(16), 'sandbox.delete', '2'.repeat(16)),
-  };
-  coreDb.sqlite.transaction(() => {
-    writeExecutionJournalIntent(coreDb, intent, executionJournalProcessWitness());
-  })();
-}
-
 async function openPriorSandbox(
-  mode: 'derived' | 'current' | 'null' | 'receiver',
-  receiver?: () => Promise<boolean>
+  mode: 'derived' | 'current' | 'null' | 'receiver' | 'receipt-failure'
 ) {
-  const fx = await openExchange(mode, receiver);
+  const fx = await openExchange(mode);
   const objectId = 'sbxi_01950000-0000-7000-8000-000000000301';
   const deleteRequestId = 'a'.repeat(64);
-  const origin = mode === 'receiver' ? TEST_EPOCH : PRIOR_EPOCH;
+  const receiver = mode === 'receiver' || mode === 'receipt-failure';
+  const origin = receiver ? TEST_EPOCH : PRIOR_EPOCH;
   const spec = { ...makeSandboxSpec(objectId, deleteRequestId), originPhysicalEpoch: origin };
-  if (mode === 'receiver') {
+  if (receiver) {
     // B-P3 and B06 require an original Core occurrence before admission.
     const { dataRoot } = fx.coreDb;
     onTestFinished(() => disposeTestStore(dataRoot));
     const attemptId = 'attempt_01950000-0000-7000-8000-000000000301';
     spec.attemptId = attemptId;
     spec.leaseId = attemptId;
-    await openReceiverIdleDelete(fx.coreDb, fx.targetId, spec);
+    await writeOpenCoreIdleDeleteIntent(fx.coreDb, {
+      ...spec,
+      targetId: fx.targetId,
+      deploymentId: readDataRootLayoutMarker(fx.coreDb.dataRoot).deploymentId,
+      physicalEpoch: mode === 'receiver' ? PRIOR_EPOCH : TEST_EPOCH,
+    });
   }
   const upserted = await fx.exchange
     .upsertDesiredObject(
@@ -393,23 +279,10 @@ it('S5 a null origin does not replace the Sandbox origin', async () => {
   expect(renewals()).toBe(1);
 });
 
-it('S7 a refused Stop receipt does not forget the Sandbox', async () => {
-  let receiverCalls = 0;
-  const {
-    coreDb,
-    deleteRequestId,
-    exchange,
-    targetId,
-    conn,
-    connectionGeneration,
-    renewals,
-    objectId,
-    upserted,
-  } = await openPriorSandbox('receiver', async () => {
-    receiverCalls += 1;
-    return false;
-  });
-  expect(upserted).not.toBeInstanceOf(Error);
+async function idleStop(mode: 'receiver' | 'receipt-failure') {
+  const fx = await openPriorSandbox(mode);
+  const { coreDb, deleteRequestId, objectId, connectionGeneration, targetId } = fx;
+  expect(fx.upserted).not.toBeInstanceOf(Error);
   const original = () =>
     readExecutionJournalInvocation(coreDb, {
       execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${deleteRequestId}` },
@@ -424,25 +297,59 @@ it('S7 a refused Stop receipt does not forget the Sandbox', async () => {
     observingPhysicalEpoch: TEST_EPOCH,
     writerObservation: {},
   };
-  const reply = await exchange
-    .exchange(
-      conn,
-      inventory(
-        1,
-        1,
-        [{ id: objectId, kind: 'sandbox', phase: 'absent', proof }],
-        connectionGeneration
+  const frame = (seq: number) =>
+    inventory(
+      seq,
+      1,
+      [{ id: objectId, kind: 'sandbox', phase: 'absent', proof }],
+      connectionGeneration
+    );
+  const pending = () =>
+    coreDb.sqlite
+      .prepare(
+        "SELECT state FROM host_native_handoff_outbox WHERE target_id=? AND object_id=? AND handoff_kind='sandbox-runtime' AND original_key=?"
       )
-    )
-    .catch((error: unknown) => error);
+      .pluck()
+      .get(targetId, objectId, deleteRequestId);
+  return { ...fx, original, frame, pending };
+}
+
+it('S7 a refused Stop receipt does not forget the Sandbox', async () => {
+  const { coreDb, exchange, conn, frame, original, renewals, targetId, objectId, pending } =
+    await idleStop('receiver');
+  expect(original().control.physicalFenceRefs).toEqual([PRIOR_EPOCH]);
+  const attempts = observeReceiptPump();
+  const reply = await exchange.exchange(conn, frame(1)).catch((error: unknown) => error);
   const record = exchange.readDesiredObject(targetId, objectId);
-  expect(receiverCalls).toBe(1);
+  expect(attempts()).toBe(1);
   expect(reply).not.toBeInstanceOf(Error);
   expect(record?.want).toBe('absent');
   const step = original();
   expect(step.state).toBe('intent');
   expect(readCoreIdleDeleteReceipt(coreDb, step)).toBeNull();
+  expect(pending()).toBe('pending');
   expect(renewals()).toBe(1);
+});
+
+it('S7 a failed idle receipt write withholds health until a retry settles once', async () => {
+  const { coreDb, exchange, conn, frame, renewals, targetId, objectId, pending, deleteRequestId } =
+    await idleStop('receipt-failure');
+  const refusal = refuseIdleReceipt(coreDb, deleteRequestId);
+  for (const seq of [1, 1, 2]) {
+    await refusal.reject(exchange.exchange(conn, frame(seq)));
+    expect(renewals()).toBe(0);
+    refusal.pending();
+    expect(pending()).toBe('pending');
+  }
+  expect(refusal.attempts()).toBeGreaterThan(1);
+  refusal.release();
+  await exchange.exchange(conn, frame(3));
+  expect(renewals()).toBe(1);
+  const receipt = refusal.settled();
+  expect(pending()).toBe('completed');
+  expect(exchange.readDesiredObject(targetId, objectId)?.want).toBe('forget');
+  await exchange.exchange(conn, frame(3));
+  expect(refusal.settled()).toEqual(receipt);
 });
 
 async function openInspection() {
@@ -548,12 +455,16 @@ it('S7 an unknown inspection settles the step unknown and closes the root', asyn
 it('S7 an absent never_started inspection does not satisfy the open receipt', async () => {
   const { exchange, targetId, conn, connectionGeneration, coreDb, requestId, ref, renewals } =
     await openInspection();
+  // R8: withdraw an emitted object. Mark zero would cancel the inspection before this proof.
+  const emitted = await exchange.exchange(conn, inventory(1, 0, [], connectionGeneration));
+  expect(emitted.objects).toMatchObject([{ id: requestId, want: 'run' }]);
+  expect(renewals()).toBe(1);
   await exchange.advanceDesiredWant(targetId, requestId, 'absent');
   const reply = await exchange
     .exchange(
       conn,
       inventory(
-        1,
+        2,
         readNanoHostDesiredSet(coreDb.sqlite, targetId).revision,
         [{ id: requestId, kind: 'storage', phase: 'absent', proof: { kind: 'never_started' } }],
         connectionGeneration
@@ -566,7 +477,7 @@ it('S7 an absent never_started inspection does not satisfy the open receipt', as
   expect(row?.want).not.toBe('forget');
   expect(root.phase).toBe('open');
   expect(root.openSteps).toHaveLength(1);
-  expect(renewals()).toBe(1);
+  expect(renewals()).toBe(2);
 });
 
 async function stageTransfer(op: 'export' | 'collect') {
@@ -580,15 +491,15 @@ async function stageTransfer(op: 'export' | 'collect') {
           sandboxId: 'sbxi_01950000-0000-7000-8000-000000000303',
           slot: 'workspace',
           relativePath: 'out.txt',
-          presence: 'required',
-          purpose: 'terminal',
+          presence: 'required' as const,
+          purpose: 'terminal' as const,
           maxByteLength: 1024,
         }
       : {
           operation: op,
           incarnationId: 'sbxi_01950000-0000-7000-8000-000000000303',
           sandboxId: 'sbxi_01950000-0000-7000-8000-000000000303',
-          mode: 'capture',
+          mode: 'capture' as const,
           storageRef: 'wst_test',
           scopeDigest: TEST_DIGEST,
           attachmentGeneration: 1,

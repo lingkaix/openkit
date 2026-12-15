@@ -29,6 +29,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { readCoreImageAcquisitionRef } from '../storage/core-journal-native.js';
+import { refuseIdleReceipt } from '../storage/core-write-idle-receipt.fixture.js';
 import {
   type CoreWriteEntryObservation,
   observeCoreWriteEntry,
@@ -69,6 +70,7 @@ import {
   createNativeCommandTurn,
   createNativeTaskAdmissionFixture,
 } from '../test-support/native-task-admission.js';
+import { writeOpenCoreIdleDeleteIntent } from '../test-support/open-core-idle-delete.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import {
   postStockNanoHost,
@@ -83,15 +85,10 @@ import {
   finalizeSchedulerExecutionAttemptInput,
 } from './execution-attempt-records.js';
 import {
-  CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   encodeExecutionJournalValue,
   executionJournalProcessWitness,
   readExecutionJournalInvocation,
-  writeExecutionJournalIntent,
 } from './execution-journal.js';
-import type { ExecutionJournalIntent } from './execution-step-journal.js';
-import { commandInputHash } from './idempotent-command.js';
-import { createNanoHostObjectExchange } from './nanohost-object-exchange.js';
 import {
   createNanoHostSessionDispatch,
   type NanoHostSessionDispatch,
@@ -790,120 +787,6 @@ function target(f: Fx) {
   };
 }
 
-async function openReceiverIdleDelete(
-  coreDb: ReturnType<typeof openCoreDb>,
-  targetId: string,
-  spec: HostSandboxObjectSpec
-) {
-  const { incarnationId, attemptId, deleteRequestId, sandboxBindingRef } = spec;
-  const { deploymentId } = readDataRootLayoutMarker(coreDb.dataRoot);
-  const ownerUserId = ensureLocalUser(coreDb);
-  const store = createTestStore({ dataRoot: coreDb.dataRoot });
-  const workspace = await store.createWorkspace('S7 idle delete witness');
-  const thread = await store.createThread(workspace.id, 'S7 idle delete thread');
-  recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId });
-  const turnId = 'tu_01950000-0000-7000-8000-000000000301';
-  const queueEntryId = 'q_01950000-0000-7000-8000-000000000301';
-  const entry = createSchedulerAdmissionEntry(coreDb, {
-    queueEntryId,
-    requestId: 'req_s7_test',
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    turnId,
-    backendId: 'nanohost',
-    requestedAgentId: 'agent_s7_test',
-    inputRef: {
-      owner: { kind: 'workspace', workspaceId: workspace.id },
-      inputId: 'in_s7_test',
-      digest: '1'.repeat(64),
-    },
-    triggerActor: { kind: 'user', id: ownerUserId },
-  });
-  createSchedulerExecutionAttempt(coreDb, {
-    entry,
-    attemptId,
-    preparationInput: { admission: entry },
-  });
-  const nowNs = BigInt(Date.now()) * 1_000_000n;
-  const makeSpan = (spanId: string, name: string, parentSpanId?: string) => ({
-    traceId: '1'.repeat(32),
-    spanId,
-    ...(parentSpanId ? { parentSpanId } : {}),
-    flags: 0,
-    name,
-    kind: 'INTERNAL' as const,
-    startTimeUnixNano: nowNs,
-    endTimeUnixNano: null,
-    status: { code: 'UNSET' as const },
-    attributes: [],
-    droppedAttributesCount: 0,
-    events: [],
-    droppedEventsCount: 0,
-    links: [],
-    droppedLinksCount: 0,
-    instrumentationScope: {
-      name: 'openkit.execution',
-      version: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-      attributes: [],
-      droppedAttributesCount: 0,
-    },
-    resource: { attributes: [], droppedAttributesCount: 0 },
-  });
-  const fingerprint = commandInputHash({
-    operation: 'sandbox.delete',
-    requestId: deleteRequestId,
-    incarnationId,
-  });
-  const intent: ExecutionJournalIntent = {
-    execution: {
-      ref: { owner: { kind: 'server' }, executionId: `idle-cleanup:${deleteRequestId}` },
-      definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-      workId: deleteRequestId,
-      fingerprint,
-      exclusionRefs: [],
-      span: makeSpan('2'.repeat(16), 'Core idle cleanup'),
-    },
-    stepId: `effect:${deleteRequestId}`,
-    parentStepId: null,
-    parent: null,
-    inspectedStep: null,
-    carriage: {
-      operation: 'sandbox.delete',
-      requestId: deleteRequestId,
-      sequence: null,
-      bindingRef: sandboxBindingRef,
-    },
-    control: {
-      definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-      kind: 'release',
-      target: {
-        backendKind: 'nanohost',
-        targetId,
-        allocationRef: sandboxBindingRef,
-      },
-      workId: deleteRequestId,
-      operationId: deleteRequestId,
-      attemptId,
-      invocationId: `inv:${deleteRequestId}`,
-      actor: { kind: 'user', id: ownerUserId },
-      inputRefs: [commandInputHash({ attemptId, sandboxId: incarnationId })],
-      outputRefs: [],
-      fingerprint,
-      permittingDecisionRef: null,
-      authorityRefs: [`nanohost-target/v1:${deploymentId}:${targetId}:1:${physicalEpoch}`],
-      retryDeclarationRef: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-      retryPermitted: false,
-      deadlineUnixNano: nowNs + 900_000_000_000n,
-      physicalFenceRefs: [physicalEpoch],
-    },
-    span: makeSpan('3'.repeat(16), 'sandbox.delete', '2'.repeat(16)),
-  };
-  coreDb.sqlite.transaction(() => {
-    writeExecutionJournalIntent(coreDb, intent, executionJournalProcessWitness());
-  })();
-  return intent;
-}
-
 it('RB04 WB3 no Native build success when the Core decision is missing entirely', async () => {
   const f = await open();
   expect(f.object(objectId)).toBeNull();
@@ -1004,23 +887,16 @@ it('RB18 WB3 complete-handoff must match the pending build input as well as the 
 
 async function refusedStop() {
   const f = await host();
-  const receiver = vi.fn(async () => false);
-  const exchange = createNanoHostObjectExchange({
-    requireExchangeReadiness: () => f.readiness,
-    readCurrentReadiness: () => f.readiness,
-    readFallbackTargetId: () => targetId,
-    readNativeStorage: () => f.storage,
-    readCoreDb: () => f.core,
-    onHealthySync: f.renew,
-    readSettledPreparedImage: async () => null,
-    settlePreparedImage: async () => {},
-    createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
-    settleSandboxStopReceipt: receiver,
-  });
+  const exchange = f.exchange;
   const deleteRequestId = 'a'.repeat(64);
   const attemptId = 'attempt_01950000-0000-7000-8000-000000000301';
   const spec = { ...makeSandboxSpec(sandbox, deleteRequestId), attemptId, leaseId: attemptId };
-  const intent = await openReceiverIdleDelete(f.core, targetId, spec);
+  const intent = await writeOpenCoreIdleDeleteIntent(f.core, {
+    ...spec,
+    targetId,
+    deploymentId: readDataRootLayoutMarker(f.core.dataRoot).deploymentId,
+    physicalEpoch,
+  });
   const rev = await exchange.upsertDesiredObject(targetId, {
     kind: 'sandbox',
     id: sandbox,
@@ -1043,9 +919,11 @@ async function refusedStop() {
         objects: [{ kind: 'sandbox', id: sandbox, phase: 'absent', proof }],
       })
     );
-  await exchange.exchange(f.connection, frame(1));
-  expect(receiver).toHaveBeenCalledOnce();
-  expect(await receiver.mock.results[0]!.value).toBe(false);
+  const refusal = refuseIdleReceipt(f.core, deleteRequestId);
+  await refusal.reject(exchange.exchange(f.connection, frame(1)));
+  expect(f.renew).not.toHaveBeenCalled();
+  expect(refusal.attempts()).toBe(1);
+  refusal.pending();
   const before = f.object(sandbox);
   expect(before?.settlementMeta?.pendingNativeHandoff).toMatchObject({
     handoffKind: 'sandbox-runtime',
@@ -1058,23 +936,36 @@ async function refusedStop() {
       )
       .get(targetId, sandbox, deleteRequestId);
   expect(outbox()).toEqual({ state: 'pending', completed_at: null });
-  return { f, intent, exchange, frame, before, outbox, receiver, deleteRequestId };
+  return { f, intent, exchange, frame, before, outbox, refusal, deleteRequestId };
 }
 
 it('RB19 WB3 a refused external stop receipt cannot be completed by replaying the pending tuple', async () => {
-  const { f, exchange, frame, before, outbox, receiver } = await refusedStop();
-  await observe(exchange.exchange(f.connection, frame(1)));
+  const { f, exchange, frame, before, outbox, refusal } = await refusedStop();
+  await refusal.reject(exchange.exchange(f.connection, frame(1)));
+  expect(f.renew).not.toHaveBeenCalled();
   expect.soft(f.object(sandbox)?.settlementMeta?.completedNativeHandoff).toBeUndefined();
   expect(f.object(sandbox)).toEqual(before);
-  await observe(exchange.exchange(f.connection, frame(2)));
-  expect(receiver.mock.results.every((r) => r.type === 'return')).toBe(true);
-  expect(await Promise.all(receiver.mock.results.map((r) => r.value))).not.toContain(true);
+  refusal.pending();
+  expect(outbox()).toEqual({ state: 'pending', completed_at: null });
+  const attempts = refusal.attempts();
+  await refusal.reject(exchange.exchange(f.connection, frame(2)));
+  expect(f.renew).not.toHaveBeenCalled();
+  expect(refusal.attempts()).toBeGreaterThan(attempts);
+  refusal.pending();
   expect(outbox()).toEqual({ state: 'pending', completed_at: null });
   expect(f.object(sandbox)?.settlementMeta?.completedNativeHandoff).toBeUndefined();
+  refusal.release();
+  await exchange.exchange(f.connection, frame(3));
+  const receipt = refusal.settled();
+  expect(outbox()).toMatchObject({ state: 'completed', completed_at: expect.any(String) });
+  expect(f.object(sandbox)?.want).toBe('forget');
+  await exchange.exchange(f.connection, frame(3));
+  expect(refusal.settled()).toEqual(receipt);
 });
 
 it('a pending sandbox handoff without Native evidence or an open idle delete stays pending on Sync', async () => {
-  const { f, frame, intent, outbox, deleteRequestId } = await refusedStop();
+  const { f, frame, intent, outbox, deleteRequestId, refusal } = await refusedStop();
+  refusal.release();
   // Mirror the Turn failure path, which ends the intent without a Native delete result.
   await publishCoreJournal(f.core, {
     kind: 'idle-settle',
@@ -1101,7 +992,7 @@ it('a pending sandbox handoff without Native evidence or an open idle delete sta
       .get('idle-cleanup:' + deleteRequestId);
   expect(open()).toBe(0);
   expect(outbox()).toEqual({ state: 'pending', completed_at: null });
-  // Another public receiver has the same Ready but no external receipt consumer.
+  // The receipt failure is no longer injected. Only the missing authority holds the handoff.
   const wire = observeEntries();
   for (const seq of [2, 3]) {
     await observe(f.exchange.exchange(f.connection, frame(seq)));
@@ -1159,7 +1050,12 @@ it('RB03 WB2 a mark-zero sibling cannot cancel an exposed Sandbox idle-delete st
   const deleteRequestId = 'a'.repeat(64);
   const attemptId = 'attempt_01950000-0000-7000-8000-000000000301';
   const spec = { ...makeSandboxSpec(sandbox, deleteRequestId), attemptId, leaseId: attemptId };
-  await openReceiverIdleDelete(f.core, targetId, spec);
+  await writeOpenCoreIdleDeleteIntent(f.core, {
+    ...spec,
+    targetId,
+    deploymentId: readDataRootLayoutMarker(f.core.dataRoot).deploymentId,
+    physicalEpoch,
+  });
   await f.exchange.upsertDesiredObject(targetId, {
     kind: 'sandbox',
     id: sandbox,
