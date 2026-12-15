@@ -3684,11 +3684,7 @@ export function createCoreWriteEntry<
         }),
       };
     }
-    let originalKey: CoreWriteOriginalKey = callOptions?.originalKey ?? {
-      kind: 'receipt',
-      scope: 'database' in command ? String(command.database) : 'control-store',
-      key: `${command.operation}:${clientIncarnationId}:classified`,
-    };
+    let originalKey: CoreWriteOriginalKey = fallbackKey;
     let capturedDigest = '';
     try {
       let workerAck: CommandFinalAck | undefined;

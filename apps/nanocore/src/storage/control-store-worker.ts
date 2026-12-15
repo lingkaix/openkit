@@ -6498,6 +6498,23 @@ function flush(owner: OwnedDatabase): void {
         onCutpoint: makeDecisionCutpointHook(v101, request, stageCell),
       },
       (sqlite) => {
+        enforceWorkspaceLifecycleInTxHelper(
+          owner,
+          request,
+          (dataRoot, workspaceId) => {
+            const corePath = coreDbPath(dataRoot);
+            if (!existsSync(corePath)) return undefined;
+            const core = openCurrentPeerRead(corePath);
+            try {
+              return readWorkspaceLifecycle(core.sqlite, workspaceId)?.state;
+            } finally {
+              core.close();
+            }
+          },
+          () => {
+            throw new ControlProductPreconditionError();
+          }
+        );
         bodyStarted = true;
         if (isRefusalAudit) {
           apply(sqlite, [request.protocolAudit!]);
@@ -6648,23 +6665,6 @@ function flush(owner: OwnedDatabase): void {
             return buildReplyNotRetainedOkReply(request);
           }
         }
-        enforceWorkspaceLifecycleInTxHelper(
-          owner,
-          request,
-          (dataRoot, workspaceId) => {
-            const corePath = coreDbPath(dataRoot);
-            if (!existsSync(corePath)) return undefined;
-            const core = openCurrentPeerRead(corePath);
-            try {
-              return readWorkspaceLifecycle(core.sqlite, workspaceId)?.state;
-            } finally {
-              core.close();
-            }
-          },
-          () => {
-            throw new ControlProductPreconditionError();
-          }
-        );
         // A-1: the exact receipt answers first; live tenure and connection checks gate only a new effect.
         enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead, {
           activeByTarget: owner.activeConnectionByTarget,
