@@ -709,8 +709,6 @@ export async function createNativeTaskAdmissionFixture(
         })),
     nanoHostSessionDispatch: sessionDispatch,
     nanoHostRecovery: {
-      // NanoHostLifecycleOwner still picks removed owner.read. The value is the real owner.
-      // @ts-expect-error W1-A-MIGRATE builder drops Pick<"read"> on NanoHostLifecycleOwner
       owner: { state: 'ready', value: owner },
       admitSubmission: owner.firstSubmission,
       harnessTurnLifecycle: harnessWriter,
