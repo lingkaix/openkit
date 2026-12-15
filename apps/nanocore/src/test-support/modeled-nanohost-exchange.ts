@@ -32,7 +32,7 @@ const MODELED_RECEIPT_STORE_ID = 'b'.repeat(64);
 const DEFAULT_MODELED_PHYSICAL_EPOCH = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 
 /** Continues the shared target's Sync sequence so a modeled status does not regress it. */
-function readNextSharedSyncSeq(
+export function readNextSharedSyncSeq(
   coreDb: CoreDb,
   targetId: string,
   physicalEpoch: string,

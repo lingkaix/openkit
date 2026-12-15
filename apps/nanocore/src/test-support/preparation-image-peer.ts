@@ -28,6 +28,7 @@ import {
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
+import { readNextSharedSyncSeq } from './modeled-nanohost-exchange.js';
 import { testNanoHostReadiness } from './nanohost-readiness.js';
 import { transitionTestNativeRuntimeTargetFields } from './native-environment.js';
 import {
@@ -119,11 +120,9 @@ export async function openPreparationHost(coreDb: CoreDb, generation: number) {
   };
 }
 
-let sequence = 0;
-
 /** The simulated Host retains its observation when only the App is recomposed. */
 export function preparationHostInventory() {
-  return { revision: 0, objects: [] as HostObjectStatus[] };
+  return { seq: 0, revision: 0, objects: [] as HostObjectStatus[] };
 }
 
 /** The injected peer observes committed wants and reports full snapshots. As in
@@ -162,16 +161,36 @@ export function preparationImagePeer(
   }
   async function syncInventory() {
     const { connectionGeneration, physicalEpoch, receiptStoreId } = ready();
+    // The Turn and preparation peers model a single Host. Preserve the running
+    // Sandbox and transfers. Image observations come only from this peer.
+    const objects = [...inventory.objects];
+    for (const desired of (await objectExchange.readDesiredSet(targetId)).objects) {
+      if (desired.kind === 'image' || desired.want === 'forget') continue;
+      const resident = await objectExchange.readDesiredObject(targetId, desired.id);
+      objects.push(
+        resident?.lastStatus ?? {
+          id: desired.id,
+          kind: desired.kind,
+          phase: 'queued',
+          waitsFor: [],
+        }
+      );
+    }
+    // An unchanged Sync advances the peer's sequence without a Core write.
+    inventory.seq = Math.max(
+      inventory.seq + 1,
+      readNextSharedSyncSeq(core, targetId, physicalEpoch, connectionGeneration)
+    );
     await objectExchange.exchange(
       peer,
       Buffer.from(
         JSON.stringify({
           schemaVersion: 1,
           session: { connectionGeneration, physicalEpoch, receiptStoreId },
-          seq: ++sequence,
+          seq: inventory.seq,
           appliedRevision: inventory.revision,
           health: { status: 'healthy', ownerReviewLagMs: 0 },
-          objects: inventory.objects,
+          objects,
         })
       )
     );
