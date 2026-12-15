@@ -978,17 +978,9 @@ function planJournalWrites(
     }
   }
   for (const op of decision.journalAllocationOps) {
-    const nextState = op.transition.nextState;
-    if (nextState === 'settled-ready') continue;
     const journal = factsOf(op.incarnationId).allocationJournal;
     if (journal === null) throw missing(`the Sandbox allocation ${op.transition.createRequestId}`);
-    writes.push(
-      nextState === 'closed-cancelled'
-        ? journal.closedCancelled
-        : nextState === 'closed-failed'
-          ? journal.closedFailed
-          : journal.released
-    );
+    writes.push(journal[op.transition.nextState]);
   }
   for (const op of decision.outboxOps) {
     if (op.kind !== 'complete') continue;
