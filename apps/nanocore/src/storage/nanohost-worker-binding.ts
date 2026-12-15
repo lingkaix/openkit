@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { NanoHostAttemptTokenBindingResolution } from '../runtime/nanohost-attempt-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
@@ -11,9 +11,9 @@ import {
   hasPendingWorkerCancellationFinal,
 } from '../runtime/worker-control-final-receipt.js';
 import type {
+  WorkerBindingProof,
   WorkerControlFinalStatusTokenBindingResolution,
   WorkerControlLineage,
-  WorkerControlTokenBindingInput,
 } from '../runtime/worker-control-gateway.js';
 import type { CoreDb } from './db.js';
 import { hasAcknowledgedNanoHostClosedPlacement } from './nanohost-epoch-invalidation-native.js';
@@ -23,10 +23,7 @@ import {
   readRetainedNanoHostSubmission,
 } from './nanohost-submitted-lease.js';
 
-type Binding = Pick<WorkerControlTokenBindingInput, 'sandboxBindingRef' | 'lineage'> & {
-  readonly tokenHash?: string;
-  readonly tokenFamily?: WorkerControlTokenBindingInput['tokenFamily'];
-};
+type Binding = Omit<WorkerBindingProof, 'token'>;
 
 export function nanoHostWorkerLineage(original: NanoHostWorkerCoordinates): WorkerControlLineage {
   const { workspaceId, threadId, turnId, launchId, inputRef } = original.lease.attempt;
@@ -201,25 +198,6 @@ export function readOriginalNanoHostWorkerCoordinates(
   return original && readNanoHostWorkerRouteBinding({ sqlite }, original.lease.grant)
     ? original
     : null;
-}
-
-type WorkerBindingProof = Binding & { readonly token?: never };
-
-/** Tokens stay at the gateway. A malformed token never becomes a tokenless lookup. */
-export function projectWorkerBinding(input: WorkerControlTokenBindingInput): WorkerBindingProof {
-  const { lineage, sandboxBindingRef, token, tokenFamily } = input;
-  return {
-    lineage,
-    sandboxBindingRef,
-    tokenFamily,
-    ...(token === undefined
-      ? {}
-      : {
-          tokenHash: /^[A-Za-z0-9_-]{43}$/.test(token)
-            ? createHash('sha256').update(Buffer.from(token, 'base64url')).digest('hex')
-            : '',
-        }),
-  };
 }
 
 function readBinding(coreDb: CoreDb, sqlite: Database.Database, input: WorkerBindingProof) {
