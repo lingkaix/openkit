@@ -388,7 +388,6 @@ import {
   hasAbandonedWorkspaceCapture,
   hasOriginalWorkspaceCaptureSource,
   hasPendingWorkspaceCapture,
-  listWorkspaceReconciliationRecords,
   type VerifiedWorkspaceCapture,
   verifyWorkspaceCaptureAtGateInDb,
   verifyWorkspaceCaptureSourcesAtGate,
@@ -398,11 +397,9 @@ import {
   observeWorkspaceCaptureWrites,
   preserveRawWorkspaceCapture,
   type RawWorkspaceCapture,
-  readWorkspaceCollection,
-  readWorkspaceSnapshotCursor,
-  requireWorkspaceBaselineInitialization,
   WorkspaceCaptureRecoveryRequired,
   type WorkspaceCollectionIdentity,
+  type WorkspaceSnapshotCursor,
 } from './workspace-snapshot-chain.js';
 import { assertCurrentWorkspaceSources } from './workspace-source-admission.js';
 
@@ -8818,7 +8815,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     session: NanoHostBackendTurnSession,
     identity: WorkspaceCollectionIdentity,
     mode: 'baseline' | 'capture',
-    cursor: ReturnType<typeof readWorkspaceSnapshotCursor>,
+    cursor: WorkspaceSnapshotCursor | null,
     workspaceDb: WorkspaceDb
   ) {
     const checkValues = await this.collectionRuntimeCheckValues(session, workspaceDb);
@@ -8928,7 +8925,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         return;
       }
       if (cut.canReplace) await authorizeWorkspaceBaselineInitialization(db, identity, true);
-      requireWorkspaceBaselineInitialization(db, identity);
+      const initial = await this.observations.snapshot('nanohost.core-workspace-collection', [
+        identity.workspaceId,
+        identity,
+        'baseline',
+      ]);
+      if (initial.cursor || this.sessions.get(session.environmentPackage.snapshotId) !== session)
+        throw new Error('Original Workspace baseline admission changed.');
       const sources = session.environmentPackage.workspace.inputs.filter(
         (input) => input.access === 'read-write'
       );
@@ -8966,17 +8969,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         undefined,
         undefined,
         undefined,
-        () => (binding) => {
-          requireWorkspaceBaselineInitialization(db, identity);
-          if (
-            !isDeepStrictEqual(
-              collectionIdentityFromBinding(session, identity.collectionId, binding),
-              identity
-            ) ||
-            readWorkspaceSnapshotCursor(db, identity)
-          )
-            throw new Error('Original Workspace baseline admission changed.');
-        }
+        { session, collection: identity, cursor: null, idle: false }
       );
       if (result.outcome !== 'baseline')
         throw new WorkspaceCollectionError({
@@ -9017,12 +9010,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const db = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, identity.workspaceId);
     let finishCapture: (() => void) | undefined;
     try {
-      let receipt = readWorkspaceCollection(db, identity);
+      const { recorded, cursor } = await this.observations.snapshot(
+        'nanohost.core-workspace-collection',
+        [identity.workspaceId, identity, 'capture']
+      );
       // Exact disposition was verified above. Retained A is never replaced by a release scan of B.
       if (disposedCaptures.has(session.attemptId)) return [];
-      if (!receipt) {
+      if (!recorded) {
         finishCapture = beginWorkspaceCaptureWrite(this.coreDb.dataRoot, identity);
-        const cursor = readWorkspaceSnapshotCursor(db, identity);
         if (!cursor)
           throw new WorkspaceCollectionError({
             outcome: 'recovery_required',
@@ -9072,23 +9067,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           undefined,
           undefined,
           undefined,
-          () => (binding) => {
-            if (
-              !isDeepStrictEqual(
-                collectionIdentityFromBinding(session, identity.collectionId, binding),
-                identity
-              ) ||
-              !isDeepStrictEqual(readWorkspaceSnapshotCursor(db, identity), cursor) ||
-              readWorkspaceCollection(db, identity) ||
-              (idleAnchor &&
-                !listWorkspaceReconciliationRecords(db, identity.workspaceId).some(
-                  (record) =>
-                    record.id === `wrr_capture_${identity.collectionId}` &&
-                    record.stateAfter === 'requires-human'
-                ))
-            )
-              throw new Error('Original Workspace capture admission changed.');
-          }
+          { session, collection: identity, cursor, idle: !!idleAnchor }
         );
         if (!['candidate', 'empty', 'no_new_head'].includes(String(result.outcome)))
           throw new WorkspaceCollectionError({
@@ -9118,7 +9097,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             );
             candidate = preserved.candidate;
           }
-          receipt = await publishWorkspaceCapture(
+          await publishWorkspaceCapture(
             db,
             identity,
             durable,
@@ -9444,19 +9423,26 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         },
     signal?: AbortSignal,
     predecessor?: ExecutionCandidate,
-    recheckAuthority?: () =>
-      | void
-      | ((
-          binding: WorkerStorageBinding | null | undefined,
-          launches: readonly string[] | null
-        ) => void)
-      | Promise<
+    recheckAuthority?:
+      | {
+          session: NanoHostBackendTurnSession;
+          collection: WorkspaceCollectionIdentity;
+          cursor: WorkspaceSnapshotCursor | null;
+          idle: boolean;
+        }
+      | (() =>
           | void
           | ((
               binding: WorkerStorageBinding | null | undefined,
               launches: readonly string[] | null
             ) => void)
-        >,
+          | Promise<
+              | void
+              | ((
+                  binding: WorkerStorageBinding | null | undefined,
+                  launches: readonly string[] | null
+                ) => void)
+            >),
     fileCarriage?: Awaited<ReturnType<TurnNanoHostReads['prepareRuntimeFileCarriage']>>,
     cleanupCarriage?: NanoHostCleanupCarriage,
     requireMatchingDeletion?: true,
@@ -9514,7 +9500,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (cleanupIncarnation !== null && typeof cleanupIncarnation !== 'string')
       throw new Error('NanoHost cleanup has no original incarnation.');
     let collectionStorageRef: string | null = null;
+    const collection = typeof recheckAuthority === 'object' ? recheckAuthority : undefined;
+    const originalSession = this.sessions.get(identity.packageSnapshotId);
     if (operation === 'workspace.collect') {
+      if (
+        !collection ||
+        collection.session.attemptId !== attemptId ||
+        collection.collection.packageSnapshotId !== identity.packageSnapshotId ||
+        (originalSession && originalSession !== collection.session)
+      )
+        throw new Error('Workspace collection lost its original session.');
       if (typeof request.input.storageRef !== 'string')
         throw new Error('Workspace collection requires its original storage reference.');
       collectionStorageRef = request.input.storageRef;
@@ -9539,6 +9534,24 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         collectionStorageRef,
         journalRef,
       };
+      if (journalRef && collection) {
+        const { session, collection: expected, cursor, idle } = collection;
+        const checked = await this.observations.snapshot(
+          'nanohost.core-workspace-collection-effect',
+          [expected.workspaceId, subject, expected, cursor, idle]
+        );
+        if (
+          !checked ||
+          checked.claimed ||
+          this.sessions.get(identity.packageSnapshotId) !== originalSession ||
+          !isDeepStrictEqual(
+            collectionIdentityFromBinding(session, expected.collectionId, checked.liveStorage),
+            expected
+          )
+        )
+          throw new Error('Original Workspace collection admission changed.');
+        return checked;
+      }
       // The final storage wait must not separate Provider revocation from the Native proof.
       if (providerIntent) {
         const session = this.requireSession(identity.packageSnapshotId);
@@ -9704,7 +9717,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             cleanupTarget?.sandboxBindingRef ?? attempt.bindingRef
           )
         : undefined;
-      const assertAuthority = await recheckAuthority?.();
+      const assertAuthority =
+        typeof recheckAuthority === 'function' ? await recheckAuthority() : undefined;
       // The storage worker runs the capture gate; the returned check keeps the anchor comparison.
       if (cleanupTarget)
         await this.verifyCaptureAtGate({ sandboxBindingRef: cleanupTarget.sandboxBindingRef });

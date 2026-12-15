@@ -158,10 +158,14 @@ import {
   WorkerStorageBindingError,
   type WorkerStorageSelectionInput,
 } from '../runtime/worker-storage-binding-records.js';
+import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
 import {
   readWorkspaceBaselineIdentity,
+  readWorkspaceCollection,
   readWorkspaceSnapshotCursor,
+  requireWorkspaceBaselineInitialization,
   type WorkspaceCollectionIdentity,
+  type WorkspaceSnapshotCursor,
 } from '../runtime/workspace-snapshot-chain.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
@@ -3101,6 +3105,42 @@ const membershipQueries = {
       )
     );
   },
+  'nanohost.core-workspace-collection-effect': (
+    pair: WorkspaceEvidence,
+    workspaceId: string,
+    subject: Parameters<(typeof pairedQueries)['nanohost.core-fixed-effect']>[1],
+    identity: WorkspaceCollectionIdentity,
+    cursor: WorkspaceSnapshotCursor | null,
+    idle: boolean
+  ) => {
+    const facts = pairedQueries['nanohost.core-fixed-effect'](pair, subject);
+    if (!facts || !subject.journalRef) return null;
+    const { attempt } = facts;
+    if (
+      attempt.workspaceId !== workspaceId ||
+      identity.workspaceId !== workspaceId ||
+      identity.launchId !== attempt.launchId ||
+      identity.threadId !== attempt.threadId ||
+      identity.turnId !== attempt.turnId ||
+      identity.packageSnapshotId !== attempt.inputRef ||
+      identity.storageRef !== subject.collectionStorageRef ||
+      !isDeepStrictEqual(readWorkspaceSnapshotCursor(pair.workspaceDb, identity), cursor)
+    )
+      return null;
+    if (cursor === null) {
+      requireWorkspaceBaselineInitialization(pair.workspaceDb, identity);
+    } else if (
+      readWorkspaceCollection(pair.workspaceDb, identity) ||
+      (idle &&
+        !listWorkspaceReconciliationRecords(pair.workspaceDb, workspaceId).some(
+          (record) =>
+            record.id === `wrr_capture_${identity.collectionId}` &&
+            record.stateAfter === 'requires-human'
+        ))
+    )
+      return null;
+    return facts;
+  },
   'nanohost.core-workspace-fixed-effect': (
     pair: WorkspaceEvidence,
     workspaceId: string,
@@ -3590,6 +3630,21 @@ const workspaceQueries = {
       ? cleanupObservation(evidence, attempt, unenqueued, evidence.workspaceDb)
       : null,
   'nanohost.core-workspace-epoch': readPriorEpochQualification,
+  'nanohost.core-workspace-collection': (
+    { workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    identity: WorkspaceCollectionIdentity,
+    mode: 'baseline' | 'capture'
+  ) => {
+    if (identity.workspaceId !== workspaceId)
+      throw new Error('Workspace collection owner changed.');
+    if (mode === 'baseline') requireWorkspaceBaselineInitialization(workspaceDb, identity);
+    const recorded = mode === 'capture' && !!readWorkspaceCollection(workspaceDb, identity);
+    return {
+      recorded,
+      cursor: recorded ? null : readWorkspaceSnapshotCursor(workspaceDb, identity),
+    };
+  },
   'nanohost.core-workspace-baseline': (
     { core, workspaceDb }: WorkspaceEvidence,
     workspaceId: string,
