@@ -53,10 +53,7 @@ import { OperationError } from '../operation-error.js';
 
 import type { SchedulerWorkerStorageChoice } from '../scheduler-records.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import {
-  openControlStoreProductReadHandle,
-  readProduct,
-} from '../storage/control-store-product-records.js';
+import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   type NanoHostOwnerBinding,
@@ -87,11 +84,7 @@ import {
 
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
 
-import {
-  NATIVE_THREAD_LOGIN_FEATURE,
-  type NativeThreadLogin,
-  NativeThreadLoginSchema,
-} from '../storage/native-thread-login.js';
+import type { NativeThreadLogin } from '../storage/native-thread-login.js';
 import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
 
 import { readWorkObservations } from '../storage/work-observations.js';
@@ -170,7 +163,6 @@ import type { HarnessLoginContext } from './harness-login-authority.js';
 import {
   type PreparedHarnessLoginSelection,
   readHarnessLoginDeparture,
-  readHarnessLoginThread,
 } from './harness-login-selection.js';
 import { commandInputHash } from './idempotent-command.js';
 
@@ -2038,29 +2030,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           return;
         // A cleared private Login is not evidence that its departure ACK was received.
         // Only a validated ordinary Thread can acknowledge cold close without that live proof.
-        if (consumed.receiver) {
-          const db = openAdmittedWorkspaceReadDb(
-            this.coreDb.dataRoot,
-            consumed.receiver.workspaceId
-          );
-          try {
-            const thread = readProduct(
-              db.sqlite,
-              { kind: 'workspace', workspaceId: consumed.receiver.workspaceId },
-              'thread',
-              consumed.receiver.threadId
-            );
-            if (
-              thread &&
-              !Object.hasOwn(thread.record, 'login') &&
-              (!Array.isArray(thread.record.requiredFeatures) ||
-                !thread.record.requiredFeatures.includes(NATIVE_THREAD_LOGIN_FEATURE))
-            )
-              return;
-          } finally {
-            db.sqlite.close();
-          }
-        }
+        if (
+          consumed.receiver &&
+          (await this.observations.snapshot('nanohost.core-workspace-close-replay', [
+            consumed.receiver.workspaceId,
+            result,
+            consumed.receiver.threadId,
+          ])) &&
+          (!sharedHarness ||
+            ([...this.sharedHarnesses.values()].includes(sharedHarness) &&
+              sharedHarness.knownLoginClose === known))
+        )
+          return;
         throw new Error(
           'NanoHost Login close replay requires its original live departure acknowledgement.'
         );
@@ -2220,49 +2201,41 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       body.harnessHandleId !== session.harnessHandleId
     )
       throw new Error('NanoHost Login close receiver conflicts with its session.');
-    const receiver = await this.observations.snapshot('nanohost.core-close-receiver', [
-      {
-        harnessInstanceId: session.harnessInstanceId,
-        harnessBindingRef: session.harnessBindingRef,
-        launchId: session.environmentPackage.scope.launchId,
-        harnessHandleId: session.harnessHandleId,
-      },
-    ]);
     const { runtimeTargetId, originPhysicalEpoch } = session.sharedHarness.sandbox;
-    const target = await this.readIdleSandboxTarget(runtimeTargetId);
+    const originalSession = this.sessions.get(session.environmentPackage.snapshotId);
+    const { receiver, target, login } = await this.observations.snapshot(
+      'nanohost.core-workspace-login-departure',
+      [
+        session.environmentPackage.scope.workspaceId,
+        {
+          harnessInstanceId: session.harnessInstanceId,
+          harnessBindingRef: session.harnessBindingRef,
+          launchId: session.environmentPackage.scope.launchId,
+          harnessHandleId: session.harnessHandleId,
+        },
+        runtimeTargetId,
+      ]
+    );
     if (
+      this.sessions.get(session.environmentPackage.snapshotId) !== originalSession ||
+      session.sharedHarness.sandbox.originPhysicalEpoch !== originPhysicalEpoch ||
+      session.sharedHarness.sandbox.runtimeTargetId !== runtimeTargetId ||
       receiver.workspaceId !== session.environmentPackage.scope.workspaceId ||
       receiver.threadId !== session.environmentPackage.scope.threadId
     )
       throw new Error('NanoHost Login close receiver scope conflicts.');
-    const db = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, receiver.workspaceId);
-    try {
-      const thread = readProduct(
-        db.sqlite,
-        { kind: 'workspace', workspaceId: receiver.workspaceId },
-        'thread',
-        receiver.threadId
-      );
-      if (!thread) throw new Error('NanoHost Login close Thread is unavailable.');
-      const login = Object.hasOwn(thread.record, 'login')
-        ? NativeThreadLoginSchema.parse(thread.record.login)
-        : undefined;
-
-      if (login?.referenceId && target?.physicalEpoch !== originPhysicalEpoch)
-        throw new Error('NanoHost Login close placement is unavailable.');
-      return {
-        ...receiver,
-        launchId: session.environmentPackage.scope.launchId,
-        harnessHandleId: session.harnessHandleId,
-        harnessBindingRef: session.harnessBindingRef,
-        originPhysicalEpoch: session.sharedHarness.sandbox.originPhysicalEpoch,
-        runtimeTargetId,
-        connectionGeneration: target?.connectionGeneration ?? null,
-        expectedReferenceId: login?.referenceId ?? null,
-      };
-    } finally {
-      db.sqlite.close();
-    }
+    if (login?.referenceId && target?.physicalEpoch !== originPhysicalEpoch)
+      throw new Error('NanoHost Login close placement is unavailable.');
+    return {
+      ...receiver,
+      launchId: session.environmentPackage.scope.launchId,
+      harnessHandleId: session.harnessHandleId,
+      harnessBindingRef: session.harnessBindingRef,
+      originPhysicalEpoch: session.sharedHarness.sandbox.originPhysicalEpoch,
+      runtimeTargetId,
+      connectionGeneration: target?.connectionGeneration ?? null,
+      expectedReferenceId: login?.referenceId ?? null,
+    };
   }
 
   /** Stops admission to the affected Harness after terminal failure; no departure is retried. */
@@ -2316,7 +2289,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           departure.workspaceId
         );
         const observation = departure.observation;
-        const before = observation && readHarnessLoginThread(db, departure.threadId);
+        const before =
+          observation &&
+          (await this.observations.snapshot('nanohost.core-workspace-login-thread', [
+            departure.workspaceId,
+            departure.threadId,
+          ]));
+        if (before && currentScopeLifetime(db, true)?.path !== before.databasePath)
+          throw new Error('NanoHost Login close generation changed.');
         const observesPreparedThread =
           observation &&
           isDeepStrictEqual(before, observation.before) &&
@@ -2340,19 +2320,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         await current();
         if (observesPreparedThread) {
           // Read the selected generation again after the writer ACK. A later null cannot supply proof.
-          let currentDb: WorkspaceDb | undefined;
+
           try {
-            currentDb = openAdmittedWorkspaceReadDb(db.dataRoot, db.workspaceId);
-            const observed = readHarnessLoginDeparture(
-              observation.before,
-              readHarnessLoginThread(currentDb, departure.threadId),
-              completedAt
-            );
+            const after = await this.observations.snapshot('nanohost.core-workspace-login-thread', [
+              departure.workspaceId,
+              departure.threadId,
+            ]);
+            await current();
+            const observed = readHarnessLoginDeparture(observation.before, after, completedAt);
             if (observed) observation.record(observed);
           } catch {
             // Missing read-back denies the incoming preparation. The old close has its own ACK.
-          } finally {
-            currentDb?.sqlite.close();
           }
         }
       } catch (error) {
@@ -5264,8 +5242,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const sandbox = this.sharedSandboxes.get(resident.sandboxCompatibilityKey);
     let departureReference = input.loginDeparture?.before.login?.referenceId;
     if (!input.loginDeparture && sandbox) {
-      const db = borrowAdmittedWorkspaceReadDb(this.coreDb.dataRoot, original.workspaceId);
-      departureReference = readHarnessLoginThread(db, original.threadId)?.login?.referenceId;
+      const thread = await this.observations.snapshot('nanohost.core-workspace-login-thread', [
+        original.workspaceId,
+        original.threadId,
+      ]);
+      if (this.sharedSandboxes.get(resident.sandboxCompatibilityKey) !== sandbox)
+        throw new NanoHostCleanupFencePendingError();
+      departureReference = thread.login?.referenceId;
     }
     if (
       !resident.priorEpoch &&
@@ -6854,6 +6837,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     ) => Promise<SandboxTurnWorkspaceAdmission>
   ): Promise<void> {
     const session = this.requireSession(materialization.packageSnapshotId);
+    const opening = currentScopeLifetime(workspaceDb, true);
+    if (
+      !opening ||
+      workspaceDb.workspaceId !== session.environmentPackage.scope.workspaceId ||
+      workspaceDb.dataRoot !== this.coreDb.dataRoot
+    )
+      throw new Error('NanoHost session.open Workspace is unavailable.');
     const beforeRun = admitSandboxTurn ? { workspaceDb, admit: admitSandboxTurn } : undefined;
     await this.assertProviderProtection(session);
     await this.workspaceCollectionIdentity(session, 'baseline');
@@ -6906,17 +6896,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         workspaceId: session.environmentPackage.scope.workspaceId,
         threadId: session.environmentPackage.scope.threadId,
       };
-      const currentHandle = await this.readThreadHandleLaunch(receiver);
-      const thread = readProduct(
-        workspaceDb.sqlite,
-        { kind: 'workspace', workspaceId: receiver.workspaceId },
-        'thread',
-        receiver.threadId
+      const { currentHandle, login } = await this.observations.snapshot(
+        'nanohost.core-workspace-login-open',
+        [receiver.workspaceId, receiver.threadId, opening.path]
       );
-      if (!thread) throw new Error('NanoHost session.open Thread is unavailable.');
-      const login = Object.hasOwn(thread.record, 'login')
-        ? NativeThreadLoginSchema.parse(thread.record.login)
-        : undefined;
+      if (
+        currentScopeLifetime(workspaceDb, true) !== opening ||
+        this.sessions.get(session.environmentPackage.snapshotId) !== session
+      )
+        throw new Error('NanoHost session.open original owner changed.');
       // Refuse orphaned active affinity; this read does not recover an unknown close ACK.
       // A deliberate new request after owned cleanup still needs current continuity and the
       // canonical selection/cooldown checks. A cleared private Thread remains private.

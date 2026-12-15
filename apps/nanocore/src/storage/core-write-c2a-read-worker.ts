@@ -83,7 +83,10 @@ import {
 } from '../runtime/execution-reconciler.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
 import { readHarnessLoginBinding } from '../runtime/harness-login-authority.js';
-import { assertCurrentSchedulerRetirementSelection } from '../runtime/harness-login-selection.js';
+import {
+  assertCurrentSchedulerRetirementSelection,
+  readHarnessLoginThread,
+} from '../runtime/harness-login-selection.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import { hasNoWorkerPlacement, readResidentWorker } from '../runtime/nanohost-attempt-records.js';
@@ -264,6 +267,7 @@ import {
   resolveAdmittedNanoHostFinalBinding,
   resolveAdmittedNanoHostWorkerBinding,
 } from './nanohost-worker-binding.js';
+import { NATIVE_THREAD_LOGIN_FEATURE, NativeThreadLoginSchema } from './native-thread-login.js';
 import {
   hasLiveSandboxTurnReservation,
   hasParticipantLaunchOriginalCommit,
@@ -2334,10 +2338,6 @@ const pairedQueries = {
     attempt: Parameters<typeof cleanupObservation>[1],
     unenqueued: Parameters<typeof cleanupObservation>[2]
   ) => cleanupObservation(pair, attempt, unenqueued),
-  'nanohost.core-close-receiver': (
-    { core, sqlite }: NativeCorePair,
-    input: Parameters<typeof readNanoHostHarnessCloseReceiver>[1]
-  ) => readNanoHostHarnessCloseReceiver({ sqlite }, input),
   'nanohost.core-freeze-obstructions': (
     { core, sqlite }: NativeCorePair,
     workspaceId: string,
@@ -3496,7 +3496,82 @@ const membershipQueries = {
     return pairedQueries['nanohost.core-dispatched-close'](pair, input, operationId, sequence);
   },
 };
+function readLoginThread(db: WorkspaceDb, threadId: string) {
+  const thread = readProduct(
+    db.sqlite,
+    { kind: 'workspace', workspaceId: db.workspaceId },
+    'thread',
+    threadId
+  );
+  if (!thread) throw new Error('NanoHost Login Thread is unavailable.');
+  return thread.record;
+}
 const workspaceQueries = {
+  'nanohost.core-workspace-close-replay': (
+    { core, sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    result: Parameters<typeof readConsumedNanoHostHarnessResult>[1],
+    threadId: string
+  ) => {
+    const consumed = readConsumedNanoHostHarnessResult(core, result, { sqlite });
+    if (
+      !consumed?.operations.includes('session.close') ||
+      consumed.receiver?.workspaceId !== workspaceId ||
+      consumed.receiver.threadId !== threadId
+    )
+      return false;
+    const record = readLoginThread(workspaceDb, threadId);
+    return (
+      !Object.hasOwn(record, 'login') &&
+      (!Array.isArray(record.requiredFeatures) ||
+        !record.requiredFeatures.includes(NATIVE_THREAD_LOGIN_FEATURE))
+    );
+  },
+  'nanohost.core-workspace-login-thread': (
+    { workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    threadId: string
+  ) => {
+    if (workspaceDb.workspaceId !== workspaceId) throw new Error('Login Workspace changed.');
+    return readHarnessLoginThread(workspaceDb, threadId);
+  },
+  'nanohost.core-workspace-login-departure': (
+    { sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    input: Parameters<typeof readNanoHostHarnessCloseReceiver>[1],
+    runtimeTargetId: string
+  ) => {
+    const receiver = readNanoHostHarnessCloseReceiver({ sqlite }, input);
+    if (receiver.workspaceId !== workspaceId)
+      throw new Error('NanoHost Login close receiver scope conflicts.');
+    const record = readLoginThread(workspaceDb, receiver.threadId);
+    const target = getNanoHostRuntimeTarget({ sqlite }, runtimeTargetId);
+    return {
+      receiver,
+      login: Object.hasOwn(record, 'login') ? NativeThreadLoginSchema.parse(record.login) : null,
+      target:
+        target?.ready && target.predecessorFenced && target.physicalEpoch
+          ? {
+              physicalEpoch: target.physicalEpoch,
+              connectionGeneration: target.connectionGeneration,
+            }
+          : null,
+    };
+  },
+  'nanohost.core-workspace-login-open': (
+    { sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    threadId: string,
+    path: string
+  ) => {
+    if (workspaceDb.sqlite.name !== path)
+      throw new Error('NanoHost session.open Workspace generation changed.');
+    const record = readLoginThread(workspaceDb, threadId);
+    return {
+      currentHandle: readNanoHostThreadHandleLaunch({ sqlite }, { workspaceId, threadId }),
+      login: Object.hasOwn(record, 'login') ? NativeThreadLoginSchema.parse(record.login) : null,
+    };
+  },
   ...membershipQueries,
   'nanohost.core-workspace-revocation': (
     { core, sqlite, workspaceDb }: WorkspaceEvidence,
