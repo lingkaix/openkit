@@ -755,10 +755,15 @@ export function decideDesiredObjectTransition(
         completedAt: event.observedAt,
       };
       // B-2 (R8): Exposed object in withdrawn/cleanup/failed/unknown context requires valid release proof
-      // before advancing to `forget`. Normal non-withdrawn success completion sets `releaseProved = true`.
+      // before advancing to `forget`. Normal non-withdrawn success completion proves completion (T:149).
       const hasOpenDuty =
         existing.obligations.some((o) => o.open) || existing.allocationState === 'open';
-      const releaseSatisfied = existing.contactLevel === 0 || existing.releaseProved === true;
+      const normalSuccessCompleted =
+        existing.want === 'run' &&
+        existing.stepOutcome.state === 'succeeded' &&
+        existing.releaseProved !== false;
+      const releaseSatisfied =
+        existing.contactLevel === 0 || existing.releaseProved === true || normalSuccessCompleted;
       const canForget = !hasOpenDuty && releaseSatisfied;
       const nextRevision =
         canForget && existing.want !== 'forget' ? state.currentRevision + 1 : state.currentRevision;

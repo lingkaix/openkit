@@ -306,6 +306,7 @@ type ResolvedCoreExecutionStepBinding =
       readonly rootPhase: string;
       readonly stepState: string;
       readonly rootRevision: number;
+      readonly outputRefs: readonly string[];
     }
   | { readonly kind: 'invalid'; readonly reason: string };
 
@@ -412,8 +413,20 @@ function resolveCoreExecutionStepBinding(
     };
   }
   const execution = { owner: { kind: 'server' as const }, executionId };
-  const root = readExecutionJournalRoot(db, execution);
-  const step = readExecutionJournalInvocation(db, { execution, stepId });
+  let root: ReturnType<typeof readExecutionJournalRoot>;
+  let step: ReturnType<typeof readExecutionJournalInvocation>;
+  try {
+    root = readExecutionJournalRoot(db, execution);
+    step = readExecutionJournalInvocation(db, { execution, stepId });
+  } catch (error) {
+    return {
+      kind: 'invalid',
+      reason:
+        error instanceof Error
+          ? error.message
+          : `Core execution step (${executionId}/${stepId}) failed integrity verification.`,
+    };
+  }
   if (input.kind === 'image.acquire') {
     if (root.definitionVersion !== CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION) {
       return {
@@ -458,6 +471,7 @@ function resolveCoreExecutionStepBinding(
       rootPhase: root.phase,
       stepState: step.state,
       rootRevision: root.revision,
+      outputRefs: step.control.outputRefs,
     };
   }
   // sandbox.allocate
@@ -499,6 +513,7 @@ function resolveCoreExecutionStepBinding(
     rootPhase: root.phase,
     stepState: step.state,
     rootRevision: root.revision,
+    outputRefs: step.control.outputRefs,
   };
 }
 
@@ -971,10 +986,20 @@ export function createCoreHostObligationHooks(
         meta: input.meta,
         requireOpen: false,
       });
-      if (binding.kind === 'none') return true;
+      if (binding.kind === 'none') {
+        return input.meta?.acquisitionDecisionDigest === undefined;
+      }
       if (binding.kind === 'invalid') return false;
       const expectedStepState = input.expectedOutcome === 'success' ? 'completed' : 'failed';
-      return binding.rootPhase === 'closed' && binding.stepState === expectedStepState;
+      const decisionDigest = input.meta?.acquisitionDecisionDigest;
+      return (
+        binding.rootPhase === 'closed' &&
+        binding.stepState === expectedStepState &&
+        typeof decisionDigest === 'string' &&
+        decisionDigest.length > 0 &&
+        binding.outputRefs.length === 1 &&
+        binding.outputRefs[0] === decisionDigest
+      );
     },
     applyStepTransition(input) {
       const { transition, objectId, targetId, spec, meta, observer } = input;

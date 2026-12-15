@@ -1488,15 +1488,24 @@ function verifyCommittedCoreImageAcquireStep(
     readonly requestId: string;
     readonly targetId: string;
     readonly expectedOutcome: 'success' | 'failure';
+    readonly acquisitionDecisionDigest: unknown;
   }
 ): boolean {
+  if (
+    typeof input.acquisitionDecisionDigest !== 'string' ||
+    input.acquisitionDecisionDigest.length === 0
+  ) {
+    return false;
+  }
   const orm = drizzle(coreSqlite);
   const rootRow = orm.get<{
     readonly ownerJson: string;
+    readonly workId: string;
     readonly definitionVersion: string;
     readonly phase: string;
   }>(sql`
     SELECT owner_json AS ownerJson,
+           work_id AS workId,
            definition_version AS definitionVersion,
            phase
     FROM control_executions
@@ -1531,16 +1540,22 @@ function verifyCommittedCoreImageAcquireStep(
   if (stepRow.state !== expectedStepState) return false;
   try {
     const control = JSON.parse(stepRow.controlJson) as {
+      readonly workId?: unknown;
       readonly target?: { readonly targetId?: unknown } | null;
+      readonly outputRefs?: unknown;
     };
     const invocation = JSON.parse(stepRow.invocationJson) as {
       readonly carriage?: { readonly operation?: unknown; readonly requestId?: unknown } | null;
     };
     if (
+      control.workId !== rootRow.workId ||
       invocation.carriage?.operation !== 'image.acquire' ||
       invocation.carriage?.requestId !== input.requestId ||
       typeof control.target?.targetId !== 'string' ||
-      control.target.targetId !== input.targetId
+      control.target.targetId !== input.targetId ||
+      !Array.isArray(control.outputRefs) ||
+      control.outputRefs.length !== 1 ||
+      control.outputRefs[0] !== input.acquisitionDecisionDigest
     ) {
       return false;
     }
@@ -1588,6 +1603,8 @@ export function isCoreCommittedImageHandoffValid(
     }
     const proj = outbox.projection;
     if (
+      proj.requestId !== settlement.requestId ||
+      proj.resultDigest !== expectedDigest ||
       proj.operation !== settlement.operation ||
       proj.authoredArtifactId !== settlement.authoredArtifactId ||
       proj.authoredArtifactVersion !== settlement.authoredArtifactVersion ||
@@ -1599,14 +1616,18 @@ export function isCoreCommittedImageHandoffValid(
     const rawRef = proj.originalExecutionRef;
     if (settlement.operation === 'image.build') {
       // B-4 / B-5: Image build has no Core execution step definition; any originalExecutionRef fails closed.
-      return rawRef === undefined || rawRef === null;
+      return (
+        (rawRef === undefined || rawRef === null) && proj.acquisitionDecisionDigest === undefined
+      );
     }
     if (rawRef === undefined || rawRef === null) {
       return proj.acquisitionDecisionDigest === undefined;
     }
     if (typeof rawRef !== 'object' || Array.isArray(rawRef)) return false;
     const refRecord = rawRef as Record<string, unknown>;
+    const refKeys = Object.keys(refRecord).filter((k) => refRecord[k] !== undefined);
     if (
+      refKeys.length !== 2 ||
       typeof refRecord.executionId !== 'string' ||
       refRecord.executionId.length === 0 ||
       typeof refRecord.stepId !== 'string' ||
@@ -1620,6 +1641,7 @@ export function isCoreCommittedImageHandoffValid(
       requestId: settlement.requestId,
       targetId,
       expectedOutcome: settlement.outcome.kind,
+      acquisitionDecisionDigest: proj.acquisitionDecisionDigest,
     });
   });
   return coreCheck.ok && coreCheck.value;

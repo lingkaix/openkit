@@ -3507,6 +3507,9 @@ function reconcileNativeHandoffOutboxInner(
 
   if (input.handoffKind === 'image-prepared') {
     const proj = outboxRow.projection;
+    if (proj.requestId !== input.objectId || proj.resultDigest !== resultDigest) {
+      return null;
+    }
     const nativeVerified = obligationHooks?.verifyNativeHandoffReceipt?.({
       targetId: input.targetId,
       objectId: input.objectId,
