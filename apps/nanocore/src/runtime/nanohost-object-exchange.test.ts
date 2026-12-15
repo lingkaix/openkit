@@ -2225,7 +2225,7 @@ describe('nanohost desired objects store and exchange', () => {
     }
   });
 
-  it('A9-a: rejects image.acquire succeeded status with invalid digest atomically without leaving lastStatus, seq, or health callback', async () => {
+  it('A9-a: a malformed image success is a per-object contradictory final and the Sync is accepted', async () => {
     const ttl = 79129;
     const renewals = observeHostLeaseRenewals(ttl);
     const f = await openImageSession(undefined, ttl);
@@ -2234,23 +2234,28 @@ describe('nanohost desired objects store and exchange', () => {
     await f.sync(1, 0);
     const baseline = renewals();
     expect(baseline).toBeGreaterThan(0);
-    await expect(
-      f.sync(2, admitted.revision, success({ digest: 'not-a-digest' }))
-    ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
+    const isolated = await f.sync(2, admitted.revision, success({ digest: 'not-a-digest' }));
+    expect(isolated.objects[0]).toMatchObject({ id: preparedId, want: 'absent' });
     expect(f.object(preparedId)).toMatchObject({
-      lastStatus: null,
-      lastObservedSeq: null,
-      want: 'run',
+      want: 'absent',
+      lastObservedSeq: 2,
+      lastStatus: { phase: 'failed', cause: 'contradictory_final' },
     });
-    expect(await f.receipt()).toBeNull();
-    expect(renewals() - baseline).toBe(0);
-    // A corrected resend with the same seq must succeed because the rejected Sync left no seq trace.
-    const corrected = await f.sync(2, admitted.revision, success({ digest: TEST_DIGEST }));
-    expect(corrected.objects[0]).toMatchObject({ id: preparedId, want: 'forget' });
     expect(await f.receipt()).toMatchObject({
-      outcome: { kind: 'success', imageDigest: TEST_DIGEST },
+      outcome: { kind: 'failure', failureCode: 'effect_failed' },
     });
     expect(renewals() - baseline).toBe(1);
+    // The accepted Sync published the Epoch sent bound. The corrected report is the next seq inside it.
+    const corrected = await f.sync(3, isolated.revision, success({ digest: TEST_DIGEST }));
+    expect(corrected.revision).toBeGreaterThanOrEqual(isolated.revision);
+    expect(f.object(preparedId)).toMatchObject({
+      want: 'absent',
+      lastStatus: { phase: 'failed' },
+    });
+    expect(await f.receipt()).toMatchObject({
+      outcome: { kind: 'failure', failureCode: 'effect_failed' },
+    });
+    expect(renewals() - baseline).toBe(2);
   });
 
   it('A9-b: rejects idle Delete exact_stop with incomplete writerObservation atomically without leaving lastStatus, seq, or health callback', async () => {
