@@ -752,22 +752,41 @@ function checkSessionLoop(sources, fixtures) {
     if (fixtures.has(file)) continue;
     const text = production(source);
     const aliases = imports(text);
-    // Rust drops owned fields even without a Drop impl. For discarded
-    // actions, any variant can carry the last handle to a buffer.
+    // Dropping a receiver also drops its queued values. Follow owned
+    // elements through nested wrappers, including qualified channel types.
+    const innerType = (value) => {
+      const path = /^(?:\w+::)*(\w+)\s*(<)?/.exec(value.trim());
+      if (!path) return;
+      const type = (aliases.get(path[1]) ?? path[1]).split('::').at(-1);
+      if (
+        path[2] &&
+        /^(?:Arc|Box|Option|Vec|VecDeque|Receiver|UnboundedReceiver|Queue)$/.test(type)
+      )
+        return innerType(value.trim().slice(path[0].length));
+      return type;
+    };
     for (const m of text.matchAll(/\b(?:struct|enum)\s+(\w+)(?:\s*<[^{};]*?>)?\s*\{/g)) {
       const begin = m.index + m[0].length - 1;
       const members = new Map();
       const body = text.slice(begin + 1, closing(text, begin));
-      for (const field of body.matchAll(
-        /\b(\w+)\s*:\s*(?!:)(?:(?:Option|Vec|Box|Arc)\s*<\s*)*(?:\w+::)*(\w+)/g
-      )) {
-        const type = (aliases.get(field[2]) ?? field[2]).split('::').at(-1);
-        members.set(field[1], type);
+      // Different variants may reuse a field name with different types.
+      for (const field of body.matchAll(/\b(\w+)\s*:(?!:)\s*([^,{}]+)/g)) {
+        const name = field[1];
+        const type = innerType(field[2]);
+        if (type) members.set(members.has(name) ? `${name}@${field.index}` : name, type);
       }
+      if (m[0].startsWith('enum'))
+        for (const variant of body.matchAll(/\b([A-Z]\w*)\s*\(([^()]*)\)/g))
+          for (const [i, item] of variant[2].split(',').entries()) {
+            const type = innerType(item);
+            if (type) members.set(`${variant[1]}.${i}`, type);
+          }
       fields.set(m[1], members);
     }
-    for (const m of text.matchAll(/\bstruct\s+(\w+)\s*\(\s*Arc\s*<\s*(\w+)\s*>\s*\)/g))
-      fields.set(m[1], new Map([['0', m[2]]]));
+    for (const m of text.matchAll(/\bstruct\s+(\w+)\s*\(\s*([^,()]+),?\s*\)/g)) {
+      const type = innerType(m[2]);
+      if (type) fields.set(m[1], new Map([['0', type]]));
+    }
     for (const m of text.matchAll(
       /\bimpl\s+(?:\w+::)*Deref\s+for\s+(\w+)\s*\{\s*type\s+Target\s*=\s*(\w+)/g
     ))
@@ -842,7 +861,8 @@ function checkSessionLoop(sources, fixtures) {
     members.sort((a, b) => Number(destructors.has(b[1])) - Number(destructors.has(a[1])));
     for (const [field, member] of members) traceDrop(member, [...via, `${type}.${field}`]);
   }
-  if (roots.length && !terminalEpoch) traceDrop('SessionControlLoop', ['SessionControlLoop']);
+  // The session queue is dropped even on the final process exit.
+  if (roots.length) traceDrop('SessionControlLoop', ['SessionControlLoop']);
   for (const [fn, callers] of queue) {
     if (seen.has(fn)) continue;
     seen.add(fn);
@@ -949,6 +969,21 @@ function checkSessionLoop(sources, fixtures) {
       const parts = call[2].replace(/\s/g, '').split('::');
       const path = [aliases.get(parts[0]) ?? parts[0], ...parts.slice(1)].join('::');
       const name = path.split('::').at(-1);
+      if (/^spawn(?:_\w+)?$/.test(name)) {
+        const prefix = body.slice(0, index);
+        const discarded = /\b(?:drop\s*\(|let\s+_\s*=)\s*(?:[\w.]+\s*)?$/.test(prefix);
+        const after = body.slice(closing(body, index + call[0].length - 1) + 1);
+        if (discarded && !/^\s*\.\s*await\b/.test(after)) {
+          const line = lineAt(index);
+          findings.push({
+            rule: 'MG4',
+            file: `apps/nanohost/src/${file}`,
+            line,
+            scope: groupOf(file) === 'exec_core' ? 'l0-module' : 'legacy-module',
+            message: `session loop discards ${path} handle via ${location(line).join(' -> ')}`,
+          });
+        }
+      }
       if (!call[1] && name === 'drop') {
         const arg = /^\s*(\w+)(::new\s*\(|\s*\))/.exec(body.slice(index + call[0].length));
         if (arg)
@@ -1315,6 +1350,29 @@ for (const end of [
 const drainActions =
   'impl SessionControlLoop { fn apply(&self, items: Vec<Guard>) { let mut queue = VecDeque::from(items); while let Some(item) = queue.pop_front() { spawn_epoch_blocking("end", move || drop(item));';
 loopPair(`${drainActions} if stopped { return; } } } }`, `${drainActions} } } }`, cleanup);
+const queuedDrop =
+  'fn main() { runtime.block_on(run()); } async fn run() { run_sessions(epoch).await } ' +
+  'async fn run_sessions(epoch: EpochCoordinator) {} ' +
+  'struct SessionControlLoop { owner_rx: tokio::sync::mpsc::UnboundedReceiver<Message> } ' +
+  'enum Message { Publish { proposal: Proposal } } ';
+for (const variant of [
+  'New(Box<Payload>)',
+  'New { material: Payload }, Other { material: usize }',
+]) {
+  const queued = `${queuedDrop}enum Proposal { ${variant} } struct Payload(Arc<Guard>);`;
+  loopPair(
+    `${queued}impl Drop for Guard { fn drop(&mut self) { self.bytes.try_lock(); } }`,
+    `${queued}impl Drop for Guard { fn drop(&mut self) { self.bytes.get_mut(); } }`
+  );
+}
+loopPair(
+  'fn run_sessions() { drop(AttemptRuntime::spawn_epoch_blocking("end", move || release())); }',
+  'async fn run_sessions() { let _ = AttemptRuntime::spawn_epoch_blocking("end", move || release()).await; }'
+);
+loopPair(
+  'fn run_sessions() { let _ = tokio::spawn(async move { release().await; }); }',
+  'fn run_sessions() { self.cleanup_tasks.spawn(async move { release().await; }); }'
+);
 const epochService =
   'async fn run() { run_sessions(epoch).await } async fn run_sessions(epoch: EpochCoordinator) {} impl Drop for EpochCoordinator { fn drop(&mut self) { self.worker.join(); } }';
 loopPair(
