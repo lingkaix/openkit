@@ -843,7 +843,7 @@ struct StoreIdentity {
 pub struct ReceiptStore {
     root: PathBuf,
     directory: File,
-    _lock: File,
+    lock: Option<File>,
     identity: StoreIdentity,
     fs: Arc<dyn ReceiptFs>,
     quarantined_on_open: BTreeSet<String>,
@@ -946,7 +946,7 @@ impl ReceiptStore {
         let mut store = Self {
             root: root.to_owned(),
             directory,
-            _lock: lock,
+            lock: Some(lock),
             identity,
             fs: fs_impl,
             quarantined_on_open: BTreeSet::new(),
@@ -968,6 +968,14 @@ impl ReceiptStore {
             }
         }
         Ok(store)
+    }
+
+    /// Moves the sole `.lock` handle out of `ReceiptStore` into `WriterExitGuard` when
+    /// spawning the dedicated writer thread (Clean Room 3 Rule 6 / G2: lock owners == 1).
+    fn take_lock(&mut self) -> Result<File, String> {
+        self.lock
+            .take()
+            .ok_or_else(|| "receipt store lock already transferred".to_owned())
     }
 
     /// Returns the store pin for authenticated readiness.
@@ -1784,18 +1792,25 @@ mod snapshot_view {
     }
 
     impl ReceiptStoreFrame {
+        /// THE ONE place in the codebase that sets `identity_healthy = true` (G1).
+        fn mark_identity_healthy(&mut self) {
+            self.identity_healthy = true;
+        }
+
         pub(super) fn new_healthy(
             identity: StoreIdentity,
             entries: BTreeMap<String, KeyEntry>,
         ) -> Self {
-            Self {
+            let mut frame = Self {
                 published_version: 0,
-                identity_healthy: true,
+                identity_healthy: false,
                 writer_faulted: false,
                 identity,
                 entries,
                 in_progress: BTreeSet::new(),
-            }
+            };
+            frame.mark_identity_healthy();
+            frame
         }
 
         pub(super) fn published_version(&self) -> u64 {
@@ -1851,15 +1866,21 @@ mod snapshot_view {
             self.identity_healthy && !self.writer_faulted
         }
 
-        pub(super) fn resolve_key_healthy(&self, key: &str) -> Option<HealthyResolvedKey<'_>> {
+        pub(super) fn resolve_key_healthy(
+            &self,
+            key: &str,
+            _prologue: &HealthyIdentityProof,
+        ) -> HealthyResolvedKey<'_> {
             match self.resolve_key(key) {
-                ResolvedKey::IdentityUncertain => None,
-                ResolvedKey::InvalidKey => Some(HealthyResolvedKey::InvalidKey),
-                ResolvedKey::InProgress => Some(HealthyResolvedKey::InProgress),
-                ResolvedKey::Quarantined(r) => Some(HealthyResolvedKey::Quarantined(r)),
-                ResolvedKey::Retired => Some(HealthyResolvedKey::Retired),
-                ResolvedKey::Committed(rec) => Some(HealthyResolvedKey::Committed(rec)),
-                ResolvedKey::Absent(proof) => Some(HealthyResolvedKey::Absent(proof)),
+                ResolvedKey::IdentityUncertain => {
+                    unreachable!("shared writer prologue guarantees identity_healthy == true")
+                }
+                ResolvedKey::InvalidKey => HealthyResolvedKey::InvalidKey,
+                ResolvedKey::InProgress => HealthyResolvedKey::InProgress,
+                ResolvedKey::Quarantined(r) => HealthyResolvedKey::Quarantined(r),
+                ResolvedKey::Retired => HealthyResolvedKey::Retired,
+                ResolvedKey::Committed(rec) => HealthyResolvedKey::Committed(rec),
+                ResolvedKey::Absent(proof) => HealthyResolvedKey::Absent(proof),
             }
         }
     }
@@ -1953,6 +1974,21 @@ mod snapshot_view {
             }
         }
 
+        /// Guard for a read-only identity recheck when `identity_healthy` is already `true`
+        /// (avoids flickering `identity_healthy = false` for concurrent readers during a healthy
+        /// `CheckIdentity` or same-generation `RecordReadiness`; flips `false` immediately on `Err`).
+        pub(super) fn begin_identity_recheck(
+            root: &'a ArcSwap<ReceiptStoreFrame>,
+            frame: &'a mut ReceiptStoreFrame,
+        ) -> Self {
+            Self {
+                root,
+                frame,
+                affected_key: None,
+                finished: false,
+            }
+        }
+
         pub(super) fn verify_identity(
             &mut self,
             store: &ReceiptStore,
@@ -1970,9 +2006,12 @@ mod snapshot_view {
         }
 
         pub(super) fn publish_proved(mut self, proof: SyncedWriteProof) {
-            if let Some(key) = self.affected_key.take() {
+            let _had_key = if let Some(key) = self.affected_key.take() {
                 self.frame.in_progress.remove(&key);
-            }
+                true
+            } else {
+                false
+            };
             if let (Some(key), Some(entry)) = (proof.key, proof.entry) {
                 self.frame.entries.insert(key, entry);
             }
@@ -1983,15 +2022,19 @@ mod snapshot_view {
                 });
                 self.frame.identity = identity;
             }
-            self.frame.identity_healthy = true;
+            self.frame.mark_identity_healthy();
             self.frame.published_version = self.frame.published_version.saturating_add(1);
             let next = Arc::new(self.frame.clone());
             #[cfg(test)]
-            super::super::test_points::hit_writer_before_index_publish_blocking();
+            if _had_key {
+                super::super::test_points::hit_writer_before_index_publish_blocking();
+            }
             let old = self.root.swap(next);
             drop(old);
             #[cfg(test)]
-            super::super::test_points::hit_writer_index_before_driver_copy_blocking();
+            if _had_key {
+                super::super::test_points::hit_writer_index_before_driver_copy_blocking();
+            }
             self.finished = true;
         }
 
@@ -2041,14 +2084,16 @@ mod snapshot_view {
         }
     }
 
-    pub(super) fn publish_identity_fault_direct(
-        root: &ArcSwap<ReceiptStoreFrame>,
-        frame: &mut ReceiptStoreFrame,
-    ) {
-        frame.identity_healthy = false;
-        frame.published_version = frame.published_version.saturating_add(1);
-        let old = root.swap(Arc::new(frame.clone()));
-        drop(old);
+    /// Proof minted ONLY by the shared writer-loop identity prologue confirming
+    /// `writer.frame.is_identity_healthy() == true` before any command body executes (G1).
+    pub(super) struct HealthyIdentityProof {
+        _private: (),
+    }
+
+    impl HealthyIdentityProof {
+        pub(super) fn from_healthy_frame(frame: &ReceiptStoreFrame) -> Option<Self> {
+            frame.is_identity_healthy().then_some(Self { _private: () })
+        }
     }
 
     /// Publishes a permanently stopped frame on ANY exit of the receipt writer thread (normal
@@ -2063,7 +2108,7 @@ mod snapshot_view {
     }
 }
 
-use snapshot_view::{HealthyResolvedKey, ReceiptStoreFrame, ResolvedKey, WriterMutationGuard};
+use snapshot_view::{HealthyIdentityProof, HealthyResolvedKey, ReceiptStoreFrame, ResolvedKey, WriterMutationGuard};
 
 /// Read-only handle onto the single shared `ArcSwap<ReceiptStoreFrame>` root published by the
 /// dedicated receipt writer thread (R2-2 Part A / U8 / U9).
@@ -2472,20 +2517,26 @@ impl SharedReceiptStore {
         Self::spawn_writer(store, initial)
     }
 
-    fn spawn_writer(store: ReceiptStore, writer_frame: ReceiptStoreFrame) -> Result<Self, String> {
+    fn spawn_writer(
+        mut store: ReceiptStore,
+        writer_frame: ReceiptStoreFrame,
+    ) -> Result<Self, String> {
         #[cfg(test)]
         let reconnect_gate = store.reconnect_gate.clone();
+        let store_lock = store.take_lock()?;
         let root = Arc::new(ArcSwap::from_pointee(writer_frame.clone()));
         let writer_root = Arc::clone(&root);
         let (writer_tx, mut writer_rx) =
             tokio::sync::mpsc::unbounded_channel::<ReceiptWriterCmd>();
         let writer_tx_weak = writer_tx.downgrade();
         super::exec_ctx::spawn_epoch_thread("nanohost-receipt-writer", move || {
-            /// RAII exit guard constructed at writer thread start (Clean Room 3 Rule 6 / F2):
-            /// every exit path (normal channel close, test early return, or panic unwind)
-            /// publishes a permanently stopped frame so stale readers never give a definite answer.
+            /// Sole owner of the receipt store `.lock` handle for the lifetime of the writer
+            /// thread (Clean Room 3 Rule 6 / G2). On EVERY exit (normal channel close, test early
+            /// return, or panic unwind), `Drop` publishes the stopped frame FIRST and releases the
+            /// `.lock` handle AFTER so no successor can open before old readers see stopped.
             struct WriterExitGuard {
                 root: Arc<ArcSwap<ReceiptStoreFrame>>,
+                lock: Option<File>,
             }
 
             impl Drop for WriterExitGuard {
@@ -2495,11 +2546,13 @@ impl SharedReceiptStore {
                     snapshot_view::publish_writer_stopped(&self.root);
                     #[cfg(test)]
                     super::test_points::hit_writer_after_stopped_publish_blocking();
+                    drop(self.lock.take());
                 }
             }
 
             let _writer_exit_guard = WriterExitGuard {
                 root: Arc::clone(&writer_root),
+                lock: Some(store_lock),
             };
 
             enum SettlePlan {
@@ -2653,49 +2706,74 @@ impl SharedReceiptStore {
             }
 
             impl WriterState {
-                fn verify_identity(&mut self) -> io::Result<VerifiedIdentity> {
-                    match self.store.check_identity() {
-                        Ok(()) => Ok(VerifiedIdentity { _private: () }),
+                /// THE ONE shared identity prologue executed before `match cmd` for EVERY command
+                /// that touches the store (`WriteAdmitted`, `WriteSettled`, `AcquireRecoveryPermit`,
+                /// `RecordReadiness`, `Retire`, `CheckIdentity`; G1).
+                ///
+                /// When `identity_healthy` is `false` OR `force_disk_check` is `true`
+                /// (`CheckIdentity` / same-generation `RecordReadiness`), proves `.store-identity.json`
+                /// under `WriterMutationGuard`: `Ok` restores health via the single
+                /// `guard.publish_proved` path; `Err` publishes `identity_healthy = false`.
+                fn run_identity_prologue(
+                    &mut self,
+                    force_disk_check: bool,
+                ) -> io::Result<HealthyIdentityProof> {
+                    if !force_disk_check
+                        && let Some(proof) = HealthyIdentityProof::from_healthy_frame(&self.frame)
+                    {
+                        return Ok(proof);
+                    }
+                    let mut guard = if self.frame.is_identity_healthy() {
+                        WriterMutationGuard::begin_identity_recheck(&self.root, &mut self.frame)
+                    } else {
+                        WriterMutationGuard::begin_identity(&self.root, &mut self.frame)
+                    };
+                    let res = guard.verify_identity(&self.store).and_then(|verified| {
+                        self.store
+                            .verify_synced_identity(&verified)
+                            .map_err(io::Error::other)
+                    });
+                    match res {
+                        Ok(proof) => {
+                            guard.publish_proved(proof);
+                            HealthyIdentityProof::from_healthy_frame(&self.frame)
+                                .ok_or_else(|| io::Error::other("receipt store identity uncertain"))
+                        }
                         Err(err) => {
-                            snapshot_view::publish_identity_fault_direct(
-                                &self.root,
-                                &mut self.frame,
-                            );
+                            guard.publish_identity_fault(self.store.identity.clone());
                             Err(err)
                         }
                     }
                 }
+            }
 
-                /// ONE shared prologue for every key-level writer command (admit, settle, recover,
-                /// retire; SUP-HOST-RECEIPT-R3-FIX1-1215 F1): when identity is unhealthy, proves
-                /// identity under `WriterMutationGuard::begin_identity` with `check_identity`;
-                /// `Ok` restores `identity_healthy = true` and resolves the unmasked frame entry,
-                /// `Err` keeps `identity_healthy = false` and returns `Err`.
-                fn resolve_key_with_prologue(
-                    &mut self,
-                    req_id: &str,
-                ) -> io::Result<HealthyResolvedKey<'_>> {
-                    if !self.frame.is_identity_healthy() {
-                        let mut guard =
-                            WriterMutationGuard::begin_identity(&self.root, &mut self.frame);
-                        let res = guard.verify_identity(&self.store).and_then(|verified| {
-                            self.store
-                                .verify_synced_identity(&verified)
-                                .map_err(io::Error::other)
-                        });
-                        match res {
-                            Ok(proof) => {
-                                guard.publish_proved(proof);
-                            }
-                            Err(err) => {
-                                guard.publish_identity_fault(self.store.identity.clone());
-                                return Err(err);
-                            }
-                        }
+            fn reply_prologue_error(cmd: ReceiptWriterCmd, err: io::Error) {
+                match cmd {
+                    ReceiptWriterCmd::WriteAdmitted { reply, .. } => {
+                        reply.send(AdmitReply::Uncertain(
+                            "receipt store identity uncertain".to_owned(),
+                        ));
                     }
-                    self.frame
-                        .resolve_key_healthy(req_id)
-                        .ok_or_else(|| io::Error::other("receipt store identity uncertain"))
+                    ReceiptWriterCmd::WriteSettled { reply, .. } => {
+                        reply.send(SettleReply::Uncertain(
+                            "receipt store identity uncertain".to_owned(),
+                        ));
+                    }
+                    ReceiptWriterCmd::AcquireRecoveryPermit { reply, .. } => {
+                        reply.send(RecoveryReply::Uncertain(
+                            "receipt store identity uncertain".to_owned(),
+                        ));
+                    }
+                    ReceiptWriterCmd::RecordReadiness { reply, .. } => {
+                        reply.send(Err(err));
+                    }
+                    ReceiptWriterCmd::Retire { reply, .. } => {
+                        reply.send(Err(io::Error::other("receipt store identity uncertain")));
+                    }
+                    ReceiptWriterCmd::CheckIdentity { reply } => {
+                        reply.send(Err(err));
+                    }
+                    ReceiptWriterCmd::ReleaseOwner { .. } => {}
                 }
             }
 
@@ -2708,16 +2786,23 @@ impl SharedReceiptStore {
             let mut next_owner_id: u64 = 1;
 
             while let Some(cmd) = writer_rx.blocking_recv() {
-                match cmd {
+                // Only `ReleaseOwner` does not touch the store (pure in-memory live_owners cleanup).
+                if let ReceiptWriterCmd::ReleaseOwner { req_id, owner_id } = cmd {
+                    if live_owners.get(&req_id) == Some(&owner_id) {
+                        live_owners.remove(&req_id);
+                    }
+                    continue;
+                }
+                // Pre-command cancellation/pause check before touching the store (zero disk I/O).
+                match &cmd {
                     ReceiptWriterCmd::WriteAdmitted {
                         ctx,
-                        key,
                         state,
                         #[cfg(test)]
                         test_seed,
-                        reply,
+                        ..
                     } => {
-                        if let Some(state) = &state
+                        if let Some(state) = state
                             && state
                                 .compare_exchange(
                                     WRITER_CMD_QUEUED,
@@ -2730,15 +2815,52 @@ impl SharedReceiptStore {
                             continue;
                         }
                         #[cfg(test)]
-                        if !test_seed {
+                        if !*test_seed {
                             super::test_points::hit_writer_before_admission_blocking();
                         }
-                        if let Some(ctx) = &ctx
+                        if let Some(ctx) = ctx
                             && let Err(reason) = ctx.check()
                         {
-                            reply.send(AdmitReply::Aborted(reason));
+                            if let ReceiptWriterCmd::WriteAdmitted { reply, .. } = cmd {
+                                reply.send(AdmitReply::Aborted(reason));
+                            }
                             continue;
                         }
+                    }
+                    ReceiptWriterCmd::AcquireRecoveryPermit { ctx, .. } => {
+                        #[cfg(test)]
+                        super::test_points::hit_writer_before_admission_blocking();
+                        if let Err(reason) = ctx.check() {
+                            if let ReceiptWriterCmd::AcquireRecoveryPermit { reply, .. } = cmd {
+                                reply.send(RecoveryReply::Aborted(reason));
+                            }
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                // G1: ONE shared identity prologue before the command match for EVERY store command.
+                let force_disk_check = matches!(cmd, ReceiptWriterCmd::CheckIdentity { .. })
+                    || matches!(
+                        cmd,
+                        ReceiptWriterCmd::RecordReadiness { generation, .. }
+                            if generation <= writer.store.identity.last_readiness_generation
+                    );
+                let healthy_prologue = match writer.run_identity_prologue(force_disk_check) {
+                    Ok(proof) => proof,
+                    Err(err) => {
+                        reply_prologue_error(cmd, err);
+                        continue;
+                    }
+                };
+                match cmd {
+                    ReceiptWriterCmd::WriteAdmitted {
+                        key,
+                        #[cfg(test)]
+                        test_seed,
+                        reply,
+                        ..
+                    } => {
                         // Rule 1: Pure-memory pre-check (zero disk calls).
                         let req_id = receipt_key_request_id(&key).to_owned();
                         let Ok(expected_record) = writer.store.build_admitted_record(&key) else {
@@ -2746,16 +2868,7 @@ impl SharedReceiptStore {
                             continue;
                         };
                         let current_epoch = writer.frame.current_physical_epoch().to_owned();
-                        let resolved = match writer.resolve_key_with_prologue(&req_id) {
-                            Ok(r) => r,
-                            Err(_) => {
-                                reply.send(AdmitReply::Uncertain(
-                                    "receipt store identity uncertain".to_owned(),
-                                ));
-                                continue;
-                            }
-                        };
-                        match resolved {
+                        match writer.frame.resolve_key_healthy(&req_id, &healthy_prologue) {
                             HealthyResolvedKey::InvalidKey => {
                                 reply.send(AdmitReply::RefusedPreDisk(AdmitRefusal::InvalidKey));
                                 continue;
@@ -2938,16 +3051,8 @@ impl SharedReceiptStore {
                         };
                         // Rule 1: Pure-memory pre-check (zero disk calls).
                         let current_epoch = writer.frame.current_physical_epoch().to_owned();
-                        let resolved = match writer.resolve_key_with_prologue(&req_id) {
-                            Ok(r) => r,
-                            Err(_) => {
-                                reply.send(SettleReply::Uncertain(
-                                    "receipt store identity uncertain".to_owned(),
-                                ));
-                                continue;
-                            }
-                        };
-                        let (expected_pending, expected_settled) = match resolved {
+                        let (expected_pending, expected_settled) =
+                            match writer.frame.resolve_key_healthy(&req_id, &healthy_prologue) {
                             HealthyResolvedKey::Quarantined(reason) => {
                                 reply.send(SettleReply::Uncertain(format!(
                                     "receipt key quarantined: {reason}"
@@ -3057,13 +3162,7 @@ impl SharedReceiptStore {
                         guard.publish_proved(proof);
                         reply.send(SettleReply::Settled);
                     }
-                    ReceiptWriterCmd::AcquireRecoveryPermit { ctx, key, reply } => {
-                        #[cfg(test)]
-                        super::test_points::hit_writer_before_admission_blocking();
-                        if let Err(reason) = ctx.check() {
-                            reply.send(RecoveryReply::Aborted(reason));
-                            continue;
-                        }
+                    ReceiptWriterCmd::AcquireRecoveryPermit { key, reply, .. } => {
                         // Rule 1: Pure-memory pre-check (zero disk calls).
                         let req_id = receipt_key_request_id(&key).to_owned();
                         if !crate::contract::Contract::hex_id(&req_id) {
@@ -3074,21 +3173,12 @@ impl SharedReceiptStore {
                             reply.send(RecoveryReply::Refused(RecoveryRefusal::LiveOwnerActive));
                             continue;
                         }
-                        // F1 (Rule 3): Shared identity prologue unmasks the committed frame entry;
-                        // Recovery permit is ONLY possible from `HealthyResolvedKey::Committed(mem)`
-                        // with `outcome.is_none()`. `Quarantined` replies `Uncertain` with zero
-                        // per-key disk calls; settled `Committed(mem)` replies `AlreadySettled`.
+                        // F1 (Rule 3): Shared identity prologue already unmasked the committed
+                        // frame entry; Recovery permit is ONLY possible from
+                        // `HealthyResolvedKey::Committed(mem)` with `outcome.is_none()`.
                         let current_epoch = writer.frame.current_physical_epoch().to_owned();
-                        let resolved = match writer.resolve_key_with_prologue(&req_id) {
-                            Ok(r) => r,
-                            Err(_) => {
-                                reply.send(RecoveryReply::Uncertain(
-                                    "receipt store identity uncertain".to_owned(),
-                                ));
-                                continue;
-                            }
-                        };
-                        let expected_mem: ReceiptRecord = match resolved {
+                        let expected_mem: ReceiptRecord =
+                            match writer.frame.resolve_key_healthy(&req_id, &healthy_prologue) {
                             HealthyResolvedKey::InvalidKey => {
                                 reply.send(RecoveryReply::Refused(RecoveryRefusal::InvalidKey));
                                 continue;
@@ -3236,7 +3326,9 @@ impl SharedReceiptStore {
                     }
                     ReceiptWriterCmd::RecordReadiness { generation, reply } => {
                         if generation <= writer.store.identity.last_readiness_generation {
-                            reply.send(writer.verify_identity().map(|_| ()));
+                            // G1: shared prologue already verified identity on disk and restored
+                            // `identity_healthy = true` via `publish_proved`.
+                            reply.send(Ok(()));
                             continue;
                         }
                         let mut guard =
@@ -3273,16 +3365,8 @@ impl SharedReceiptStore {
                             )));
                             continue;
                         }
-                        let resolved = match writer.resolve_key_with_prologue(&req_id) {
-                            Ok(r) => r,
-                            Err(_) => {
-                                reply.send(Err(io::Error::other(
-                                    "receipt store identity uncertain",
-                                )));
-                                continue;
-                            }
-                        };
-                        let expected_record = match resolved {
+                        let expected_record =
+                            match writer.frame.resolve_key_healthy(&req_id, &healthy_prologue) {
                             HealthyResolvedKey::Retired => {
                                 reply.send(Ok(()));
                                 continue;
@@ -3385,13 +3469,13 @@ impl SharedReceiptStore {
                         }
                     }
                     ReceiptWriterCmd::CheckIdentity { reply } => {
-                        reply.send(writer.verify_identity().map(|_| ()));
+                        // G1: shared prologue already verified identity on disk and restored
+                        // `identity_healthy = true` via `publish_proved`.
+                        reply.send(Ok(()));
                     }
-                    ReceiptWriterCmd::ReleaseOwner { req_id, owner_id } => {
-                        if live_owners.get(&req_id) == Some(&owner_id) {
-                            live_owners.remove(&req_id);
-                        }
-                    }
+                    ReceiptWriterCmd::ReleaseOwner { .. } => unreachable!(
+                        "ReleaseOwner is handled before the shared identity prologue"
+                    ),
                 }
             }
         })
