@@ -400,7 +400,7 @@ export interface HostTransferAdmitRequest {
   readonly importPayload?: HostTransferImportPayload | undefined;
   readonly collectChecks?: HostTransferCollectChecks | undefined;
   readonly beforeDelivery?:
-    | (() => Promise<() => void> | (() => void) | Promise<void> | void)
+    | (() => void | TransferDeliveryCheck | Promise<void | TransferDeliveryCheck>)
     | undefined;
   readonly consumeResult?:
     | ((value: Readonly<Record<string, unknown>>) => Promise<void>)
@@ -408,6 +408,8 @@ export interface HostTransferAdmitRequest {
   readonly deliveryDeadlineUnixMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
 }
+
+type TransferDeliveryCheck = () => void | Promise<void>;
 
 /** Synchronous helper composing `admitTransferObject` + status wait (never withdraws on wait failure). */
 export type HostTransferRunRequest = HostTransferAdmitRequest;
@@ -1894,6 +1896,30 @@ export function createNanoHostObjectExchange(
       );
     }
   }
+  /** A suspended byte grant cannot outlive the exact provider or physical Ready which requested it. */
+  function assertTransferDelivery(
+    physicalConnection: object,
+    original: NanoHostExchangeReadiness,
+    objectId: string,
+    provider: object
+  ) {
+    const current = deps.requireExchangeReadiness(physicalConnection);
+    if (
+      ephemeralTransferStreams.get(objectId) !== provider ||
+      current.targetId !== original.targetId ||
+      current.identityId !== original.identityId ||
+      current.deploymentId !== original.deploymentId ||
+      current.connectionId !== original.connectionId ||
+      current.connectionGeneration !== original.connectionGeneration ||
+      current.physicalEpoch !== original.physicalEpoch ||
+      current.receiptStoreId !== original.receiptStoreId
+    )
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_session_mismatch',
+        'Transfer provider or physical Ready changed during delivery.'
+      );
+  }
 
   async function fetchTransferImportBytes(
     physicalConnection: object,
@@ -1905,7 +1931,7 @@ export function createNanoHostObjectExchange(
       signal: AbortSignal | undefined
     ) => Promise<boolean>
   ): Promise<void> {
-    const readiness = deps.requireExchangeReadiness(physicalConnection);
+    const readiness = Object.freeze({ ...deps.requireExchangeReadiness(physicalConnection) });
     recheckAdmission();
     let payload: unknown;
     try {
@@ -1962,7 +1988,14 @@ export function createNanoHostObjectExchange(
         deps.requireExchangeReadiness(physicalConnection);
         recheckAdmission();
         const postCheck = live.beforeDelivery ? await live.beforeDelivery() : undefined;
-        if (typeof postCheck === 'function') postCheck();
+        if (typeof postCheck === 'function') {
+          const checked = postCheck();
+          if (checked) await checked;
+        }
+        request.signal?.throwIfAborted();
+        live.signal?.throwIfAborted();
+        recheckAdmission();
+        assertTransferDelivery(physicalConnection, readiness, objectId, live);
         write();
         return true;
       },
@@ -2051,7 +2084,7 @@ export function createNanoHostObjectExchange(
     request: Request,
     recheckAdmission: () => void
   ): Promise<{ readonly objectId: string; readonly checks: HostTransferCollectChecks }> {
-    const readiness = deps.requireExchangeReadiness(physicalConnection);
+    const readiness = Object.freeze({ ...deps.requireExchangeReadiness(physicalConnection) });
     recheckAdmission();
     let payload: unknown;
     try {
@@ -2099,9 +2132,14 @@ export function createNanoHostObjectExchange(
       );
     }
     const postCheck = live.beforeDelivery ? await live.beforeDelivery() : undefined;
-    if (typeof postCheck === 'function') postCheck();
-    deps.requireExchangeReadiness(physicalConnection);
+    if (typeof postCheck === 'function') {
+      const checked = postCheck();
+      if (checked) await checked;
+    }
+    request.signal?.throwIfAborted();
+    live.signal?.throwIfAborted();
     recheckAdmission();
+    assertTransferDelivery(physicalConnection, readiness, objectId, live);
     return { objectId, checks: live.collectChecks };
   }
 
@@ -3315,7 +3353,11 @@ export function createNanoHostObjectExchange(
     assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
     if (beforeDelivery) {
       const post = await beforeDelivery();
-      if (typeof post === 'function') post();
+      assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
+      if (typeof post === 'function') {
+        const checked = post();
+        if (checked) await checked;
+      }
     }
     assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
     if (importPayload || collectChecks) {
