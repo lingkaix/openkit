@@ -248,27 +248,53 @@ function revokeVaultReference(
   coreDb: CoreDb,
   input: RevokeVaultReferenceInput
 ): VaultReferenceRecord {
-  return coreDb.sqlite.transaction(() => {
-    const reference = requireVaultReference(coreDb, input.referenceId);
-    const writer = vaultCredentialWriterOf(reference);
-    if (writer.mode === 'gateway')
-      settleVaultCredentialWriter(coreDb, reference, writer.holder, 'fenced');
-    const timestamp = input.now?.() ?? new Date().toISOString();
+  const reference = requireVaultReference(coreDb, input.referenceId);
+  const writer = vaultCredentialWriterOf(reference);
+  if (writer.mode === 'gateway')
+    settleVaultCredentialWriter(coreDb, reference, writer.holder, 'fenced');
+  const timestamp = input.now?.() ?? new Date().toISOString();
 
-    changeVaultRow(
-      coreDb,
-      reference,
+  const targetGrants = listVaultGrants(coreDb).filter(
+    (grant) => grant.vaultReferenceId === input.referenceId && grant.issuance === 'target'
+  );
+  const refOrigin = vaultOrigin(coreDb, reference);
+  const refOriginKey = `${refOrigin.scope}:${refOrigin.id}`;
+  const refStatements: Array<readonly [string, ...unknown[]]> = [
+    [
       "UPDATE vault_references SET status = 'revoked', updated_at = ? WHERE reference_id = ?",
       timestamp,
-      input.referenceId
-    );
-    for (const grant of listVaultGrants(coreDb)) {
-      if (grant.vaultReferenceId === input.referenceId && grant.issuance === 'target')
-        cascadeGrantRevocation(coreDb, grant.grantId);
+      input.referenceId,
+    ],
+  ];
+  const otherTenantBatches = new Map<
+    string,
+    { owner: VaultGrantRecord; statements: Array<readonly [string, ...unknown[]]> }
+  >();
+  for (const grant of targetGrants) {
+    if (grant.status === 'revoked') continue;
+    const grantOrigin = vaultOrigin(coreDb, grant);
+    const grantOriginKey = `${grantOrigin.scope}:${grantOrigin.id}`;
+    const stmt = [
+      "UPDATE vault_grants SET status = 'revoked' WHERE grant_id = ?",
+      grant.grantId,
+    ] as const;
+    if (grantOriginKey === refOriginKey) {
+      refStatements.push(stmt);
+    } else {
+      const existing = otherTenantBatches.get(grantOriginKey);
+      if (existing) existing.statements.push(stmt);
+      else otherTenantBatches.set(grantOriginKey, { owner: grant, statements: [stmt] });
     }
+  }
+  changeVaultRow(coreDb, reference, refStatements);
+  for (const batch of otherTenantBatches.values()) {
+    changeVaultRow(coreDb, batch.owner, batch.statements);
+  }
+  for (const grant of targetGrants) {
+    cascadeGrantRevocation(coreDb, grant.grantId, true);
+  }
 
-    return requireVaultReference(coreDb, input.referenceId);
-  })();
+  return requireVaultReference(coreDb, input.referenceId);
 }
 
 /**
@@ -521,9 +547,9 @@ function revokeVaultGrant(coreDb: CoreDb, input: RevokeVaultGrantInput): VaultGr
  * @param coreDb Open Core database handle.
  * @param grantId Grant to revoke.
  */
-function cascadeGrantRevocation(coreDb: CoreDb, grantId: string): void {
+function cascadeGrantRevocation(coreDb: CoreDb, grantId: string, skipRowUpdate = false): void {
   const grant = requireVaultGrant(coreDb, grantId);
-  if (grant.status !== 'revoked')
+  if (!skipRowUpdate && grant.status !== 'revoked')
     changeVaultRow(
       coreDb,
       grant,
