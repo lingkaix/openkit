@@ -724,6 +724,65 @@ const ownerQueries: typeof localOwnerQueries & typeof serverWorkProductQueries =
 
 type NativeCorePair = { core: CoreDb; sqlite: Database.Database };
 const pairedQueries = {
+  'nanohost.core-freeze-obstructions': (
+    { core, sqlite }: NativeCorePair,
+    workspaceId: string,
+    requirePurged: boolean
+  ) => {
+    const sessionIds = sqlite
+      .prepare(
+        "SELECT attempt_id FROM worker_backend_sessions WHERE workspace_id=? AND (state<>'cleaned' OR physical_cleaned_at IS NULL)"
+      )
+      .pluck()
+      .all(workspaceId) as string[];
+    const sessions = sessionIds.map((id) => {
+      const row = getWorkerBackendSession({ sqlite }, id);
+      if (!row) throw new Error('Missing physical session authority.');
+      return row;
+    });
+    const storage = (
+      sqlite
+        .prepare(
+          requirePurged
+            ? "SELECT storage_ref FROM worker_storage_bindings WHERE workspace_id=? AND state<>'purged'"
+            : "SELECT storage_ref FROM worker_storage_bindings WHERE workspace_id=? AND state NOT IN ('idle','purged')"
+        )
+        .pluck()
+        .all(workspaceId) as string[]
+    ).map((storageRef) => {
+      const binding = getWorkerStorageBinding({ sqlite }, { storageRef });
+      if (!binding) throw new Error('Missing storage authority.');
+      return binding;
+    });
+    const bindings = drizzle(sqlite).all(
+      sql`SELECT schema_version AS schemaVersion,launch_id AS id,thread_id AS threadId FROM harness_handles WHERE workspace_id=${workspaceId}
+          UNION SELECT 1,launch_id,thread_id FROM participant_launches WHERE workspace_id=${workspaceId} AND state IN ('claimed','closing')`
+    ) as { schemaVersion: number; id: string; threadId: string }[];
+    for (const row of bindings) {
+      if (!row.id) throw new Error('Missing participant launch.');
+      readRetainedV1(row, () => undefined);
+    }
+    // A terminal Core row alone does not prove release of a submitted Native placement.
+    const unproved = (
+      core.sqlite
+        .prepare(
+          `SELECT attempt_id FROM scheduler_execution_attempts WHERE workspace_id=?
+             AND phase='closed' AND disposition <> 'not_accepted'`
+        )
+        .pluck()
+        .all(workspaceId) as string[]
+    ).some((id) => {
+      const attempt = requireSchedulerExecutionAttempt(core, id);
+      if (attempt.backendId !== 'nanohost') return false;
+      const { session } = readAdmittedNanoHostAttempt(core, sqlite, attempt);
+      return (
+        session.state !== 'cleaned' ||
+        session.physicalCleanedAt === null ||
+        session.workspaceHandoffState !== 'complete'
+      );
+    });
+    return { sessions, storage, bindings, unproved };
+  },
   'nanohost.core-capacity': (
     { core, sqlite }: NativeCorePair,
     backendId: string,
