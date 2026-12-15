@@ -623,6 +623,7 @@ it('refuses late User OPEN and reader acquisition while preserving the earlier a
       )
     );
   }
+  clean(path);
   const migrationTimestamps = readUserEvidence<{ created_at: number }>(
     f.root,
     f.userId,
@@ -638,7 +639,6 @@ it('refuses late User OPEN and reader acquisition while preserving the earlier a
   expect(acknowledged('close', key)).toHaveLength(1);
   // The late named read must already have refused busy while the accepted reader is still live.
   expect(lateRead).toMatchObject({ state: 'unavailable', reason: 'busy' });
-  clean(path);
 });
 
 it('retains failed child close ownership and refuses late admissions until the actual reader closes and retry succeeds', async () => {
