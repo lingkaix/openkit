@@ -9,8 +9,7 @@ import {
   isProtectedNativeEnvironmentName,
   NativeEnvironmentRecordSchema,
 } from '@openkit/worker-protocol';
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
+
 import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
 import type { Actor } from '../auth/identity.js';
 import {
@@ -21,11 +20,10 @@ import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import type { FsStore } from '../lib/store.js';
 import {
   type NanoHostEnvironmentRead,
+  readImageEnvironment,
   resolvePublicNativeEnvironment,
 } from '../runtime/native-environment.js';
-import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-settlements-records.js';
 import type { CoreDb } from '../storage/db.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type { RuntimeConfigManager } from './runtime-config.js';
 import {
   type RuntimeConfigFileService,
@@ -61,44 +59,25 @@ export function createAgentNativeEnvironmentService(input: {
     const manifest = AuthoredAgentConfigSchema.parse(json);
     return { source, manifest };
   };
-  const observe = <Value>(query: (sqlite: CoreDb['sqlite']) => Value) =>
-    requireNanoHostObservation(input.coreDb, query, input.readNanoHost);
-  const resolveFromSnapshot = (
-    sqlite: CoreDb['sqlite'],
-    manifest: Parameters<typeof resolvePublicNativeEnvironment>[1]
-  ) =>
-    resolvePublicNativeEnvironment(input.coreDb, manifest, (query) => ({
-      state: 'ready',
-      value: query(sqlite),
-    }));
 
   return {
     /** Shows admitted defaults, authored intent, reload and audience-scoped native acknowledgement. */
-    view(actor: Actor, fileId: string) {
+    async view(actor: Actor, fileId: string) {
       const { source, manifest } = read(actor, fileId);
-      const { desired, defaults, rows } = observe((sqlite) => {
-        const desired = resolveFromSnapshot(sqlite, manifest);
-        const defaults = readAdmittedWorkerImageEnvironment({ sqlite }, desired.imageDigest)!;
-        const rows = drizzle(
-          sqlite
-        ).all(sql`SELECT b.schema_version AS schemaVersion, h.schema_version AS harnessSchemaVersion, b.workspace_id AS workspaceId, b.thread_id AS threadId, b.participant_state AS participantState, b.cleanup_state AS cleanupState, h.lifecycle_state AS harnessState, s.lifecycle_state AS sandboxState, t.ready AS targetReady, t.physical_epoch AS physicalEpoch, s.origin_physical_epoch AS originEpoch,
-        b.native_environment_json AS environment, b.native_environment_applied AS applied FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id LEFT JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id WHERE b.native_environment_json IS NOT NULL`) as {
-          schemaVersion: unknown;
-          harnessSchemaVersion: unknown;
-          workspaceId: string;
-          threadId: string;
-          participantState: string | null;
-          cleanupState: string;
-          harnessState: string;
-          sandboxState: string | null;
-          targetReady: number | null;
-          physicalEpoch: string | null;
-          originEpoch: string | null;
-          environment: string;
-          applied: number;
-        }[];
-        return { desired, defaults, rows };
-      });
+      const { defaults, rows } = await readImageEnvironment(
+        input.coreDb,
+        manifest,
+        'audience',
+        input.readNanoHost
+      );
+      const current = read(actor, fileId);
+      if (current.source.file.revision !== source.file.revision)
+        throw new RuntimeConfigFileServiceError(
+          'revision_conflict',
+          'Agent configuration changed.',
+          409
+        );
+      const desired = resolvePublicNativeEnvironment(manifest, defaults);
       const snapshot = input.manager.current();
       const reloaded = snapshot.agentManifests.find((agent) => agent.id === manifest.id);
       const applied = rows.flatMap((row) => {
@@ -171,24 +150,28 @@ export function createAgentNativeEnvironmentService(input: {
     async update(actor: Actor, unsafeRequest: unknown) {
       const request = UpdateAgentNativeEnvironmentRequestSchema.parse(unsafeRequest);
       const { source, manifest } = read(actor, request.fileId);
-      observe((sqlite) => {
-        const desired = resolveFromSnapshot(sqlite, manifest);
-        if (
-          source.file.revision !== request.expectedRevision ||
-          desired.imageDigest !== request.imageDigest ||
-          desired.defaultsDigest !== request.defaultsDigest
-        )
-          throw new RuntimeConfigFileServiceError(
-            'revision_conflict',
-            'Agent configuration or image evidence changed.',
-            409
-          );
-        const next = AuthoredAgentConfigSchema.parse({
-          ...manifest,
-          runtime: { ...manifest.runtime, environment: request.environment },
-        });
-        resolveFromSnapshot(sqlite, next);
+      const { defaults } = await readImageEnvironment(
+        input.coreDb,
+        manifest,
+        'defaults',
+        input.readNanoHost
+      );
+      const desired = resolvePublicNativeEnvironment(manifest, defaults);
+      if (
+        source.file.revision !== request.expectedRevision ||
+        desired.imageDigest !== request.imageDigest ||
+        desired.defaultsDigest !== request.defaultsDigest
+      )
+        throw new RuntimeConfigFileServiceError(
+          'revision_conflict',
+          'Agent configuration or image evidence changed.',
+          409
+        );
+      const next = AuthoredAgentConfigSchema.parse({
+        ...manifest,
+        runtime: { ...manifest.runtime, environment: request.environment },
       });
+      resolvePublicNativeEnvironment(next, defaults);
       const content = applyEdits(
         source.content,
         modify(source.content, ['runtime', 'environment'], request.environment, {

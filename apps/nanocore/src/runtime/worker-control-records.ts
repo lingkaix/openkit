@@ -24,11 +24,11 @@ import {
 import type Database from 'better-sqlite3';
 import { OperationError } from '../operation-error.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import type { StorageResult } from '../storage/core-write-ports.js';
+import type { NanoHostSnapshotRead } from '../storage/core-write-reads.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
-import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import {
@@ -44,10 +44,7 @@ import {
   requireNanoHostExecutionAttempt,
   resolveNanoHostAttemptTokenBinding,
 } from './nanohost-attempt-records.js';
-import {
-  getWorkerBackendSession,
-  workerBackendImageIdentity,
-} from './worker-backend-session-records.js';
+
 import {
   type AcceptedWorkerFinalStatus,
   getWorkerControlAcceptedFinalStatus,
@@ -61,7 +58,6 @@ import type {
   WorkerControlTokenBindingInput,
 } from './worker-control-gateway.js';
 import { WorkerControlGatewayError, workerControlEventReceipt } from './worker-control-gateway.js';
-import { matchesAcceptedWorkerControlSequence } from './worker-control-sequences.js';
 
 export {
   type AcceptedWorkerFinalStatus,
@@ -206,43 +202,28 @@ export async function recoverWorkerObservationSource(
     throw new Error('recovery_required: observation source lineage mismatch');
   const content = metadata.event.data.content;
   if (content.state !== 'expected') throw new Error('Observation source has no admitted body');
-  const checkReceipt = (record: WorkerCanonicalEventRecord, required = false): boolean => {
-    const { fingerprint, row } = requireNanoHostObservation(coreDb, (sqlite) => {
-      const fingerprint = sqlite
-        .prepare(`SELECT fingerprint FROM worker_control_sequence_fingerprints
-      WHERE launch_id=? AND package_snapshot_id=? AND operation='event_append' AND sequence=?`)
-        .get(record.lineage.launchId, record.lineage.packageSnapshotId, record.sequence) as
-        | { fingerprint: string }
-        | undefined;
-      const row = sqlite
-        .prepare(`SELECT schema_version AS schemaVersion, record_json AS recordJson
-      FROM worker_control_records WHERE launch_id=? AND package_snapshot_id=? AND operation='event_append' AND record_key=?`)
-        .get(record.lineage.launchId, record.lineage.packageSnapshotId, String(record.sequence)) as
-        | { schemaVersion: unknown; recordJson: string }
-        | undefined;
-      return { fingerprint, row };
-    });
-    if (
-      fingerprint &&
-      !isDeepStrictEqual(JSON.parse(fingerprint.fingerprint), workerControlEventReceipt(record))
-    )
+  const checkReceipt = async (record: WorkerCanonicalEventRecord, required = false) => {
+    const receipt = workerControlEventReceipt(record);
+    const {
+      existing: row,
+      fingerprintMatches,
+      digest,
+    } = await readObservationEvidence(coreDb, record, canonicalJsonText(receipt));
+    if (fingerprintMatches === false)
       throw new Error('recovery_required: observation source sequence conflict');
     if (
       (!row && required) ||
-      (row &&
-        !readRetainedV1(row, () =>
-          isDeepStrictEqual(JSON.parse(row.recordJson), workerControlEventReceipt(record))
-        ))
+      (row && !readRetainedV1(row, () => isDeepStrictEqual(JSON.parse(row.recordJson), receipt)))
     )
       throw new Error('recovery_required: original observation acceptance missing or conflicting');
-    return !!(row || fingerprint);
+    return { replay: !!row || fingerprintMatches === true, digest };
   };
-  checkReceipt(metadata, true);
+  await checkReceipt(metadata, true);
   const source = await open(
     input.sourcePath,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
   );
-  const chunks: { record: WorkerCanonicalEventRecord; replay: boolean }[] = [];
+  const chunks: WorkerCanonicalEventRecord[] = [];
   try {
     const stat = await source.stat();
     if (!stat.isFile() || stat.size < 1 || stat.size > WORKER_OBSERVATION_SOURCE_MAX_BYTES)
@@ -270,7 +251,7 @@ export async function recoverWorkerObservationSource(
           record.event.type !== 'observation.content.chunk' ||
           !sameWorkerControlLineage(record.lineage, metadata.lineage) ||
           record.sequence <= metadata.sequence ||
-          (chunks.length > 0 && record.sequence !== chunks.at(-1)!.record.sequence + 1) ||
+          (chunks.length > 0 && record.sequence !== chunks.at(-1)!.sequence + 1) ||
           chunks.length >= content.chunkCount
         )
           throw new Error('Observation source chunk identity conflict');
@@ -284,10 +265,10 @@ export async function recoverWorkerObservationSource(
           bytes + decoded.length > content.bytes
         )
           throw new Error('Observation source chunk coordinates conflict');
-        const replay = checkReceipt(record);
+        await checkReceipt(record);
         hash.update(decoded);
         bytes += decoded.length;
-        chunks.push({ record, replay });
+        chunks.push(record);
       }
     }
     if (
@@ -300,9 +281,10 @@ export async function recoverWorkerObservationSource(
     await source.close();
   }
   // Source collection restores evidence only. It never fills stale live sequences or receipts.
-  for (const { record, replay } of chunks) {
+  for (const record of chunks) {
+    const { replay, digest } = await checkReceipt(record);
     input.assertPublicationAuthority();
-    await recordWorkerObservation(coreDb, record, replay);
+    await recordWorkerObservation(coreDb, record, replay, digest);
   }
 }
 
@@ -374,45 +356,50 @@ export function writeWorkerControlAcceptedRecord(
     );
 }
 
-/** Awaits the existing Workspace preparation for an already authenticated observation. */
-export function prepareWorkerControlObservation(
+async function readObservationEvidence(
   coreDb: CoreDb,
   event: WorkerCanonicalEventRecord,
-  read?: Parameters<typeof requireNanoHostObservation>[2]
+  fingerprint: string,
+  read?: NanoHostSnapshotRead
+) {
+  const params = [event.lineage, event.sequence, fingerprint] as const;
+  const result = read
+    ? await read('nanohost.observation-evidence', params)
+    : await getControlStoreWorkerClient().readNanoHostSnapshot(
+        coreDb.dataRoot,
+        'nanohost.observation-evidence',
+        params
+      );
+  if (result.state === 'ready') return result.value;
+  if (read)
+    throw new WorkerControlGatewayError(
+      'worker_observation_storage_unavailable',
+      'NanoHost Worker control storage is unavailable.',
+      503
+    );
+  throw new OperationError(
+    'operation_storage_unavailable',
+    'NanoHost runtime storage is unavailable.',
+    503
+  );
+}
+
+/** Awaits the existing Workspace preparation for an already authenticated observation. */
+export async function prepareWorkerControlObservation(
+  coreDb: CoreDb,
+  event: WorkerCanonicalEventRecord,
+  read?: NanoHostSnapshotRead
 ): Promise<void> {
   if (coreDb.sqlite.inTransaction)
     throw new Error('Observation preparation must precede the Core transaction');
-  const readOwner = <Value>(query: (sqlite: Database.Database) => Value): Value => {
-    try {
-      return requireNanoHostObservation(coreDb, query, read);
-    } catch (error) {
-      if (read && error instanceof OperationError && error.code === 'operation_storage_unavailable')
-        throw new WorkerControlGatewayError(
-          'worker_observation_storage_unavailable',
-          'NanoHost Worker control storage is unavailable.',
-          503
-        );
-      throw error;
-    }
-  };
+  event = WorkerCanonicalEventRecordSchema.parse(event);
   const receipt = workerControlEventReceipt(event);
-  const { existing, fingerprintMatches } = readOwner((sqlite) => ({
-    existing: sqlite
-      .prepare(`SELECT schema_version AS schemaVersion, record_json AS recordJson
-    FROM worker_control_records WHERE launch_id=? AND package_snapshot_id=? AND operation='event_append' AND record_key=?`)
-      .get(event.lineage.launchId, event.lineage.packageSnapshotId, String(event.sequence)) as
-      | { schemaVersion: unknown; recordJson: string }
-      | undefined,
-    fingerprintMatches: matchesAcceptedWorkerControlSequence(
-      { sqlite },
-      {
-        lineage: event.lineage,
-        operation: 'event_append',
-        sequence: event.sequence,
-        fingerprint: canonicalJsonText(receipt),
-      }
-    ),
-  }));
+  const { existing, fingerprintMatches, digest } = await readObservationEvidence(
+    coreDb,
+    event,
+    canonicalJsonText(receipt),
+    read
+  );
   if (
     fingerprintMatches === false ||
     (existing &&
@@ -429,7 +416,7 @@ export function prepareWorkerControlObservation(
     coreDb,
     event,
     existing !== undefined || fingerprintMatches === true,
-    readOwner
+    digest
   ).catch((error: unknown) => {
     if (error instanceof ControlStoreWorkerError && error.domain?.operation === 'observation') {
       const { code, message, status } = error.domain;
@@ -444,8 +431,7 @@ async function recordWorkerObservation(
   coreDb: CoreDb,
   event: WorkerCanonicalEventRecord,
   replay: boolean,
-  readOwner: <Value>(query: (sqlite: Database.Database) => Value) => Value = (query) =>
-    requireNanoHostObservation(coreDb, query)
+  digest: string | undefined
 ): Promise<void> {
   if (
     event.event.type !== 'observation.recorded' &&
@@ -477,26 +463,7 @@ async function recordWorkerObservation(
     if (native.imageDigest !== null) {
       // This owner binds physical NanoHost Epochs; backendKind names the logical backend.
       // Only its unique same-package physical binding can verify a Worker image claim.
-      const backend = readOwner((sqlite) => {
-        const bindings = sqlite
-          .prepare(
-            `SELECT attempt_id AS attemptId FROM worker_backend_sessions
-           WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-             AND launch_id = ? AND package_snapshot_id = ? LIMIT 2`
-          )
-          .all(
-            lineage.workspaceId,
-            lineage.threadId,
-            lineage.turnId,
-            lineage.launchId,
-            lineage.packageSnapshotId
-          ) as { attemptId: string }[];
-        return bindings.length === 1
-          ? getWorkerBackendSession({ sqlite }, bindings[0]!.attemptId)
-          : null;
-      });
-      const identity = backend ? workerBackendImageIdentity(backend.backendLineage) : null;
-      const digest = identity?.match(/(?:^|@)(sha256:[a-f0-9]{64})$/)?.[1];
+
       // Without a bound digest the claim stays descriptive, never admission authority.
       if (digest && native.imageDigest !== digest)
         throw new Error('Native image claim conflicts with its physical backend binding.');
@@ -769,9 +736,7 @@ export function listWorkerControlAcceptedEvents(
 export async function waitForWorkerControlFinalStatus(
   coreDb: CoreDb,
   input: WaitForWorkerControlFinalStatusInput,
-  readNanoHost?: <Value>(
-    query: (sqlite: Database.Database) => Value
-  ) => StorageResult<'nanohost', Value> | { readonly state: 'pending' }
+  readNanoHost?: NanoHostSnapshotRead
 ): Promise<AcceptedWorkerFinalStatus> {
   for (;;) {
     if (readNanoHost) {
@@ -790,17 +755,17 @@ export async function waitForWorkerControlFinalStatus(
         })
       )
         throw new Error('Worker completion lease does not match the exact durable lineage.');
-      const result = readNanoHost((sqlite) => ({
-        accepted: getWorkerControlAcceptedFinalStatus({ sqlite }, input.lineage),
-        native: readNanoHostRecoveryLease(sqlite, original.lease).attempt,
-      }));
-      if (result.state === 'pending') {
-        const remaining = Date.parse(original.lease.grant.deadline) - Date.now();
-        if (remaining <= 0) throw new Error('Worker lease expired before durable final status.');
-        await delay(Math.min(WORKER_FINAL_STATUS_POLL_INTERVAL_MS, remaining));
+      const result = await readNanoHost('nanohost.core-completion', [
+        input.attemptId,
+        input.lineage,
+      ]);
+      if (result.state !== 'ready') throw new Error('NanoHost completion storage is unavailable.');
+      if (!isDeepStrictEqual(attempt, result.value.attempt)) {
+        if (Date.parse(original.lease.grant.deadline) <= Date.now())
+          throw new Error('Worker lease expired before durable final status.');
+        await delay(WORKER_FINAL_STATUS_POLL_INTERVAL_MS);
         continue;
       }
-      if (result.state !== 'ready') throw new Error('NanoHost completion storage is unavailable.');
       if (result.value.accepted) return result.value.accepted;
       const now = new Date().toISOString();
       if (
@@ -853,9 +818,13 @@ export async function waitForWorkerControlFinalStatus(
     if (!lease) {
       throw new Error('Worker completion lease does not match the exact durable lineage.');
     }
-    const accepted = requireNanoHostObservation(coreDb, (sqlite) =>
-      getWorkerControlAcceptedFinalStatus({ sqlite }, input.lineage)
+    const observed = await getControlStoreWorkerClient().readNanoHostSnapshot(
+      coreDb.dataRoot,
+      'nanohost.worker-final',
+      [input.lineage]
     );
+    if (observed.state !== 'ready') throw new Error('NanoHost completion storage is unavailable.');
+    const accepted = observed.value;
     if (accepted) {
       return accepted;
     }

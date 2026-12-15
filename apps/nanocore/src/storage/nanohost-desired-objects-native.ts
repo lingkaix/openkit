@@ -525,6 +525,10 @@ function loadDesiredObjectDecisionState(input: {
       typeof meta?.forgetSentRevision === 'number' && Number.isInteger(meta.forgetSentRevision)
         ? meta.forgetSentRevision
         : null,
+    lastSentRevision:
+      typeof meta?.lastSentRevision === 'number' && Number.isInteger(meta.lastSentRevision)
+        ? meta.lastSentRevision
+        : null,
     settlementMeta: meta,
     refusalRecords: existingRefusals,
     createdAt: existing.createdAt,
@@ -1003,6 +1007,7 @@ export function readNanoHostDesiredSet(
  */
 function validateHostObjectSyncEnvelope(input: {
   readonly currentRevision: number;
+  readonly cursorSentRevision: number | null;
   readonly lastSync: StoredHostDesiredSyncCoordinates | null;
   readonly activeObjects: ReadonlyArray<{
     readonly objectId: string;
@@ -1016,7 +1021,14 @@ function validateHostObjectSyncEnvelope(input: {
   readonly syncDigest: string;
   readonly reportedById: Map<string, HostObjectStatus>;
 } {
-  const { currentRevision, lastSync, activeObjects, inventory, observerReceiptStoreId } = input;
+  const {
+    currentRevision,
+    cursorSentRevision,
+    lastSync,
+    activeObjects,
+    inventory,
+    observerReceiptStoreId,
+  } = input;
   const syncDigest = sha256CanonicalJson(inventory);
   if (
     lastSync &&
@@ -1053,6 +1065,18 @@ function validateHostObjectSyncEnvelope(input: {
       'Host inventory claims an applied desired revision newer than Core.'
     );
   }
+  if ((lastSync === null || lastSync.seq === null) && inventory.appliedRevision > 0) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      'Host inventory claims an applied desired revision before Core committed any Sync reply.'
+    );
+  }
+  if (cursorSentRevision !== null && inventory.appliedRevision > cursorSentRevision) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Host inventory claims appliedRevision ${inventory.appliedRevision} above Core's last sent revision ${cursorSentRevision}.`
+    );
+  }
   const reportedById = new Map<string, HostObjectStatus>();
   for (const status of inventory.objects) {
     if (reportedById.has(status.id)) {
@@ -1064,6 +1088,16 @@ function validateHostObjectSyncEnvelope(input: {
     reportedById.set(status.id, status);
   }
   for (const row of activeObjects) {
+    const lastSentRevision = readLastSentRevision(row.settlementMetaJson);
+    if (
+      row.desiredRevision <= inventory.appliedRevision &&
+      (lastSentRevision === null || lastSentRevision < row.desiredRevision)
+    ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Host inventory claimed appliedRevision ${inventory.appliedRevision} covering unsent revision ${row.desiredRevision} of object ${row.objectId}.`
+      );
+    }
     const forgetSentRevision = readForgetSentRevision(row.settlementMetaJson);
     const forgetWasSent =
       row.want === 'forget' &&
@@ -1328,6 +1362,7 @@ const RESERVED_INTERNAL_SETTLEMENT_META_KEYS = [
   'decidedStepOutcome',
   'releaseProved',
   'forgetSentRevision',
+  'lastSentRevision',
 ] as const;
 
 function readForgetSentRevision(settlementMetaJson: string | null): number | null {
@@ -1337,6 +1372,18 @@ function readForgetSentRevision(settlementMetaJson: string | null): number | nul
     return typeof parsed.forgetSentRevision === 'number' &&
       Number.isInteger(parsed.forgetSentRevision)
       ? parsed.forgetSentRevision
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function readLastSentRevision(settlementMetaJson: string | null): number | null {
+  if (!settlementMetaJson) return null;
+  try {
+    const parsed = JSON.parse(settlementMetaJson) as Record<string, unknown>;
+    return typeof parsed.lastSentRevision === 'number' && Number.isInteger(parsed.lastSentRevision)
+      ? parsed.lastSentRevision
       : null;
   } catch {
     return null;
@@ -2467,20 +2514,41 @@ function preValidateSyncReport(
   };
 }
 
+type DesiredWorkerSyncCursor = {
+  readonly epoch: string;
+  readonly generation: number;
+  readonly seq: number;
+  readonly digest: string;
+  readonly replyJson: string;
+};
+
+function isValidDesiredWorkerSyncCursor(value: unknown): value is DesiredWorkerSyncCursor {
+  if (typeof value !== 'object' || value === null) return false;
+  const cursor = value as Record<string, unknown>;
+  return (
+    typeof cursor.epoch === 'string' &&
+    cursor.epoch.length > 0 &&
+    typeof cursor.generation === 'number' &&
+    Number.isInteger(cursor.generation) &&
+    cursor.generation >= 1 &&
+    typeof cursor.seq === 'number' &&
+    Number.isInteger(cursor.seq) &&
+    cursor.seq >= 1 &&
+    typeof cursor.digest === 'string' &&
+    cursor.digest.length > 0 &&
+    typeof cursor.replyJson === 'string' &&
+    cursor.replyJson.length > 0
+  );
+}
+
 /** Applies one atomic durable mutation to Core's desired-object set inside the `core.sqlite` writer transaction. */
 export function applyNanoHostDesiredObjectsMutation(
   sqlite: Database.Database,
   rawInput: ControlNanoHostDesiredObjectsInput,
   obligationHooks: HostDesiredSyncObligationHooks,
   pinnedReady: DesiredAuthoritativeReadyContext | null,
-  rawObservedAt?: string,
-  workerSyncCursor?: {
-    readonly epoch: string;
-    readonly generation: number;
-    readonly seq: number;
-    readonly digest: string;
-    readonly replyJson: string;
-  } | null
+  rawObservedAt: string | undefined,
+  workerSyncCursor: DesiredWorkerSyncCursor | null
 ): ControlNanoHostDesiredObjectsResult {
   assertControlProductWriter(sqlite);
   return withExactRowRefusal(() =>
@@ -2500,14 +2568,8 @@ function applyNanoHostDesiredObjectsMutationInner(
   rawInput: ControlNanoHostDesiredObjectsInput,
   obligationHooks: HostDesiredSyncObligationHooks,
   pinnedReady: DesiredAuthoritativeReadyContext | null,
-  rawObservedAt?: string,
-  workerSyncCursor?: {
-    readonly epoch: string;
-    readonly generation: number;
-    readonly seq: number;
-    readonly digest: string;
-    readonly replyJson: string;
-  } | null
+  rawObservedAt: string | undefined,
+  workerSyncCursor: DesiredWorkerSyncCursor | null
 ): ControlNanoHostDesiredObjectsResult {
   const input = ControlNanoHostDesiredObjectsInputSchema.parse(rawInput);
   const observedAt =
@@ -2909,20 +2971,62 @@ function applyNanoHostDesiredObjectsMutationInner(
     decodeStoredRow(row);
   }
   const activeById = new Map(activeRows.map((row) => [row.objectId, row]));
-  // K6 (A10+A11, R9): Enforce authoritative Core worker Sync cursor inside this single transaction.
-  if (workerSyncCursor === null) {
+  // B-F1 (K6 / R9): Enforce authoritative Sync cursor inside this single transaction.
+  // `workerSyncCursor` is closed (`DesiredWorkerSyncCursor | null`): undefined or partial is refused.
+  if (workerSyncCursor === undefined) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      'Host Sync requires an explicit worker Sync cursor (or null for the first Sync of a connection).'
+    );
+  }
+  if (workerSyncCursor !== null && !isValidDesiredWorkerSyncCursor(workerSyncCursor)) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      'Host Sync worker cursor is malformed or incomplete.'
+    );
+  }
+  const incomingSyncDigest = sha256CanonicalJson(inventory);
+  const sameSessionDurableLastSync =
+    existingRevRow !== undefined &&
+    existingRevRow.lastSyncEpoch === inventory.session.physicalEpoch &&
+    existingRevRow.lastSyncGeneration === inventory.session.connectionGeneration &&
+    existingRevRow.lastSyncSeq !== null;
+  if (
+    existingRevRow !== undefined &&
+    existingRevRow.lastSyncGeneration !== null &&
+    inventory.session.connectionGeneration < existingRevRow.lastSyncGeneration
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      'Host inventory carries a stale connection generation.'
+    );
+  }
+  if (sameSessionDurableLastSync) {
+    if (inventory.seq < existingRevRow.lastSyncSeq!) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host inventory sequence regressed within the current session.'
+      );
+    }
     if (
-      existingRevRow &&
-      existingRevRow.lastSyncEpoch === inventory.session.physicalEpoch &&
-      existingRevRow.lastSyncGeneration === inventory.session.connectionGeneration &&
-      existingRevRow.lastSyncSeq !== null
+      inventory.seq === existingRevRow.lastSyncSeq &&
+      existingRevRow.lastSyncDigest !== incomingSyncDigest
     ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host inventory repeated a sequence number with different content.'
+      );
+    }
+  }
+  let cursorSentRevision: number | null = null;
+  if (workerSyncCursor === null) {
+    if (sameSessionDurableLastSync) {
       throw new NanoHostDesiredObjectsRefusal(
         'nanohost_object_sync_rejected',
         'Host Sync cursor was lost across worker restart; a new Ready session is required before continuing Sync.'
       );
     }
-  } else if (workerSyncCursor !== undefined) {
+  } else {
     if (inventory.session.connectionGeneration < workerSyncCursor.generation) {
       throw new NanoHostDesiredObjectsRefusal(
         'nanohost_object_sync_rejected',
@@ -2930,10 +3034,48 @@ function applyNanoHostDesiredObjectsMutationInner(
       );
     }
     if (
+      sameSessionDurableLastSync &&
+      (workerSyncCursor.epoch !== existingRevRow.lastSyncEpoch ||
+        workerSyncCursor.generation !== existingRevRow.lastSyncGeneration ||
+        workerSyncCursor.seq !== existingRevRow.lastSyncSeq ||
+        workerSyncCursor.digest !== existingRevRow.lastSyncDigest)
+    ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_sync_rejected',
+        'Host Sync worker cursor does not match durable lastSync for this connection.'
+      );
+    }
+    if (
       workerSyncCursor.epoch === inventory.session.physicalEpoch &&
       workerSyncCursor.generation === inventory.session.connectionGeneration
     ) {
-      const incomingDigest = sha256CanonicalJson(inventory);
+      let parsedCursorReply: Extract<
+        ControlNanoHostDesiredObjectsResult,
+        { readonly kind: 'apply-sync' }
+      >;
+      try {
+        const parsed = JSON.parse(workerSyncCursor.replyJson) as Record<string, unknown>;
+        if (
+          typeof parsed !== 'object' ||
+          parsed === null ||
+          parsed.kind !== 'apply-sync' ||
+          typeof parsed.revision !== 'number' ||
+          !Number.isInteger(parsed.revision) ||
+          parsed.revision < 0
+        ) {
+          throw new Error('non-sync reply');
+        }
+        parsedCursorReply = parsed as Extract<
+          ControlNanoHostDesiredObjectsResult,
+          { readonly kind: 'apply-sync' }
+        >;
+      } catch {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_sync_rejected',
+          'Host Sync worker cursor replyJson is unreadable.'
+        );
+      }
+      cursorSentRevision = parsedCursorReply.revision;
       if (inventory.seq < workerSyncCursor.seq) {
         throw new NanoHostDesiredObjectsRefusal(
           'nanohost_object_sync_rejected',
@@ -2941,18 +3083,14 @@ function applyNanoHostDesiredObjectsMutationInner(
         );
       }
       if (inventory.seq === workerSyncCursor.seq) {
-        if (incomingDigest !== workerSyncCursor.digest) {
+        if (incomingSyncDigest !== workerSyncCursor.digest) {
           throw new NanoHostDesiredObjectsRefusal(
             'nanohost_object_sync_rejected',
             'Host inventory repeated a sequence number with different content.'
           );
         }
-        const replayed = JSON.parse(workerSyncCursor.replyJson) as Extract<
-          ControlNanoHostDesiredObjectsResult,
-          { readonly kind: 'apply-sync' }
-        >;
         return {
-          ...replayed,
+          ...parsedCursorReply,
           exactCursorReplay: true,
         };
       }
@@ -2960,6 +3098,7 @@ function applyNanoHostDesiredObjectsMutationInner(
   }
   const { syncDigest, reportedById } = validateHostObjectSyncEnvelope({
     currentRevision,
+    cursorSentRevision,
     lastSync: existingRevRow
       ? {
           epoch: existingRevRow.lastSyncEpoch,
@@ -3106,6 +3245,7 @@ function applyNanoHostDesiredObjectsMutationInner(
   const updatedWants = new Map<string, 'run' | 'absent' | 'forget'>();
   const updatedDesiredRevisions = new Map<string, number>();
   const updatedForgetSentRevisions = new Map<string, number | null>();
+  const updatedLastSentRevisions = new Map<string, number | null>();
   let anyCoreWrite = false;
 
   for (const item of syncResults) {
@@ -3133,6 +3273,10 @@ function applyNanoHostDesiredObjectsMutationInner(
       updatedForgetSentRevisions.set(
         entry.state.objectId,
         decision.nextObject.forgetSentRevision ?? null
+      );
+      updatedLastSentRevisions.set(
+        entry.state.objectId,
+        decision.nextObject.lastSentRevision ?? null
       );
       if (decision.nextObject.forgottenAt !== null && entry.state.existing?.forgottenAt === null) {
         closedRows.push({
@@ -3184,11 +3328,16 @@ function applyNanoHostDesiredObjectsMutationInner(
     const effectiveForgetSentRevision = updatedForgetSentRevisions.has(row.objectId)
       ? updatedForgetSentRevisions.get(row.objectId)!
       : readForgetSentRevision(row.settlementMetaJson);
+    const effectiveLastSentRevision = updatedLastSentRevisions.has(row.objectId)
+      ? updatedLastSentRevisions.get(row.objectId)!
+      : readLastSentRevision(row.settlementMetaJson);
     const needsForgetSent =
       effectiveWant === 'forget' &&
       (effectiveForgetSentRevision === null ||
         effectiveForgetSentRevision < effectiveDesiredRevision);
-    if (effectiveLevel === 0 || needsForgetSent) {
+    const needsLastSent =
+      effectiveLastSentRevision === null || effectiveLastSentRevision < effectiveDesiredRevision;
+    if (effectiveLevel === 0 || needsForgetSent || needsLastSent) {
       const freshRow = orm
         .select()
         .from(hostDesiredObjects)
@@ -3563,7 +3712,6 @@ function reconcileNativeHandoffOutboxInner(
             key: outboxRow.handoffId,
           },
           inputDigest: existing.specDigest,
-          handoffId: verifiedHandoff.handoffId,
           handoffKind: input.handoffKind,
           handoffOriginalKey: originalKey,
           resultDigest,

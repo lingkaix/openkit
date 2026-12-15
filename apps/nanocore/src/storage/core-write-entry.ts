@@ -2475,6 +2475,13 @@ export function createCoreWriteEntry<
         break;
       case 'backend-session':
       case 'execution-attempt':
+        if (
+          command.operation === 'execution-attempt' &&
+          command.input.kind === 'close-without-effects' &&
+          (command.input.cause === 'restart-before-effects' ||
+            command.input.cause === 'observation_limit_reached')
+        )
+          keys.add(native);
         if (command.simulatorCoreIdentity) keys.add(core);
         break;
     }

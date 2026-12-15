@@ -538,7 +538,8 @@ export function withdrawCancelledImageDesiredObject(
     },
     obligationHooks,
     null,
-    new Date().toISOString()
+    new Date().toISOString(),
+    null
   );
 }
 
@@ -1488,7 +1489,8 @@ export function withdrawCoreOnlySandboxAllocationInDb(
     },
     obligationHooks,
     null,
-    input.observedAt
+    input.observedAt,
+    null
   );
   return {
     withdrawn: true,

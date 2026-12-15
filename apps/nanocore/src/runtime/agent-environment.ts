@@ -89,6 +89,7 @@ import {
 import { readNativeGoalView } from './goal-owner.js';
 import {
   type NanoHostEnvironmentRead,
+  readImageEnvironment,
   resolvePublicNativeEnvironment,
 } from './native-environment.js';
 import { createOpenkitGenerativeMcpSupply } from './openkit-generative-supply.js';
@@ -322,8 +323,10 @@ export async function resolveAgentEnvironmentPackage(
  * @param input Future Turn, resolved agent, and static workspace inputs.
  * @returns Exact compatibility key required by scheduler admission and final launch.
  */
-export function resolveSessionCompatibilityKey(input: ResolveSessionCompatibilityKeyInput): string {
-  const environmentPackage = resolveAgentEnvironmentPackageMetadata(input);
+export async function resolveSessionCompatibilityKey(
+  input: ResolveSessionCompatibilityKeyInput
+): Promise<string> {
+  const environmentPackage = await resolveAgentEnvironmentPackageMetadataAsync(input);
   return (
     environmentPackage.extensions.openkit as {
       sessionWorkspace: SessionWorkspaceMaterializationPlan;
@@ -331,27 +334,7 @@ export function resolveSessionCompatibilityKey(input: ResolveSessionCompatibilit
   ).sessionWorkspace.compatibilityKey.digest;
 }
 
-/**
- * Resolves non-dispatchable static planning metadata before Turn capture admission.
- *
- * @param input Future Turn, resolved agent, and static workspace inputs.
- * @returns Planning fields with no capture claim, Vault resolution, or durable effects.
- */
-export function resolveAgentEnvironmentPackageMetadata(
-  input: ResolveSessionCompatibilityKeyInput
-): AgentEnvironmentPackagePreview {
-  if (input.backend?.kind !== 'openshell') {
-    throw new Error('AgentSession compatibility requires a container backend.');
-  }
-  return resolveOpenShellAgentEnvironmentPackage(
-    input,
-    input.backend,
-    'metadata-only',
-    hasWorkerContextPackageCheckpoint(input.coreDb, input.turn)
-  );
-}
-
-/** Control-loop friendly async variant of {@link resolveAgentEnvironmentPackageMetadata}. */
+/** Resolves non-dispatchable planning metadata against the admitted image defaults. */
 export async function resolveAgentEnvironmentPackageMetadataAsync(
   input: ResolveSessionCompatibilityKeyInput
 ): Promise<AgentEnvironmentPackagePreview> {
@@ -362,8 +345,7 @@ export async function resolveAgentEnvironmentPackageMetadataAsync(
     input,
     input.backend,
     'metadata-only',
-    hasWorkerContextPackageCheckpoint(input.coreDb, input.turn),
-    true
+    hasWorkerContextPackageCheckpoint(input.coreDb, input.turn)
   );
 }
 
@@ -521,34 +503,12 @@ function hasWorkerContextPackageCheckpoint(coreDb: CoreDb | undefined, turn: Tur
  * @returns Parsed OpenShell package.
  * @throws DeterministicAgentPreparationError when authored manifest requirements cannot resolve.
  */
-function resolveOpenShellAgentEnvironmentPackage(
-  input: Omit<ResolveAgentEnvironmentPackageInput, 'captureCoverage'>,
-  backend: ResolveOpenShellAgentEnvironmentBackendInput,
-  credentialResolution: 'metadata-only',
-  includeExpectedContextPackage?: boolean,
-  yieldBeforeParse?: false
-): AgentEnvironmentPackagePreview;
-function resolveOpenShellAgentEnvironmentPackage(
-  input: Omit<ResolveAgentEnvironmentPackageInput, 'captureCoverage'>,
-  backend: ResolveOpenShellAgentEnvironmentBackendInput,
-  credentialResolution: 'metadata-only',
-  includeExpectedContextPackage: boolean,
-  yieldBeforeParse: true
-): Promise<AgentEnvironmentPackagePreview>;
-function resolveOpenShellAgentEnvironmentPackage(
-  input: Omit<ResolveAgentEnvironmentPackageInput, 'captureCoverage'>,
-  backend: ResolveOpenShellAgentEnvironmentBackendInput,
-  credentialResolution: 'materialize',
-  includeExpectedContextPackage?: boolean,
-  yieldBeforeParse?: boolean
-): Promise<AgentEnvironmentPackagePreview>;
-function resolveOpenShellAgentEnvironmentPackage(
+async function resolveOpenShellAgentEnvironmentPackage(
   input: Omit<ResolveAgentEnvironmentPackageInput, 'captureCoverage'>,
   backend: ResolveOpenShellAgentEnvironmentBackendInput,
   credentialResolution: 'materialize' | 'metadata-only',
-  includeExpectedContextPackage = false,
-  yieldBeforeParse = false
-): AgentEnvironmentPackagePreview | Promise<AgentEnvironmentPackagePreview> {
+  includeExpectedContextPackage = false
+): Promise<AgentEnvironmentPackagePreview> {
   if (Object.keys(backend).some((key) => key !== 'kind')) {
     throw new Error('Agent Environment Package backends cannot select retired placement or URLs.');
   }
@@ -750,7 +710,7 @@ function resolveOpenShellAgentEnvironmentPackage(
         ]
       : []),
   ];
-  const credentialArtifacts = resolveWorkerCredentialDeclarations({
+  const credentialArtifacts = await resolveWorkerCredentialDeclarations({
     agentId: agent.agentId,
     launchId: input.launchId,
     declarations: physical.vault ? sandboxAccess.credentialDeclarations : [],
@@ -778,392 +738,374 @@ function resolveOpenShellAgentEnvironmentPackage(
     ...(input.credentialReceiptSink ? { credentialReceiptSink: input.credentialReceiptSink } : {}),
     ...(input.vaultBackend ? { vaultBackend: input.vaultBackend } : {}),
   });
-  const finish = (
-    credentialArtifacts: ResolvedWorkerCredentialDeclarationArtifacts
-  ): AgentEnvironmentPackagePreview => {
-    const workerProviderId = 'openkit-gateway';
+  const { defaults } = await readImageEnvironment(
+    input.coreDb,
+    manifest,
+    'defaults',
+    input.readNanoHostEnvironment
+  );
+  await yieldToMain();
+  const workerProviderId = 'openkit-gateway';
 
-    const environmentPackage = parseAgentEnvironmentPlanningFields({
-      schemaVersion: 1,
-      packageId,
-      snapshotId,
-      createdAt,
-      scope: {
-        workspaceId: workspaceIdForOwner(input.turn.owner),
-        threadId: input.turn.threadId,
-        turnId: input.turn.id,
-        launchId: input.launchId,
-        triggerActor,
-        requestId: input.requestId ?? null,
+  const environmentPackage = parseAgentEnvironmentPlanningFields({
+    schemaVersion: 1,
+    packageId,
+    snapshotId,
+    createdAt,
+    scope: {
+      workspaceId: workspaceIdForOwner(input.turn.owner),
+      threadId: input.turn.threadId,
+      turnId: input.turn.id,
+      launchId: input.launchId,
+      triggerActor,
+      requestId: input.requestId ?? null,
+    },
+    agent: {
+      agentId: agent.agentId,
+      profileId: agent.profileId,
+      displayName: agent.displayName,
+      runtimeKind: manifest.runtime.kind,
+      // Unverified author label; measured harness identity is the binding-time image digest.
+      runtimeVersion: manifest.runtime.version ?? 'unversioned',
+      profileKind: null,
+      instructions: [],
+      capabilityRequests: [],
+    },
+    runtime: {
+      environment: resolvePublicNativeEnvironment(manifest, defaults),
+      image: resolveRuntimeImage(manifest.runtime.image),
+      binaries: manifest.runtime.binaries,
+      command: {
+        argv: ['openkit-worker-shim'],
+        workingDirectory,
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
       },
-      agent: {
-        agentId: agent.agentId,
-        profileId: agent.profileId,
-        displayName: agent.displayName,
-        runtimeKind: manifest.runtime.kind,
-        // Unverified author label; measured harness identity is the binding-time image digest.
-        runtimeVersion: manifest.runtime.version ?? 'unversioned',
-        profileKind: null,
-        instructions: [],
-        capabilityRequests: [],
+      process: {},
+      session: {
+        reuse: 'same-launch',
+        resumeHandleRef: null,
       },
-      runtime: {
-        environment: resolvePublicNativeEnvironment(
-          input.coreDb,
-          manifest,
-          input.readNanoHostEnvironment
-        ),
-        image: resolveRuntimeImage(manifest.runtime.image),
-        binaries: manifest.runtime.binaries,
-        command: {
-          argv: ['openkit-worker-shim'],
-          workingDirectory,
-          stdin: 'ignore',
-          stdout: 'pipe',
-          stderr: 'pipe',
+    },
+    workspace: {
+      root: workspaceRoot,
+      inputs: workspaceInputs,
+      generatedFiles: [
+        {
+          access: 'read-only',
+          contentRef: `agent-environment-package://${snapshotId}`,
+          id: 'agent-environment-package',
+          target: workerPackagePath,
         },
-        process: {},
-        session: {
-          reuse: 'same-launch',
-          resumeHandleRef: null,
-        },
-      },
-      workspace: {
-        root: workspaceRoot,
-        inputs: workspaceInputs,
-        generatedFiles: [
-          {
-            access: 'read-only',
-            contentRef: `agent-environment-package://${snapshotId}`,
-            id: 'agent-environment-package',
-            target: workerPackagePath,
-          },
-        ],
-        outputs: input.workspaceRoots
-          .filter((root) => root.access === 'read-write')
-          .map((root) => ({
-            id: `${root.id}-output`,
-            path: root.workerPath,
-            registerAsArtifacts: true,
-            retention: 'sync-on-turn-end',
-          })),
-      },
-      supply: {
-        skills: workerSkills,
-        mcpServers: workerMcpServers,
-        services: [],
-      },
-      control: {
-        protocol: 'openkit-worker-control-v1',
-        mode: 'sandbox-integration',
-        bindings: {
-          capabilities: {
-            pathPrefix: '/capabilities/',
-            tokenRef: 'runtime://openkit/capability-token',
-          },
-          inference: {
-            pathPrefix: '/inference/',
-            tokenRef: 'runtime://openkit/inference-token',
-          },
-          workerControl: {
-            pathPrefix: '/worker-control/',
-            tokenRef: 'runtime://openkit/worker-control-token',
-          },
-        },
-        transcript: {
-          root: capturePaths.root,
-          eventsPath: capturePaths.eventsPath,
-          itemsPath: capturePaths.itemsPath,
-          flush: 'line',
-          import: 'turn-end',
-          required: true,
-          ...(runtimeProvenanceRequired
-            ? {
-                runtimeProvenance: {
-                  maxStreamCount: 64,
-                  maxTotalBytes: 256 * 1024 * 1024,
-                  nativeOriginIndexPath: capturePaths.nativeOriginIndexPath,
-                  rawStreamsRoot: capturePaths.rawStreamsRoot,
-                  streamManifestPath: capturePaths.streamManifestPath,
-                },
-              }
-            : {}),
-        },
-        channels: {
-          events: 'batch',
-          artifacts: 'batch',
-          heartbeats: true,
-          logs: 'summary-only',
-        },
-        events: [
-          'worker.ready',
-          'worker.heartbeat',
-          'item.created',
-          'artifact.created',
-          'turn.completed',
-          'turn.failed',
-        ],
-        adapter: {
-          kind: 'openkit-worker-shim',
-          targetRuntime: manifest.runtime.adapter,
-        },
-      },
-      capabilities: {
-        protocol: 'openkit-worker-capability-v1',
-        ...(workerMcpServers.length > 0
-          ? {
-              mode: 'enabled' as const,
-              routes: [
-                'mcp.list-servers' as const,
-                'mcp.list-tools' as const,
-                'mcp.call-tool' as const,
-              ],
-            }
-          : { mode: 'disabled' as const, routes: [] as const }),
-      },
-      credentials: {
-        declarations: [...credentialArtifacts.declarations],
-      },
-      vault: {
-        references: [...credentialArtifacts.vaultReferences],
-        grants: [...credentialArtifacts.vaultGrants],
-      },
-      policy: {
-        snapshotId: WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID,
-        filesystem: {
-          default: 'deny',
-          enforcement: 'openshell',
-          rules: [
-            ...input.workspaceRoots.map((root) => ({
-              id: root.id,
-              access: physical.write ? root.access : ('read-only' as const),
-              workerPath: root.workerPath,
-            })),
-            // Every native Turn reads the existing context slot, including ordinary outcome Turns.
-            // Its static access envelope must not change merely because this Turn carries S39 files.
-            {
-              access: 'read-only' as const,
-              id: CONTEXT_PACKAGE_FILESYSTEM_RULE_ID,
-              workerPath: contextRoot,
-            },
-            ...(input.workspaceRoots.length === 0 && workingDirectory.startsWith('/workspace/')
-              ? [
-                  {
-                    access: physical.write ? 'read-write' : 'read-only',
-                    id: 'openkit-working-directory',
-                    workerPath: workingDirectory,
-                  },
-                ]
-              : []),
-            ...sandboxAccess.filesystem.map((grant) => ({
-              access: physical.write ? grant.access : ('read-only' as const),
-              id: grant.id,
-              purpose: grant.purpose,
-              scope: grant.scope,
-              workerPath: grant.targetPath,
-            })),
-          ],
-        },
-        network: {
-          default: 'deny',
-          enforcement: 'openshell',
-          rules: (physical.network ? sandboxAccess.network : []).map((grant) => ({
-            action: 'allow' as const,
-            binaries: grant.binaries,
-            host:
-              'publicAccess' in grant && grant.publicAccess
-                ? canonicalPublicNetworkHost(grant.host)
-                : grant.host,
-            ...('publicAccess' in grant && grant.publicAccess
-              ? { publicAccess: { ...grant.publicAccess } }
-              : {}),
-            ...('allowEncodedSlash' in grant && grant.allowEncodedSlash !== undefined
-              ? { allowEncodedSlash: grant.allowEncodedSlash }
-              : {}),
-            id: grant.id,
-            port: grant.port,
-            protocol: grant.protocol,
-            purpose: grant.purpose,
-            ...('rules' in grant && grant.rules
-              ? { rules: grant.rules.map((rule) => ({ ...rule })) }
-              : { access: grant.access }),
-            scope: grant.scope,
-          })),
-        },
-        process: {
-          default: 'allow',
-          enforcement: 'openshell',
-          rules: [],
+      ],
+      outputs: input.workspaceRoots
+        .filter((root) => root.access === 'read-write')
+        .map((root) => ({
+          id: `${root.id}-output`,
+          path: root.workerPath,
+          registerAsArtifacts: true,
+          retention: 'sync-on-turn-end',
+        })),
+    },
+    supply: {
+      skills: workerSkills,
+      mcpServers: workerMcpServers,
+      services: [],
+    },
+    control: {
+      protocol: 'openkit-worker-control-v1',
+      mode: 'sandbox-integration',
+      bindings: {
+        capabilities: {
+          pathPrefix: '/capabilities/',
+          tokenRef: 'runtime://openkit/capability-token',
         },
         inference: {
-          mode: llmMode,
+          pathPrefix: '/inference/',
+          tokenRef: 'runtime://openkit/inference-token',
         },
-        secrets: {
-          visibility: 'none',
-        },
-        artifacts: {
-          outputsMustBeDeclared: true,
-        },
-      },
-      llm: {
-        mode: llmMode,
-        ...(input.turn.reasoningEffort !== undefined
-          ? { reasoningEffort: input.turn.reasoningEffort }
-          : {}),
-        preferredLogicalModelId: logicalModels.preferredLogicalModelId,
-        routes: logicalModels.allowed.map((logicalModel) => ({
-          credentialVisibility:
-            llmMode === 'harness' ? ('runtime-token' as const) : ('placeholder' as const),
-          endpoint:
-            llmMode === 'harness'
-              ? {
-                  kind: 'openai-compatible' as const,
-                  workerBaseUrl: 'https://chatgpt.com/backend-api',
-                }
-              : {
-                  kind: 'openai-compatible' as const,
-                  upstream: {
-                    baseUrlRef: workerProviderId,
-                    kind: 'nanocore-gateway' as const,
-                  },
-                },
-          id: logicalModel.id,
-          model: llmMode === 'harness' ? nativeModels.get(logicalModel.id)! : logicalModel.id,
-          // The resolver owns the complete coherent contract; unequal members retain these inputs.
-          ...(logicalModel.modelParameters
-            ? { modelParameters: logicalModel.modelParameters }
-            : {}),
-          ...(logicalModel.reasoningEffortLevels !== undefined
-            ? { reasoningEffortLevels: logicalModel.reasoningEffortLevels }
-            : {}),
-          providerInstanceId: llmMode === 'harness' ? 'codex-native' : workerProviderId,
-        })),
-      },
-      resources: {},
-      backend: {
-        preferred: backendRequirements?.preferred ?? 'openshell',
-        allowedKinds: backendAllowedKinds,
-        requiredCapabilities: uniqueStrings([
-          ...openShellRequiredCapabilities(),
-          'trusted-worker-inference-relay',
-          ...requiredCapabilities,
-        ]),
-        degrade: {
-          hardenedSandbox: true,
-        },
-        extensions: {
-          openshell: openShellBackendExtension(),
+        workerControl: {
+          pathPrefix: '/worker-control/',
+          tokenRef: 'runtime://openkit/worker-control-token',
         },
       },
-      extensions: {
-        openkit: {
-          turnInput,
-          workerStorage: { workSlotRef },
-        },
-      },
-    });
-    let sessionWorkspace: SessionWorkspaceMaterializationPlan;
-    try {
-      sessionWorkspace = planSessionWorkspaceMaterialization({ environmentPackage, workSlotRef });
-    } catch (error) {
-      // This planner is a pure projection of the already resolved static package and slot.
-      if (error instanceof Error) {
-        throw new DeterministicAgentPreparationError(publishedErrorMessage(error));
-      }
-      throw error;
-    }
-    // The workspace planner owns session-static layout; logical-model admission adds an exact
-    // continuity dimension without making the current preferred model a binding identity.
-    const allowedLogicalModelIds = logicalModels.allowed.map((model) => model.id).sort();
-    sessionWorkspace.compatibilityKey.digest = sha256Digest(
-      JSON.stringify({
-        sessionWorkspaceKey: sessionWorkspace.compatibilityKey.digest,
-        allowedLogicalModelIds,
-      })
-    );
-    const materializedWorkspaceInputs = environmentPackage.workspace.inputs.map(
-      (workspaceInput) => {
-        const materializationInput = sessionWorkspace.materialization.inputs.find(
-          (candidate) => candidate.inputId === workspaceInput.id
-        );
-        const slot = sessionWorkspace.layout.slots.find(
-          (candidate) => candidate.id === materializationInput?.slotId
-        );
-
-        if (!slot) {
-          throw new Error(`Session workspace target missing for input: ${workspaceInput.id}`);
-        }
-
-        return {
-          ...workspaceInput,
-          target: slot.path,
-        };
-      }
-    );
-    const materializedTargets = new Map(
-      materializedWorkspaceInputs.map((workspaceInput) => [
-        workspaceInput.id,
-        workspaceInput.target,
-      ])
-    );
-    const openkitExtensions = environmentPackage.extensions.openkit as Record<string, unknown>;
-
-    return parseAgentEnvironmentPlanningFields({
-      ...environmentPackage,
-      workspace: {
-        ...environmentPackage.workspace,
-        inputs: materializedWorkspaceInputs,
-        outputs: [
-          ...environmentPackage.workspace.outputs.map((output) => {
-            const rootId = output.id.endsWith('-output')
-              ? output.id.slice(0, -'-output'.length)
-              : null;
-            const target = rootId ? materializedTargets.get(rootId) : undefined;
-            return target ? { ...output, path: target } : output;
-          }),
-          {
-            // Authored roots retain `${id}-output`; this fixed identity cannot share that suffix.
-            id: 'turn-output-root',
-            path: sessionWorkspace.layout.slots.find((slot) => slot.id === 'turn-output')!.path,
-            registerAsArtifacts: true,
-            retention: 'sync-on-turn-end',
-          },
-        ],
-      },
-      policy: {
-        ...environmentPackage.policy,
-        ...(environmentPackage.policy.filesystem
+      transcript: {
+        root: capturePaths.root,
+        eventsPath: capturePaths.eventsPath,
+        itemsPath: capturePaths.itemsPath,
+        flush: 'line',
+        import: 'turn-end',
+        required: true,
+        ...(runtimeProvenanceRequired
           ? {
-              filesystem: {
-                ...environmentPackage.policy.filesystem,
-                rules: environmentPackage.policy.filesystem.rules.map((rule) => {
-                  if (!rule || typeof rule !== 'object' || !('id' in rule)) return rule;
-                  const target = materializedTargets.get(String(rule.id));
-                  return target ? { ...rule, workerPath: target } : rule;
-                }),
+              runtimeProvenance: {
+                maxStreamCount: 64,
+                maxTotalBytes: 256 * 1024 * 1024,
+                nativeOriginIndexPath: capturePaths.nativeOriginIndexPath,
+                rawStreamsRoot: capturePaths.rawStreamsRoot,
+                streamManifestPath: capturePaths.streamManifestPath,
               },
             }
           : {}),
       },
-      extensions: {
-        ...environmentPackage.extensions,
-        openkit: {
-          ...openkitExtensions,
-          sessionWorkspace,
-        },
+      channels: {
+        events: 'batch',
+        artifacts: 'batch',
+        heartbeats: true,
+        logs: 'summary-only',
       },
-    });
-  };
-  if (credentialArtifacts instanceof Promise) {
-    return credentialArtifacts.then(async (resolved) => {
-      await yieldToMain();
-      return finish(resolved);
-    });
+      events: [
+        'worker.ready',
+        'worker.heartbeat',
+        'item.created',
+        'artifact.created',
+        'turn.completed',
+        'turn.failed',
+      ],
+      adapter: {
+        kind: 'openkit-worker-shim',
+        targetRuntime: manifest.runtime.adapter,
+      },
+    },
+    capabilities: {
+      protocol: 'openkit-worker-capability-v1',
+      ...(workerMcpServers.length > 0
+        ? {
+            mode: 'enabled' as const,
+            routes: [
+              'mcp.list-servers' as const,
+              'mcp.list-tools' as const,
+              'mcp.call-tool' as const,
+            ],
+          }
+        : { mode: 'disabled' as const, routes: [] as const }),
+    },
+    credentials: {
+      declarations: [...credentialArtifacts.declarations],
+    },
+    vault: {
+      references: [...credentialArtifacts.vaultReferences],
+      grants: [...credentialArtifacts.vaultGrants],
+    },
+    policy: {
+      snapshotId: WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID,
+      filesystem: {
+        default: 'deny',
+        enforcement: 'openshell',
+        rules: [
+          ...input.workspaceRoots.map((root) => ({
+            id: root.id,
+            access: physical.write ? root.access : ('read-only' as const),
+            workerPath: root.workerPath,
+          })),
+          // Every native Turn reads the existing context slot, including ordinary outcome Turns.
+          // Its static access envelope must not change merely because this Turn carries S39 files.
+          {
+            access: 'read-only' as const,
+            id: CONTEXT_PACKAGE_FILESYSTEM_RULE_ID,
+            workerPath: contextRoot,
+          },
+          ...(input.workspaceRoots.length === 0 && workingDirectory.startsWith('/workspace/')
+            ? [
+                {
+                  access: physical.write ? 'read-write' : 'read-only',
+                  id: 'openkit-working-directory',
+                  workerPath: workingDirectory,
+                },
+              ]
+            : []),
+          ...sandboxAccess.filesystem.map((grant) => ({
+            access: physical.write ? grant.access : ('read-only' as const),
+            id: grant.id,
+            purpose: grant.purpose,
+            scope: grant.scope,
+            workerPath: grant.targetPath,
+          })),
+        ],
+      },
+      network: {
+        default: 'deny',
+        enforcement: 'openshell',
+        rules: (physical.network ? sandboxAccess.network : []).map((grant) => ({
+          action: 'allow' as const,
+          binaries: grant.binaries,
+          host:
+            'publicAccess' in grant && grant.publicAccess
+              ? canonicalPublicNetworkHost(grant.host)
+              : grant.host,
+          ...('publicAccess' in grant && grant.publicAccess
+            ? { publicAccess: { ...grant.publicAccess } }
+            : {}),
+          ...('allowEncodedSlash' in grant && grant.allowEncodedSlash !== undefined
+            ? { allowEncodedSlash: grant.allowEncodedSlash }
+            : {}),
+          id: grant.id,
+          port: grant.port,
+          protocol: grant.protocol,
+          purpose: grant.purpose,
+          ...('rules' in grant && grant.rules
+            ? { rules: grant.rules.map((rule) => ({ ...rule })) }
+            : { access: grant.access }),
+          scope: grant.scope,
+        })),
+      },
+      process: {
+        default: 'allow',
+        enforcement: 'openshell',
+        rules: [],
+      },
+      inference: {
+        mode: llmMode,
+      },
+      secrets: {
+        visibility: 'none',
+      },
+      artifacts: {
+        outputsMustBeDeclared: true,
+      },
+    },
+    llm: {
+      mode: llmMode,
+      ...(input.turn.reasoningEffort !== undefined
+        ? { reasoningEffort: input.turn.reasoningEffort }
+        : {}),
+      preferredLogicalModelId: logicalModels.preferredLogicalModelId,
+      routes: logicalModels.allowed.map((logicalModel) => ({
+        credentialVisibility:
+          llmMode === 'harness' ? ('runtime-token' as const) : ('placeholder' as const),
+        endpoint:
+          llmMode === 'harness'
+            ? {
+                kind: 'openai-compatible' as const,
+                workerBaseUrl: 'https://chatgpt.com/backend-api',
+              }
+            : {
+                kind: 'openai-compatible' as const,
+                upstream: {
+                  baseUrlRef: workerProviderId,
+                  kind: 'nanocore-gateway' as const,
+                },
+              },
+        id: logicalModel.id,
+        model: llmMode === 'harness' ? nativeModels.get(logicalModel.id)! : logicalModel.id,
+        // The resolver owns the complete coherent contract; unequal members retain these inputs.
+        ...(logicalModel.modelParameters ? { modelParameters: logicalModel.modelParameters } : {}),
+        ...(logicalModel.reasoningEffortLevels !== undefined
+          ? { reasoningEffortLevels: logicalModel.reasoningEffortLevels }
+          : {}),
+        providerInstanceId: llmMode === 'harness' ? 'codex-native' : workerProviderId,
+      })),
+    },
+    resources: {},
+    backend: {
+      preferred: backendRequirements?.preferred ?? 'openshell',
+      allowedKinds: backendAllowedKinds,
+      requiredCapabilities: uniqueStrings([
+        ...openShellRequiredCapabilities(),
+        'trusted-worker-inference-relay',
+        ...requiredCapabilities,
+      ]),
+      degrade: {
+        hardenedSandbox: true,
+      },
+      extensions: {
+        openshell: openShellBackendExtension(),
+      },
+    },
+    extensions: {
+      openkit: {
+        turnInput,
+        workerStorage: { workSlotRef },
+      },
+    },
+  });
+  let sessionWorkspace: SessionWorkspaceMaterializationPlan;
+  try {
+    sessionWorkspace = planSessionWorkspaceMaterialization({ environmentPackage, workSlotRef });
+  } catch (error) {
+    // This planner is a pure projection of the already resolved static package and slot.
+    if (error instanceof Error) {
+      throw new DeterministicAgentPreparationError(publishedErrorMessage(error));
+    }
+    throw error;
   }
-  if (credentialResolution === 'materialize' || yieldBeforeParse) {
-    return yieldToMain().then(() => finish(credentialArtifacts));
-  }
-  return finish(credentialArtifacts);
+  // The workspace planner owns session-static layout; logical-model admission adds an exact
+  // continuity dimension without making the current preferred model a binding identity.
+  const allowedLogicalModelIds = logicalModels.allowed.map((model) => model.id).sort();
+  sessionWorkspace.compatibilityKey.digest = sha256Digest(
+    JSON.stringify({
+      sessionWorkspaceKey: sessionWorkspace.compatibilityKey.digest,
+      allowedLogicalModelIds,
+    })
+  );
+  const materializedWorkspaceInputs = environmentPackage.workspace.inputs.map((workspaceInput) => {
+    const materializationInput = sessionWorkspace.materialization.inputs.find(
+      (candidate) => candidate.inputId === workspaceInput.id
+    );
+    const slot = sessionWorkspace.layout.slots.find(
+      (candidate) => candidate.id === materializationInput?.slotId
+    );
+
+    if (!slot) {
+      throw new Error(`Session workspace target missing for input: ${workspaceInput.id}`);
+    }
+
+    return {
+      ...workspaceInput,
+      target: slot.path,
+    };
+  });
+  const materializedTargets = new Map(
+    materializedWorkspaceInputs.map((workspaceInput) => [workspaceInput.id, workspaceInput.target])
+  );
+  const openkitExtensions = environmentPackage.extensions.openkit as Record<string, unknown>;
+
+  return parseAgentEnvironmentPlanningFields({
+    ...environmentPackage,
+    workspace: {
+      ...environmentPackage.workspace,
+      inputs: materializedWorkspaceInputs,
+      outputs: [
+        ...environmentPackage.workspace.outputs.map((output) => {
+          const rootId = output.id.endsWith('-output')
+            ? output.id.slice(0, -'-output'.length)
+            : null;
+          const target = rootId ? materializedTargets.get(rootId) : undefined;
+          return target ? { ...output, path: target } : output;
+        }),
+        {
+          // Authored roots retain `${id}-output`; this fixed identity cannot share that suffix.
+          id: 'turn-output-root',
+          path: sessionWorkspace.layout.slots.find((slot) => slot.id === 'turn-output')!.path,
+          registerAsArtifacts: true,
+          retention: 'sync-on-turn-end',
+        },
+      ],
+    },
+    policy: {
+      ...environmentPackage.policy,
+      ...(environmentPackage.policy.filesystem
+        ? {
+            filesystem: {
+              ...environmentPackage.policy.filesystem,
+              rules: environmentPackage.policy.filesystem.rules.map((rule) => {
+                if (!rule || typeof rule !== 'object' || !('id' in rule)) return rule;
+                const target = materializedTargets.get(String(rule.id));
+                return target ? { ...rule, workerPath: target } : rule;
+              }),
+            },
+          }
+        : {}),
+    },
+    extensions: {
+      ...environmentPackage.extensions,
+      openkit: {
+        ...openkitExtensions,
+        sessionWorkspace,
+      },
+    },
+  });
 }
 
 /**

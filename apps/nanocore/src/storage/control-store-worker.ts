@@ -131,6 +131,7 @@ import {
 } from '../runtime/goal-owner.js';
 import { StoredGoalCompletionCandidateV1Schema } from '../runtime/goal-retained-v1.js';
 import { IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
+import { hasNanoHostAttemptPreEffectProof } from '../runtime/nanohost-attempt-recovery.js';
 import {
   acknowledgeNanoHostHarnessResult,
   drainNanoHostSandboxAdmission,
@@ -5532,6 +5533,33 @@ const transactionHandlers: {
       );
     } else {
       if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+      // A restart inspection is only a candidate. Recheck the physical evidence in the deciding turn.
+      if (
+        input.kind === 'close-without-effects' &&
+        (input.cause === 'restart-before-effects' || input.cause === 'observation_limit_reached')
+      ) {
+        const core = owner.scopeDb;
+        const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
+        if (attempt.backendId === 'nanohost' && attempt.phase === 'open') {
+          const path = serverStoragePath(core.dataRoot, 'nanohost');
+          const peer = databases.get(`server-owner:${path}`);
+          if (
+            !peer ||
+            peer.serverOwner !== 'nanohost' ||
+            peer.path !== path ||
+            peer.closing ||
+            peer.poisoned ||
+            !withCurrentPeerRead(path, peer.identity, (native) =>
+              drizzle(native).transaction(() =>
+                hasNanoHostAttemptPreEffectProof(core, input.attemptId, { sqlite: native })
+              )
+            )
+          )
+            throw new ExecutionAttemptRefusal(
+              'Restart closure requires current Native no-effect proof.'
+            );
+        }
+      }
       result = request.nanoHostRecoveryClose
         ? applyNanoHostRecoveryClose(owner, request)
         : applyControlExecutionAttempt(owner.scopeDb, input, request.content);
