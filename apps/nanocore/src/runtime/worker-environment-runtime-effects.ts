@@ -114,7 +114,7 @@ export interface WorkerEnvironmentRuntimeEffects {
   readonly inspectStorage: WorkerStorageInspector;
   /** Purges one already-marked exact Core association. */
   purgeStorage(input: {
-    readonly authorize: () => boolean;
+    readonly authorize: () => boolean | Promise<boolean>;
     readonly binding: WorkerStorageBinding;
     readonly commandRequestId: string;
     readonly volumeTarget?: NonNullable<HostStorageRunRequest['volumeTarget']>;
@@ -321,7 +321,13 @@ export function createWorkerEnvironmentRuntimeEffects(
     },
 
     async purgeStorage(input) {
-      requireAuthorized(input.authorize);
+      const assertPurge = () => {
+        const allowed = input.authorize();
+        if (typeof allowed === 'boolean') return requireAuthorized(() => allowed);
+        return allowed.then((current) => requireAuthorized(() => current));
+      };
+      const check = assertPurge();
+      if (check) await check;
       if (input.binding.state !== 'purge-pending') {
         throw new Error('Worker storage is not reserved for purge.');
       }
@@ -339,7 +345,7 @@ export function createWorkerEnvironmentRuntimeEffects(
         reply = await dispatch.objectExchange.runStorageObject({
           operation: kind,
           objectId: requestId,
-          beforeDelivery: deliveryAuthority(input.authorize),
+          beforeDelivery: () => assertPurge,
           spec: {
             operation: 'purge',
             attachmentGeneration: input.binding.attachmentGeneration,
@@ -413,11 +419,13 @@ async function settleDeletedWorkspaceVolume(input: {
   readonly workspaceId: string;
   readonly storageRef: string;
   readonly effects: Pick<WorkerEnvironmentRuntimeEffects, 'purgeStorage'>;
-  readonly readBinding: () => WorkerStorageBinding | null;
-  readonly readTarget: (runtimeTargetId: string) => VolumeEraseTarget | null;
+  readonly readEvidence: () => Promise<{
+    readonly binding: WorkerStorageBinding | null;
+    readonly target: VolumeEraseTarget | null;
+  }>;
   readonly settle: (binding: WorkerStorageBinding, result: VolumeErasure) => Promise<unknown>;
 }): Promise<boolean> {
-  const binding = input.readBinding();
+  const { binding, target } = await input.readEvidence();
   if (
     !binding ||
     binding.workspaceId !== input.workspaceId ||
@@ -434,7 +442,6 @@ async function settleDeletedWorkspaceVolume(input: {
   const deadline = Date.parse(binding.deleteDeadlineAt ?? '');
   if (!binding.deleteRequestId || !Number.isFinite(deadline) || deadline <= Date.now())
     return lose('unresolved-cleanup');
-  const target = input.readTarget(binding.runtimeTargetId);
   if (target?.fenced) return lose('unresolved-cleanup');
   if (target?.receiptStoreId && target.receiptStoreId !== binding.hostStoreId)
     return lose('store-mismatch');
@@ -452,18 +459,21 @@ async function settleDeletedWorkspaceVolume(input: {
     physicalEpoch: target.physicalEpoch,
     hostStoreId: binding.hostStoreId,
   };
-  const authorize = () => {
-    const current = input.readBinding();
-    const host = input.readTarget(binding.runtimeTargetId);
+  const authorize = async () => {
+    const { binding: current, target: host } = await input.readEvidence();
     return (
       !!current &&
       current.workspaceId === input.workspaceId &&
+      current.runtimeTargetId === target.targetId &&
+      current.deploymentId === target.deploymentId &&
       current.state === 'purge-pending' &&
       current.revision === binding.revision &&
       current.deleteRequestId === binding.deleteRequestId &&
       current.hostStoreId === binding.hostStoreId &&
       current.attachmentGeneration === binding.attachmentGeneration &&
       !!host?.ready &&
+      host.targetId === target.targetId &&
+      host.deploymentId === target.deploymentId &&
       host.predecessorFenced &&
       host.connectionGeneration === target.connectionGeneration &&
       host.physicalEpoch === target.physicalEpoch &&
@@ -487,12 +497,12 @@ async function settleDeletedWorkspaceVolume(input: {
     if (
       error instanceof NanoHostEffectNotEnqueuedError ||
       (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) ||
-      !authorize()
+      !(await authorize())
     )
       return false;
     throw error;
   }
-  if (!authorize()) return false;
+  if (!(await authorize())) return false;
   if (result.storageRef !== binding.storageRef || result.state !== 'purged')
     return lose('unresolved-cleanup');
   await input.settle(binding, {

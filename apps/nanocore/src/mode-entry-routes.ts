@@ -3999,6 +3999,10 @@ export function createConversationService({
 
       /** Validates the objective before creating receiving work through the existing product Turn owner. */
       const startSelectedWorker = async (): Promise<ConversationCommandResult> => {
+        const residents =
+          acceptedTarget.kind === 'running-worker'
+            ? await listResidentWorkers(coreDb!, workspaceId)
+            : [];
         // The confirmed file handoff admits this exact brief and verified originals.
         // The receiving Thread below has no access to the private source history.
         const confirmedFileHandoff =
@@ -4043,7 +4047,7 @@ export function createConversationService({
             acceptedTarget.targetRef.slice('warm-worker:'.length).split(':', 1)[0] ?? ''
           );
         } else if (acceptedTarget.kind === 'running-worker') {
-          const session = listResidentWorkers(coreDb!, workspaceId)
+          const session = residents
             .filter((row) => !row.occupied && row.state === 'claimed')
             .find(
               (candidate) =>

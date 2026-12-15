@@ -16,7 +16,6 @@ import { z } from 'zod';
 import {
   type CoreIdleDeleteReceipt,
   CoreIdleDeleteReceiptSchema,
-  type ExecutionJournalIntent,
   type ExecutionStepRef,
 } from '../runtime/execution-step-journal.js';
 import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
@@ -37,6 +36,7 @@ import {
 } from './core-write-ports.js';
 import type { CoreDb } from './db.js';
 import { SchedulerExecutionAttemptSchema } from './execution-attempt-codecs.js';
+import type { HostDesiredSyncObligationHooks } from './nanohost-desired-objects-native.js';
 import {
   ControlWorkerFinalStatusInputSchema,
   ControlWorkerFinalStatusPayloadSchema,
@@ -746,7 +746,7 @@ export interface CoreJournalDesiredBridge {
   readonly applyDesiredObjectsMutation: (
     sqlite: Database.Database,
     rawInput: ControlNanoHostDesiredObjectsInput,
-    obligationHooks: unknown,
+    obligationHooks: HostDesiredSyncObligationHooks,
     observedAt?: string
   ) => ControlNanoHostDesiredObjectsResult;
   readonly readDesiredObject: (
@@ -761,7 +761,7 @@ export interface CoreJournalDesiredBridge {
       readonly objectId: string;
       readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
     },
-    obligationHooks?: unknown
+    obligationHooks: HostDesiredSyncObligationHooks
   ) => unknown;
   readonly buildObligationHooks: (
     db: CoreDb,
@@ -772,7 +772,7 @@ export interface CoreJournalDesiredBridge {
     },
     hooks: CoreJournalWorkerHooks,
     nanoHost?: NanoHostCoreReads
-  ) => unknown;
+  ) => HostDesiredSyncObligationHooks;
   readonly applyCoreImageResult: (
     db: CoreDb,
     input: ControlCoreImageResult,
@@ -780,20 +780,8 @@ export interface CoreJournalDesiredBridge {
     expectedTarget?: unknown,
     decision?: DesiredStepTransition
   ) => string;
-  readonly abandonCoreImage: (
-    db: CoreDb,
-    ref: ExecutionStepRef,
-    accepted: boolean,
-    decision: DesiredStepTransition
-  ) => void;
-  readonly settleIdleDelete: (
-    db: CoreDb,
-    intent: ExecutionJournalIntent,
-    outcome: Record<string, unknown>,
-    receipt: CoreIdleDeleteReceipt,
-    decision: DesiredStepTransition,
-    settleIdleDelete: (...args: never[]) => unknown
-  ) => void;
+  readonly abandonCoreImage: (db: CoreDb, ref: ExecutionStepRef, accepted: boolean) => void;
+
   readonly verifyFreshNativeIdleResident: (input: {
     readonly db: CoreDb;
     readonly nativePath: string;
@@ -838,7 +826,7 @@ export interface CoreJournalDesiredBridge {
   readonly withdrawCancelledImageDesiredObject: (
     db: CoreDb,
     ref: ExecutionStepRef,
-    obligationHooks?: unknown
+    obligationHooks: HostDesiredSyncObligationHooks
   ) => void;
   readonly commitRetirementInspectionSettlement: (
     core: CoreDb,

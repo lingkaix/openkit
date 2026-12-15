@@ -1,24 +1,19 @@
 import { randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type Database from 'better-sqlite3';
+
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { abandonCoreImageJournal } from '../runtime/core-journal-records.js';
 import {
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
   decodeExecutionJournalSpan,
-  executionJournalProcessWitness,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
   settleExecutionJournalStep,
   writeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
-import type {
-  CoreIdleDeleteReceipt,
-  ExecutionJournalIntent,
-  ExecutionStepRef,
-} from '../runtime/execution-step-journal.js';
+import type { ExecutionStepRef } from '../runtime/execution-step-journal.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import type { NanoHostParticipantOwner } from '../runtime/nanohost-harness-records.js';
 import { commandInputHash } from './control-store-input.js';
@@ -44,7 +39,6 @@ import {
 } from './host-desired-obligations.js';
 import {
   applyNanoHostDesiredObjectsMutation,
-  type HostDesiredSyncObligationHooks,
   readNanoHostDesiredObject,
   reconcileNativeHandoffOutboxInTx,
 } from './nanohost-desired-objects-native.js';
@@ -382,33 +376,6 @@ export function verifyFreshNativeIdleResident(params: {
   }
 }
 
-export function settleIdleDeleteWithDecision(
-  db: CoreDb,
-  intent: ExecutionJournalIntent,
-  outcome: Record<string, unknown>,
-  receipt: CoreIdleDeleteReceipt,
-  _decision: DesiredStepTransition,
-  settleIdleDelete: Parameters<typeof createCoreHostObligationHooks>[1]['settleIdleDelete']
-): void {
-  settleIdleDelete(
-    db,
-    { ...intent, control: { ...intent.control, outputRefs: [] } },
-    'failureCode' in outcome ? 'failed' : 'completed',
-    commandInputHash(outcome),
-    executionJournalProcessWitness(),
-    receipt
-  );
-}
-
-export function abandonCoreImageWithDecision(
-  db: CoreDb,
-  ref: ExecutionStepRef,
-  accepted: boolean,
-  decision: DesiredStepTransition
-): void {
-  abandonCoreImageJournal(db, ref, accepted, decision);
-}
-
 /** Builds the frozen worker-only desired-object and obligation bridge for Core journal handlers. */
 export function createCoreJournalDesiredBridge(
   pinnedReady: HostTenureBinding | null,
@@ -428,7 +395,7 @@ export function createCoreJournalDesiredBridge(
       applyNanoHostDesiredObjectsMutation(
         sqlite,
         rawInput,
-        obligationHooks as HostDesiredSyncObligationHooks,
+        obligationHooks,
         pinnedReady,
         observedAt,
         rawInput.kind === 'apply-sync'
@@ -436,12 +403,7 @@ export function createCoreJournalDesiredBridge(
           : null
       ),
     readDesiredObject: readNanoHostDesiredObject,
-    reconcileOutbox: (sqlite, input, obligationHooks) =>
-      reconcileNativeHandoffOutboxInTx(
-        sqlite,
-        input,
-        obligationHooks as HostDesiredSyncObligationHooks | undefined
-      ),
+    reconcileOutbox: reconcileNativeHandoffOutboxInTx,
     buildObligationHooks: (db, writers, nanoHost, hooks) =>
       buildCoreHostObligationHooksForJournal(
         db,
@@ -457,25 +419,11 @@ export function createCoreJournalDesiredBridge(
         expectedTarget as Parameters<typeof applyCoreImageResultInDb>[3],
         decision
       ),
-    abandonCoreImage: abandonCoreImageWithDecision,
-    settleIdleDelete: (db, intent, outcome, receipt, decision, settleIdleDelete) =>
-      settleIdleDeleteWithDecision(
-        db,
-        intent,
-        outcome,
-        receipt,
-        decision,
-        settleIdleDelete as Parameters<typeof settleIdleDeleteWithDecision>[5]
-      ),
+    abandonCoreImage: abandonCoreImageJournal,
     verifyFreshNativeIdleResident,
     evaluateRetainedExactStopForIdleDelete,
     isImageDesiredObjectAlreadyObservable,
-    withdrawCancelledImageDesiredObject: (db, ref, obligationHooks) =>
-      withdrawCancelledImageDesiredObject(
-        db,
-        ref,
-        obligationHooks as HostDesiredSyncObligationHooks
-      ),
+    withdrawCancelledImageDesiredObject,
     commitRetirementInspectionSettlement: (core, original, receipt, writers) =>
       commitRetirementInspectionSettlementInDb(
         core,

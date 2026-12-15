@@ -358,24 +358,115 @@ function validatePreparedImageIdentityFromMeta(meta: Record<string, unknown> | n
 }
 
 /**
+ * B-F7 / B-F9: Locates the durable Core `image.acquire` execution step for `requestId` directly
+ * from `control_executions` + `control_execution_steps` (independent of any mirror in
+ * `host_desired_objects.settlement_meta_json`).
+ */
+function findDurableImageAcquireStepRef(
+  db: CoreDb,
+  requestId: string
+):
+  | { readonly kind: 'none' }
+  | { readonly kind: 'ambiguous' }
+  | { readonly kind: 'found'; readonly executionId: string; readonly stepId: string } {
+  const rows = drizzle(db.sqlite)
+    .select({
+      executionId: controlExecutionSteps.executionId,
+      stepId: controlExecutionSteps.stepId,
+      invocationJson: controlExecutionSteps.invocationJson,
+    })
+    .from(controlExecutionSteps)
+    .innerJoin(controlExecutions, eq(controlExecutions.id, controlExecutionSteps.executionId))
+    .where(eq(controlExecutions.definitionVersion, CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION))
+    .all();
+  const matches: Array<{ readonly executionId: string; readonly stepId: string }> = [];
+  for (const row of rows) {
+    try {
+      const invocation = JSON.parse(row.invocationJson) as {
+        readonly carriage?: { readonly operation?: unknown; readonly requestId?: unknown };
+      };
+      if (
+        invocation.carriage?.operation === 'image.acquire' &&
+        invocation.carriage?.requestId === requestId
+      ) {
+        matches.push({ executionId: row.executionId, stepId: row.stepId });
+      }
+    } catch {
+      // Unparseable invocationJson cannot match by carriage.requestId here.
+    }
+  }
+  if (matches.length === 0) return { kind: 'none' };
+  if (matches.length > 1) return { kind: 'ambiguous' };
+  const match = matches[0]!;
+  return { kind: 'found', executionId: match.executionId, stepId: match.stepId };
+}
+
+function resolveDurableImageAcquireBinding(
+  db: CoreDb,
+  input: {
+    readonly targetId: string;
+    readonly objectId: string;
+    readonly meta: Record<string, unknown> | null;
+  }
+): ReturnType<typeof resolveCoreExecutionStepBinding> {
+  const rawRef = input.meta?.originalExecutionRef;
+  if (rawRef !== undefined && rawRef !== null) {
+    return resolveCoreExecutionStepBinding(db, {
+      kind: 'image.acquire',
+      targetId: input.targetId,
+      objectId: input.objectId,
+      meta: input.meta,
+      requireOpen: false,
+      expectedImageReference: null,
+      expectedAuthoritativeReady: null,
+    });
+  }
+  const durable = findDurableImageAcquireStepRef(db, input.objectId);
+  if (durable.kind === 'none') return { kind: 'none' };
+  if (durable.kind === 'ambiguous') {
+    return {
+      kind: 'invalid',
+      reason: `Multiple Core image.acquire execution steps exist for requestId ${input.objectId}.`,
+    };
+  }
+  return resolveCoreExecutionStepBinding(db, {
+    kind: 'image.acquire',
+    targetId: input.targetId,
+    objectId: input.objectId,
+    meta: {
+      ...(input.meta ?? {}),
+      originalExecutionRef: {
+        executionId: durable.executionId,
+        stepId: durable.stepId,
+      },
+    },
+    requireOpen: false,
+    expectedImageReference: null,
+    expectedAuthoritativeReady: null,
+  });
+}
+
+/**
  * B-4 / B-5: Resolves `meta.originalExecutionRef` directly against `control_executions` AND
  * `control_execution_steps`. Distinguishes valid absence (`none`), verified fact-table binding
  * (`bound`), and invalid/mismatched/missing reference (`invalid`). Missing step target never matches.
  */
 function resolveCoreExecutionStepBinding(
   db: CoreDb,
-  input: {
-    readonly kind: 'image.build' | 'image.acquire' | 'sandbox.allocate';
-    readonly targetId: string;
-    readonly objectId: string;
-    readonly meta: Record<string, unknown> | null;
-    readonly requireOpen?: boolean | undefined;
-    readonly expectedImageReference?: string | undefined;
-    readonly expectedCreateRequestId?: string | undefined;
-  }
+  input: Parameters<HostDesiredSyncObligationHooks['resolveExecutionStepBinding']>[0]
 ): ResolvedCoreExecutionStepBinding {
   const rawRef = input.meta?.originalExecutionRef;
   if (rawRef === undefined || rawRef === null) {
+    // B-F9: A bound Core image.acquire intent cannot be readmitted without its originalExecutionRef.
+    if (input.kind === 'image.acquire') {
+      const durable = findDurableImageAcquireStepRef(db, input.objectId);
+      if (durable.kind !== 'none') {
+        return {
+          kind: 'invalid',
+          reason: `Core image.acquire execution step exists for requestId ${input.objectId}; admission cannot omit originalExecutionRef.`,
+        };
+      }
+    }
     return { kind: 'none' };
   }
   if (input.kind === 'image.build') {
@@ -457,7 +548,7 @@ function resolveCoreExecutionStepBinding(
         reason: `Core execution step target (${stepTargetId ?? 'missing'}) does not match target ${input.targetId}.`,
       };
     }
-    if (input.expectedImageReference !== undefined) {
+    if (input.expectedImageReference !== null) {
       if (step.carriage.imageReference !== input.expectedImageReference) {
         return {
           kind: 'invalid',
@@ -480,6 +571,21 @@ function resolveCoreExecutionStepBinding(
         return {
           kind: 'invalid',
           reason: `Core execution step (${executionId}/${stepId}) inputRefs do not match prepared image metadata.`,
+        };
+      }
+    }
+    if (input.expectedAuthoritativeReady !== null) {
+      const ready = input.expectedAuthoritativeReady;
+      const expectedTargetAuthority = `image-acquire-target/v1:${commandInputHash({
+        targetId: ready.targetId,
+        identityId: ready.identityId,
+        deploymentId: ready.deploymentId,
+        physicalEpoch: ready.physicalEpoch,
+      })}`;
+      if (!step.control.authorityRefs.includes(expectedTargetAuthority)) {
+        return {
+          kind: 'invalid',
+          reason: `Core execution step (${executionId}/${stepId}) authorityRefs disagree with current authoritative Ready target/epoch.`,
         };
       }
     }
@@ -526,13 +632,26 @@ function resolveCoreExecutionStepBinding(
     };
   }
   if (
-    input.expectedCreateRequestId !== undefined &&
-    (step.carriage.requestId !== input.expectedCreateRequestId ||
-      root.workId !== input.expectedCreateRequestId)
+    step.carriage.requestId !== input.expectedCreateRequestId ||
+    root.workId !== input.expectedCreateRequestId
   ) {
     return {
       kind: 'invalid',
       reason: `Core sandbox allocation step (${executionId}/${stepId}) createRequestId (${step.carriage.requestId}) does not match ${input.expectedCreateRequestId}.`,
+    };
+  }
+  if (typeof step.control.attemptId !== 'string' || step.control.attemptId.length === 0) {
+    return {
+      kind: 'invalid',
+      reason: `Core sandbox allocation step (${executionId}/${stepId}) is missing attemptId.`,
+    };
+  }
+  try {
+    requireSchedulerExecutionAttempt(db, step.control.attemptId);
+  } catch {
+    return {
+      kind: 'invalid',
+      reason: `Core sandbox allocation step (${executionId}/${stepId}) references missing scheduler execution attempt ${step.control.attemptId}.`,
     };
   }
   if (input.requireOpen && (root.phase === 'closed' || step.state !== 'intent')) {
@@ -588,8 +707,8 @@ function idleDeleteOccurrenceMatchesScope(
   scope: {
     readonly targetId: string;
     readonly incarnationId: string;
-    readonly sandboxBindingRef?: string | undefined;
-    readonly attemptId?: string | undefined;
+    readonly sandboxBindingRef: string | null;
+    readonly attemptId: string | null;
   }
 ): boolean {
   if (
@@ -599,7 +718,7 @@ function idleDeleteOccurrenceMatchesScope(
     return false;
   }
   if (
-    scope.sandboxBindingRef &&
+    scope.sandboxBindingRef !== null &&
     occurrence.original.carriage.bindingRef !== scope.sandboxBindingRef
   ) {
     return false;
@@ -619,25 +738,24 @@ function idleDeleteOccurrenceMatchesScope(
 
 function retirementInspectionMatchesScope(
   original: NonNullable<ReturnType<typeof readRetirementInspectionIntentForSync>>,
-  scope?: {
+  scope: {
     readonly targetId: string;
-    readonly storageRef?: string | undefined;
-    readonly attachmentGeneration?: number | undefined;
+    readonly storageRef: string | null;
+    readonly attachmentGeneration: number | null;
   }
 ): boolean {
-  if (!scope) return false;
   if (original.intent.target.targetId !== scope.targetId) {
     return false;
   }
   if (
-    scope.storageRef === undefined ||
+    scope.storageRef === null ||
     scope.storageRef.length === 0 ||
     original.intent.storageRef !== scope.storageRef
   ) {
     return false;
   }
   if (
-    scope.attachmentGeneration === undefined ||
+    scope.attachmentGeneration === null ||
     original.intent.attachmentGeneration !== scope.attachmentGeneration
   ) {
     return false;
@@ -861,12 +979,10 @@ export function createCoreHostObligationHooks(
       if (!writers.settleImageResult || !observer) return null;
       const validated = validatePreparedImageIdentityFromMeta(meta);
       if (!validated.ok || validated.identity.operation !== 'image.acquire') return null;
-      const binding = resolveCoreExecutionStepBinding(db, {
-        kind: 'image.acquire',
+      const binding = resolveDurableImageAcquireBinding(db, {
         targetId: observer.targetId,
         objectId,
         meta,
-        requireOpen: false,
       });
       if (binding.kind !== 'bound') return null;
       const imageResultInput: ControlCoreImageResult = {
@@ -1005,17 +1121,9 @@ export function createCoreHostObligationHooks(
     verifyOperatorFenceAttestation(input) {
       return writers.verifyOperatorFenceAttestation?.(input) === true;
     },
-    ...(writers.verifyNativeHandoffReceipt
-      ? {
-          verifyNativeHandoffReceipt(
-            input: Parameters<
-              NonNullable<HostDesiredSyncObligationHooks['verifyNativeHandoffReceipt']>
-            >[0]
-          ) {
-            return writers.verifyNativeHandoffReceipt!(input);
-          },
-        }
-      : {}),
+    verifyNativeHandoffReceipt(input) {
+      return writers.verifyNativeHandoffReceipt?.(input) === true;
+    },
     validatePreparedImageIdentity(meta) {
       return validatePreparedImageIdentityFromMeta(meta);
     },
@@ -1024,42 +1132,56 @@ export function createCoreHostObligationHooks(
     },
     isBoundCoreExecutionStepTerminal(input) {
       const desiredRef =
-        input.desiredMeta?.originalExecutionRef !== undefined &&
-        input.desiredMeta?.originalExecutionRef !== null
+        input.desiredMeta !== null &&
+        input.desiredMeta.originalExecutionRef !== undefined &&
+        input.desiredMeta.originalExecutionRef !== null
           ? input.desiredMeta.originalExecutionRef
           : null;
       const projRef =
-        input.meta?.originalExecutionRef !== undefined && input.meta?.originalExecutionRef !== null
+        input.meta !== null &&
+        input.meta.originalExecutionRef !== undefined &&
+        input.meta.originalExecutionRef !== null
           ? input.meta.originalExecutionRef
           : null;
       if (
-        input.desiredMeta !== undefined &&
+        input.desiredMeta !== null &&
         ((desiredRef !== null) !== (projRef !== null) ||
           (desiredRef !== null && canonicalJsonText(desiredRef) !== canonicalJsonText(projRef)))
       ) {
         return false;
       }
       const projDigest =
-        typeof input.meta?.acquisitionDecisionDigest === 'string'
+        input.meta !== null && typeof input.meta.acquisitionDecisionDigest === 'string'
           ? input.meta.acquisitionDecisionDigest
-          : undefined;
+          : null;
       if (
-        input.pendingAcquisitionDecisionDigest !== undefined &&
+        input.pendingAcquisitionDecisionDigest !== null &&
         input.pendingAcquisitionDecisionDigest !== projDigest
       ) {
         return false;
       }
-      const binding = resolveCoreExecutionStepBinding(db, {
-        kind: input.kind,
-        targetId: input.targetId,
-        objectId: input.objectId,
-        meta: input.meta,
-        requireOpen: false,
-      });
+      const binding =
+        input.kind === 'image.build'
+          ? resolveCoreExecutionStepBinding(db, {
+              kind: 'image.build',
+              targetId: input.targetId,
+              objectId: input.objectId,
+              meta: input.meta,
+              requireOpen: false,
+            })
+          : resolveCoreExecutionStepBinding(db, {
+              kind: 'image.acquire',
+              targetId: input.targetId,
+              objectId: input.objectId,
+              meta: input.meta,
+              requireOpen: false,
+              expectedImageReference: null,
+              expectedAuthoritativeReady: null,
+            });
       if (binding.kind === 'none') {
         if (
-          input.meta?.acquisitionDecisionDigest !== undefined ||
-          input.pendingAcquisitionDecisionDigest !== undefined ||
+          projDigest !== null ||
+          input.pendingAcquisitionDecisionDigest !== null ||
           desiredRef !== null
         ) {
           return false;
@@ -1097,25 +1219,35 @@ export function createCoreHostObligationHooks(
     applyStepTransition(input) {
       const { transition, objectId, targetId, spec, meta, observer } = input;
       const terminalState = transition.outcome.state;
+      const noSettle = (refusedReason: string | null = null) => ({
+        settled: false,
+        acquisitionDecisionDigest: null,
+        refusedReason,
+      });
+      const okSettle = (acquisitionDecisionDigest: string | null = null) => ({
+        settled: true,
+        acquisitionDecisionDigest,
+        refusedReason: null,
+      });
       if (transition.obligationKind === 'idle-delete') {
         const deleteRequestId =
           typeof spec.deleteRequestId === 'string' ? spec.deleteRequestId : null;
-        if (!deleteRequestId) return { settled: false };
+        if (!deleteRequestId) return noSettle();
         const scope = {
           targetId,
           incarnationId: objectId,
           sandboxBindingRef:
-            typeof spec.sandboxBindingRef === 'string' ? spec.sandboxBindingRef : undefined,
-          attemptId: typeof spec.attemptId === 'string' ? spec.attemptId : undefined,
+            typeof spec.sandboxBindingRef === 'string' ? spec.sandboxBindingRef : null,
+          attemptId: typeof spec.attemptId === 'string' ? spec.attemptId : null,
         };
         if (terminalState === 'cancelled' || terminalState === 'unknown') {
           const occurrence = readCoreIdleDeleteOccurrenceForSync(db, deleteRequestId);
           if (!occurrence || !idleDeleteOccurrenceMatchesScope(occurrence, scope)) {
-            return { settled: false };
+            return noSettle();
           }
           const root = readExecutionJournalRoot(db, occurrence.original.ref.execution);
           if (root.phase === 'closed' || occurrence.original.state !== 'intent') {
-            return { settled: occurrence.original.state === terminalState };
+            return occurrence.original.state === terminalState ? okSettle() : noSettle();
           }
           const retained = readRetainedExecutionJournalIntent(db, occurrence.original.ref);
           const nowNs = BigInt(Date.now()) * 1_000_000n;
@@ -1134,24 +1266,24 @@ export function createCoreHostObligationHooks(
             terminalCause: terminalState === 'cancelled' ? 'cancelled' : 'unknown',
             exclusionRefs: [],
           });
-          return { settled: true };
+          return okSettle();
         }
-        return { settled: false };
+        return noSettle();
       }
       if (transition.obligationKind === 'retirement-inspection') {
         const scope = {
           targetId,
-          storageRef: typeof spec.storageRef === 'string' ? spec.storageRef : undefined,
+          storageRef: typeof spec.storageRef === 'string' ? spec.storageRef : null,
           attachmentGeneration:
-            typeof spec.attachmentGeneration === 'number' ? spec.attachmentGeneration : undefined,
+            typeof spec.attachmentGeneration === 'number' ? spec.attachmentGeneration : null,
         };
         if (terminalState === 'cancelled') {
           const original = readRetirementInspectionIntentForSync(db, objectId);
           if (!original || !retirementInspectionMatchesScope(original, scope)) {
-            return { settled: false };
+            return noSettle();
           }
           if (original.root.phase === 'closed' || original.step.state !== 'intent') {
-            return { settled: original.step.state === 'cancelled' };
+            return original.step.state === 'cancelled' ? okSettle() : noSettle();
           }
           const retained = readRetainedExecutionJournalIntent(db, original.step.ref);
           const nowNs = BigInt(Date.now()) * 1_000_000n;
@@ -1170,24 +1302,24 @@ export function createCoreHostObligationHooks(
             terminalCause: 'cancelled',
             exclusionRefs: [],
           });
-          return { settled: true };
+          return okSettle();
         }
         if (terminalState === 'unknown') {
-          const commit = hooks.prepareRetirementInspectionUnknownSettlement?.({
+          const commit = hooks.prepareRetirementInspectionUnknownSettlement({
             requestId: objectId,
           });
-          return { settled: commit ? commit() : false };
+          return commit && commit() ? okSettle() : noSettle();
         }
-        if (terminalState === 'succeeded' && input.sanitizedStorageResult) {
+        if (terminalState === 'succeeded' && input.sanitizedStorageResult !== null) {
           const prepared = hooks.prepareRetirementInspectionSettlement({
             requestId: objectId,
             result: input.sanitizedStorageResult,
             observer,
           });
           if (prepared && typeof prepared === 'object' && 'refused' in prepared) {
-            return { settled: false, refusedReason: prepared.reason };
+            return noSettle(prepared.reason);
           }
-          return { settled: prepared ? prepared() : false };
+          return prepared && prepared() ? okSettle() : noSettle();
         }
         if (terminalState === 'failed') {
           const prepared = hooks.prepareRetirementInspectionSettlement({
@@ -1196,24 +1328,22 @@ export function createCoreHostObligationHooks(
             observer,
           });
           if (prepared && typeof prepared === 'object' && 'refused' in prepared) {
-            return { settled: false, refusedReason: prepared.reason };
+            return noSettle(prepared.reason);
           }
-          return { settled: prepared ? prepared() : false };
+          return prepared && prepared() ? okSettle() : noSettle();
         }
-        return { settled: false };
+        return noSettle();
       }
       if (transition.obligationKind === 'image-acquire') {
-        const binding = resolveCoreExecutionStepBinding(db, {
-          kind: 'image.acquire',
+        const binding = resolveDurableImageAcquireBinding(db, {
           targetId,
           objectId,
           meta,
-          requireOpen: false,
         });
-        if (binding.kind !== 'bound') return { settled: false };
+        if (binding.kind !== 'bound') return noSettle();
         if (terminalState === 'cancelled' || terminalState === 'unknown') {
           if (binding.rootPhase === 'closed' || binding.stepState !== 'intent') {
-            return { settled: binding.stepState === terminalState };
+            return binding.stepState === terminalState ? okSettle() : noSettle();
           }
           const stepRef: ExecutionStepRef = {
             execution: { owner: { kind: 'server' }, executionId: binding.executionId },
@@ -1236,32 +1366,29 @@ export function createCoreHostObligationHooks(
             terminalCause: terminalState === 'cancelled' ? 'cancelled' : 'unknown',
             exclusionRefs: [],
           });
-          return { settled: true };
+          return okSettle();
         }
         if (terminalState === 'succeeded' || terminalState === 'failed') {
-          if (!meta || !writers.settleImageResult || !observer) return { settled: false };
+          if (!meta || !writers.settleImageResult || !observer) return noSettle();
           const outcome =
             terminalState === 'succeeded' &&
             'imageDigest' in transition.outcome &&
-            transition.outcome.imageDigest
+            transition.outcome.imageDigest !== null
               ? ({ kind: 'success', imageDigest: transition.outcome.imageDigest } as const)
               : ({ kind: 'failure', failureCode: 'effect_failed' } as const);
-          const prepared = hooks.prepareImageResultSettlement?.({
+          const prepared = hooks.prepareImageResultSettlement({
             objectId,
             meta,
             outcome,
             observer,
           });
-          if (!prepared) return { settled: false };
+          if (!prepared) return noSettle();
           const committed = prepared.commit();
-          return {
-            settled: committed,
-            acquisitionDecisionDigest: prepared.acquisitionDecisionDigest,
-          };
+          return committed ? okSettle(prepared.acquisitionDecisionDigest) : noSettle();
         }
-        return { settled: false };
+        return noSettle();
       }
-      return { settled: false };
+      return noSettle();
     },
     applyAllocationTransition({ targetId, incarnationId, transition }) {
       if (transition.nextState === 'settled-ready') {
@@ -1304,24 +1431,25 @@ export function createCoreHostObligationHooks(
       return true;
     },
     hasOpenImageAcquireObligation(meta, expectedObjectId, expectedTargetId) {
-      const binding = resolveCoreExecutionStepBinding(db, {
-        kind: 'image.acquire',
-        targetId: expectedTargetId ?? '',
-        objectId: expectedObjectId ?? '',
+      const binding = resolveDurableImageAcquireBinding(db, {
+        targetId: expectedTargetId,
+        objectId: expectedObjectId,
         meta,
-        requireOpen: false,
       });
+      if (binding.kind === 'invalid') {
+        // Fail closed: a durable image.acquire step exists for this objectId but could not be
+        // cleanly bound to this target/meta; never treat the obligation as closed/absent.
+        return true;
+      }
       return (
         binding.kind === 'bound' && binding.rootPhase !== 'closed' && binding.stepState === 'intent'
       );
     },
     isCancelledImageAcquireStep(meta, expectedObjectId, expectedTargetId) {
-      const binding = resolveCoreExecutionStepBinding(db, {
-        kind: 'image.acquire',
-        targetId: expectedTargetId ?? '',
-        objectId: expectedObjectId ?? '',
+      const binding = resolveDurableImageAcquireBinding(db, {
+        targetId: expectedTargetId,
+        objectId: expectedObjectId,
         meta,
-        requireOpen: false,
       });
       return binding.kind === 'bound' && binding.stepState === 'cancelled';
     },
