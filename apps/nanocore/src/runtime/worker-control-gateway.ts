@@ -294,7 +294,9 @@ export interface WorkerControlGatewayOptions {
   /** Prepares Workspace evidence on the split path before publishing the original Native event. */
   prepareObservation?: WorkerControlAcceptedRecordRecorder['prepareObservation'];
   onObservationStop?: (lineage: WorkerControlLineage) => Promise<void>;
-  readObservationOmission?: (input: WorkerControlSequenceRecorderInput) => boolean;
+  readObservationOmission?: (
+    input: WorkerControlSequenceRecorderInput
+  ) => boolean | Promise<boolean>;
   /** Optional durable sandbox binding resolver for live lease enforcement. */
   resolveTokenBinding?: WorkerControlTokenBindingResolver;
   /** Optional durable sequence fingerprint recorder. */
@@ -397,7 +399,7 @@ export type WorkerControlTokenBindingResolution =
  */
 export type WorkerControlTokenBindingResolver = (
   input: WorkerControlTokenBindingInput
-) => WorkerControlTokenBindingResolution;
+) => WorkerControlTokenBindingResolution | Promise<WorkerControlTokenBindingResolution>;
 
 /** Semantic route-token families served by the worker gateway. */
 export type WorkerRouteTokenFamily = 'capability' | 'worker-control' | 'inference';
@@ -426,7 +428,9 @@ export type WorkerControlFinalStatusTokenBindingResolution =
 /** Resolves live acceptance, a cancellation-only first final, or exact final-status replay. */
 export type WorkerControlFinalStatusTokenBindingResolver = (
   input: WorkerControlTokenBindingInput
-) => WorkerControlFinalStatusTokenBindingResolution;
+) =>
+  | WorkerControlFinalStatusTokenBindingResolution
+  | Promise<WorkerControlFinalStatusTokenBindingResolution>;
 
 /** Input used to record one durable worker-control sequence fingerprint. */
 export interface WorkerControlSequenceRecorderInput {
@@ -861,9 +865,9 @@ export class WorkerControlGateway {
    * @param input Authenticated heartbeat request.
    * @returns Canonical acknowledgement; exact retries do not renew attempt liveness.
    */
-  public recordHeartbeat(
+  public async recordHeartbeat(
     input: AuthenticatedWorkerControlInput & WorkerControlHeartbeatRequest
-  ): WorkerControlResponseEnvelope | Promise<WorkerControlResponseEnvelope> {
+  ): Promise<WorkerControlResponseEnvelope> {
     const request = WorkerControlHeartbeatRequestReaderSchema.parse({
       body: input.body,
       lineage: input.lineage,
@@ -881,16 +885,16 @@ export class WorkerControlGateway {
     };
     const publishHeartbeat = this.publishHeartbeat;
     if (publishHeartbeat) {
-      const authorize = () => {
+      const authorize = async () => {
+        await this.waitForRestore();
         const { state, token } = this.requireFinalStatusSession(input);
         const sandboxBindingRef = this.requireSandboxBindingRef(state);
         if (!request.reconnectKey) {
-          // Preserve the existing synchronous read refusal and diagnostic boundary; native repeats current authority after FIFO.
-          this.assertTokenBinding(state, token, 'worker-control', request.lineage);
+          await this.assertTokenBinding(state, token, 'worker-control', request.lineage);
           input.onAuthenticated?.({ ...state.lineage });
         } else {
           // Reconnect-required is the one preflight state the native adoption may resolve.
-          const resolution = this.resolveTokenBinding?.({
+          const resolution = await this.resolveTokenBinding?.({
             lineage: request.lineage,
             sandboxBindingRef,
             token,
@@ -899,9 +903,15 @@ export class WorkerControlGateway {
           if (resolution?.status === 'rejected' && resolution.reason !== 'reconnect-required')
             this.throwTokenBindingRejection(resolution.reason);
         }
+        this.assertRegistered(state);
+        input.signal?.throwIfAborted();
         return { state, token, sandboxBindingRef };
       };
-      const publish = ({ state, token, sandboxBindingRef }: ReturnType<typeof authorize>) => {
+      const publish = ({
+        state,
+        token,
+        sandboxBindingRef,
+      }: Awaited<ReturnType<typeof authorize>>) => {
         // Reconnect authentication completes in the native owner; unavailable
         // resources must still refuse before that heartbeat publication begins.
         input.recheckAdmission?.();
@@ -951,28 +961,27 @@ export class WorkerControlGateway {
         });
       };
       input.signal?.throwIfAborted();
-      return publish(authorize());
+      return publish(await authorize());
     }
     let acceptedState: WorkerControlSessionState | undefined;
     let previousHeartbeat: WorkerControlHeartbeat | null = null;
 
-    /** Accepts and publishes the heartbeat inside the configured transaction boundary. */
+    const acceptedAt = this.now();
+    const state = await this.requireSession(
+      {
+        authorization: input.authorization,
+        lineage: request.lineage,
+        onAuthenticated: input.onAuthenticated,
+      },
+      request.reconnectKey
+        ? {
+            acceptedAt,
+            reconnectKey: request.reconnectKey,
+            workerSequence: request.sequence,
+          }
+        : undefined
+    );
     const accept = (): WorkerControlResponseEnvelope => {
-      const acceptedAt = this.now();
-      const state = this.requireSession(
-        {
-          authorization: input.authorization,
-          lineage: request.lineage,
-          onAuthenticated: input.onAuthenticated,
-        },
-        request.reconnectKey
-          ? {
-              acceptedAt,
-              reconnectKey: request.reconnectKey,
-              workerSequence: request.sequence,
-            }
-          : undefined
-      );
       const sequence = acceptSequencedControlOperation(
         state,
         'heartbeat',
@@ -1369,8 +1378,10 @@ export class WorkerControlGateway {
    * @param input Authenticated worker request.
    * @returns Product-safe live session snapshot.
    */
-  public authenticateRequest(input: AuthenticatedWorkerControlInput): WorkerControlSessionSnapshot {
-    return cloneSnapshot(this.requireSession(input).snapshot);
+  public async authenticateRequest(
+    input: AuthenticatedWorkerControlInput
+  ): Promise<WorkerControlSessionSnapshot> {
+    return cloneSnapshot((await this.requireSession(input)).snapshot);
   }
 
   /**
@@ -1380,12 +1391,12 @@ export class WorkerControlGateway {
    * @returns Original attempt and package from the same authority decision.
    * @throws WorkerControlGatewayError when either piece of authority is unavailable.
    */
-  public authenticatePackageRequest(input: AuthenticatedWorkerControlInput): {
+  public async authenticatePackageRequest(input: AuthenticatedWorkerControlInput): Promise<{
     readonly environmentPackage: AgentEnvironmentPackage;
     readonly attemptId: string;
-  } {
+  }> {
     let attemptId: string | undefined;
-    const session = this.requireSession(input, undefined, (current) => {
+    const session = await this.requireSession(input, undefined, (current) => {
       attemptId = current;
     });
     if (!attemptId) this.throwTokenBindingRejection('attempt-not-live');
@@ -1399,12 +1410,13 @@ export class WorkerControlGateway {
    * @param authentication Exact route-token family to authenticate.
    * @returns Registered or durably restored Agent Environment Package.
    */
-  public authenticatePackageToken(
+  public async authenticatePackageToken(
     authorization: string | null,
     authentication: { readonly tokenFamily: WorkerRouteTokenFamily } = {
       tokenFamily: 'worker-control',
     }
-  ): AgentEnvironmentPackage {
+  ): Promise<AgentEnvironmentPackage> {
+    await this.waitForRestore();
     const { state, token } = this.requireTokenSession(authorization, authentication.tokenFamily);
 
     if (!state.sandboxBindingRef || !this.resolveTokenBinding) {
@@ -1414,7 +1426,7 @@ export class WorkerControlGateway {
         403
       );
     }
-    this.assertTokenBinding(state, token, authentication.tokenFamily, state.lineage);
+    await this.assertTokenBinding(state, token, authentication.tokenFamily, state.lineage);
     return this.requireEnvironmentPackage(state);
   }
 
@@ -1424,15 +1436,15 @@ export class WorkerControlGateway {
    * @param input Authenticated canonical event append request.
    * @returns Worker-control response envelope with the next expected event sequence.
    */
-  public appendEvent(
+  public async appendEvent(
     input: AuthenticatedWorkerControlInput & {
       /** Canonical worker event record to validate and append. */
       record: unknown;
     }
-  ): WorkerControlResponseEnvelope | Promise<WorkerControlResponseEnvelope> {
-    const read = () => {
+  ): Promise<WorkerControlResponseEnvelope> {
+    const read = async () => {
       try {
-        return this.requireSession(input);
+        return await this.requireSession(input);
       } catch (error) {
         if (
           !(error instanceof WorkerControlGatewayError) ||
@@ -1446,13 +1458,13 @@ export class WorkerControlGateway {
     const accept = (live: WorkerControlSessionState | WorkerControlGatewayError) =>
       this.acceptEventAppend(input, live);
     input.signal?.throwIfAborted();
-    return accept(read());
+    return accept(await read());
   }
 
-  private acceptEventAppend(
+  private async acceptEventAppend(
     input: Parameters<WorkerControlGateway['appendEvent']>[0],
     live: WorkerControlSessionState | WorkerControlGatewayError
-  ): WorkerControlResponseEnvelope | Promise<WorkerControlResponseEnvelope> {
+  ): Promise<WorkerControlResponseEnvelope> {
     const parsed = WorkerCanonicalEventRecordReaderSchema.safeParse(input.record);
 
     if (!parsed.success) {
@@ -1481,30 +1493,36 @@ export class WorkerControlGateway {
       );
     }
 
-    const matchesOmission = () =>
+    const matchesOmission = async () =>
       record.event.type === 'observation.recorded' &&
-      this.readObservationOmission?.({
+      (await this.readObservationOmission?.({
         lineage: record.lineage,
         operation: 'event_append',
         sequence: record.sequence,
         fingerprint: observationOmissionFingerprint(record),
-      }) === true;
+      })) === true;
     if (live instanceof WorkerControlGatewayError) {
       if (record.event.type !== 'observation.recorded') throw live;
       const { state: replayState, token } = this.requireFinalStatusSession(input);
-      const binding = this.resolveFinalStatusTokenBinding?.({
+      const binding = await this.resolveFinalStatusTokenBinding?.({
         lineage: input.lineage,
         token,
         tokenFamily: 'worker-control',
         sandboxBindingRef: this.requireSandboxBindingRef(replayState),
       });
-      if (binding?.status !== 'accepted' || !matchesOmission()) throw live;
+      if (binding?.status !== 'accepted' || !(await matchesOmission())) throw live;
+      this.assertRegistered(replayState);
+      input.signal?.throwIfAborted();
+      input.recheckAdmission?.();
       input.onAuthenticated?.({ ...replayState.lineage });
       return observationOmissionAck(record.sequence);
     }
 
     // The retained omission acknowledges the original position even before the stop wakes Core.
-    if (matchesOmission()) {
+    const omitted = await matchesOmission();
+    this.assertRegistered(live);
+    input.signal?.throwIfAborted();
+    if (omitted) {
       input.recheckAdmission?.();
       return observationOmissionAck(record.sequence);
     }
@@ -1628,6 +1646,7 @@ export class WorkerControlGateway {
       status: input.status,
       stopReason: input.stopReason,
     });
+    await this.waitForRestore();
     const { state, token } = this.requireFinalStatusSession(input);
     const eventRecord = buildWorkerCanonicalTerminalEventRecord({
       data: terminalData,
@@ -1649,17 +1668,19 @@ export class WorkerControlGateway {
       status: terminalData.status,
       stopReason: terminalData.stopReason,
     };
-    const authorizeFinal = (announce = true): boolean => {
+    const authorizeFinal = async (announce = true): Promise<boolean> => {
       let replayOnly = false;
 
       if (this.resolveFinalStatusTokenBinding) {
-        const resolution = this.resolveFinalStatusTokenBinding({
+        const resolution = await this.resolveFinalStatusTokenBinding({
           lineage: input.lineage,
           sandboxBindingRef: this.requireSandboxBindingRef(state),
           token,
           tokenFamily: 'worker-control',
         });
 
+        this.assertRegistered(state);
+        input.signal?.throwIfAborted();
         if (resolution.status === 'rejected') {
           this.throwTokenBindingRejection(resolution.reason);
         }
@@ -1682,7 +1703,7 @@ export class WorkerControlGateway {
 
         replayOnly = resolution.replayOnly;
       } else {
-        this.assertTokenBinding(state, token, 'worker-control', input.lineage);
+        await this.assertTokenBinding(state, token, 'worker-control', input.lineage);
         if (announce) input.onAuthenticated?.({ ...state.lineage });
       }
 
@@ -1707,17 +1728,17 @@ export class WorkerControlGateway {
           `Worker event sequence already accepted with different content: ${input.sequence}`,
           409
         );
-      const checkCurrent = (announce: boolean) => {
+      const checkCurrent = async (announce: boolean) => {
         if (this.requireFinalStatusSession(input).state !== state)
           throw new WorkerControlGatewayError(
             'worker_control_unauthorized',
             'Worker control request is missing a valid sandbox token.',
             401
           );
-        authorizeFinal(announce);
+        await authorizeFinal(announce);
       };
       input.signal?.throwIfAborted();
-      checkCurrent(true);
+      await checkCurrent(true);
       const sandboxBindingRef = this.requireSandboxBindingRef(state);
       const result = await this.publishFinalStatus({
         lineage: input.lineage,
@@ -1731,7 +1752,7 @@ export class WorkerControlGateway {
         },
       });
       input.signal?.throwIfAborted();
-      checkCurrent(false);
+      await checkCurrent(false);
       // Native refusal or a lost ACK leaves the live projection untouched. Concurrent exact
       // replays can complete during the await, so install against the current projection.
       const currentEvent = state.eventFingerprintsBySequence.get(input.sequence);
@@ -1778,11 +1799,11 @@ export class WorkerControlGateway {
         schemaVersion: 2,
       });
     }
+    const replayOnly = await authorizeFinal();
     const hadEventFingerprint = state.eventFingerprintsBySequence.has(input.sequence);
     const hadFinalStatusFingerprint =
       state.operationFingerprintsBySequence.get('final_status')?.has(input.sequence) ?? false;
     const accept = (): void => {
-      const replayOnly = authorizeFinal();
       const finalStatusSequence = acceptSequencedControlOperation(
         state,
         'final_status',
@@ -1851,13 +1872,12 @@ export class WorkerControlGateway {
     });
   }
 
-  /** Preserves immediate synchronous fixture calls and keeps writes outside the wait callback. */
-  private withAuthenticatedSession<Result>(
+  private async withAuthenticatedSession<Result>(
     input: AuthenticatedWorkerControlInput,
     accept: (state: WorkerControlSessionState) => Result | Promise<Result>
-  ): Result | Promise<Result> {
+  ): Promise<Result> {
     input.signal?.throwIfAborted();
-    return accept(this.requireSession(input));
+    return accept(await this.requireSession(input));
   }
 
   /** Lists only live credential coordinates; event bodies and hashes remain in this owner. */
@@ -2067,7 +2087,7 @@ export class WorkerControlGateway {
    * @param input Authenticated worker request.
    * @returns Mutable session state.
    */
-  private requireSession(
+  private async requireSession(
     input: AuthenticatedWorkerControlInput,
     reconnect?: {
       readonly acceptedAt: string;
@@ -2075,7 +2095,8 @@ export class WorkerControlGateway {
       readonly workerSequence: number;
     },
     onAttempt?: (attemptId: string) => void
-  ): WorkerControlSessionState {
+  ): Promise<WorkerControlSessionState> {
+    await this.waitForRestore();
     const { state, token } = this.requireTokenSession(
       input.authorization,
       input.tokenFamily ?? 'worker-control'
@@ -2097,12 +2118,13 @@ export class WorkerControlGateway {
       });
     }
 
-    const attemptId = this.assertTokenBinding(
+    const attemptId = await this.assertTokenBinding(
       state,
       token,
       input.tokenFamily ?? 'worker-control',
       input.lineage
     );
+    input.signal?.throwIfAborted();
     if (attemptId) onAttempt?.(attemptId);
     input.onAuthenticated?.({ ...state.lineage });
 
@@ -2203,22 +2225,35 @@ export class WorkerControlGateway {
    * @param tokenFamily Exact semantic route family.
    * @param lineage Worker request lineage.
    */
-  private assertTokenBinding(
+  private assertRegistered(state: WorkerControlSessionState) {
+    if (
+      this.restoreHeld() ||
+      this.sessionsBySnapshotId.get(state.lineage.packageSnapshotId) !== state
+    )
+      throw new WorkerControlGatewayError(
+        'worker_control_unauthorized',
+        'Worker session was replaced.',
+        401
+      );
+  }
+
+  private async assertTokenBinding(
     state: WorkerControlSessionState,
     token: string,
     tokenFamily: WorkerRouteTokenFamily,
     lineage: WorkerControlLineage
-  ): string | undefined {
+  ): Promise<string | undefined> {
     if (!this.resolveTokenBinding) {
       return;
     }
 
-    const resolution = this.resolveTokenBinding({
+    const resolution = await this.resolveTokenBinding({
       lineage,
       sandboxBindingRef: this.requireSandboxBindingRef(state),
       token,
       tokenFamily,
     });
+    this.assertRegistered(state);
     if (resolution.status === 'accepted') return resolution.attempt?.attemptId;
 
     this.throwTokenBindingRejection(resolution.reason);

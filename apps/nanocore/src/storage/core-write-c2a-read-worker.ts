@@ -38,6 +38,7 @@ import {
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
+import { readHarnessLoginBinding } from '../runtime/harness-login-authority.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { hasNoWorkerPlacement, readResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import {
@@ -152,6 +153,8 @@ import {
   inspectNanoHostWorkerBinding,
   nanoHostWorkerBindingLiveness,
   readOriginalNanoHostWorkerCoordinates,
+  resolveAdmittedNanoHostFinalBinding,
+  resolveAdmittedNanoHostWorkerBinding,
 } from './nanohost-worker-binding.js';
 import {
   hasLiveSandboxTurnReservation,
@@ -207,6 +210,10 @@ const userQueries = {
   },
 } as const;
 const localOwnerQueries = {
+  'nanohost.control-omission': (
+    sqlite: Database.Database,
+    input: Parameters<typeof matchesAcceptedWorkerControlSequence>[1]
+  ) => matchesAcceptedWorkerControlSequence({ sqlite }, input),
   'nanohost.workspace-storage-absent': (sqlite: Database.Database, workspaceId: string) =>
     isWorkspaceWorkerStorageProvedAbsent({ sqlite }, workspaceId),
   'nanohost.rejected-evidence': (sqlite: Database.Database, workspaceId: string) =>
@@ -700,6 +707,19 @@ const ownerQueries: typeof localOwnerQueries & typeof serverWorkProductQueries =
 
 type NativeCorePair = { core: CoreDb; sqlite: Database.Database };
 const pairedQueries = {
+  'nanohost.core-login-binding': (
+    { core, sqlite }: NativeCorePair,
+    input: Parameters<typeof readHarnessLoginBinding>[2],
+    now: string
+  ) => readHarnessLoginBinding(core, sqlite, input, now),
+  'nanohost.core-control-token': (
+    { core, sqlite }: NativeCorePair,
+    input: Parameters<typeof resolveAdmittedNanoHostWorkerBinding>[2]
+  ) => resolveAdmittedNanoHostWorkerBinding(core, sqlite, input),
+  'nanohost.core-final-token': (
+    { core, sqlite }: NativeCorePair,
+    input: Parameters<typeof resolveAdmittedNanoHostFinalBinding>[2]
+  ) => resolveAdmittedNanoHostFinalBinding(core, sqlite, input),
   'nanohost.core-control-restore': ({ core, sqlite }: NativeCorePair) =>
     planWorkerControlRestore(core, { sqlite }),
   'nanohost.core-residents': ({ core, sqlite }: NativeCorePair, workspaceId: string) => {

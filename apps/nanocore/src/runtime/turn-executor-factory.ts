@@ -112,7 +112,10 @@ import {
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
-import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
+import {
+  projectWorkerBinding,
+  resolveAdmittedNanoHostWorkerBinding,
+} from '../storage/nanohost-worker-binding.js';
 import {
   NATIVE_THREAD_LOGIN_FEATURE,
   type NativeThreadLogin,
@@ -1446,12 +1449,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     );
   }
 
-  private resolveLiveWorkerBinding(
-    input: Parameters<typeof resolveAdmittedNanoHostWorkerBinding>[2]
-  ) {
+  private resolveLiveWorkerBinding(input: Parameters<typeof projectWorkerBinding>[0]) {
     if (!this.nanoHostOwner) return resolveNanoHostAttemptTokenBinding(this.coreDb, input);
     return this.readNanoHost(({ sqlite }) =>
-      resolveAdmittedNanoHostWorkerBinding(this.coreDb, sqlite, input)
+      resolveAdmittedNanoHostWorkerBinding(this.coreDb, sqlite, projectWorkerBinding(input))
     );
   }
 
@@ -12545,7 +12546,7 @@ function currentWorkerStorageAudienceAuthorizer(
   readRuntimeConfig: (() => PublicNetworkConfiguration) | undefined,
   store: FsStore,
   resolveAdmittedBinding?: (
-    input: Parameters<typeof resolveAdmittedNanoHostWorkerBinding>[2]
+    input: Parameters<typeof projectWorkerBinding>[0]
   ) => ReturnType<typeof resolveAdmittedNanoHostWorkerBinding>
 ): (contributor: WorkerStorageContributor) => boolean {
   const { scope } = environmentPackage;
