@@ -37,7 +37,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { admitTestNativeEnvironment } from '../test-support/native-environment.js';
+import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import { observeRetainedItemBodies } from '../test-support/retained-body-observation.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
@@ -137,18 +137,11 @@ async function submissionFixture(turnInputs: Buffer[] = []) {
         : {}),
     }
   );
-  const native = await openAdmittedTestNanoHost(coreDb);
-  const nativeFixture = new Database(serverStoragePath(dataRoot, 'nanohost'), {
-    fileMustExist: true,
-  });
-  try {
-    admitTestNativeEnvironment({ sqlite: nativeFixture }, agentSetup.manifest);
-  } finally {
-    nativeFixture.close();
-  }
+  const native = await admitTestNativeEnvironmentForRoot(coreDb, agentSetup.manifest);
   const environmentPackage = await resolveAgentEnvironmentPackage({
     agentSetup,
-    readNanoHostEnvironment: native.value.owner.read,
+    readNanoHostEnvironment: (queryName, params, signal) =>
+      native.value.owner.readSnapshot(queryName, params, signal),
     captureCoverage: { scope: 'server', value: 'off' },
     launchId: 'launch_00000000-0000-75c5-83d7-1a74418e3a38',
     triggerActor: queued.triggerActor,
