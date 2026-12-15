@@ -539,8 +539,8 @@ describe('Worker environment operations', () => {
       store,
     });
     const context = { actor: fixture.actor, workspaceId: fixture.workspaceId };
-    const listed = operations.list(context, { limit: 50 });
-    const selected = operations.select(context, {
+    const listed = await operations.list(context, { limit: 50 });
+    const selected = await operations.select(context, {
       adjudicatedThreadIds: [],
       expectedRevision: fixture.binding.revision,
       goalId: null,
@@ -591,7 +591,7 @@ describe('Worker environment operations', () => {
     };
 
     for (const threadId of [testEntityId('th', 'thread_missing'), foreign.id, inaccessible.id]) {
-      expect(() =>
+      await expect(
         fixture.operations.select(context, {
           adjudicatedThreadIds: [],
           expectedRevision: fixture.binding.revision,
@@ -602,7 +602,7 @@ describe('Worker environment operations', () => {
           taskId: null,
           threadId,
         })
-      ).toThrow(expect.objectContaining(hidden));
+      ).rejects.toThrow(expect.objectContaining(hidden));
     }
   });
 
@@ -618,7 +618,7 @@ describe('Worker environment operations', () => {
     );
 
     expect(
-      fixture.operations.select(context, {
+      await fixture.operations.select(context, {
         adjudicatedThreadIds: [],
         expectedRevision: fixture.binding.revision,
         goalId: null,
@@ -630,7 +630,7 @@ describe('Worker environment operations', () => {
       })
     ).toMatchObject({ selected: { storageRef: fixture.binding.storageRef, state: 'idle' } });
     expect(
-      fixture.operations.select(context, {
+      await fixture.operations.select(context, {
         adjudicatedThreadIds: [],
         expectedRevision: fixture.binding.revision,
         goalId: null,
@@ -671,11 +671,11 @@ describe('Worker environment operations', () => {
         .run('thread_private_source', fixture.binding.storageRef)
     );
 
-    expect(fixture.operations.list(context, { limit: 50 })).toEqual({
+    expect(await fixture.operations.list(context, { limit: 50 })).toEqual({
       items: [],
       nextCursor: null,
     });
-    expect(() =>
+    await expect(
       fixture.operations.select(context, {
         adjudicatedThreadIds: [],
         expectedRevision: fixture.binding.revision,
@@ -686,7 +686,7 @@ describe('Worker environment operations', () => {
         taskId: null,
         threadId: fixture.threadId,
       })
-    ).toThrow(
+    ).rejects.toThrow(
       expect.objectContaining({
         code: 'not_found',
         message: 'Worker environment was not found.',
@@ -716,7 +716,7 @@ describe('Worker environment operations', () => {
   it('rejects a stale selection revision through the Core compare-and-set owner', async () => {
     const fixture = await createFixture();
 
-    expect(() =>
+    await expect(
       fixture.operations.select(
         { actor: fixture.actor, workspaceId: fixture.workspaceId },
         {
@@ -730,7 +730,7 @@ describe('Worker environment operations', () => {
           threadId: fixture.threadId,
         }
       )
-    ).toThrow(/revision/i);
+    ).rejects.toThrow(/revision/i);
   });
 
   it("does not disclose one member's contributor lineage to another Workspace member", async () => {
@@ -758,7 +758,7 @@ describe('Worker environment operations', () => {
     });
 
     expect(
-      fixture.operations.list(
+      await fixture.operations.list(
         {
           actor: createTestSessionActor(fixture.coreDb, 'usr_00000000-0000-73d4-904a-d4c4b905df7c'),
           workspaceId: fixture.workspaceId,
@@ -2144,7 +2144,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     ).toHaveLength(1);
 
     // A retained Deleting association is fenced and still blocks Workspace deletion.
-    expect(() =>
+    await expect(
       reopened.operations.select(
         { actor: crashed.actor, workspaceId: crashed.workspaceId },
         {
@@ -2157,7 +2157,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
           taskId: null,
         }
       )
-    ).toThrow('Worker storage is fenced.');
+    ).rejects.toThrow('Worker storage is fenced.');
     expect(
       readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
         isWorkspaceWorkerStorageProvedAbsent({ sqlite }, crashed.workspaceId)
@@ -2238,7 +2238,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
       });
 
       // Neither Deleted nor Deleting permits selection or a second destructive send.
-      expect(() =>
+      await expect(
         reopened.operations.select(
           { actor: crashed.actor, workspaceId: crashed.workspaceId },
           {
@@ -2251,7 +2251,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
             taskId: null,
           }
         )
-      ).toThrow(erased ? 'Worker environment was not found.' : 'Worker storage is fenced.');
+      ).rejects.toThrow(erased ? 'Worker environment was not found.' : 'Worker storage is fenced.');
       const replay = await reopened.publicPurge(crashed.workspaceId, {
         storageRef: settled.storageRef,
         expectedRevision: pendingRevision,
@@ -2518,11 +2518,16 @@ describe('HP28 pending Worker environment purge recovery', () => {
 
     // 3. Decisive-ledger read failure returns 503 unavailable and preserves purge-pending rather than settling unknown.
     const brokenApp = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor, {
-      readNanoHost: () => ({
-        state: 'unavailable',
-        owner: 'nanohost',
-        reason: 'recovery-required',
-      }),
+      readNanoHost: async (
+        queryName: 'nanohost.environment-list' | 'nanohost.environment-selection'
+      ) => {
+        void queryName;
+        return {
+          state: 'unavailable' as const,
+          owner: 'nanohost' as const,
+          reason: 'recovery-required' as const,
+        };
+      },
     });
     const brokenResponse = await brokenApp.publicPurge(crashed.workspaceId, {
       storageRef: crashed.initialBinding.storageRef,
