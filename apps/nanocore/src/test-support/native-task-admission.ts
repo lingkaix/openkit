@@ -200,7 +200,9 @@ export async function createNativeTaskAdmissionFixture(
 ) {
   const wireCreate = options.stockCreateTransport;
   const existingStorage = wireCreate ? currentAdmittedTestNanoHostStorage(coreDb) : undefined;
-  const existingTarget = existingStorage?.owner.readRuntimeTarget('target_local');
+  const existingTarget = existingStorage?.owner.readRuntimeTarget
+    ? await existingStorage.owner.readRuntimeTarget('target_local')
+    : undefined;
   const existingReadyStorage =
     existingTarget?.state === 'ready' && existingTarget.value?.physicalEpoch
       ? existingStorage
@@ -707,6 +709,8 @@ export async function createNativeTaskAdmissionFixture(
         })),
     nanoHostSessionDispatch: sessionDispatch,
     nanoHostRecovery: {
+      // NanoHostLifecycleOwner still picks removed owner.read. The value is the real owner.
+      // @ts-expect-error W1-A-MIGRATE builder drops Pick<"read"> on NanoHostLifecycleOwner
       owner: { state: 'ready', value: owner },
       admitSubmission: owner.firstSubmission,
       harnessTurnLifecycle: harnessWriter,

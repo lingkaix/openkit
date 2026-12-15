@@ -110,7 +110,7 @@ export function withTestPreparedNativeEnvironment<
   applyServerOwnerJournal(nanoHostDb, 'nanohost', () => new Database(':memory:'));
   const readFixtureEnvironment: NonNullable<
     ResolveAgentEnvironmentPackageInput['readNanoHostEnvironment']
-  > = (query) => {
+  > = (query: (sqlite: Database.Database) => unknown) => {
     nanoHostDb.pragma('query_only = ON');
     try {
       return { state: 'ready', value: query(nanoHostDb) };
@@ -199,7 +199,7 @@ export async function recordTestNativeRuntimeTarget(
 ) {
   const { openAdmittedTestNanoHost } = await import('./admitted-nanohost.js');
   const { value: storage } = await openAdmittedTestNanoHost(coreDb);
-  const existing = storage.owner.readRuntimeTarget(targetId);
+  const existing = await storage.owner.readRuntimeTarget(targetId);
   if (existing.state !== 'ready') throw new Error(`NanoHost target read: ${existing.reason}`);
   if (existing.value) return existing.value;
   const allocated = await transitionAdmittedNanoHostRuntimeTarget(storage, {
@@ -339,7 +339,7 @@ export async function settleTestNativeImageResult(
   const { reopenAdmittedTestNanoHost } = await import('./admitted-nanohost.js');
   const { settlePreparedNanoHostImage } = await import('../app.js');
   const storage = await reopenAdmittedTestNanoHost(coreDb);
-  const current = storage.value.owner.readRuntimeTarget(targetId);
+  const current = await storage.value.owner.readRuntimeTarget(targetId);
   if (current.state !== 'ready' || !current.value?.physicalEpoch)
     throw new Error('NanoHost fixture image settlement requires a ready target.');
   const { deploymentId, identityId, connectionGeneration, physicalEpoch } = current.value;
