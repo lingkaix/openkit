@@ -454,8 +454,10 @@ export function createNanoHostOperationImplementations({
       context.signal?.throwIfAborted();
       const existingIdentity = await storage.value.owner.readSnapshot(
         'nanohost.transport-identity',
-        [config.identityId, deploymentId]
+        [config.identityId, deploymentId],
+        context.signal
       );
+      context.signal?.throwIfAborted();
       if (existingIdentity.state !== 'ready') return unavailableNanoHostTransportStorage();
       if (existingIdentity.value)
         return failure(
