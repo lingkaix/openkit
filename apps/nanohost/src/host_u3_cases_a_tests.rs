@@ -330,7 +330,23 @@ async fn standing_monitor_owned_until_proved_stop() {
     let dir = root("monitor-stop");
     let (_host, mut s) = session(&dir.0);
     seed_stop(&s.shared_receipts, ID);
-    let (_bridge, monitor, probe) = monitor_fixture();
+    let bridge = crate::epoch_runtime::OpenSandboxBridge::new(
+        tokio::spawn(std::future::pending()),
+        String::new(),
+        ID.into(),
+        true,
+    );
+    let (end, wait) = std::sync::mpsc::channel::<()>();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        started.send(()).unwrap();
+        let _ = wait.recv_timeout(2 * LIMIT);
+        std::future::pending().await
+    });
+    let probe = task.abort_handle();
+    let monitor =
+        crate::epoch_runtime::WorkerBootstrapMonitor::from_test_task(task, bridge.task_handle());
+    timeout(LIMIT, ready).await.unwrap().unwrap();
     seed_resident(&mut s, Some(monitor), false, None);
     assert!(points::observe_standing_monitor_alive(&s.control, ID));
     let (_guard, pause) = points::arm_standing_monitor_custody();
@@ -344,15 +360,21 @@ async fn standing_monitor_owned_until_proved_stop() {
     let (arrived, live, probe, hits) = check.join().unwrap();
     record_hits(2, "standing_monitor_custody", hits);
     assert!(arrived && live, "monitor ended before Stop confirmation");
-    assert_eq!(status(&mut s, ID)["phase"], "absent");
-    assert_eq!(points::observe_standing_monitor_count(&s.control), 0);
+    crate::drain_object_events(&mut s, None, None).unwrap();
+    assert!(!probe.is_finished());
+    assert_eq!(status(&mut s, ID)["phase"], "releasing");
+    end.send(()).expect("monitor exit gate expired");
     timeout(LIMIT, async {
-        while !probe.is_finished() {
+        while status(&mut s, ID)["phase"] != "absent" {
+            crate::drain_object_events(&mut s, None, None).unwrap();
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("monitor ended");
+    .expect("Stop after monitor exit");
+    assert!(probe.is_finished());
+    assert_eq!(points::observe_standing_monitor_count(&s.control), 0);
+    assert_eq!(s.sandbox_deps.vault.standing_counts(), (0, 0, 0));
     drop(_guard);
 
     // Also exercise T22 on an outstanding Stop. The reply handoff is gone.

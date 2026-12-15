@@ -56,7 +56,9 @@ fn evidence() -> PublicationProposal {
             deployment: "d".into(), workspace: "ws".into(), grant: "g".into(),
             base_policy: Default::default(), expires_at_ms: None, comparison_values: vec![],
         },
-        material: SecretBuf::from_string("synthetic".into()),
+        material: crate::exec_core::DeferredSecret::from_secret_for_test(
+            SecretBuf::from_string("synthetic".into()),
+        ),
     }
 }
 
