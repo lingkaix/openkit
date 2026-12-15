@@ -866,19 +866,10 @@ it.each([
 );
 
 describe('[R5] unavailable facts must not decide transitions', () => {
-  it('does not convert a missing receiverDecision to a committed handoff', () => {
-    const event = complete('committed');
-    expect(decide(pending, event).nextObject?.handoff.state).toBe('completed');
-    const out = decide(pending, without(event, 'receiverDecision'));
-    expect.soft(out.nextObject?.handoff.state).toBe('pending');
-    expect(out.disposition).toBe('refused');
-  });
-  it('does not admit a Sandbox without the allocation decision', () => {
-    const state = initial('sandbox');
-    const event = admit('sandbox');
-    expect(decide(state, event).nextObject?.allocationState).toBe('open');
-    refused(state, without(event, 'admitAllocation'));
-  });
+  // V-5: receiverDecision comes from Native evidence. The key-only pump in
+  // w1-b-recut-facts.test.ts refuses while that evidence is absent.
+  // admitAllocation comes from the scheduler attempt row. The same file
+  // refuses named admission after that row is removed.
   it('cannot skip a prepared handoff when requiresPreparedImageHandoff is missing', () => {
     const state = stored('image', { contactLevel: 1 });
     const report = imageSuccess(imageDigest);
@@ -887,13 +878,8 @@ describe('[R5] unavailable facts must not decide transitions', () => {
     expect.soft(out.nextObject?.want).not.toBe('forget');
     expect(out.disposition).toBe('refused');
   });
-  it('never_started cannot acknowledge a send without appliedDesiredRevision', () => {
-    const state = stored('sandbox', { contactLevel: 1, want: 'absent', ...sentAt12 });
-    const report = neverStarted('sandbox', 12);
-    expect(decide(state, report).nextObject?.want).toBe('forget');
-    const out = decide(state, without(report, 'appliedDesiredRevision'));
-    expect(out.nextObject?.want).not.toBe('forget');
-  });
+  // V-5: appliedDesiredRevision comes from the Host inventory. Removing it
+  // from the raw Sync command is w1-b-recut-sync.test.ts.
 });
 
 describe('[R4] closed decision inputs', () => {
