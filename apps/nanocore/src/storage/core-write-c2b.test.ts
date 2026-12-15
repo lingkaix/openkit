@@ -791,16 +791,32 @@ describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, a
     const admission = await request.send();
     await f.sync(1, 0);
     const sent = f.object(objectId)?.desiredRevision ?? admission.revision;
-    await f.sync(2, sent, success({ digest: imageDigest }));
+    const status = success({ digest: imageDigest });
+    const reply = await f.sync(2, sent, status);
     if (!delivery) throw new Error('Native delivery was never attempted');
     const expected = f.object(objectId);
     expect(expected?.want).toBe('forget');
     const receipt = await f.receipt();
     expect(receipt).toMatchObject({ outcome: { kind: 'success', imageDigest } });
-    // Replay the original delivery. It cannot create a second effect or change the revision.
-    await settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, delivery);
+    const outbox = f.core.sqlite
+      .prepare(
+        `SELECT handoff_kind, original_key, result_digest, state
+         FROM host_native_handoff_outbox WHERE object_id = ?`
+      )
+      .get(objectId);
+    // The receipt owns this seq. The same public Sync returns the original reply and writes nothing.
+    const replay = await f.sync(2, sent, status);
+    expect(replay).toEqual(reply);
     expect(await f.receipt()).toEqual(receipt);
     expect(f.object(objectId)).toEqual(expected);
+    expect(
+      f.core.sqlite
+        .prepare(
+          `SELECT handoff_kind, original_key, result_digest, state
+           FROM host_native_handoff_outbox WHERE object_id = ?`
+        )
+        .get(objectId)
+    ).toEqual(outbox);
   }, 20000);
 });
 
