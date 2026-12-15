@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -27,6 +28,7 @@ import {
 import { imageContext } from '../test-support/image-intent-context.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
+import { writeOpenCoreIdleDeleteIntent } from '../test-support/open-core-idle-delete.js';
 import { createModeledNanoHostObjectExchange } from '../test-support/stock-nanohost-peer.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -39,18 +41,14 @@ import {
   markSchedulerExecutionAttemptClosing,
 } from './execution-attempt-records.js';
 import {
-  CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_SANDBOX_ALLOCATION_EXECUTION_DEFINITION,
   CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
-  executionJournalProcessWitness,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
   retirementInspectionRef,
-  writeExecutionJournalIntent,
   writeRetirementInspectionStep,
 } from './execution-journal.js';
-import type { ExecutionJournalIntent } from './execution-step-journal.js';
 import { workerEnvironmentEffectRequestId } from './nanohost-effect-identity.js';
 import { createNanoHostObjectExchange } from './nanohost-object-exchange.js';
 
@@ -121,126 +119,6 @@ function makeSandboxSpec(
       targets: [{ target: '/openkit/threads', volumeRef: `vol_${incarnationId}` }],
     },
   };
-}
-
-async function writeOpenCoreIdleDeleteIntent(
-  coreDb: ReturnType<typeof openCoreDb>,
-  input: {
-    readonly targetId: string;
-    readonly deploymentId: string;
-    readonly incarnationId: string;
-    readonly deleteRequestId: string;
-    readonly attemptId: string;
-    readonly sandboxBindingRef: string;
-  }
-) {
-  const ownerUserId = ensureLocalUser(coreDb);
-  const store = createTestStore({ dataRoot: coreDb.dataRoot });
-  const workspace = await store.createWorkspace('U3 idle delete witness');
-  const thread = await store.createThread(workspace.id, 'U3 idle delete thread');
-  recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId });
-  const turnId = 'tu_01950000-0000-7000-8000-000000000301';
-  const queueEntryId = 'q_01950000-0000-7000-8000-000000000301';
-  const entry = createSchedulerAdmissionEntry(coreDb, {
-    queueEntryId,
-    requestId: 'req_u3_test',
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    turnId,
-    backendId: 'nanohost',
-    requestedAgentId: 'agent_u3_test',
-    inputRef: {
-      owner: { kind: 'workspace', workspaceId: workspace.id },
-      inputId: 'in_u3_test',
-      digest: '1'.repeat(64),
-    },
-    triggerActor: { kind: 'user', id: ownerUserId },
-  });
-  createSchedulerExecutionAttempt(coreDb, {
-    entry,
-    attemptId: input.attemptId,
-    preparationInput: { admission: entry },
-  });
-  const nowNs = BigInt(Date.now()) * 1_000_000n;
-  const makeSpan = (spanId: string, name: string, parentSpanId?: string) => ({
-    traceId: '1'.repeat(32),
-    spanId,
-    ...(parentSpanId ? { parentSpanId } : {}),
-    flags: 0,
-    name,
-    kind: 'INTERNAL' as const,
-    startTimeUnixNano: nowNs,
-    endTimeUnixNano: null,
-    status: { code: 'UNSET' as const },
-    attributes: [],
-    droppedAttributesCount: 0,
-    events: [],
-    droppedEventsCount: 0,
-    links: [],
-    droppedLinksCount: 0,
-    instrumentationScope: {
-      name: 'openkit.execution',
-      version: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-      attributes: [],
-      droppedAttributesCount: 0,
-    },
-    resource: { attributes: [], droppedAttributesCount: 0 },
-  });
-  const intent: ExecutionJournalIntent = {
-    execution: {
-      ref: { owner: { kind: 'server' }, executionId: `idle-cleanup:${input.deleteRequestId}` },
-      definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-      workId: input.deleteRequestId,
-      fingerprint: commandInputHash({
-        operation: 'sandbox.delete',
-        requestId: input.deleteRequestId,
-        incarnationId: input.incarnationId,
-      }),
-      exclusionRefs: [],
-      span: makeSpan('2'.repeat(16), 'Core idle cleanup'),
-    },
-    stepId: `effect:${input.deleteRequestId}`,
-    parentStepId: null,
-    parent: null,
-    inspectedStep: null,
-    carriage: {
-      operation: 'sandbox.delete',
-      requestId: input.deleteRequestId,
-      sequence: null,
-      bindingRef: input.sandboxBindingRef,
-    },
-    control: {
-      definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-      kind: 'release',
-      target: {
-        backendKind: 'nanohost',
-        targetId: input.targetId,
-        allocationRef: input.sandboxBindingRef,
-      },
-      workId: input.deleteRequestId,
-      operationId: input.deleteRequestId,
-      attemptId: input.attemptId,
-      invocationId: `inv:${input.deleteRequestId}`,
-      actor: { kind: 'user', id: ownerUserId },
-      inputRefs: [commandInputHash({ attemptId: input.attemptId, sandboxId: input.incarnationId })],
-      outputRefs: [],
-      fingerprint: commandInputHash({
-        operation: 'sandbox.delete',
-        requestId: input.deleteRequestId,
-        incarnationId: input.incarnationId,
-      }),
-      permittingDecisionRef: null,
-      authorityRefs: [`nanohost-target/v1:${input.deploymentId}:${input.targetId}:1:${TEST_EPOCH}`],
-      retryDeclarationRef: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-      retryPermitted: false,
-      deadlineUnixNano: nowNs + 900_000_000_000n,
-      physicalFenceRefs: [TEST_EPOCH],
-    },
-    span: makeSpan('3'.repeat(16), 'sandbox.delete', '2'.repeat(16)),
-  };
-  coreDb.sqlite.transaction(() => {
-    writeExecutionJournalIntent(coreDb, intent, executionJournalProcessWitness());
-  })();
 }
 
 describe('W1-U3 deciding invariants: discharge only inside owner transaction', () => {
@@ -437,6 +315,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       await exchange.admitSandboxObject({ spec });
       // The idle-delete step is open before the mark-zero withdrawal, so that withdrawal can settle it.
       await writeOpenCoreIdleDeleteIntent(coreDb, {
+        physicalEpoch: TEST_EPOCH,
         targetId,
         deploymentId,
         incarnationId: s1,
@@ -607,6 +486,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       expect(leaseRenewals).toBe(1);
 
       await writeOpenCoreIdleDeleteIntent(coreDb, {
+        physicalEpoch: TEST_EPOCH,
         targetId,
         deploymentId,
         incarnationId: s1,

@@ -21,6 +21,7 @@ import {
 } from '../storage/nanohost-desired-objects-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { writeOpenCoreIdleDeleteIntent } from '../test-support/open-core-idle-delete.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 import {
@@ -67,6 +68,33 @@ async function openTestStorage() {
   });
   expect(ready.state).toBe('ready');
   return { coreDb, deploymentId, storage: nativeStorage.value };
+}
+
+async function emitSandbox(
+  exchange: ReturnType<typeof createNanoHostObjectExchange>,
+  physicalConnection: object,
+  id: string
+) {
+  const emitted = await exchange.exchange(
+    physicalConnection,
+    Buffer.from(
+      JSON.stringify(
+        HostObjectInventorySchema.parse({
+          schemaVersion: 1,
+          session: {
+            physicalEpoch: TEST_EPOCH,
+            connectionGeneration: 1,
+            receiptStoreId: TEST_STORE,
+          },
+          seq: 1,
+          appliedRevision: 0,
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: [],
+        })
+      )
+    )
+  );
+  expect(emitted.objects).toMatchObject([{ id, kind: 'sandbox', want: 'run' }]);
 }
 
 afterEach(() => {
@@ -912,9 +940,9 @@ describe('nanohost desired objects store and exchange', () => {
       );
       expect(exchange.readImageObjectStatus(objectId)?.want).toBe('run');
 
-      // Explicit withdraw advances want -> absent.
+      // A withdrawal before any emission has no Host obligation to hold.
       await exchange.withdrawImageObject(objectId);
-      expect(exchange.readImageObjectStatus(objectId)?.want).toBe('absent');
+      expect(exchange.readImageObjectStatus(objectId)?.want).toBe('forget');
     } finally {
       closeTestCoreDb(coreDb);
     }
@@ -954,8 +982,8 @@ describe('nanohost desired objects store and exchange', () => {
         spec: {
           incarnationId: activeSbxi,
           sandboxId: activeSbxi,
-          attemptId: 'att_99',
-          leaseId: 'att_99',
+          attemptId: 'attempt_01950000-0000-7000-8000-000000000399',
+          leaseId: 'attempt_01950000-0000-7000-8000-000000000399',
           packageSnapshotId: 'pkg_99',
           backendSessionId: activeSbxi,
           originPhysicalEpoch: TEST_EPOCH,
@@ -974,6 +1002,15 @@ describe('nanohost desired objects store and exchange', () => {
           },
         },
       });
+      await writeOpenCoreIdleDeleteIntent(coreDb, {
+        physicalEpoch: TEST_EPOCH,
+        targetId,
+        deploymentId,
+        incarnationId: activeSbxi,
+        deleteRequestId: deleteReqId,
+        attemptId: 'attempt_01950000-0000-7000-8000-000000000399',
+        sandboxBindingRef: 'sbx-binding-99',
+      });
       await exchange.withdrawSandboxObject({
         incarnationId: activeSbxi,
         stopMode: 'idle',
@@ -981,7 +1018,7 @@ describe('nanohost desired objects store and exchange', () => {
         deleteRequestId: deleteReqId,
       });
       expect(exchange.readSandboxObjectStatus(activeSbxi)).toMatchObject({
-        want: 'absent',
+        want: 'forget',
         originEpochId: TEST_EPOCH,
         everContacted: false,
         settlementMeta: { stopMode: 'idle', idleDeleteReceiptRequired: true },
@@ -1602,8 +1639,8 @@ describe('nanohost desired objects store and exchange', () => {
           packageSnapshotId: 'pkg-wrong-proof',
           backendSessionId: s1,
           originPhysicalEpoch: TEST_EPOCH,
-          createRequestId: 'create-wrong-proof',
-          deleteRequestId: 'delete-wrong-proof',
+          createRequestId: '6'.repeat(64),
+          deleteRequestId: '7'.repeat(64),
           imageDigest: TEST_DIGEST,
           sandboxBindingRef: 'bind-wrong-proof',
           sandboxIntegrationBindingRef: 'int-wrong-proof',
@@ -1617,12 +1654,15 @@ describe('nanohost desired objects store and exchange', () => {
           },
         },
       });
+      await emitSandbox(exchange, physicalConnection, s1);
+      expect(leaseRenewals).toBe(1);
+      leaseRenewals = 0;
       await exchange.withdrawSandboxObject({
         incarnationId: s1,
-        deleteRequestId: 'delete-wrong-proof',
+        deleteRequestId: '7'.repeat(64),
       });
 
-      // Establish pre-post status (`unknown`) on S1 at seq=1, revision=2.
+      // Establish pre-post status (`unknown`) on S1 at seq=2, revision=2.
       await exchange.exchange(
         physicalConnection,
         new TextEncoder().encode(
@@ -1633,7 +1673,7 @@ describe('nanohost desired objects store and exchange', () => {
               connectionGeneration: 1,
               receiptStoreId: TEST_STORE,
             },
-            seq: 1,
+            seq: 2,
             appliedRevision: 2,
             health: { status: 'healthy', ownerReviewLagMs: 0 },
             objects: [
@@ -1667,7 +1707,7 @@ describe('nanohost desired objects store and exchange', () => {
                 connectionGeneration: 1,
                 receiptStoreId: TEST_STORE,
               },
-              seq: 2,
+              seq: 3,
               appliedRevision: 2,
               health: { status: 'healthy', ownerReviewLagMs: 0 },
               objects: [
@@ -1696,7 +1736,7 @@ describe('nanohost desired objects store and exchange', () => {
       expect(after?.want).toBe('absent');
       expect(after?.settledAt).toBeNull();
       expect(after?.desiredRevision).toBe(before?.desiredRevision);
-      expect(after?.lastObservedSeq).toBe(1);
+      expect(after?.lastObservedSeq).toBe(2);
       expect(exchange.readDesiredSet(targetId).revision).toBe(beforeSet.revision);
       expect(leaseRenewals).toBe(1);
 
@@ -1708,7 +1748,7 @@ describe('nanohost desired objects store and exchange', () => {
           sandboxId: s1,
           operation: 'sandbox.delete',
           originPhysicalEpoch: TEST_EPOCH,
-          deleteRequestId: 'delete-wrong-proof',
+          deleteRequestId: '7'.repeat(64),
           consumeResult: async () => {
             consumed += 1;
           },
@@ -1840,6 +1880,9 @@ describe('nanohost desired objects store and exchange', () => {
           },
         },
       });
+      await emitSandbox(exchange, physicalConnection, s1);
+      expect(leaseRenewals).toBe(1);
+      leaseRenewals = 0;
       await exchange.withdrawSandboxObject({
         incarnationId: s1,
         deleteRequestId: 'e'.repeat(64),
@@ -1856,7 +1899,7 @@ describe('nanohost desired objects store and exchange', () => {
                 connectionGeneration: 1,
                 receiptStoreId: TEST_STORE,
               },
-              seq: 1,
+              seq: 2,
               appliedRevision: 2,
               health: { status: 'healthy', ownerReviewLagMs: 0 },
               objects: [
@@ -2038,8 +2081,8 @@ describe('nanohost desired objects store and exchange', () => {
         spec: {
           incarnationId: s1,
           sandboxId: s1,
-          attemptId: 'attempt-a9b',
-          leaseId: 'attempt-a9b',
+          attemptId: 'attempt_01950000-0000-7000-8000-000000000394',
+          leaseId: 'attempt_01950000-0000-7000-8000-000000000394',
           packageSnapshotId: 'pkg-a9b',
           backendSessionId: s1,
           originPhysicalEpoch: TEST_EPOCH,
@@ -2058,6 +2101,18 @@ describe('nanohost desired objects store and exchange', () => {
           },
         },
       });
+      await writeOpenCoreIdleDeleteIntent(coreDb, {
+        physicalEpoch: TEST_EPOCH,
+        targetId,
+        deploymentId,
+        incarnationId: s1,
+        deleteRequestId: deleteReqId,
+        attemptId: 'attempt_01950000-0000-7000-8000-000000000394',
+        sandboxBindingRef: 'bind-a9b',
+      });
+      await emitSandbox(exchange, physicalConnection, s1);
+      expect(leaseRenewals).toBe(1);
+      leaseRenewals = 0;
       await exchange.withdrawSandboxObject({
         incarnationId: s1,
         deleteRequestId: deleteReqId,
@@ -2075,7 +2130,7 @@ describe('nanohost desired objects store and exchange', () => {
                 connectionGeneration: 1,
                 receiptStoreId: TEST_STORE,
               },
-              seq: 1,
+              seq: 2,
               appliedRevision: 2,
               health: { status: 'healthy', ownerReviewLagMs: 0 },
               objects: [
@@ -2106,7 +2161,7 @@ describe('nanohost desired objects store and exchange', () => {
       expect(exchange.readDesiredSet(targetId).revision).toBe(2);
       expect(leaseRenewals).toBe(0);
 
-      // A corrected resend with the same seq=1 and complete writerObservation must succeed.
+      // A corrected resend with the same seq=2 and complete writerObservation must succeed.
       const corrected = await exchange.exchange(
         physicalConnection,
         new TextEncoder().encode(
@@ -2117,7 +2172,7 @@ describe('nanohost desired objects store and exchange', () => {
               connectionGeneration: 1,
               receiptStoreId: TEST_STORE,
             },
-            seq: 1,
+            seq: 2,
             appliedRevision: 2,
             health: { status: 'healthy', ownerReviewLagMs: 0 },
             objects: [
