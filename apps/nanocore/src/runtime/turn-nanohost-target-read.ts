@@ -132,6 +132,7 @@ export function collectionIdentityFromBinding(
   if (
     !current ||
     current.state !== 'attached' ||
+    current.storageRef !== storage.storageRef ||
     current.workspaceId !== session.environmentPackage.scope.workspaceId ||
     current.runtimeTargetId !== session.identity.runtimeTargetId ||
     current.deploymentId !== session.identity.deploymentId ||

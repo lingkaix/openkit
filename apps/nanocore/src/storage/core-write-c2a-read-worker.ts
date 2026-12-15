@@ -103,6 +103,7 @@ import {
   matchesNanoHostSandboxBindingIncarnation,
   readNanoHostCreatorForMember,
   readNanoHostCreatorForSession,
+  readNanoHostOriginalPlacement,
   readNanoHostOriginalPlacementForSandbox,
   type WorkerBackendSessionRecord,
   workerBackendImageIdentity,
@@ -1780,6 +1781,7 @@ const pairedQueries = {
       checkSiblings: boolean;
       captureReadOnly: boolean;
       checkClaim: boolean;
+      collectionStorageRef: string | null;
     }
   ) => {
     const { core, sqlite } = pair;
@@ -1843,6 +1845,10 @@ const pairedQueries = {
             })
         : [];
     const placement = session.originalPlacement;
+    // A Workspace capture can belong to a later member, not the creator of the Sandbox.
+    const storageRef =
+      input.collectionStorageRef ??
+      (placement?.attachment.kind === 'attached' ? placement.attachment.storageRef : null);
     return {
       cleanupTarget,
       siblings,
@@ -1853,10 +1859,7 @@ const pairedQueries = {
         ? residentLaunches(sqlite, cleanupTarget.sandboxBindingRef)
         : null,
       claimed: input.checkClaim && hasCleanupClaim(pair, attemptId),
-      liveStorage:
-        placement?.attachment.kind === 'attached'
-          ? getWorkerStorageBinding(db, { storageRef: placement.attachment.storageRef })
-          : undefined,
+      liveStorage: storageRef === null ? undefined : getWorkerStorageBinding(db, { storageRef }),
     };
   },
   'nanohost.core-cleanup-observation': (
@@ -2384,13 +2387,16 @@ const pairedQueries = {
     lineage: WorkerControlLineage
   ) => {
     const original = readRetainedNanoHostSubmission(core, attemptId);
-    if (!original) throw new Error('Missing worker submission.');
+    if (!original) return null;
     return {
       attempt: original.lease.attempt,
+      deadline: original.lease.grant.deadline,
+      requestId: original.requestId,
       accepted: getWorkerControlAcceptedFinalStatus({ sqlite }, lineage),
       native: readNanoHostRecoveryLease(sqlite, original.lease).attempt,
     };
   },
+
   'nanohost.core-no-placement': (
     { core, sqlite }: NativeCorePair,
     original: ReturnType<typeof requireSchedulerExecutionAttempt>
@@ -2507,7 +2513,32 @@ const workspaceQueries = {
     if (workspaceId !== attempt.workspaceId || !isDeepStrictEqual(expected, attempt)) return null;
     const target = getNanoHostRuntimeTarget({ sqlite }, targetId);
     if (!target?.ready || target.physicalEpoch !== physicalEpoch) return null;
-    const anchor = getWorkerBackendSession({ sqlite }, attempt.attemptId);
+    const owner = { sqlite };
+    const anchor = getWorkerBackendSession(owner, attempt.attemptId);
+    // A warm member can observe its creator's retained Create. It cannot apply or
+    // retire a receipt on the creator's behalf.
+    if (mode === 'observe' && anchor && !anchor.originalPlacement) {
+      if (
+        anchor.workspaceId !== workspaceId ||
+        anchor.threadId !== attempt.threadId ||
+        anchor.turnId !== attempt.turnId ||
+        anchor.launchId !== attempt.launchId ||
+        anchor.sandboxBindingRef !== attempt.bindingRef ||
+        anchor.packageSnapshotId !== attempt.inputRef
+      )
+        return null;
+      const creator = readNanoHostCreatorForSession(owner, anchor);
+      if (!creator || creator.workspaceId !== workspaceId) return null;
+      const original = requireSchedulerExecutionAttempt(core, creator.attemptId);
+      const subject = readJournalCreateSubject(workspaceDb, original, creator, target, {
+        generation: readWorkspaceLifecycle(core.sqlite, workspaceId)?.generation,
+        original: readNanoHostOriginalPlacement(
+          owner,
+          `worker_backend_sessions:${creator.attemptId}`
+        ),
+      });
+      return subject ? { subject, applied: false, retired: false } : null;
+    }
     const subject = readJournalCreateSubject(workspaceDb, attempt, anchor, target, null);
     if (!subject) return null;
     return {

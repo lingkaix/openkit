@@ -1012,6 +1012,67 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
     ]);
   }, 120_000);
 
+  it('[C-W1,W7] a deciding-step restore refusal does not occupy the next restore or its exact replay', async () => {
+    const f = await fixture();
+    const thread = await f.store.createThread(workspaceId, 'U1 W7 deciding key');
+    const actor = { kind: 'user', id: f.ownerId } as const;
+    const blocked = await f.store.createTurn(workspaceId, thread.id, 'Blocked Task', actor);
+    const admittedAt = new Date().toISOString();
+    await f.store.createItem({
+      id: deriveEntityId('it', ['task-user', blocked.id]),
+      type: 'user-message',
+      owner: blocked.owner,
+      threadId: thread.id,
+      turnId: blocked.id,
+      actor,
+      createdAt: admittedAt,
+      completedAt: admittedAt,
+      status: 'completed',
+      text: 'Blocked Task',
+    });
+    await f.store.completeTurn(
+      blocked.id,
+      { status: 'completed', completedAt: new Date().toISOString() },
+      { stopReason: 'budget_exhausted' }
+    );
+    const refusedCapture = await captureBackup(f);
+    const resumed = await f.store.createTurn(workspaceId, thread.id, 'Completed Task', actor);
+    await f.store.completeTurn(
+      resumed.id,
+      { status: 'completed', completedAt: new Date().toISOString() },
+      { stopReason: 'completed' }
+    );
+    const validCapture = await captureBackup(f);
+    await expectLifecycleResponse(await archiveWorkspace(f), 'archived');
+    const before = generationFact(f.coreDb, workspaceId);
+    const restore = (backupId: string, requestId: string) =>
+      request(f.app, 'workspace.backup-restore', {
+        workspaceId,
+        backupId,
+        requestId,
+        acknowledgeLostSafety: false,
+      });
+
+    const refused = await restore(refusedCapture.backupId, randomUUID());
+    expect(refused.status, await refused.clone().text()).toBe(409);
+    expectRegistryStatus(f.coreDb, workspaceId, 'archived');
+    expect(generationFact(f.coreDb, workspaceId)).toEqual(before);
+
+    const validRequestId = randomUUID();
+    const admitted = await restore(validCapture.backupId, validRequestId);
+    expect(admitted.status, await admitted.clone().text()).toBe(200);
+    const admittedBody = await admitted.json();
+    expectRegistryStatus(f.coreDb, workspaceId, 'active');
+    const restored = generationFact(f.coreDb, workspaceId);
+    expect(restored.generation).toBe((before.generation as number) + 1);
+
+    const replay = await restore(validCapture.backupId, validRequestId);
+    expect(replay.status, await replay.clone().text()).toBe(200);
+    expect(await replay.json()).toEqual(admittedBody);
+    expectRegistryStatus(f.coreDb, workspaceId, 'active');
+    expect(generationFact(f.coreDb, workspaceId)).toEqual(restored);
+  }, 120_000);
+
   it('[C-W1,W8] carries a quarantine legal hold added after capture into the restored generation', async () => {
     const f = await fixture();
     const captured = await captureBackup(f);
