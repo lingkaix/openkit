@@ -2065,6 +2065,10 @@ fn directory_empty_or_missing(path: &Path) -> io::Result<bool> {
 }
 
 fn is_missing(path: &Path) -> io::Result<bool> {
+    #[cfg(test)]
+    if super::test_points::consume_fail_staging_stat_for(path) {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(false),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
@@ -2089,6 +2093,8 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path, max: Option<usize>) ->
     if path.ends_with(IDENTITY) && super::test_points::consume_fail_identity_read_for(path) {
         return Err(io::Error::other("injected identity read failure"));
     }
+    #[cfg(test)]
+    super::test_points::hit_record_read_pause_blocking(path);
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

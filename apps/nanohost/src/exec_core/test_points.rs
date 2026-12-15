@@ -1324,3 +1324,202 @@ pub(super) fn consume_fail_identity_read_for(path: &std::path::Path) -> bool {
         false
     }
 }
+
+struct StagingStatFaultInner {
+    target_path: std::path::PathBuf,
+    hits: AtomicUsize,
+    active: AtomicBool,
+}
+
+/// Read-only hit handle for `arm_fail_staging_stat_once`.
+#[derive(Clone)]
+pub(crate) struct StagingStatFaultHandle {
+    inner: Arc<StagingStatFaultInner>,
+}
+
+impl StagingStatFaultHandle {
+    /// Returns how many times the armed `is_missing` fault fired for the target `.tmp` path.
+    pub(crate) fn hits(&self) -> usize {
+        self.inner.hits.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` once the armed `is_missing` EIO fault has fired.
+    pub(crate) fn triggered(&self) -> bool {
+        self.hits() > 0
+    }
+}
+
+/// RAII guard that disarms a scoped `is_missing` EIO fault on drop.
+pub(crate) struct StagingStatFaultGuard {
+    slot: &'static Mutex<Option<Arc<StagingStatFaultInner>>>,
+    inner: Arc<StagingStatFaultInner>,
+}
+
+impl Drop for StagingStatFaultGuard {
+    fn drop(&mut self) {
+        self.inner.active.store(false, Ordering::SeqCst);
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.inner))
+        {
+            *guard = None;
+        }
+    }
+}
+
+static FAIL_STAGING_STAT_ONCE_SLOT: OnceLock<Mutex<Option<Arc<StagingStatFaultInner>>>> =
+    OnceLock::new();
+
+fn staging_stat_fault_slot() -> &'static Mutex<Option<Arc<StagingStatFaultInner>>> {
+    FAIL_STAGING_STAT_ONCE_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Arms a one-shot `EIO` failure on the next `is_missing` call for the exact `path`
+/// (e.g. `.<q>.tmp`), recording hit evidence on the returned handle.
+pub(crate) fn arm_fail_staging_stat_once(
+    path: &std::path::Path,
+) -> (StagingStatFaultGuard, StagingStatFaultHandle) {
+    let inner = Arc::new(StagingStatFaultInner {
+        target_path: path.to_path_buf(),
+        hits: AtomicUsize::new(0),
+        active: AtomicBool::new(true),
+    });
+    let slot = staging_stat_fault_slot();
+    {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.take() {
+            prev.active.store(false, Ordering::SeqCst);
+        }
+        *guard = Some(Arc::clone(&inner));
+    }
+    let handle = StagingStatFaultHandle {
+        inner: Arc::clone(&inner),
+    };
+    let guard = StagingStatFaultGuard { slot, inner };
+    (guard, handle)
+}
+
+pub(super) fn consume_fail_staging_stat_for(path: &std::path::Path) -> bool {
+    let entry = staging_stat_fault_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(inner) = entry else {
+        return false;
+    };
+    if inner.target_path != path {
+        return false;
+    }
+    if inner.active.swap(false, Ordering::SeqCst) {
+        inner.hits.fetch_add(1, Ordering::SeqCst);
+        true
+    } else {
+        false
+    }
+}
+
+struct RecordReadPauseInner {
+    target_path: std::path::PathBuf,
+    hits: AtomicUsize,
+    active: AtomicBool,
+    pause: PauseController,
+}
+
+/// Handle for `arm_pause_before_second_record_read`: observes read attempts and controls the
+/// pause immediately before the second `read_json` of the armed `<q>.json` path.
+#[derive(Clone)]
+pub(crate) struct RecordReadPauseHandle {
+    inner: Arc<RecordReadPauseInner>,
+}
+
+impl RecordReadPauseHandle {
+    /// Returns how many `read_json` calls matched the armed `<q>.json` path since arming.
+    pub(crate) fn hits(&self) -> usize {
+        self.inner.hits.load(Ordering::SeqCst)
+    }
+
+    /// Waits asynchronously until the second matching `read_json` pauses before reading the file.
+    pub(crate) async fn wait_arrived(&self) {
+        self.inner.pause.wait_arrived().await;
+    }
+
+    /// Releases the paused second `read_json` so it proceeds with reading from disk.
+    pub(crate) fn release(&self) {
+        self.inner.pause.release();
+    }
+}
+
+/// RAII guard that disarms and releases a scoped record-read pause on drop.
+pub(crate) struct RecordReadPauseGuard {
+    slot: &'static Mutex<Option<Arc<RecordReadPauseInner>>>,
+    inner: Arc<RecordReadPauseInner>,
+}
+
+impl Drop for RecordReadPauseGuard {
+    fn drop(&mut self) {
+        self.inner.active.store(false, Ordering::SeqCst);
+        self.inner.pause.release();
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.inner))
+        {
+            *guard = None;
+        }
+    }
+}
+
+static PAUSE_SECOND_RECORD_READ_SLOT: OnceLock<Mutex<Option<Arc<RecordReadPauseInner>>>> =
+    OnceLock::new();
+
+fn record_read_pause_slot() -> &'static Mutex<Option<Arc<RecordReadPauseInner>>> {
+    PAUSE_SECOND_RECORD_READ_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Arms a pause immediately before the second `read_json` call for the exact `path`
+/// (e.g. `<q>.json`) after arming. `handle.hits()` counts matching reads since arming;
+/// `handle.wait_arrived()` resolves once the 2nd read pauses; `handle.release()` resumes it.
+pub(crate) fn arm_pause_before_second_record_read(
+    path: &std::path::Path,
+) -> (RecordReadPauseGuard, RecordReadPauseHandle) {
+    let inner = Arc::new(RecordReadPauseInner {
+        target_path: path.to_path_buf(),
+        hits: AtomicUsize::new(0),
+        active: AtomicBool::new(true),
+        pause: PauseController {
+            inner: Arc::new(PauseInner::new()),
+        },
+    });
+    let slot = record_read_pause_slot();
+    {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.take() {
+            prev.active.store(false, Ordering::SeqCst);
+            prev.pause.release();
+        }
+        *guard = Some(Arc::clone(&inner));
+    }
+    let handle = RecordReadPauseHandle {
+        inner: Arc::clone(&inner),
+    };
+    let guard = RecordReadPauseGuard { slot, inner };
+    (guard, handle)
+}
+
+pub(super) fn hit_record_read_pause_blocking(path: &std::path::Path) {
+    let entry = record_read_pause_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(inner) = entry else {
+        return;
+    };
+    if !inner.active.load(Ordering::SeqCst) || inner.target_path != path {
+        return;
+    }
+    let attempt = inner.hits.fetch_add(1, Ordering::SeqCst) + 1;
+    if attempt == 2 {
+        inner.pause.inner.arrive_and_wait_blocking();
+    }
+}
