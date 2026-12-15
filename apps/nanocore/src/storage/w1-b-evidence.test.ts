@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
 import {
+  currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
@@ -64,7 +65,8 @@ function deliver(f: Session, input: Delivery) {
   return settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, input);
 }
 async function settlement(f: Session) {
-  const settled = await f.storage.owner.readSnapshot('nanohost.image-settlement', {
+  const owner = currentAdmittedTestNanoHostOwner(f.core) ?? f.storage.owner;
+  const settled = await owner.readSnapshot('nanohost.image-settlement', {
     requestId: objectId,
   });
   if (settled.state !== 'ready') {
