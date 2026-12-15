@@ -3729,90 +3729,95 @@ export function createNanoHostObjectExchange(
   async function runTransferObject(
     request: HostTransferRunRequest
   ): Promise<Record<string, unknown>> {
-    request = freezeEntry(request);
-    const admitted = await admitTransferObject(request);
-    const existingRecord = readDesiredObject(admitted.targetId, admitted.objectId);
-    if (admitted.status) {
-      if (admitted.status.phase === 'succeeded') {
-        releaseEphemeralTransferStream(admitted.objectId);
-        const projected = projectTransferSucceededResult(
-          existingRecord,
-          request.spec,
-          admitted.status.result
-        );
-        await request.consumeResult?.(projected);
-        return projected;
-      }
-      if (admitted.status.phase === 'failed') {
-        releaseEphemeralTransferStream(admitted.objectId);
-        throw new NanoHostObjectExchangeError(
-          500,
-          'effect_failed',
-          `NanoHost effect failed: ${admitted.status.cause}.`
-        );
-      }
-    }
-
-    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-    const combinedController =
-      request.deliveryDeadlineUnixMs !== undefined ? new AbortController() : undefined;
-    const onExternalAbort = () => combinedController?.abort(request.signal?.reason);
-    if (combinedController) {
-      if (request.signal) {
-        if (request.signal.aborted) combinedController.abort(request.signal.reason);
-        else request.signal.addEventListener('abort', onExternalAbort, { once: true });
-      }
-      const remainingMs = Math.max(0, request.deliveryDeadlineUnixMs! - Date.now());
-      deadlineTimer = setTimeout(() => combinedController.abort(), remainingMs);
-      deadlineTimer.unref?.();
-    }
-    const effectiveSignal = combinedController?.signal ?? request.signal;
-
+    const callerImportBody = request.importPayload?.body;
     try {
-      const status = await waitForObjectStatus(
-        admitted.targetId,
-        admitted.objectId,
-        (observed) =>
-          observed.phase === 'succeeded' ||
-          observed.phase === 'failed' ||
-          observed.phase === 'unknown' ||
-          observed.phase === 'absent',
-        effectiveSignal
-      );
-      const settledRecord = readDesiredObject(admitted.targetId, admitted.objectId);
-      if (status.phase === 'succeeded') {
-        const projected = projectTransferSucceededResult(
-          settledRecord,
-          request.spec,
-          status.result
-        );
-        await request.consumeResult?.(projected);
-        return projected;
+      request = freezeEntry(request);
+      const admitted = await admitTransferObject(request);
+      const existingRecord = readDesiredObject(admitted.targetId, admitted.objectId);
+      if (admitted.status) {
+        if (admitted.status.phase === 'succeeded') {
+          releaseEphemeralTransferStream(admitted.objectId);
+          const projected = projectTransferSucceededResult(
+            existingRecord,
+            request.spec,
+            admitted.status.result
+          );
+          await request.consumeResult?.(projected);
+          return projected;
+        }
+        if (admitted.status.phase === 'failed') {
+          releaseEphemeralTransferStream(admitted.objectId);
+          throw new NanoHostObjectExchangeError(
+            500,
+            'effect_failed',
+            `NanoHost effect failed: ${admitted.status.cause}.`
+          );
+        }
       }
-      if (status.phase === 'failed') {
+
+      let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+      const combinedController =
+        request.deliveryDeadlineUnixMs !== undefined ? new AbortController() : undefined;
+      const onExternalAbort = () => combinedController?.abort(request.signal?.reason);
+      if (combinedController) {
+        if (request.signal) {
+          if (request.signal.aborted) combinedController.abort(request.signal.reason);
+          else request.signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+        const remainingMs = Math.max(0, request.deliveryDeadlineUnixMs! - Date.now());
+        deadlineTimer = setTimeout(() => combinedController.abort(), remainingMs);
+        deadlineTimer.unref?.();
+      }
+      const effectiveSignal = combinedController?.signal ?? request.signal;
+
+      try {
+        const status = await waitForObjectStatus(
+          admitted.targetId,
+          admitted.objectId,
+          (observed) =>
+            observed.phase === 'succeeded' ||
+            observed.phase === 'failed' ||
+            observed.phase === 'unknown' ||
+            observed.phase === 'absent',
+          effectiveSignal
+        );
+        const settledRecord = readDesiredObject(admitted.targetId, admitted.objectId);
+        if (status.phase === 'succeeded') {
+          const projected = projectTransferSucceededResult(
+            settledRecord,
+            request.spec,
+            status.result
+          );
+          await request.consumeResult?.(projected);
+          return projected;
+        }
+        if (status.phase === 'failed') {
+          throw new NanoHostObjectExchangeError(
+            500,
+            'effect_failed',
+            `NanoHost effect failed: ${status.cause}.`
+          );
+        }
         throw new NanoHostObjectExchangeError(
-          500,
-          'effect_failed',
-          `NanoHost effect failed: ${status.cause}.`
+          503,
+          'nanohost_object_unknown',
+          `NanoHost transfer operation outcome is unknown (${status.phase}).`
         );
+      } catch (error) {
+        // Wait helper never withdraws the want on abort or wait failure; withdrawal is explicit (R4).
+        if (effectiveSignal?.aborted) {
+          throw new Error('NanoHost original effect allowance ended; outcome requires inspection.');
+        }
+        throw error;
+      } finally {
+        releaseEphemeralTransferStream(admitted.objectId);
+        if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+        if (combinedController && request.signal) {
+          request.signal.removeEventListener('abort', onExternalAbort);
+        }
       }
-      throw new NanoHostObjectExchangeError(
-        503,
-        'nanohost_object_unknown',
-        `NanoHost transfer operation outcome is unknown (${status.phase}).`
-      );
-    } catch (error) {
-      // Wait helper never withdraws the want on abort or wait failure; withdrawal is explicit (R4).
-      if (effectiveSignal?.aborted) {
-        throw new Error('NanoHost original effect allowance ended; outcome requires inspection.');
-      }
-      throw error;
     } finally {
-      releaseEphemeralTransferStream(admitted.objectId);
-      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
-      if (combinedController && request.signal) {
-        request.signal.removeEventListener('abort', onExternalAbort);
-      }
+      callerImportBody?.fill(0);
     }
   }
 

@@ -1237,16 +1237,26 @@ function domainRefusal(
     operation === 'core-journal' &&
     error instanceof CoreWriteReceiptConflictError &&
     request?.operation === 'core-journal' &&
-    request.input.kind === 'host-desired-objects' &&
-    request.input.mutation.kind === 'apply-sync'
-  )
-    return {
-      operation: 'core-journal',
-      code: 'core_journal_refused',
-      message: error.message,
-      status: 409,
-      reasonCode: 'nanohost_object_sync_rejected',
-    };
+    request.input.kind === 'host-desired-objects'
+  ) {
+    const mutationKind = request.input.mutation.kind;
+    if (mutationKind === 'apply-sync')
+      return {
+        operation: 'core-journal',
+        code: 'core_journal_refused',
+        message: error.message,
+        status: 409,
+        reasonCode: 'nanohost_object_sync_rejected',
+      };
+    if (mutationKind === 'upsert' || mutationKind === 'admit-sandbox-allocation')
+      return {
+        operation: 'core-journal',
+        code: 'core_journal_refused',
+        message: error.message,
+        status: 409,
+        reasonCode: 'nanohost_object_spec_conflict',
+      };
+  }
   if (
     operation === 'worker-image' &&
     error instanceof TypeError &&

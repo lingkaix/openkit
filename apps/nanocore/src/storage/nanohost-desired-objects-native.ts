@@ -1673,8 +1673,8 @@ function transitionSandboxDesiredObject(
       };
     }
     if (status.proof.kind === 'exact_stop') {
-      // S7 (B05): Wrong-incarnation / wrong-Epoch / invalid exact_stop is a per-object non-proof,
-      // never a whole-exchange 409 rejection.
+      // A9 (00:28Z SUP-ANSWER): Wrong-incarnation / wrong-Epoch / incomplete writerObservation /
+      // invalid exact_stop receipt fails consumer validation before any row write (whole Sync 409).
       if (
         status.proof.incarnationId !== row.objectId ||
         status.proof.incarnationId !== spec.incarnationId ||
@@ -1684,20 +1684,20 @@ function transitionSandboxDesiredObject(
         (row.originEpochId !== null && status.proof.originPhysicalEpoch !== row.originEpochId) ||
         status.proof.originPhysicalEpoch !== inventory.session.physicalEpoch
       ) {
-        return {
-          action: 'non-proof',
-          reason: `Host Sandbox exact_stop proof (${status.proof.incarnationId}) conflicts with original incarnation or authenticated readiness for ${row.objectId}.`,
-        };
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Host Sandbox exact_stop proof (${status.proof.incarnationId}) conflicts with original incarnation or authenticated readiness for ${row.objectId}.`
+        );
       }
       const hasWriterObservation = Object.keys(status.proof.writerObservation).length > 0;
       if (
         hasWriterObservation &&
         !SandboxStoppedWriterObservationSchema.safeParse(status.proof.writerObservation).success
       ) {
-        return {
-          action: 'non-proof',
-          reason: `Host Sandbox ${row.objectId} exact_stop proof carries an incomplete or invalid writerObservation.`,
-        };
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Host Sandbox ${row.objectId} exact_stop proof carries an incomplete or invalid writerObservation.`
+        );
       }
       if (deleteRequestId === null || !HEX_REQUEST_ID_RE.test(deleteRequestId)) {
         throw new NanoHostDesiredObjectsRefusal(
@@ -1719,10 +1719,10 @@ function transitionSandboxDesiredObject(
       if (idleDeleteRequired) {
         const parsedReceipt = IdleDeleteExactStopResultSchema.safeParse(receiptResult);
         if (!parsedReceipt.success) {
-          return {
-            action: 'non-proof',
-            reason: `Host Sandbox ${row.objectId} stop proof failed receipt schema validation.`,
-          };
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            `Host Sandbox ${row.objectId} stop proof failed receipt schema validation.`
+          );
         }
         // R8 / RB19 / RB20: Always emit durable `host_native_handoff_outbox` for idle-delete exact stops
         // regardless of Sync options so the internal outbox pump delivers to Native / settles Core idle-delete.
@@ -1804,25 +1804,11 @@ function transitionImageDesiredObject(
 
   if (status.phase === 'succeeded') {
     if (typeof status.result.digest !== 'string' || !SHA256_DIGEST_RE.test(status.result.digest)) {
-      // S7 (B02 / D20): Schema-valid image success without a valid sha256 digest fails only its own step,
-      // locks settledAt, advances want -> absent, and does NOT fail the exchange or block H1 renewal.
-      const reason = `Image desired object ${row.objectId} reported succeeded without a valid sha256 image digest.`;
-      const settlements: Array<() => boolean> = [];
-      if (meta && obligationHooks?.prepareImageResultSettlement) {
-        const prepared = obligationHooks.prepareImageResultSettlement({
-          objectId: row.objectId,
-          meta,
-          outcome: { kind: 'failure', failureCode: 'effect_failed' },
-          observer,
-        });
-        if (prepared) settlements.push(prepared.commit);
-      }
-      return {
-        action: 'contradictory-final',
-        reason,
-        adjudicatedStatus: buildContradictoryFailedStatus(status, reason),
-        preparedSettlements: settlements,
-      };
+      // A9-a (00:28Z SUP-ANSWER): Invalid image digest fails consumer validation before any row write (whole Sync 409).
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Image desired object ${row.objectId} reported succeeded without a valid sha256 image digest.`
+      );
     }
     const settlements: Array<() => boolean> = [];
     let acquisitionDecisionDigest: string | undefined;
@@ -2412,22 +2398,7 @@ export function applyNanoHostDesiredObjectsMutation(
     const specJson = canonicalJsonText(input.object.spec);
     const specDigest = sha256CanonicalJson(input.object.spec);
     if (existing) {
-      if (existing.kind !== input.object.kind || existing.specDigest !== specDigest) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_spec_conflict',
-          `Desired object ${input.object.id} has an immutable spec and cannot be rewritten.`
-        );
-      }
-      if (
-        existing.originEpochId !== null &&
-        input.originEpochId !== undefined &&
-        existing.originEpochId !== resolvedOriginEpochId
-      ) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_spec_conflict',
-          `Desired object ${input.object.id} has an immutable origin_epoch_id and cannot be rewritten.`
-        );
-      }
+      // Receipt lookup is the single admission conflict decider (R6 / 00:28Z SUP-ANSWER).
       const nextMetaJson = mergeSettlementMeta(existing.settlementMetaJson, input.settlementMeta);
       const revRow = ensureRevisionRow(orm, input.targetId, observedAt);
       if (input.blob) {
@@ -2620,47 +2591,18 @@ export function applyNanoHostDesiredObjectsMutation(
       input.settlementMetaPatch
     );
 
-    // Class 3 single withdrawal transition (S2(a)/S3/S10, B18/B20/D29):
-    // Mark-0 withdrawal cancels open Core obligations (idle-delete, Core-only sandbox allocation,
-    // or bound image.acquire) and advances want straight to 'forget' inside this tx.
-    // Never cancel an idle-delete obligation on the very `advance-want` that is registering it (`idle-intent`).
+    // Class 3 single withdrawal transition (R8 / 00:31Z SUP-ANSWER):
+    // Mark-0 withdrawal (everContacted === 0) cancels ALL open obligations bound to this object
+    // (including any open idle-delete occurrence) and advances want straight to 'forget' inside this tx.
     const revRow = ensureRevisionRow(orm, input.targetId, observedAt);
-    const withdrawalTransition =
-      input.settlementMetaPatch?.idleDeleteReceiptRequired === true
-        ? {
-            targetWant: input.want,
-            markZeroCancelled: false,
-            decision: runDesiredObjectDecision(
-              loadDesiredObjectDecisionState({
-                targetId: input.targetId,
-                objectId: input.objectId,
-                kind: existing.kind,
-                currentRevision: revRow.revision,
-                existing,
-                obligationHooks,
-              }),
-              {
-                kind: 'withdraw',
-                originalKey: {
-                  kind: 'host-desired-object',
-                  scope: input.targetId,
-                  key: `advance-want:${input.objectId}`,
-                },
-                inputDigest: existing.specDigest,
-                reason: 'idle-delete',
-                targetWant: 'absent',
-                observedAt: observedAt,
-              }
-            ),
-          }
-        : transitionDesiredObjectWithdrawal({
-            existing,
-            existingMeta,
-            requestedWant: input.want,
-            currentRevision: revRow.revision,
-            observedAt: observedAt,
-            obligationHooks,
-          });
+    const withdrawalTransition = transitionDesiredObjectWithdrawal({
+      existing,
+      existingMeta,
+      requestedWant: input.want,
+      currentRevision: revRow.revision,
+      observedAt: observedAt,
+      obligationHooks,
+    });
     const targetWant = withdrawalTransition.targetWant;
     const markZeroCancelled = withdrawalTransition.markZeroCancelled;
 
