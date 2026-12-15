@@ -14,6 +14,7 @@ import type {
   ControlNanoHostTransportResult,
 } from '../auth/nanohost-transport-codecs.js';
 import { isRc2SandboxIngressSealed } from '../runtime/nanohost-harness-records.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   type NanoHostRuntimeTargetEpochKernel,
   type NanoHostRuntimeTargetEpochStore,
@@ -227,9 +228,24 @@ export function openNanoHostTestOwner(): NanoHostFixtureOwner {
   const storage: AdmittedNanoHostTransportStorage = {
     kernel,
     owner: {
-      read: (read) => ready(read(reader)),
-      readIngressSealed: (incarnationId) =>
+      readSnapshot: async (queryName, params) => {
+        if (queryName === 'nanohost.ingress-sealed') {
+          const sealed = params as { readonly incarnationId: string };
+          return ready(isRc2SandboxIngressSealed({ sqlite: reader }, sealed.incarnationId));
+        }
+        if (queryName === 'nanohost.runtime-target') {
+          const target = params as { readonly targetId?: string };
+          if (!target.targetId) {
+            return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+          }
+          return ready(getNanoHostRuntimeTarget({ sqlite: reader }, target.targetId));
+        }
+        return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+      },
+      readIngressSealed: async (incarnationId) =>
         ready(isRc2SandboxIngressSealed({ sqlite: reader }, incarnationId)),
+      readRuntimeTarget: async (targetId) =>
+        ready(getNanoHostRuntimeTarget({ sqlite: reader }, targetId)),
       async allocateTransportConnection(authority, input, connection) {
         const target = await transitionAdmittedNanoHostRuntimeTarget(
           { owner: storage.owner, kernel: authority },
