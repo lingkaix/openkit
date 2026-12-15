@@ -1091,6 +1091,47 @@ function decideAdmit(
         forgetSentRevision: null,
         refusedEvidence: [],
       };
+      // Allow staging a transfer via upsert on an existing unsettled transfer Run row.
+      if (existing.meta.metaKind === 'transfer' && event.callerMeta.metaKind === 'transfer') {
+        const wantsStageExport = event.callerMeta.stagedExport !== null;
+        const wantsStageCollect = event.callerMeta.stagedCollect !== null;
+        if (wantsStageExport && wantsStageCollect) {
+          return refusedOutput(
+            state,
+            'spec_digest_mismatch',
+            'nanohost_object_spec_conflict',
+            `Transfer desired object ${existing.objectId} cannot set both stagedExport and stagedCollect.`
+          );
+        }
+        if (wantsStageExport || wantsStageCollect) {
+          const stagePatch: ParsedTransferStagePatch = wantsStageExport
+            ? { kind: 'export', stagedExport: event.callerMeta.stagedExport! }
+            : { kind: 'collect', stagedCollect: event.callerMeta.stagedCollect! };
+          const stagedResult = decideStageTransfer(state, {
+            kind: 'stage-transfer',
+            objectId: existing.objectId,
+            advanceRequestId: existing.objectId,
+            pinnedReady: event.pinnedReady,
+            stagePatch,
+            observedAt,
+          });
+          if (stagedResult.disposition === 'refused') return stagedResult;
+          const stagedRecord =
+            stagedResult.reply !== null &&
+            stagedResult.reply.kind === 'advance-want' &&
+            stagedResult.reply.record !== null
+              ? stagedResult.reply.record
+              : toStoredRecord(existing);
+          return {
+            ...stagedResult,
+            reply: {
+              kind: 'upsert',
+              revision: stagedResult.nextRevision,
+              record: stagedRecord,
+            },
+          };
+        }
+      }
       // Allow re-admitting sandbox with null caller meta when allocation already populated meta, or exact match.
       const isCompatibleSandboxReplay =
         existing.meta.metaKind === 'sandbox' &&
