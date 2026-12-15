@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { isSealedTurnTerminal, TurnStatusSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { FsStore } from '../lib/store.js';
-import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
+
 import { readProduct } from '../storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
@@ -357,17 +357,20 @@ export async function retainCreateEpochHold(
     current.bindingRef !== attempt.bindingRef
   )
     return;
-  const fence = readAppliedNanoHostPhysicalEpochFence(
-    coreDb,
+  const fence = await requireNanoHostSnapshot(coreDb, 'nanohost.physical-epoch-fence', [
     {
       deploymentId,
       runtimeTargetId,
       physicalEpoch: originPhysicalEpoch,
       minimumGeneration: subject.create.connectionGeneration,
     },
-    current.fenceRef
-  );
-  if (!fence) return;
+    current.fenceRef,
+  ]);
+  if (
+    !fence ||
+    !isDeepStrictEqual(requireSchedulerExecutionAttempt(coreDb, attempt.attemptId), current)
+  )
+    return;
   const recordedFence = await acceptSchedulerExecutionObservation(coreDb, {
     ...schedulerExecutionCorrelation(current),
     disposition: current.disposition,

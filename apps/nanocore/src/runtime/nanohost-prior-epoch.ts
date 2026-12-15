@@ -59,7 +59,6 @@ export function readPriorEpochQualification(
   )
     return null;
   const fence = readAppliedNanoHostPhysicalEpochFence(
-    core,
     {
       deploymentId: observer.deploymentId,
       runtimeTargetId: observer.targetId,

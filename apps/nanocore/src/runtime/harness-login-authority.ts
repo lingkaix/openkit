@@ -9,7 +9,7 @@ import { OperationError } from '../operation-error.js';
 import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { bindWorkspaceSqlite, type CoreDb } from '../storage/db.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import {
   inspectNanoHostWorkerBinding,
@@ -245,11 +245,9 @@ export function requireHarnessLoginBinding(
   coreDb: CoreDb,
   input: HarnessLoginContext,
   now: string,
-  native?: { readonly sqlite: Database.Database }
+  native: { readonly sqlite: Database.Database }
 ): string {
-  const inspect = (sqlite: Database.Database) =>
-    readHarnessLoginBinding(coreDb, sqlite, input, now);
-  const binding = native ? inspect(native.sqlite) : requireNanoHostObservation(coreDb, inspect);
+  const binding = readHarnessLoginBinding(coreDb, native.sqlite, input, now);
   if (!binding) throw new Error('Native Login consumer binding is unavailable.');
   return binding;
 }

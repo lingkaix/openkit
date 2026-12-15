@@ -5289,10 +5289,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (!this.coreDb || !this.workerControlGateway || !this.backend.readSteerAvailability)
       return { availability: 'unavailable', reason: 'steer_capability_unavailable' };
     try {
+      const session = await readOccupiedWorker(this.coreDb, target);
       const turn = store.getTurnMetadata(target.workspaceId, target.threadId, target.turnId);
       if (turn.agentId === 'goal-coordinator')
         return { availability: 'unsupported', reason: 'steer_unsupported' };
-      const session = readOccupiedWorker(this.coreDb!, target);
+
       const packageSnapshotId = session?.environmentPackageSnapshotId;
       const snapshot = packageSnapshotId
         ? this.workerControlGateway.getSessionSnapshot(packageSnapshotId)
@@ -5323,7 +5324,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         return unavailable;
       const observed = await this.backend.readSteerAvailability(packageSnapshotId, target);
       if (
-        !isDeepStrictEqual(session, readOccupiedWorker(this.coreDb, target)) ||
+        !isDeepStrictEqual(session, await readOccupiedWorker(this.coreDb, target)) ||
         !isDeepStrictEqual(
           snapshot,
           this.workerControlGateway.getSessionSnapshot(packageSnapshotId)
@@ -5377,8 +5378,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         'The runtime has no qualified live-steer boundary.',
         409
       );
+    const session = await readOccupiedWorker(this.coreDb!, target);
     const turn = store.getTurnMetadata(target.workspaceId, target.threadId, target.turnId);
-    const session = readOccupiedWorker(this.coreDb!, target);
     const packageSnapshotId = session?.environmentPackageSnapshotId;
     const snapshot = packageSnapshotId
       ? this.workerControlGateway.getSessionSnapshot(packageSnapshotId)
@@ -5412,8 +5413,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     };
     const recheck = async () => {
       await control.recheck();
+      const binding = await readOccupiedWorker(this.coreDb!, target);
       const current = store.getTurnMetadata(target.workspaceId, target.threadId, target.turnId);
-      const binding = readOccupiedWorker(this.coreDb!, target);
       const attempt = listSchedulerExecutionAttemptsForTurn(this.coreDb!, target).filter(
         (value) => value.phase !== 'closed'
       );
@@ -5481,8 +5482,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
 
     const turn = store.getTurnById(turnId);
     const scope = { workspaceId: workspaceIdForOwner(turn.owner), threadId: turn.threadId, turnId };
-    const occupiedWorker = readOccupiedWorker(this.coreDb!, scope, !!context.stopReason);
-    if (!occupiedWorker || isSealedTurnTerminal(turn.status)) {
+    const occupiedWorker = await readOccupiedWorker(this.coreDb!, scope, !!context.stopReason);
+    if (
+      !occupiedWorker ||
+      !isDeepStrictEqual(turn, store.getTurnById(turnId)) ||
+      isSealedTurnTerminal(turn.status)
+    ) {
       throw new Error(`Turn has no live worker attempt: ${turnId}`);
     }
 

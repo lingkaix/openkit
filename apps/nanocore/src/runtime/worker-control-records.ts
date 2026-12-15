@@ -23,12 +23,12 @@ import {
 } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
 import { OperationError } from '../operation-error.js';
-import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
+
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { NanoHostSnapshotRead } from '../storage/core-write-reads.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import {
@@ -40,10 +40,6 @@ import {
   type WorkObservationDraft,
 } from '../storage/work-observations.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
-import {
-  requireNanoHostExecutionAttempt,
-  resolveNanoHostAttemptTokenBinding,
-} from './nanohost-attempt-records.js';
 
 import {
   type AcceptedWorkerFinalStatus,
@@ -53,9 +49,7 @@ import {
 import type {
   WorkerControlAcceptedRecordRecorder,
   WorkerControlAcceptedRecordRecorderInput,
-  WorkerControlFinalStatusTokenBindingResolution,
   WorkerControlLineage,
-  WorkerControlTokenBindingInput,
 } from './worker-control-gateway.js';
 import { WorkerControlGatewayError, workerControlEventReceipt } from './worker-control-gateway.js';
 
@@ -871,100 +865,4 @@ function sameWorkerControlLineage(
     left.packageSnapshotId === right.packageSnapshotId &&
     (left.requestId ?? null) === (right.requestId ?? null)
   );
-}
-
-/**
- * Resolves live or cancellation-only first terminal evidence, or exact replay during release grace.
- *
- * @param coreDb Server-scope Core database.
- * @param input Sandbox binding and worker lineage.
- * @returns First terminal evidence, replay-only acceptance, or a stable rejection.
- */
-export function resolveWorkerControlFinalStatusTokenBinding(
-  coreDb: CoreDb,
-  input: WorkerControlTokenBindingInput
-): WorkerControlFinalStatusTokenBindingResolution {
-  const live = resolveNanoHostAttemptTokenBinding(coreDb, input);
-
-  if (live.status === 'accepted') {
-    const admission = requireSchedulerExecutionAttemptAdmissionContext(
-      coreDb,
-      live.attempt.attemptId
-    );
-
-    if ((admission.requestId ?? null) !== (input.lineage.requestId ?? null)) {
-      return { reason: 'lineage-mismatch', status: 'rejected' };
-    }
-
-    return { replayOnly: false, status: 'accepted' };
-  }
-
-  if (live.reason !== 'attempt-not-live') {
-    return live;
-  }
-
-  const row = coreDb.sqlite
-    .prepare(
-      `SELECT attempt_id AS attemptId, deadline AS expiresAt
-         FROM scheduler_execution_attempts
-        WHERE binding_ref = ?
-          AND workspace_id = ?
-          AND thread_id = ?
-          AND turn_id = ?
-          AND launch_id = ?
-          AND input_ref = ?
-          AND phase IN ('closing', 'closed')`
-    )
-    .get(
-      input.sandboxBindingRef,
-      input.lineage.workspaceId,
-      input.lineage.threadId,
-      input.lineage.turnId,
-      input.lineage.launchId,
-      input.lineage.packageSnapshotId
-    ) as
-    | {
-        expiresAt: string | null;
-        attemptId: string;
-      }
-    | undefined;
-
-  const timestamp = new Date().toISOString();
-  if (!row || !row.expiresAt || row.expiresAt <= timestamp) {
-    return live;
-  }
-
-  const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, row.attemptId);
-
-  if ((admission.requestId ?? null) !== (input.lineage.requestId ?? null)) {
-    return { reason: 'lineage-mismatch', status: 'rejected' };
-  }
-
-  const finalStatus = requireNanoHostObservation(
-    coreDb,
-    (sqlite) =>
-      sqlite
-        .prepare(`SELECT schema_version AS schemaVersion FROM worker_control_records
-        WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND launch_id = ?
-          AND package_snapshot_id = ? AND request_id IS ? AND operation = 'final_status' LIMIT 1`)
-        .get(
-          input.lineage.workspaceId,
-          input.lineage.threadId,
-          input.lineage.turnId,
-          input.lineage.launchId,
-          input.lineage.packageSnapshotId,
-          input.lineage.requestId ?? null
-        ) as { schemaVersion: unknown } | undefined
-  );
-  if (finalStatus)
-    return readRetainedV1(finalStatus, () => ({ replayOnly: true, status: 'accepted' }) as const);
-  // The live resolver authenticated the token and binding before refusing effects; the first-final exception still requires current native authority.
-  if (
-    hasPendingWorkerCancellationFinal(
-      requireNanoHostExecutionAttempt(coreDb, row.attemptId),
-      timestamp
-    )
-  )
-    return { cancellationOnly: true, replayOnly: false, status: 'accepted' };
-  return live;
 }

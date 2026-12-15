@@ -19,7 +19,7 @@ import {
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from '../storage/db.js';
-import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
+
 import {
   type NativeThreadLogin,
   NativeThreadLoginSchema,
@@ -547,8 +547,8 @@ export function readHarnessLoginPredecessor(
   db: WorkspaceDb,
   pkg: AgentEnvironmentPackage,
   nativeResume: WorkerGovernanceNativeResume,
-  previousReceiptId?: string,
-  native?: Parameters<typeof getWorkerBackendSession>[0]
+  previousReceiptId: string | undefined,
+  native: Parameters<typeof getWorkerBackendSession>[0]
 ): HarnessLoginReplacementRead {
   const threadRevision = readHarnessLoginThread(db, pkg.scope.threadId).revision;
   const sessionPlan = selectThreadSessionPlan(
@@ -660,13 +660,7 @@ export function readHarnessLoginPredecessor(
       attempt.phase !== 'closed'
     )
       throw unavailable();
-    const observed = native
-      ? { state: 'ready' as const, value: getWorkerBackendSession(native, attempt.attemptId) }
-      : readNanoHostObservation(coreDb.dataRoot, (sqlite) =>
-          getWorkerBackendSession({ sqlite }, attempt.attemptId)
-        );
-    if (observed.state !== 'ready') throw unavailable();
-    const backend = observed.value;
+    const backend = getWorkerBackendSession(native, attempt.attemptId);
     if (!backend) {
       if (attempt.disposition !== 'not_accepted') throw unavailable();
       continue;
@@ -724,7 +718,7 @@ export function assertHarnessLoginReplacement(
   db: WorkspaceDb,
   pkg: AgentEnvironmentPackage,
   replacement: HarnessLoginReplacement,
-  native?: Parameters<typeof getWorkerBackendSession>[0]
+  native: Parameters<typeof getWorkerBackendSession>[0]
 ): HarnessLoginReplacementRead {
   const result = readHarnessLoginPredecessor(
     coreDb,

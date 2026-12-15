@@ -171,7 +171,7 @@ export function requireReleasedLoginPredecessor(
   prepared: HarnessLoginReplacementRead,
   successor: AgentEnvironmentPackage,
   now: string,
-  owner?: NanoHostHarnessDb
+  owner: NanoHostHarnessDb
 ): void {
   const refuse: () => never = () => {
     throw new TurnStartValidationError(
@@ -182,7 +182,7 @@ export function requireReleasedLoginPredecessor(
   };
   const context = replacement.context;
   requireHarnessLoginBinding(db, context, now, owner);
-  const native = owner ?? db;
+  const native = owner;
   const source = prepared.session;
   const retained = LaunchRetainedStorageSchema.safeParse(source.retainedStorage).data;
   const attached = LaunchRetainedStorageSchema.safeParse(prepared.successor.retainedStorage).data;
