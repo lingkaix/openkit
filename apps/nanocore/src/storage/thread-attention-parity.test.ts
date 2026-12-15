@@ -52,15 +52,17 @@ async function fixture() {
     administratorEligible: false,
   };
   /** Reads the same clock so row age cannot make a parity comparison flaky. */
-  function rows(threadIds = [thread.id]) {
+  async function rows(threadIds = [thread.id]) {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(now);
     try {
       return {
-        full: readHumanAttention({
-          ...input,
-          repositoryWorkspaceDb: () => openWorkspaceDb(root, DEMO_WORKSPACE_ID),
-        }).items,
+        full: (
+          await readHumanAttention({
+            ...input,
+            repositoryWorkspaceDb: () => openWorkspaceDb(root, DEMO_WORKSPACE_ID),
+          })
+        ).items,
         scoped: readScopedHumanAttention({ ...input, threadIds }).items,
       };
     } finally {
@@ -216,14 +218,16 @@ it('keeps owner-produced Goal Plan and completion requests identical in both att
     f.workspaceDb
   );
   const plan = proposed.versions.at(-1)!;
-  const compare = (pendingRequestId: string) => {
-    const { full, scoped } = f.rows([scope.threadId]);
+  const compare = async (pendingRequestId: string) => {
+    const { full, scoped } = await f.rows([scope.threadId]);
     const row = full.find((candidate) => candidate.id === `approval:${pendingRequestId}`);
     expect(row).toMatchObject({ threadId: scope.threadId, turnId: turn.id });
     expect(scoped.find((candidate) => candidate.id === row!.id)).toEqual(row);
-    expect(f.rows([f.other.id]).scoped.some((candidate) => candidate.id === row!.id)).toBe(false);
+    expect((await f.rows([f.other.id])).scoped.some((candidate) => candidate.id === row!.id)).toBe(
+      false
+    );
   };
-  compare(plan.pendingRequestId);
+  await compare(plan.pendingRequestId);
   await executeGoalOperation(
     'goal.plan.approve',
     {
@@ -272,7 +276,7 @@ it('keeps owner-produced Goal Plan and completion requests identical in both att
     (request) => request.operation === 'goal.completion.accept'
   );
   expect(completion).toBeDefined();
-  compare(completion!.requestId);
+  await compare(completion!.requestId);
 });
 
 // G6/TB4 still requires parity. TB-EXT-2's explicit stop-join instruction forbids inventing
@@ -282,7 +286,7 @@ it('keeps owner-produced Goal Plan and completion requests identical in both att
 it('witnesses the bounded-source gap for a canonical Workspace Review without inventing a timeline row', async () => {
   const f = await fixture();
   const id = await f.review(true);
-  const { full, scoped } = f.rows();
+  const { full, scoped } = await f.rows();
   const source = full.find((row) => row.id === id);
   expect(source).toMatchObject({
     threadId: f.thread.id,
@@ -290,14 +294,14 @@ it('witnesses the bounded-source gap for a canonical Workspace Review without in
     source: { type: 'workspace_review' },
   });
   expect(scoped.some((row) => row.id === id)).toBe(false);
-  expect(f.rows([f.other.id]).scoped.some((row) => row.id === id)).toBe(false);
+  expect((await f.rows([f.other.id])).scoped.some((row) => row.id === id)).toBe(false);
 });
 
 // Source authorization must remain independent of canonical lineage.
 it('omits the canonical Workspace Review from both reads when its Review authority is denied', async () => {
   const f = await fixture();
   const id = await f.review(true);
-  expect(f.rows().full.some((row) => row.id === id)).toBe(true);
+  expect((await f.rows()).full.some((row) => row.id === id)).toBe(true);
   const authorize = authorization.isWorkspaceOperationAuthorized;
   vi.spyOn(authorization, 'isWorkspaceOperationAuthorized').mockImplementation(
     (core, actor, workspaceId, options) =>
@@ -305,7 +309,7 @@ it('omits the canonical Workspace Review from both reads when its Review authori
         ? false
         : authorize(core, actor, workspaceId, options)
   );
-  const { full, scoped } = f.rows();
+  const { full, scoped } = await f.rows();
   expect(full.some((row) => row.id === id)).toBe(false);
   expect(scoped.some((row) => row.id === id)).toBe(false);
 });
@@ -358,7 +362,7 @@ it('leaves an owner-produced Knowledge Proposal on Knowledge instead of guessing
     producer: { kind: 'system', id: 'system_parity', responsibleUserId: f.actor.userId },
     createdAt: now,
   });
-  const { full, scoped } = f.rows();
+  const { full, scoped } = await f.rows();
   const row = full.find((candidate) => candidate.id === `knowledge:${proposal.id}`);
   expect(row).toMatchObject({
     kind: 'knowledge_review',
@@ -390,7 +394,7 @@ it('leaves imported Workspace Reviews and Workspace recovery at their owning Wor
     startedAt: now,
     finishedAt: null,
   });
-  const { full, scoped } = f.rows();
+  const { full, scoped } = await f.rows();
   for (const rowId of [id, 'workspace-recovery:wrr_parity_workspace_only']) {
     const source = full.find((row) => row.id === rowId);
     expect(source).toBeDefined();
