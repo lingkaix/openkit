@@ -204,10 +204,12 @@ export interface OperationInvocationDependencies {
     ProviderSubscriptionAccountManager,
     'gatewayUnavailableReason'
   >;
-  /** Opens the caller's owned User reader after native first-use initialization. */
+  /** Authenticated User coordinates after native first-use initialization. */
   readonly repositoryUserDb?: (
     userId: string
-  ) => import('./storage/db.js').UserDb | Promise<import('./storage/db.js').UserDb>;
+  ) =>
+    | import('./storage/user-memory-records.js').UserScope
+    | Promise<import('./storage/user-memory-records.js').UserScope>;
   readonly store?: FsStore;
   readonly inflightCommands?: WeakMap<FsStore, Map<string, InflightIdempotentCommand>>;
   /** Existing app-owned worker starter used only by Artifact Review refinement and redo. */

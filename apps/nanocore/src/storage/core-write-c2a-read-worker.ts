@@ -12,6 +12,7 @@ import {
   getAttentionForRecipientInDb,
   pageAttentionForRecipientInDb,
 } from '../notifications/attention.js';
+import { readPolicyStatementUseCount } from '../policy/permission-decisions.js';
 import {
   type CleanupProjectionInput,
   projectRuntimeCleanupView,
@@ -203,6 +204,10 @@ function requireIdleEvidence<Value>(
 }
 
 const userQueries = {
+  'user.statement-uses': (
+    db: import('./db.js').UserDb,
+    reference: Parameters<typeof readPolicyStatementUseCount>[1]
+  ) => readPolicyStatementUseCount(db, reference),
   'user.command-receipt': (db: import('./db.js').UserDb, key: string) =>
     getCommandRequestRecordFromDb(db, key, new Date().toISOString()),
   ...userProductQueries,

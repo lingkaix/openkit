@@ -11,6 +11,7 @@ import type {
   WorkspaceBlocker,
   WorkspaceReconciliationRecord,
 } from '@openkit/app-api-schemas';
+import { UserIdSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
   createPrivateTreeSync,
@@ -8928,20 +8929,35 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
 
   /** Reuses the canonical User physical owner and covering FULL acknowledgement. */
   async userCapability(
-    db: UserDb,
+    db: import('./user-memory-records.js').UserScope,
     input: Extract<
       ControlCapabilityCommandInput,
       { kind: 'user-permission' | 'user-participant-audit' | 'user-audit' }
     >
   ): Promise<null> {
+    db = freezeEntry(db);
     input = freezeEntry(input);
+    if (
+      db.scope !== 'user' ||
+      !UserIdSchema.safeParse(db.userId).success ||
+      input.userId !== db.userId
+    )
+      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+    const { dataRoot, userId } = db;
+    assertScopeAdmitted(dataRoot, 'user', userId);
+    const path = userDbPath(dataRoot, userId);
+    const database = `user:${path}`;
+    const command = { database, path, create: false, initialize: 'user' as const };
+    const assertCurrent = () => {
+      assertScopeAdmitted(dataRoot, 'user', userId);
+      if ('sqlite' in db && currentScopeLifetime(db as UserDb)?.path !== path)
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+    };
+    assertCurrent();
     return this.runOperation(
       async () => {
-        const path = nativeUserDatabasePath(db);
-        if (input.userId !== db.userId)
-          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-        const database = `user:${path}`;
-        await this.open({ database, path, create: false, initialize: 'user' });
+        await this.open(command);
+        assertCurrent();
         const result = await this.capability(database, input);
         if (result !== null) throw new ControlStoreWorkerError('invalid-request', 'unknown');
         return null;
@@ -8951,7 +8967,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       undefined,
       undefined,
       undefined,
-      db
+      command
     );
   }
 

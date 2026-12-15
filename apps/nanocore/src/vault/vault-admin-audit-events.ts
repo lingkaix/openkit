@@ -10,7 +10,8 @@ import {
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import type { CoreDb, UserDb } from '../storage/db.js';
+import type { CoreDb } from '../storage/db.js';
+import type { UserScope } from '../storage/user-memory-records.js';
 import type { VAULT_ADMIN_ACTIONS } from '../storage/vault-native-codecs.js';
 import type { VaultBackendKind } from './vault-backend.js';
 
@@ -117,7 +118,7 @@ export async function recordVaultAuditEvent(
   input:
     | RecordServerAuditEventInput
     | RecordWorkspaceAuditEventInput
-    | (Omit<RecordServerAuditEventInput, 'coreDb' | 'workspaceId'> & { userDb: UserDb })
+    | (Omit<RecordServerAuditEventInput, 'coreDb' | 'workspaceId'> & { userDb: UserScope })
 ): Promise<AuditEvent> {
   if ('userDb' in input) {
     const event = prepareAuditEvent({ ...input, workspaceId: null });
