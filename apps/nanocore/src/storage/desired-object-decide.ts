@@ -128,6 +128,8 @@ export interface DesiredObjectRecordState {
   readonly lastObservedEpoch?: string | null | undefined;
   readonly lastObservedSeq?: number | null | undefined;
   readonly lastObservedAttempt?: number | null | undefined;
+  /** B-2: Desired-set revision at which `want === 'forget'` was actually sent to the Host in a committed Sync reply. */
+  readonly forgetSentRevision?: number | null | undefined;
   readonly refusalRecords: readonly DesiredRefusalRecord[];
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -205,6 +207,8 @@ export type DesiredObjectDecideEvent =
       readonly kind: 'sync-emit';
       readonly syncEpoch: string;
       readonly syncSeq: number;
+      /** Revision of the committed Sync response carrying this object (B-2: records sent Forget revision). */
+      readonly sentRevision?: number | undefined;
       readonly observedAt: string;
     }
   | {
@@ -554,12 +558,26 @@ export function decideDesiredObjectTransition(
           `Desired object ${state.objectId} not found.`
         );
       }
-      if (existing.contactLevel >= 1) {
+      const nextContactLevel: DesiredContactLevel =
+        existing.contactLevel === 0 ? 1 : existing.contactLevel;
+      const shouldRecordForgetSent =
+        existing.want === 'forget' &&
+        existing.forgottenAt === null &&
+        event.sentRevision !== undefined &&
+        (typeof existing.forgetSentRevision !== 'number' ||
+          existing.forgetSentRevision < existing.desiredRevision);
+      if (nextContactLevel === existing.contactLevel && !shouldRecordForgetSent) {
         return noChangeOutput(state);
       }
+      const nextForgetSentRevision = shouldRecordForgetSent
+        ? Math.max(existing.desiredRevision, event.sentRevision!)
+        : existing.forgetSentRevision;
       const nextObject: DesiredObjectRecordState = {
         ...existing,
-        contactLevel: 1,
+        contactLevel: nextContactLevel,
+        ...(nextForgetSentRevision !== undefined
+          ? { forgetSentRevision: nextForgetSentRevision }
+          : {}),
         updatedAt: event.observedAt,
       };
       return {
@@ -915,14 +933,17 @@ export function decideDesiredObjectTransition(
           `Desired object ${state.objectId} not found.`
         );
       }
-      // B-2: Tombstone row closure happens ONLY after `want === 'forget'` was sent AND
-      // Host applied `desiredRevision` AND Host full inventory omits this object (`status === null`).
-      // Omission alone NEVER proves release for any non-forget object.
+      // B-2: Tombstone row closure happens ONLY after `want === 'forget'` was actually sent in a
+      // committed Sync response (`forgetSentRevision >= desiredRevision`) AND Host applied that
+      // sent revision (`appliedDesiredRevision >= forgetSentRevision`) AND Host omits the object.
+      // Omission alone NEVER proves release for any non-forget or unsent-forget object.
       if (event.status === null) {
         if (
           existing.want === 'forget' &&
           existing.forgottenAt === null &&
-          event.appliedDesiredRevision >= existing.desiredRevision
+          typeof existing.forgetSentRevision === 'number' &&
+          existing.forgetSentRevision >= existing.desiredRevision &&
+          event.appliedDesiredRevision >= existing.forgetSentRevision
         ) {
           const nextRevision = state.currentRevision + 1;
           const nextObject: DesiredObjectRecordState = {

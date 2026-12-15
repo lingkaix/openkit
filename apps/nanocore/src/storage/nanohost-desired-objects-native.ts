@@ -521,6 +521,10 @@ function loadDesiredObjectDecisionState(input: {
     lastObservedEpoch: existing.lastObservedEpoch,
     lastObservedSeq: existing.lastObservedSeq,
     lastObservedAttempt: existing.lastObservedAttempt,
+    forgetSentRevision:
+      typeof meta?.forgetSentRevision === 'number' && Number.isInteger(meta.forgetSentRevision)
+        ? meta.forgetSentRevision
+        : null,
     refusalRecords: existingRefusals,
     createdAt: existing.createdAt,
     updatedAt: existing.updatedAt,
@@ -547,6 +551,7 @@ function projectDecisionSettlementMetaJson(input: {
   delete next.decidedStepOutcome;
   delete next.releaseProved;
   delete next.retainedExactStopProof;
+  delete next.forgetSentRevision;
   delete next.pendingNativeHandoff;
   delete next.completedNativeHandoff;
   if (input.nextObject.stepOutcome.state !== 'open') {
@@ -557,6 +562,9 @@ function projectDecisionSettlementMetaJson(input: {
   }
   if (input.nextObject.retainedExactStopProof) {
     next.retainedExactStopProof = input.nextObject.retainedExactStopProof;
+  }
+  if (typeof input.nextObject.forgetSentRevision === 'number') {
+    next.forgetSentRevision = input.nextObject.forgetSentRevision;
   }
   if (input.nextObject.handoff.state === 'pending') {
     const prevPending = isPlainRecord(input.baseMeta?.pendingNativeHandoff)
@@ -1143,8 +1151,14 @@ function validateHostObjectSyncEnvelope(input: {
     reportedById.set(status.id, status);
   }
   for (const row of activeObjects) {
+    const forgetSentRevision = readForgetSentRevision(row.settlementMetaJson);
+    const forgetWasSent =
+      row.want === 'forget' &&
+      forgetSentRevision !== null &&
+      forgetSentRevision >= row.desiredRevision &&
+      forgetSentRevision <= inventory.appliedRevision;
     if (
-      row.want !== 'forget' &&
+      !forgetWasSent &&
       row.desiredRevision <= inventory.appliedRevision &&
       !reportedById.has(row.objectId)
     ) {
@@ -1400,7 +1414,21 @@ const RESERVED_INTERNAL_SETTLEMENT_META_KEYS = [
   'retainedExactStopProof',
   'decidedStepOutcome',
   'releaseProved',
+  'forgetSentRevision',
 ] as const;
+
+function readForgetSentRevision(settlementMetaJson: string | null): number | null {
+  if (!settlementMetaJson) return null;
+  try {
+    const parsed = JSON.parse(settlementMetaJson) as Record<string, unknown>;
+    return typeof parsed.forgetSentRevision === 'number' &&
+      Number.isInteger(parsed.forgetSentRevision)
+      ? parsed.forgetSentRevision
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 const PREPARED_IMAGE_META_KEYS = [
   'operation',
@@ -3152,9 +3180,12 @@ function applyNanoHostDesiredObjectsMutationInner(
     });
   }
   for (const row of activeRows) {
+    const forgetSentRevision = readForgetSentRevision(row.settlementMetaJson);
     if (
       row.want === 'forget' &&
-      row.desiredRevision <= inventory.appliedRevision &&
+      forgetSentRevision !== null &&
+      forgetSentRevision >= row.desiredRevision &&
+      forgetSentRevision <= inventory.appliedRevision &&
       !reportedById.has(row.objectId)
     ) {
       const baseMeta = row.settlementMetaJson
@@ -3216,6 +3247,9 @@ function applyNanoHostDesiredObjectsMutationInner(
   }> = [];
   const closedRows: Array<{ readonly objectId: string; readonly specJson: string }> = [];
   const updatedContactLevels = new Map<string, 0 | 1 | 2>();
+  const updatedWants = new Map<string, 'run' | 'absent' | 'forget'>();
+  const updatedDesiredRevisions = new Map<string, number>();
+  const updatedForgetSentRevisions = new Map<string, number | null>();
   let anyCoreWrite = false;
 
   for (const item of syncResults) {
@@ -3238,6 +3272,12 @@ function applyNanoHostDesiredObjectsMutationInner(
     }
     if (decision.nextObject) {
       updatedContactLevels.set(entry.state.objectId, decision.nextObject.contactLevel);
+      updatedWants.set(entry.state.objectId, decision.nextObject.want);
+      updatedDesiredRevisions.set(entry.state.objectId, decision.nextObject.desiredRevision);
+      updatedForgetSentRevisions.set(
+        entry.state.objectId,
+        decision.nextObject.forgetSentRevision ?? null
+      );
       if (decision.nextObject.forgottenAt !== null && entry.state.existing?.forgottenAt === null) {
         closedRows.push({
           objectId: entry.state.objectId,
@@ -3274,15 +3314,25 @@ function applyNanoHostDesiredObjectsMutationInner(
     pruneUnreferencedObjectBlobs(orm, closedRows);
   }
 
-  // B-1 / S1 / DB20: Record exposure (0 -> 1) ONLY for objects actually listed in this Sync response,
-  // strictly through the single decide + apply driver.
+  // B-1 / B-2 / S1 / DB20: Record exposure (0 -> 1) and sent-Forget revision ONLY for objects
+  // actually listed in this Sync response, strictly through the single decide + apply driver.
   const closedIds = new Set(closedRows.map((r) => r.objectId));
   const emitEntries: DesiredBatchEntry[] = [];
   for (const row of activeRows) {
     if (closedIds.has(row.objectId)) continue;
     const effectiveLevel =
       updatedContactLevels.get(row.objectId) ?? normalizeContactLevel(row.everContacted);
-    if (effectiveLevel === 0) {
+    const effectiveWant = updatedWants.get(row.objectId) ?? row.want;
+    const effectiveDesiredRevision =
+      updatedDesiredRevisions.get(row.objectId) ?? row.desiredRevision;
+    const effectiveForgetSentRevision = updatedForgetSentRevisions.has(row.objectId)
+      ? updatedForgetSentRevisions.get(row.objectId)!
+      : readForgetSentRevision(row.settlementMetaJson);
+    const needsForgetSent =
+      effectiveWant === 'forget' &&
+      (effectiveForgetSentRevision === null ||
+        effectiveForgetSentRevision < effectiveDesiredRevision);
+    if (effectiveLevel === 0 || needsForgetSent) {
       const freshRow = orm
         .select()
         .from(hostDesiredObjects)
@@ -3310,6 +3360,7 @@ function applyNanoHostDesiredObjectsMutationInner(
           kind: 'sync-emit',
           syncEpoch: inventory.session.physicalEpoch,
           syncSeq: inventory.seq,
+          sentRevision: nextRevision,
           observedAt,
         },
         applyContext: {
