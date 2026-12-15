@@ -2111,10 +2111,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         (harness) => harness.harnessInstanceId === result.harnessInstanceId
       );
     if (!pending) {
-      const consumed = this.readNanoHost((owner) =>
-        readConsumedNanoHostHarnessResult(this.coreDb, result, owner)
-      );
       const known = sharedHarness?.knownLoginClose;
+      const consumed = await this.snapshot('nanohost.core-consumed-result', [result]);
+      if (
+        sharedHarness &&
+        (![...this.sharedHarnesses.values()].includes(sharedHarness) ||
+          sharedHarness.knownLoginClose !== known)
+      )
+        throw new Error('NanoHost Harness result owner changed during readback.');
       if (
         !consumed &&
         sharedHarness &&
@@ -4784,14 +4788,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       this.nanoHostOwner?.state === 'ready' &&
       !this.sharedSandboxes.has(sandboxCompatibilityKey)
     ) {
-      const selected = this.readNanoHost((owner) => {
-        if (choice?.kind !== 'selected')
-          return readNanoHostPreBindCensus(owner, { sandboxCompatibilityKey });
-        const bindingRef = getWorkerStorageBinding(owner, choice)?.currentSandboxBindingRef;
-        return bindingRef
-          ? readNanoHostPreBindCensus(owner, { sandboxBindingRef: bindingRef })
-          : null;
-      });
+      const selected = await this.snapshot('nanohost.prebind-selection', [
+        sandboxCompatibilityKey,
+        choice?.kind === 'selected' ? choice.storageRef : null,
+      ]);
+      if (
+        this.workerControlGateway?.restoreHeld() ||
+        this.sharedSandboxes.has(sandboxCompatibilityKey) ||
+        !isDeepStrictEqual(
+          incoming,
+          findSchedulerAdmissionForTurn(this.coreDb, environmentPackage.scope)
+        )
+      )
+        return 'capacity-saturated';
       if (
         selected?.sandbox.sandboxCompatibilityKey === sandboxCompatibilityKey &&
         selected.binding &&
@@ -8923,19 +8932,29 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const lineage = { ...scope, packageSnapshotId: input.packageSnapshotId };
     const requireLive = async () => {
       input.signal?.throwIfAborted();
-      const final = await this.readAcceptedFinal(lineage);
+      const lease = await this.snapshot('nanohost.core-artifact-lease', [
+        session.attemptId,
+        {
+          workspaceId: lineage.workspaceId,
+          threadId: lineage.threadId,
+          turnId: lineage.turnId,
+          launchId: lineage.launchId,
+          packageSnapshotId: lineage.packageSnapshotId,
+          requestId: lineage.requestId ?? null,
+        },
+      ]);
       input.signal?.throwIfAborted();
-      const resolution = this.resolveLiveWorkerBinding({
-        lineage,
-        sandboxBindingRef:
-          listSchedulerExecutionAttemptsForTurn(this.coreDb, scope).find(
-            (lease) => lease.attemptId === session.attemptId
-          )?.bindingRef ?? '',
-      });
+      const now = new Date().toISOString();
       if (
-        resolution.status !== 'accepted' ||
-        resolution.attempt.attemptId !== session.attemptId ||
-        final
+        !lease ||
+        this.sessions.get(input.packageSnapshotId) !== session ||
+        !lease.deadline ||
+        lease.deadline <= now ||
+        lease.heartbeatDeadline <= now ||
+        !isDeepStrictEqual(
+          lease.attempt,
+          requireSchedulerExecutionAttempt(this.coreDb, session.attemptId)
+        )
       )
         throw new OperationError(
           'turn_not_active',

@@ -54,6 +54,8 @@ import {
 import {
   hasStoppedParticipantRun,
   inspectNanoHostHarnessContinuity,
+  readConsumedNanoHostHarnessResult,
+  readNanoHostPreBindCensus,
   readNanoHostThreadHandleLaunch,
 } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
@@ -143,6 +145,11 @@ import {
   readRestartUnusedNanoHostPreparation,
 } from './nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
+import {
+  inspectNanoHostWorkerBinding,
+  nanoHostWorkerBindingLiveness,
+  readOriginalNanoHostWorkerCoordinates,
+} from './nanohost-worker-binding.js';
 import {
   hasLiveSandboxTurnReservation,
   hasParticipantLaunchOriginalCommit,
@@ -333,6 +340,18 @@ const ownerQueries = {
     backendSession: getWorkerBackendSession({ sqlite }, attemptId),
     accepted: getWorkerControlAcceptedFinalStatus({ sqlite }, lineage),
   }),
+  'nanohost.prebind-selection': (
+    sqlite: Database.Database,
+    sandboxCompatibilityKey: string,
+    storageRef: string | null
+  ) => {
+    const owner = { sqlite };
+    if (storageRef === null) return readNanoHostPreBindCensus(owner, { sandboxCompatibilityKey });
+    const sandboxBindingRef = getWorkerStorageBinding(owner, {
+      storageRef,
+    })?.currentSandboxBindingRef;
+    return sandboxBindingRef ? readNanoHostPreBindCensus(owner, { sandboxBindingRef }) : null;
+  },
   'nanohost.thread-handle': (
     sqlite: Database.Database,
     scope: Parameters<typeof readNanoHostThreadHandleLaunch>[1]
@@ -798,6 +817,33 @@ const pairedQueries = {
       attemptId
     ),
   }),
+  'nanohost.core-consumed-result': (
+    { core, sqlite }: NativeCorePair,
+    result: Parameters<typeof readConsumedNanoHostHarnessResult>[1]
+  ) => readConsumedNanoHostHarnessResult(core, result, { sqlite }),
+  'nanohost.core-artifact-lease': (
+    { core, sqlite }: NativeCorePair,
+    attemptId: string,
+    lineage: WorkerControlLineage
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    if (!attempt.bindingRef || getWorkerControlAcceptedFinalStatus({ sqlite }, lineage))
+      return null;
+    const input = { lineage, sandboxBindingRef: attempt.bindingRef };
+    const original = readOriginalNanoHostWorkerCoordinates(core, sqlite, input);
+    if (!original || original.lease.attempt.attemptId !== attemptId) return null;
+    const native = inspectNanoHostWorkerBinding(sqlite, original, input);
+    if (
+      native.status !== 'accepted' ||
+      nanoHostWorkerBindingLiveness(native, new Date().toISOString()).status !== 'accepted'
+    )
+      return null;
+    return {
+      attempt,
+      heartbeatDeadline: native.proof.heartbeatDeadline,
+      deadline: native.attempt.deadline,
+    };
+  },
   'nanohost.core-continuity': (
     { core, sqlite }: NativeCorePair,
     scope: Parameters<typeof inspectNanoHostHarnessContinuity>[1],
