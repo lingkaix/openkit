@@ -2359,7 +2359,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     progressPublication?: ControlItemAppend
   ): Promise<T> {
     opening = freezeEntry(opening);
-    input = freezeEntry(input);
+    input = this.entry.copyTurnPublicationInput(input);
     this.assertAccepting();
     const physical = opening.physicalScope ?? opening.productOwner;
     const owner =
@@ -2408,8 +2408,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           CONTROL_PRODUCT_LIMITS.immutableBodyBytes -
           CONTROL_PRODUCT_LIMITS.payloadBytes
         : CONTROL_WORKER_LIMITS.pendingBytes;
-      const copiedInput = this.entry.copyPublicInput(database, input);
-      const json = JSON.stringify(copiedInput);
+      const json = JSON.stringify(input);
       const bytes = Buffer.byteLength(json) + 64;
       // These are the two real serial native frames. Reserve their larger copy now, so
       // a later durable offer cannot make accepted progress fail after installing its tail.
