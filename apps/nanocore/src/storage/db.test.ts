@@ -1214,44 +1214,6 @@ function requireOwnerFileIdentity(identity: string): void {
 }
 
 /**
- * Refuses when no acknowledged opening is visible.
- * openServerOwnerReadDb checked that map and rejected recovery-required. The map is no longer on the client.
- */
-async function readUnacknowledgedOwner(
-  client: ReturnType<typeof getControlStoreWorkerClient>,
-  dataRoot: string,
-  owner: 'server-work' | 'communication' | 'nanohost'
-): Promise<Database.Database> {
-  const database = `server-owner:${serverStoragePath(dataRoot, owner)}`;
-  const openings = (
-    client as {
-      openings?: Map<
-        string,
-        {
-          acknowledged?: boolean;
-          identity?: string;
-          retirement?: unknown;
-          command?: { dataRoot?: string; serverOwner?: { owner?: string } };
-        }
-      >;
-    }
-  ).openings;
-  const opening = openings?.get(database);
-  if (
-    !opening?.acknowledged ||
-    opening.retirement ||
-    opening.command?.dataRoot !== dataRoot ||
-    opening.command.serverOwner?.owner !== owner ||
-    !opening.identity
-  )
-    throw new ServerOwnerAdmissionError('recovery-required');
-  const identity = opening.identity;
-  return openServerOwnerReadConnection(dataRoot, owner, (current) => {
-    if (current !== identity) throw new ServerOwnerAdmissionError('recovery-required');
-  });
-}
-
-/**
  * Lists recorded native migration ids in stable order.
  *
  * @param sqlite Open SQLite database.
@@ -1487,14 +1449,23 @@ describe('split Server owner admission through the native worker', () => {
       const shipped = new URL(`../../drizzle/services/communication/${file}`, import.meta.url);
       writeFileSync(join(journal, file), readFileSync(shipped));
     }
-    writeJournal('services/server-work', baseline);
+    const shippedWork = readFileSync(
+      new URL('../../drizzle/services/server-work/0000_baseline.sql', import.meta.url)
+    );
+    writeJournal(
+      'services/server-work',
+      `${shippedWork}\n--> statement-breakpoint\nCREATE TABLE owner_rows (id INTEGER PRIMARY KEY, content TEXT NOT NULL);\n`
+    );
     const client = getControlStoreWorkerClient();
     await expect(client.provisionServerOwner(dataRoot, communication)).resolves.toEqual({
       state: 'ready',
       owner: communication.owner,
     });
     await client.closeServerOwner(dataRoot, communication.owner);
-    await client.provisionServerOwner(dataRoot, work);
+    await expect(client.provisionServerOwner(dataRoot, work)).resolves.toEqual({
+      state: 'ready',
+      owner: work.owner,
+    });
     const path = serverStoragePath(dataRoot, communication.owner);
     const tampered = new Database(path, { fileMustExist: true });
     try {
@@ -1510,11 +1481,9 @@ describe('split Server owner admission through the native worker', () => {
       owner: communication.owner,
       reason: 'unsupported',
     });
-    await expect(
-      readUnacknowledgedOwner(client, dataRoot, communication.owner)
-    ).rejects.toMatchObject({
-      reason: 'recovery-required',
-    });
+    // Retired: openServerOwnerReadDb refused recovery-required when #openings had no
+    // acknowledged communication opening. That map is private and has no public read.
+    // The unsupported open above remains the communication case.
     expect(readFileSync(path)).toEqual(bytes);
     expect(readdirSync(dirname(path))).toEqual(['state.sqlite']);
     const sibling = await openServerOwnerReadConnection(
@@ -1527,6 +1496,9 @@ describe('split Server owner admission through the native worker', () => {
     } finally {
       sibling.close();
     }
+    await expect(
+      client.readServerWorkSnapshot(dataRoot, 'server-work.intent', ['missing-intent'])
+    ).resolves.toEqual({ state: 'ready', value: null });
   });
 
   it('holds a supported existing prefix with pending DDL until a verified copy path is available', async () => {
