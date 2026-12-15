@@ -29,7 +29,6 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import type { NanoHostSnapshotRead } from '../storage/core-write-reads.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 
-import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import {
   appendWorkObservation,
@@ -732,116 +731,48 @@ export async function waitForWorkerControlFinalStatus(
   input: WaitForWorkerControlFinalStatusInput,
   readNanoHost?: NanoHostSnapshotRead
 ): Promise<AcceptedWorkerFinalStatus> {
+  const { attemptId } = input;
+  const lineage = { ...input.lineage };
+  const dataRoot = coreDb.dataRoot;
   for (;;) {
-    if (readNanoHost) {
-      const original = readRetainedNanoHostSubmission(coreDb, input.attemptId);
-      const attempt = original?.lease.attempt;
-      if (
-        !original ||
-        !attempt ||
-        !sameWorkerControlLineage(input.lineage, {
-          workspaceId: attempt.workspaceId,
-          threadId: attempt.threadId,
-          turnId: attempt.turnId,
-          launchId: attempt.launchId,
-          packageSnapshotId: attempt.inputRef,
-          requestId: original.requestId,
-        })
-      )
-        throw new Error('Worker completion lease does not match the exact durable lineage.');
-      const result = await readNanoHost('nanohost.core-completion', [
-        input.attemptId,
-        input.lineage,
-      ]);
-      if (result.state !== 'ready') throw new Error('NanoHost completion storage is unavailable.');
-      if (!isDeepStrictEqual(attempt, result.value.attempt)) {
-        if (Date.parse(original.lease.grant.deadline) <= Date.now())
-          throw new Error('Worker lease expired before durable final status.');
-        await delay(WORKER_FINAL_STATUS_POLL_INTERVAL_MS);
-        continue;
-      }
-      if (result.value.accepted) return result.value.accepted;
-      const now = new Date().toISOString();
-      if (
-        attempt.phase !== 'open' &&
-        attempt.terminalCause !== 'worker-final-status' &&
-        !hasPendingWorkerCancellationFinal(result.value.native, now)
-      ) {
-        const cause =
-          attempt.terminalCause === 'native-liveness-expired' ? ' (native-liveness-expired)' : '';
-        throw new Error(
-          `Worker lease became ${attempt.phase} before durable final status${cause}.`
+    // Observe the original grant, Native attempt and final under one paired read.
+    const result = readNanoHost
+      ? await readNanoHost('nanohost.core-completion', [attemptId, lineage])
+      : await getControlStoreWorkerClient().readNanoHostSnapshot(
+          dataRoot,
+          'nanohost.core-completion',
+          [attemptId, lineage]
         );
-      }
-      if (original.lease.grant.deadline <= now)
-        throw new Error('Worker lease expired before durable final status.');
-      await delay(WORKER_FINAL_STATUS_POLL_INTERVAL_MS);
-      continue;
-    }
-    const lease = coreDb.sqlite
-      .prepare(
-        `SELECT phase, deadline, terminal_cause AS terminalCause,
-                recovery_state AS recoveryState,
-                CASE WHEN last_accepted_heartbeat_at IS NULL THEN startup_deadline
-                     ELSE heartbeat_deadline END AS workerDeadline
-         FROM scheduler_execution_attempts
-         WHERE attempt_id = ?
-           AND workspace_id = ?
-           AND thread_id = ?
-           AND turn_id = ?
-           AND launch_id = ?
-           AND input_ref = ?`
-      )
-      .get(
-        input.attemptId,
-        input.lineage.workspaceId,
-        input.lineage.threadId,
-        input.lineage.turnId,
-        input.lineage.launchId,
-        input.lineage.packageSnapshotId
-      ) as
-      | {
-          readonly deadline: string | null;
-          readonly phase: string;
-          readonly terminalCause: string | null;
-          readonly recoveryState: string | null;
-          readonly workerDeadline: string | null;
-        }
-      | undefined;
-
-    if (!lease) {
+    if (result.state !== 'ready') throw new Error('NanoHost completion storage is unavailable.');
+    const attempt = result.value?.attempt;
+    if (
+      !result.value ||
+      !attempt ||
+      attempt.attemptId !== attemptId ||
+      !sameWorkerControlLineage(lineage, {
+        workspaceId: attempt.workspaceId,
+        threadId: attempt.threadId,
+        turnId: attempt.turnId,
+        launchId: attempt.launchId,
+        packageSnapshotId: attempt.inputRef,
+        requestId: result.value.requestId,
+      })
+    )
       throw new Error('Worker completion lease does not match the exact durable lineage.');
-    }
-    const observed = await getControlStoreWorkerClient().readNanoHostSnapshot(
-      coreDb.dataRoot,
-      'nanohost.worker-final',
-      [input.lineage]
-    );
-    if (observed.state !== 'ready') throw new Error('NanoHost completion storage is unavailable.');
-    const accepted = observed.value;
-    if (accepted) {
-      return accepted;
-    }
-    const cancelled =
-      lease.phase === 'closing' &&
-      [
-        'turn-cancelled',
-        'raw-output-exhausted',
-        'raw-output-unavailable',
-        'observation_limit_reached',
-      ].includes(lease.terminalCause ?? '') &&
-      lease.recoveryState === null &&
-      lease.workerDeadline !== null &&
-      lease.workerDeadline > new Date().toISOString();
-    if (lease.phase !== 'open' && !cancelled) {
-      const cause =
-        lease.terminalCause === 'native-liveness-expired' ? ' (native-liveness-expired)' : '';
-      throw new Error(`Worker lease became ${lease.phase} before durable final status${cause}.`);
-    }
-    if (lease.deadline === null || lease.deadline <= new Date().toISOString()) {
-      throw new Error('Worker lease expired before durable final status.');
-    }
 
+    if (result.value.accepted) return result.value.accepted;
+    const now = new Date().toISOString();
+    if (
+      attempt.phase !== 'open' &&
+      attempt.terminalCause !== 'worker-final-status' &&
+      !hasPendingWorkerCancellationFinal(result.value.native, now)
+    ) {
+      const cause =
+        attempt.terminalCause === 'native-liveness-expired' ? ' (native-liveness-expired)' : '';
+      throw new Error(`Worker lease became ${attempt.phase} before durable final status${cause}.`);
+    }
+    if (result.value.deadline <= now)
+      throw new Error('Worker lease expired before durable final status.');
     await delay(WORKER_FINAL_STATUS_POLL_INTERVAL_MS);
   }
 }

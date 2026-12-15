@@ -2384,13 +2384,16 @@ const pairedQueries = {
     lineage: WorkerControlLineage
   ) => {
     const original = readRetainedNanoHostSubmission(core, attemptId);
-    if (!original) throw new Error('Missing worker submission.');
+    if (!original) return null;
     return {
       attempt: original.lease.attempt,
+      deadline: original.lease.grant.deadline,
+      requestId: original.requestId,
       accepted: getWorkerControlAcceptedFinalStatus({ sqlite }, lineage),
       native: readNanoHostRecoveryLease(sqlite, original.lease).attempt,
     };
   },
+
   'nanohost.core-no-placement': (
     { core, sqlite }: NativeCorePair,
     original: ReturnType<typeof requireSchedulerExecutionAttempt>
