@@ -587,7 +587,7 @@ export function withStockIdleDeleteReception(
           .prepare('SELECT want FROM host_desired_objects WHERE target_id = ? AND object_id = ?')
           .get(target.targetId, incarnationId) as { want: string } | undefined;
         if (!existingRow || existingRow.want === 'run') {
-          const modeled = baseExchange.readSandboxObjectStatus(incarnationId);
+          const modeled = await baseExchange.readSandboxObjectStatus(incarnationId);
           await dispatch.objectExchange.withdrawSandboxObject({
             targetId: target.targetId,
             incarnationId,

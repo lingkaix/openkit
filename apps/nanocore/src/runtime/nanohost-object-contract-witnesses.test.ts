@@ -379,7 +379,9 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         },
       });
       await expect
-        .poll(() => exchange.readDesiredObject(readiness.targetId, incarnationId)?.want)
+        .poll(
+          async () => (await exchange.readDesiredObject(readiness.targetId, incarnationId))?.want
+        )
         .toBe('run');
       const sync1 = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
       await exchange.exchange(
@@ -412,7 +414,9 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         originPhysicalEpoch: TEST_EPOCH,
       });
       await expect
-        .poll(() => exchange.readDesiredObject(readiness.targetId, incarnationId)?.want)
+        .poll(
+          async () => (await exchange.readDesiredObject(readiness.targetId, incarnationId))?.want
+        )
         .toBe('absent');
 
       // Stale running report crossing the stop: the desired set still commands absent (stop dominates).
@@ -968,7 +972,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       });
       void run.catch(() => undefined);
       await expect
-        .poll(() => exchange.readDesiredObject(readiness.targetId, objectId)?.want)
+        .poll(async () => (await exchange.readDesiredObject(readiness.targetId, objectId))?.want)
         .toBe('run');
       const sync1 = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
       // The Host reports the object outcome unknown (T16: standing health loss mid-effect).
@@ -1039,7 +1043,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
           },
         },
       });
-      const before = exchange.readDesiredObject('host-1', incarnationId);
+      const before = await exchange.readDesiredObject('host-1', incarnationId);
       expect(before?.want).toBe('run');
 
       // The separate rebuild path (`reconcileDurableDesiredObjects`) is deleted: unavailable
@@ -1060,7 +1064,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       const afterExchange = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
       expect(afterExchange.revision).toBe(before?.desiredRevision);
       expect(afterExchange.objects.find((entry) => entry.id === incarnationId)?.want).toBe('run');
-      expect(exchange.readDesiredObject('host-1', incarnationId)).toMatchObject({
+      expect(await exchange.readDesiredObject('host-1', incarnationId)).toMatchObject({
         want: 'run',
         desiredRevision: before?.desiredRevision,
       });
@@ -1136,12 +1140,12 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       expect(sync2.objects.find((obj: { id?: string }) => obj.id === objectId)).toMatchObject({
         want: 'forget',
       });
-      const revisionBeforeClose = exchange.readDesiredSet('host-1').revision;
+      const revisionBeforeClose = (await exchange.readDesiredSet('host-1')).revision;
       // The Host confirms the forget revision applied and omits the object: the tombstone closes.
       const closure = await exchange.exchange(physicalConnection, makeSync(3, sync2.revision, []));
       expect(closure.objects).toEqual([]);
       expect(closure.revision).toBeGreaterThan(revisionBeforeClose);
-      const revisionAfterClose = exchange.readDesiredSet('host-1').revision;
+      const revisionAfterClose = (await exchange.readDesiredSet('host-1')).revision;
       // R2: the desired content changed (the entry is gone); the revision must advance so a
       // successor snapshot can never be mistaken for the pre-close set at the same revision.
       expect(revisionAfterClose).toBeGreaterThan(revisionBeforeClose);
@@ -1187,7 +1191,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       // Contract T25 record_untracked_census: the unknown object must not vanish without a
       // trace at Core. Inspectable evidence must exist for the operator or the recovery
       // owner — a silent drop makes a physically live object invisible to every later cut.
-      const evidence = exchange.readDesiredObject('host-1', untrackedId);
+      const evidence = await exchange.readDesiredObject('host-1', untrackedId);
       expect(evidence).not.toBeNull();
     } finally {
       coreDb.sqlite.close();

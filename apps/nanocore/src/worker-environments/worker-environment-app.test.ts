@@ -270,8 +270,8 @@ describe('Worker environment App composition', () => {
         expect(accepted.status).toBe(202);
         const handle = (await accepted.json()) as { workspaceId: string; turnId: string };
         const read = () => host!.dispatch.objectExchange.readImageObjectStatus(id);
-        await vi.waitFor(() =>
-          expect(read()).toMatchObject({ objectId: id, want: 'run', spec: { operation } })
+        await vi.waitFor(async () =>
+          expect(await read()).toMatchObject({ objectId: id, want: 'run', spec: { operation } })
         );
         const startedAtMs = Date.now();
         await host.sync({
@@ -283,7 +283,7 @@ describe('Worker environment App composition', () => {
           startedAtMs,
           deadlineMs: startedAtMs + (operation === 'acquire' ? 900000 : 1800000),
         });
-        const pending = read();
+        const pending = await read();
         expect(admission).toHaveBeenCalledTimes(1);
         expect(receiptAtAdmission).toEqual(expect.any(String));
         expect(pending?.settlementMeta?.authoredArtifactId).toBe(receiptAtAdmission);
@@ -325,7 +325,7 @@ describe('Worker environment App composition', () => {
           preparationSpy.mockRestore();
         }
         await host.ready();
-        expect(read()).toEqual(pending);
+        expect(await read()).toEqual(pending);
         if (operation === 'build') {
           let delivered: Buffer | undefined;
           await objects.fetchBuildInput(
@@ -350,14 +350,14 @@ describe('Worker environment App composition', () => {
           attempt: 1,
           result: { digest: IMAGE_DIGEST },
         });
-        expect(read()).toMatchObject({ want: 'forget', settledAt: expect.any(String) });
-        const inspection = () =>
-          objects
-            .readDesiredSet('prepare-host')
-            .objects.find((o) => o.kind === 'image' && o.spec.operation === 'inspect');
-        await vi.waitFor(() => expect(inspection()).toBeDefined());
+        expect(await read()).toMatchObject({ want: 'forget', settledAt: expect.any(String) });
+        const inspection = async () =>
+          (await objects.readDesiredSet('prepare-host')).objects.find(
+            (o) => o.kind === 'image' && o.spec.operation === 'inspect'
+          );
+        await vi.waitFor(async () => expect(await inspection()).toBeDefined());
         await host.sync({
-          id: inspection()!.id,
+          id: (await inspection())!.id,
           kind: 'image',
           phase: 'succeeded',
           attempt: 1,

@@ -96,7 +96,7 @@ export async function openPreparationHost(coreDb: CoreDb, generation: number) {
         ),
         { coreDb, ...target, nativeStorage: nativeStorage.value }
       ),
-    sync(status: HostObjectStatus) {
+    async sync(status: HostObjectStatus) {
       return objects.exchange(
         physicalConnection,
         Buffer.from(
@@ -104,7 +104,7 @@ export async function openPreparationHost(coreDb: CoreDb, generation: number) {
             schemaVersion: 1,
             session,
             seq: ++seq,
-            appliedRevision: objects.readDesiredSet(target.targetId).revision,
+            appliedRevision: (await objects.readDesiredSet(target.targetId)).revision,
             health: { status: 'healthy', ownerReviewLagMs: 0 },
             objects: [status],
           })
@@ -217,7 +217,7 @@ export function preparationImagePeer(
     },
 
     async waitForImageObject(input: Parameters<typeof objectExchange.waitForImageObject>[0]) {
-      const prior = objectExchange.readImageObjectStatus(input.objectId, input.targetId);
+      const prior = await objectExchange.readImageObjectStatus(input.objectId, input.targetId);
       if (prior?.want === 'run') {
         const operation = prior.settlementMeta?.operation;
         const artifactId = prior.settlementMeta?.authoredArtifactId;

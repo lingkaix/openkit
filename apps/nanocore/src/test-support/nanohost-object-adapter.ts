@@ -38,10 +38,12 @@ const objectInput = (spec: Record<string, unknown>): Record<string, unknown> => 
  * desired-object store.
  */
 export function nanoHostObjectExchangeFromEffects(
-  handler: NanoHostMockEffectHandler
+  handler: NanoHostMockEffectHandler,
+  sharedLifecycle?: Parameters<typeof createRealBackedModeledNanoHostExchange>[0]['sharedLifecycle']
 ): NanoHostObjectExchange {
   return createRealBackedModeledNanoHostExchange({
     effect: handler,
+    ...(sharedLifecycle ? { sharedLifecycle } : {}),
     buildImageEffectInput: (request) =>
       imageInput(
         request.operation,

@@ -643,16 +643,17 @@ it('S5 an exact stop of another Sandbox does not discharge an image', async () =
     .catch((error: unknown) => error);
   // A well-formed proof for another object is a per-object non-proof (S5, S7): the exchange stands, and the image is not discharged.
   expect(reply).not.toBeInstanceOf(Error);
-  expect(exchange.readDesiredObject(admitted.targetId, objectId)?.want).toBe('absent');
+  expect((await exchange.readDesiredObject(admitted.targetId, objectId))?.want).toBe('absent');
 });
 
 it.each(['upsert', 'patch'] as const)(
   'S5 an undefined original execution ref on the public %s route keeps the original link',
   async (route) => {
     const { exchange, objectId, snapshot, f } = await authorizeImage('keep');
-    const read = () =>
-      exchange.readDesiredObject(f.target.targetId, objectId)?.settlementMeta?.originalExecutionRef;
-    const before = read();
+    const read = async () =>
+      (await exchange.readDesiredObject(f.target.targetId, objectId))?.settlementMeta
+        ?.originalExecutionRef;
+    const before = await read();
     expect(before).toEqual(
       f.db.sqlite
         .prepare(
@@ -664,7 +665,7 @@ it.each(['upsert', 'patch'] as const)(
       originalExecutionRef: before,
     });
     expect(same).toBe(snapshot.revision);
-    expect(read()).toEqual(before);
+    expect(await read()).toEqual(before);
     for (const originalExecutionRef of [
       before,
       { executionId: 'other', stepId: 'other' },
@@ -677,7 +678,7 @@ it.each(['upsert', 'patch'] as const)(
             originalExecutionRef,
           })
       ).catch(() => undefined);
-      expect(read()).toEqual(before);
+      expect(await read()).toEqual(before);
     }
   }
 );

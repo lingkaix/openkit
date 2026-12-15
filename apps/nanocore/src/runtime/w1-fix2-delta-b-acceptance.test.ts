@@ -461,7 +461,7 @@ it('DB11 B-P5 mutating a public observation cannot change an already committed w
   const f = await open();
   await f.exchange.upsertDesiredObject(targetId, simpleImage());
   await f.sync(1, 1, success({ digest: imageDigest }));
-  const cached = f.exchange.readDesiredObject(targetId, objectId);
+  const cached = await f.exchange.readDesiredObject(targetId, objectId);
   expect(cached?.lastStatus?.phase).toBe('succeeded');
   const other = `sha256:${'a'.repeat(64)}`;
   if (cached?.lastStatus?.phase === 'succeeded')

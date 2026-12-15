@@ -3279,9 +3279,9 @@ describe('createConfiguredTurnExecutor', () => {
             const stopped = peer.objectExchange.stopSandboxObject(request);
             void stopped.catch(() => undefined);
             // Wait for the actual withdrawal before sending inventory.
-            await vi.waitFor(() => {
+            await vi.waitFor(async () => {
               expect(
-                peer.objectExchange.readDesiredObject(target.targetId, incarnationId)?.want
+                (await peer.objectExchange.readDesiredObject(target.targetId, incarnationId))?.want
               ).toBe('absent');
             });
             const desired = await vi.waitFor(async () => {

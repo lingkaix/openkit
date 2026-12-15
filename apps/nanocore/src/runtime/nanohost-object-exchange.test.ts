@@ -344,7 +344,9 @@ describe('nanohost desired objects store and exchange', () => {
       });
 
       // Allow upsert to commit before Host syncs.
-      await expect.poll(() => exchange.readDesiredObject(targetId, buildId)?.want).toBe('run');
+      await expect
+        .poll(async () => (await exchange.readDesiredObject(targetId, buildId))?.want)
+        .toBe('run');
 
       // Healthy Sync #1 picks up the build and renews H1 lease.
       const healthySync1 = HostObjectInventorySchema.parse({
@@ -502,7 +504,7 @@ describe('nanohost desired objects store and exchange', () => {
         },
       });
       await expect
-        .poll(() => exchange.readDesiredObject(targetId, incarnationId)?.want)
+        .poll(async () => (await exchange.readDesiredObject(targetId, incarnationId))?.want)
         .toBe('run');
 
       const sync1 = await exchange.exchange(
@@ -576,7 +578,7 @@ describe('nanohost desired objects store and exchange', () => {
         originPhysicalEpoch: TEST_EPOCH,
       });
       await expect
-        .poll(() => exchange.readDesiredObject(targetId, incarnationId)?.want)
+        .poll(async () => (await exchange.readDesiredObject(targetId, incarnationId))?.want)
         .toBe('absent');
       const sync3 = await exchange.exchange(
         physicalConnection,
@@ -716,7 +718,9 @@ describe('nanohost desired objects store and exchange', () => {
           hostStoreId: TEST_STORE,
         },
       });
-      await expect.poll(() => exchange.readDesiredObject(targetId, purgeId)?.want).toBe('run');
+      await expect
+        .poll(async () => (await exchange.readDesiredObject(targetId, purgeId))?.want)
+        .toBe('run');
 
       const sync1 = await exchange.exchange(
         physicalConnection,
@@ -974,11 +978,11 @@ describe('nanohost desired objects store and exchange', () => {
       await expect(exchange.waitForImageObject({ objectId, signal: abort.signal })).rejects.toThrow(
         'caller disconnected'
       );
-      expect(exchange.readImageObjectStatus(objectId)?.want).toBe('run');
+      expect((await exchange.readImageObjectStatus(objectId))?.want).toBe('run');
 
       // A withdrawal before any emission has no Host obligation to hold.
       await exchange.withdrawImageObject(objectId);
-      expect(exchange.readImageObjectStatus(objectId)?.want).toBe('forget');
+      expect((await exchange.readImageObjectStatus(objectId))?.want).toBe('forget');
     } finally {
       closeTestCoreDb(coreDb);
     }
@@ -1053,7 +1057,7 @@ describe('nanohost desired objects store and exchange', () => {
         idleDeleteReceiptRequired: true,
         deleteRequestId: deleteReqId,
       });
-      expect(exchange.readSandboxObjectStatus(activeSbxi)).toMatchObject({
+      expect(await exchange.readSandboxObjectStatus(activeSbxi)).toMatchObject({
         want: 'forget',
         originEpochId: TEST_EPOCH,
         everContacted: false,
@@ -1129,7 +1133,9 @@ describe('nanohost desired objects store and exchange', () => {
           providerBinding,
         },
       });
-      await expect.poll(() => exchange.readDesiredObject(targetId, objectId)?.want).toBe('run');
+      await expect
+        .poll(async () => (await exchange.readDesiredObject(targetId, objectId))?.want)
+        .toBe('run');
 
       // Verify zero secrets, digests, or providerBinding entered SQLite desired objects or blobs (R6).
       const row = coreDb.sqlite
@@ -1312,7 +1318,9 @@ describe('nanohost desired objects store and exchange', () => {
           loopbackDigests: ['a'.repeat(64)],
         },
       });
-      await expect.poll(() => exchange.readDesiredObject(targetId, collectId)?.want).toBe('run');
+      await expect
+        .poll(async () => (await exchange.readDesiredObject(targetId, collectId))?.want)
+        .toBe('run');
 
       // Verify collectChecks never entered durable SQLite spec_json (R6).
       const collectRow = coreDb.sqlite
@@ -1514,7 +1522,9 @@ describe('nanohost desired objects store and exchange', () => {
           inputDigest: TEST_DIGEST,
         },
       });
-      await expect.poll(() => exchange.readDesiredObject(targetId, buildId)?.want).toBe('run');
+      await expect
+        .poll(async () => (await exchange.readDesiredObject(targetId, buildId))?.want)
+        .toBe('run');
 
       const sync1 = HostDesiredSetSchema.parse(
         await exchange.exchange(
@@ -1725,8 +1735,8 @@ describe('nanohost desired objects store and exchange', () => {
           })
         )
       );
-      const before = exchange.readDesiredObject(targetId, s1);
-      const beforeSet = exchange.readDesiredSet(targetId);
+      const before = await exchange.readDesiredObject(targetId, s1);
+      const beforeSet = await exchange.readDesiredSet(targetId);
       expect(before?.lastStatus?.phase).toBe('unknown');
       expect(beforeSet.revision).toBe(2);
       expect(leaseRenewals).toBe(1);
@@ -1767,13 +1777,13 @@ describe('nanohost desired objects store and exchange', () => {
       ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
 
       // Rejected post must leave zero durable trace: pre-post lastStatus, revision, seq, and lease untouched.
-      const after = exchange.readDesiredObject(targetId, s1);
+      const after = await exchange.readDesiredObject(targetId, s1);
       expect(after?.lastStatus).toEqual(before?.lastStatus);
       expect(after?.want).toBe('absent');
       expect(after?.settledAt).toBeNull();
       expect(after?.desiredRevision).toBe(before?.desiredRevision);
       expect(after?.lastObservedSeq).toBe(2);
-      expect(exchange.readDesiredSet(targetId).revision).toBe(beforeSet.revision);
+      expect((await exchange.readDesiredSet(targetId)).revision).toBe(beforeSet.revision);
       expect(leaseRenewals).toBe(1);
 
       // recoverSandboxObject(S1) observes pre-post state (unknown -> 409 recovery_required), never S2's proof.
@@ -1853,8 +1863,8 @@ describe('nanohost desired objects store and exchange', () => {
           },
         })
       ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
-      expect(exchange.readDesiredObject(targetId, s1)).toBeNull();
-      expect(exchange.readDesiredSet(targetId).revision).toBe(0);
+      expect(await exchange.readDesiredObject(targetId, s1)).toBeNull();
+      expect((await exchange.readDesiredSet(targetId)).revision).toBe(0);
     } finally {
       coreDb.sqlite.close();
     }
@@ -1958,12 +1968,12 @@ describe('nanohost desired objects store and exchange', () => {
         )
       ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
 
-      const after = exchange.readDesiredObject(targetId, s1);
+      const after = await exchange.readDesiredObject(targetId, s1);
       expect(after?.lastStatus).toBeNull();
       expect(after?.want).toBe('absent');
       expect(after?.settledAt).toBeNull();
       expect(after?.lastObservedSeq).toBeNull();
-      expect(exchange.readDesiredSet(targetId).revision).toBe(2);
+      expect((await exchange.readDesiredSet(targetId)).revision).toBe(2);
       expect(leaseRenewals).toBe(0);
     } finally {
       coreDb.sqlite.close();
@@ -2103,12 +2113,12 @@ describe('nanohost desired objects store and exchange', () => {
         )
       ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
 
-      const afterBad = exchange.readDesiredObject(targetId, s1);
+      const afterBad = await exchange.readDesiredObject(targetId, s1);
       expect(afterBad?.lastStatus).toBeNull();
       expect(afterBad?.want).toBe('absent');
       expect(afterBad?.settledAt).toBeNull();
       expect(afterBad?.lastObservedSeq).toBeNull();
-      expect(exchange.readDesiredSet(targetId).revision).toBe(2);
+      expect((await exchange.readDesiredSet(targetId)).revision).toBe(2);
       expect(leaseRenewals).toBe(0);
 
       // A corrected resend with the same seq=2 and complete writerObservation must succeed.

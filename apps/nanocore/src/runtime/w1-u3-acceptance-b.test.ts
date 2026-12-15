@@ -350,7 +350,6 @@ function admittedReadinessTarget<Target extends { readonly coreDb: ReturnType<ty
 }
 
 // Same H2, stock transport and actual Turn entry as the S10 lost ACK witness.
-// The modeled effect adapter has no readDesiredObjectAsync, so the Turn uses W8.
 it('RB26 WB5 lost Turn allocation ACK must query W8 with the deciding input digest', async () => {
   const root = mkdtempSync(join(tmpdir(), 'resident-replacement-'));
   const coreDb = openCoreDb(root);

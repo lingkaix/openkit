@@ -221,7 +221,7 @@ it('S2 a new Host never_started does not cancel a prior-Epoch Sandbox', async ()
       )
     )
     .catch((error: unknown) => error);
-  const record = exchange.readDesiredObject(targetId, objectId);
+  const record = await exchange.readDesiredObject(targetId, objectId);
   expect(reply).not.toBeInstanceOf(Error);
   expect(record?.originEpochId).toBe(PRIOR_EPOCH);
   expect(record?.want).toBe('absent');
@@ -233,7 +233,7 @@ it('S5 a caller-supplied Epoch does not replace the Sandbox origin', async () =>
   const { exchange, targetId, conn, connectionGeneration, renewals, objectId, upserted } =
     await openPriorSandbox('current');
   if (upserted instanceof Error) {
-    expect(exchange.readDesiredObject(targetId, objectId)).toBeNull();
+    expect(await exchange.readDesiredObject(targetId, objectId)).toBeNull();
     return;
   }
   const reply = await exchange
@@ -247,7 +247,7 @@ it('S5 a caller-supplied Epoch does not replace the Sandbox origin', async () =>
       )
     )
     .catch((error: unknown) => error);
-  const record = exchange.readDesiredObject(targetId, objectId);
+  const record = await exchange.readDesiredObject(targetId, objectId);
   expect(record?.originEpochId).toBe(PRIOR_EPOCH);
   expect(record?.want).toBe('absent');
   expect(reply).not.toBeInstanceOf(Error);
@@ -258,7 +258,7 @@ it('S5 a null origin does not replace the Sandbox origin', async () => {
   const { exchange, targetId, conn, connectionGeneration, renewals, objectId, upserted } =
     await openPriorSandbox('null');
   if (upserted instanceof Error) {
-    expect(exchange.readDesiredObject(targetId, objectId)).toBeNull();
+    expect(await exchange.readDesiredObject(targetId, objectId)).toBeNull();
     return;
   }
   const reply = await exchange
@@ -272,7 +272,7 @@ it('S5 a null origin does not replace the Sandbox origin', async () => {
       )
     )
     .catch((error: unknown) => error);
-  const record = exchange.readDesiredObject(targetId, objectId);
+  const record = await exchange.readDesiredObject(targetId, objectId);
   expect(record?.originEpochId).toBe(PRIOR_EPOCH);
   expect(record?.want).toBe('absent');
   expect(reply).not.toBeInstanceOf(Error);
@@ -320,7 +320,7 @@ it('S7 a refused Stop receipt does not forget the Sandbox', async () => {
   expect(original().control.physicalFenceRefs).toEqual([PRIOR_EPOCH]);
   const attempts = observeReceiptPump();
   const reply = await exchange.exchange(conn, frame(1)).catch((error: unknown) => error);
-  const record = exchange.readDesiredObject(targetId, objectId);
+  const record = await exchange.readDesiredObject(targetId, objectId);
   expect(attempts()).toBe(1);
   expect(reply).not.toBeInstanceOf(Error);
   expect(record?.want).toBe('absent');
@@ -347,7 +347,7 @@ it('S7 a failed idle receipt write withholds health until a retry settles once',
   expect(renewals()).toBe(1);
   const receipt = refusal.settled();
   expect(pending()).toBe('completed');
-  expect(exchange.readDesiredObject(targetId, objectId)?.want).toBe('forget');
+  expect((await exchange.readDesiredObject(targetId, objectId))?.want).toBe('forget');
   await exchange.exchange(conn, frame(3));
   expect(refusal.settled()).toEqual(receipt);
 });
@@ -439,7 +439,7 @@ it('S7 an unknown inspection settles the step unknown and closes the root', asyn
       )
     )
     .catch((error: unknown) => error);
-  const row = exchange.readDesiredObject(targetId, requestId);
+  const row = await exchange.readDesiredObject(targetId, requestId);
   const root = readExecutionJournalRoot(coreDb, ref.execution);
   const states = coreDb.sqlite
     .prepare('SELECT state FROM control_execution_steps WHERE execution_id = ?')
@@ -471,7 +471,7 @@ it('S7 an absent never_started inspection does not satisfy the open receipt', as
       )
     )
     .catch((error: unknown) => error);
-  const row = exchange.readDesiredObject(targetId, requestId);
+  const row = await exchange.readDesiredObject(targetId, requestId);
   const root = readExecutionJournalRoot(coreDb, ref.execution);
   expect(reply).not.toBeInstanceOf(Error);
   expect(row?.want).not.toBe('forget');
@@ -549,7 +549,7 @@ it.each(['export', 'collect'] as const)(
     const answer = await exchange
       .exchange(conn, wire(`sha256:${'b'.repeat(64)}`))
       .catch((error: unknown) => error);
-    const row = exchange.readDesiredObject(targetId, objectId);
+    const row = await exchange.readDesiredObject(targetId, objectId);
     expect(answer).not.toBeInstanceOf(Error);
     expect(row?.want).toBe('absent');
     expect(renewals()).toBe(1);
@@ -566,7 +566,7 @@ it.each(['export', 'collect'] as const)(
     const written = await exchange
       .advanceDesiredWant(targetId, objectId, 'run', { [prop]: statusMeta })
       .catch((error: unknown) => error);
-    const staged = exchange.readDesiredObject(targetId, objectId)?.settlementMeta?.[prop] as
+    const staged = (await exchange.readDesiredObject(targetId, objectId))?.settlementMeta?.[prop] as
       | { sha256?: string }
       | undefined;
     expect(written).toBeInstanceOf(Error);
@@ -621,7 +621,7 @@ it.each(['export', 'collect'] as const)(
         )
       )
       .catch((error: unknown) => error);
-    const row = exchange.readDesiredObject(targetId, objectId);
+    const row = await exchange.readDesiredObject(targetId, objectId);
     expect(row?.want).toBe('absent');
     expect(answer).not.toBeInstanceOf(Error);
     expect(renewals()).toBe(2);

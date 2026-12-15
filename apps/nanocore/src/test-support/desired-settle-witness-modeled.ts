@@ -348,9 +348,11 @@ export function createRealBackedModeledNanoHostExchange(
     createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
   });
 
-  const readAdmittedSandboxSpec = (incarnationId: string): HostSandboxObjectSpec | undefined => {
+  const readAdmittedSandboxSpec = async (
+    incarnationId: string
+  ): Promise<HostSandboxObjectSpec | undefined> => {
     if (!storage) return undefined;
-    const record = realExchange.readDesiredObject(activeTargetId, incarnationId);
+    const record = await realExchange.readDesiredObject(activeTargetId, incarnationId);
     if (!record || record.kind !== 'sandbox') return undefined;
     const parsed = HostSandboxObjectSpecSchema.safeParse(record.spec);
     return parsed.success ? parsed.data : undefined;
@@ -358,11 +360,11 @@ export function createRealBackedModeledNanoHostExchange(
 
   /** Simulated Host posting one full-snapshot inventory into the real Core exchange. */
   const reportHostStatus = async (targetId: string, status: HostObjectStatus): Promise<void> => {
-    const desired = realExchange.readDesiredSet(targetId);
+    const desired = await realExchange.readDesiredSet(targetId);
     const byId = new Map<string, HostObjectStatus>();
     for (const obj of desired.objects) {
       if (obj.want === 'forget') continue;
-      const stored = realExchange.readDesiredObject(targetId, obj.id);
+      const stored = await realExchange.readDesiredObject(targetId, obj.id);
       if (stored?.lastStatus) {
         byId.set(obj.id, stored.lastStatus);
       } else {
@@ -442,11 +444,11 @@ export function createRealBackedModeledNanoHostExchange(
       await ensureStorage(targetId);
       return realExchange.advanceDesiredWant(targetId, objectId, want, settlementMetaPatch);
     },
-    readDesiredObject(targetId, objectId) {
+    async readDesiredObject(targetId, objectId) {
       if (!storage) return null;
       return realExchange.readDesiredObject(targetId, objectId);
     },
-    readDesiredSet(targetId) {
+    async readDesiredSet(targetId) {
       if (!storage) return { revision: 0, objects: [] };
       return realExchange.readDesiredSet(targetId);
     },
@@ -459,7 +461,7 @@ export function createRealBackedModeledNanoHostExchange(
       await ensureStorage(request.targetId);
       return realExchange.admitImageObject(request);
     },
-    readImageObjectStatus(objectId, targetId) {
+    async readImageObjectStatus(objectId, targetId) {
       if (!storage) return null;
       return realExchange.readImageObjectStatus(objectId, targetId);
     },
@@ -519,7 +521,7 @@ export function createRealBackedModeledNanoHostExchange(
       }
       return realExchange.admitSandboxObject(request);
     },
-    readSandboxObjectStatus(incarnationId, targetId) {
+    async readSandboxObjectStatus(incarnationId, targetId) {
       if (!storage) return null;
       return realExchange.readSandboxObjectStatus(incarnationId, targetId);
     },
@@ -537,7 +539,7 @@ export function createRealBackedModeledNanoHostExchange(
         if (parsedSpec.success) {
           await ensureStorage(request.targetId);
           const targetId = request.targetId ?? activeTargetId;
-          if (!realExchange.readDesiredObject(targetId, parsedSpec.data.incarnationId)) {
+          if (!(await realExchange.readDesiredObject(targetId, parsedSpec.data.incarnationId))) {
             setSessionEpoch(parsedSpec.data.originPhysicalEpoch, true);
             await realExchange.admitSandboxObject({
               spec: parsedSpec.data,
@@ -583,7 +585,7 @@ export function createRealBackedModeledNanoHostExchange(
       return result;
     },
     async awaitSandboxBridgeOpen(request) {
-      const spec = readAdmittedSandboxSpec(request.incarnationId);
+      const spec = await readAdmittedSandboxSpec(request.incarnationId);
       return (await config.effect(config.buildBridgeOpenEffectRequest(request, spec))) as Record<
         string,
         unknown
@@ -591,7 +593,7 @@ export function createRealBackedModeledNanoHostExchange(
     },
     async closeSandboxBridge(request) {
       await ensureStorage();
-      const existing = realExchange.readDesiredObject(activeTargetId, request.incarnationId);
+      const existing = await realExchange.readDesiredObject(activeTargetId, request.incarnationId);
       if (existing?.kind !== 'sandbox' || existing.want !== 'forget') {
         await realExchange.withdrawSandboxObject({
           incarnationId: request.incarnationId,
@@ -608,7 +610,7 @@ export function createRealBackedModeledNanoHostExchange(
             : {}),
         });
       }
-      const spec = readAdmittedSandboxSpec(request.incarnationId);
+      const spec = await readAdmittedSandboxSpec(request.incarnationId);
       const result = (await config.effect(
         config.buildBridgeCloseEffectRequest(request, spec)
       )) as Record<string, unknown>;
@@ -629,7 +631,7 @@ export function createRealBackedModeledNanoHostExchange(
           },
         });
       } else if (isPlainRecord(result)) {
-        const current = realExchange.readDesiredObject(activeTargetId, request.incarnationId);
+        const current = await realExchange.readDesiredObject(activeTargetId, request.incarnationId);
         if (current?.kind === 'sandbox' && current.lastStatus?.phase !== 'absent') {
           await reportHostStatus(activeTargetId, {
             id: request.incarnationId,
@@ -652,7 +654,7 @@ export function createRealBackedModeledNanoHostExchange(
       if (explicitOriginEpoch) {
         setSessionEpoch(explicitOriginEpoch, true);
       }
-      const existing = realExchange.readDesiredObject(activeTargetId, request.incarnationId);
+      const existing = await realExchange.readDesiredObject(activeTargetId, request.incarnationId);
       const effectiveSandboxId = request.sandboxId ?? request.incarnationId;
       const deferStandaloneWithdraw = !existing && !explicitOriginEpoch;
       if (
@@ -720,7 +722,7 @@ export function createRealBackedModeledNanoHostExchange(
       await ensureStorage(request.targetId);
       return realExchange.admitStorageObject(request);
     },
-    readStorageObjectStatus(objectId, targetId) {
+    async readStorageObjectStatus(objectId, targetId) {
       if (!storage) return null;
       return realExchange.readStorageObjectStatus(objectId, targetId);
     },
@@ -753,7 +755,7 @@ export function createRealBackedModeledNanoHostExchange(
       await ensureStorage(request.targetId);
       return realExchange.admitTransferObject(request);
     },
-    readTransferObjectStatus(objectId, targetId) {
+    async readTransferObjectStatus(objectId, targetId) {
       if (!storage) return null;
       return realExchange.readTransferObjectStatus(objectId, targetId);
     },
@@ -779,7 +781,7 @@ export function createRealBackedModeledNanoHostExchange(
         advanceDesiredWant: (objectId, want) => this.advanceDesiredWant(targetId, objectId, want),
         readDesiredSet: async () => this.readDesiredSet(targetId),
         readObjectStatus: async (objectId) =>
-          this.readDesiredObject(targetId, objectId)?.lastStatus ?? null,
+          (await this.readDesiredObject(targetId, objectId))?.lastStatus ?? null,
         waitForObjectStatus: (objectId, predicate, signal) =>
           this.waitForObjectStatus(targetId, objectId, (status) => predicate(status), signal),
       };

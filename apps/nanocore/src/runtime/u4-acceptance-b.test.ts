@@ -360,7 +360,7 @@ it('B09 W5 a Ready binding for one target cannot authorize a mutation of another
       })
     )
     .rejects.toThrow();
-  expect(f.exchange.readDesiredObject(foreign, objectId)).toBeNull();
+  expect(await f.exchange.readDesiredObject(foreign, objectId)).toBeNull();
 });
 
 it('B10 W8 an aborted advance-want must not read back as committed merely because Run exists', async () => {

@@ -1502,11 +1502,13 @@ describe('worker MCP routes', () => {
         else await expect(call).rejects.toThrow(/abort/i);
         expect(captureCount).toBe(1);
         // Wait cancellation never withdraws want (R4): the unresolved transfer object stays open until Host settles it.
-        expect(dispatch.objectExchange.readTransferObjectStatus(firstObjectId)).toMatchObject({
-          objectId: firstObjectId,
-          want: 'run',
-          settledAt: null,
-        });
+        expect(await dispatch.objectExchange.readTransferObjectStatus(firstObjectId)).toMatchObject(
+          {
+            objectId: firstObjectId,
+            want: 'run',
+            settledAt: null,
+          }
+        );
         const bytes = Buffer.from('# Late result');
         const sha256 = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
         await dispatch.objectExchange.receiveTransferExportBytes(

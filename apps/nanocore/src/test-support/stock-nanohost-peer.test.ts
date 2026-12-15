@@ -1,5 +1,18 @@
 import { describe, expect, it, vi } from 'vitest';
 import { recoverTurnSandboxCleanup } from '../runtime/nanohost-sandbox-objects.js';
+import { commandInputHash } from '../storage/control-store-input.js';
+import {
+  physicalEpoch,
+  receiptStoreId,
+  targetId,
+} from '../storage/core-write-witness-host.fixture.js';
+import {
+  acquire,
+  identity,
+  imageDigest,
+  objectId,
+  openImageSession,
+} from '../storage/core-write-witness-image.fixture.js';
 import { nanoHostObjectExchangeFromEffects } from './nanohost-object-adapter.js';
 import { createModeledNanoHostObjectExchange } from './stock-nanohost-peer.js';
 
@@ -13,6 +26,7 @@ import { createModeledNanoHostObjectExchange } from './stock-nanohost-peer.js';
 describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
   const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000a1';
 
+  const originPhysicalEpoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
   const createExchange = () => {
     const effect = vi.fn(async (request: { kind: string }) => {
       if (request.kind === 'sandbox.delete')
@@ -21,8 +35,8 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
           proofKind: 'exact',
           incarnationId,
           sandboxId: incarnationId,
-          originPhysicalEpoch: 'hepoch_test',
-          observingPhysicalEpoch: 'hepoch_test',
+          originPhysicalEpoch,
+          observingPhysicalEpoch: originPhysicalEpoch,
         };
       if (request.kind === 'bridge.close') return { sandboxId: incarnationId, state: 'closed' };
       throw new Error(`unexpected effect ${request.kind}`);
@@ -39,9 +53,10 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
           incarnationId,
           sandboxId: incarnationId,
           operation,
-          deleteRequestId: 'd'.repeat(32),
+          deleteRequestId: 'd'.repeat(64),
+          originPhysicalEpoch,
           consumeResult: consumer,
-        } as never)
+        })
       ).rejects.toMatchObject({ code: 'recovery_required' });
       expect(consumer).not.toHaveBeenCalled();
     }
@@ -53,23 +68,24 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
     await exchange.stopSandboxObject({
       incarnationId,
       sandboxId: incarnationId,
-      deleteRequestId: 'd'.repeat(32),
+      deleteRequestId: 'd'.repeat(64),
+      originPhysicalEpoch,
       operationLabel: 'sandbox.delete',
-      authorize: () => {},
-    } as never);
+    });
     expect(effect).toHaveBeenCalledTimes(1);
     const consumed: unknown[] = [];
-    const recovered = (await exchange.recoverSandboxObject({
+    const recovered = await exchange.recoverSandboxObject({
       incarnationId,
       sandboxId: incarnationId,
       operation: 'sandbox.delete',
-      deleteRequestId: 'd'.repeat(32),
+      deleteRequestId: 'd'.repeat(64),
+      originPhysicalEpoch,
       consumeResult: async (value: Readonly<Record<string, unknown>>) => {
         consumed.push(value);
       },
-    } as never)) as Record<string, unknown>;
+    });
     expect(recovered.state).toBe('deleted');
-    expect((recovered as { result?: unknown }).result).toBeUndefined();
+    expect(recovered.result).toBeUndefined();
     expect(consumed).toHaveLength(1);
     // Zero replay: recovery never re-enters the effect handler.
     expect(effect).toHaveBeenCalledTimes(1);
@@ -80,21 +96,21 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
     await exchange.stopSandboxObject({
       incarnationId,
       sandboxId: incarnationId,
-      deleteRequestId: 'd'.repeat(32),
+      deleteRequestId: 'd'.repeat(64),
+      originPhysicalEpoch,
       operationLabel: 'sandbox.delete',
-      authorize: () => {},
-    } as never);
+    });
     await exchange.closeSandboxBridge({
       incarnationId,
       sandboxId: incarnationId,
-      authorize: () => {},
-    } as never);
-    const recovered = (await exchange.recoverSandboxObject({
+    });
+    const recovered = await exchange.recoverSandboxObject({
       incarnationId,
       sandboxId: incarnationId,
       operation: 'bridge.close',
-      deleteRequestId: 'd'.repeat(32),
-    } as never)) as Record<string, unknown>;
+      deleteRequestId: 'd'.repeat(64),
+      originPhysicalEpoch,
+    });
     expect(recovered.state).toBe('closed');
     expect(effect).toHaveBeenCalledTimes(2);
   });
@@ -104,10 +120,10 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
     await exchange.stopSandboxObject({
       incarnationId,
       sandboxId: incarnationId,
-      deleteRequestId: 'd'.repeat(32),
+      deleteRequestId: 'd'.repeat(64),
+      originPhysicalEpoch,
       operationLabel: 'sandbox.delete',
-      authorize: () => {},
-    } as never);
+    });
     const other = 'sbxi_01950000-0000-7000-8000-0000000000a2';
     const consumer = vi.fn();
     await expect(
@@ -115,9 +131,10 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
         incarnationId: other,
         sandboxId: other,
         operation: 'sandbox.delete',
-        deleteRequestId: 'd'.repeat(32),
+        deleteRequestId: 'd'.repeat(64),
+        originPhysicalEpoch,
         consumeResult: consumer,
-      } as never)
+      })
     ).rejects.toMatchObject({ code: 'recovery_required' });
     expect(consumer).not.toHaveBeenCalled();
     expect(effect).toHaveBeenCalledTimes(1);
@@ -224,55 +241,43 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
   });
 
   it('A11-b: recoverImageObject delegates to real exchange and returns 500 effect_failed for a settled failed image', async () => {
-    const digest = `sha256:${'a'.repeat(64)}`;
-    const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
-    const objectId = 'img-a11b';
+    // Recovery must read a settled Core decision and the real Native handoff, not an unacknowledged mock.
+    const f = await openImageSession();
+    const a = await acquire(f);
+    const admitted = await a.send();
     const settlementMeta = {
+      ...identity,
       operation: 'image.acquire' as const,
-      authoredArtifactId: 'art-a11b',
-      authoredArtifactVersion: 1 as const,
-      authoredContentDigest: digest,
-      inputDigest: digest,
+      inputDigest: commandInputHash({ kind: 'reference', pullPolicy: 'never', ref: imageDigest }),
     };
-    const factories = [
-      () => nanoHostObjectExchangeFromEffects(async () => ({})),
-      () => createModeledNanoHostObjectExchange({ effect: async () => ({}) }),
-    ];
-    for (const make of factories) {
-      const exchange = make();
-      await exchange.admitImageObject({
-        objectId,
-        operation: 'image.acquire',
-        spec: { operation: 'acquire', imageReference: `ghcr.io/openkit/worker@${digest}` },
-        settlementMeta,
-      });
-      await exchange.exchange(
-        {},
-        new TextEncoder().encode(
-          JSON.stringify({
-            schemaVersion: 1,
-            session: {
-              physicalEpoch: epoch,
-              connectionGeneration: 1,
-              receiptStoreId: 'b'.repeat(64),
-            },
-            seq: 1,
-            appliedRevision: 1,
-            health: { status: 'healthy', ownerReviewLagMs: 0 },
-            objects: [
-              {
-                id: objectId,
-                kind: 'image',
-                phase: 'failed',
-                attempt: 1,
-                cause: 'effect_failed',
-                residue: 'none',
-              },
-            ],
-          })
-        )
-      );
-      expect(exchange.readImageObjectStatus(objectId)?.want).toBe('forget');
+    await f.sync(1, admitted.revision, {
+      id: objectId,
+      kind: 'image',
+      phase: 'failed',
+      attempt: 1,
+      cause: 'effect_failed',
+      residue: 'none',
+    });
+    expect(f.receipt()).toMatchObject({
+      requestId: objectId,
+      outcome: { kind: 'failure', failureCode: 'effect_failed' },
+    });
+    const sharedLifecycle = {
+      coreDb: f.core,
+      storage: f.storage,
+      targetId,
+      identityId: targetId,
+      deploymentId: f.deploymentId,
+      physicalEpoch,
+      connectionGeneration: 1,
+      receiptStoreId,
+    };
+    const effect = vi.fn(async () => ({}));
+    for (const exchange of [
+      nanoHostObjectExchangeFromEffects(effect, sharedLifecycle),
+      createModeledNanoHostObjectExchange({ effect, sharedLifecycle }),
+    ]) {
+      expect((await exchange.readImageObjectStatus(objectId))?.want).toBe('forget');
       await expect(
         exchange.recoverImageObject({
           objectId,
@@ -280,6 +285,7 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
           settlementMeta,
         })
       ).rejects.toMatchObject({ status: 500, code: 'effect_failed' });
+      expect(effect).not.toHaveBeenCalled();
     }
   });
 });
