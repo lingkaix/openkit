@@ -12,10 +12,10 @@
     "module-deps": {
       "checkerCommit": "46db9bf5488e3b312334a4d93e467a37c7dabbd8",
       "counts": {
-        "privateImports": 6585,
-        "wrongDirection": 2176,
+        "privateImports": 6557,
+        "wrongDirection": 2175,
         "cycleEdges": 214,
-        "rustDirection": 10
+        "rustDirection": 0
       }
     },
     "truth-index": {

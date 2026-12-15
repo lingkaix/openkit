@@ -28,8 +28,8 @@ The perimeter is every file below `apps/nanocore/src`, `apps/nanohost` and `pack
 | Supply | Resolve a requested agent and its authorized inputs to a reproducible setup. | P13 `apps/nanocore/src/agents/setup-resolver.ts` (`supplyPort`) |
 | Knowledge | Make accepted knowledge retrievable with its provenance and audience. | P14 `apps/nanocore/src/knowledge/index.ts` (`KnowledgePort`) |
 | Light Apps | Give agents and generated interfaces the same governed access to an app's declared data. | P15 `apps/nanocore/src/generative-kernel/commands.ts` (`lightAppsPort`) |
-| Environment provider | Keep a specified Sandbox incarnation present or absent on NanoHost. | P16 `apps/nanohost/src/environment_provider.rs` (`EnvironmentProvider`) |
-| NanoHost node link | Carry the NanoHost session, assignments and scoped observations to Core. | P17 `apps/nanohost/src/nanocore_session.rs` (`connect_verified_session_transport`) |
+| Environment provider | Keep a specified Sandbox incarnation present or absent on NanoHost. | P16 `apps/nanohost/src/epoch_runtime/environment_provider.rs` (`EnvironmentProvider`) |
+| NanoHost node link | Carry the NanoHost session, assignments and scoped observations to Core. | P17 `apps/nanohost/src/session/nanocore_session.rs` (`connect_verified_session_transport`) |
 | Harness adapter | Drive one selected native agent runtime under its declared intake and stop capabilities. | P18 `packages/worker-shim/src/adapter-registry.ts` (`WorkerResidentAdapter`, `WORKER_ADAPTERS`) |
 | Worker Shim | Keep the desired Worker inventory and its input and outcomes on one guest. | P19 `packages/worker-shim/src/worker-shim-port.ts` (`WorkerShimPort`) |
 | Entry | Expose the same governed operations to Web, CLI, channels and the single MCP endpoint. | P20 `apps/nanocore/src/operation-invocation.ts` (`EntryPort`) |
