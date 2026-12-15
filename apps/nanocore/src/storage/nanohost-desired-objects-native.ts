@@ -69,7 +69,7 @@ export interface HostDesiredSyncObserver {
 export interface HostDesiredSyncObligationHooks {
   hasOpenIdleDeleteObligation(
     deleteRequestId: string,
-    scope?: {
+    scope: {
       readonly targetId: string;
       readonly incarnationId: string;
       readonly sandboxBindingRef?: string | undefined;
@@ -78,8 +78,8 @@ export interface HostDesiredSyncObligationHooks {
   ): boolean;
   cancelOpenIdleDeleteObligation?(
     deleteRequestId: string,
-    decision?: DesiredStepTransition,
-    scope?: {
+    decision: DesiredStepTransition | undefined,
+    scope: {
       readonly targetId: string;
       readonly incarnationId: string;
       readonly sandboxBindingRef?: string | undefined;
@@ -92,6 +92,10 @@ export interface HostDesiredSyncObligationHooks {
     readonly observer: HostDesiredSyncObserver | null;
   }): (() => boolean) | { readonly refused: true; readonly reason: string } | null;
   hasOpenRetirementInspectionObligation(requestId: string): boolean;
+  cancelOpenRetirementInspectionObligation?(
+    requestId: string,
+    decision?: DesiredStepTransition
+  ): boolean;
   prepareRetirementInspectionSettlement(input: {
     readonly requestId: string;
     readonly result: Record<string, unknown>;
@@ -356,7 +360,13 @@ function persistDesiredObjectRowInsert(
   values: typeof hostDesiredObjects.$inferInsert
 ): void {
   if (decision.disposition === 'refused') return;
-  orm.insert(hostDesiredObjects).values(values).run();
+  const result = orm.insert(hostDesiredObjects).values(values).run();
+  if (result.changes !== 1) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Desired object insert for ${values.objectId} affected ${result.changes} rows instead of 1.`
+    );
+  }
 }
 
 function persistDesiredObjectRowUpdate(
@@ -367,13 +377,19 @@ function persistDesiredObjectRowUpdate(
   patch: Partial<typeof hostDesiredObjects.$inferInsert>
 ): void {
   if (decision.disposition === 'refused') return;
-  orm
+  const result = orm
     .update(hostDesiredObjects)
     .set(patch)
     .where(
       and(eq(hostDesiredObjects.targetId, targetId), eq(hostDesiredObjects.objectId, objectId))
     )
     .run();
+  if (result.changes !== 1) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Desired object update for ${objectId} affected ${result.changes} rows instead of 1.`
+    );
+  }
 }
 
 function applyDesiredAllocationTransition(
@@ -879,6 +895,7 @@ const RESERVED_INTERNAL_SETTLEMENT_META_KEYS = [
   'pendingNativeHandoff',
   'completedNativeHandoff',
   'refusedEvidence',
+  'retainedExactStopProof',
 ] as const;
 
 function assertNoReservedInternalSettlementMeta(
@@ -946,10 +963,17 @@ function validateHostDesiredObjectAdmission(
         );
       }
     }
-    // S4 (B06 / D03): idleDeleteReceiptRequired unconditionally requires an open Core idle-delete occurrence.
+    // S4 (B06 / D03 / K10 UB5): idleDeleteReceiptRequired unconditionally requires an open Core
+    // idle-delete occurrence matching this exact Sandbox scope.
     if (settlementMeta?.idleDeleteReceiptRequired === true && context?.obligationHooks) {
       const hasOpen = context.obligationHooks.hasOpenIdleDeleteObligation(
-        parsedSandboxSpec.data.deleteRequestId
+        parsedSandboxSpec.data.deleteRequestId,
+        {
+          targetId: context.targetId ?? '',
+          incarnationId: object.id,
+          sandboxBindingRef: parsedSandboxSpec.data.sandboxBindingRef,
+          attemptId: parsedSandboxSpec.data.attemptId,
+        }
       );
       if (!hasOpen) {
         throw new NanoHostDesiredObjectsRefusal(
@@ -1538,7 +1562,21 @@ function transitionDesiredObjectWithdrawal(input: {
     }
     return { targetWant: requestedWant, markZeroCancelled: false, decision };
   }
-  // RB02 / S2(a): Storage and transfer withdrawals at contactLevel === 0 also forget directly via decide.
+  if (existing.kind === 'storage') {
+    const hasOpen =
+      obligationHooks?.hasOpenRetirementInspectionObligation(existing.objectId) === true;
+    if (
+      !hasOpen ||
+      obligationHooks?.cancelOpenRetirementInspectionObligation?.(
+        existing.objectId,
+        decision.stepTransitions[0]
+      )
+    ) {
+      return { targetWant: 'forget', markZeroCancelled: true, decision };
+    }
+    return { targetWant: requestedWant, markZeroCancelled: false, decision };
+  }
+  // RB02 / S2(a): Transfer withdrawals at contactLevel === 0 also forget directly via decide.
   return { targetWant: 'forget', markZeroCancelled: true, decision };
 }
 
@@ -1621,12 +1659,21 @@ function transitionSandboxDesiredObject(
     readonly originPhysicalEpoch?: unknown;
     readonly deleteRequestId?: unknown;
     readonly createRequestId?: unknown;
+    readonly sandboxBindingRef?: unknown;
+    readonly attemptId?: unknown;
     readonly storage?: unknown;
   };
   const deleteRequestId = typeof spec.deleteRequestId === 'string' ? spec.deleteRequestId : null;
   const createRequestId = typeof spec.createRequestId === 'string' ? spec.createRequestId : null;
+  const idleScope = {
+    targetId: row.targetId,
+    incarnationId: row.objectId,
+    sandboxBindingRef:
+      typeof spec.sandboxBindingRef === 'string' ? spec.sandboxBindingRef : undefined,
+    attemptId: typeof spec.attemptId === 'string' ? spec.attemptId : undefined,
+  };
   const hasOpenIdleDelete = Boolean(
-    deleteRequestId && obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId)
+    deleteRequestId && obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId, idleScope)
   );
   const idleDeleteRequired = meta?.idleDeleteReceiptRequired === true || hasOpenIdleDelete;
   const prepareAllocationClosure = (
@@ -1773,14 +1820,8 @@ function transitionSandboxDesiredObject(
         preparedSettlements: prepareAllocationClosure(),
       };
     }
-    if (status.residue === 'none' && !idleDeleteRequired) {
-      return {
-        action: 'discharge',
-        preparedSettlements: prepareAllocationClosure('closed-failed'),
-      };
-    }
-    // B-P2 / DB15: Terminal failure with residue present locks settledAt and advances want -> 'absent'
-    // so subsequent Running reports cannot displace the failed outcome while Host cleans up residue.
+    // B-P2 / DB15 / K10 (UB6): A Sandbox failure report without an absent/Stop/Epoch proof NEVER
+    // discharges an exposed Sandbox to forget; follow decide's failure matrix (terminal-absent).
     return {
       action: 'terminal-absent',
       preparedSettlements: prepareAllocationClosure('closed-failed'),
@@ -2569,6 +2610,8 @@ export function applyNanoHostDesiredObjectsMutation(
         `Desired object ${input.objectId} cannot regress want from ${existing.want} to ${input.want}.`
       );
     }
+    // K10 (UB3): Caller settlementMetaPatch can never inject internal keys such as retainedExactStopProof.
+    assertNoReservedInternalSettlementMeta(input.settlementMetaPatch);
     const existingMeta = existing.settlementMetaJson
       ? (JSON.parse(existing.settlementMetaJson) as Record<string, unknown>)
       : null;
@@ -2599,7 +2642,12 @@ export function applyNanoHostDesiredObjectsMutation(
       const deleteRequestId = parsedSpec.success ? parsedSpec.data.deleteRequestId : null;
       const hasOpen =
         deleteRequestId !== null &&
-        obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId) === true;
+        obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId, {
+          targetId: existing.targetId,
+          incarnationId: existing.objectId,
+          sandboxBindingRef: parsedSpec.success ? parsedSpec.data.sandboxBindingRef : undefined,
+          attemptId: parsedSpec.success ? parsedSpec.data.attemptId : undefined,
+        }) === true;
       if (!hasOpen) {
         throw new NanoHostDesiredObjectsRefusal(
           'nanohost_object_protocol_fault',
@@ -3494,14 +3542,16 @@ export function reconcileNativeHandoffOutboxInTx(
           const observer = isPlainRecord(proj.observer)
             ? (proj.observer as unknown as HostDesiredSyncObserver)
             : null;
-          const idleScope = parsedSpec.success
-            ? {
-                targetId: existing.targetId,
-                incarnationId: existing.objectId,
-                sandboxBindingRef: parsedSpec.data.sandboxBindingRef,
-                attemptId: parsedSpec.data.attemptId,
-              }
-            : undefined;
+          const idleScope = {
+            targetId: existing.targetId,
+            incarnationId: existing.objectId,
+            ...(parsedSpec.success
+              ? {
+                  sandboxBindingRef: parsedSpec.data.sandboxBindingRef,
+                  attemptId: parsedSpec.data.attemptId,
+                }
+              : {}),
+          };
           if (
             receiptResult &&
             obligationHooks.hasOpenIdleDeleteObligation(deleteRequestId, idleScope)
@@ -3613,40 +3663,8 @@ export function reconcileNativeHandoffOutboxInTx(
         settledAt: existing.settledAt ?? completedAt,
         updatedAt: completedAt,
       });
-      const activeAfterHandoff = orm
-        .select()
-        .from(hostDesiredObjects)
-        .where(
-          and(
-            eq(hostDesiredObjects.targetId, input.targetId),
-            isNull(hostDesiredObjects.forgottenAt)
-          )
-        )
-        .all();
-      for (const row of activeAfterHandoff) {
-        if (normalizeContactLevel(row.everContacted) === 0) {
-          const emitDecision = runDesiredObjectDecision(
-            loadDesiredObjectDecisionState({
-              targetId: input.targetId,
-              objectId: row.objectId,
-              kind: row.kind,
-              currentRevision: nextRevision,
-              existing: row,
-              obligationHooks,
-            }),
-            {
-              kind: 'sync-emit',
-              syncEpoch: row.originEpochId ?? input.targetId,
-              syncSeq: 0,
-              observedAt: completedAt,
-            }
-          );
-          persistDesiredObjectRowUpdate(orm, emitDecision, input.targetId, row.objectId, {
-            everContacted: emitDecision.nextObject?.contactLevel ?? 1,
-            updatedAt: completedAt,
-          });
-        }
-      }
+      // K10 (UB13): Standalone outbox reconciliation is not a Host Sync emission and never
+      // marks other objects on the same target as contacted.
       const updated = readNanoHostDesiredObject(sqlite, input.targetId, input.objectId)!;
       const projected = readNanoHostDesiredSet(sqlite, input.targetId);
       return {
