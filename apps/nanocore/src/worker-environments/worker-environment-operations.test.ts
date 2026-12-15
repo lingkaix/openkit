@@ -26,7 +26,10 @@ import {
   createWorkerEnvironmentRuntimeEffects,
   type WorkerEnvironmentRuntimeEffects,
 } from '../runtime/worker-environment-runtime-effects.js';
-import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
+import {
+  isWorkspaceWorkerStorageProvedAbsent,
+  prepareWorkerStorageContributor,
+} from '../runtime/worker-storage-binding-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
   activateWorkerStorageAttachment,
@@ -308,23 +311,6 @@ async function createFixture(
     threadId: thread.id,
     workspaceId: workspace.id,
   };
-}
-
-/** Reads whether the admitted workspace ledger has no live storage binding. */
-async function readWorkspaceStorageProvedAbsent(coreDb: CoreDb, workspaceId: string) {
-  const owner = currentAdmittedTestNanoHostOwner(coreDb);
-  if (!owner) throw new Error('NanoHost fixture read: missing');
-  const result = await owner.readSnapshot('nanohost.worker-storage-binding', { workspaceId });
-  switch (result.state) {
-    case 'ready':
-      return result.value.length === 0;
-    case 'unavailable':
-      throw new Error(`NanoHost fixture read: ${result.reason}`);
-    default: {
-      const unreachable: never = result;
-      throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
-    }
-  }
 }
 
 /** Reads one storage binding through the admitted owner's named snapshot. */
@@ -2179,9 +2165,11 @@ describe('HP28 pending Worker environment purge recovery', () => {
         }
       )
     ).rejects.toThrow('Worker storage is fenced.');
-    expect(await readWorkspaceStorageProvedAbsent(reopened.coreDb, crashed.workspaceId)).toBe(
-      false
-    );
+    expect(
+      readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
+        isWorkspaceWorkerStorageProvedAbsent({ sqlite }, crashed.workspaceId)
+      )
+    ).toBe(false);
   }, 90_000);
 
   for (const { label, cut, hostInspectState } of [
@@ -2300,9 +2288,11 @@ describe('HP28 pending Worker environment purge recovery', () => {
         ]);
       }
       expect(await reopened.readBinding(settled.storageRef)).toEqual(settled);
-      expect(await readWorkspaceStorageProvedAbsent(reopened.coreDb, crashed.workspaceId)).toBe(
-        erased
-      );
+      expect(
+        readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
+          isWorkspaceWorkerStorageProvedAbsent({ sqlite }, crashed.workspaceId)
+        )
+      ).toBe(erased);
     }, 90_000);
   }
 
