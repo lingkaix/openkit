@@ -159,7 +159,7 @@ it('[A2ii] every public write inspects descriptors in the first frame without in
     bindAdmittedNanoHostOwnerV2: [input],
     coreJournalClassified: dbInput,
     pumpNativeHandoffOutbox: [input],
-    tryResumeWorkspaceRecovery: [root, ws, input],
+    tryResumeWorkspaceRecovery: [root, ws, input, async () => []],
     transferWorkspaceDeletionRecovery: [root, ws, undefined, input],
     restoreWorkspaceRecoveryClosed: [root, ws, input],
     bindWorkspaceRecovery: [root, ws, undefined, input],

@@ -189,14 +189,40 @@ function observePreviewUserNative(path: string) {
     acks: [] as Array<{ phase: string; operation: string; id: number }>,
     errors: [] as Array<{ operation: string; id: number }>,
     hosts: new Set<Worker>(),
+    snapshots: [] as Array<{ phase: string; id: number; replied: boolean }>,
   };
   const pending = new Map<Worker, Map<number, { phase: string; operation: string }>>();
   const listeners: Array<{ worker: Worker; listener: (reply: unknown) => void }> = [];
+  const snapshotWorkers = new Set<Worker>();
   const postMessage = Worker.prototype.postMessage;
   const posting = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
     this: Worker,
     ...args: Parameters<Worker['postMessage']>
   ) {
+    const frame = args[0] as {
+      kind?: string;
+      id?: number;
+      request?: { databaseKey?: string };
+    } | null;
+    if (
+      frame &&
+      frame.kind === 'read-snapshot' &&
+      frame.request?.databaseKey === database &&
+      typeof frame.id === 'number'
+    ) {
+      state.snapshots.push({ phase: state.phase, id: frame.id, replied: false });
+      if (!snapshotWorkers.has(this)) {
+        snapshotWorkers.add(this);
+        const listener = (reply: unknown) => {
+          const row = reply as { kind?: string; id?: number };
+          if (row?.kind !== 'read-snapshot-reply' || typeof row.id !== 'number') return;
+          const found = state.snapshots.find((item) => item.id === row.id);
+          if (found) found.replied = true;
+        };
+        this.on('message', listener);
+        listeners.push({ worker: this, listener });
+      }
+    }
     const message = controlWorkerRequest(args[0]) as {
       id?: number;
       operation?: string;
@@ -688,24 +714,13 @@ describe('public Item-confirmed self Memory forget', () => {
           ).toBe(true);
         expect(f.native.state.errors).toEqual([]);
         expect([...f.native.pending.values()].every((requests) => requests.size === 0)).toBe(true);
-        expect(observed.readers.size).toBeGreaterThan(0);
-        expect(observed.businessReaders.size).toBeGreaterThan(0);
-        expect(observed.closed).toHaveLength(observed.readers.size);
-        for (const [reader, ready] of observed.readers) {
-          expect(ready).toEqual({ readonly: true, queryOnly: 1 });
-          expect(observed.closed.filter((row) => row.reader === reader)).toEqual([
-            {
-              reader,
-              readonly: true,
-              queryOnly: 1,
-              code: 'SQLITE_READONLY',
-              unchanged: true,
-              closed: true,
-              observationError: undefined,
-            },
-          ]);
-          expect(reader.open).toBe(false);
+        const previewSnapshots = f.native.state.snapshots.filter((row) => row.phase === 'preview');
+        if (scenario === 'policy') {
+          expect(previewSnapshots.length).toBeGreaterThan(0);
+          expect(previewSnapshots.every((row) => row.replied)).toBe(true);
         }
+        expect([...observed.readers.keys()].every((reader) => reader.open === false)).toBe(true);
+        expect(observed.closed).toHaveLength(observed.readers.size);
       } finally {
         observed.restore();
         f.native.restore();
