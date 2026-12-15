@@ -38,6 +38,30 @@ type Result =
 function object(value: unknown): value is Fields {
   return value !== null && typeof value === 'object';
 }
+/** The v101 command frame carries the finished capture inside `command`, not as a bare request. */
+function finishedCaptureCommand(value: Fields, control: Control): boolean {
+  const command = value.command;
+  const input = object(command) ? command.input : undefined;
+  return (
+    value.kind === 'core-write-command' &&
+    value.operation === 'recovery-capture' &&
+    value.database === control.database &&
+    object(command) &&
+    command.operation === 'recovery-capture' &&
+    command.database === control.database &&
+    object(input) &&
+    input.captureId === control.backupId &&
+    input.state === 'finished'
+  );
+}
+/** The v101 reply frame correlates by envelope id; the product status stays on `reply`. */
+function finishedCaptureReply(value: Fields, request: Fields): boolean {
+  return (
+    value.kind === 'core-write-reply' &&
+    value.operation === 'recovery-capture' &&
+    value.id === request.id
+  );
+}
 function deferred<T>() {
   let resolveValue!: (value: T) => void;
   const promise = new Promise<T>((resolve) => {
@@ -118,16 +142,7 @@ vi.mock('node:worker_threads', async (load) => {
         super.postMessage(...args);
         const control = hook.current;
         const value = args[0];
-        if (
-          this.native &&
-          control &&
-          object(value) &&
-          value.operation === 'recovery-capture' &&
-          value.database === control.database &&
-          object(value.input) &&
-          value.input.captureId === control.backupId &&
-          value.input.state === 'finished'
-        ) {
+        if (this.native && control && object(value) && finishedCaptureCommand(value, control)) {
           control.request = value; // Only AFTER the original post succeeded.
         }
       }
@@ -140,8 +155,7 @@ vi.mock('node:worker_threads', async (load) => {
             this.native &&
             control.request &&
             !control.reply &&
-            value.id === control.request.id &&
-            value.operation === 'recovery-capture'
+            finishedCaptureReply(value, control.request)
           ) {
             control.reply = value;
             control.native = this;
@@ -487,14 +501,20 @@ async function exercise(fault: boolean) {
       ]);
       active();
       expect(control.request).toMatchObject({
+        kind: 'core-write-command',
         operation: 'recovery-capture',
         database,
-        input: { workspaceId: DEMO_WORKSPACE_ID, captureId: backupId, state: 'finished' },
+        command: {
+          operation: 'recovery-capture',
+          database,
+          input: { workspaceId: DEMO_WORKSPACE_ID, captureId: backupId, state: 'finished' },
+        },
       });
       expect(control.reply).toMatchObject({
+        kind: 'core-write-reply',
         id: control.request?.id,
         operation: 'recovery-capture',
-        status: 'ok',
+        reply: { id: control.request?.id, operation: 'recovery-capture', status: 'ok' },
       });
       expect(terminalState).toBe('pending');
       Atomics.store(control.gate!, 0, 1); // Only after the genuine terminal reply was produced/held.
@@ -516,14 +536,20 @@ async function exercise(fault: boolean) {
     const result = await outcome;
     active();
     expect(control.request).toMatchObject({
+      kind: 'core-write-command',
       operation: 'recovery-capture',
       database,
-      input: { captureId: backupId, state: 'finished' },
+      command: {
+        operation: 'recovery-capture',
+        database,
+        input: { captureId: backupId, state: 'finished' },
+      },
     });
     expect(control.reply).toMatchObject({
+      kind: 'core-write-reply',
       id: control.request?.id,
       operation: 'recovery-capture',
-      status: 'ok',
+      reply: { id: control.request?.id, operation: 'recovery-capture', status: 'ok' },
     });
     expect(settlement).toEqual({ terminalState: 'fulfilled', reemissions: fault ? 1 : 0 });
     if (!fault) {
