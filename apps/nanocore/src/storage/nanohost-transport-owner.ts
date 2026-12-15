@@ -520,7 +520,7 @@ export function registerOwnerPublicationBarrier(
 export function resolveTargetPublicationBarrier(
   storageOrOwner:
     | AdmittedNanoHostTransportStorage
-    | Pick<AdmittedNanoHostTransportStorage['owner'], 'readIngressSealed'>
+    | Pick<AdmittedNanoHostTransportStorage['owner'], 'readSnapshot'>
     | undefined
 ): TargetPublicationBarrierController | undefined {
   if (!storageOrOwner) return undefined;
