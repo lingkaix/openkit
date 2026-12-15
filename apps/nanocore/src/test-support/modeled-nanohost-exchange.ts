@@ -297,24 +297,25 @@ export function createRealBackedModeledNanoHostExchange(
     if (pin) epochPinned = true;
   };
 
-  let cachedLiveTarget: NanoHostRuntimeTargetRecord | null | undefined;
-
-  const refreshLiveTarget = async () => {
-    const read = storage?.owner.readRuntimeTarget;
-    if (!read) {
-      cachedLiveTarget = undefined;
-      return;
-    }
-    const result = await read(activeTargetId);
-    cachedLiveTarget = result.state === 'ready' ? result.value : undefined;
+  const settledRuntimeTarget = (read: unknown): NanoHostRuntimeTargetRecord | undefined => {
+    if (!read || typeof read !== 'object' || read instanceof Promise) return undefined;
+    if (!('state' in read) || read.state !== 'ready' || !('value' in read)) return undefined;
+    const value = read.value;
+    return value && typeof value === 'object' ? (value as NanoHostRuntimeTargetRecord) : undefined;
   };
 
   const currentReadiness = (): NanoHostExchangeReadiness => {
-    const liveTarget = shared && storage ? cachedLiveTarget : undefined;
+    const read = shared && storage ? storage.owner.readRuntimeTarget?.(activeTargetId) : undefined;
+    const liveTarget = settledRuntimeTarget(read);
+    if (shared?.readConnectionId && !liveTarget) {
+      throw new Error(
+        'Modeled exchange has no current RuntimeTarget tuple for the live connection.'
+      );
+    }
     return {
-      targetId: activeTargetId,
-      identityId: activeIdentityId,
-      deploymentId,
+      targetId: liveTarget?.targetId ?? activeTargetId,
+      identityId: liveTarget?.identityId ?? activeIdentityId,
+      deploymentId: liveTarget?.deploymentId ?? deploymentId,
       connectionGeneration: liveTarget?.connectionGeneration ?? connectionGeneration,
       connectionId: shared?.readConnectionId?.() ?? physicalConnection.connectionId,
       physicalEpoch: liveTarget?.physicalEpoch ?? activePhysicalEpoch,
@@ -324,10 +325,11 @@ export function createRealBackedModeledNanoHostExchange(
   };
 
   const syncSharedBarrierConnection = async () => {
+    if (!shared || !storage) return;
+    const read = await storage.owner.readRuntimeTarget?.(activeTargetId);
+    const liveTarget = read?.state === 'ready' ? (read.value ?? undefined) : undefined;
     // A real H2 session registers its own Ready. The modeled host must not replace it.
-    if (!shared || !storage || shared.readConnectionId) return;
-    await refreshLiveTarget();
-    const liveTarget = cachedLiveTarget ?? undefined;
+    if (shared.readConnectionId) return;
     if (!liveTarget?.ready || !liveTarget.physicalEpoch) return;
     const barrier = storage.v2?.publicationBarrier ?? storage.publicationBarrier;
     const binding = {
