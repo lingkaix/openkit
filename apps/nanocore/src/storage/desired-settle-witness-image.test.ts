@@ -11,12 +11,14 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { arm, within } from '../storage/core-write-witness-journal.fixture.js';
-import { openCoreDb, serverStoragePath } from '../storage/db.js';
-import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { applyMigrations } from '../storage/migrate.js';
-import { readNanoHostDesiredObject } from '../storage/nanohost-desired-objects-native.js';
+import type { ExecutionStepControl } from '../runtime/execution-step-journal.js';
+import { commandInputHash } from '../runtime/idempotent-command.js';
+import {
+  createNanoHostSessionDispatch,
+  type SettleNanoHostPreparedImage,
+} from '../runtime/nanohost-session-dispatch.js';
+import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
+import { readWorkerImageSettlement } from '../runtime/worker-image-settlements.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -32,14 +34,12 @@ import {
 } from '../test-support/server-work-store.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
-import type { ExecutionStepControl } from './execution-step-journal.js';
-import { commandInputHash } from './idempotent-command.js';
-import {
-  createNanoHostSessionDispatch,
-  type SettleNanoHostPreparedImage,
-} from './nanohost-session-dispatch.js';
-import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
-import { readWorkerImageSettlement } from './worker-image-settlements.js';
+import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import { arm, within } from './core-write-witness-journal.fixture.js';
+import { openCoreDb, serverStoragePath } from './db.js';
+import { readDataRootLayoutMarker } from './fs-layout.js';
+import { applyMigrations } from './migrate.js';
+import { readNanoHostDesiredObject } from './nanohost-desired-objects-native.js';
 
 // The shared hook preserves the actual Worker and its SQLite COMMIT.
 vi.mock('node:worker_threads', async (load) => {

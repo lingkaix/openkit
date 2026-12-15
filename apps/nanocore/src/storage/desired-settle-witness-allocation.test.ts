@@ -7,6 +7,11 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
+import {
+  createNanoHostSessionDispatch,
+  type NanoHostSessionDispatch,
+  registerNanoHostSessionEffectRoutes,
+} from '../runtime/nanohost-session-dispatch.js';
 import { currentAdmittedTestNanoHostStorage } from '../test-support/admitted-nanohost.js';
 import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
@@ -14,11 +19,6 @@ import {
   postStockNanoHost,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
-import {
-  createNanoHostSessionDispatch,
-  type NanoHostSessionDispatch,
-  registerNanoHostSessionEffectRoutes,
-} from './nanohost-session-dispatch.js';
 
 function admittedReadinessTarget<Target extends { readonly coreDb: ReturnType<typeof openCoreDb> }>(
   target: Target
@@ -36,13 +36,6 @@ import {
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import {
-  ControlStoreWorkerError,
-  getControlStoreWorkerClient,
-  shutdownControlStoreWorkerClient,
-} from '../storage/control-store-worker-client.js';
-import { openCoreDb } from '../storage/db.js';
-import { applyMigrations } from '../storage/migrate.js';
 import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -58,6 +51,13 @@ import {
 } from '../test-support/native-task-admission.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  ControlStoreWorkerError,
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
+import { openCoreDb } from './db.js';
+import { applyMigrations } from './migrate.js';
 
 it.each([
   [

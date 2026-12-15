@@ -6,19 +6,15 @@ import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import type { HostSandboxObjectSpec } from '@openkit/worker-protocol';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
-import { commandInputHash } from '../storage/control-store-input.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { refuseIdleReceipt } from '../storage/core-write-idle-receipt.fixture.js';
-import { observeCoreWriteEntry } from '../storage/core-write-test-points.js';
-import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
+import { publishCoreJournal } from '../runtime/core-journal-owner.js';
+import { localCoreJournalIntent } from '../runtime/core-journal-records.js';
 import {
-  host,
-  physicalEpoch,
-  receiptStoreId,
-  targetId,
-} from '../storage/core-write-witness-host.fixture.js';
-import { journal, observe } from '../storage/core-write-witness-journal.fixture.js';
-import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+  CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
+  readExecutionJournalInvocation,
+  retirementInspectionRef,
+  writeRetirementInspectionStep,
+} from '../runtime/execution-journal.js';
+import { workerEnvironmentEffectRequestId } from '../runtime/nanohost-effect-identity.js';
 import {
   mutateAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -34,15 +30,19 @@ import {
 import { writeOpenCoreIdleDeleteIntent } from '../test-support/open-core-idle-delete.js';
 import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { setTestNanoHostSandboxSlots } from '../test-support/sandbox-volume-fixture.js';
-import { publishCoreJournal } from './core-journal-owner.js';
-import { localCoreJournalIntent } from './core-journal-records.js';
+import { commandInputHash } from './control-store-input.js';
+import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import { refuseIdleReceipt } from './core-write-idle-receipt.fixture.js';
+import { observeCoreWriteEntry } from './core-write-test-points.js';
+import { deadlineFromTimeoutMs } from './core-write-time.js';
 import {
-  CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
-  readExecutionJournalInvocation,
-  retirementInspectionRef,
-  writeRetirementInspectionStep,
-} from './execution-journal.js';
-import { workerEnvironmentEffectRequestId } from './nanohost-effect-identity.js';
+  host,
+  physicalEpoch,
+  receiptStoreId,
+  targetId,
+} from './core-write-witness-host.fixture.js';
+import { journal, observe } from './core-write-witness-journal.fixture.js';
+import { readDataRootLayoutMarker } from './fs-layout.js';
 
 const makeSpec = (deleteRequestId = 'a'.repeat(64)): HostSandboxObjectSpec => {
   const incarnationId = allocateEntityId('sbxi');
