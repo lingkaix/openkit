@@ -1308,9 +1308,7 @@ interface CaptureClosure {
   owner: WorkspaceFrozenAdmission | null;
   preparing?: true;
   origin?: WorkspaceRecoveryFreezeOrigin;
-  recovery?:
-    | { readonly canonical: object; readonly candidate?: object }
-    | { readonly canonical?: object; readonly candidate: object };
+  recovery?: ReadonlyMap<object, ControlRecoveryNativeBinding>;
 }
 
 /** Process-local mutation admission state for one Workspace. */
@@ -1772,13 +1770,18 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           readonly candidate: ControlRecoveryNativeBinding;
         }
   ): void {
-    bindings = freezeEntry(bindings);
+    const facts = freezeEntry(bindings);
     if (!this.ownsWorkspaceFreeze(dataRoot, workspaceId, owner))
       throw new Error('Workspace recovery freeze is not current.');
     const scope = this.#workspaceMutations(dataRoot);
     // A proven staging database belongs to the original logical owner, not an independent gate.
-    for (const binding of [bindings.canonical, bindings.candidate]) {
+    const installed = new Map<object, ControlRecoveryNativeBinding>();
+    for (const key of ['canonical', 'candidate'] as const) {
+      const binding = facts[key];
       if (!binding) continue;
+      const original = Object.getOwnPropertyDescriptor(bindings, key)?.value;
+      if (!original) throw new Error('Missing original recovery binding.');
+      installed.set(original, binding);
       if (workspaceMutationOwners.get(resolve(binding.sourceDataRoot)) !== scope)
         throw new Error('Recovery binding must use its original native scope owner.');
       const root = resolve(binding.command.dataRoot!);
@@ -1793,7 +1796,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         throw new Error('Recovery candidate already has an active native scope owner.');
       workspaceMutationOwners.set(root, scope);
     }
-    scope.gates.get(workspaceId)!.captureClosed!.recovery = { ...bindings };
+    scope.gates.get(workspaceId)!.captureClosed!.recovery = installed;
   }
 
   /** A native exception belongs only to the current closure and exact installed binding object. */
@@ -1806,7 +1809,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     if (!this.ownsWorkspaceFreeze(dataRoot, workspaceId, owner)) return false;
     const bindings =
       this.#workspaceMutations(dataRoot).gates.get(workspaceId)!.captureClosed!.recovery;
-    return !!bindings && (bindings.canonical === binding || bindings.candidate === binding);
+    const installed = bindings?.get(binding);
+    return installed !== undefined && isDeepStrictEqual(freezeEntry(binding), installed);
   }
 
   /** Counts ordinary admission or existing settlement; pure in-memory scope gate (advisory lifecycle read lives in server-owner-bindings.ts). */
