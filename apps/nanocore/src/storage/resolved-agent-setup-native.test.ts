@@ -73,7 +73,7 @@ function row(workspaceDb: WorkspaceDb, recordId: string) {
 
 /** Select this owner's actual prepared transport; file bytes remain outside its wire envelope. */
 function preparedSetupRequest(value: unknown, workspaceDb: WorkspaceDb) {
-  const request = value as {
+  type SetupCommand = {
     operation?: string;
     database?: string;
     input: {
@@ -81,9 +81,16 @@ function preparedSetupRequest(value: unknown, workspaceDb: WorkspaceDb) {
       file: { name: string; byteLength: number; digest: string; identity: string };
     };
   };
+  // The current wire wraps the command in a core-write-command frame. Keep the same object so a
+  // selected fault mutates the posted command itself.
+  const frame = value as
+    | { kind?: string; database?: string; operation?: string; command?: SetupCommand }
+    | undefined;
+  if (frame?.kind !== 'core-write-command' || !frame.command) return undefined;
+  const request = frame.command;
   if (
-    request?.operation !== 'resolved-agent-setup' ||
-    request.database !== `workspace:${workspaceDb.sqlite.name}`
+    (request.operation ?? frame.operation) !== 'resolved-agent-setup' ||
+    (request.database ?? frame.database) !== `workspace:${workspaceDb.sqlite.name}`
   )
     return undefined;
   expect(typeof request.input?.file?.name).toBe('string');
@@ -282,7 +289,12 @@ describe('resolved setup through the native Workspace owner', () => {
     const expectedDigest = createHash('sha256').update(expectedJson).digest('hex');
     expect(Buffer.byteLength(dockerfile)).toBe(68_157_440);
     expect(expectedBytes).toBeGreaterThan(64 * 1024 * 1024);
-    const wire: Array<{ jsonBytes: number; backingBytes: number; containsBody: boolean }> = [];
+    const wire: Array<{
+      jsonBytes: number;
+      commandJsonBytes: number;
+      backingBytes: number;
+      containsBody: boolean;
+    }> = [];
     const post = Worker.prototype.postMessage;
     vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
       this: Worker,
@@ -290,7 +302,12 @@ describe('resolved setup through the native Workspace owner', () => {
     ) {
       const submitted = preparedSetupRequest(args[0], f.workspaceDb);
       if (submitted) {
-        const serialized = JSON.stringify(args[0]);
+        // The current frame carries bigint fields; encode them as decimal text for the size probe.
+        const encode = (value: unknown) =>
+          JSON.stringify(value, (_key, item: unknown) =>
+            typeof item === 'bigint' ? item.toString() : item
+          );
+        const serialized = encode(args[0]);
         const file = submitted.request.input.file;
         const metadata = lstatSync(submitted.path);
         expect(Object.keys(submitted.request.input).sort()).toEqual(['file', 'scopeWorkspaceId']);
@@ -304,7 +321,9 @@ describe('resolved setup through the native Workspace owner', () => {
         ).toBe(file.digest);
         wire.push({
           jsonBytes: Buffer.byteLength(serialized),
-          backingBytes: controlWorkerInputBytes(args[0]),
+          // The command inside the frame carries no binary backing beyond its JSON.
+          commandJsonBytes: Buffer.byteLength(encode(submitted.request)),
+          backingBytes: controlWorkerInputBytes(submitted.request as never),
           containsBody: serialized.includes('x'.repeat(128)),
         });
       }
@@ -320,7 +339,7 @@ describe('resolved setup through the native Workspace owner', () => {
     });
     expect(wire).toHaveLength(1);
     expect(wire[0]!.jsonBytes).toBeLessThan(1024 * 1024);
-    expect(wire[0]!.backingBytes).toBe(wire[0]!.jsonBytes);
+    expect(wire[0]!.backingBytes).toBe(wire[0]!.commandJsonBytes);
     expect(wire[0]!.containsBody).toBe(false);
     // Compare only scalar lengths/digests: a failure must not dump a 65 MiB setup or input.
     const returnedJson = JSON.stringify(record.setup);
