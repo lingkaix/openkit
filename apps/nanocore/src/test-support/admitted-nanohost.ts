@@ -206,12 +206,12 @@ export function readAdmittedNanoHostAggregate<Row>(
 }
 
 /**
- * Assertion-only read of NanoHost rows that have no named snapshot:
- * harness operation and result bytes, a runtime target, and sandbox or volume rows.
+ * Test-only read of the NanoHost file.
  * Opens a separate read-only handle, runs the read, and closes it.
- * The result feeds expect() only. Do not pass it into product input or expectedRecovery.
+ * The value feeds expect() or a stock or modeled NanoHost peer's own state.
+ * It does not replace a product answer, does not become the expected value of a product reply, and does not feed admission.
  */
-export function withNanoHostEvidence<Value>(
+export function readTestEvidence<Value>(
   coreDb: Pick<CoreDb, 'dataRoot'>,
   read: (sqlite: Database.Database) => Value
 ): Value {

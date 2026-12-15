@@ -47,7 +47,7 @@ import {
 } from '../test-support/mode-entry-fixture.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
-import { readAdmittedBackendSession, readAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { readAdmittedBackendSession, readTestEvidence } from './admitted-nanohost.js';
 import { confirmContextDefaults } from './context-defaults.js';
 import { admitTestNativeEnvironmentForRoot } from './native-environment.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
@@ -95,7 +95,7 @@ async function assertNativeTaskAdmission(
     expect(
       store.getTurnEvents(turnId).filter((event) => event.event === 'turn.completed')
     ).toHaveLength(1);
-    const finalStatuses = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+    const finalStatuses = readTestEvidence(coreDb, (sqlite) =>
       sqlite
         .prepare(
           "SELECT record_json FROM worker_control_records WHERE turn_id=? AND operation='final_status'"

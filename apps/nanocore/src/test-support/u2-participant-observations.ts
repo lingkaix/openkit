@@ -2,7 +2,7 @@ import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import type { CoreDb } from '../storage/db.js';
-import { mutateAdmittedTestNanoHost, readAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { mutateAdmittedTestNanoHost, readTestEvidence } from './admitted-nanohost.js';
 
 /** Forces one disposed claim to stay charged during a Native admission probe in a disposable root. */
 export async function withTestChargedParticipant(
@@ -33,7 +33,7 @@ export function readIdleRetirementObservation(
   incarnationId: string,
   storageRef: string
 ) {
-  return readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+  return readTestEvidence(coreDb, (sqlite) => ({
     member: drizzle(sqlite).get(
       sql`SELECT * FROM participant_launches WHERE sandbox_incarnation = ${incarnationId} AND launch_id = ${launchId}`
     ),
@@ -81,7 +81,7 @@ export interface SandboxParticipantObservation {
  * @returns Participant rows and whether the contract table exists.
  */
 export function readSandboxParticipantObservation(coreDb: CoreDb): SandboxParticipantObservation {
-  return readAdmittedTestNanoHost(coreDb, (sqlite) => {
+  return readTestEvidence(coreDb, (sqlite) => {
     const table = sqlite
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sandbox_participants'")
       .get();
@@ -102,7 +102,7 @@ export function readSandboxParticipantObservation(coreDb: CoreDb): SandboxPartic
  * @returns Number of durable AgentSession runtime bindings.
  */
 export function countHarnessHandles(coreDb: CoreDb): number {
-  return readAdmittedTestNanoHost(
+  return readTestEvidence(
     coreDb,
     (sqlite) =>
       drizzle(sqlite).get(sql`SELECT COUNT(*) AS count FROM harness_handles`) as {
@@ -122,7 +122,7 @@ export function readSandboxRuntimeDrainState(
   coreDb: CoreDb,
   incarnationId: string
 ): string | undefined {
-  const row = readAdmittedTestNanoHost(
+  const row = readTestEvidence(
     coreDb,
     (sqlite) =>
       sqlite

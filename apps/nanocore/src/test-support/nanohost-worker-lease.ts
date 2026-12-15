@@ -33,7 +33,7 @@ import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   readAdmittedNanoHostNamed,
-  readAdmittedTestNanoHost,
+  readTestEvidence,
 } from './admitted-nanohost.js';
 import { testEntityId } from './entity-ids.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from './stock-nanohost-peer.js';
@@ -536,7 +536,7 @@ export async function readTestNanoHostWorkerLease(coreDb: CoreDb, attemptId: str
 /** Reads the exact attempt and retained proofs for failed-start inspection in tests. */
 export function readTestNativeAttemptEvidence(coreDb: CoreDb, attemptId: string) {
   const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
-  return readAdmittedTestNanoHost(coreDb, (sqlite) => {
+  return readTestEvidence(coreDb, (sqlite) => {
     const session = sqlite
       .prepare(
         `SELECT worker_recovery_json AS recovery, worker_route_binding_json AS route
