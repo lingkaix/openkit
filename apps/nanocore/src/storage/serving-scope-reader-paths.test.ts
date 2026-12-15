@@ -49,6 +49,7 @@ import { shutdownControlStoreWorkerClient } from './control-store-worker-client.
 import { openWorkspaceReadDb, serverStoragePath } from './db.js';
 import { coreDbPath, workspaceDbPath } from './fs-layout.js';
 import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
+import { serverWorkProductScope } from './server-work-product-reads.js';
 import { readControlWorkObservations, readWorkObservations } from './work-observations.js';
 
 const observation = vi.hoisted(() => ({
@@ -380,7 +381,10 @@ it('opens unborrowed Workspace and Server model capture as readers before native
               ? {
                   scope: 'server-work' as const,
                   dataRoot: f.dataRoot,
-                  sqlite: serverStore.getServerWorkReadScope().sqlite,
+                  sqlite: new Database(serverWorkProductScope(f.dataRoot).path, {
+                    readonly: true,
+                    fileMustExist: true,
+                  }),
                 }
               : context.workspaceDb;
           const rows = readObservedRows(db, turn);
@@ -402,6 +406,7 @@ it('opens unborrowed Workspace and Server model capture as readers before native
           );
           expect(bodies.every((body) => body !== null)).toBe(true);
           expected.push({ turn, rows, bodies });
+          if (turn.owner.kind === 'server') db.sqlite.close();
         }
       )
     );
@@ -416,7 +421,10 @@ it('opens unborrowed Workspace and Server model capture as readers before native
         ? {
             scope: 'server-work' as const,
             dataRoot: f.dataRoot,
-            sqlite: serverStore.getServerWorkReadScope().sqlite,
+            sqlite: new Database(serverWorkProductScope(f.dataRoot).path, {
+              readonly: true,
+              fileMustExist: true,
+            }),
           }
         : openWorkspaceReadDb(f.dataRoot, f.workspace.id);
     try {
@@ -436,7 +444,7 @@ it('opens unborrowed Workspace and Server model capture as readers before native
       );
       expect(coldBodies).toEqual(bodies);
     } finally {
-      if (db.scope !== 'server-work') db.sqlite.close();
+      db.sqlite.close();
     }
   }
   fence.assert();

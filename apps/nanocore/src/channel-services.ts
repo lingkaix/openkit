@@ -15,6 +15,7 @@ import {
 } from './channels/discord-owner.js';
 import type { createDiscordRestTransport } from './channels/discord-rest.js';
 import type { CoreMode } from './config/mode.js';
+import { prepareMemoryForgetEvidence } from './knowledge/memory-forget.js';
 import type { FsStore } from './lib/store.js';
 import type { AttentionDelivery, AttentionNotifications } from './notifications/attention.js';
 import { AttentionError } from './notifications/attention-error.js';
@@ -109,18 +110,30 @@ function createChannelAuthority(input: ChannelServiceInputs) {
   }
 
   /** Complete effect and question projection; unsupported or stale requests never become a channel command. */
-  function inspectPending(query: {
+  async function inspectPending(query: {
     actor: Actor;
     workspaceId: string;
     threadId: string;
     pendingRequestId: string;
-  }): DiscordPendingView {
+  }): Promise<DiscordPendingView> {
     try {
-      const record = currentRequest(query.actor, { ...query, requestId: query.pendingRequestId });
+      const source = { ...query, requestId: query.pendingRequestId };
+      let record = currentRequest(query.actor, source);
       if (!record) return { status: 'unavailable', code: 'request_unavailable' };
       if (record.requesterKind === 'automation') return { status: 'app-only' };
       if (record.kind === 'approval') {
-        const effect = projectApprovalEffect({ record, store, coreDb, actor: query.actor });
+        const memoryUser = await prepareMemoryForgetEvidence(record, coreDb.dataRoot, query.actor);
+        record = currentRequest(query.actor, source);
+        if (!record || record.kind !== 'approval')
+          return { status: 'unavailable', code: 'request_unavailable' };
+        if (record.requesterKind === 'automation') return { status: 'app-only' };
+        const effect = projectApprovalEffect({
+          record,
+          store,
+          coreDb,
+          actor: query.actor,
+          memoryUser,
+        });
         if (effect.status !== 'available')
           return { status: 'unavailable', code: 'effect_unavailable' };
         return {

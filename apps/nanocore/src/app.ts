@@ -317,7 +317,7 @@ import {
   registerOwnerPublicationBarrier,
 } from './storage/nanohost-transport-owner.js';
 import { projectWorkerBinding } from './storage/nanohost-worker-binding.js';
-import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
+import { initializeUserStorage } from './storage/server-owner-bindings.js';
 import {
   type ServerWorkCommandBinding,
   serverWorkUnavailable,
@@ -1896,13 +1896,11 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     return options.coreDb;
   }
 
-  /** Opens the actual caller's User evidence home; native commands own writes. */
-  function repositoryUserDb(userId: string) {
-    return openInitializedUserReadDb(
-      getControlStoreWorkerClient(),
-      repositoryCoreDb().dataRoot,
-      userId
-    );
+  /** Provision the authenticated User once; each read resolves its own verified opening. */
+  async function repositoryUserDb(userId: string) {
+    const dataRoot = repositoryCoreDb().dataRoot;
+    await initializeUserStorage(getControlStoreWorkerClient(), dataRoot, userId);
+    return { scope: 'user' as const, dataRoot, userId };
   }
 
   /**
@@ -2272,7 +2270,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
         }
       : undefined;
   const userMemoryDependencies = (
-    userDb: import('./storage/db.js').UserDb
+    userDb: import('./storage/user-memory-records.js').MemoryUser
   ): UserMemoryMaintenanceDependencies => {
     if (!options.coreDb) throw new Error('Memory storage is unavailable.');
     return {
@@ -3192,7 +3190,8 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   const checkCommandIntent: NonNullable<PendingAdmissionDependencies['checkCommandIntent']> = (
     sqlite,
     record,
-    actor
+    actor,
+    memoryUser
   ) => {
     if (isResourcePolicyRequest(record))
       checkResourcePolicyCommandIntent(
@@ -3213,7 +3212,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
         actor
       );
     else if (record.governedIntent?.operation === 'memory.forget')
-      checkMemoryForgetIntent(sqlite, record, actor, options.coreDb!, sharedStore);
+      checkMemoryForgetIntent(sqlite, record, actor, options.coreDb!, sharedStore, memoryUser);
     else checkGoalCommandIntent(sqlite, record);
   };
 

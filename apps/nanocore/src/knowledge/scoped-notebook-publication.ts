@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { FsStore } from '../lib/store.js';
 import type { InflightIdempotentCommand } from '../runtime/idempotent-command.js';
-import type { UserDb } from '../storage/db.js';
+import type { MemoryUser } from '../storage/user-memory-records.js';
 import { assertMemoryPagesNotSuppressed, readMemorySuppressions } from './memory-maintenance.js';
 import { KnowledgeNotebook, NotebookError } from './notebook.js';
 import {
@@ -32,7 +32,7 @@ import {
 /** Only direct self edits and current deployment-administrator Server edits are joined; User inspection stays read-only. */
 type WritableScopedNotebook = Omit<ScopedNotebookContext, 'target'> &
   (
-    | { readonly target: { readonly kind: 'user' }; readonly userDb: UserDb }
+    | { readonly target: { readonly kind: 'user' }; readonly userDb: MemoryUser }
     | { readonly target: { readonly kind: 'server' } }
   );
 

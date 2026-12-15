@@ -607,6 +607,7 @@ function view(
       record.claim === 'unclaimed' &&
       record.disposition === null,
     effect: projectApprovalEffect({
+      memoryUser: null,
       record,
       store: dependencies.store!,
       coreDb: dependencies.coreDb,

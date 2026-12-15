@@ -189,7 +189,7 @@ describe('Item delta publication protocol', () => {
       turnId: turn.id,
     };
     await store.createServerItem(item);
-    const retained = store.getServerTurnById(turn.id);
+    const retained = await store.getServerTurnById(turn.id);
     const event = {
       threadId: thread.id,
       turnId: turn.id,
@@ -215,8 +215,8 @@ describe('Item delta publication protocol', () => {
       code: 'core.protocol.invalid_delta',
       status: 409,
     });
-    expect(store.getServerTurnById(turn.id)).toEqual(retained);
-    expect(store.getServerTurnTranscript(turn.id)).toEqual([]);
+    expect(await store.getServerTurnById(turn.id)).toEqual(retained);
+    expect(await store.getServerTurnTranscript(turn.id)).toEqual([]);
     try {
       expect(
         listServerAuditEvents(coreDb).filter((event) => event.turnId === turn.id)

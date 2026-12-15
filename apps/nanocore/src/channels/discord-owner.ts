@@ -136,7 +136,7 @@ export interface CommunicationDiscordChannelOptions {
     readonly workspaceId: string;
     readonly threadId: string;
     readonly pendingRequestId: string;
-  }) => DiscordPendingView;
+  }) => DiscordPendingView | Promise<DiscordPendingView>;
   /** Invokes the existing native engine; Pending ownership, current admission and results stay there. */
   readonly invoke: (
     id: 'question.answer' | 'approval.respond',
@@ -257,8 +257,9 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
     );
   }
 
-  function currentView(actor: Actor, target: PendingTarget): AvailablePending {
-    const view = options.inspectPending({ actor, ...target });
+  async function currentView(actor: Actor, target: PendingTarget): Promise<AvailablePending> {
+    const view = await options.inspectPending({ actor, ...target });
+    admitActor(actor);
     if (view.status !== 'available')
       throw new OperationError(
         view.status === 'app-only' ? 'channel_response_not_admitted' : view.code,
@@ -290,7 +291,7 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
     original: AvailablePending
   ) {
     await admitBinding(actor, revision);
-    if (discordViewDigest(currentView(actor, target)) !== discordViewDigest(original)) {
+    if (discordViewDigest(await currentView(actor, target)) !== discordViewDigest(original)) {
       throw new OperationError(
         'channel_disclosure_changed',
         'The exact effect or question changed.',
@@ -377,7 +378,7 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
       return current;
     };
     const initial = await readDisclosure();
-    const view = currentView(actor, target);
+    const view = await currentView(actor, target);
     const compareDisclosure = (disclosure: typeof initial) => {
       if (disclosure.kind !== view.kind || disclosure.contentDigest !== discordViewDigest(view))
         throw new OperationError(
@@ -673,14 +674,15 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
 
       if (
         subcommand.name === 'approve' ||
-        options.inspectPending({ actor, ...target }).status === 'app-only'
+        (await options.inspectPending({ actor, ...target })).status === 'app-only'
       ) {
         const approval = subcommand.name === 'approve';
         await settleHandled(envelope);
         const link =
-          options.resolveActor(actor.userId)?.userId === actor.userId &&
+          (approval ||
+            (await options.inspectPending({ actor, ...target })).status === 'app-only') &&
           (await binding(actor))?.revision === selected.revision &&
-          (approval || options.inspectPending({ actor, ...target }).status === 'app-only')
+          options.resolveActor(actor.userId)?.userId === actor.userId
             ? options.requestLink({ actor, ...target })
             : null;
         return reply(
@@ -698,7 +700,7 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
           })
         );
 
-      const view = currentView(actor, target);
+      const view = await currentView(actor, target);
       const token = randomBytes(32).toString('base64url');
       const contentDigest = discordViewDigest(view);
       const text = `${view.content}\nDigest: ${contentDigest}\nDisclosure: ${token}\nUse this disclosure only for this exact request. It expires in five minutes.`;

@@ -2084,6 +2084,7 @@ export async function executeGoalOperation<K extends GoalOperationId>(
       if (
         input.decision === 'granted' &&
         projectApprovalEffect({
+          memoryUser: null,
           record: request,
           store,
           coreDb: services.coreDb,

@@ -74,7 +74,8 @@ async function interrupt(afterNative: boolean, failedBuild = false) {
     throw new Error('stop before Core completion');
   });
   const a = failedBuild ? undefined : await acquire(f);
-  const admitted = a ? await a.send() : await build(f);
+  if (a) await a.send();
+  else await build(f);
   const terminal = failedBuild
     ? {
         id: objectId,
@@ -85,12 +86,22 @@ async function interrupt(afterNative: boolean, failedBuild = false) {
         residue: 'present',
       }
     : success({ digest: imageDigest });
-  await expect(f.sync(1, admitted.revision, terminal)).rejects.toThrow();
+  const emitted = await f.sync(1, 0);
+  expect(deliveries).toHaveLength(0);
+  await expect(f.sync(2, emitted.revision, terminal)).rejects.toThrow(
+    'stop before Core completion'
+  );
   expect(deliveries).toHaveLength(1);
   const input = deliveries[0]!;
   if (a) expect(a.steps()).toMatchObject([{ state: 'completed', work: a.turn.id }]);
   pending(f);
-  expect(f.receipt()).toEqual(afterNative ? input.settlement : null);
+  const settled = await f.storage.owner.readSnapshot('nanohost.image-settlement', {
+    requestId: objectId,
+  });
+  if (settled.state !== 'ready') {
+    throw new Error(`NanoHost image settlement read is ${settled.state}`);
+  }
+  expect(settled.value).toEqual(afterNative ? input.settlement : null);
   return { f, input };
 }
 function completed(f: Session) {

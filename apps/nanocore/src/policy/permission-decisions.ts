@@ -53,7 +53,7 @@ export interface RecordPermissionDecisionInput {
   /** Workspace-scope database handle when recording a workspace-owned decision. */
   workspaceDb?: WorkspaceDb;
   /** User database for an actual User-owned decision. */
-  userDb?: UserDb;
+  userDb?: import('../storage/user-memory-records.js').UserScope;
   /** Stable decision id. */
   decisionId: string;
   /** Owner scope for this decision. */
@@ -363,12 +363,13 @@ export function recordPermissionDecision(input: RecordPermissionDecisionInput): 
   });
 }
 
+export type PermissionPublication = Omit<RecordProductPermissionDecisionInput, 'userDb'> & {
+  userDb?: import('../storage/user-memory-records.js').UserScope;
+};
 /** Publishes the immutable decision and linked Audit through its existing physical native owner. */
-export function recordProductPermissionDecision(
-  input: RecordProductPermissionDecisionInput
-): Promise<void> {
+export function recordProductPermissionDecision(input: PermissionPublication): Promise<void> {
   if (input.ownerScope === 'server') {
-    permissionDecisionDb(input);
+    if (!input.coreDb) throw new Error('Server-scoped permission decisions require coreDb.');
     return getControlStoreWorkerClient()
       .coreCapability(input.coreDb!, {
         kind: 'server-permission',
@@ -381,7 +382,13 @@ export function recordProductPermissionDecision(
       .then(assertPermissionPublication);
   }
   if (input.ownerScope === 'user') {
-    permissionDecisionDb(input);
+    if (
+      input.userDb?.scope !== 'user' ||
+      input.workspaceDb ||
+      input.coreDb ||
+      input.workspaceId != null
+    )
+      throw new Error('User-scoped permission decisions require their exact User database.');
     return getControlStoreWorkerClient()
       .userCapability(input.userDb!, {
         kind: 'user-permission',
@@ -422,7 +429,7 @@ function projectKernelDecision(decision: PolicyDecision) {
 
 /** Normalizes descriptive JSON once; the existing native envelope validates the prepared decision. */
 export function prepareControlPermissionDecision(
-  input: RecordProductPermissionDecisionInput
+  input: PermissionPublication
 ): Extract<ControlCapabilityCommandInput, { kind: 'permission' }>['decision'] {
   const {
     workspaceDb: _db,

@@ -440,7 +440,7 @@ describe('FsStore canonical reload', () => {
     store = await createTestServerWorkStore(serverCore);
     const notifications: unknown[] = [];
     const stop = store.addTurnListener(siblingTurn.id, (event) => notifications.push(event));
-    const stopServer = store.addServerTurnListener(serverTurn.id, () => {});
+    const stopServer = await store.addServerTurnListener(serverTurn.id, () => {});
     const preserved = [
       ['workspaces', sibling.id],
       ['threads', siblingThread.id],
@@ -530,7 +530,7 @@ describe('FsStore canonical reload', () => {
       rmSync(dataRoot, { recursive: true, force: true });
     });
     refuseScope(dataRoot, { scope: 'workspace', id: workspace.id, check: 'recovery' });
-    store.reloadRecoveredWorkspace(workspace.id, freeze);
+    await store.reloadRecoveredWorkspace(workspace.id, freeze);
     expect(recoveredProjection(store, 'items', item.id)).toEqual(updated);
     expect(recoveredProjection(store, 'artifacts', artifact.id)).toEqual(artifact);
     expect(recoveredProjection(store, 'artifactVersions', artifact.id)).toEqual(expectedVersions);
@@ -558,7 +558,7 @@ describe('FsStore canonical reload', () => {
     });
     store.emitTurnEvent(siblingTurn.id, next);
     expect(notifications).toEqual([next]);
-    expect(store.getServerTurn(serverThread.id, serverTurn.id)).toEqual(serverTurn);
+    expect(await store.getServerTurn(serverThread.id, serverTurn.id)).toEqual(serverTurn);
     expect(await store.createThread(sibling.id, 'Sibling remains writable')).toMatchObject({
       owner: { workspaceId: sibling.id },
     });
@@ -593,7 +593,7 @@ describe('FsStore canonical reload', () => {
       throw new Error('Fixture freeze was refused.');
     stale.release();
     for (const freeze of [stale, foreign, wrongTarget])
-      expect(() => store.reloadRecoveredWorkspace(target.id, freeze)).toThrow();
+      await expect(store.reloadRecoveredWorkspace(target.id, freeze)).rejects.toThrow();
     foreign.release();
     wrongTarget.release();
     await replaceMetadata(dataRoot, target.id, 'control_threads', thread.id, { id: thread.id });
@@ -601,7 +601,7 @@ describe('FsStore canonical reload', () => {
     if (freeze.status !== 'frozen') throw new Error('Fixture freeze was refused.');
     onTestFinished(() => freeze.release());
     refuseScope(dataRoot, { scope: 'workspace', id: target.id, check: 'recovery' });
-    expect(() => store.reloadRecoveredWorkspace(target.id, freeze)).toThrow();
+    await expect(store.reloadRecoveredWorkspace(target.id, freeze)).rejects.toThrow();
     expect(recoveredProjection(store, 'workspaces', target.id)).toMatchObject({ id: target.id });
     expect(recoveredProjection(store, 'threads', thread.id)).toEqual(thread);
     expect(getControlStoreWorkerClient().ownsWorkspaceFreeze(dataRoot, target.id, freeze)).toBe(
@@ -1852,7 +1852,7 @@ describe('FsStore canonical reload', () => {
     if (freeze.status !== 'frozen') throw new Error('Fixture freeze was refused.');
     onTestFinished(() => freeze.release());
     refuseScope(dataRoot, { scope: 'workspace', id: secondWorkspace.id, check: 'recovery' });
-    expect(() => store.reloadRecoveredWorkspace(secondWorkspace.id, freeze)).toThrow();
+    await expect(store.reloadRecoveredWorkspace(secondWorkspace.id, freeze)).rejects.toThrow();
     for (const workspace of workspaces) {
       expect(() => store.getWorkspace(workspace.id)).toThrow(
         expect.objectContaining({ code: 'recovery_required' })
@@ -2161,12 +2161,12 @@ describe('FsStore canonical reload', () => {
         },
       })
     ).rejects.toThrow('staging failed');
-    expect(store.getTurnCaptureCoverage(turnId)).toBeNull();
+    expect(await store.getTurnCaptureCoverage(turnId)).toBeNull();
     await store.importWorkspaceSnapshot({ ...input, turnCaptureCoverage });
-    expect(store.getTurnCaptureCoverage(turnId)).toEqual(binding);
-    expect(new FsStore({ dataRoot }).getTurnCaptureCoverage(turnId)).toEqual(binding);
+    expect(await store.getTurnCaptureCoverage(turnId)).toEqual(binding);
+    expect(await new FsStore({ dataRoot }).getTurnCaptureCoverage(turnId)).toEqual(binding);
     store.rollbackImportedWorkspace(input.workspace.id);
-    expect(store.getTurnCaptureCoverage(turnId)).toBeNull();
+    expect(await store.getTurnCaptureCoverage(turnId)).toBeNull();
   });
 
   it('rolls back imported records when persistence fails', async () => {

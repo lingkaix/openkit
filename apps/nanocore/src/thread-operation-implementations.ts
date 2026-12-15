@@ -12,9 +12,7 @@ import { type FamilyImplementations, publicOperationActor } from './operation-co
 import { OperationError } from './operation-error.js';
 import { IdempotencyKeyConflictError } from './runtime/idempotent-command.js';
 import { PendingRequestCommandError } from './runtime/pending-request-error.js';
-import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import type { UserDb } from './storage/db.js';
-import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
+
 import { markThreadRead, readThreadReadState } from './thread-read-state.js';
 import { archiveThread, createThread, updateThread } from './thread-routes.js';
 import { readThreadItemBody, readThreadTimelineCooperative } from './thread-timeline.js';
@@ -106,19 +104,7 @@ export function createThreadOperationImplementations(
     },
     // Page only the admitted public read; internal callers retain complete chronological history.
     'thread.timeline': async (input, context) => {
-      let reader: UserDb | undefined;
       try {
-        const actor = publicOperationActor(context);
-        const core = dependencies.coreDb;
-        const opening = core
-          ? openInitializedUserReadDb(getControlStoreWorkerClient(), core.dataRoot, actor.userId, {
-              existingOnly: true,
-            })
-          : undefined;
-        if (opening) {
-          reader = await opening;
-          await context.recheckAdmission?.();
-        }
         let currentActor = publicOperationActor(context);
         let administratorEligible = isCurrentDeploymentAdministrator(
           dependencies.coreDb!,
@@ -173,8 +159,6 @@ export function createThreadOperationImplementations(
         return result;
       } catch (error) {
         threadCommandFailure(error, 'not_found');
-      } finally {
-        reader?.sqlite.close();
       }
     },
     'thread.item-body': (input, context) => {

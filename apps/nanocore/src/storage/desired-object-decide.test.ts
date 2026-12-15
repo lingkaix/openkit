@@ -841,6 +841,20 @@ function pendingImage(obligations: Row['obligations'] = [duty('image-acquire', i
 }
 
 describe('complete-handoff', () => {
+  it('a receiverDecision outside the closed union refuses before any write', () => {
+    const state = pendingImage();
+    const malformed = decide(state, {
+      ...complete('pending'),
+      receiverDecision: 'omitted' as 'pending',
+    });
+    expect(malformed.disposition).toBe('refused');
+    expect(malformed.refusalError).toMatchObject({
+      code: 'invalid_event_input',
+      wireCode: 'nanohost_object_protocol_fault',
+    });
+    expect(malformed.objectOps).toEqual([]);
+    expect(malformed.outboxOps).toEqual([]);
+  });
   it('pending and refused receiver decisions do not complete the outbox', () => {
     const state = pendingImage();
     const pending = decide(state, complete('pending'));
@@ -1993,13 +2007,14 @@ describe('handoff binding', () => {
     expect(replay.disposition).toBe('no-change');
     expect(replay.objectOps).toEqual([]);
     expect(replay.outboxOps).toEqual([]);
-    const sameBinding = decide(closed, {
+    const otherId = decide(closed, {
       ...complete('verified'),
       handoffId: `${pendingOutbox.handoffId}-other`,
     });
-    expect(sameBinding.disposition).toBe('no-change');
-    expect(sameBinding.objectOps).toEqual([]);
-    expect(sameBinding.outboxOps).toEqual([]);
+    expect(otherId.disposition).toBe('refused');
+    expect(otherId.refusalError?.code).toBe('handoff_mismatch');
+    expect(otherId.objectOps).toEqual([]);
+    expect(otherId.outboxOps).toEqual([]);
     for (const event of [
       { ...complete('verified'), resultDigest: `sha256:${'b'.repeat(64)}` },
       { ...complete('verified'), originalKey: 'other-key' },

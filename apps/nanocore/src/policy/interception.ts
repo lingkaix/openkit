@@ -22,18 +22,16 @@ import { requireNativeCoordinatorGoal } from '../runtime/goal-owner.js';
 import type { GoalTaskPolicyReadPort } from '../runtime/goal-task-policy-context.js';
 import { readVaultRequesterAuthority } from '../runtime/worker-credential-authority.js';
 import type { SchedulerExecutionLineage } from '../scheduler-records.js';
-import {
-  getControlStoreWorkerClient,
-  nativeUserDatabasePath,
-} from '../storage/control-store-worker-client.js';
-import type { CoreDb, UserDb, WorkspaceDb } from '../storage/db.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { PermissionDecisionResult } from '../storage/schema/permission-decisions.js';
+import type { UserScope } from '../storage/user-memory-records.js';
 import type { VaultBindingRequester } from '../storage/vault-native-codecs.js';
 import { readAdmittedPolicyDocument } from './configuration.js';
 import { createGoalTaskPolicyService } from './goal-task-policy.js';
 import {
+  type PermissionPublication,
   type PolicyUseDecision,
-  type RecordProductPermissionDecisionInput,
   readPolicyStatementUseCount,
   recordProductPermissionDecision,
 } from './permission-decisions.js';
@@ -160,7 +158,7 @@ interface InterceptionFacts {
     readonly approvalId: string;
   };
   /** Current finite grants used by the native mandatory Kernel adapter, not participant results. */
-  readonly authorizationUses?: RecordProductPermissionDecisionInput['uses'];
+  readonly authorizationUses?: PermissionPublication['uses'];
   /** Exact human response context supplied only by the existing captured approval owner. */
   readonly humanApproval?: {
     readonly requestId: string;
@@ -185,7 +183,7 @@ interface InterceptionFacts {
 export type InterceptionInput = InterceptionFacts &
   (
     | { readonly workspaceDb: WorkspaceDb; readonly userDb?: never }
-    | { readonly userDb: UserDb; readonly workspaceDb?: never }
+    | { readonly userDb: UserScope; readonly workspaceDb?: never }
   );
 
 /** A final allow is permission to attempt the effect, not an effect result. */
@@ -412,14 +410,22 @@ export class PolicyInterception {
     const { bindings, advice, invocations, results, used, humanApproved } = prepared;
     const { policyRevision, proposalDigest } = prepared;
     for (const binding of bindings.filter((value) => value.mode === 'gate')) {
-      if (
-        binding.lifetime.uses !== undefined &&
-        readPolicyStatementUseCount(input.userDb ?? input.workspaceDb, {
-          id: binding.id,
-          digest: policyDigest(binding),
-        }) >= binding.lifetime.uses
-      )
-        continue;
+      if (binding.lifetime.uses !== undefined) {
+        const reference = { id: binding.id, digest: policyDigest(binding) };
+        let count: number;
+        if (input.userDb) {
+          const result = await getControlStoreWorkerClient().readUserSnapshot(
+            input.userDb.dataRoot,
+            input.userDb.userId,
+            'user.statement-uses',
+            [reference]
+          );
+          if (result.state !== 'ready' || !input.stillCurrent())
+            throw new Error('Policy statement authority is unavailable.');
+          count = result.value;
+        } else count = readPolicyStatementUseCount(input.workspaceDb, reference);
+        if (count >= binding.lifetime.uses) continue;
+      }
       const evaluated = await this.invoke(input, binding, advice, policyRevision, proposalDigest);
       invocations.push(evaluated.reference);
       if (binding.state === 'shadow') continue;
@@ -447,7 +453,7 @@ export class PolicyInterception {
     input: InterceptionInput,
     prepared: ReturnType<PolicyInterception['prepareDecision']>
   ): {
-    readonly record: RecordProductPermissionDecisionInput;
+    readonly record: PermissionPublication;
     readonly decision: InterceptionDecision;
   } {
     const { results, used, advice, policyRevision, proposalDigest, invocations } = prepared;
@@ -538,7 +544,7 @@ export class PolicyInterception {
           ]
         : [];
     const finalInput = decisionInput(input, policyRevision);
-    const record: RecordProductPermissionDecisionInput = {
+    const record: PermissionPublication = {
       ...finalInput,
       contextSummary: {
         ...finalInput.contextSummary,
@@ -927,7 +933,8 @@ export class PolicyInterception {
 function assertInterceptionOwner(input: InterceptionInput): void {
   if ((input.userDb !== undefined) === (input.workspaceDb !== undefined))
     throw new Error('Policy resource database owner is unavailable.');
-  if (input.userDb) nativeUserDatabasePath(input.userDb);
+  if (input.userDb && input.userDb.scope !== 'user')
+    throw new Error('Policy resource database owner is unavailable.');
   const matches = input.userDb
     ? input.proposal.workspaceId === null &&
       policyResourceUser(input.proposal.resource) === input.userDb.userId

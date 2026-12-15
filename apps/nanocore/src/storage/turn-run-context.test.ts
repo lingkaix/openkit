@@ -49,7 +49,7 @@ it.each([true, false, undefined])(
       const next = await launch('next', false);
       expect(store.getTurnById(next.turnId).externallyInfluenced).toBe(influence !== false);
       expect(
-        notebookWritingContextInfluence({ store, producer: actor, sourceTurnId: next.turnId })
+        await notebookWritingContextInfluence({ store, producer: actor, sourceTurnId: next.turnId })
       ).toBe(influence !== false);
     } finally {
       await disposeTestStore(dataRoot, db, core);

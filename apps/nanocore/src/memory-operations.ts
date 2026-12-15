@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
@@ -30,6 +30,8 @@ import {
   type MemoryWriter,
   memoryPageFacts,
   readMemoryPage,
+  readMemorySnapshot,
+  readMemoryUser,
   saveMemoryPage,
 } from './knowledge/memory-lifecycle.js';
 import {
@@ -73,9 +75,14 @@ import {
   receiveNotebookOperationDisclosure,
 } from './security/notebook-influence.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import { userDbPath } from './storage/fs-layout.js';
+import { ensureUserLayout, userDbPath } from './storage/fs-layout.js';
 import { retrieveUserMemory } from './storage/index-rebuild.js';
-import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
+
+/** Never infer fresh Memory from a missing notebook when a prior initialization was recorded. */
+async function assertFreshMemory(dataRoot: string, userId: string): Promise<void> {
+  if (await readMemorySnapshot(dataRoot, userId, 'user.memory-initialized', []))
+    throw new NotebookError('recovery_required');
+}
 
 /** First explicit save retains its default KB before Notebook publication; existing or lost notebooks are never initialized again. */
 function createFreshMemory(writer: MemoryWriter, input: OperationInput<'memory.create'>) {
@@ -124,14 +131,10 @@ function createFreshMemory(writer: MemoryWriter, input: OperationInput<'memory.c
     execute: async (receipt) => {
       if (lstatSync(owner.notebookRoot, { throwIfNoEntry: false }))
         throw new NotebookError('conflict');
-      if (
-        writer.userDb.sqlite
-          .prepare(
-            "SELECT 1 FROM audit_events WHERE action = 'knowledge.notebook.initialize' LIMIT 1"
-          )
-          .get()
-      )
-        throw new NotebookError('recovery_required');
+      await assertFreshMemory(writer.coreDb.dataRoot, writer.userDb.userId);
+      admitMemoryContext(writer, 'knowledge.write');
+      if (lstatSync(owner.notebookRoot, { throwIfNoEntry: false }))
+        throw new NotebookError('conflict');
       // Hold the whole page before a knowledge base or Git repository exists.
       if (pageBytesContainCredentialPattern(input.content))
         throw new NotebookError('review_required');
@@ -171,6 +174,7 @@ function createFreshMemory(writer: MemoryWriter, input: OperationInput<'memory.c
           notebookRoot: owner.notebookRoot,
           owner: { kind: 'user', userDb: writer.userDb },
           files: { [path]: input.content },
+          receipt,
           revalidateInfluence,
           revalidate,
           initialization: {
@@ -182,12 +186,6 @@ function createFreshMemory(writer: MemoryWriter, input: OperationInput<'memory.c
         },
         writer.store
       );
-      project(revision);
-      const { responseKind, ...originalReceipt } = receipt;
-      await writer.store.commitScopedNotebookStage(writer.userDb, {
-        kind: 'receipt',
-        receipt: { ...originalReceipt, response: { kind: responseKind, id: revision } },
-      });
       return project(revision);
     },
   });
@@ -228,11 +226,21 @@ export function createMemoryOperationImplementations(
     const actor = publicOperationActor(context);
     const target = { kind: 'user' } as const;
     try {
-      const owner = resolveScopedNotebookOwner({ coreDb, actor, target });
-      // A retained KB binding also proves established storage when both data families are lost.
-      if (!existsSync(userDbPath(coreDb.dataRoot, actor.userId))) {
+      resolveScopedNotebookOwner({ coreDb, actor, target });
+      const { dataRoot } = coreDb;
+      const { userId } = actor;
+      const client = getControlStoreWorkerClient();
+      const path = userDbPath(dataRoot, userId);
+      const existed = lstatSync(path, { throwIfNoEntry: false });
+      const ready = await client.readUserSnapshot(dataRoot, userId, 'user.readiness', []);
+      if (ready.state === 'unavailable' && ready.reason === 'missing') {
+        await context.recheckAdmission?.();
+        const owner = resolveScopedNotebookOwner({ coreDb, actor, target });
+        // A retained KB binding also proves established storage when both data families are lost.
         if (
           !initialize ||
+          existed ||
+          lstatSync(path, { throwIfNoEntry: false }) ||
           lstatSync(owner.notebookRoot, { throwIfNoEntry: false }) ||
           lstatSync(join(dirname(owner.notebookRoot), 'sources'), { throwIfNoEntry: false })
         )
@@ -249,16 +257,11 @@ export function createMemoryOperationImplementations(
             throw new NotebookError('recovery_required');
           }
         }
-      }
-    } catch (error) {
-      return memoryFailure(error);
-    }
-    const userDb = await openInitializedUserReadDb(
-      getControlStoreWorkerClient(),
-      coreDb.dataRoot,
-      actor.userId
-    );
-    try {
+        ensureUserLayout(dataRoot, userId);
+        await client.open({ database: `user:${path}`, path, create: true, initialize: 'user' });
+      } else if (ready.state !== 'ready' || !ready.value)
+        throw new NotebookError('recovery_required');
+      const userDb = await readMemoryUser(dataRoot, userId);
       await context.recheckAdmission?.();
       resolveScopedNotebookOwner({ coreDb, actor, target });
       const writer = {
@@ -274,14 +277,11 @@ export function createMemoryOperationImplementations(
         const owner = admitMemoryContext(writer);
         if (!lstatSync(owner.notebookRoot, { throwIfNoEntry: false })) {
           // The existing initialization Audit distinguishes first use from lost established pages.
-          if (
-            userDb.sqlite
-              .prepare(
-                "SELECT 1 FROM audit_events WHERE action = 'knowledge.notebook.initialize' LIMIT 1"
-              )
-              .get()
-          )
-            throw new NotebookError('recovery_required');
+          await assertFreshMemory(userDb.dataRoot, userDb.userId);
+          await context.recheckAdmission?.();
+          admitMemoryContext(writer);
+          if (lstatSync(owner.notebookRoot, { throwIfNoEntry: false }))
+            throw new NotebookError('conflict');
           await initializeScopedNotebookNative(
             {
               ...writer,
@@ -315,8 +315,6 @@ export function createMemoryOperationImplementations(
       return result;
     } catch (error) {
       return memoryFailure(error);
-    } finally {
-      userDb.sqlite.close();
     }
   };
   const forget = async <T>(

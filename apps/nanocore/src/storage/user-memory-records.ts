@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import type { UserDb } from './db.js';
 
 /** Native User identity only. A database connection never travels with it. */
@@ -85,8 +86,24 @@ export const userProductQueries = {
   }),
   'user.memory-source-prior': (db: UserDb, requestId: string) =>
     readPriorSourceAdmission(db.sqlite, null, requestId),
-  'user.memory-notebook-admissions': (db: UserDb, requestId: string, action: string) =>
-    readNotebookAdmissionRows(db.sqlite, null, requestId, action),
+  'user.memory-notebook-admissions': (db: UserDb, requestId: string, action: string) => {
+    if (
+      ![
+        'knowledge.notebook.admit',
+        'knowledge.notebook.update',
+        'knowledge.notebook.restore',
+        'knowledge.notebook.delete',
+        'knowledge.proposal.decide',
+      ].includes(action)
+    )
+      throw new Error('Unknown User Notebook operation.');
+    return readNotebookAdmissionRows(db.sqlite, null, requestId, action).map(
+      (row) => readAuditEventRowV1(row).notebookAdmission
+    );
+  },
   'user.memory-proposal-decisions': (db: UserDb, requestId: string, proposalId: string) =>
-    readProposalDecisionRows(db.sqlite, requestId, proposalId),
+    readProposalDecisionRows(db.sqlite, requestId, proposalId).map((row) => {
+      const { category, outcome, actor } = readAuditEventRowV1(row);
+      return { category, outcome, actor };
+    }),
 } as const;
