@@ -126,6 +126,7 @@ import {
   readPendingPairingAuditInDb,
 } from './communication-pairing-native.js';
 import { readWorkerCollectionLoss } from './control-store-input.js';
+import { readProduct } from './control-store-product-records.js';
 import {
   listWorkspaceExecutionIdsByWorkId,
   readSandboxResidentByBindingRefs,
@@ -2700,20 +2701,27 @@ function executeSnapshot(
       (sqlite) => {
         if (
           !opening.dataRoot ||
-          opening.path !== workspaceDbPath(opening.dataRoot, params.workspaceId)
+          opening.path !== workspaceDbPath(opening.dataRoot, params.workspaceId) ||
+          !readProduct(
+            sqlite,
+            { kind: 'workspace', workspaceId: params.workspaceId },
+            'workspace',
+            params.workspaceId
+          )
         )
           return {
             state: 'failed-verification' as const,
-            reason: 'Invalid Worker restore Workspace.',
+            reason: 'Invalid Worker package Workspace.',
           };
         const db = bindWorkspaceSqlite(sqlite, opening.dataRoot, params.workspaceId);
         let value: CoreWriteReadQueryMap['workspace.control-package']['result'];
         try {
-          value = requireAgentEnvironmentPackageSnapshot(
+          const { snapshot, contentDigest } = requireAgentEnvironmentPackageSnapshot(
             db,
             params.workspaceId,
             params.snapshotId
-          ).snapshot;
+          );
+          value = { snapshot, contentDigest };
         } catch (error) {
           if (!(error instanceof AgentEnvironmentSnapshotReadError)) throw error;
           value = null;
