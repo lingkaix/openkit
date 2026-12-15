@@ -1094,6 +1094,13 @@ function validateHostDesiredObjectAdmission(input: {
       });
     }
     const serializedCallerMeta = serializeStoredSettlementMeta(callerMeta);
+    const existingDesired = orm
+      .select({ objectId: hostDesiredObjects.objectId })
+      .from(hostDesiredObjects)
+      .where(
+        and(eq(hostDesiredObjects.targetId, targetId), eq(hostDesiredObjects.objectId, object.id))
+      )
+      .get();
     const hasAttempt =
       obligationHooks.hasSchedulerExecutionAttempt(parsedSandboxSpec.data.attemptId) === true;
     const resolvedStep = obligationHooks.resolveExecutionStepBinding({
@@ -1101,7 +1108,7 @@ function validateHostDesiredObjectAdmission(input: {
       targetId,
       objectId: object.id,
       meta: serializedCallerMeta,
-      requireOpen: false,
+      requireOpen: object.want === 'run' && existingDesired === undefined,
       expectedCreateRequestId: parsedSandboxSpec.data.createRequestId,
     });
     if (resolvedStep.kind === 'invalid') {
