@@ -151,5 +151,5 @@ it('declares a cap for future admission on an unsegmented rc.9 Thread without ch
     segment: 0,
     segmentation: { maxObservationLines: 10_000, maxBytes: 100_000_000, boundaryDelayed: true },
   });
-  expect(f.store.getTurnCaptureCoverage(old.id)).toEqual({ scope: 'server', value: 'off' });
+  expect(await f.store.getTurnCaptureCoverage(old.id)).toEqual({ scope: 'server', value: 'off' });
 });

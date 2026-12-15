@@ -24,6 +24,7 @@ import {
 } from './control-store-worker-client.js';
 import { openWorkspaceDb } from './db.js';
 import { withServerWorkProducer } from './server-work-command.js';
+import { serverWorkProductScope } from './server-work-product-reads.js';
 import {
   nativeProductScope,
   readNativeProduct,
@@ -93,7 +94,7 @@ describe('E9 native ingress and monotonic context facts', () => {
       const reopened = await openStore();
       const retained =
         turn.owner.kind === 'server'
-          ? reopened.getServerTurn(thread.id, turn.id)
+          ? await reopened.getServerTurn(thread.id, turn.id)
           : reopened.getTurn(turn.owner.workspaceId, thread.id, turn.id);
       expect(retained.items.map((item) => item.id)).toEqual(ids);
       expect(
@@ -115,7 +116,7 @@ describe('E9 native ingress and monotonic context facts', () => {
       const finalStore = await openStore();
       const final =
         turn.owner.kind === 'server'
-          ? finalStore.getServerTurn(thread.id, turn.id)
+          ? await finalStore.getServerTurn(thread.id, turn.id)
           : finalStore.getTurn(turn.owner.workspaceId, thread.id, turn.id);
       expect(final.items.find((item) => item.id === toolItem.id)).toMatchObject({
         ingress: 'tool',
@@ -154,7 +155,7 @@ describe('E9 native ingress and monotonic context facts', () => {
       const reopened = await openStore();
       const clear =
         turn.owner.kind === 'server'
-          ? reopened.getServerTurn(thread.id, turn.id)
+          ? await reopened.getServerTurn(thread.id, turn.id)
           : reopened.getTurn(turn.owner.workspaceId, thread.id, turn.id);
       expect(clear, 'A known-clear Core fact was lost across native ACK and reopen').toMatchObject({
         externallyInfluenced: false,
@@ -191,7 +192,7 @@ describe('E9 native ingress and monotonic context facts', () => {
       }
       const scope =
         turn.owner.kind === 'server'
-          ? reopened.getServerWorkReadScope()
+          ? serverWorkProductScope(root)
           : nativeProductScope(root, turn.owner);
       expect(readNativeTurnHistory(scope, turn.id)?.turn).toMatchObject({
         externallyInfluenced: false,
@@ -259,8 +260,9 @@ describe('E9 native ingress and monotonic context facts', () => {
           };
           if (owner === 'server') {
             const binding = reopened.getServerWorkBinding()!;
+            const admission = await reopened.getServerTurnAdmission(turn.id);
             await withServerWorkProducer(binding, () =>
-              binding.owner.publishTurnProgress!(reopened.getServerTurnAdmission(turn.id), draft)
+              binding.owner.publishTurnProgress!(admission, draft)
             );
           } else {
             await getControlStoreWorkerClient().products(`workspace:${scope.path}`, draft);
@@ -279,7 +281,7 @@ describe('E9 native ingress and monotonic context facts', () => {
       const finalStore = await openStore();
       const final =
         turn.owner.kind === 'server'
-          ? finalStore.getServerTurn(thread.id, turn.id)
+          ? await finalStore.getServerTurn(thread.id, turn.id)
           : finalStore.getTurn(turn.owner.workspaceId, thread.id, turn.id);
       expect(final).toMatchObject({ externallyInfluenced: true, configVersion: 3 });
       expect(final.items.find((item) => item.id === toolResult.id)).toMatchObject({
