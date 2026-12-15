@@ -1,5 +1,6 @@
-import { AuditEventSchema } from '@openkit/protocol';
+import { AuditEventSchema, UserIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
+import { CommandReceiptSchema } from './control-store-admission-codecs.js';
 
 const serverAudit = AuditEventSchema.strict().extend({
   workspaceId: z.null(),
@@ -21,3 +22,28 @@ export const ControlScopedNotebookSqlInputSchema = z.strictObject({
   event: serverAudit,
 });
 export type ControlScopedNotebookSqlInput = z.infer<typeof ControlScopedNotebookSqlInputSchema>;
+
+const audit = {
+  userId: UserIdSchema,
+  event: AuditEventSchema.strict().extend({
+    workspaceId: z.null(),
+    category: z.literal('knowledge'),
+    outcome: z.literal('succeeded'),
+    createdAt: z.string().datetime(),
+    occurredAt: z.string().datetime(),
+  }),
+};
+
+/** Each variant is exactly one native Unit. Git publication remains between admit and complete. */
+export const UserNotebookStageSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('admit'), ...audit }),
+  z.strictObject({ kind: z.literal('initialize'), ...audit }),
+  z.strictObject({ kind: z.literal('review'), ...audit }),
+  z.strictObject({ kind: z.literal('complete'), ...audit, receipt: CommandReceiptSchema }),
+  z.strictObject({
+    kind: z.literal('maintenance'),
+    userId: UserIdSchema,
+    receipt: CommandReceiptSchema,
+  }),
+]);
+export type UserNotebookStage = z.infer<typeof UserNotebookStageSchema>;

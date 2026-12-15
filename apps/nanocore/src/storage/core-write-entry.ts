@@ -527,7 +527,7 @@ export interface CoreWriteEntry<
   ): Promise<StorageResult<'server-work', CoreWriteReadQueryMap[Name]['result']>>;
   userNotebookStage(
     dataRoot: string,
-    input: import('./user-notebook-stage.js').UserNotebookStage
+    input: import('./scoped-notebook-sql-codecs.js').UserNotebookStage
   ): Promise<null>;
   assertAdmitted(options?: CoreWriteCallOptions): void;
   isAdmitted(options?: CoreWriteCallOptions): boolean;
@@ -4869,7 +4869,7 @@ export function createCoreWriteEntry<
     /** One User journal stage, with the receipt and its Audit in the same deciding transaction. */
     async userNotebookStage(
       dataRoot: string,
-      input: import('./user-notebook-stage.js').UserNotebookStage
+      input: import('./scoped-notebook-sql-codecs.js').UserNotebookStage
     ): Promise<null> {
       input = freezeEntry(input);
       assertScopeAdmitted(dataRoot, 'user', input.userId);

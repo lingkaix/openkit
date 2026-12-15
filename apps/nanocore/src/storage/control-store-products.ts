@@ -2681,6 +2681,22 @@ function terminalStopReasonMatches(reason: unknown, status: unknown): boolean {
   return (status === 'cancelled' || status === 'interrupted') && reason === 'aborted';
 }
 
+/** The existing canonical User physical owner, shared by its typed native families. */
+export function nativeUserDb(
+  owner: {
+    readonly path: string;
+    readonly sqlite: Database.Database;
+    readonly productOwner: ControlProductOwner | undefined;
+  },
+  userId: string
+): UserDb {
+  const dataRoot = dirname(dirname(dirname(dirname(owner.path))));
+  if (owner.productOwner) throw new ControlProductPreconditionError();
+  const db = { scope: 'user' as const, sqlite: owner.sqlite, dataRoot, userId };
+  nativeUserDatabasePath(db);
+  return db;
+}
+
 /** Checks the existing User physical binding without introducing a retained product owner. */
 export function nativeUserDatabasePath(db: UserDb): string {
   if (db.scope !== 'user' || !UserIdSchema.safeParse(db.userId).success)
