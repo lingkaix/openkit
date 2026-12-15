@@ -50,6 +50,7 @@ import { arm, observe, within } from '../storage/core-write-witness-journal.fixt
 import { type CoreDb, openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import {
+  admittedTestNanoHostRead,
   bumpAdmittedTestStorageRevision,
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
@@ -166,7 +167,7 @@ async function attachmentOwner(
     readyAt: NOW,
   });
   const { value } = await openAdmittedTestNanoHost(coreDb);
-  const target = value.owner.readRuntimeTarget('target_1');
+  const target = await value.owner.readRuntimeTarget('target_1');
   if (target.state !== 'ready' || !target.value) throw new Error('Fixture target is unavailable.');
   const turnId = testEntityId('tu', 'turn-environment-fixture');
   const entry = createSchedulerAdmissionEntry(coreDb, {
@@ -186,7 +187,7 @@ async function attachmentOwner(
   const owner: AdmittedWorkerStorageAttachment = {
     attemptId: attempt.attemptId,
     target: target.value,
-    read: value.owner.read,
+    read: admittedTestNanoHostRead(coreDb),
     write: value.owner.writeStorageAttachment,
     authorizeContributor: () => true,
     expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
@@ -1157,8 +1158,8 @@ describe('Worker environment operations', () => {
           prepareImage: vi.fn(),
           purgeStorage,
         },
-        readNanoHost: (query) => {
-          const observed = owner.read(query);
+        readNanoHost: (query: Parameters<ReturnType<typeof admittedTestNanoHostRead>>[0]) => {
+          const observed = admittedTestNanoHostRead(fixture.coreDb)(query);
           previewRead.resolve();
           return observed;
         },

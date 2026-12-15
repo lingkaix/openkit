@@ -6,6 +6,7 @@ import type { WorkerGovernanceTurnExecutorOptions } from '../runtime/worker-gove
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, serverStoragePath } from '../storage/db.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
+import type { StorageResult } from '../storage/storage-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { resumeDeletedWorkspaceReaping } from '../storage/workspace-lifecycle.js';
 
@@ -86,6 +87,20 @@ export function readAdmittedTestNanoHost<Value>(
   } finally {
     sqlite.close();
   }
+}
+
+/**
+ * The sync callback shape product fixtures still pass into observation.
+ * It reads the admitted fixture file and returns a storage result.
+ * It does not restore `owner.read` and it does not refuse a pending write.
+ */
+export function admittedTestNanoHostRead(coreDb: Pick<CoreDb, 'dataRoot'>) {
+  return <Value>(query: (sqlite: Database.Database) => Value): StorageResult<'nanohost', Value> => {
+    if (!latestAdmittedOwners.has(coreDb.dataRoot)) {
+      return { state: 'unavailable', owner: 'nanohost', reason: 'missing' };
+    }
+    return { state: 'ready', value: readAdmittedTestNanoHost(coreDb, query) };
+  };
 }
 
 /** Counts durable NanoHost object blobs through the admitted test-support seam. */

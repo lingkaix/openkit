@@ -9,7 +9,10 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb, readDataRootDeploymentId } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  admittedTestNanoHostRead,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
@@ -211,7 +214,7 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
         credentialSlots: slots,
       },
       readNanoHostTarget: (id) =>
-        storage.owner.read((sqlite) => getNanoHostRuntimeTarget({ sqlite }, id)),
+        admittedTestNanoHostRead(coreDb)((sqlite) => getNanoHostRuntimeTarget({ sqlite }, id)),
       async afterNanoHostTransportAcknowledgement<Value>(read: () => Value, signal?: AbortSignal) {
         identityReadQueued.resolve(signal);
         await ack.promise;
@@ -263,7 +266,7 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
       expect(existsSync(sink.secretPath)).toBe(retained);
       expect(existsSync(sink.companionPath)).toBe(retained);
       expect(
-        storage.owner.read((sqlite) =>
+        admittedTestNanoHostRead(coreDb)((sqlite) =>
           isNanoHostTransportIdentityActive({ sqlite }, IDENTITY, deploymentId)
         )
       ).toEqual({ state: 'ready', value: retained });
@@ -287,7 +290,7 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
     expect(existsSync(slots.B.secretPath)).toBe(false);
     expect(existsSync(slots.B.companionPath)).toBe(false);
     expect(
-      storage.owner.read((sqlite) => ({
+      admittedTestNanoHostRead(coreDb)((sqlite) => ({
         identity: isNanoHostTransportIdentityActive({ sqlite }, IDENTITY, deploymentId),
         record: getNanoHostTransportTokenRecord({ sqlite }, response.record.tokenId),
       }))
@@ -647,8 +650,10 @@ describe('NanoHost transport lifecycle (WP-2b R3)', () => {
         deploymentId: DEPLOYMENT,
         credentialSlots: slotPair(),
       },
-      readNanoHostTarget: (id) =>
-        native.storage.owner.read((sqlite) => getNanoHostRuntimeTarget({ sqlite }, id)),
+      readNanoHostTarget: (id) => ({
+        state: 'ready' as const,
+        value: getNanoHostRuntimeTarget({ sqlite: native.sqlite }, id),
+      }),
     });
     await expect(
       operations['nanohost.decommission'](

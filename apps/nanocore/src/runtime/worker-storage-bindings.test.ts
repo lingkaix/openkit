@@ -19,7 +19,10 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { arm, observe, within } from '../storage/core-write-witness-journal.fixture.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  admittedTestNanoHostRead,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
@@ -228,7 +231,7 @@ async function admitAttachmentFixture(
   input: { workspaceId: string; threadId: string; responsibleUserId: string }
 ) {
   const { value } = await openAdmittedTestNanoHost(coreDb);
-  const target = value.owner.readRuntimeTarget('target_1');
+  const target = await value.owner.readRuntimeTarget('target_1');
   if (target.state !== 'ready' || !target.value) throw new Error('Fixture target is unavailable.');
   const ownerUserId = ensureLocalUser(coreDb);
   const contributors = [
@@ -269,7 +272,7 @@ async function admitAttachmentFixture(
   const owner: AdmittedWorkerStorageAttachment = {
     attemptId: attempt.attemptId,
     target: target.value,
-    read: value.owner.read,
+    read: admittedTestNanoHostRead(coreDb),
     write: value.owner.writeStorageAttachment,
     authorizeContributor: allowContributor,
     expectedAttempt: { expectedAttemptBackendId: 'nanohost' },

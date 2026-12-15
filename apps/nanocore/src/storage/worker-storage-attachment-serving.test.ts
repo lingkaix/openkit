@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { prepareNanoHostOwner } from '../app.js';
 import {
@@ -8,7 +9,6 @@ import {
   markSchedulerExecutionAttemptClosing,
   requireSchedulerExecutionAttempt,
 } from '../runtime/execution-attempt-records.js';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
   activateWorkerStorageAttachment,
@@ -19,6 +19,7 @@ import {
 } from '../runtime/worker-storage-bindings.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
+  admittedTestNanoHostRead,
   bumpAdmittedTestStorageRevision,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -28,23 +29,17 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import {
-  getControlStoreWorkerClient,
-  shutdownControlStoreWorkerClient,
-} from './control-store-worker-client.js';
+import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { arm, observe, within } from './core-write-witness-journal.fixture.js';
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
 import { ensureWorkspaceLayout, readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
-import { openServerOwnerReadDb } from './server-owner-bindings.js';
 
 async function setupAttachment() {
   const root = mkdtempSync(join(tmpdir(), 'openkit-serving-storage-attachment-'));
   const core = openCoreDb(root);
-  let closeReader: (() => void) | undefined;
   onTestFinished(async () => {
-    closeReader?.();
     await shutdownControlStoreWorkerClient();
     core.sqlite.close();
     rmSync(root, { recursive: true, force: true });
@@ -77,10 +72,6 @@ async function setupAttachment() {
     preparationInput: { admission: entry },
   });
   const first = await openAdmittedTestNanoHost(core);
-  const read = await openServerOwnerReadDb(getControlStoreWorkerClient(), root, 'nanohost');
-  closeReader = () => {
-    if (read.open) read.close();
-  };
   const storage = await prepareNanoHostOwner(core, { enabled: () => true });
   expect(storage.state).toBe('ready');
   if (storage.state !== 'ready') throw new Error('Native storage fixture is unavailable.');
@@ -107,12 +98,24 @@ async function setupAttachment() {
       receiptStoreId: 'b'.repeat(64),
     })
   ).resolves.toMatchObject({ state: 'ready' });
-  const target = getNanoHostRuntimeTarget({ sqlite: read }, placement.targetId)!;
+  const read = new Database(serverStoragePath(root, 'nanohost'), {
+    fileMustExist: true,
+    readonly: true,
+  });
+  read.pragma('query_only = ON');
+  onTestFinished(() => {
+    if (read.open) read.close();
+  });
+  const observed = await storage.value.owner.readRuntimeTarget(placement.targetId);
+  if (observed.state !== 'ready' || !observed.value) {
+    throw new Error('Serving fixture target is unavailable.');
+  }
+  const target = observed.value;
   const authorized = vi.fn(() => true);
   const admitted: AdmittedWorkerStorageAttachment = {
     attemptId,
     target,
-    read: storage.value.owner.read,
+    read: admittedTestNanoHostRead(core),
     authorizeContributor: authorized,
     expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
     async write(command, authority) {
