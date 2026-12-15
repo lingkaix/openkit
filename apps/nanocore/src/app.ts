@@ -2907,7 +2907,6 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
 
   registerNanoHostTransportAdmissionRoutes({
     app,
-    coreDb: options.coreDb,
     nativeStorage: nanoHostStorage,
     ...(nanoHostConfig ? { nanoHostConfig } : {}),
     sessionAuthority: nanohostTransportSessionAuthority,

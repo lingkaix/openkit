@@ -1,6 +1,10 @@
 import { isMainThread, parentPort } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
 import {
+  getNanoHostTransportTokenRecord,
+  isNanoHostTransportIdentityActive,
+} from '../auth/nanohost-transport-token-store.js';
+import {
   readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
@@ -53,6 +57,30 @@ import {
 
 /** Only this worker can associate an owner query with an executable reader. */
 const ownerQueries = {
+  'nanohost.available': (_db: Database.Database) => true,
+  'nanohost.transport-identity': (
+    sqlite: Database.Database,
+    identityId: string,
+    deploymentId: string
+  ) => isNanoHostTransportIdentityActive({ sqlite }, identityId, deploymentId),
+  'nanohost.transport-delivery': (sqlite: Database.Database, tokenId: string) => {
+    const token = getNanoHostTransportTokenRecord({ sqlite }, tokenId);
+    if (
+      !token ||
+      !isNanoHostTransportIdentityActive(
+        { sqlite },
+        token.ownerNanoHostIdentityId,
+        token.deploymentId
+      )
+    )
+      return null;
+    const row = sqlite
+      .prepare(
+        'SELECT COUNT(*) AS count FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
+      )
+      .get(token.ownerNanoHostIdentityId, token.deploymentId) as { count: number };
+    return { token, issuanceGeneration: row.count };
+  },
   'nanohost.sandbox-resident': readSandboxResidentByBindingRefs,
   'nanohost.epoch-coverage': readClosedNanoHostEpochCoverage,
   'nanohost.epoch-invalidation': readNanoHostEpochInvalidation,

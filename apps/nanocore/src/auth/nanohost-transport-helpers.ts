@@ -1,5 +1,4 @@
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type {
   CoreWriteClassifiedOutcome,
   RouteOutcomeProjection as CoreWriteRouteProjection,
@@ -10,30 +9,16 @@ import type {
 } from '../storage/core-write-ports.js';
 import { deadlineFromTimeoutMs, formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+
 import type {
   AdmittedNanoHostTransportStorage,
   TargetPublicationBarrierController,
 } from '../storage/nanohost-transport-owner.js';
-import {
-  getNanoHostTransportTokenRecord,
-  type NanoHostTransportTokenRecord,
-} from './nanohost-transport-token-store.js';
+import type { NanoHostTransportTokenRecord } from './nanohost-transport-token-store.js';
 
 export type NanoHostFencingStorage = CoreDb | AdmittedNanoHostTransportStorage;
 
 const FENCING_READ_TIMEOUT_MS = 10_000;
-
-function readFencingStorageHelper<Value>(
-  storage: NanoHostFencingStorage,
-  read: (owner: { readonly sqlite: CoreDb['sqlite'] }) => Value
-): Value {
-  if (!('owner' in storage))
-    return requireNanoHostObservation(storage, (sqlite) => read({ sqlite }));
-  const result = storage.owner.read((sqlite) => read({ sqlite }));
-  if (result.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
-  return result.value;
-}
 
 export async function readFencingTarget(
   storage: NanoHostFencingStorage,
@@ -54,12 +39,16 @@ export async function readFencingTarget(
         }
       : undefined;
   }
-  return readFencingStorageHelper(storage, ({ sqlite }) =>
-    drizzle(sqlite).get<{ readonly connectionGeneration: number; readonly targetId: string }>(sql`
-      SELECT target_id AS targetId, connection_generation AS connectionGeneration
-      FROM nanohost_runtime_targets WHERE identity_id = ${identityId}
-    `)
-  );
+  const result =
+    'owner' in storage
+      ? await storage.owner.readSnapshot('nanohost.runtime-target', { targetId: identityId })
+      : await getControlStoreWorkerClient().readNanoHostSnapshot(
+          storage.dataRoot,
+          'nanohost.runtime-target',
+          { targetId: identityId }
+        );
+  if (result.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
+  return result.value?.identityId === identityId ? result.value : undefined;
 }
 
 export async function readFencingToken(
@@ -76,9 +65,16 @@ export async function readFencingToken(
     if (observed.state !== 'value') throw new Error('NanoHost transport storage is unavailable.');
     return observed.value;
   }
-  return readFencingStorageHelper(storage, (owner) =>
-    getNanoHostTransportTokenRecord(owner, tokenId)
-  );
+  const result =
+    'owner' in storage
+      ? await storage.owner.readSnapshot('nanohost.transport-token', { mode: 'by-id', tokenId })
+      : await getControlStoreWorkerClient().readNanoHostSnapshot(
+          storage.dataRoot,
+          'nanohost.transport-token',
+          { mode: 'by-id', tokenId }
+        );
+  if (result.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
+  return result.value;
 }
 
 export interface AdmissionPublicationTracker {
