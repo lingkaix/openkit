@@ -205,6 +205,7 @@
         "apps/nanocore/src/storage/vault-home-readers.ts",
         "apps/nanocore/src/storage/vault-home-transaction.ts",
         "apps/nanocore/src/storage/vault-homes.ts",
+        "apps/nanocore/src/storage/exact-changes.ts",
         "apps/nanocore/src/storage/file-reserve.ts",
         "apps/nanocore/src/storage/fs-layout.ts",
         "apps/nanocore/src/storage/index-rebuild.ts",
@@ -443,10 +444,16 @@
             "HostDesiredSyncObserver",
             "readNanoHostDesiredSet",
             "readNanoHostDesiredObject",
+            "readNanoHostLastSync",
             "readNanoHostObjectBlob",
             "readHostNativeHandoffOutboxRow",
             "reconcileNativeHandoffOutboxInTx"
           ]
+        },
+        {
+          "id": "P108",
+          "path": "apps/nanocore/src/storage/exact-changes.ts",
+          "exports": ["ExactRowCountError", "runExactChanges"]
         },
         {
           "id": "P105",

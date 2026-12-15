@@ -10,6 +10,10 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
 import type { CoreDb } from '../storage/db.js';
 import {
+  ExactRowCountError,
+  runExactChanges as runSharedExactChanges,
+} from '../storage/exact-changes.js';
+import {
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
   settleExecutionJournalStep,
   writeExecutionJournalIntent,
@@ -101,16 +105,20 @@ export function writeWorkerImageSettlementInTransaction(
     throw new WorkerImageSettlementConflict();
 }
 
-/** B-3: Single exact-row write executor for `worker_image_settlements`; zero bare `.run()` outside this function. */
+/** B-3: Delegates every `worker_image_settlements` write to shared `storage/exact-changes.ts` (zero bare `.run()`). */
 function runExactChanges(
   expectedCount: number,
-  _label: string,
+  label: string,
   statement: { run(...params: unknown[]): { readonly changes: number } },
   ...params: unknown[]
 ): void {
-  const result = statement.run(...params);
-  if (result.changes !== expectedCount) {
-    throw new WorkerImageSettlementConflict();
+  try {
+    runSharedExactChanges(expectedCount, label, statement, ...params);
+  } catch (error) {
+    if (error instanceof ExactRowCountError) {
+      throw new WorkerImageSettlementConflict();
+    }
+    throw error;
   }
 }
 
