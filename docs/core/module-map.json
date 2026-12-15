@@ -363,6 +363,7 @@
             "CoreDb",
             "readWorkspaceLifecycle",
             "readWorkspaceLifecycleAtRoot",
+            "bindCoreSqlite",
             "bindWorkspaceSqlite",
             "borrowWorkspaceReadDb",
             "borrowAdmittedWorkspaceReadDb",

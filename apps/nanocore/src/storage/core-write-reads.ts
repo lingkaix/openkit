@@ -264,6 +264,48 @@ export interface CoreWriteReadQueryMap {
       readonly invocation_json: string;
     }[];
   };
+  // 14. Off-Main Core reads moved out of control-store-worker-client.ts (SUP-W1-RULEB-SCOPE-1214 b1)
+  readonly 'core.workspace-invitation-scope': {
+    readonly params: { readonly invitationId: string };
+    readonly result: { readonly workspaceId: string | null };
+  };
+  readonly 'core.registered-workspace-ids': {
+    readonly params: Record<string, never>;
+    readonly result: readonly string[];
+  };
+  readonly 'core.workspace-writer-registry': {
+    readonly params: { readonly workspaceId: string };
+    readonly result: {
+      readonly workspaceId: string;
+      readonly ownerUserId: string;
+      readonly registryRevision: number;
+      readonly status: 'active' | 'quarantined' | 'deleted';
+      readonly lifecycle: string | undefined;
+    } | null;
+  };
+  readonly 'core.attempt-workspace-id': {
+    readonly params: { readonly attemptId: string };
+    readonly result: { readonly workspaceId: string };
+  };
+  readonly 'core.attempt-abandonment-exclusions': {
+    readonly params: { readonly attemptId: string };
+    readonly result: {
+      readonly attemptId: string;
+      readonly exclusionRefs: readonly string[];
+    };
+  };
+  readonly 'core.release-refusal-order-attempt': {
+    readonly params: { readonly executionId: string };
+    readonly result: { readonly attemptId: string | null };
+  };
+  readonly 'core.release-refusal-orders': {
+    readonly params: Record<string, never>;
+    readonly result: readonly string[];
+  };
+  readonly 'core.release-refusal-fenced': {
+    readonly params: { readonly executionId: string };
+    readonly result: boolean;
+  };
 }
 
 export type CoreWriteReadQueryName = keyof CoreWriteReadQueryMap;

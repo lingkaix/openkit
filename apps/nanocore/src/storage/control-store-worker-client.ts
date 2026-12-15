@@ -100,12 +100,7 @@ import {
   restoreControlCapabilityFailure,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
-import {
-  isSandboxReleaseRefusalFenced,
-  listSandboxReleaseRefusalOrders,
-  readSandboxReleaseRefusalOrder,
-  sandboxReleaseRefusalExecutionId,
-} from '../runtime/core-journal-records.js';
+import { sandboxReleaseRefusalExecutionId } from '../runtime/core-journal-records.js';
 import {
   requireSchedulerExecutionAttempt,
   type SchedulerExecutionAttemptRecord,
@@ -164,11 +159,6 @@ import {
   type ControlMaterialCommandResult,
   prepareControlMaterialTransfer,
 } from '../workspace-materials.js';
-import {
-  getWorkspaceInvitation,
-  getWorkspaceRegistryLifecycleFact,
-  listRegisteredWorkspaceIds,
-} from '../workspace-sharing.js';
 import type {
   ControlAccessTokenVerification,
   ControlAccessTokenVerificationResult,
@@ -286,7 +276,11 @@ import type {
   ReaderGeneration,
 } from './core-write-lifecycle.js';
 import type { CoreWriteClientPort, CoreWritePerCallContext } from './core-write-ports.js';
-import type { BoundedSnapshotReader, NanoHostCaptureGateInput } from './core-write-reads.js';
+import type {
+  BoundedSnapshotReader,
+  CoreWriteReadQueryMap,
+  NanoHostCaptureGateInput,
+} from './core-write-reads.js';
 import type { CoreHostPlacementRule } from './core-write-tenure.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import type {
@@ -393,7 +387,6 @@ import {
   openCoreReadDb,
   openServerOwnerReadConnection,
   openUserReadDb,
-  readWorkspaceLifecycle,
   readWorkspaceLifecycleAtRoot,
   type UserDb,
   type WorkspaceDb,
@@ -3818,13 +3811,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       ): Promise<Value> => {
         let lease: WorkspaceWriterLease | undefined;
         try {
-          const reader = openCoreReadDb(root);
-          let workspaceId: string;
-          try {
-            workspaceId = requireSchedulerExecutionAttempt(reader, attemptId).workspaceId;
-          } finally {
-            reader.sqlite.close();
-          }
+          const attemptSnapshot = await this.entry.readCoreSnapshotAtRoot(
+            root,
+            'core.attempt-workspace-id',
+            { attemptId }
+          );
+          if (attemptSnapshot.state !== 'value')
+            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+          const workspaceId = attemptSnapshot.value.workspaceId;
 
           const scope = nativeProductScope(root, { kind: 'workspace', workspaceId });
           const workspaceKey = `workspace:${scope.path}`;
@@ -4081,50 +4075,50 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           });
         return onHost0CoreAndNative((core, openingRequestId, nanoHostIdentity) =>
           withWorkspaceForAttempt(input.attemptId, async (workspaceIdentity) => {
-            const reader = openCoreReadDb(root);
-            try {
-              const attempt = requireSchedulerExecutionAttempt(reader, input.attemptId);
-              const execution = {
-                owner: { kind: 'server' as const },
-                executionId: attempt.attemptId,
+            const abandonmentSnapshot = await this.reader.readSnapshot({
+              commandClass: 'read',
+              databaseKey: core.command.database,
+              expectedOpeningGeneration: core.openingGeneration,
+              queryName: 'core.attempt-abandonment-exclusions',
+              params: { attemptId: input.attemptId },
+              deadline: deadlineFromTimeoutMs(10_000),
+            });
+            if (abandonmentSnapshot.state !== 'value')
+              throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+            const exclusionRefs = abandonmentSnapshot.value.exclusionRefs;
+            const byScope = new Map(input.scopes.map((scope) => [scope.scopeRef, scope]));
+            if (byScope.size !== input.scopes.length)
+              throw new OperationError('invalid_request', 'Invalid operation input.', 400);
+            const canonicalScopes = [
+              ...exclusionRefs.filter((scopeRef) => byScope.has(scopeRef)),
+              ...input.scopes
+                .map(({ scopeRef }) => scopeRef)
+                .filter((scopeRef) => !exclusionRefs.includes(scopeRef))
+                .sort(),
+            ].map((scopeRef) => {
+              const scope = byScope.get(scopeRef)!;
+              return {
+                scopeRef,
+                missingHandoffRefs: [...scope.missingHandoffRefs].sort(),
               };
-              const journal = readExecutionJournalRoot(reader, execution);
-              const byScope = new Map(input.scopes.map((scope) => [scope.scopeRef, scope]));
-              if (byScope.size !== input.scopes.length)
-                throw new OperationError('invalid_request', 'Invalid operation input.', 400);
-              const canonicalScopes = [
-                ...journal.exclusionRefs.filter((scopeRef) => byScope.has(scopeRef)),
-                ...input.scopes
-                  .map(({ scopeRef }) => scopeRef)
-                  .filter((scopeRef) => !journal.exclusionRefs.includes(scopeRef))
-                  .sort(),
-              ].map((scopeRef) => {
-                const scope = byScope.get(scopeRef)!;
-                return {
-                  scopeRef,
-                  missingHandoffRefs: [...scope.missingHandoffRefs].sort(),
-                };
-              });
-              const command = ControlNanoHostAttemptAbandonmentInputSchema.parse({
-                ...input,
-                scopes: canonicalScopes,
-              });
-              const coreKey = core.command.database;
-              if (this.entry.hasRootBackupHold() || this.entry.hasDatabaseHold(coreKey))
-                throw new ControlStoreWorkerError('busy', 'not-committed');
-              const reply = await this.entry.execute({
-                operation: 'nanohost-terminal-release',
-                database: coreKey,
-                openingRequestId,
-                input: command,
-                peers: { nanoHostIdentity, workspaceIdentity },
-              });
-              if (reply.operation !== 'nanohost-terminal-release')
-                throw new ControlStoreWorkerError('integrity', 'unknown');
-              return reply.result;
-            } finally {
-              reader.sqlite.close();
-            }
+            });
+            const command = ControlNanoHostAttemptAbandonmentInputSchema.parse({
+              ...input,
+              scopes: canonicalScopes,
+            });
+            const coreKey = core.command.database;
+            if (this.entry.hasRootBackupHold() || this.entry.hasDatabaseHold(coreKey))
+              throw new ControlStoreWorkerError('busy', 'not-committed');
+            const reply = await this.entry.execute({
+              operation: 'nanohost-terminal-release',
+              database: coreKey,
+              openingRequestId,
+              input: command,
+              peers: { nanoHostIdentity, workspaceIdentity },
+            });
+            if (reply.operation !== 'nanohost-terminal-release')
+              throw new ControlStoreWorkerError('integrity', 'unknown');
+            return reply.result;
           })
         );
       };
@@ -4219,6 +4213,32 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         }
       };
 
+      const readCoreRefusalSnapshot = async <
+        QueryName extends
+          | 'core.release-refusal-order-attempt'
+          | 'core.release-refusal-orders'
+          | 'core.release-refusal-fenced',
+      >(
+        identity: string,
+        queryName: QueryName,
+        params: Readonly<CoreWriteReadQueryMap[QueryName]['params']>
+      ): Promise<CoreWriteReadQueryMap[QueryName]['result']> => {
+        const coreOpening = this.openings.get(`core:${coreDbPath(root)}`);
+        if (!coreOpening?.acknowledged || coreOpening.identity !== identity)
+          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+        const result = await this.reader.readSnapshot({
+          commandClass: 'read',
+          databaseKey: coreOpening.command.database,
+          expectedOpeningGeneration: coreOpening.openingGeneration,
+          queryName,
+          params,
+          deadline: deadlineFromTimeoutMs(10_000),
+        });
+        if (result.state !== 'value')
+          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+        return result.value;
+      };
+
       const finishReleaseRefusal = (executionId: string) =>
         onHost0WithCore(async (coreIdentity) => {
           await write({ kind: 'sandbox-release-refusal-drain', executionId, coreIdentity });
@@ -4231,10 +4251,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           const original = structuredClone(input);
           const expected = structuredClone(attachment);
           const attemptId = await onHost0WithCore(async (coreIdentity) => {
-            const attemptId = readRefusalCore(
+            const { attemptId } = await readCoreRefusalSnapshot(
               coreIdentity,
-              (db) =>
-                readSandboxReleaseRefusalOrder(db, original.ref.execution.executionId)?.attemptId
+              'core.release-refusal-order-attempt',
+              { executionId: original.ref.execution.executionId }
             );
             if (!attemptId)
               throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
@@ -4274,7 +4294,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         },
         reconcile: async () => {
           const orders = await onHost0WithCore(async (identity) =>
-            readRefusalCore(identity, listSandboxReleaseRefusalOrders)
+            readCoreRefusalSnapshot(identity, 'core.release-refusal-orders', {})
           );
           const completed: string[] = [];
           for (const executionId of orders) {
@@ -4299,9 +4319,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               resident.epoch,
               resident.bindingRef
             );
-            return readRefusalCore(identity, (db) =>
-              handoff(isSandboxReleaseRefusalFenced(db, executionId))
-            );
+            const fenced = await readCoreRefusalSnapshot(identity, 'core.release-refusal-fenced', {
+              executionId,
+            });
+            return handoff(fenced);
           }),
       };
       const writeStorageAttachment: WriteNanoHostStorageAttachment = (input, authority) => {
@@ -6436,7 +6457,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     if (ancestor.dev !== collection.dev || ancestor.ino !== collection.ino) return false;
     if (!(await lstat(coreDbPath(dataRoot)).catch(absentOnEnoent))) return false;
 
-    const workspaceIds = this.readRegisteredWorkspaceIds(dataRoot);
+    const workspaceIds = await this.readRegisteredWorkspaceIds(dataRoot);
     for (const workspaceId of workspaceIds) {
       const registered = await stat(dirname(workspaceDbPath(dataRoot, workspaceId)), {
         bigint: true,
@@ -6449,36 +6470,34 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         return true;
     }
     // A registration added during the asynchronous census has no checked directory.
-    if (!isDeepStrictEqual(workspaceIds, this.readRegisteredWorkspaceIds(dataRoot)))
+    if (!isDeepStrictEqual(workspaceIds, await this.readRegisteredWorkspaceIds(dataRoot)))
       throw new Error('Workspace registry changed during writer admission.');
     return false;
   }
 
-  /** Lists the registrations without retaining a Core reader across filesystem waits. */
-  private readRegisteredWorkspaceIds(dataRoot: string): string[] {
-    const reader = openCoreReadDb(dataRoot);
-    try {
-      return listRegisteredWorkspaceIds(reader);
-    } finally {
-      reader.sqlite.close();
-    }
+  /** Lists the registrations off Main without retaining a Core reader across filesystem waits. */
+  private async readRegisteredWorkspaceIds(dataRoot: string): Promise<readonly string[]> {
+    const result = await this.entry.readCoreSnapshotAtRoot(
+      dataRoot,
+      'core.registered-workspace-ids',
+      {}
+    );
+    if (result.state !== 'value')
+      throw new Error('Workspace registry could not be read during writer admission.');
+    return result.value;
   }
 
-  /** Reads the lifecycle row from the exact root while the caller holds its admission. */
+  /** Reads the lifecycle row off Main from the exact root while the caller holds its admission. */
   private async readWorkspaceWriterRegistry(dataRoot: string, workspaceId: string) {
     if (!(await lstat(coreDbPath(dataRoot)).catch(absentOnEnoent))) return null;
-    const reader = openCoreReadDb(dataRoot);
-    try {
-      const registry = getWorkspaceRegistryLifecycleFact(reader, workspaceId);
-      return (
-        registry && {
-          ...registry,
-          lifecycle: readWorkspaceLifecycle(reader.sqlite, workspaceId)?.state,
-        }
-      );
-    } finally {
-      reader.sqlite.close();
-    }
+    const result = await this.entry.readCoreSnapshotAtRoot(
+      dataRoot,
+      'core.workspace-writer-registry',
+      { workspaceId }
+    );
+    if (result.state !== 'value')
+      throw new Error('Workspace registry could not be read during writer admission.');
+    return result.value;
   }
 
   /** An unregistered recovery binding has no lifecycle callback and cannot cover registered data. */
@@ -10596,15 +10615,20 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     if (invitationId !== undefined) {
       if (!opening?.command.dataRoot || opening.command.productOwner?.kind !== 'server')
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-      const reader = openCoreReadDb(opening.command.dataRoot);
-      try {
-        if (reader.sqlite.name !== opening.command.path)
-          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-        // Missing originals keep the native owner's existing denial; this read grants no authority.
-        workspaceId = getWorkspaceInvitation(reader, invitationId)?.workspaceId;
-      } finally {
-        reader.sqlite.close();
-      }
+      if (coreDbPath(opening.command.dataRoot) !== opening.command.path)
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      const scope = await this.reader.readSnapshot({
+        commandClass: 'read',
+        databaseKey: database,
+        expectedOpeningGeneration: opening.openingGeneration,
+        queryName: 'core.workspace-invitation-scope',
+        params: { invitationId },
+        deadline: deadlineFromTimeoutMs(10_000),
+      });
+      if (scope.state !== 'value')
+        throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      // Missing originals keep the native owner's existing denial; this read grants no authority.
+      workspaceId = scope.value.workspaceId ?? undefined;
     }
     if (workspaceId && !opening?.command.dataRoot)
       throw new ControlStoreWorkerError(opening ? 'invalid-request' : 'not-open', 'not-committed');
@@ -10815,7 +10839,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     if (disposable.length !== 0) syncCanonicalDirectory(dirname(binding.path));
   }
 
-  /** Binds privileged archive operations to the exact closed generation. */
+  /** Binds privileged archive operations to the exact closed generation; worker tx re-decides archiving lifecycle. */
   private bindWorkspaceArchive(
     dataRoot: string,
     workspaceId: string,
@@ -10823,10 +10847,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     authorize?: () => void
   ): ControlRecoveryNativeCall {
     const assertCurrent = () => {
-      if (
-        !this.ownsWorkspaceFreeze(dataRoot, workspaceId, freeze) ||
-        readWorkspaceLifecycleAtRoot(dataRoot, workspaceId)?.state !== 'archiving'
-      )
+      if (!this.ownsWorkspaceFreeze(dataRoot, workspaceId, freeze))
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       authorize?.();
     };
@@ -10885,7 +10906,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         )
           throw new ControlStoreWorkerError('precondition', 'not-committed');
         const result = await this.entry.execute(
-          { ...child, database: command.database },
+          { ...child, database: command.database, requireWorkspaceArchiving: true },
           { recovery: recovery }
         );
         if (result.operation === 'goal' && result.result.refusal)
@@ -10913,7 +10934,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     await this.workspaceRecoverySidecars(path);
     if (!this.openings.has(database)) await this.open(binding.command, recovery);
     try {
-      await this.entry.execute({ operation: 'checkpoint', database, truncate: true }, { recovery });
+      await this.entry.execute(
+        { operation: 'checkpoint', database, truncate: true, requireWorkspaceArchiving: true },
+        { recovery }
+      );
     } finally {
       await this.close(database, recovery);
     }

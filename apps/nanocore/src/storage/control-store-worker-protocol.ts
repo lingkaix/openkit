@@ -1451,7 +1451,11 @@ export type ControlWorkerCommand =
           readonly input: ControlThreadReadMembershipWire;
           readonly content?: ArrayBuffer;
         }
-      | { readonly operation: 'goal'; readonly input: ControlGoalInput }
+      | {
+          readonly operation: 'goal';
+          readonly input: ControlGoalInput;
+          readonly requireWorkspaceArchiving?: true;
+        }
       | {
           readonly operation: 'worker-control-evidence';
           readonly input: ControlWorkerRejectedEvidence;
@@ -1534,6 +1538,7 @@ export type ControlWorkerCommand =
           readonly operation: 'pending';
           // A grouped decision carries only its private plan reference.
           readonly input: ControlPendingTransition | ControlPendingPlan;
+          readonly requireWorkspaceArchiving?: true;
         }
       | {
           readonly operation: 'workspace-queue-input';
@@ -1694,7 +1699,11 @@ export type ControlWorkerCommand =
       | { readonly operation: 'evaluation-candidate'; readonly input: ControlEvaluationCandidate }
       | { readonly operation: 'review'; readonly input: ControlReviewCommandInput }
       | { readonly operation: 'terminal'; readonly input: ControlTerminalTransition }
-      | { readonly operation: 'checkpoint'; readonly truncate?: true }
+      | {
+          readonly operation: 'checkpoint';
+          readonly truncate?: true;
+          readonly requireWorkspaceArchiving?: true;
+        }
       | { readonly operation: 'reclaim' | 'close' | 'recovery-seal' }
     ));
 

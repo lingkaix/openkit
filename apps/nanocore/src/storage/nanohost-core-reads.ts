@@ -1,4 +1,5 @@
 import { lstatSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
@@ -9,6 +10,13 @@ import {
   getNanoHostTransportTokenRecord,
   listNanoHostTransportTokenRecords,
 } from '../auth/nanohost-transport-token-store.js';
+import {
+  isSandboxReleaseRefusalFenced,
+  listSandboxReleaseRefusalOrders,
+  readSandboxReleaseRefusalOrder,
+} from '../runtime/core-journal-records.js';
+import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
+import { readExecutionJournalRoot } from '../runtime/execution-journal.js';
 import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import { isRc2SandboxIngressSealed } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
@@ -44,8 +52,8 @@ import type {
   CoreWriteReadQueryName,
   SandboxRuntimeSnapshotRow,
 } from './core-write-reads.js';
-import { bindWorkspaceSqlite } from './db.js';
-import { workspaceDbPath } from './fs-layout.js';
+import { bindCoreSqlite, bindWorkspaceSqlite, readWorkspaceLifecycle } from './db.js';
+import { workspaceDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { readDurableOriginalCommitByRequestId } from './lifecycle-commit-p03.js';
 import {
   readNanoHostDesiredObject,
@@ -899,6 +907,188 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
               AND json_extract(invocation_json, '$.carriage.operation') = ${params.operation}
           `);
           return valueResult(rows) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+        }
+
+        case 'core.workspace-invitation-scope': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.workspace-invitation-scope']['params'];
+          if (!opening.dataRoot) {
+            return {
+              state: 'unavailable',
+              kind: 'recovery-required',
+              reason: 'Missing dataRoot for workspace invitation lookup.',
+            };
+          }
+          const rows = sqlite
+            .prepare(
+              `SELECT workspace_id FROM workspace_registry
+               WHERE status = 'active' AND lifecycle_state <> 'deleted'
+               ORDER BY workspace_id`
+            )
+            .all() as Array<{ workspace_id: string }>;
+          let workspaceId: string | null = null;
+          for (const row of rows) {
+            const fact = readWorkspaceLifecycle(sqlite, row.workspace_id);
+            if (
+              !fact ||
+              fact.state === 'deleted' ||
+              fact.state === 'restoring' ||
+              fact.generation === null
+            )
+              continue;
+            const generationPath = workspaceGenerationPath(
+              join(opening.dataRoot, 'workspaces', row.workspace_id),
+              row.workspace_id,
+              fact.generation
+            );
+            let wsReader: ReturnType<typeof openControlStoreProductReadHandle> | undefined;
+            try {
+              wsReader = openControlStoreProductReadHandle(generationPath, {
+                kind: 'workspace',
+                workspaceId: row.workspace_id,
+              });
+              const found = wsReader.sqlite
+                .prepare(
+                  'SELECT workspace_id FROM workspace_invitations WHERE invitation_id = ? LIMIT 1'
+                )
+                .get(params.invitationId) as { workspace_id: string } | undefined;
+              if (found) {
+                workspaceId = found.workspace_id;
+                break;
+              }
+            } catch {
+              // Skip unreadable/uninitialized sibling Workspace generations during invitation scan.
+            } finally {
+              wsReader?.sqlite.close();
+            }
+          }
+          return valueResult({ workspaceId }) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'core.registered-workspace-ids': {
+          const rows = sqlite
+            .prepare('SELECT workspace_id FROM workspace_registry ORDER BY workspace_id')
+            .all() as Array<{ workspace_id: string }>;
+          return valueResult(rows.map((row) => row.workspace_id)) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'core.workspace-writer-registry': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.workspace-writer-registry']['params'];
+          const row = sqlite
+            .prepare(
+              `SELECT workspace_id, owner_user_id, status, revision
+               FROM workspace_registry WHERE workspace_id = ?`
+            )
+            .get(params.workspaceId) as
+            | {
+                workspace_id: string;
+                owner_user_id: string;
+                status: 'active' | 'quarantined' | 'deleted';
+                revision: number;
+              }
+            | undefined;
+          const result = row
+            ? {
+                workspaceId: row.workspace_id,
+                ownerUserId: row.owner_user_id,
+                registryRevision: row.revision,
+                status: row.status,
+                lifecycle: readWorkspaceLifecycle(sqlite, params.workspaceId)?.state,
+              }
+            : null;
+          return valueResult(result) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+        }
+
+        case 'core.attempt-workspace-id': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.attempt-workspace-id']['params'];
+          if (!opening.dataRoot) {
+            return {
+              state: 'unavailable',
+              kind: 'recovery-required',
+              reason: 'Missing dataRoot for attempt lookup.',
+            };
+          }
+          const core = bindCoreSqlite(sqlite, opening.dataRoot);
+          const attempt = requireSchedulerExecutionAttempt(core, params.attemptId);
+          return valueResult({ workspaceId: attempt.workspaceId }) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'core.attempt-abandonment-exclusions': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.attempt-abandonment-exclusions']['params'];
+          if (!opening.dataRoot) {
+            return {
+              state: 'unavailable',
+              kind: 'recovery-required',
+              reason: 'Missing dataRoot for abandonment exclusion lookup.',
+            };
+          }
+          const core = bindCoreSqlite(sqlite, opening.dataRoot);
+          const attempt = requireSchedulerExecutionAttempt(core, params.attemptId);
+          const journal = readExecutionJournalRoot(core, {
+            owner: { kind: 'server' },
+            executionId: attempt.attemptId,
+          });
+          return valueResult({
+            attemptId: attempt.attemptId,
+            exclusionRefs: journal.exclusionRefs,
+          }) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+        }
+
+        case 'core.release-refusal-order-attempt': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.release-refusal-order-attempt']['params'];
+          if (!opening.dataRoot) {
+            return {
+              state: 'unavailable',
+              kind: 'recovery-required',
+              reason: 'Missing dataRoot for release refusal order lookup.',
+            };
+          }
+          const core = bindCoreSqlite(sqlite, opening.dataRoot);
+          const attemptId =
+            readSandboxReleaseRefusalOrder(core, params.executionId)?.attemptId ?? null;
+          return valueResult({ attemptId }) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'core.release-refusal-orders': {
+          if (!opening.dataRoot) {
+            return {
+              state: 'unavailable',
+              kind: 'recovery-required',
+              reason: 'Missing dataRoot for release refusal order list.',
+            };
+          }
+          const core = bindCoreSqlite(sqlite, opening.dataRoot);
+          return valueResult(listSandboxReleaseRefusalOrders(core)) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'core.release-refusal-fenced': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.release-refusal-fenced']['params'];
+          if (!opening.dataRoot) {
+            return {
+              state: 'unavailable',
+              kind: 'recovery-required',
+              reason: 'Missing dataRoot for release refusal fence check.',
+            };
+          }
+          const core = bindCoreSqlite(sqlite, opening.dataRoot);
+          return valueResult(
+            isSandboxReleaseRefusalFenced(core, params.executionId)
+          ) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
         }
       }
     }
