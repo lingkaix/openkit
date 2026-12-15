@@ -48,6 +48,7 @@ import {
   planWorkspaceGoalStopsAtRoot,
   preflightWorkspaceGeneration,
   readDataRootLayoutMarker,
+  readLiveWorkspaceDrainCensus,
   readWorkspaceDrainCensusAtRoot,
   readWorkspaceLifecycle,
   readWorkspaceLifecycleReceipt,
@@ -695,7 +696,7 @@ export async function restoreArchivedWorkspace(
         await client.close(database);
       }
 
-      let drainCensus = readWorkspaceDrainCensusAtRoot(coreDb, stage, workspaceId);
+      let drainCensus = await readLiveWorkspaceDrainCensus(coreDb, stage, workspaceId);
       if (drainCensus.length && owned.readStoppedTaskEvidence) {
         try {
           drainCensus = await owned.readStoppedTaskEvidence((readNativeEvidence) =>
