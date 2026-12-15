@@ -26,6 +26,67 @@ it('[B-R2] empty 1, 2, duplicate 2, 3: original bytes, no replay changes and dur
   expect(durable(f)).toMatchObject({ last_sync_seq: 3 });
 });
 
+function objectRows(f: Journal) {
+  return f.db
+    .prepare('SELECT object_id, want, forgotten_at FROM host_desired_objects ORDER BY object_id')
+    .all();
+}
+function receiptRows(f: Journal) {
+  return f.db.prepare('SELECT * FROM idempotency_requests ORDER BY rowid').all();
+}
+
+it('[B-R2] nonempty Run replay returns the original bytes and does not move the object', async () => {
+  const f = await openJournal();
+  await f.send(acquireInput);
+  const command = f.report(1, 0);
+  const first = await f.raw(command);
+  expect(JSON.parse(first.result!).objects).toContainEqual(
+    expect.objectContaining({ id: objectId, want: 'run' })
+  );
+  const beforeObjects = objectRows(f);
+  const beforeReceipts = receiptRows(f);
+  expect(beforeObjects).toContainEqual({ object_id: objectId, want: 'run', forgotten_at: null });
+  const replay = await f.raw(command);
+  expect(replay.result).toBe(first.result);
+  expect(objectRows(f)).toEqual(beforeObjects);
+  expect(receiptRows(f)).toEqual(beforeReceipts);
+});
+
+it('[B-R2] nonempty Forget replay returns the original bytes and does not move forgottenAt', async () => {
+  const f = await openJournal();
+  await withdrawAfterRun(f);
+  const emitted = await f.sync(2, 0);
+  const command = f.report(3, Number(emitted.revision), absent);
+  const first = await f.raw(command);
+  expect(JSON.parse(first.result!).objects).toContainEqual(
+    expect.objectContaining({ id: objectId, want: 'forget' })
+  );
+  const beforeObjects = objectRows(f);
+  const beforeReceipts = receiptRows(f);
+  expect(beforeObjects).toContainEqual({
+    object_id: objectId,
+    want: 'forget',
+    forgotten_at: null,
+  });
+  const replay = await f.raw(command);
+  expect(replay.result).toBe(first.result);
+  expect(objectRows(f)).toEqual(beforeObjects);
+  expect(receiptRows(f)).toEqual(beforeReceipts);
+  const close = f.report(4, Number(JSON.parse(first.result!).revision));
+  const closed = await f.raw(close);
+  const closedObjects = objectRows(f);
+  expect(closedObjects).toContainEqual({
+    object_id: objectId,
+    want: 'forget',
+    forgotten_at: expect.any(String),
+  });
+  const closedReceipts = receiptRows(f);
+  const replayClose = await f.raw(close);
+  expect(replayClose.result).toBe(closed.result);
+  expect(objectRows(f)).toEqual(closedObjects);
+  expect(receiptRows(f)).toEqual(closedReceipts);
+});
+
 it.each(['last_sync_epoch', 'last_sync_generation', 'last_sync_seq', 'last_sync_digest'])(
   '[B-R1] refuse partial coordinate: missing %s',
   async (column) => {
