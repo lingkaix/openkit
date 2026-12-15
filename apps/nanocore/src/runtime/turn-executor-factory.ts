@@ -746,7 +746,6 @@ function createNanoHostWorkerLifecycleRuntime(
     await backend.advanceIdleCleanup(selection);
   };
   executionReconciler = new ExecutionReconciler({
-    coreDb,
     ...(nanoHostOwner?.state === 'ready' ? { nanoHost: nanoHostOwner.value.readSnapshot } : {}),
     advanceIdleCleanup,
     ...(nanoHostRecovery?.isRestartHeld ? { isRestartHeld: nanoHostRecovery.isRestartHeld } : {}),

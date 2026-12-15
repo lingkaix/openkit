@@ -46,13 +46,18 @@ import {
   type SchedulerExecutionAttemptRecord,
 } from '../runtime/execution-attempt-records.js';
 import {
+  listExecutionCandidates,
   readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from '../runtime/execution-journal.js';
-import { readConsumedIdleDelete } from '../runtime/execution-reconciler.js';
+import {
+  inspectIdleDisposition,
+  readConsumedIdleDelete,
+  selectIdleCleanup,
+} from '../runtime/execution-reconciler.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
 import { readHarnessLoginBinding } from '../runtime/harness-login-authority.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
@@ -1136,12 +1141,6 @@ const localOwnerQueries = {
     sqlite: Database.Database,
     session: Parameters<ReturnType<typeof createNanoHostCoreReads>['readCreator']>[0]
   ) => requireIdleEvidence(createNanoHostCoreReads(sqlite).readCreator(session)),
-  'nanohost.idle-stop': (sqlite: Database.Database, requestId: string) =>
-    requireIdleEvidence(createNanoHostCoreReads(sqlite).readOriginalStop(requestId)),
-  'nanohost.idle-resident': (sqlite: Database.Database, binding: string) =>
-    requireIdleEvidence(createNanoHostCoreReads(sqlite).readResident(binding)),
-  'nanohost.draining-residents': (sqlite: Database.Database, after: string | null) =>
-    requireIdleEvidence(createNanoHostCoreReads(sqlite).listDrainingResidents(after, 128)),
   'nanohost.resident-placement': (sqlite: Database.Database, storageRef: string) => {
     const binding = getWorkerStorageBinding({ sqlite }, { storageRef });
     const ref = binding?.currentSandboxBindingRef;
@@ -1516,6 +1515,20 @@ function releaseProof(
   return physical;
 }
 const pairedQueries = {
+  'nanohost.core-idle-candidates': ({ core, sqlite }: NativeCorePair, cursor: string | null) =>
+    listExecutionCandidates(
+      core,
+      cursor,
+      createNanoHostCoreReads(sqlite).listDrainingResidents(cursor, 128)
+    ),
+  'nanohost.core-idle-selection': (
+    { core, sqlite }: NativeCorePair,
+    candidate: Parameters<typeof selectIdleCleanup>[2]
+  ) => selectIdleCleanup(core, createNanoHostCoreReads(sqlite), candidate) ?? null,
+  'nanohost.core-idle-disposition': (
+    { core, sqlite }: NativeCorePair,
+    identity: Parameters<typeof inspectIdleDisposition>[2]
+  ) => inspectIdleDisposition(core, createNanoHostCoreReads(sqlite), identity),
   'nanohost.core-steer-evidence': (pair: NativeCorePair, workspaceId: string, threadId: string) => {
     const { sqlite } = pair;
     const rows = drizzle(
