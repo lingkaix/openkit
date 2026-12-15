@@ -2362,6 +2362,21 @@ function decideApplySync(
     }
 
     if (status.phase === 'failed') {
+      // A failed inspection that cannot be the owed retirement receipt is a contradiction:
+      // the object locks failed and keeps the receipt it still owes.
+      if (
+        existing.kind === 'storage' &&
+        fact !== null &&
+        fact.storageInspectRefusedReason !== null
+      ) {
+        if (
+          recordContradictoryFinal(fact.storageInspectRefusedReason, 'storage.inspect') ===
+          'refused'
+        ) {
+          return halfPresentRefusal();
+        }
+        continue;
+      }
       if (
         existing.kind === 'sandbox' &&
         isPlainObject(status.detail) &&
