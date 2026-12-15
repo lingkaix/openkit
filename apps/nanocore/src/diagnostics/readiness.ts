@@ -23,7 +23,7 @@ export async function observeOperationalReadiness(
 ): Promise<OperationalReadiness> {
   let observation: OperationalReadiness['maintenanceSafety']['observation'] = null;
   try {
-    observation = observeAppUpdatePreflight(dependencies, now);
+    observation = await observeAppUpdatePreflight(dependencies, now);
   } catch (error) {
     if (!(error instanceof OperationError) || error.code !== 'app_update_unavailable') throw error;
   }

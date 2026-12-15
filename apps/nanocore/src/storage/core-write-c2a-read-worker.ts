@@ -10,6 +10,7 @@ import {
   getAttentionForRecipientInDb,
   pageAttentionForRecipientInDb,
 } from '../notifications/attention.js';
+import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import {
   readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
@@ -47,8 +48,8 @@ import type {
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
 } from './core-write-reads.js';
-import { bindWorkspaceSqlite, type WorkspaceDb } from './db.js';
-import { serverStoragePath, workspaceDbPath } from './fs-layout.js';
+import { bindCoreSqlite, bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
+import { coreDbPath, serverStoragePath, workspaceDbPath } from './fs-layout.js';
 import {
   createNanoHostCoreReads,
   executeBoundedSnapshotRead,
@@ -60,6 +61,7 @@ import {
   readClosedNanoHostEpochCoverage,
   readNanoHostEpochInvalidation,
 } from './nanohost-epoch-invalidation-native.js';
+import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import { readServerCallUsageIds } from './server-work-call.js';
 import { inspectServerWorkContainmentEvidence } from './server-work-evidence.js';
 import {
@@ -210,7 +212,18 @@ const ownerQueries = {
   'communication.pending-pairing-audit': readPendingPairingAuditInDb,
 } as const;
 
-type OwnerQueries = typeof ownerQueries;
+const pairedQueries = {
+  'nanohost.core-maintenance-hold': (
+    { core, sqlite }: { core: CoreDb; sqlite: Database.Database },
+    attemptId: string
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    if (attempt.backendId !== 'nanohost' || attempt.phase !== 'closing') return null;
+    const evidence = readAdmittedNanoHostAttempt(core, sqlite, attempt);
+    return evidence.proof.recoveryState === 'needs-evidence' ? attempt : null;
+  },
+} as const;
+type OwnerQueries = typeof ownerQueries & typeof pairedQueries;
 export type OwnerReadQueries = {
   readonly [Name in keyof OwnerQueries]: {
     readonly params: Parameters<OwnerQueries[Name]> extends [unknown, ...infer Args]
@@ -273,8 +286,43 @@ function releaseSteps(
 function executeSnapshot(
   opening: VerifiedReadOpening,
   request: BoundedSnapshotReadRequest,
-  readerGeneration: ReaderGeneration
+  readerGeneration: ReaderGeneration,
+  corePeer?: VerifiedReadOpening
 ) {
+  if (Object.hasOwn(pairedQueries, request.queryName)) {
+    const root = opening.dataRoot;
+    if (
+      !corePeer ||
+      !root ||
+      corePeer.dataRoot !== root ||
+      corePeer.path !== coreDbPath(root) ||
+      opening.path !== serverStoragePath(root, 'nanohost') ||
+      !Array.isArray(request.params)
+    )
+      return { state: 'failed-verification' as const, reason: 'Invalid Native/Core pair.' };
+    const params = request.params;
+    const query = pairedQueries[request.queryName as keyof typeof pairedQueries];
+    return runInVerifiedShortSnapshot(
+      corePeer,
+      corePeer.openingGeneration,
+      request.deadline,
+      (coreSqlite) =>
+        runInVerifiedShortSnapshot(
+          opening,
+          request.expectedOpeningGeneration,
+          request.deadline,
+          (sqlite) => ({
+            state: 'value',
+            openingGeneration: opening.openingGeneration,
+            readerGeneration,
+            value: Reflect.apply(query, undefined, [
+              { core: bindCoreSqlite(coreSqlite, root), sqlite },
+              ...params,
+            ]),
+          })
+        )
+    );
+  }
   if (request.queryName === 'workspace.release-steps') {
     const params = request.params as CoreWriteReadQueryMap['workspace.release-steps']['params'];
     return runInVerifiedShortSnapshot(
@@ -300,7 +348,7 @@ function executeSnapshot(
   }
   if (!Object.hasOwn(ownerQueries, request.queryName))
     return executeBoundedSnapshotRead(opening, request, readerGeneration);
-  const name = request.queryName as keyof OwnerQueries;
+  const name = request.queryName as keyof typeof ownerQueries;
   const owner = name.startsWith('communication.')
     ? 'communication'
     : name.startsWith('nanohost.')
@@ -348,6 +396,7 @@ export type CoreWriteReadWorkerRequest =
       readonly kind: 'read-snapshot';
       readonly id: number;
       readonly request: BoundedSnapshotReadRequest;
+      readonly corePeer?: VerifiedReadOpening;
     }
   | {
       readonly kind: 'read-capture-gate';
@@ -480,7 +529,17 @@ export function createCoreWriteReadWorkerState(
         activeReads += 1;
         const rg = allocateReaderGeneration();
         try {
-          const result = executeSnapshot(opening, message.request, rg);
+          const peer = message.corePeer && openings.get(message.corePeer.databaseKey);
+          const result = executeSnapshot(
+            opening,
+            message.request,
+            rg,
+            peer &&
+              peer.openingGeneration === message.corePeer?.openingGeneration &&
+              peer.identity === message.corePeer.identity
+              ? peer
+              : undefined
+          );
           return {
             kind: 'read-snapshot-reply',
             id: message.id,
