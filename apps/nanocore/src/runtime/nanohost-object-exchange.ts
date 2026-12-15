@@ -52,6 +52,7 @@ import {
 // A replacement connection can arrive while its predecessor still delivers a committed handoff.
 // Serialize the complete Sync round for each Core target across connections and exchange instances.
 const inFlightExchangeByTarget = new Map<string, Promise<void>>();
+const inFlightExchangeByConnection = new WeakMap<object, Promise<void>>();
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const EXCHANGE_WRITE_TIMEOUT_MS = 10_000;
@@ -1551,16 +1552,23 @@ export function createNanoHostObjectExchange(
     const exchangeDeadline = deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS);
     const coreDb = requireCoreDb();
     const targetKey = canonicalJsonText([coreDb.dataRoot, readiness.targetId]);
-    const prior = inFlightExchangeByTarget.get(targetKey);
+    // Capture both predecessor chains before publishing either tail. A connection
+    // cannot overtake its earlier round even if its target has been replaced.
+    const priorTarget = inFlightExchangeByTarget.get(targetKey);
+    const priorConnection = inFlightExchangeByConnection.get(physicalConnection);
     const turn = Promise.withResolvers<void>();
     inFlightExchangeByTarget.set(targetKey, turn.promise);
+    inFlightExchangeByConnection.set(physicalConnection, turn.promise);
     try {
-      await prior;
+      await Promise.all([priorConnection, priorTarget]);
       const current = deps.requireExchangeReadiness(physicalConnection);
       if (
         current.connectionId !== readiness.connectionId ||
         current.connectionGeneration !== readiness.connectionGeneration ||
         current.targetId !== readiness.targetId ||
+        current.identityId !== readiness.identityId ||
+        current.deploymentId !== readiness.deploymentId ||
+        current.receiptStoreId !== readiness.receiptStoreId ||
         current.physicalEpoch !== readiness.physicalEpoch
       ) {
         throw new NanoHostObjectExchangeError(
@@ -1577,6 +1585,9 @@ export function createNanoHostObjectExchange(
         exchangeDeadline
       );
     } finally {
+      if (inFlightExchangeByConnection.get(physicalConnection) === turn.promise) {
+        inFlightExchangeByConnection.delete(physicalConnection);
+      }
       if (inFlightExchangeByTarget.get(targetKey) === turn.promise) {
         inFlightExchangeByTarget.delete(targetKey);
       }
