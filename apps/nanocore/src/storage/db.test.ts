@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -52,6 +53,7 @@ import {
   applyScopedMigrations,
   listAppliedNativeMigrationIds,
 } from './migrate.js';
+import { openServerOwnerReadDb } from './server-owner-bindings.js';
 import { verifyAndMigrateExistingScopedDatabases } from './workspace-storage-migration.js';
 
 /**
@@ -474,6 +476,7 @@ describe('scoped storage databases', () => {
         'audit_events',
         'idempotency_requests',
         'permission_decisions',
+        'receipt_prune_horizon',
         'thread_read_receipts',
         'vault_grants',
         'vault_references',
@@ -548,6 +551,7 @@ describe('scoped storage databases', () => {
         'mcp_tool_schema_snapshots',
         'pending_requests',
         'permission_decisions',
+        'receipt_prune_horizon',
         'recurring_occurrences',
         'recurring_schedules',
         'resolved_agent_setups',
@@ -1304,12 +1308,12 @@ describe('split Server owner admission through the native worker', () => {
         { mode: 'run', sql: "INSERT INTO owner_rows VALUES (1, 'legacy')", parameters: [] },
       ])
     ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
-    const first = await client.openServerOwnerReadDb(dataRoot, work.owner);
-    const racing = client.openServerOwnerReadDb(dataRoot, work.owner);
+    const first = await openServerOwnerReadDb(client, dataRoot, work.owner);
+    const racing = openServerOwnerReadDb(client, dataRoot, work.owner);
     const closed = client.closeServerOwner(dataRoot, work.owner);
     try {
       await expect(racing).rejects.toMatchObject({ reason: 'recovery-required' });
-      await expect(client.openServerOwnerReadDb(dataRoot, work.owner)).rejects.toMatchObject({
+      await expect(openServerOwnerReadDb(client, dataRoot, work.owner)).rejects.toMatchObject({
         reason: 'recovery-required',
       });
       await expect
@@ -1327,7 +1331,7 @@ describe('split Server owner admission through the native worker', () => {
       await closed;
     }
     const bytes = readFileSync(path);
-    await expect(client.openServerOwnerReadDb(dataRoot, work.owner)).rejects.toMatchObject({
+    await expect(openServerOwnerReadDb(client, dataRoot, work.owner)).rejects.toMatchObject({
       reason: 'recovery-required',
     });
     await client.closeServerOwner(dataRoot, work.owner);
@@ -1444,14 +1448,14 @@ describe('split Server owner admission through the native worker', () => {
       owner: communication.owner,
       reason: 'unsupported',
     });
-    await expect(client.openServerOwnerReadDb(dataRoot, communication.owner)).rejects.toMatchObject(
-      {
-        reason: 'recovery-required',
-      }
-    );
+    await expect(
+      openServerOwnerReadDb(client, dataRoot, communication.owner)
+    ).rejects.toMatchObject({
+      reason: 'recovery-required',
+    });
     expect(readFileSync(path)).toEqual(bytes);
     expect(readdirSync(dirname(path))).toEqual(['state.sqlite']);
-    const sibling = await client.openServerOwnerReadDb(dataRoot, work.owner);
+    const sibling = await openServerOwnerReadDb(client, dataRoot, work.owner);
     try {
       expect(sibling.prepare('SELECT * FROM owner_rows').all()).toEqual([]);
     } finally {

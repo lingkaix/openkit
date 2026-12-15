@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { copyFileSync, existsSync, mkdtempSync, renameSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -17,6 +18,7 @@ import { isCoreWriteWireCommandEnvelope } from './core-write-ports.js';
 import { openCoreDb, openSupportedScopeReadOnlySqlite, openUserDb } from './db.js';
 import { coreDbPath, ensureWorkspaceLayout, userDbPath, workspaceDbPath } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import { openInitializedUserReadDb } from './server-owner-bindings.js';
 import { closeVaultReaders, vaultHomeReader } from './vault-home-readers.js';
 
 const probe = vi.hoisted(() => ({
@@ -266,7 +268,7 @@ it('excludes a prior Vault inode at a path now owned by an enrolled User writer'
   renameSync(path, `${path}.old`);
   copyFileSync(`${path}.old`, path);
   expect(statSync(path).ino).not.toBe(prior);
-  const reader = await writer.openInitializedUserReadDb(root, userId);
+  const reader = await openInitializedUserReadDb(writer, root, userId);
   reader.sqlite.close();
   await writer.shutdown();
   expect(probe.writes).toBeGreaterThan(0);

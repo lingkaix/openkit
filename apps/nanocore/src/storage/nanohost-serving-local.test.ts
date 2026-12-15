@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -26,7 +27,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { openCoreDb, openCoreReadDb } from './db.js';
+import { openCoreDb, openCoreReadDb, openServerOwnerReadConnection } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
 import { applyMigrations } from './migrate.js';
@@ -314,7 +315,8 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
           inspectNanoHostRuntimeTargetTransition,
           readPendingNanoHostEpochRetirement,
         },
-        { enabled: () => true }
+        { enabled: () => true },
+        openServerOwnerReadConnection
       );
       if (bound.state !== 'ready')
         throw new Error(`Expected the NanoHost owner, got ${bound.reason}.`);

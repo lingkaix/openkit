@@ -56,6 +56,7 @@ import {
 import {
   type CoreDb,
   openCoreDb,
+  openServerOwnerReadConnection,
   readWorkspaceLifecycle,
   serverStoragePath,
 } from './storage/db.js';
@@ -104,7 +105,10 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
-        if (snapshotNativeInterception.gate === undefined) {
+        if (
+          snapshotNativeInterception.gate === undefined ||
+          typeof options?.workerData?.hostIndex !== 'number'
+        ) {
           super(filename, options);
         } else {
           const require = createRequire(import.meta.url);
@@ -115,7 +119,8 @@ vi.mock('node:worker_threads', async (load) => {
             const gate = workerData.snapshotGate;
             let crossing = false;
             parentPort.on('message', value => {
-              const mutation = value.mutation;
+              if (value?.kind !== 'core-write-command') return;
+              const mutation = value.command.mutation;
               if (value.operation === 'nanohost-owner' && mutation.kind === 'backend-session' &&
                   mutation.input.kind === 'transition') crossing = true;
             });
@@ -335,7 +340,8 @@ async function bindNanoHostWriter(f: Fixture) {
       readNanoHostEpochInvalidation,
       readPendingNanoHostEpochRetirement,
     },
-    { enabled: () => true }
+    { enabled: () => true },
+    openServerOwnerReadConnection
   );
   if (result.state !== 'ready') throw new Error(`NanoHost writer: ${result.reason}`);
   return result.value;

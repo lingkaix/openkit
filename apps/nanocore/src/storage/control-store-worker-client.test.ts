@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import {
   existsSync,
@@ -24,6 +25,7 @@ import type {
 import {
   allocateEntityId,
   canonicalJsonText,
+  deriveEntityId,
   type Item,
   KernelAuditEventSchema,
   writeRetainedV1,
@@ -33,10 +35,14 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { prepareCommunicationOwner, prepareNanoHostOwner } from '../app.js';
 import { observeAppUpdatePreflight } from '../app-update/preflight.js';
-import { auditEventFromRow, listSqliteAuditEvents, prepareAuditEvent } from '../audit-events.js';
+import {
+  auditEventFromRow,
+  listSqliteAuditEvents,
+  prepareAuditEvent,
+  prepareAuditEventStatement,
+} from '../audit-events.js';
 import type { ControlNanoHostTransportInput } from '../auth/nanohost-transport-codecs.js';
 import { listNanoHostTransportTokenRecords } from '../auth/nanohost-transport-token-store.js';
-import { isCurrentDeploymentAdministrator } from '../auth/operation-authorizer.js';
 import { openCommunicationDiscordChannel } from '../channels/discord-owner.js';
 import { initializeDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
 import {
@@ -119,6 +125,7 @@ import {
   bindCoreSqlite,
   openCoreDb,
   openCoreReadDb,
+  openServerOwnerReadConnection,
   openUserDb,
   openUserReadDb,
   openWorkspaceDb,
@@ -150,6 +157,7 @@ import {
 import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
+import { openInitializedUserReadDb } from './server-owner-bindings.js';
 import { readServerCallUsageIds } from './server-work-call.js';
 import {
   inspectServerWorkContainmentEvidence,
@@ -177,6 +185,7 @@ const interception = vi.hoisted(() => ({
   workers: [] as NativeWorker[],
   gate: undefined as SharedArrayBuffer | undefined,
   point: 'before' as 'before' | 'after' | 'open-ack',
+  handoffReadProbe: undefined as { path: string; reads: Int32Array } | undefined,
   coreReadProbe: undefined as { path: string; reads: Int32Array } | undefined,
 }));
 
@@ -194,6 +203,38 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
+        // Observe the connection that reads the handoff, including its actual mode.
+        if (
+          interception.handoffReadProbe &&
+          String(filename).includes('core-write-c2a-read-worker')
+        ) {
+          const entry = options?.eval
+            ? String(filename)
+            : `import(${JSON.stringify(String(filename))});`;
+          const prelude = `
+            const {workerData} = require('node:worker_threads');
+            const Database = require(workerData.databaseModule);
+            const prepare = Database.prototype.prepare;
+            Database.prototype.prepare = function(sql) {
+              if (sql.includes('FROM audit_events WHERE audit_event_id=')) {
+                Atomics.add(workerData.reads, 0, 1);
+                if (this.name === workerData.path) Atomics.add(workerData.reads, 1, 1);
+                if (this.readonly) Atomics.add(workerData.reads, 2, 1);
+              }
+              return prepare.call(this, sql);
+            };
+          `;
+          super(prelude + entry, {
+            ...options,
+            eval: true,
+            workerData: {
+              ...options?.workerData,
+              databaseModule: createRequire(import.meta.url).resolve('better-sqlite3'),
+              ...interception.handoffReadProbe,
+            },
+          });
+          return;
+        }
         // Leave read workers and backup workers on their own protocol.
         if (typeof options?.workerData?.hostIndex !== 'number') {
           super(filename, options);
@@ -514,6 +555,7 @@ afterEach(async () => {
   client = undefined;
   for (const db of nativeHandles.splice(0)) if (db.sqlite.open) db.sqlite.close();
   interception.gate = undefined;
+  interception.handoffReadProbe = undefined;
   interception.coreReadProbe = undefined;
   interception.workers.length = 0;
   vi.restoreAllMocks();
@@ -989,7 +1031,7 @@ const containmentBundle: ServerEvidenceBundleRecord = {
   sourceKind: 'security-containment',
   summary: 'Original containment handoff.',
   rawEvidenceRefs: [],
-  redactedEvidenceRefs: [{ kind: 'audit-event', ref: 'fixture-original-audit' }],
+  redactedEvidenceRefs: [{ kind: 'audit', ref: 'fixture-original-audit' }],
   contentDigests: [],
   retentionClass: 'workspace-audit',
   sensitivityClass: 'restricted',
@@ -1171,7 +1213,12 @@ describe('admitted Server work owner worker', () => {
 
   it('refuses a root backup through the lifetime of an accepted Server work producer', async () => {
     const f = await serverWorkWorkerFixture();
-    const bound = await f.writer.bindServerWorkOwner(f.root, serverWorkReaders);
+    const bound = await f.writer.bindServerWorkOwner(
+      f.root,
+      serverWorkReaders,
+      undefined,
+      openServerOwnerReadConnection
+    );
     if (bound.state !== 'ready') throw new Error('Expected admitted Server work.');
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -1198,7 +1245,12 @@ describe('admitted Server work owner worker', () => {
 
   it('opens existing-only and gates missing Core bindings before posting', async () => {
     const f = await serverWorkWorkerFixture();
-    const bound = await f.writer.bindServerWorkOwner(f.root, serverWorkReaders);
+    const bound = await f.writer.bindServerWorkOwner(
+      f.root,
+      serverWorkReaders,
+      undefined,
+      openServerOwnerReadConnection
+    );
     if (bound.state !== 'ready') throw new Error('Expected admitted Server work.');
     const posted = vi.spyOn(Worker.prototype, 'postMessage');
     const { intent, payload, receipt } = originalServerCall();
@@ -1220,19 +1272,37 @@ describe('admitted Server work owner worker', () => {
 
   it('uses the exact admitted Core handoff and covers Server evidence at FULL', async () => {
     const f = await serverWorkWorkerFixture();
-    let original = containmentBundle;
-    const readContainmentEvidenceHandoff: NonNullable<
-      NonNullable<
-        Parameters<typeof f.writer.bindServerWorkOwner>[2]
-      >['readContainmentEvidenceHandoff']
-    > = (core, id) => {
-      expect(core.sqlite.name).toBe(f.corePath);
-      expect(core.sqlite.readonly).toBe(true);
-      return id === containmentBundle.id ? original : null;
-    };
-    const bound = await f.writer.bindServerWorkOwner(f.root, serverWorkReaders, {
-      readContainmentEvidenceHandoff,
+    const reads = new Int32Array(new SharedArrayBuffer(12));
+    interception.handoffReadProbe = { path: f.corePath, reads };
+    const action = 'security.containment-evidence';
+    const auditEventId = deriveEntityId('aud', [action, containmentBundle.id]);
+    const audit = prepareAuditEvent({
+      auditEventId,
+      action,
+      workspaceId: null,
+      category: 'system',
+      outcome: 'succeeded',
+      resource: 'evidence:' + containmentBundle.id,
+      summary: containmentBundle.summary,
+      now: new Date(containmentBundle.createdAt),
+      kernelEvidence: {
+        kind: action,
+        evidenceId: containmentBundle.id,
+        sourceKind: 'security-containment',
+        backendType: null,
+        redactedEvidenceRefs: [{ kind: 'audit', ref: 'fixture-original-audit' }],
+        contentDigests: [],
+      },
     });
+    await f.writer.write('core:' + f.corePath, [prepareAuditEventStatement(audit)]);
+    const bound = await f.writer.bindServerWorkOwner(
+      f.root,
+      serverWorkReaders,
+      {
+        containmentEvidenceHandoff: true,
+      },
+      openServerOwnerReadConnection
+    );
     if (bound.state !== 'ready') throw new Error('Expected admitted Server work.');
     const postMessage = Worker.prototype.postMessage;
     const posted = vi.spyOn(Worker.prototype, 'postMessage');
@@ -1244,11 +1314,13 @@ describe('admitted Server work owner worker', () => {
       false
     );
 
-    posted.mockImplementationOnce(function (this: NativeWorker, frame: unknown) {
-      if (!isCoreWriteWireCommandEnvelope(frame)) throw new Error('Missing write envelope');
+    let changed = 0;
+    posted.mockImplementation(function (this: NativeWorker, frame: unknown, transferList) {
       const message = postedCommand(frame);
       if (message?.operation !== 'server-work-owner')
-        throw new Error('Expected local Server work.');
+        return postMessage.call(this, frame, transferList);
+      if (!isCoreWriteWireCommandEnvelope(frame)) throw new Error('Missing write envelope');
+      changed++;
       return postMessage.call(this, {
         ...frame,
         command: { ...message, openingRequestId: message.openingRequestId + 1 },
@@ -1257,6 +1329,7 @@ describe('admitted Server work owner worker', () => {
     await expect(bound.value.publishContainment(containmentBundle.id)).resolves.toEqual(
       serverWorkHeld
     );
+    expect(changed).toBe(1);
     posted.mockRestore();
 
     Atomics.store(f.gate, 0, 0);
@@ -1277,11 +1350,20 @@ describe('admitted Server work owner worker', () => {
       state: 'ready',
       value: { state: 'published' },
     });
-    original = { ...containmentBundle, summary: 'A divergent handoff for the same ID.' };
+    await f.writer.write('core:' + f.corePath, [
+      {
+        mode: 'run',
+        sql: 'UPDATE audit_events SET summary=? WHERE audit_event_id=?',
+        parameters: ['A divergent handoff for the same ID.', auditEventId],
+      },
+    ]);
     await expect(bound.value.publishContainment(containmentBundle.id)).resolves.toEqual({
       state: 'ready',
       value: { state: 'conflict' },
     });
+    expect(Atomics.load(reads, 0)).toBeGreaterThanOrEqual(5);
+    expect(Atomics.load(reads, 1)).toBe(Atomics.load(reads, 0));
+    expect(Atomics.load(reads, 2)).toBe(Atomics.load(reads, 0));
     await f.writer.closeServerOwner(f.root, 'server-work');
     await expect(bound.value.publishContainment(containmentBundle.id)).resolves.toEqual(
       serverWorkHeld
@@ -1298,9 +1380,14 @@ describe('admitted Server work owner worker', () => {
         ? { state: 'settled', receipt: storageReceipt(original, decision) }
         : { state: 'unknown' },
     });
-    const bound = await f.writer.bindServerWorkOwner(f.root, serverWorkReaders, {
-      inspectServerWork,
-    });
+    const bound = await f.writer.bindServerWorkOwner(
+      f.root,
+      serverWorkReaders,
+      {
+        inspectServerWork,
+      },
+      openServerOwnerReadConnection
+    );
     if (bound.state !== 'ready') throw new Error('Expected admitted Server work.');
     const divergent: ServerWorkIntent = { ...intent, verb: 'settle-usage' };
     await expect(bound.value.stage(divergent, payload)).resolves.toEqual(serverWorkHeld);
@@ -1335,9 +1422,14 @@ describe('admitted Server work owner worker', () => {
     }
     await expect(claim).resolves.toEqual({ state: 'ready', value: { state: 'claimed-now' } });
     await f.writer.closeServerOwner(f.root, 'server-work');
-    const reopened = await f.writer.bindServerWorkOwner(f.root, serverWorkReaders, {
-      inspectServerWork,
-    });
+    const reopened = await f.writer.bindServerWorkOwner(
+      f.root,
+      serverWorkReaders,
+      {
+        inspectServerWork,
+      },
+      openServerOwnerReadConnection
+    );
     if (reopened.state !== 'ready') throw new Error('Expected retained Server work.');
     await expect(reopened.value.claimCallContact(receipt)).resolves.toEqual({
       state: 'ready',
@@ -1384,7 +1476,7 @@ describe('admitted Server work owner worker', () => {
 const nanoHostReaders = {
   getWorkerBackendSession,
   hasQueuedNanoHostHarnessOperation,
-  isEnrollmentAdministrator: isCurrentDeploymentAdministrator,
+  isEnrollmentAdministrator: true as const,
   listNanoHostTransportTokenRecords,
   prepareNanoHostRuntimeTargetTransition,
   readClosedNanoHostEpochCoverage,
@@ -1439,13 +1531,20 @@ async function nanoHostWorkerFixture(
     dataRoot: root,
   });
   await expect(
-    writer.bindNanoHostOwner(root, nanoHostReaders, { enabled: () => false })
+    writer.bindNanoHostOwner(
+      root,
+      nanoHostReaders,
+      { enabled: () => false },
+      openServerOwnerReadConnection
+    )
   ).resolves.toEqual({
     state: 'unavailable',
     owner: 'nanohost',
     reason: 'disabled',
   });
-  await expect(writer.bindNanoHostOwner(root, nanoHostReaders, serving)).resolves.toEqual({
+  await expect(
+    writer.bindNanoHostOwner(root, nanoHostReaders, serving, openServerOwnerReadConnection)
+  ).resolves.toEqual({
     state: 'unavailable',
     owner: 'nanohost',
     reason: 'missing',
@@ -1458,7 +1557,12 @@ async function nanoHostWorkerFixture(
   await writer.closeServerOwner(root, 'nanohost');
 
   seed?.(path);
-  const bound = await writer.bindNanoHostOwner(root, nanoHostReaders, serving);
+  const bound = await writer.bindNanoHostOwner(
+    root,
+    nanoHostReaders,
+    serving,
+    openServerOwnerReadConnection
+  );
   if (bound.state !== 'ready') throw new Error('Expected the existing NanoHost owner to bind.');
   return { writer, root, path, database, gate, owner: bound.value, coreKey, corePath, serving };
 }
@@ -2509,7 +2613,12 @@ describe('admitted NanoHost owner worker', () => {
         const restart = async (epoch: string, sandboxId: string, observedAt: string) => {
           const assertUnchanged = observeRestart(f.path, epoch, sandboxId);
           await f.writer.closeServerOwner(f.root, 'nanohost');
-          const reopened = await f.writer.bindNanoHostOwner(f.root, nanoHostReaders, f.serving);
+          const reopened = await f.writer.bindNanoHostOwner(
+            f.root,
+            nanoHostReaders,
+            f.serving,
+            openServerOwnerReadConnection
+          );
           if (reopened.state !== 'ready') throw new Error('Expected the reopened Native owner.');
           owner = reopened.value;
           const prepared = await prepareNanoHostTarget(owner, { kind: 'restart', observedAt });
@@ -3327,7 +3436,12 @@ describe('admitted NanoHost owner worker', () => {
     expect(f.owner.read((reader) => reader.open)).toEqual(nanoHostHeld);
     await expect(f.owner.transitionRuntimeTarget(kernel, successor)).resolves.toEqual(nanoHostHeld);
     await closing;
-    const reopened = await f.writer.bindNanoHostOwner(f.root, nanoHostReaders, f.serving);
+    const reopened = await f.writer.bindNanoHostOwner(
+      f.root,
+      nanoHostReaders,
+      f.serving,
+      openServerOwnerReadConnection
+    );
     if (reopened.state !== 'ready')
       throw new Error('Expected the retained NanoHost owner to reopen.');
     expect(f.owner.read((reader) => reader.open)).toEqual(nanoHostHeld);
@@ -3586,7 +3700,7 @@ describe('admitted NanoHost owner worker', () => {
       f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, successor)
     ).resolves.toEqual(nanoHostHeld);
     await expect(
-      f.writer.bindNanoHostOwner(f.root, nanoHostReaders, f.serving)
+      f.writer.bindNanoHostOwner(f.root, nanoHostReaders, f.serving, openServerOwnerReadConnection)
     ).resolves.toMatchObject({ state: 'ready' });
     await vi.waitFor(async () => expect(await f.writer.checkpoint(f.coreKey)).toBeDefined(), {
       timeout: 5000,
@@ -5368,7 +5482,7 @@ describe('typed global capture cut across native physical owners', () => {
         productOwner: coreScope.owner,
         contentMount: coreScope.contentMount,
       });
-      const userDb = await f.client.openInitializedUserReadDb(f.root, f.userId);
+      const userDb = await openInitializedUserReadDb(f.client, f.root, f.userId);
       const coreCommands = await Promise.all(
         turns.slice(0, 2).map(async (turn, index) => {
           const scope = { workspaceId: workspace.id, threadId: turn.threadId, turnId: turn.id };
@@ -5751,7 +5865,7 @@ describe('typed global capture cut across native physical owners', () => {
           throw new Error('Backup bypassed its actual copy boundary.');
         }),
       ]);
-      firstUser = f.client.openInitializedUserReadDb(f.root, f.userId).then(async (reader) => {
+      firstUser = openInitializedUserReadDb(f.client, f.root, f.userId).then(async (reader) => {
         acknowledged = true;
         try {
           return await advanceThreadReadReceipt(reader, workspace.id, thread.id, [item.id]);

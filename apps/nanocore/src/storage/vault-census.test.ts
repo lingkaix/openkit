@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
@@ -46,6 +47,7 @@ import {
 import { userDbPath } from './fs-layout.js';
 import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import { openInitializedUserReadDb } from './server-owner-bindings.js';
 import { moveVaultFixtureRow, vaultFixtureFile } from './test-support/vault-owner-files.js';
 import { provisionVaultWorkspace } from './test-support/vault-retained-fixtures.js';
 import { prepareVaultHomes } from './vault-home-boot.js';
@@ -176,7 +178,7 @@ it('closes Vault User readers before both a resident writer and a cold final clo
     }
   }
   const writer = getControlStoreWorkerClient();
-  const reader = await writer.openInitializedUserReadDb(core.dataRoot, resident);
+  const reader = await openInitializedUserReadDb(writer, core.dataRoot, resident);
   reader.sqlite.close();
   await writer.vault(core, 'supply-repair', {});
   await warm(core);
