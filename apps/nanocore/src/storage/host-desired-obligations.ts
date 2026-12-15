@@ -198,6 +198,8 @@ export interface CoreHostJournalWriters {
   ) => { readonly state: string } | null | undefined;
   readonly readAuthoritativeReadyFacts: HostDesiredSyncObligationHooks['readAuthoritativeReadyFacts'];
   readonly verifyNativeHandoffReceipt?: HostDesiredSyncObligationHooks['verifyNativeHandoffReceipt'];
+  readonly verifyPhysicalEpochReplacementFence?: HostDesiredSyncObligationHooks['verifyPhysicalEpochReplacementFence'];
+  readonly verifyOperatorFenceAttestation?: HostDesiredSyncObligationHooks['verifyOperatorFenceAttestation'];
 }
 
 /** Settles one open retirement-inspection step and its linked consumption inside the Core tx. */
@@ -368,6 +370,7 @@ function resolveCoreExecutionStepBinding(
     readonly objectId: string;
     readonly meta: Record<string, unknown> | null;
     readonly requireOpen?: boolean | undefined;
+    readonly expectedImageReference?: string | undefined;
   }
 ): ResolvedCoreExecutionStepBinding {
   const rawRef = input.meta?.originalExecutionRef;
@@ -452,6 +455,32 @@ function resolveCoreExecutionStepBinding(
         kind: 'invalid',
         reason: `Core execution step target (${stepTargetId ?? 'missing'}) does not match target ${input.targetId}.`,
       };
+    }
+    if (input.expectedImageReference !== undefined) {
+      if (step.carriage.imageReference !== input.expectedImageReference) {
+        return {
+          kind: 'invalid',
+          reason: `Core execution step imageReference (${step.carriage.imageReference ?? 'missing'}) does not match spec imageReference ${input.expectedImageReference}.`,
+        };
+      }
+      const identityCheck = validatePreparedImageIdentityFromMeta(input.meta);
+      if (!identityCheck.ok) {
+        return { kind: 'invalid', reason: identityCheck.reason };
+      }
+      const expectedInputRefs = [
+        `artifact/v1:${identityCheck.identity.authoredArtifactId}:${identityCheck.identity.authoredArtifactVersion}:${identityCheck.identity.authoredContentDigest}`,
+        `image-input/v1:${identityCheck.identity.inputDigest}`,
+      ];
+      if (
+        step.control.inputRefs.length !== expectedInputRefs.length ||
+        step.control.inputRefs[0] !== expectedInputRefs[0] ||
+        step.control.inputRefs[1] !== expectedInputRefs[1]
+      ) {
+        return {
+          kind: 'invalid',
+          reason: `Core execution step (${executionId}/${stepId}) inputRefs do not match prepared image metadata.`,
+        };
+      }
     }
     if (input.requireOpen && (root.phase === 'closed' || step.state !== 'intent')) {
       return {
@@ -958,6 +987,12 @@ export function createCoreHostObligationHooks(
     },
     readAuthoritativeReadyFacts(targetId: string) {
       return writers.readAuthoritativeReadyFacts(targetId);
+    },
+    verifyPhysicalEpochReplacementFence(input) {
+      return writers.verifyPhysicalEpochReplacementFence?.(input) === true;
+    },
+    verifyOperatorFenceAttestation(input) {
+      return writers.verifyOperatorFenceAttestation?.(input) === true;
     },
     ...(writers.verifyNativeHandoffReceipt
       ? {
