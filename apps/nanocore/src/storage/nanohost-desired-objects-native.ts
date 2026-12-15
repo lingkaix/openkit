@@ -23,7 +23,7 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { assertControlProductWriter } from './control-product-writer.js';
-import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
+import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import {
   type DesiredAllocationTransition,
   type DesiredAuthoritativeReadyContext,
@@ -42,15 +42,11 @@ import {
   type ControlNanoHostDesiredObjectsInput,
   ControlNanoHostDesiredObjectsInputSchema,
   type ControlNanoHostDesiredObjectsResult,
-  ControlNanoHostDesiredObjectsResultSchema,
   doesRetainedExactStopCoverSandboxRequest,
   HOST_OBJECT_BLOB_MAX_BYTES,
-  type HostExternalDesiredWant,
-  HostExternalDesiredWantSchema,
   NanoHostDesiredObjectsRefusal,
   type StoredHostDesiredSyncCoordinates,
   type StoredNanoHostDesiredObject,
-  StoredNanoHostDesiredObjectSchema,
 } from './nanohost-desired-objects-codecs.js';
 import {
   hostDesiredObjects,
@@ -58,20 +54,6 @@ import {
   hostNativeHandoffOutbox,
   hostObjectBlobs,
 } from './nanohost-desired-objects-schema.js';
-
-export {
-  type ControlNanoHostDesiredObjectsInput,
-  ControlNanoHostDesiredObjectsInputSchema,
-  type ControlNanoHostDesiredObjectsResult,
-  ControlNanoHostDesiredObjectsResultSchema,
-  doesRetainedExactStopCoverSandboxRequest,
-  type HostExternalDesiredWant,
-  HostExternalDesiredWantSchema,
-  NanoHostDesiredObjectsRefusal,
-  type StoredHostDesiredSyncCoordinates,
-  type StoredNanoHostDesiredObject,
-  StoredNanoHostDesiredObjectSchema,
-};
 
 /** Authenticated Host observer context forwarded into in-transaction Core obligation checks. */
 export interface HostDesiredSyncObserver {
@@ -591,7 +573,7 @@ export function readNanoHostDesiredSet(
  * Verifies monotonic generation/seq, exact canonical digest on repeated seq, appliedRevision bound,
  * duplicate object IDs, active-object completeness, and observer receiptStoreId before any side effect.
  */
-export function validateHostObjectSyncEnvelope(input: {
+function validateHostObjectSyncEnvelope(input: {
   readonly currentRevision: number;
   readonly lastSync: StoredHostDesiredSyncCoordinates | null;
   readonly activeObjects: ReadonlyArray<{
@@ -716,7 +698,7 @@ export function readNanoHostObjectBlob(
 }
 
 /** Stored outbox row projected for fail-closed Native receiver verification and internal pump completion (R8, S4). */
-export interface StoredHostNativeHandoffOutboxRow {
+interface StoredHostNativeHandoffOutboxRow {
   readonly handoffId: string;
   readonly targetId: string;
   readonly objectId: string;
@@ -913,7 +895,7 @@ function assertNoReservedInternalSettlementMeta(
   }
 }
 
-export function validateHostDesiredObjectAdmission(
+function validateHostDesiredObjectAdmission(
   object: HostDesiredObject,
   settlementMeta?: Record<string, unknown> | null,
   originEpochId?: string | null,
@@ -3392,7 +3374,7 @@ export function applyNanoHostDesiredObjectsMutation(
  * Shared S4 per-kind status pre-validator for serving/dispatch routes (read-only; throws or classifies
  * identically to `apply-sync` without mutating SQLite).
  */
-export function validateHostObjectStatusForObject(
+function validateHostObjectStatusForObject(
   record: StoredNanoHostDesiredObject,
   status: HostObjectStatus,
   session: { readonly physicalEpoch: string; readonly appliedRevision: number }
@@ -3495,263 +3477,6 @@ export function validateHostObjectStatusForObject(
     }
   }
   return { disposition: 'accepted' };
-}
-
-/**
- * Extracts and recomputes the product digest from a frozen `host-desired-objects` command using
- * the exact same digest function (`sha256CanonicalJson`) used at write time (01:15Z SUP-ANSWER X6).
- * Returns `null` if the frozen command carries no product spec/mutation payload.
- */
-export function recomputeHostDesiredProductDigestFromFrozenCommand(
-  frozenCommand: unknown
-): string | null {
-  if (!isPlainRecord(frozenCommand)) return null;
-  const input = isPlainRecord(frozenCommand.input) ? frozenCommand.input : frozenCommand;
-  const mutation = isPlainRecord(input.mutation) ? input.mutation : input;
-  if (
-    mutation.kind === 'upsert' &&
-    isPlainRecord(mutation.object) &&
-    isPlainRecord(mutation.object.spec)
-  ) {
-    return sha256CanonicalJson(mutation.object.spec);
-  }
-  if (mutation.kind === 'admit-sandbox-allocation' && isPlainRecord(mutation.spec)) {
-    return sha256CanonicalJson(mutation.spec);
-  }
-  if (isPlainRecord(mutation.spec)) {
-    return sha256CanonicalJson(mutation.spec);
-  }
-  return null;
-}
-
-/**
- * W8 / X6 product readback for `host_desired_objects` and `host_desired_revisions` (01:15Z SUP-ANSWER X6).
- * - `originalKey.scope` is `targetId`; `originalKey.key` is `objectId` (admission) or `originalRequestId`.
- * - Recomputes product `specDigest` from `frozenCommand` when supplied (never compares transport `inputDigest`
- *   blindly against `spec_digest`); falls back to `expectedSpecDigest` when caller explicitly supplies a product digest.
- * - Retention guarantee (S3): forgotten rows remain in `host_desired_objects` (`want = 'forget'`, `forgotten_at` set)
- *   and are never deleted while history is live. Missing row proves non-commit ONLY when `writerRealEndObserved === true`
- *   AND target history is complete (target revision is not ahead of the highest retained `desired_revision`);
- *   otherwise returns `still-unknown`.
- */
-export function readbackHostDesiredObjectByOriginalKey(
-  sqlite: Database.Database,
-  originalKey: CoreWriteOriginalKey,
-  options?: {
-    readonly inputDigest?: string | undefined;
-    readonly frozenCommand?: unknown;
-    readonly expectedSpecDigest?: string | undefined;
-    readonly writerRealEndObserved?: boolean | undefined;
-  }
-): CoreWriteReadbackEvidence {
-  const targetId = originalKey.scope;
-  const key = originalKey.key;
-  const frozenMutation = (() => {
-    if (!isPlainRecord(options?.frozenCommand)) return null;
-    const input = isPlainRecord(options.frozenCommand.input)
-      ? options.frozenCommand.input
-      : options.frozenCommand;
-    return isPlainRecord(input.mutation) ? input.mutation : input;
-  })();
-
-  // B10 / B-P4 (W8 / D24 / D25): Subsequent `advance-want` / `withdraw` / `complete-handoff`
-  // operations are NEVER certified from mutable row columns or caller metadata. Without a deciding
-  // receipt in `idempotency_requests`, only non-commit (after writer real end) or still-unknown applies.
-  const isSubsequentMutationKey =
-    key.startsWith('advance-want:') ||
-    key.startsWith('withdraw:') ||
-    key.startsWith('withdraw-allocation:');
-  if (
-    isSubsequentMutationKey ||
-    frozenMutation?.kind === 'advance-want' ||
-    frozenMutation?.kind === 'withdraw-core-sandbox-allocation'
-  ) {
-    if (options?.writerRealEndObserved !== true) {
-      return {
-        kind: 'still-unknown',
-        originalKey,
-        reason: 'worker-alive',
-      };
-    }
-    return {
-      kind: 'still-unknown',
-      originalKey,
-      reason: 'incomplete-history',
-    };
-  }
-
-  const row = readNanoHostDesiredObject(sqlite, targetId, key);
-  const recomputedDigest = recomputeHostDesiredProductDigestFromFrozenCommand(
-    options?.frozenCommand
-  );
-  const expectedProductDigest = recomputedDigest ?? options?.expectedSpecDigest;
-  const reportDigest = expectedProductDigest ?? options?.inputDigest ?? '';
-
-  if (row) {
-    if (expectedProductDigest !== undefined && row.specDigest !== expectedProductDigest) {
-      return {
-        kind: 'input-conflict',
-        originalKey,
-        expectedDigest: expectedProductDigest,
-        observedDigest: row.specDigest,
-      };
-    }
-    return {
-      kind: 'committed',
-      originalKey,
-      inputDigest: reportDigest || row.specDigest,
-      historyComplete: true,
-      revision: row.desiredRevision,
-      receiptRef: `host-desired-object:${targetId}:${key}`,
-      stages: [{ stage: 'outer-core-sql', disposition: 'committed', originalKey }],
-    };
-  }
-
-  // S3 retention & W8 real-end check: missing row can only prove non-commit after observed writer exit
-  // AND on complete history (no deleted row leaving target revision ahead of retained desired_revision).
-  if (options?.writerRealEndObserved !== true) {
-    return {
-      kind: 'still-unknown',
-      originalKey,
-      reason: 'worker-alive',
-    };
-  }
-  const orm = drizzle(sqlite);
-  const revRow = orm.get<{ revision: number }>(
-    sql`SELECT revision FROM host_desired_revisions WHERE target_id = ${targetId}`
-  );
-  if (revRow && revRow.revision > 0) {
-    const stats = orm.get<{ count: number; maxRev: number | null }>(sql`
-      SELECT COUNT(*) AS count, MAX(desired_revision) AS maxRev
-      FROM host_desired_objects
-      WHERE target_id = ${targetId}
-    `);
-    if (!stats || stats.count === 0 || stats.maxRev === null || stats.maxRev < revRow.revision) {
-      return {
-        kind: 'still-unknown',
-        originalKey,
-        reason: 'incomplete-history',
-      };
-    }
-  }
-  return {
-    kind: 'proved-not-committed',
-    originalKey,
-    inputDigest: reportDigest,
-    historyComplete: true,
-  };
-}
-
-/**
- * W8 / B11 product readback for committed Host Syncs stored in `host_desired_revisions`.
- * Parses `sync:<epoch>:<generation>:<seq>` from `originalKey.key` (and recomputes the canonical
- * inventory digest from `frozenCommand` when present) and checks exact retained sync coordinates.
- */
-export function readbackHostDesiredSyncByOriginalKey(
-  sqlite: Database.Database,
-  originalKey: CoreWriteOriginalKey,
-  options?: {
-    readonly inputDigest?: string | undefined;
-    readonly frozenCommand?: unknown;
-    readonly writerRealEndObserved?: boolean | undefined;
-  }
-): CoreWriteReadbackEvidence {
-  const targetId = originalKey.scope;
-  const match = /^sync:([^:]+):(\d+):(\d+)$/.exec(originalKey.key);
-  if (!match) {
-    return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-  }
-  const epoch = match[1]!;
-  const generation = Number(match[2]!);
-  const seq = Number(match[3]!);
-
-  const expectedSyncDigest = (() => {
-    if (!isPlainRecord(options?.frozenCommand)) return undefined;
-    const payload = isPlainRecord(options.frozenCommand.payload)
-      ? options.frozenCommand.payload
-      : options.frozenCommand;
-    const input = isPlainRecord(payload.input) ? payload.input : payload;
-    const mutation = isPlainRecord(input.mutation) ? input.mutation : input;
-    if (mutation.kind === 'apply-sync' && isPlainRecord(mutation.inventory)) {
-      return sha256CanonicalJson(mutation.inventory);
-    }
-    return undefined;
-  })();
-
-  const revRow = drizzle(sqlite).get<{
-    revision: number;
-    lastSyncEpoch: string | null;
-    lastSyncGeneration: number | null;
-    lastSyncSeq: number | null;
-    lastSyncDigest: string | null;
-  }>(sql`
-    SELECT revision,
-           last_sync_epoch AS lastSyncEpoch,
-           last_sync_generation AS lastSyncGeneration,
-           last_sync_seq AS lastSyncSeq,
-           last_sync_digest AS lastSyncDigest
-    FROM host_desired_revisions
-    WHERE target_id = ${targetId}
-  `);
-
-  if (
-    revRow &&
-    revRow.lastSyncEpoch === epoch &&
-    revRow.lastSyncGeneration === generation &&
-    revRow.lastSyncSeq === seq
-  ) {
-    // B11 / D23: Matching coordinates without a retained Sync digest cannot prove commitment.
-    if (revRow.lastSyncDigest === null) {
-      return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-    }
-    if (expectedSyncDigest !== undefined && revRow.lastSyncDigest !== expectedSyncDigest) {
-      return {
-        kind: 'input-conflict',
-        originalKey,
-        expectedDigest: expectedSyncDigest,
-        observedDigest: revRow.lastSyncDigest,
-      };
-    }
-    return {
-      kind: 'committed',
-      originalKey,
-      inputDigest: expectedSyncDigest ?? options?.inputDigest ?? revRow.lastSyncDigest,
-      historyComplete: true,
-      revision: revRow.revision,
-      receiptRef: `host-desired-sync:${targetId}:${epoch}:${generation}:${seq}`,
-      stages: [
-        {
-          stage: 'outer-core-sql',
-          disposition: 'committed',
-          originalKey,
-          evidenceDigest: revRow.lastSyncDigest,
-        },
-      ],
-    };
-  }
-
-  // If a newer sync on the same or newer generation overwrote the single-slot sync coordinates,
-  // history for this older sync is incomplete (never fabricate non-commit).
-  if (
-    revRow &&
-    ((revRow.lastSyncGeneration !== null && revRow.lastSyncGeneration > generation) ||
-      (revRow.lastSyncEpoch === epoch &&
-        revRow.lastSyncGeneration === generation &&
-        revRow.lastSyncSeq !== null &&
-        revRow.lastSyncSeq > seq))
-  ) {
-    return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-  }
-
-  if (options?.writerRealEndObserved !== true) {
-    return { kind: 'still-unknown', originalKey, reason: 'worker-alive' };
-  }
-  return {
-    kind: 'proved-not-committed',
-    originalKey,
-    inputDigest: expectedSyncDigest ?? options?.inputDigest ?? '',
-    historyComplete: true,
-  };
 }
 
 /**

@@ -1,14 +1,4 @@
-import type { VerifiedWorkspaceCapture } from '../runtime/workspace-reconciliation-read.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
-import type { CoreWriteReadbackEvidence } from './core-write-original-key.js';
-import type {
-  AsyncReadResult,
-  BoundedSnapshotReadRequest,
-  CaptureGateReadRequest,
-  CoreWriteReadQueryMap,
-  CoreWriteReadQueryName,
-} from './core-write-reads.js';
-import type { OffMainReceiptReadbackInput } from './core-write-receipts.js';
 import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
 
 /**
@@ -82,32 +72,4 @@ export interface CoreWriteBackupTicketController {
   isScopePaused(databaseKey: string): boolean;
 
   activeTickets(databaseKey?: string): readonly CoreWriteBackupPauseTicket[];
-}
-
-/**
- * Single bounded off-Main reader entry for normal snapshot reads, capture-gate reads, and
- * post-exit receipt readback (A-P2, A-P5, Static Rule 5).
- * No Main-thread SQLite reads outside this entry.
- */
-export interface CoreWriteReaderEntry {
-  registerOpening(opening: CoreWriteOpeningRef, deadline: AbsoluteMonotonicDeadline): Promise<void>;
-
-  readSnapshot<QueryName extends CoreWriteReadQueryName>(
-    request: BoundedSnapshotReadRequest<QueryName>,
-    signal?: AbortSignal
-  ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>>;
-
-  readCaptureGate(
-    request: CaptureGateReadRequest,
-    signal?: AbortSignal
-  ): Promise<AsyncReadResult<readonly VerifiedWorkspaceCapture[]>>;
-
-  readReceipt(
-    request: OffMainReceiptReadbackInput,
-    signal?: AbortSignal
-  ): Promise<CoreWriteReadbackEvidence>;
-
-  drainAndRetireOpening(opening: CoreWriteOpeningRef): Promise<void>;
-
-  shutdown(): Promise<void>;
 }

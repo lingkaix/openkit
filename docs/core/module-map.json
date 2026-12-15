@@ -425,24 +425,28 @@
           "path": "apps/nanocore/src/storage/nanohost-desired-objects-native.ts",
           "exports": [
             "applyNanoHostDesiredObjectsMutation",
+            "HostDesiredSyncObligationHooks",
+            "HostDesiredSyncObserver",
+            "readNanoHostDesiredSet",
+            "readNanoHostDesiredObject",
+            "readNanoHostObjectBlob",
+            "readHostNativeHandoffOutboxRow",
+            "reconcileNativeHandoffOutboxInTx"
+          ]
+        },
+        {
+          "id": "P105",
+          "path": "apps/nanocore/src/storage/nanohost-desired-objects-codecs.ts",
+          "exports": [
             "ControlNanoHostDesiredObjectsInput",
             "ControlNanoHostDesiredObjectsInputSchema",
             "ControlNanoHostDesiredObjectsResult",
             "ControlNanoHostDesiredObjectsResultSchema",
-            "HostDesiredSyncObligationHooks",
-            "HostExternalDesiredWant",
-            "readNanoHostDesiredSet",
-            "readNanoHostDesiredObject",
-            "readNanoHostObjectBlob",
-            "NanoHostDesiredObjectsRefusal",
-            "StoredNanoHostDesiredObject",
             "doesRetainedExactStopCoverSandboxRequest",
+            "HostExternalDesiredWant",
+            "NanoHostDesiredObjectsRefusal",
             "StoredHostDesiredSyncCoordinates",
-            "HostDesiredSyncObserver",
-            "readbackHostDesiredObjectByOriginalKey",
-            "readbackHostDesiredSyncByOriginalKey",
-            "readHostNativeHandoffOutboxRow",
-            "reconcileNativeHandoffOutboxInTx"
+            "StoredNanoHostDesiredObject"
           ]
         },
         {

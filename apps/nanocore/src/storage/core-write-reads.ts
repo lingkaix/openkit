@@ -21,10 +21,8 @@ import type {
   ReaderGeneration,
 } from './core-write-ports.js';
 import type { readDurableOriginalCommitByRequestId } from './lifecycle-commit-p03.js';
-import type {
-  readNanoHostDesiredSet,
-  StoredNanoHostDesiredObject,
-} from './nanohost-desired-objects-native.js';
+import type { StoredNanoHostDesiredObject } from './nanohost-desired-objects-codecs.js';
+import type { readNanoHostDesiredSet } from './nanohost-desired-objects-native.js';
 import type { NanoHostEpochPlacement } from './nanohost-epoch-invalidation.js';
 import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-native.js';
 import type { NanoHostEpochInvalidation } from './nanohost-port.js';
