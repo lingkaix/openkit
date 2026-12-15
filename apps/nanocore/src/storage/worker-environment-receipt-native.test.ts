@@ -32,6 +32,7 @@ import {
 import { operationRequest } from '../test-support/operation-request.js';
 import {
   type FixtureEffect,
+  preparationHostInventory,
   preparationImagePeer,
 } from '../test-support/preparation-image-peer.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
@@ -41,6 +42,7 @@ import {
   publishWorkspaceOwnerMembership,
 } from '../workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
+import { isCoreWriteWireCommandEnvelope } from './core-write-ports.js';
 import { openCoreDb, openUserDb, openWorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 
@@ -262,7 +264,9 @@ async function fixture(kind: Kind) {
       return { state: 'purged', storageRef: (request.input as { storageRef: string }).storageRef };
     throw new Error('Unexpected external Worker environment effect.');
   });
-  const dispatch = preparationImagePeer(coreDb, effects);
+  const inventory = preparationHostInventory();
+  const connectPeer = () => preparationImagePeer(coreDb, effects, undefined, inventory);
+  let dispatch = connectPeer();
   // Image settlements and storage attachments are retained by the admitted NanoHost owner; the injected
   // peer is a connected ready target, so its image results settle there.
   let nanoHostStorage = await openTestNativeImagePeer(coreDb);
@@ -468,7 +472,10 @@ async function fixture(kind: Kind) {
     await shutdownControlStoreWorkerClient();
     nanoHostStorage = await reopenAdmittedTestNanoHost(coreDb);
     const reopened = new FsStore({ dataRoot });
-    return { store: reopened, app: makeApp(reopened) };
+    dispatch = connectPeer();
+    const app = makeApp(reopened);
+    await dispatch.syncInventory();
+    return { store: reopened, app };
   };
   return {
     kind,
@@ -739,6 +746,43 @@ it.each(kinds)(
   }
 );
 
+/** A lost ACK permits reattachment to the original file and off-Main reads only. */
+function expectNoCommandRepost(since: number) {
+  const original = new Map<string, Record<string, unknown>>();
+  for (const frame of faults.posts.slice(0, since)) {
+    if (
+      isCoreWriteWireCommandEnvelope(frame) &&
+      frame.command.operation === 'open' &&
+      typeof frame.command.database === 'string'
+    )
+      original.set(frame.command.database, frame.command);
+  }
+  const reposts: unknown[] = [];
+  for (const frame of faults.posts.slice(since)) {
+    if (
+      isCoreWriteWireCommandEnvelope(frame) &&
+      frame.command.operation === 'open' &&
+      typeof frame.command.database === 'string'
+    ) {
+      const prior = original.get(frame.command.database);
+      expect(prior).toBeDefined();
+      expect(frame.command).toEqual({ ...prior, create: false });
+      continue;
+    }
+    if (
+      frame &&
+      typeof frame === 'object' &&
+      'kind' in frame &&
+      (frame.kind === 'read-product-readback' ||
+        frame.kind === 'read-register-opening' ||
+        frame.kind === 'read-snapshot')
+    )
+      continue;
+    reposts.push(frame);
+  }
+  expect(reposts).toHaveLength(0);
+}
+
 it.each(kinds)(
   'preserves every %s public receipt and maintenance FULL prefix under genuine lost ACK without effect repeat',
   async (kind) => {
@@ -748,6 +792,7 @@ it.each(kinds)(
       const gate = new Int32Array(faults.gate);
       Atomics.store(gate, 1, stage);
       let finished = false;
+      const effectsBeforeRequest = f.effects.mock.calls.length;
       const pending = observed(
         f.call().finally(() => {
           finished = true;
@@ -770,14 +815,16 @@ it.each(kinds)(
         // surface still becomes the exact handle; the killed writer host ends in-process
         // resolution by design, exactly like the process loss it stands for.
         expect(outcome.value.status).toBe(202);
-        expect(faults.posts).toHaveLength(posts);
+        expectNoCommandRepost(posts);
+        expect(f.effects).toHaveBeenCalledTimes(effects);
         expect(f.rows()).toEqual(receipt);
         release();
         const handle = (await outcome.value.json()) as { turnId: string; workspaceId: string };
         const warm = await f.call();
         expect(warm.status).toBe(202);
         expect(await warm.json()).toEqual(handle);
-        expect(faults.posts).toHaveLength(posts);
+        expectNoCommandRepost(posts);
+        expect(f.effects).toHaveBeenCalledTimes(effects);
         expect(f.rows()).toEqual(receipt);
         const cold = await f.cold();
         const coldReplay = await f.call(cold.app);
@@ -796,22 +843,26 @@ it.each(kinds)(
         );
         const settled = f.snapshot(cold.store);
         const settledEffects = f.effects.mock.calls.length;
+        expect(
+          f.effects.mock.calls.slice(effectsBeforeRequest).map(([request]) => request.kind)
+        ).toEqual(['image.acquire', 'image.inspect']);
         const settledPosts = faults.posts.length;
         const again = await f.call(cold.app);
         expect(again.status).toBe(202);
-        expect(faults.posts).toHaveLength(settledPosts);
+        expectNoCommandRepost(settledPosts);
         expect(f.rows()).toEqual(receipt);
         expect(f.snapshot(cold.store)).toEqual(settled);
         expect(f.effects).toHaveBeenCalledTimes(settledEffects);
         continue;
       }
       expect(outcome.value.status).toBeGreaterThanOrEqual(400);
-      expect(faults.posts).toHaveLength(posts);
+      expectNoCommandRepost(posts);
+      expect(f.effects).toHaveBeenCalledTimes(effects);
       expect(f.rows()).toEqual(receipt);
       release();
       const warm = await f.call();
       expect(warm.status).toBe(200);
-      expect(faults.posts).toHaveLength(posts);
+      expectNoCommandRepost(posts);
       expect(f.rows()).toEqual(receipt);
       expect(f.snapshot()).toEqual(product);
       expect(f.effects).toHaveBeenCalledTimes(effects);
