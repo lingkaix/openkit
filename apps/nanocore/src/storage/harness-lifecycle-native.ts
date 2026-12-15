@@ -30,6 +30,7 @@ import {
 import { controlStoreDriverFailure } from './control-store-config.js';
 import { presentControlFacts } from './control-store-input.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
+import { PARTICIPANT_OWNER } from './core-journal-obligations.js';
 import { bindWorkspaceSqlite, type CoreDb, readWorkspaceLifecycle } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import {
@@ -48,36 +49,7 @@ import {
   reserveSandboxDeleteRepeatInTransaction,
   resolveWorkerStorageWriterHoldInTransaction,
 } from './sandbox-allocation-native.js';
-import {
-  adoptIdleSandboxInTransaction,
-  bindIdleParticipantInTransaction,
-  closeSandboxParticipantInTransaction,
-  joinSandboxParticipantInTransaction,
-  settleP3UnknownOperationInTransaction,
-  settleParticipantRun,
-  withdrawOrContradictP3InspectionInTransaction,
-} from './sandbox-participant-native.js';
-import {
-  beginSandboxStopInTransaction,
-  completeSandboxStopAtomicInTransaction,
-} from './sandbox-stop-atomic.js';
-import { recordSandboxTurnAdmission, recordSandboxTurnSession } from './sandbox-turn-admission.js';
-
-export const PARTICIPANT_OWNER: records.NanoHostParticipantOwner =
-  Object.freeze<records.NanoHostParticipantOwner>({
-    bindParticipant: bindIdleParticipantInTransaction,
-    settleParticipantRun,
-    joinParticipant: (sqlite, input) => joinSandboxParticipantInTransaction(sqlite, input),
-    closeParticipant: (sqlite, input) => closeSandboxParticipantInTransaction(sqlite, input),
-    withdrawP3Inspection: (sqlite, input) =>
-      withdrawOrContradictP3InspectionInTransaction(sqlite, input),
-    settleP3Operation: (sqlite, input) => settleP3UnknownOperationInTransaction(sqlite, input),
-    beginSandboxStop: (sqlite, input) => beginSandboxStopInTransaction(sqlite, input),
-    completeSandboxStop: (sqlite, input) => completeSandboxStopAtomicInTransaction(sqlite, input),
-    recordTurnAdmission: (sqlite, input, participantId, timestamp) =>
-      recordSandboxTurnAdmission(sqlite, input, participantId, timestamp),
-    recordTurnSession: (sqlite, input) => recordSandboxTurnSession(sqlite, input),
-  });
+import { adoptIdleSandboxInTransaction } from './sandbox-participant-native.js';
 
 /** Applies a Harness tuple on the admitted owner. Mixed decisions require the Core binding. */
 export function applyControlHarnessLifecycle(
