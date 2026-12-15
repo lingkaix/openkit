@@ -490,7 +490,7 @@ impl ReceiptStore {
         {
             return Err(invalid());
         }
-        self.commit_retire_on_disk(req_id)
+        self.commit_retire_on_disk(req_id).map_err(|(_, err)| err)
     }
 
     pub(super) fn guarded_write_admitted(

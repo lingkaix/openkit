@@ -1109,19 +1109,28 @@ impl ReceiptStore {
         ))
     }
 
-    /// Commits a proved retirement on disk (identity pin + unlink + dir sync) via `ReceiptFs`.
-    fn commit_retire_on_disk(&mut self, request_id: &str) -> io::Result<()> {
+    /// Commits a proved retirement on disk (identity pin + unlink + dir sync) via `ReceiptFs`,
+    /// distinguishing an identity-write failure (which makes the shared identity uncertain for
+    /// every key) from a post-identity receipt unlink/sync failure.
+    fn commit_retire_on_disk(
+        &mut self,
+        request_id: &str,
+    ) -> Result<(), (bool, io::Error)> {
         if !self.identity.retired_in_current_epoch.contains(request_id) {
             let mut next = self.identity.clone();
             next.retired_in_current_epoch.insert(request_id.to_owned());
-            self.write_identity(next)?;
+            self.write_identity(next).map_err(|err| (true, err))?;
         }
-        self.fs.remove_file(&self.record_path(request_id))?;
+        self.fs
+            .remove_file(&self.record_path(request_id))
+            .map_err(|err| (false, err))?;
         #[cfg(test)]
         if super::test_points::consume_fail_ack_dir_sync_once() {
-            return Err(io::Error::other("injected ack directory sync failure"));
+            return Err((false, io::Error::other("injected ack directory sync failure")));
         }
-        self.fs.sync_dir(&self.root, &self.directory)
+        self.fs
+            .sync_dir(&self.root, &self.directory)
+            .map_err(|err| (false, err))
     }
 
     /// Verifies that a retired record is unlinked, staging-free, and recorded in synced identity
@@ -3381,10 +3390,17 @@ impl SharedReceiptStore {
                             reply.send(Err(invalid()));
                             continue;
                         }
-                        if let Err(err) = writer.store.commit_retire_on_disk(&req_id) {
-                            let id_ok = guard.verify_identity(&writer.store).is_ok();
+                        if let Err((identity_write_failed, err)) =
+                            writer.store.commit_retire_on_disk(&req_id)
+                        {
+                            let id_ok = !identity_write_failed
+                                && guard.verify_identity(&writer.store).is_ok();
                             guard.publish_quarantined(
-                                "receipt_retire_sync_failed",
+                                if identity_write_failed {
+                                    "receipt_retire_identity_write_failed"
+                                } else {
+                                    "receipt_retire_sync_failed"
+                                },
                                 Some(writer.store.identity.clone()),
                                 id_ok,
                             );
