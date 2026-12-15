@@ -2686,9 +2686,13 @@ export function createCoreWriteEntry<
             progressCopy.openingHash) ||
           (command.operation === 'item' &&
             !progressCopy.itemUsed &&
-            command.input.item.type === 'status' &&
-            command.input.item.id === progressCopy.itemId &&
-            command.input.item.turnId === progressCopy.turnId &&
+            (('item' in command.input &&
+              command.input.item.type === 'status' &&
+              command.input.item.id === progressCopy.itemId &&
+              command.input.item.turnId === progressCopy.turnId) ||
+              ('stagedItem' in command.input &&
+                command.input.stagedItem.id === progressCopy.itemId &&
+                command.input.stagedItem.turnId === progressCopy.turnId)) &&
             command.input.category === progressCopy.category))
           ? progressCopy
           : undefined;

@@ -2229,7 +2229,7 @@ export type ControlWorkerReply = {
   | {
       readonly status: 'ok';
       readonly operation: 'item';
-      readonly result: ControlItemAppend['item'];
+      readonly result: Extract<ControlItemAppend, { item: unknown }>['item'];
     }
   | {
       readonly status: 'ok';

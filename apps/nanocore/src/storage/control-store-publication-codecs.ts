@@ -63,14 +63,34 @@ export const ControlPublicationInputSchema = z
 /** Entry-only publication; no metadata or outcome mutation is admitted. */
 export type ControlPublicationInput = z.infer<typeof ControlPublicationInputSchema>;
 
-/** Complete addressed Item intent; heads and durable bytes are resolved by the native owner. */
-export const ControlItemAppendSchema = z
+/** Staged descriptor for an oversized Item body externalized before the R2 command size cap (P3). */
+export const StagedControlItemAppendSchema = z
   .object({
-    item: ItemSchema,
-    category: ControlPublicationInputSchema.shape.category.optional(),
-    artifactCommit: ArtifactVersionCommitSchema.optional(),
+    id: z.string().min(1),
+    turnId: z.string().min(1),
+    capacityEligible: z.boolean(),
+    content: ControlProductEntrySchema.shape.content,
+    publication: ControlProductEntrySchema.shape.publication,
   })
   .strict();
+
+/** Complete addressed Item intent; heads and durable bytes are resolved by the native owner. */
+export const ControlItemAppendSchema = z.union([
+  z
+    .object({
+      item: ItemSchema,
+      category: ControlPublicationInputSchema.shape.category.optional(),
+      artifactCommit: ArtifactVersionCommitSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      stagedItem: StagedControlItemAppendSchema,
+      category: ControlPublicationInputSchema.shape.category.optional(),
+      artifactCommit: ArtifactVersionCommitSchema.optional(),
+    })
+    .strict(),
+]);
 export type ControlItemAppend = z.infer<typeof ControlItemAppendSchema>;
 
 /** Closed original command partitions whose terminal publication can own their receipt. */

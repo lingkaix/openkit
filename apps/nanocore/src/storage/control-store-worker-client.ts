@@ -1103,7 +1103,9 @@ interface ControlPublicationIdentity {
 }
 
 /** Recognizes current decision Items and bounded terminal control projections. */
-function isControlCapacityItem(item: ControlItemAppend['item']): boolean {
+function isControlCapacityItem(
+  item: Extract<ControlItemAppend, { item: unknown }>['item']
+): boolean {
   return (
     item.type === 'approval-decision' ||
     item.type === 'user-input-response' ||
@@ -1134,8 +1136,13 @@ function isControlCapacityCommand(command: ControlWorkerCommand): boolean {
     case 'workspace-deletion':
       return command.input.stage === 'complete';
     case 'item':
-      return isControlCapacityItem(command.input.item);
+      return 'stagedItem' in command.input
+        ? command.input.stagedItem.capacityEligible
+        : isControlCapacityItem(command.input.item);
     case 'event': {
+      if ('stagedEvent' in command.input) {
+        return command.input.stagedEvent.capacityEligible;
+      }
       const data = command.input.event.data;
       return (
         data.type === 'turn-completed' ||
@@ -2411,8 +2418,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         : 0;
       const progressCopy: ProgressCopyCredit | undefined = progressPublication && {
         database,
-        itemId: progressPublication.item.id,
-        turnId: progressPublication.item.turnId,
+        itemId:
+          'stagedItem' in progressPublication
+            ? progressPublication.stagedItem.id
+            : progressPublication.item.id,
+        turnId:
+          'stagedItem' in progressPublication
+            ? progressPublication.stagedItem.turnId
+            : progressPublication.item.turnId,
         category: progressPublication.category,
         openingHash: commandInputHash(target),
         active: true,
@@ -7087,7 +7100,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     database: string,
     input: ControlItemAppend,
     mcpCall?: ControlMcpItemCall
-  ): Promise<ControlItemAppend['item']> {
+  ): Promise<Extract<ControlItemAppend, { item: unknown }>['item']> {
     input = freezeEntry(input);
     try {
       const reply = await this.entry.execute({
@@ -7598,17 +7611,20 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     database: string,
     input: ControlGenerativePresentation
   ): Promise<string> {
-    input = freezeEntry(input);
     return this.runOperation(
       async () => {
-        // The domain JSON may contain a 2-MiB data model; it uses the existing binary account, never a larger envelope.
-        const copiedInput = this.entry.copyPublicInput(database, input);
-        const json = JSON.stringify(copiedInput);
-        const wire = {
+        // The domain JSON may contain a >512 KiB data model; materialize it into the binary
+        // materialParts account before the bounded R2 command envelope check (P3).
+        const json = JSON.stringify(input);
+        const byteLength = Buffer.byteLength(json, 'utf8');
+        if (byteLength > CONTROL_PRODUCT_LIMITS.immutableBodyBytes) {
+          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+        }
+        const wire = freezeEntry({
           workspaceId: input.presentation.workspaceId,
           turnId: input.presentation.turnId,
-          byteLength: Buffer.byteLength(json),
-        };
+          byteLength,
+        });
         try {
           const reply = await this.entry.execute(
             { operation: 'generative-presentation', database, input: wire },
