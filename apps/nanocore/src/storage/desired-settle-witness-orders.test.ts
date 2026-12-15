@@ -9,14 +9,12 @@ import {
 } from '../config/runtime-config.js';
 import { commandRequestExpiresAt, commandRequestKey } from '../lib/store.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { openCoreDb, openWorkspaceReadDb } from '../storage/db.js';
-import { ensureLayout } from '../storage/fs-layout.js';
-import {
-  readDurableOriginalCommitByKey,
-  readDurableOriginalCommitByRequestId,
-} from '../storage/lifecycle-commit-p03.js';
-import { applyMigrations } from '../storage/migrate.js';
-import { retainedTurnAgent } from '../storage/workspace-agent-native.js';
+import * as attempts from '../runtime/execution-attempt-records.js';
+import { commandInputHash } from '../runtime/idempotent-command.js';
+import type * as harnessRecords from '../runtime/nanohost-harness.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target.js';
+import * as productOwners from '../runtime/product-turn-start.js';
+import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-bindings.js';
 import {
   currentAdmittedTestNanoHostOwner,
   readAdmittedTestNanoHost,
@@ -39,12 +37,14 @@ import {
   withStockNanoHostStopPeer,
 } from '../test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import * as attempts from './execution-attempt-records.js';
-import { commandInputHash } from './idempotent-command.js';
-import type * as harnessRecords from './nanohost-harness.js';
-import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
-import * as productOwners from './product-turn-start.js';
-import { getWorkerStorageBindingForSandbox } from './worker-storage-bindings.js';
+import { openCoreDb, openWorkspaceReadDb } from './db.js';
+import { ensureLayout } from './fs-layout.js';
+import {
+  readDurableOriginalCommitByKey,
+  readDurableOriginalCommitByRequestId,
+} from './lifecycle-commit-p03.js';
+import { applyMigrations } from './migrate.js';
+import { retainedTurnAgent } from './workspace-agent-native.js';
 
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
@@ -83,7 +83,7 @@ describe('desired-settle S6 bridge order', () => {
     const witness = await import('../test-support/desired-settle-witness-modeled.js');
     let peerSession:
       | {
-          dispatch: import('./nanohost-session-dispatch.js').NanoHostSessionDispatch;
+          dispatch: import('../runtime/nanohost-session-dispatch.js').NanoHostSessionDispatch;
           client: ClientHttp2Session;
           connectionId: string;
         }

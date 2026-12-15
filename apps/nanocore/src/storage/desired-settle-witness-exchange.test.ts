@@ -5,31 +5,31 @@ import { join } from 'node:path';
 import { canonicalJsonText } from '@openkit/protocol';
 import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
 import { afterEach, expect, it, onTestFinished } from 'vitest';
-import { commandInputHash } from '../storage/control-store-input.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
-  observeReceiptPump,
-  refuseIdleReceipt,
-} from '../storage/core-write-idle-receipt.fixture.js';
-import { openCoreDb, serverStoragePath } from '../storage/db.js';
-import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { applyMigrations } from '../storage/migrate.js';
-import { readNanoHostDesiredSet } from '../storage/nanohost-desired-objects-native.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
-import { currentAdmittedTestNanoHostStorage } from '../test-support/admitted-nanohost.js';
-import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
-import { writeOpenCoreIdleDeleteIntent } from '../test-support/open-core-idle-delete.js';
-import { disposeTestStore } from '../test-support/store.js';
-import { localCoreJournalIntent, readCoreIdleDeleteReceipt } from './core-journal-records.js';
+  localCoreJournalIntent,
+  readCoreIdleDeleteReceipt,
+} from '../runtime/core-journal-records.js';
 import {
   CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
   retirementInspectionRef,
   writeRetirementInspectionStep,
-} from './execution-journal.js';
-import { workerEnvironmentEffectRequestId } from './nanohost-effect-identity.js';
-import { createNanoHostObjectExchange } from './nanohost-object-exchange.js';
+} from '../runtime/execution-journal.js';
+import { workerEnvironmentEffectRequestId } from '../runtime/nanohost-effect-identity.js';
+import { createNanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
+import { currentAdmittedTestNanoHostStorage } from '../test-support/admitted-nanohost.js';
+import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
+import { writeOpenCoreIdleDeleteIntent } from '../test-support/open-core-idle-delete.js';
+import { disposeTestStore } from '../test-support/store.js';
+import { commandInputHash } from './control-store-input.js';
+import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import { observeReceiptPump, refuseIdleReceipt } from './core-write-idle-receipt.fixture.js';
+import { openCoreDb, serverStoragePath } from './db.js';
+import { readDataRootLayoutMarker } from './fs-layout.js';
+import { applyMigrations } from './migrate.js';
+import { readNanoHostDesiredSet } from './nanohost-desired-objects-native.js';
+import { nativeProductScope } from './workspace-file-records.js';
 
 const TEST_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000099';
 const PRIOR_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000091';
