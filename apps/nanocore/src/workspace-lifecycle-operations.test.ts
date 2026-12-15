@@ -23,6 +23,7 @@ import { SimulatedTurnExecutor } from './lib/simulator.js';
 import { FsStore } from './lib/store.js';
 import { createOperationInvocation } from './operation-composition.js';
 import { registerOperationJsonRoutes } from './operation-json-routes.js';
+import { executeGoalOperation } from './runtime/goal-owner.js';
 import { claimNanoHostIdleSandboxDrain } from './runtime/nanohost-harness.js';
 import { getWorkerStorageBinding } from './runtime/worker-storage-binding-records.js';
 import { workerStorageDefaultWorkSlotRef } from './runtime/worker-storage-bindings.js';
@@ -35,11 +36,16 @@ import { observeCoreWriteEntry } from './storage/core-write-test-points.js';
 import { openCoreDb, openWorkspaceDb, readWorkspaceLifecycle } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
+import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
 import { WORKSPACE_BACKUP_POLICY } from './storage/workspace-backup.js';
 import {
   type WorkspaceBackupManifest,
   withVerifiedWorkspaceBackupBundle,
 } from './storage/workspace-backup-bundle.js';
+import {
+  commitWorkspaceLifecycle,
+  runWorkspaceLifecycleExclusive,
+} from './storage/workspace-lifecycle.js';
 import {
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -867,6 +873,74 @@ it('W5/S12 (Grok 01): a retained Stopped Sandbox does not prevent re-archive', a
   }
 });
 
+it('W4/W5 refuses an ordinary Goal submitted on the still-open Workspace after Core archive', async () => {
+  const f = await fixture();
+  const db = openWorkspaceDb(f.dataRoot, f.workspaceId);
+  const actor = { kind: 'local', userId: 'usr_00000000-0000-7000-8000-000000000001' } as const;
+  const input = {
+    workspaceId: f.workspaceId,
+    requestId: randomUUID(),
+    intent: 'Original queued Goal',
+  };
+  const client = getControlStoreWorkerClient();
+  const submit = client.goal.bind(client);
+  const posts: string[] = [];
+  const detach = observeCoreWriteEntry((event) => {
+    if (event.kind === 'post' && (event.operation === 'goal' || event.operation === 'close'))
+      posts.push(event.operation);
+  });
+  const queued = vi.spyOn(client, 'goal').mockImplementationOnce(async (database, command) => {
+    // The public owner has opened this Workspace. Commit the two real registry edges
+    // before submitting its original command, without retiring that opening.
+    posts.length = 0;
+    const owner = { coreDb: f.coreDb, workspaceId: f.workspaceId };
+    await runWorkspaceLifecycleExclusive(owner, async (freeze) => {
+      const active = readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)!;
+      expect(active.state).toBe('active');
+      const archiving = await commitWorkspaceLifecycle(owner, freeze, 'W4', active, {
+        actor,
+        deleteAfter: false,
+      });
+      await commitWorkspaceLifecycle(owner, freeze, 'W5', archiving);
+    });
+    expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)?.state).toBe('archived');
+    return submit(database, command);
+  });
+  const create = () => executeGoalOperation('goal.create', input, { actor }, f.store, db);
+  const rows = () => ({
+    goals: db.sqlite.prepare('SELECT goal_id FROM goals').all(),
+    receipts: db.sqlite
+      .prepare("SELECT request_key FROM idempotency_requests WHERE command_name='goal.create'")
+      .all(),
+  });
+  try {
+    expect(rows()).toEqual({ goals: [], receipts: [] });
+    const outcome = await create().then(
+      () => 'accepted',
+      (error: unknown) => error
+    );
+    expect(queued).toHaveBeenCalledTimes(1);
+    expect(posts).toEqual(['goal']);
+    expect({ outcome, ...rows() }).toMatchObject({
+      outcome: { code: 'precondition', commit: 'not-committed' },
+      goals: [],
+      receipts: [],
+    });
+    const reopened = await f.app.request(
+      ...operationRequest('workspace.unarchive', { workspaceId: f.workspaceId })
+    );
+    expect(reopened.status, await reopened.clone().text()).toBe(200);
+    expect((await create()).goal?.intent).toBe(input.intent);
+    expect(rows().goals).toHaveLength(1);
+    expect(rows().receipts).toHaveLength(1);
+  } finally {
+    queued.mockRestore();
+    detach();
+    if (db.sqlite.open) db.sqlite.close();
+    await f.close();
+  }
+});
+
 it('W5/S12 rejects the original archive reference after a new freeze on the same opening', async () => {
   const f = await fixture();
   const client = getControlStoreWorkerClient();
@@ -1177,9 +1251,9 @@ it('lets the non-admin owner complete W8, retains private history and refuses re
     expect((await recover()).status).toBe(401);
     expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)).toEqual(registry);
     expect(listServerAuditEvents(f.coreDb)).toEqual(audits);
-    expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspaceId)).toBe(
-      true
-    );
+    expect(
+      isWorkspaceMutationGateClosed(getControlStoreWorkerClient(), f.dataRoot, f.workspaceId)
+    ).toBe(true);
   } finally {
     await f.close();
   }
@@ -1282,9 +1356,9 @@ it('keeps terminal W8 closed over unreviewed bytes after restart and exact repla
       )
     );
     expect(write.ok).toBe(false);
-    expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspaceId)).toBe(
-      true
-    );
+    expect(
+      isWorkspaceMutationGateClosed(getControlStoreWorkerClient(), f.dataRoot, f.workspaceId)
+    ).toBe(true);
     rmSync(workspaceRoot, { recursive: true });
     const replay = await remove(restarted);
     expect(replay.status, await replay.clone().text()).toBe(200);
