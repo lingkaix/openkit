@@ -1,6 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import { setImmediate as yieldMain } from 'node:timers/promises';
 import type { Item } from '@openkit/protocol';
+import { BootConfigError } from './config/mode.js';
 import { type FsStore, StoreRecordNotFoundError } from './lib/store.js';
 import { OperationError } from './operation-error.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
@@ -157,5 +158,10 @@ export async function readThreadReceiptMembership(
   );
   if (result.state === 'ready') return result.value;
   if (result.reason === 'missing') return [];
+  if (result.reason === 'migration-failed')
+    throw new BootConfigError(
+      'migration_failed',
+      'The User migration ledger requires offline handling.'
+    );
   throw new OperationError('operation_storage_unavailable', 'User receipts are unavailable.', 503);
 }
