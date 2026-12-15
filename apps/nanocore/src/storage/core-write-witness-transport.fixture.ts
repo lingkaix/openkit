@@ -32,14 +32,7 @@ export async function channel() {
   const f = await transport(ttl);
   const peer = await f.connectPeer();
   expect(await peer.admit()).toMatchObject({ ok: true, connectionGeneration: 1 });
-  const timer = vi.spyOn(globalThis, 'setTimeout');
-  const renewals = () => timer.mock.calls.filter(([, duration]) => duration === ttl).length;
-  onTestFinished(() => {
-    timer.mock.calls.forEach(([, duration], i) => {
-      if (duration === ttl) clearTimeout(timer.mock.results[i]!.value);
-    });
-    timer.mockRestore();
-  });
+  const renewals = observeHostLeaseRenewals(ttl);
   await peer.ready(1);
   expect(renewals()).toBeGreaterThan(0);
   const rows = () => f.core.sqlite.prepare('SELECT * FROM host_desired_revisions').all();
@@ -178,4 +171,16 @@ export async function transport(hostLeaseTtlMs = 60000) {
     };
   }
   return { ...f, authority, connectPeer, dispatch };
+}
+
+export function observeHostLeaseRenewals(ttl: number) {
+  const timer = vi.spyOn(globalThis, 'setTimeout');
+  const renewals = () => timer.mock.calls.filter(([, duration]) => duration === ttl).length;
+  onTestFinished(() => {
+    timer.mock.calls.forEach(([, duration], i) => {
+      if (duration === ttl) clearTimeout(timer.mock.results[i]!.value);
+    });
+    timer.mockRestore();
+  });
+  return renewals;
 }

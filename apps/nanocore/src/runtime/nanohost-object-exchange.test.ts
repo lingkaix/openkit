@@ -10,6 +10,13 @@ import {
 } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
+import {
+  acquire,
+  openImageSession,
+  objectId as preparedId,
+  success,
+} from '../storage/core-write-witness-image.fixture.js';
+import { observeHostLeaseRenewals } from '../storage/core-write-witness-transport.fixture.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
   ControlNanoHostDesiredObjectsResultSchema,
@@ -1964,114 +1971,28 @@ describe('nanohost desired objects store and exchange', () => {
   });
 
   it('A9-a: rejects image.acquire succeeded status with invalid digest atomically without leaving lastStatus, seq, or health callback', async () => {
-    const { coreDb, deploymentId, storage } = await openTestStorage();
-    try {
-      const targetId = 'host-1';
-      const physicalConnection = {};
-      let leaseRenewals = 0;
-      const readiness = {
-        connectionId: randomUUID(),
-        targetId,
-        identityId: targetId,
-        deploymentId,
-        connectionGeneration: 1,
-        physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: storage,
-      };
-      const exchange = createNanoHostObjectExchange({
-        requireExchangeReadiness: () => readiness,
-        readCurrentReadiness: () => readiness,
-        readFallbackTargetId: () => targetId,
-        readNativeStorage: () => storage,
-        readCoreDb: () => coreDb,
-        onHealthySync: () => {
-          leaseRenewals += 1;
-        },
-        readSettledPreparedImage: async () => null,
-        settlePreparedImage: async () => {},
-        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
-      });
-
-      const objectId = 'a'.repeat(64);
-      await exchange.admitImageObject({
-        objectId,
-        operation: 'image.acquire',
-        spec: { operation: 'acquire', imageReference: `ghcr.io/openkit/worker@${TEST_DIGEST}` },
-        settlementMeta: {
-          operation: 'image.acquire',
-          authoredArtifactId: 'art-a9a',
-          authoredArtifactVersion: 1,
-          authoredContentDigest: TEST_DIGEST,
-          inputDigest: TEST_DIGEST,
-        },
-      });
-
-      await expect(
-        exchange.exchange(
-          physicalConnection,
-          new TextEncoder().encode(
-            JSON.stringify({
-              schemaVersion: 1,
-              session: {
-                physicalEpoch: TEST_EPOCH,
-                connectionGeneration: 1,
-                receiptStoreId: TEST_STORE,
-              },
-              seq: 1,
-              appliedRevision: 1,
-              health: { status: 'healthy', ownerReviewLagMs: 0 },
-              objects: [
-                {
-                  id: objectId,
-                  kind: 'image',
-                  phase: 'succeeded',
-                  attempt: 1,
-                  result: { digest: 'not-a-digest' },
-                },
-              ],
-            })
-          )
-        )
-      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
-
-      const afterBad = exchange.readDesiredObject(targetId, objectId);
-      expect(afterBad?.lastStatus).toBeNull();
-      expect(afterBad?.lastObservedSeq).toBeNull();
-      expect(afterBad?.want).toBe('run');
-      expect(leaseRenewals).toBe(0);
-
-      // A corrected resend with the same seq=1 must succeed because the rejected Sync left no seq trace.
-      const corrected = await exchange.exchange(
-        physicalConnection,
-        new TextEncoder().encode(
-          JSON.stringify({
-            schemaVersion: 1,
-            session: {
-              physicalEpoch: TEST_EPOCH,
-              connectionGeneration: 1,
-              receiptStoreId: TEST_STORE,
-            },
-            seq: 1,
-            appliedRevision: 1,
-            health: { status: 'healthy', ownerReviewLagMs: 0 },
-            objects: [
-              {
-                id: objectId,
-                kind: 'image',
-                phase: 'succeeded',
-                attempt: 1,
-                result: { digest: TEST_DIGEST },
-              },
-            ],
-          })
-        )
-      );
-      expect(corrected.objects[0]?.want).toBe('forget');
-      expect(leaseRenewals).toBe(1);
-    } finally {
-      coreDb.sqlite.close();
-    }
+    const ttl = 79129;
+    const renewals = observeHostLeaseRenewals(ttl);
+    const f = await openImageSession(undefined, ttl);
+    const { send } = await acquire(f);
+    const admitted = await send();
+    const baseline = renewals();
+    expect(baseline).toBeGreaterThan(0);
+    await expect(
+      f.sync(1, admitted.revision, success({ digest: 'not-a-digest' }))
+    ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
+    expect(f.object(preparedId)).toMatchObject({
+      lastStatus: null,
+      lastObservedSeq: null,
+      want: 'run',
+    });
+    expect(f.receipt()).toBeNull();
+    expect(renewals() - baseline).toBe(0);
+    // A corrected resend with the same seq=1 must succeed because the rejected Sync left no seq trace.
+    const corrected = await f.sync(1, admitted.revision, success({ digest: TEST_DIGEST }));
+    expect(corrected.objects[0]).toMatchObject({ id: preparedId, want: 'forget' });
+    expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest: TEST_DIGEST } });
+    expect(renewals() - baseline).toBe(1);
   });
 
   it('A9-b: rejects idle Delete exact_stop with incomplete writerObservation atomically without leaving lastStatus, seq, or health callback', async () => {

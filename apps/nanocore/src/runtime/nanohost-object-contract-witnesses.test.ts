@@ -988,6 +988,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       // R8: the caller must see 409 recovery_required — an inspectable, recoverable
       // refusal — never a transient 503 that invites blind retry.
       await expect(run).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+      expect(secretBody.every((byte) => byte === 0)).toBe(true);
     } finally {
       coreDb.sqlite.close();
     }

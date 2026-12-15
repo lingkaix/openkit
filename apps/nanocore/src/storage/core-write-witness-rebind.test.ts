@@ -201,7 +201,10 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
       { sandboxBindingRef, originPhysicalEpoch: physicalEpoch }
     )
   );
+  const emitted = await f.exchange.exchange(f.connection, inventory());
+  expect(emitted.objects).toMatchObject([{ id: sandboxId, want: 'run' }]);
   const original = f.object(sandboxId);
+  expect(original?.contactLevel).toBe(1);
   expect(original?.want).toBe('run');
   const definitionVersion = CORE_IDLE_CLEANUP_EXECUTION_DEFINITION;
   const fingerprint = commandInputHash({
@@ -463,7 +466,7 @@ it('X8 W11 rebind before the idle-intent decision refuses withdrawal and leaves 
   );
   expect(f.decision()).toBeUndefined();
   expect(f.object(f.sandboxId)).toEqual(f.original);
-  await f.exchange.exchange(f.connection, inventory());
+  await f.exchange.exchange(f.connection, inventory(2));
   expect(f.object(f.sandboxId)?.want).toBe('run');
   expect(f.object(f.sandboxId)?.settlementMeta?.idleDeleteReceiptRequired).not.toBe(true);
 });
@@ -489,7 +492,7 @@ it('X8 W11 rebind at the worker withdraw decision cannot add a receipt obligatio
   expect(await within(pending)).toMatchObject({ ok: false });
   expect(f.decision()).toBeUndefined();
   expect(f.object(f.sandboxId)).toEqual(f.original);
-  await f.exchange.exchange(f.connection, inventory());
+  await f.exchange.exchange(f.connection, inventory(2));
   expect(f.object(f.sandboxId)?.want).toBe('run');
   expect(f.object(f.sandboxId)?.settlementMeta?.idleDeleteReceiptRequired).not.toBe(true);
 });
@@ -501,7 +504,7 @@ it('X8 W11 withdrawal committed before rebind retains the original idle delete r
   const expected = { want: 'absent', settlementMeta: { idleDeleteReceiptRequired: true } };
   expect(f.object(f.sandboxId)).toMatchObject(expected);
   await f.rebind();
-  await f.exchange.exchange(f.connection, inventory());
+  await f.exchange.exchange(f.connection, inventory(2));
   expect(f.object(f.sandboxId)).toMatchObject(expected);
 });
 
@@ -514,7 +517,7 @@ it('X8 W11 real Native drain restoration before public idle intent refuses withd
   );
   expect(f.decision()).toBeUndefined();
   expect(f.object(f.sandboxId)).toEqual(f.original);
-  await f.exchange.exchange(f.connection, inventory());
+  await f.exchange.exchange(f.connection, inventory(2));
   expect(f.object(f.sandboxId)?.want).toBe('run');
   expect(f.object(f.sandboxId)?.settlementMeta?.idleDeleteReceiptRequired).not.toBe(true);
 });

@@ -30,7 +30,8 @@ export const identity = {
   inputDigest: `sha256:${'b'.repeat(64)}`,
 };
 export async function openImageSession(
-  beforeSettle?: (input: Parameters<typeof settlePreparedNanoHostImage>[2]) => Promise<void>
+  beforeSettle?: (input: Parameters<typeof settlePreparedNanoHostImage>[2]) => Promise<void>,
+  hostLeaseTtlMs = 60000
 ) {
   const f = await transport();
   // app.ts attaches the production publication barrier before binding the physical session.
@@ -44,6 +45,7 @@ export async function openImageSession(
     coreDb: f.core,
     nativeStorage,
     sessionAuthority: f.authority,
+    hostLeaseTtlMs,
     fileAdmission: new FileStorageAdmission(f.core.dataRoot, () => 0n),
     settlePreparedImage: async (input) => {
       if (beforeSettle) await beforeSettle(input);

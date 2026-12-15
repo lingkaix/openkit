@@ -1414,3 +1414,56 @@ it('RB28 WB6 WA5 dispatch readiness must not synchronously select RuntimeTarget 
   );
   expect(sql.read()).toEqual([]);
 });
+
+it.each(['importPayload', 'body'] as const)(
+  'R2 transfer import rejects the %s accessor without reading it',
+  async (field) => {
+    const f = await host();
+    const body = Buffer.from('fixture data');
+    const initial = Buffer.from(body);
+    const payload = {
+      entryKind: 'file' as const,
+      executable: false,
+      byteLength: body.byteLength,
+      sha256: imageDigest,
+      body,
+    };
+    const id = 'f'.repeat(64);
+    const request = {
+      objectId: id,
+      operation: 'reference.import' as const,
+      spec: {
+        operation: 'import' as const,
+        incarnationId: sandbox,
+        sandboxId: sandbox,
+        attachmentGeneration: 1,
+        slot: 'runtime-credential',
+        relativePath: 'fixture.json',
+        entryKind: 'file' as const,
+        executable: false,
+        byteLength: body.byteLength,
+        credentialSlot: true,
+        hasProviderBinding: false,
+      },
+      importPayload: payload,
+    };
+    let reads = 0;
+    Object.defineProperty(field === 'body' ? payload : request, field, {
+      enumerable: true,
+      get() {
+        reads++;
+        return field === 'body' ? body : payload;
+      },
+    });
+    const wire = observeEntries();
+    await expect(f.exchange.runTransferObject(request)).rejects.toMatchObject({
+      code: 'accessor_or_proxy',
+    });
+    expect(reads).toBe(0);
+    expect(body).toEqual(initial);
+    expect(
+      wire.events.filter((e) => e.kind === 'post' && e.operation === 'core-journal')
+    ).toHaveLength(0);
+    expect(f.object(id)).toBeNull();
+  }
+);
