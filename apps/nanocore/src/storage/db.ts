@@ -45,6 +45,7 @@ import {
 import {
   bindWorkspaceProductReaderResetHook,
   ownMainScopeReadHandle,
+  registerScopeLifetime,
 } from './main-read-handles.js';
 import {
   assertCurrentCoreBaseline,
@@ -56,7 +57,6 @@ import {
   type StorageMigrationScope,
 } from './migrate.js';
 import * as schema from './schema/index.js';
-import { registerScopeLifetime } from './scope-lifetime.js';
 import { closeVaultReaders } from './vault-home-readers.js';
 
 export { inspectServerOwnerFile, isScopeAdmitted, serverStoragePath, workspaceDbPath };

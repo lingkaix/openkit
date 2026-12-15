@@ -181,8 +181,7 @@ function requireIdleEvidence<Value>(
   return result.value;
 }
 
-const ownerQueries = {
-  ...serverWorkProductQueries,
+const localOwnerQueries = {
   'nanohost.rejected-evidence': (sqlite: Database.Database, workspaceId: string) =>
     listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, workspaceId),
   'nanohost.steer-evidence': (sqlite: Database.Database, workspaceId: string, threadId: string) =>
@@ -666,6 +665,11 @@ const ownerQueries = {
   'server-work.containment': inspectServerWorkContainmentEvidence,
   'communication.pending-pairing-audit': readPendingPairingAuditInDb,
 } as const;
+
+const ownerQueries: typeof localOwnerQueries & typeof serverWorkProductQueries = {
+  ...localOwnerQueries,
+  ...serverWorkProductQueries,
+};
 
 type NativeCorePair = { core: CoreDb; sqlite: Database.Database };
 const pairedQueries = {

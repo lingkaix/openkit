@@ -369,6 +369,7 @@ import type {
   ControlHarnessLifecycleInput,
   ControlHarnessLifecycleResult,
 } from './harness-lifecycle-codecs.js';
+import { currentScopeLifetime } from './main-read-handles.js';
 import { ServerOwnerAdmissionError } from './migrate.js';
 import { NanoHostDesiredObjectsRefusal } from './nanohost-desired-objects-codecs.js';
 import {
@@ -404,7 +405,6 @@ import {
   type ControlRuntimeTargetResult,
   RuntimeTargetRefusal,
 } from './runtime-target-codecs.js';
-import { currentScopeLifetime } from './scope-lifetime.js';
 import type { ControlScopedNotebookSqlInput } from './scoped-notebook-sql-codecs.js';
 import {
   type ControlSecurityTrigger,
