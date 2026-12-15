@@ -1328,9 +1328,10 @@ describe('Astra custody original retirement regressions', () => {
       await b.complete();
       const attempt = requireSchedulerExecutionAttempt(f.coreDb, b.attempt.attemptId);
       const creator = requireSchedulerExecutionAttempt(f.coreDb, a.attempt.attemptId);
-      const target = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-        getNanoHostRuntimeTarget({ sqlite }, 'target_local')
-      )!;
+      const target = await requireNanoHostSnapshot(f.coreDb, 'nanohost.runtime-target', {
+        targetId: 'target_local',
+      });
+      if (!target) throw new Error('Native warm switch has no admitted RuntimeTarget.');
       const current = requireSchedulerExecutionAttempt(f.coreDb, attempt.attemptId);
       const epoch = target.physicalEpoch;
       const proof =
