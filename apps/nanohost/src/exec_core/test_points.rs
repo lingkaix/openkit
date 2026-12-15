@@ -721,3 +721,77 @@ pub(crate) fn reset_exact_stop_proof_counts() {
     EXACT_STOP_PROOF_CONSTRUCTED.store(0, Ordering::SeqCst);
     EXACT_STOP_PROOF_KEYED_VERIFIED.store(0, Ordering::SeqCst);
 }
+
+// === 15. R2-4 / R2-5 B follow-up observation & pause points ===
+
+static OUTER_SESSION_CLOSE_SENT: AtomicUsize = AtomicUsize::new(0);
+static OUTER_SESSION_RECONNECT_DECISIONS: AtomicUsize = AtomicUsize::new(0);
+static SESSION_CONNECTED_GENERATIONS: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
+static PRE_CONNECT_DRAIN_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+
+thread_local! {
+    static SECRET_ZERO_NOW_TRY_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn record_outer_session_close_sent() {
+    OUTER_SESSION_CLOSE_SENT.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn outer_session_close_sent_count() -> usize {
+    OUTER_SESSION_CLOSE_SENT.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_outer_session_close_sent_count() {
+    OUTER_SESSION_CLOSE_SENT.store(0, Ordering::SeqCst);
+}
+
+pub(crate) fn record_outer_session_reconnect_decision() {
+    OUTER_SESSION_RECONNECT_DECISIONS.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn outer_session_reconnect_decision_count() -> usize {
+    OUTER_SESSION_RECONNECT_DECISIONS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_outer_session_reconnect_decision_count() {
+    OUTER_SESSION_RECONNECT_DECISIONS.store(0, Ordering::SeqCst);
+}
+
+pub(crate) fn record_session_connected_generation(generation: u64) {
+    let lock = SESSION_CONNECTED_GENERATIONS.get_or_init(|| Mutex::new(Vec::new()));
+    lock.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(generation);
+}
+
+pub(crate) fn observed_session_connected_generations() -> Vec<u64> {
+    let lock = SESSION_CONNECTED_GENERATIONS.get_or_init(|| Mutex::new(Vec::new()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn clear_session_connected_generations() {
+    let lock = SESSION_CONNECTED_GENERATIONS.get_or_init(|| Mutex::new(Vec::new()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+pub(crate) fn arm_pre_connect_drain() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&PRE_CONNECT_DRAIN_SLOT))
+}
+
+pub(crate) fn hit_pre_connect_drain_blocking() {
+    if let Some(p) = current_slot(slot(&PRE_CONNECT_DRAIN_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+pub(super) fn record_secret_zero_now_try_lock() {
+    SECRET_ZERO_NOW_TRY_LOCKS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+pub(crate) fn secret_zero_now_try_lock_count() -> usize {
+    SECRET_ZERO_NOW_TRY_LOCKS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn reset_secret_zero_now_try_lock_count() {
+    SECRET_ZERO_NOW_TRY_LOCKS.with(|c| c.set(0));
+}

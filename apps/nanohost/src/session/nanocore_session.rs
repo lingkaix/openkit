@@ -1997,6 +1997,8 @@ where
                 "nanohost physical connection ended: source=driver_task outcome={outcome} initiator=local reason=none io=none"
             );
         }
+        #[cfg(test)]
+        crate::exec_core::test_points::record_outer_session_close_sent();
         let _ = close_tx.send(OuterSessionFailure::reconnect(
             OuterSessionStage::Connect,
             OuterSessionOperation::None,

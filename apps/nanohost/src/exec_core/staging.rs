@@ -254,6 +254,8 @@ impl SecretSlot {
     /// Marks revoked and physically scrubs RAM bytes if uncontended (or on reader release).
     fn zero_now(&self) {
         self.state.store(SLOT_ZEROED, Ordering::SeqCst);
+        #[cfg(test)]
+        super::test_points::record_secret_zero_now_try_lock();
         if let Ok(mut guard) = self.bytes.try_lock() {
             scrub_vec(&mut guard);
             self.mark_slot_scrubbed_if_unsealed();

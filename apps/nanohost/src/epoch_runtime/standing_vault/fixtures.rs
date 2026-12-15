@@ -62,4 +62,14 @@ impl StandingResourceVault {
             .expect("spawn test-vault-holder thread");
         (held, released, release_tx, thread)
     }
+
+    /// Test-only snapshot of live standing counts `(carriers, credential_views, bootstraps)`.
+    pub fn standing_counts(&self) -> (usize, usize, usize) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.carriers.len(),
+            guard.credential_views.len(),
+            guard.bootstraps.len(),
+        )
+    }
 }

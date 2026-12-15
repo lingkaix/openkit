@@ -2077,12 +2077,16 @@ async fn run_sessions(
                 if let Ok(closed) = established.close_rx_mut().try_recv() {
                     return Err(closed.with_reconnect_after(Some(generation)));
                 }
+                #[cfg(test)]
+                exec_core::test_points::hit_pre_connect_drain_blocking();
                 let worker_sender = established.sender.clone();
                 let _ = drain_object_events(&mut session_loop, Some(authority), Some(&worker_sender))
                     .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
                 let _ = session_loop
                     .handle_tick(Some(authority), Some(&worker_sender))
                     .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
+                #[cfg(test)]
+                exec_core::test_points::record_session_connected_generation(generation);
                 let connect_actions = session_loop.control.step(
                     ControlEvent::SessionConnected {
                         physical_epoch: physical_epoch.clone(),
@@ -2334,7 +2338,10 @@ fn main() {
 
 fn note_outer_session_reconnect_delay() {
     #[cfg(test)]
-    tests::note_outer_session_reconnect_delay();
+    {
+        exec_core::test_points::record_outer_session_reconnect_decision();
+        tests::note_outer_session_reconnect_delay();
+    }
 }
 
 fn note_readiness_commit_boundary() {
