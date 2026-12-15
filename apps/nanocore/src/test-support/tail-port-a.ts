@@ -1,16 +1,18 @@
 import { canonicalJsonText } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { onTestFinished } from 'vitest';
+import { WorkerControlGatewayError } from '../operation-error.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import {
   NANO_HOST_HEARTBEAT_BUDGET_MS,
   nanoHostStartupDeadline,
 } from '../runtime/nanohost-attempt-clocks.js';
+import type { WorkerControlGatewayOptions } from '../runtime/worker-control-gateway.js';
 import {
   prepareWorkerControlObservation,
   writeWorkerControlAcceptedRecord,
 } from '../runtime/worker-control-records.js';
-import { createWorkerControlSequenceRecorder } from '../runtime/worker-control-sequences.js';
+import { acceptWorkerControlSequence } from '../runtime/worker-control-sequences.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import { type CoreDb, serverStoragePath } from '../storage/db.js';
 import { NanoHostWorkerRecoveryState } from '../storage/nanohost-recovery-codecs.js';
@@ -54,27 +56,40 @@ export function transitionBackendSessionThroughOwner(
 }
 
 /**
- * Gateway recorders over the admitted NanoHost file: accepted Worker control records and
- * sequence fingerprints live in Native storage after K8, not in the Core frame.
+ * The gateway awaits `publishControlOperation`. Sequence acceptance and the receipt commit
+ * there, on the admitted NanoHost file, instead of a synchronous recorder.
  */
-export function admittedWorkerControlRecorders(coreDb: CoreDb) {
+export function admittedWorkerControlRecorders(
+  coreDb: CoreDb
+): Pick<WorkerControlGatewayOptions, 'prepareObservation' | 'publishControlOperation'> {
   return {
-    acceptedRecordRecorder: {
-      prepareObservation: (record: Parameters<typeof prepareWorkerControlObservation>[1]) =>
-        prepareWorkerControlObservation(coreDb, record),
-      record: async (input: Parameters<typeof writeWorkerControlAcceptedRecord>[1]) => {
-        await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-          writeWorkerControlAcceptedRecord({ sqlite }, input)
-        );
-      },
-    },
-    sequenceRecorder: {
-      accept: async (
-        input: Parameters<ReturnType<typeof createWorkerControlSequenceRecorder>['accept']>[0]
-      ) =>
-        await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-          createWorkerControlSequenceRecorder({ sqlite }).accept(input)
-        ),
+    prepareObservation: (record) => prepareWorkerControlObservation(coreDb, record),
+    async publishControlOperation({ lineage, payload, fingerprint, omitObservation }) {
+      return mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+        const owner = { sqlite };
+        const accepted = acceptWorkerControlSequence(owner, {
+          lineage,
+          operation: payload.operation,
+          sequence: payload.sequence,
+          fingerprint,
+          ...(omitObservation ? { requireContinuous: true as const } : {}),
+        });
+        if (accepted.status !== 'accepted')
+          throw new WorkerControlGatewayError(accepted.code, accepted.message, 409);
+        if (!omitObservation)
+          writeWorkerControlAcceptedRecord(owner, {
+            acceptedAt: payload.acceptedAt,
+            lineage,
+            operation: payload.operation,
+            record: payload.record,
+            recordKey: payload.recordKey,
+            sequence: payload.sequence,
+          });
+        return {
+          duplicate: accepted.duplicate,
+          nextExpectedSequence: accepted.nextExpectedSequence,
+        };
+      });
     },
   };
 }

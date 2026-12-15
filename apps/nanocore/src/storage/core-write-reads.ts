@@ -107,7 +107,10 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
   };
   readonly 'workspace.control-package': {
     readonly params: { readonly workspaceId: string; readonly snapshotId: string };
-    readonly result: import('@openkit/config-schema').AgentEnvironmentPackage | null;
+    readonly result: Pick<
+      import('../runtime/aep-snapshot-ledger.js').AgentEnvironmentPackageSnapshotReadRecord,
+      'snapshot' | 'contentDigest'
+    > | null;
   };
   readonly 'workspace.release-steps': {
     readonly params: {

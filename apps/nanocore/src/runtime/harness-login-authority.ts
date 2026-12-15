@@ -6,9 +6,8 @@ import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
-import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { bindWorkspaceSqlite, type CoreDb } from '../storage/db.js';
+import type { CoreDb } from '../storage/db.js';
 
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import {
@@ -20,8 +19,6 @@ import {
   HarnessLoginNativeEffectSchema,
   HarnessLoginObservationsSchema,
 } from '../storage/vault-native-codecs.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
-import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 
 export { assertCurrentSchedulerRetirementSelection } from './harness-login-selection.js';
 
@@ -150,31 +147,27 @@ export async function authenticateHarnessLoginRequest(input: {
   };
   const readCurrentPackage = async () => {
     if (input.request.signal.aborted) return unavailable();
-    input.physical.assertCurrent();
+    await input.physical.assertCurrent();
+    input.request.signal.throwIfAborted();
     const authenticated = await input.gateway.authenticatePackageToken(authorization, {
       tokenFamily: 'worker-control',
     });
     input.request.signal.throwIfAborted();
-    input.physical.assertCurrent();
-    const scope = nativeProductScope(input.coreDb.dataRoot, {
-      kind: 'workspace',
-      workspaceId: authenticated.scope.workspaceId,
-    });
-    let reader: ReturnType<typeof openControlStoreProductReadHandle> | undefined;
+    await input.physical.assertCurrent();
+    input.request.signal.throwIfAborted();
     try {
-      // Authentication reads an existing owner only; a missing scope must never be provisioned.
-      reader = openControlStoreProductReadHandle(scope.path, scope.owner);
-      if (!reader.get('workspace', authenticated.scope.workspaceId)) return unavailable();
-      const db = bindWorkspaceSqlite(
-        reader.sqlite,
+      const workspaceId = authenticated.scope.workspaceId;
+      const observed = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
         input.coreDb.dataRoot,
-        authenticated.scope.workspaceId
+        workspaceId,
+        'workspace.control-package',
+        { workspaceId, snapshotId: authenticated.snapshotId }
       );
-      const retained = requireAgentEnvironmentPackageSnapshot(
-        db,
-        authenticated.scope.workspaceId,
-        authenticated.snapshotId
-      );
+      if (observed.state !== 'value' || !observed.value) return unavailable();
+      input.request.signal.throwIfAborted();
+      await input.physical.assertCurrent();
+      input.request.signal.throwIfAborted();
+      const retained = observed.value;
       const environmentPackage = AgentEnvironmentPackageSchema.parse(retained.snapshot);
       if (
         !isDeepStrictEqual(authenticated, environmentPackage) ||
@@ -188,8 +181,6 @@ export async function authenticateHarnessLoginRequest(input: {
       return { environmentPackage, contentDigest: retained.contentDigest };
     } catch {
       return unavailable();
-    } finally {
-      reader?.close();
     }
   };
   const original = await readCurrentPackage();
@@ -229,7 +220,8 @@ export async function authenticateHarnessLoginRequest(input: {
     );
     if (binding.state !== 'ready' || !binding.value) return unavailable();
     input.request.signal.throwIfAborted();
-    input.physical.assertCurrent();
+    await input.physical.assertCurrent();
+    input.request.signal.throwIfAborted();
   };
   await recheck();
   return { environmentPackage: original.environmentPackage, context, request, recheck };

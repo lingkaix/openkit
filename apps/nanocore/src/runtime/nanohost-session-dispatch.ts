@@ -48,10 +48,7 @@ import {
   type RouteResponseWritability,
 } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
-import {
-  readNanoHostObservation,
-  readNanoHostObservationAsync,
-} from '../storage/nanohost-observation-reader.js';
+import { readNanoHostObservationAsync } from '../storage/nanohost-observation-reader.js';
 import {
   type AdmittedNanoHostTransportStorage,
   NanoHostAcknowledgementUnavailable,
@@ -92,8 +89,8 @@ import {
   validatePreparedImageAdmission,
 } from './nanohost-object-exchange.js';
 import {
-  getNanoHostRuntimeTarget,
   isNanoHostReadyObservation,
+  type NanoHostRuntimeTargetRecord,
   requireNanoHostPhysicalEpoch,
 } from './nanohost-runtime-target.js';
 import { WorkerProviderEffectIntentSchema } from './provider-credential-binding.js';
@@ -332,7 +329,7 @@ export interface NanoHostHarnessLoginPhysical {
   readonly physicalEpoch: string;
   readonly connectionGeneration: number;
   /** Repeats both process-local fencing and the actual durable physical generation. */
-  readonly assertCurrent: () => void;
+  readonly assertCurrent: () => Promise<void>;
 }
 
 /** Closed private lifecycle hook; its Core owner still authenticates tokens and canonical consumer binding. */
@@ -420,7 +417,7 @@ export interface RegisterNanoHostSessionSemanticRoutesInput {
         command: NanoHostHarnessCommand,
         signal?: AbortSignal,
         setLaunchCheck?: (
-          check: (adoptionContradicted?: boolean) => void,
+          check: (adoptionContradicted?: boolean) => void | Promise<void>,
           workspaceId?: string
         ) => void
       ) => NanoHostHarnessCommand | null | Promise<NanoHostHarnessCommand | null>)
@@ -584,12 +581,8 @@ export function createNanoHostSessionDispatch(
     };
   }
 
-  /** Repeats both native session and RuntimeTarget authority on the exact selected connection. */
-  function assertCurrentCarriage(
-    physical: object,
-    readiness: NanoHostPhysicalReadiness,
-    durableTargetSelected = false
-  ): void {
+  /** Rechecks the local session and tenure without yielding before carriage. */
+  function assertCurrentCarriage(physical: object, readiness: NanoHostPhysicalReadiness): void {
     requireAuthoritativeSession(input.sessionAuthority, physical);
     const currentConnectionId = input.sessionAuthority.connectionId?.(physical) ?? undefined;
     if (
@@ -606,9 +599,6 @@ export function createNanoHostSessionDispatch(
       readiness.runtimeTarget.nativeStorage?.publicationBarrier;
     if (tenure && barrier && !barrier.isOriginalConnectionCurrent(tenure)) {
       throw effectTransportError(409, 'NanoHost effect connection tenure was revoked.');
-    }
-    if (!durableTargetSelected && !readiness.runtimeTarget.nativeStorage?.v2) {
-      requireCurrentReadiness(readiness);
     }
   }
 
@@ -933,8 +923,6 @@ export function createNanoHostSessionDispatch(
         coreDb: physicalReadiness.runtimeTarget.coreDb,
         target: physicalReadiness.runtimeTarget,
         currentPhysicalEpoch: readiness.physicalEpoch,
-        readNative: (read) =>
-          readRuntimeTargetOwner(physicalReadiness.runtimeTarget, ({ sqlite }) => read(sqlite)),
         exactRequestId: spec.createRequestId,
         retained: [{ requestId: spec.createRequestId, attemptId: spec.attemptId }],
         seen: new Set(),
@@ -942,6 +930,7 @@ export function createNanoHostSessionDispatch(
       });
       const subject = recovered.queries.find((entry) => entry.requestId === spec.createRequestId);
       if (!subject) return;
+      await requireCurrentReadinessAsync(physicalReadiness);
       assertCurrentCarriage(physicalConnection, physicalReadiness);
       if (outcome) {
         const validated: CreateReceiptOutcome =
@@ -1158,6 +1147,7 @@ export function createNanoHostSessionDispatch(
           ) {
             const readiness = readyPhysicalConnections.get(physicalConnection);
             if (!readiness) throw new Error('Sandbox release refusal has no Host readiness.');
+            await requireCurrentReadinessAsync(readiness);
             assertCurrentCarriage(physicalConnection, readiness);
             const { nativeStorage, identityId, deploymentId, targetId } = readiness.runtimeTarget;
             const owner = nativeStorage?.owner.releaseRefusal;
@@ -1190,17 +1180,19 @@ export function createNanoHostSessionDispatch(
     },
     async harnessLogin(physicalConnection, request) {
       const readiness = readyPhysicalConnections.get(physicalConnection);
-      const assertCurrent = () => {
+      const assertCurrent = async () => {
         try {
           requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
           if (!readiness || readyPhysicalConnections.get(physicalConnection) !== readiness)
             throw new Error('Physical readiness changed.');
-          requireCurrentReadiness(readiness);
+          await requireCurrentReadinessAsync(readiness);
+          assertCurrentCarriage(physicalConnection, readiness);
         } catch {
           throw effectTransportError(409, 'Native Login physical authority is unavailable.');
         }
       };
-      assertCurrent();
+      await assertCurrent();
+      request.signal.throwIfAborted();
       if (request.method !== 'POST' || new URL(request.url).pathname !== HARNESS_LOGIN_PATH)
         throw effectTransportError(400, 'Native Login route does not match its private boundary.');
       const handler = harnessLoginHandler;
@@ -1221,10 +1213,10 @@ export function createNanoHostSessionDispatch(
           assertCurrent,
         });
       } catch {
-        assertCurrent();
+        await assertCurrent();
         throw effectTransportError(503, 'Native Login lifecycle failed.');
       }
-      assertCurrent();
+      await assertCurrent();
       return response;
     },
 
@@ -1327,6 +1319,7 @@ export function createNanoHostSessionDispatch(
         runtimeTarget,
       };
       await requireCurrentReadinessAsync(acceptedReadiness);
+      requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
       await native.owner.releaseRefusal?.reconcile();
       requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
       await requireCurrentReadinessAsync(acceptedReadiness);
@@ -1355,13 +1348,16 @@ export function createNanoHostSessionDispatch(
       const isHarnessRoute =
         request.path === HARNESS_POLL_PATH || request.path === HARNESS_RESULT_PATH;
       if (isHarnessRoute) {
+        const readiness = readyPhysicalConnections.get(physicalConnection);
         if (
           request.family !== 'worker-control' ||
           request.credentialClass !== 'harness' ||
-          !readyPhysicalConnections.has(physicalConnection)
+          !readiness
         ) {
           throw new Error('NanoHost private Harness route is not admitted.');
         }
+        await requireCurrentReadinessAsync(readiness);
+        assertCurrentCarriage(physicalConnection, readiness);
         return;
       }
       if (request.credentialClass !== request.family) {
@@ -1478,7 +1474,7 @@ async function resolveCapturedWriterHold(
   });
 }
 
-/** Off-Main readiness verification via V2 bounded snapshot reader (RB27, RB28, Ruling 8). */
+/** Checks durable readiness through the admitted RuntimeTarget snapshot. */
 async function requireCurrentReadinessAsync(readiness: NanoHostPhysicalReadiness): Promise<string> {
   const { runtimeTarget } = readiness;
   const v2 = runtimeTarget.nativeStorage?.v2;
@@ -1496,30 +1492,18 @@ async function requireCurrentReadinessAsync(readiness: NanoHostPhysicalReadiness
     }
     return assertCurrentReadiness(readiness, observed.value);
   }
-  return requireCurrentReadiness(readiness);
-}
-
-/** Rechecks one process-local readiness observation against its durable current owner. */
-function requireCurrentReadiness(readiness: NanoHostPhysicalReadiness): string {
-  const { runtimeTarget } = readiness;
   const owner = runtimeTarget.nativeStorage?.owner;
-  if (owner?.readRuntimeTarget) {
-    const result = owner.readRuntimeTarget(runtimeTarget.targetId);
-    if (result.state !== 'ready')
-      throw effectTransportError(503, 'NanoHost RuntimeTarget storage is unavailable.');
-    return assertCurrentReadiness(readiness, result.value);
-  }
-  return assertCurrentReadiness(
-    readiness,
-    readRuntimeTargetOwner(runtimeTarget, (owner) =>
-      getNanoHostRuntimeTarget(owner, runtimeTarget.targetId)
-    )
-  );
+  const result = await owner?.readSnapshot('nanohost.runtime-target', {
+    targetId: runtimeTarget.targetId,
+  });
+  if (result?.state !== 'ready')
+    throw effectTransportError(503, 'NanoHost RuntimeTarget storage is unavailable.');
+  return assertCurrentReadiness(readiness, result.value);
 }
 
 function assertCurrentReadiness(
   readiness: NanoHostPhysicalReadiness,
-  target: ReturnType<typeof getNanoHostRuntimeTarget>
+  target: NanoHostRuntimeTargetRecord | null
 ): string {
   if (
     !target ||
@@ -1537,17 +1521,6 @@ function assertCurrentReadiness(
     throw new Error('NanoHost effect dispatch has no current physical Epoch authority.');
   }
   return readiness.physicalEpoch;
-}
-
-function readRuntimeTargetOwner<Value>(
-  target: NanoHostReadinessRuntimeTarget,
-  read: (owner: { readonly sqlite: CoreDb['sqlite'] }) => Value
-): Value {
-  if (!target.nativeStorage) return read(target.coreDb);
-  const result = readNanoHostObservation(target.coreDb.dataRoot, (sqlite) => read({ sqlite }));
-  if (result.state !== 'ready')
-    throw effectTransportError(503, 'NanoHost RuntimeTarget storage is unavailable.');
-  return result.value;
 }
 
 /** Matches the process connection to the original worker-selected read-only target. */
@@ -1839,7 +1812,7 @@ export function registerNanoHostSessionSemanticRoutes(
                 }));
           const committedAt = performance.now();
           const launch: {
-            check?: (adoptionContradicted?: boolean) => void;
+            check?: (adoptionContradicted?: boolean) => void | Promise<void>;
             workspaceId?: string;
           } = {};
           if (command) {
@@ -1867,10 +1840,17 @@ export function registerNanoHostSessionSemanticRoutes(
           }
           const boundAt = performance.now();
           if (!command) return context.body(null, 204);
-          if (cancelled() || !(await pendingDelivery(command, request.signal)))
+          const handed = command;
+          const canHandOff = () => {
+            if (cancelled() || (delivery && deliveries.get(handed.harnessInstanceId) !== delivery))
+              return false;
+            input.dispatch.assertHarnessHandoff?.(physicalConnection);
+            return true;
+          };
+          if (!canHandOff() || !(await pendingDelivery(handed, request.signal)) || !canHandOff())
             return context.body(null, 204);
           await checkHarnessCarriage();
-          const handed = command;
+          if (!canHandOff()) return context.body(null, 204);
           const preBind =
             handed.operation === 'session.inspect'
               ? HarnessCommandBodySchemas['session.inspect'].parse(handed.body).adoption
@@ -1888,17 +1868,7 @@ export function registerNanoHostSessionSemanticRoutes(
             return context.body(null, 204);
           }
           const handoff = (fenced: boolean): Response => {
-            if (fenced) return context.body(null, 204);
-            if (cancelled() || (delivery && deliveries.get(handed.harnessInstanceId) !== delivery))
-              return context.body(null, 204);
-            if (refusal) input.dispatch.assertHarnessHandoff?.(physicalConnection);
-            try {
-              launch.check?.(adoptionContradicted);
-            } catch {
-              // This writer emitted no bytes. An earlier carriage, if any, remains unknown.
-              if (preBind) void failDelivery(handed);
-              return context.body(null, 204);
-            }
+            if (fenced || !canHandOff()) return context.body(null, 204);
             const wire = JSON.stringify(handed);
             if (delivery && delivery.wire !== wire)
               throw new Error('NanoHost Harness repeated carriage changed its exact handed.');
@@ -1978,10 +1948,23 @@ export function registerNanoHostSessionSemanticRoutes(
             outgoing.end(wire);
             return RESPONSE_ALREADY_SENT;
           };
-          const carry = () =>
-            refusal
+          const carry = async () => {
+            if (!canHandOff()) return context.body(null, 204);
+            if (launch.check) {
+              try {
+                await launch.check(adoptionContradicted);
+              } catch {
+                // This writer emitted no bytes. An earlier carriage, if any, remains unknown.
+                if (preBind) void failDelivery(handed);
+                return context.body(null, 204);
+              }
+              if (!canHandOff()) return context.body(null, 204);
+            }
+            // Keep the final fence and handoff together after the launch check has settled.
+            return refusal
               ? refusal.withCarriage(sandboxIntegrationBindingRef, sandboxBindingRef, handoff)
               : handoff(false);
+          };
           return launch.workspaceId
             ? await withWorkerWorkspaceMembership(
                 input.coreDb,

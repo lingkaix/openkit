@@ -729,7 +729,7 @@ export const OutboxImagePreparedProjectionSchema = z.union([
       operation: z.literal('image.acquire'),
       ...OutboxImagePreparedBaseShape,
       originalExecutionRef: ExecutionStepRefSchema,
-      acquisitionDecisionDigest: z.string().min(1),
+      acquisitionDecisionDigest: Sha256DigestSchema,
     })
     .strict(),
   z
@@ -1150,7 +1150,7 @@ export function parseStoredHostDesiredRevisionRow(
     !Number.isSafeInteger(row.lastSyncSeq) ||
     row.lastSyncSeq < 1 ||
     typeof row.lastSyncDigest !== 'string' ||
-    row.lastSyncDigest.length === 0 ||
+    !HEX_REQUEST_ID_RE.test(row.lastSyncDigest) ||
     typeof row.lastSentRevision !== 'number' ||
     !Number.isSafeInteger(row.lastSentRevision) ||
     row.lastSentRevision < 0 ||
@@ -1174,45 +1174,131 @@ export function parseStoredHostDesiredRevisionRow(
   };
 }
 
-function validateExactStopProofAgainstSandboxSpec(
+function exactStopConflict(
+  existing: Pick<StoredNanoHostDesiredObject, 'objectId' | 'spec' | 'originEpochId'>,
   proof: z.output<typeof ExactStopProofRawSchema>,
-  spec: z.output<typeof HostSandboxObjectSpecSchema>,
-  objectId: string
-): StoredExactStopProof {
+  sessionEpoch: string
+): string | null {
+  const spec = existing.spec;
   if (
-    proof.incarnationId !== objectId ||
+    proof.incarnationId !== existing.objectId ||
     proof.incarnationId !== spec.incarnationId ||
     proof.sandboxId !== spec.sandboxId ||
+    proof.observingPhysicalEpoch !== sessionEpoch ||
     proof.originPhysicalEpoch !== spec.originPhysicalEpoch ||
-    proof.observingPhysicalEpoch !== proof.originPhysicalEpoch
+    (existing.originEpochId !== null && proof.originPhysicalEpoch !== existing.originEpochId) ||
+    proof.originPhysicalEpoch !== sessionEpoch
   ) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Retained exact_stop proof on Sandbox ${objectId} conflicts with Sandbox spec identity or epoch.`
-    );
+    return `Host Sandbox exact_stop proof (${proof.incarnationId}) conflicts with original incarnation or authenticated readiness for ${existing.objectId}.`;
   }
-  const hasWriterObs = Object.keys(proof.writerObservation).length > 0;
-  if (hasWriterObs) {
+  if (Object.keys(proof.writerObservation).length > 0) {
     const parsedObs = SandboxStoppedWriterObservationSchema.safeParse(proof.writerObservation);
     if (!parsedObs.success) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Retained exact_stop proof on Sandbox ${objectId} has invalid writerObservation.`
-      );
+      return `Host Sandbox ${existing.objectId} exact_stop proof carries an invalid writerObservation.`;
     }
     if (
-      spec.storage &&
+      isPlainRecord(spec.storage) &&
       parsedObs.data.state === 'detached' &&
       (parsedObs.data.storageRef !== spec.storage.storageRef ||
         parsedObs.data.scopeDigest !== spec.storage.scopeDigest ||
         parsedObs.data.attachmentGeneration !== spec.storage.attachmentGeneration)
     ) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Retained exact_stop proof on Sandbox ${objectId} detached writerObservation disagrees with spec.storage.`
-      );
+      return `Host Sandbox ${existing.objectId} exact_stop detached writerObservation disagrees with spec.storage.`;
     }
   }
+  if (typeof spec.deleteRequestId !== 'string' || !HEX_REQUEST_ID_RE.test(spec.deleteRequestId)) {
+    return `Host Sandbox ${existing.objectId} exact_stop requires a valid 64-hex deleteRequestId.`;
+  }
+  return null;
+}
+
+/** Shared object and proof checks. An inapplicable report is never valid retained evidence. */
+export function checkDesiredObjectStatus(
+  existing: Pick<
+    StoredNanoHostDesiredObject,
+    'objectId' | 'kind' | 'spec' | 'originEpochId' | 'want'
+  > & {
+    readonly meta: StoredSettlementMeta;
+  },
+  status: HostObjectStatus,
+  observingEpoch: string
+): { readonly kind: 'conflict' | 'non-proof'; readonly reason: string } | null {
+  const id = existing.objectId;
+  if (status.id !== id || status.kind !== existing.kind) {
+    return {
+      kind: 'conflict',
+      reason: `Host inventory kind ${status.kind} or id ${status.id} disagrees with Core desired object ${id} (${existing.kind}).`,
+    };
+  }
+  if (status.phase === 'running' || status.phase === 'succeeded') {
+    if (existing.meta.runSentRevision === null) {
+      return {
+        kind: 'non-proof',
+        reason: `Host reported ${status.phase} for ${id} whose Run was never emitted.`,
+      };
+    }
+    if ((status.phase === 'running') !== (existing.kind === 'sandbox')) {
+      return {
+        kind: 'non-proof',
+        reason: `Host ${existing.kind} object ${id} cannot report phase ${status.phase}.`,
+      };
+    }
+  }
+  if (status.phase !== 'absent') return null;
+  const proof = status.proof;
+  if (proof.kind === 'exact_stop') {
+    if (existing.kind !== 'sandbox' || existing.meta.metaKind !== 'sandbox') {
+      return {
+        kind: 'non-proof',
+        reason: `exact stop proof cannot discharge ${existing.kind} object ${id}.`,
+      };
+    }
+    const reason = exactStopConflict(existing, proof, observingEpoch);
+    if (reason !== null) return { kind: 'conflict', reason };
+  }
+  if (existing.want === 'run') {
+    return { kind: 'non-proof', reason: `Host reported absent for ${id} while its want is run.` };
+  }
+  if (proof.kind === 'never_started') {
+    if (existing.originEpochId !== observingEpoch) {
+      return {
+        kind: 'non-proof',
+        reason: `never_started from Epoch ${observingEpoch} cannot prove ${id} never started in its origin Epoch ${String(existing.originEpochId)}.`,
+      };
+    }
+    if (existing.meta.absentSentRevision === null) {
+      return {
+        kind: 'non-proof',
+        reason: `never_started refused because Absent for ${id} was never sent.`,
+      };
+    }
+  }
+  if (
+    proof.kind === 'epoch_replacement' &&
+    (proof.originPhysicalEpoch !== existing.originEpochId ||
+      proof.observingPhysicalEpoch !== observingEpoch ||
+      proof.observingPhysicalEpoch === proof.originPhysicalEpoch)
+  ) {
+    return {
+      kind: 'non-proof',
+      reason: `Host epoch_replacement proof for ${id} has inconsistent Epochs.`,
+    };
+  }
+  return null;
+}
+
+function validateExactStopProofAgainstSandboxSpec(
+  proof: z.output<typeof ExactStopProofRawSchema>,
+  spec: HostSandboxObjectSpec,
+  objectId: string
+): StoredExactStopProof {
+  const reason = exactStopConflict(
+    { objectId, spec, originEpochId: spec.originPhysicalEpoch },
+    proof,
+    spec.originPhysicalEpoch
+  );
+  if (reason !== null)
+    throw new NanoHostDesiredObjectsRefusal('nanohost_object_protocol_fault', reason);
   return {
     kind: 'exact_stop',
     incarnationId: proof.incarnationId,
@@ -1381,6 +1467,17 @@ function parseSettlementMetaForObject(
 
   if (object.kind === 'sandbox') {
     const spec = object.spec;
+    if (
+      !isEntityId('sbxi', objectId) ||
+      spec.incarnationId !== objectId ||
+      spec.sandboxId !== objectId ||
+      spec.backendSessionId !== objectId
+    ) {
+      throw metaRefusal(
+        source,
+        `Sandbox desired object ${objectId} must be a valid sbxi entity matching spec incarnationId, sandboxId, and backendSessionId.`
+      );
+    }
     const parsed =
       source === 'stored'
         ? StoredSandboxMetaSchema.safeParse(obj)
@@ -1873,16 +1970,6 @@ export function parseStoredDesiredObjectRow(
   const object = parsedObject.data;
   if (object.kind === 'sandbox') {
     const s = object.spec;
-    if (
-      !isEntityId('sbxi', row.objectId) ||
-      s.incarnationId !== row.objectId ||
-      s.sandboxId !== row.objectId ||
-      s.backendSessionId !== row.objectId
-    ) {
-      throw fault(
-        'Sandbox spec identity (incarnationId, sandboxId, backendSessionId) disagrees with its sbxi object_id.'
-      );
-    }
     if (!isEntityId('hepoch', s.originPhysicalEpoch)) {
       throw fault('has an invalid Sandbox originPhysicalEpoch.');
     }
@@ -1905,9 +1992,6 @@ export function parseStoredDesiredObjectRow(
     if (!parsedStatus.success) {
       throw fault('last_status_json failed schema validation.');
     }
-    if (parsedStatus.data.id !== row.objectId || parsedStatus.data.kind !== row.kind) {
-      throw fault('last_status_json disagrees with object id or kind.');
-    }
     lastStatus = parsedStatus.data;
   }
   const meta = decodeSettlementMetaJson(object, row.settlementMetaJson);
@@ -1920,16 +2004,30 @@ export function parseStoredDesiredObjectRow(
   ) {
     throw fault(`want ${row.want} carries a sent stamp for a later want.`);
   }
-  if (lastStatus !== null && contactLevel !== 2) {
-    throw fault('carries last_status_json without Host contact (ever_contacted 2).');
+  const exposed = meta.runSentRevision !== null || meta.absentSentRevision !== null;
+  if (exposed !== (contactLevel !== 0)) {
+    throw fault('has inconsistent Run or Absent emission stamps and Host contact.');
   }
   if (
-    lastStatus !== null &&
-    lastStatus.phase === 'absent' &&
-    (row.want === 'run' ||
-      (lastStatus.proof.kind === 'never_started' && meta.absentSentRevision === null))
+    (lastStatus !== null) !== (contactLevel === 2) ||
+    (observedEpoch !== null) !== (contactLevel === 2)
   ) {
-    throw fault('carries an absence proof that its want and Absent send stamps cannot support.');
+    throw fault('has inconsistent last_status_json, observation coordinate and Host contact.');
+  }
+  if (lastStatus !== null && typeof observedEpoch === 'string') {
+    const issue = checkDesiredObjectStatus(
+      {
+        objectId: object.id,
+        kind: object.kind,
+        want: object.want,
+        spec: rawSpec,
+        originEpochId: row.originEpochId,
+        meta,
+      },
+      lastStatus,
+      observedEpoch
+    );
+    if (issue !== null) throw fault(issue.reason);
   }
   const record: StoredNanoHostDesiredObject = {
     targetId: row.targetId,
@@ -2229,37 +2327,15 @@ export function doesRetainedExactStopCoverSandboxRequest(
   // The record comes from the strict row decoder, which already parsed this Sandbox spec once.
   const spec = record.spec as HostSandboxObjectSpec;
   if (
-    proof.incarnationId !== record.objectId ||
+    exactStopConflict(record, proof, spec.originPhysicalEpoch) !== null ||
     proof.incarnationId !== request.incarnationId ||
-    proof.incarnationId !== spec.incarnationId ||
-    proof.sandboxId !== spec.sandboxId ||
     (request.sandboxId !== undefined && proof.sandboxId !== request.sandboxId) ||
-    proof.originPhysicalEpoch !== spec.originPhysicalEpoch ||
-    (record.originEpochId !== null && proof.originPhysicalEpoch !== record.originEpochId) ||
     (request.originPhysicalEpoch !== undefined &&
       proof.originPhysicalEpoch !== request.originPhysicalEpoch) ||
-    proof.observingPhysicalEpoch !== proof.originPhysicalEpoch ||
     (request.observingPhysicalEpoch !== undefined &&
       proof.observingPhysicalEpoch !== request.observingPhysicalEpoch) ||
     (request.deleteRequestId !== undefined && spec.deleteRequestId !== request.deleteRequestId)
-  ) {
+  )
     return false;
-  }
-  const hasWriterObservation = Object.keys(proof.writerObservation).length > 0;
-  if (hasWriterObservation) {
-    const parsedObs = SandboxStoppedWriterObservationSchema.safeParse(proof.writerObservation);
-    if (!parsedObs.success) {
-      return false;
-    }
-    if (
-      spec.storage &&
-      parsedObs.data.state === 'detached' &&
-      (parsedObs.data.storageRef !== spec.storage.storageRef ||
-        parsedObs.data.scopeDigest !== spec.storage.scopeDigest ||
-        parsedObs.data.attachmentGeneration !== spec.storage.attachmentGeneration)
-    ) {
-      return false;
-    }
-  }
   return true;
 }

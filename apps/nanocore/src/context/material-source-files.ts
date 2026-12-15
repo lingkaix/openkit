@@ -54,6 +54,7 @@ export async function prepareMaterialSourceInput(input: {
       read: async (offset, maximum, currentSignal) => {
         currentSignal.throwIfAborted();
         await assertCurrent();
+        currentSignal.throwIfAborted();
         return original.subarray(offset, offset + maximum);
       },
       assertUnchanged: async (currentSignal) => {
@@ -95,14 +96,15 @@ export async function prepareMaterialSourceInput(input: {
       packagePath,
       projection,
       deliveredBytes,
-      assertUnchanged: async (currentSignal = signal) => {
+      assertUnchanged: (currentSignal = signal) => {
         currentSignal.throwIfAborted();
-        await assertCurrent();
+        return assertCurrent();
       },
       open: async function* (currentSignal) {
         for (let offset = 0; offset < original.byteLength; offset += 65_536) {
           currentSignal.throwIfAborted();
           await assertCurrent();
+          currentSignal.throwIfAborted();
           // Yield a copy: a consumer cannot modify the captured immutable original.
           yield Buffer.from(original.subarray(offset, offset + 65_536));
         }

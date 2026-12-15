@@ -77,7 +77,7 @@ function coreProjectionStage(field: string): string {
   if (field === 'acquisitionDecisionDigest') {
     return 'bound Core execution step is not verified terminal';
   }
-  return 'disagrees with desired image metadata';
+  return 'disagrees with the desired prepared-image metadata';
 }
 
 // Drive the real owner to one of two durable boundaries. The test interrupt never

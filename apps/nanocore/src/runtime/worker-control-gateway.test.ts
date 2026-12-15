@@ -41,7 +41,7 @@ import { readThreadRuntimeActivity, readWorkObservations } from '../storage/work
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore } from '../test-support/demo-store.js';
@@ -1270,7 +1270,7 @@ describe('WorkerControlGateway', () => {
       await capture.invalidate();
       expect(writer.eventTranscriptSealed).toBe(false);
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               "SELECT COUNT(*) AS count FROM worker_control_records WHERE operation = 'final_status'"
@@ -1323,12 +1323,12 @@ describe('WorkerControlGateway', () => {
       ).toBe(false);
       expect(activity.entries.filter((entry) => entry.kind === 'child-started')).toHaveLength(2);
       const receipts = JSON.stringify(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT record_json FROM worker_control_records').all()
         )
       );
       const fingerprints = JSON.stringify(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare('SELECT fingerprint FROM worker_control_sequence_fingerprints').all()
         )
       );
@@ -1346,10 +1346,10 @@ describe('WorkerControlGateway', () => {
       const replayState = () =>
         JSON.stringify({
           rows: readWorkObservations(workspaceDb, fixture.lineage),
-          receipts: readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          receipts: readTestEvidence(coreDb, (sqlite) =>
             sqlite.prepare('SELECT * FROM worker_control_records').all()
           ),
-          fingerprints: readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          fingerprints: readTestEvidence(coreDb, (sqlite) =>
             sqlite.prepare('SELECT * FROM worker_control_sequence_fingerprints').all()
           ),
           session: gateway.getSessionSnapshot(fixture.lineage.packageSnapshotId),

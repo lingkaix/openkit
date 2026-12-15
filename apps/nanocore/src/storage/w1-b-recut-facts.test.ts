@@ -221,7 +221,7 @@ it('[V-5] an initial sandbox admit without a scheduler attempt refuses', async (
   expect(result.ok).toBe(false);
   if (!result.ok) {
     expect(result.error).toMatchObject({ code: 'nanohost_object_protocol_fault' });
-    expect(String(result.error)).toContain('existing scheduler execution attempt');
+    expect(String(result.error)).toContain('resolved no allocation step');
   }
   expect(
     f.db
@@ -317,11 +317,15 @@ it.each(['generation', 'build', 'no reference', 'same authority'])(
       scope: targetId,
       key: objectId,
     });
+    // The product stores this receipt. Drop it so the next command is not an idempotency replay.
     expect(
       f.db
         .prepare('SELECT request_key FROM idempotency_requests WHERE request_key=?')
         .get(receiptKey)
-    ).toBeUndefined();
+    ).toEqual({ request_key: receiptKey });
+    expect(
+      f.db.prepare('DELETE FROM idempotency_requests WHERE request_key=?').run(receiptKey).changes
+    ).toBe(1);
     if (change === 'same authority') {
       await f.send(input);
       expect(f.object(objectId)?.want).toBe('run');
@@ -535,7 +539,10 @@ it('[B-R6] Core refuses a valid unbound projection that disagrees with desired i
     ).changes
   ).toBe(1);
   const before = snapshot(f.db);
-  expectJournalRefusal(await observe(pump(f)), 'disagrees with desired image metadata');
+  expectJournalRefusal(
+    await observe(pump(f)),
+    'disagrees with the desired prepared-image metadata'
+  );
   expect(await receipt(f)).toStrictEqual(nativeBefore);
   expect(rawWant(f)).not.toBe('forget');
   expect(snapshot(f.db)).toStrictEqual(before);

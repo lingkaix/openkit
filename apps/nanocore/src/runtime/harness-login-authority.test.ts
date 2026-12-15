@@ -17,12 +17,12 @@ import { ProviderRegistry } from '../providers/registry.js';
 import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
-import { launchesRoot, nativeProductScope } from '../storage/workspace-file-records.js';
 import {
-  readAdmittedTestNanoHost,
-  reopenAdmittedTestNanoHost,
-} from '../test-support/admitted-nanohost.js';
+  projectWorkerBinding,
+  resolveAdmittedNanoHostWorkerBinding,
+} from '../storage/nanohost-worker-binding.js';
+import { launchesRoot, nativeProductScope } from '../storage/workspace-file-records.js';
+import { readTestEvidence, reopenAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -73,7 +73,6 @@ import {
   requireHarnessLoginBinding,
 } from './harness-login-authority.js';
 import { fenceNanoHostSandboxRuntime, openNanoHostHarnessHandle } from './nanohost-harness.js';
-import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
 import type { NanoHostHarnessLoginPhysical } from './nanohost-session-dispatch.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
 import {
@@ -425,6 +424,7 @@ async function fixture(
     state: 'ready',
     value: { ...nativeStorage, owner: rebindableOwner },
   });
+  await gateway.waitForRestore();
   const registration = gateway.registerSession(environmentPackage, {
     sandboxBindingRef: attemptBindingRef,
     workerControlToken: token('workerControlToken'),
@@ -463,10 +463,11 @@ async function fixture(
     runtimeTargetId: target.targetId,
     physicalEpoch,
     connectionGeneration: target.connectionGeneration,
-    assertCurrent() {
-      const current = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        getNanoHostRuntimeTarget({ sqlite }, target.targetId)
-      );
+    async assertCurrent() {
+      const result = await gatewayOwner.readSnapshot('nanohost.runtime-target', {
+        targetId: target.targetId,
+      });
+      const current = result.state === 'ready' ? result.value : null;
       if (
         !authority.mayCarryWork(physicalConnection) ||
         !current ||
@@ -556,20 +557,20 @@ describe('private Harness Login request authentication', () => {
     const f = await fixture('harness', 'shared-resident');
     if (!f.predecessorAttemptId) throw new Error('Auth fixture lacks the closed predecessor.');
     const previous = requireSchedulerExecutionAttempt(f.coreDb, f.predecessorAttemptId);
-    const current = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+    const current = readTestEvidence(f.coreDb, (sqlite) =>
       resolveAdmittedNanoHostWorkerBinding(
         f.coreDb,
         sqlite,
-        {
+        projectWorkerBinding({
           sandboxBindingRef: f.attemptBindingRef,
           lineage: { ...f.context, requestId: f.environmentPackage.scope.requestId ?? null },
           tokenFamily: 'worker-control',
           token: f.registration.token,
-        },
+        }),
         f.now()
       )
     );
-    const anchor = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+    const anchor = readTestEvidence(f.coreDb, (sqlite) =>
       getWorkerBackendSession({ sqlite }, f.context.leaseId)
     );
     expect(
@@ -595,11 +596,13 @@ describe('private Harness Login request authentication', () => {
         anchor.runtimeTargetId === f.physical.runtimeTargetId &&
         anchor.originPhysicalEpoch === f.physical.physicalEpoch
     ).toBe(true);
-    f.physical.assertCurrent();
+    await f.physical.assertCurrent();
     expect(
-      f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`, {
-        tokenFamily: 'worker-control',
-      }).snapshotId === f.environmentPackage.snapshotId
+      (
+        await f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`, {
+          tokenFamily: 'worker-control',
+        })
+      ).snapshotId === f.environmentPackage.snapshotId
     ).toBe(true);
     const authenticate = (leaseId: string) =>
       authenticateHarnessLoginRequest({
@@ -614,7 +617,7 @@ describe('private Harness Login request authentication', () => {
     expect(authenticated.environmentPackage.snapshotId === f.environmentPackage.snapshotId).toBe(
       true
     );
-    expect(() => authenticated.recheck()).not.toThrow();
+    await expect(authenticated.recheck()).resolves.toBeUndefined();
     const refused = (leaseId: string) =>
       authenticate(leaseId).then(
         () => false,
@@ -622,7 +625,7 @@ describe('private Harness Login request authentication', () => {
       );
     expect(await refused(previous.attemptId)).toBe(true);
     f.authority.fenceAuthoritative(f.target.identityId);
-    expect(() => authenticated.recheck()).toThrow();
+    await expect(authenticated.recheck()).rejects.toThrow();
     expect(await refused(f.context.leaseId)).toBe(true);
     expect(f.noMaterialEffects()).toBe(true);
   });
@@ -651,9 +654,11 @@ describe('private Harness Login request authentication', () => {
       );
       expect(requireHarnessLoginBinding(f.coreDb, f.context, f.now())).toBe(f.integrationRef);
       expect(
-        f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`, {
-          tokenFamily: 'worker-control',
-        }).snapshotId
+        (
+          await f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`, {
+            tokenFamily: 'worker-control',
+          })
+        ).snapshotId
       ).toBe(f.environmentPackage.snapshotId);
       const authenticated = await authenticateHarnessLoginRequest({
         coreDb: f.coreDb,
@@ -666,7 +671,7 @@ describe('private Harness Login request authentication', () => {
       expect(authenticated.context).toEqual(f.context);
       expect(authenticated.request).toEqual({ ...f.lineage, ...fields });
       await Promise.resolve();
-      expect(() => authenticated.recheck()).not.toThrow();
+      await expect(authenticated.recheck()).resolves.toBeUndefined();
       expect(listVaultUseRecords(f.coreDb)).toEqual([]);
       expect(listVaultUseRecords(f.workspaceDb)).toEqual([]);
       expect(listVaultInjectionReceipts(f.coreDb)).toEqual([]);
@@ -863,9 +868,9 @@ describe('private Harness Login request authentication', () => {
   it('requires the immutable retained package even when the gateway still authenticates its token', async () => {
     const f = await fixture();
     f.removeSnapshot();
-    expect(f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`).snapshotId).toBe(
-      f.environmentPackage.snapshotId
-    );
+    expect(
+      (await f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`)).snapshotId
+    ).toBe(f.environmentPackage.snapshotId);
     await expect(
       authenticateHarnessLoginRequest({
         coreDb: f.coreDb,
@@ -884,10 +889,10 @@ describe('private Harness Login request authentication', () => {
     async (size) => {
       const f = await fixture();
       expect(requireHarnessLoginBinding(f.coreDb, f.context, f.now())).toBe(f.integrationRef);
-      expect(f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`).snapshotId).toBe(
-        f.environmentPackage.snapshotId
-      );
-      f.physical.assertCurrent();
+      expect(
+        (await f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`)).snapshotId
+      ).toBe(f.environmentPackage.snapshotId);
+      await f.physical.assertCurrent();
       const fields = { kind: 'complete', receiptId: '\u00e9'.repeat(256), materialGeneration: 1 };
       const encoded = Buffer.from(JSON.stringify({ ...f.lineage, ...fields }), 'utf8');
       const limit = 64 * 1024;
@@ -928,10 +933,10 @@ describe('private Harness Login request authentication', () => {
     async (encoding) => {
       const f = await fixture();
       expect(requireHarnessLoginBinding(f.coreDb, f.context, f.now())).toBe(f.integrationRef);
-      expect(f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`).snapshotId).toBe(
-        f.environmentPackage.snapshotId
-      );
-      f.physical.assertCurrent();
+      expect(
+        (await f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`)).snapshotId
+      ).toBe(f.environmentPackage.snapshotId);
+      await f.physical.assertCurrent();
       const fields = { kind: 'complete', receiptId: 'decode-marker', materialGeneration: 1 };
       const valid = Buffer.from(JSON.stringify({ ...f.lineage, ...fields }), 'utf8');
       const marker = Buffer.from(fields.receiptId);
@@ -962,10 +967,10 @@ describe('private Harness Login request authentication', () => {
   it('cancels an actually held body read when its request signal aborts', async () => {
     const f = await fixture();
     expect(requireHarnessLoginBinding(f.coreDb, f.context, f.now())).toBe(f.integrationRef);
-    expect(f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`).snapshotId).toBe(
-      f.environmentPackage.snapshotId
-    );
-    f.physical.assertCurrent();
+    expect(
+      (await f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`)).snapshotId
+    ).toBe(f.environmentPackage.snapshotId);
+    await f.physical.assertCurrent();
     const reading = Promise.withResolvers<void>();
     const held = Promise.withResolvers<void>();
     let controller!: ReadableStreamDefaultController<Uint8Array>;
@@ -1047,10 +1052,10 @@ describe('private Harness Login request authentication', () => {
           setTestWorkspaceRevision(f.coreDb.dataRoot, workspaceId, Number.MAX_SAFE_INTEGER + 1);
           expect(() => reader.get('workspace', workspaceId)).toThrow();
           expect(
-            f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`).snapshotId
+            (await f.gateway.authenticatePackageToken(`Bearer ${f.registration.token}`)).snapshotId
           ).toBe(f.environmentPackage.snapshotId);
           expect(requireHarnessLoginBinding(f.coreDb, f.context, f.now())).toBe(f.integrationRef);
-          f.physical.assertCurrent();
+          await f.physical.assertCurrent();
           if (stage === 'entry') {
             const refused = await authenticateHarnessLoginRequest({
               coreDb: f.coreDb,
@@ -1064,7 +1069,7 @@ describe('private Harness Login request authentication', () => {
             );
             expect(refused).toBe(true);
           } else {
-            expect(() => authenticated!.recheck()).toThrow();
+            await expect(authenticated!.recheck()).rejects.toThrow();
           }
         } finally {
           setTestWorkspaceRevision(f.coreDb.dataRoot, workspaceId, original.revision);
@@ -1107,7 +1112,7 @@ describe('private Harness Login request authentication', () => {
         });
       else if (changed === 'package') f.removeSnapshot();
       else f.expire();
-      expect(() => authenticated.recheck()).toThrow();
+      await expect(authenticated.recheck()).rejects.toThrow();
       expect(listVaultUseRecords(f.coreDb)).toEqual([]);
       expect(listVaultUseRecords(f.workspaceDb)).toEqual([]);
       expect(listVaultInjectionReceipts(f.coreDb)).toEqual([]);
