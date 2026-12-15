@@ -307,11 +307,7 @@ export function acknowledgeDecidingReceiptsInTx(
       const pending = sql`WHERE original_key = ${stamp.requestKey}
           AND object_name = 'CoreWriteReceipt'
           AND acknowledged_at IS NULL`;
-      if (
-        !orm.get(sql`SELECT 1 FROM lifecycle_original_commits ${pending}
-      `)
-      )
-        continue;
+      if (!orm.get(sql`SELECT 1 FROM lifecycle_original_commits ${pending}`)) continue;
       updated += runExactChanges(1, 'acknowledge Native receipt', () =>
         orm.run(sql`
         UPDATE lifecycle_original_commits
@@ -328,11 +324,7 @@ export function acknowledgeDecidingReceiptsInTx(
     const pending = sql`WHERE request_key = ${stamp.requestKey}
         AND command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME}
         AND acknowledged_at IS NULL`;
-    if (
-      !orm.get(sql`SELECT 1 FROM idempotency_requests ${pending}
-    `)
-    )
-      continue;
+    if (!orm.get(sql`SELECT 1 FROM idempotency_requests ${pending}`)) continue;
     updated += runExactChanges(1, 'acknowledge Core receipt', () =>
       orm.run(sql`
       UPDATE idempotency_requests
