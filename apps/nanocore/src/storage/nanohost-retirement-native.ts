@@ -2,8 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { isIdleDeleteReceiptFor } from '../runtime/core-journal-records.js';
 import type { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import {
-  readConsumedIdleDelete,
-  readIdleDeleteOccurrence,
+  type readConsumedIdleDelete,
+  readIdleDeleteEvidence,
 } from '../runtime/execution-reconciler.js';
 import type {
   NanoHostRetirementProof,
@@ -29,12 +29,12 @@ export function readIdleReleaseAuthorization(
   session: WorkerBackendSessionRecord,
   creator: NanoHostCreatorSession
 ) {
-  const occurrence = readIdleDeleteOccurrence(core, session, creator);
+  const occurrence = readIdleDeleteEvidence(core, session, creator);
   if (!occurrence) return null;
   const { root, original, requestId } = occurrence;
   if (root.phase === 'closed') {
     // Late Delete admission can already have consumed a retained stop.
-    const completed = readConsumedIdleDelete(core, session, creator);
+    const completed = occurrence.consumed;
     return completed && { result: completed.result, observer: completed.observer, pending: false };
   }
   if (
