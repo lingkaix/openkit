@@ -181,7 +181,7 @@ function approve(file, ...sites) {
 }
 approve(
   'exec_core/attempt_runtime.rs',
-  'spawn',
+  'spawn_inner',
   'spawn_reaper',
   'spawn_standing_service',
   'spawn_epoch_standing_task',
@@ -469,17 +469,38 @@ function check(file, source, graph, allows = approvals) {
   reject(
     'SC3',
     /\brun_blocking_cleanup\b/g,
-    'unchecked closure cleanup entry is forbidden; use CreateUnwindAction'
+    'unchecked closure cleanup entry is forbidden; use CreateUnwind'
   );
-  for (const m of text.matchAll(/\brun_create_unwind\b/g)) {
-    const after = text.slice(m.index + m[0].length);
-    if (/^\s*(?:::\s*<[^;(){}]*>)?\s*\(\s*(?:move\s*)?\|/.test(after))
-      flag('SC3', m.index, 'run_create_unwind must take a closed CreateUnwindAction, not a closure');
-    if (/\bfn\s+$/.test(text.slice(Math.max(0, m.index - 20), m.index))) {
-      const sigEnd = after.indexOf('{');
-      if (sigEnd !== -1 && /\bFn(?:Once|Mut)?\s*\(/.test(after.slice(0, sigEnd)))
-        flag('SC3', m.index, 'run_create_unwind must not accept a generic closure');
+  reject(
+    'SC3',
+    /\bCreateUnwindAction\b/g,
+    'open CreateUnwindAction trait is forbidden; use closed CreateUnwind in sandbox_worker'
+  );
+  if (!['exec_core/attempt_runtime.rs', 'workers/sandbox_worker.rs'].includes(file)) {
+    reject(
+      'SC3',
+      /\brun_create_unwind\b/g,
+      'run_create_unwind may only be called from sandbox_worker CreateUnwind'
+    );
+    reject(
+      'SC3',
+      /\bAttemptHandle\s*<\s*true\s*>/g,
+      'AttemptHandle<true> is restricted to Sandbox Create'
+    );
+  }
+  if (file === 'workers/sandbox_worker.rs') {
+    for (const m of text.matchAll(/\brun_create_unwind\s*\(/g)) {
+      const args = text.slice(m.index, closing(text, m.index + m[0].length - 1) + 1);
+      if (!/^\s*run_create_unwind\s*\(\s*label\s*,\s*move\s*\|\s*\|\s*self\s*\.\s*execute\s*\(\s*\)\s*\)\s*$/.test(args))
+        flag('SC3', m.index, 'run_create_unwind may only be called by CreateUnwind::run with self.execute()');
     }
+  }
+  if (!['exec_core/attempt_runtime.rs', 'main.rs'].includes(file)) {
+    reject(
+      'SC3',
+      /\bspawn_sandbox_create\b/g,
+      'spawn_sandbox_create is restricted to Sandbox StartObject dispatch'
+    );
   }
   if (file === 'exec_core/attempt_runtime.rs') {
     reject('SC3', /\b(?:abort_on_epoch|is_release)\b/g, 'legacy lane/epoch permission bypass');
@@ -493,13 +514,15 @@ function check(file, source, graph, allows = approvals) {
     const allowedFnOnceCall = new Set([
       'invoke_claimed_job',
       'spawn',
+      'spawn_sandbox_create',
+      'spawn_inner',
       'spawn_epoch_blocking',
       'dispatch_isolated_cleanup',
       'dispatch_release_blocking',
       'run_scoped_thread',
       'run_startup_block_in_place',
     ]);
-    const allowedLaneRead = new Set(['dispatch_on_lane', 'spawn']);
+    const allowedLaneRead = new Set(['dispatch_on_lane', 'spawn_inner']);
     for (const m of text.matchAll(/\bfn\s+(\w+)\b([^{};]*)\{/g)) {
       const fnName = m[1];
       const sig = m[2];
@@ -516,7 +539,7 @@ function check(file, source, graph, allows = approvals) {
         flag('SC3', m.index, `direct callback call f() outside invoke_claimed_job in ${fnName}`);
       if (
         !allowedLaneRead.has(fnName) &&
-        /\b(?:self\s*\.\s*lane\b|BlockingLane\s*::)/.test(body)
+        /(?:\.\s*lane\b|\bBlockingLane\s*::)/.test(body)
       )
         flag('SC3', m.index, `lane read outside capacity selection in ${fnName}`);
     }
@@ -834,13 +857,31 @@ const samples = [
     'SC3',
     'workers/sandbox_worker.rs',
     'async fn unwind(h: &AttemptHandle) { let _ = h.run_blocking_cleanup("x", move || {}).await; }',
-    'async fn unwind(h: &AttemptHandle, action: CreateUnwind) { let _ = h.run_create_unwind(action).await; }',
+    'async fn unwind(h: &AttemptHandle<true>, action: CreateUnwind) { let _ = action.run(h).await; }',
   ],
   [
     'SC3',
     'workers/sandbox_worker.rs',
-    'async fn unwind(h: &AttemptHandle) { let _ = h.run_create_unwind(move || {}).await; }',
-    'async fn unwind(h: &AttemptHandle) { let _ = h.run_create_unwind(CreateUnwind::CloseIngress { ingress, name }).await; }',
+    'async fn unwind(h: &AttemptHandle<true>) { let _ = h.run_create_unwind("x", move || {}).await; }',
+    'async fn run(self, handle: &AttemptHandle<true>) { let label = self.label(); let _ = handle.run_create_unwind(label, move || self.execute()).await; }',
+  ],
+  [
+    'SC3',
+    'workers/image_acquisition.rs',
+    'async fn bypass(h: &AttemptHandle) { let _ = h.run_create_unwind("probe", move || {}).await; }',
+    'async fn inspect(h: &AttemptHandle) { let _ = h.run_blocking("image.inspect", move || {}).await; }',
+  ],
+  [
+    'SC3',
+    'workers/image_acquisition.rs',
+    'async fn check(h: &AttemptHandle<true>) {}',
+    'async fn check(h: &AttemptHandle) {}',
+  ],
+  [
+    'SC3',
+    'workers/image_acquisition.rs',
+    'fn check(r: &AttemptRuntime) { r.spawn_sandbox_create(g, l, w); }',
+    'fn check(r: &AttemptRuntime) { r.spawn(g, l, w); }',
   ],
 ];
 const sampleApprovals = new Map([
@@ -979,7 +1020,7 @@ function checkSessionLoop(sources, fixtures) {
     // synchronous admission code in AttemptRuntime::spawn remain in scope.
     const transfers = [];
     for (const m of body.matchAll(
-      /\b(?:spawn(?:_blocking|_epoch_blocking|_epoch_standing_task)?|dispatch_release_blocking)\s*\(/g
+      /\b(?:spawn(?:_blocking|_epoch_blocking|_epoch_standing_task|_sandbox_create)?|dispatch_release_blocking)\s*\(/g
     )) {
       const from = m.index + m[0].length;
       // An enclosing dispatch may already have hidden this nested callback.
@@ -1255,7 +1296,7 @@ function inspectTree(sources) {
       }
     }
   }
-  const facadeLimit = 162;
+  const facadeLimit = 161;
   if (facade.size > facadeLimit)
     findings.push({
       rule: 'MG2',
@@ -1312,9 +1353,9 @@ function facadeExample(count) {
 }
 checkTreePair(
   'MG2',
-  facadeExample(163),
   facadeExample(162),
-  (r) => r.facade.size === 162 && r.methods.size === 1
+  facadeExample(161),
+  (r) => r.facade.size === 161 && r.methods.size === 1
 );
 // Exercise the whole call chain. A worker may perform the same operation that
 // its caller cannot perform on the session loop.

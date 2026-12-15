@@ -1119,3 +1119,32 @@ pub(crate) fn clear_image_acquire_dispositions() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
 }
+
+// === 17. R2-3 follow-up metadata cap handoff & waiter pause points ===
+
+static METADATA_CAP_HANDOFF_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static METADATA_WAITER_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+
+/// Pauses on entry to `AttemptHandle::run_blocking_capped` (after caller evaluates `cap`,
+/// before deriving/reading `effective_ctx`).
+pub(crate) fn arm_metadata_cap_handoff() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&METADATA_CAP_HANDOFF_SLOT))
+}
+
+pub(super) fn hit_metadata_cap_handoff_blocking() {
+    if let Some(p) = current_slot(slot(&METADATA_CAP_HANDOFF_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+/// Pauses in `run_blocking_inner` immediately after `record_blocking_label_queued` and before
+/// the waiter `select!` when `is_metadata` is true.
+pub(crate) fn arm_metadata_waiter() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&METADATA_WAITER_SLOT))
+}
+
+pub(super) fn hit_metadata_waiter_blocking() {
+    if let Some(p) = current_slot(slot(&METADATA_WAITER_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}

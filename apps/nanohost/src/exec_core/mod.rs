@@ -43,8 +43,7 @@ pub(crate) use host_control::EpochHealth;
 // --- Attempt runtime & execution handles ---
 pub(crate) use attempt_runtime::{
     AttemptExitNotice, AttemptGrant, AttemptHandle, AttemptLoans, AttemptProof, AttemptResidue,
-    AttemptReturns, AttemptRuntime, AttemptWorkResult, BlockingError, CreateUnwindAction,
-    LaneConfig, SpawnOutcome,
+    AttemptReturns, AttemptRuntime, AttemptWorkResult, BlockingError, LaneConfig, SpawnOutcome,
 };
 #[allow(unused_imports)]
 pub(crate) use attempt_runtime::JoinTicket;

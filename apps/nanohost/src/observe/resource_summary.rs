@@ -271,19 +271,20 @@ async fn observe_from_sources(
     proc_root: &std::path::Path,
     cgroup_root: &std::path::Path,
 ) -> Option<serde_json::Value> {
-    let bounded_ctx = handle.entry_ctx_capped(std::time::Duration::from_secs(1));
-    bounded_ctx.run_cancellable(async {
-        let id = exact_container_id(handle, &bounded_ctx, docker_binary, socket, sandbox_id, sandbox_name).await?;
+    let cap = std::time::Duration::from_secs(1);
+    let capped = handle.with_cap(cap);
+    capped.effective_ctx().run_cancellable(async {
+        let id = exact_container_id(&capped, cap, docker_binary, socket, sandbox_id, sandbox_name).await?;
         let id = id.as_str();
         // Project no environment, logs, arbitrary labels or State.Error into private stdout.
         let args = ["container", "inspect", "--format",
             r#"[{"Id":{{json .Id}},"State":{"Pid":{{json .State.Pid}},"Status":{{json .State.Status}},"OOMKilled":{{json .State.OOMKilled}}},"Config":{"Labels":{"openshell.ai/managed-by":{{json (index .Config.Labels "openshell.ai/managed-by")}},"openshell.ai/sandbox-namespace":{{json (index .Config.Labels "openshell.ai/sandbox-namespace")}},"openshell.ai/sandbox-id":{{json (index .Config.Labels "openshell.ai/sandbox-id")}},"openshell.ai/sandbox-name":{{json (index .Config.Labels "openshell.ai/sandbox-name")}}}}}]"#,
             id];
-        let inspect = docker_metadata(handle, &bounded_ctx, docker_binary, socket, &args).await?;
+        let inspect = docker_metadata(&capped, cap, docker_binary, socket, &args).await?;
         let container = exact_container(&inspect, id, sandbox_id, sandbox_name)?;
         let pid = container["State"]["Pid"].as_u64().filter(|pid| *pid > 0);
         let cgroup = pid.and_then(|pid| {
-            let membership = kernel_metadata(&proc_root.join(format!("{pid}/cgroup")), &bounded_ctx)?;
+            let membership = kernel_metadata(&proc_root.join(format!("{pid}/cgroup")), capped.effective_ctx())?;
             let mut paths = membership.lines().filter_map(|line| line.strip_prefix("0::"));
             let path = paths.next()?;
             if paths.next().is_some() || !path.starts_with('/') { return None; }
@@ -296,22 +297,22 @@ async fn observe_from_sources(
             Some(cgroup_root.join(relative))
         });
         let values = ["memory.peak", "memory.events", "cpu.stat", "pids.peak"]
-            .map(|file| cgroup.as_ref().and_then(|root| kernel_metadata(&root.join(file), &bounded_ctx)));
+            .map(|file| cgroup.as_ref().and_then(|root| kernel_metadata(&root.join(file), capped.effective_ctx())));
         // A gone or replaced container must not leave a partial stale observation.
-        let final_inspect = docker_metadata(handle, &bounded_ctx, docker_binary, socket, &args).await?;
+        let final_inspect = docker_metadata(&capped, cap, docker_binary, socket, &args).await?;
         let final_container = exact_container(&final_inspect, id, sandbox_id, sandbox_name)?;
         let same_pid = final_container["State"]["Pid"].as_u64() == pid;
         let fields = values.each_ref().map(|value| if same_pid { value.as_deref() } else { None });
         let summary = summary_from_observation(final_inspect.as_bytes(), fields[0], fields[1], fields[2], fields[3]);
         (!summary.as_object()?.is_empty() && serde_json::to_vec(&summary).ok()?.len() <= 1024
-            && bounded_ctx.is_live()).then_some(summary)
+            && capped.effective_ctx().is_live()).then_some(summary)
     }).await.ok().flatten()
 }
 
 /// Resolves one exact workload using the stock identity labels and split runtime role.
 async fn exact_container_id(
     handle: &crate::exec_core::AttemptHandle,
-    bounded_ctx: &crate::exec_core::ExecCtx,
+    cap: std::time::Duration,
     binary: &std::path::Path,
     socket: &std::path::Path,
     sandbox_id: &str,
@@ -321,7 +322,7 @@ async fn exact_container_id(
     let name_filter = format!("label=openshell.ai/sandbox-name={sandbox_name}");
     let ids = docker_metadata(
         handle,
-        bounded_ctx,
+        cap,
         binary,
         socket,
         &[
@@ -353,7 +354,7 @@ async fn exact_container_id(
 }
 
 /// Observes only mount facts and the same exact native identity used by deletion, ticketed under
-/// `handle` and capped to `min(entry_deadline, now + 5s)` on the attempt's `Clock` (R2-3).
+/// `handle` and capped once to `min(entry_deadline, now + 5s)` on the attempt's `Clock` (R2-3).
 pub(super) async fn observe_credential_mounts_with_handle(
     handle: &crate::exec_core::AttemptHandle,
     socket: &std::path::Path,
@@ -361,11 +362,13 @@ pub(super) async fn observe_credential_mounts_with_handle(
     sandbox_name: &str,
 ) -> Option<serde_json::Value> {
     let binary = std::path::Path::new("/usr/bin/docker");
-    let bounded_ctx = handle.entry_ctx_capped(std::time::Duration::from_secs(5));
-    bounded_ctx
+    let cap = std::time::Duration::from_secs(5);
+    let capped = handle.with_cap(cap);
+    capped
+        .effective_ctx()
         .run_cancellable(async {
-            let id = exact_container_id(handle, &bounded_ctx, binary, socket, sandbox_id, sandbox_name).await?;
-            let raw = docker_metadata(handle, &bounded_ctx, binary, socket, &["container", "inspect", "--format",
+            let id = exact_container_id(&capped, cap, binary, socket, sandbox_id, sandbox_name).await?;
+            let raw = docker_metadata(&capped, cap, binary, socket, &["container", "inspect", "--format",
                 r#"[{"Id":{{json .Id}},"Mounts":{{json .Mounts}},"Config":{"Labels":{"openshell.ai/managed-by":{{json (index .Config.Labels "openshell.ai/managed-by")}},"openshell.ai/sandbox-namespace":{{json (index .Config.Labels "openshell.ai/sandbox-namespace")}},"openshell.ai/sandbox-id":{{json (index .Config.Labels "openshell.ai/sandbox-id")}},"openshell.ai/sandbox-name":{{json (index .Config.Labels "openshell.ai/sandbox-name")}}}}}]"#, &id]).await?;
             let row = exact_container(&raw, &id, sandbox_id, sandbox_name)?;
             row.get("Mounts").cloned()
@@ -402,10 +405,10 @@ pub async fn observe_credential_mounts(
 }
 
 /// Runs only bounded metadata commands through `AttemptHandle::run_blocking_capped` and
-/// `ExecCtx::spawn_pgid` (U5 / R2-3). Always registers a `JoinTicket` on `handle` before enqueue.
+/// `ExecCtx::spawn_pgid` (U5 / R2-3). Reads the absolute cap stored on `handle` (never recomputes).
 async fn docker_metadata(
     handle: &crate::exec_core::AttemptHandle,
-    bounded_ctx: &crate::exec_core::ExecCtx,
+    cap: std::time::Duration,
     binary: &std::path::Path,
     socket: &std::path::Path,
     args: &[&str],
@@ -430,7 +433,7 @@ async fn docker_metadata(
     let dropped_worker = Arc::clone(&dropped);
 
     handle
-        .run_blocking_capped(bounded_ctx.remaining(), "docker-metadata", move |ctx_owned| {
+        .run_blocking_capped(cap, "docker-metadata", move |ctx_owned| {
             // U5: check revoke/drop/cancel BEFORE spawning the OS command so voided items never start.
             if dropped_worker.load(Ordering::SeqCst) || ctx_owned.check().is_err() {
                 return None;

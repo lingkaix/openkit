@@ -24,7 +24,7 @@ use opentelemetry::{Context as OtelContext, KeyValue};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError, CreateUnwindAction};
+use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
 use crate::epoch_runtime::{
     CredentialCarrier, DockerIngressHandle, IncarnationCreate,
     IncarnationCreateFailure, NanoHostOpenShellClient, OuterRouteProjection, SourceProjection,
@@ -406,7 +406,7 @@ impl SandboxWorkerDeps {
         self,
         grant: AttemptGrant,
         loans: AttemptLoans,
-        handle: AttemptHandle,
+        handle: AttemptHandle<true>,
     ) -> AttemptWorkResult {
         run_sandbox_start_attempt(self, grant, loans, handle).await
     }
@@ -788,7 +788,7 @@ pub async fn run_sandbox_start_attempt(
     deps: SandboxWorkerDeps,
     grant: AttemptGrant,
     loans: AttemptLoans,
-    handle: AttemptHandle,
+    handle: AttemptHandle<true>,
 ) -> AttemptWorkResult {
     let mut observation = start_effect_observation("sandbox.run", &deps.startup_context);
     let result =
@@ -801,7 +801,7 @@ async fn run_sandbox_start_inner(
     deps: &SandboxWorkerDeps,
     grant: &AttemptGrant,
     has_live_sandbox_named: bool,
-    handle: &AttemptHandle,
+    handle: &AttemptHandle<true>,
 ) -> AttemptWorkResult {
     let spec = match crate::contract::Contract::parse_sandbox_spec(&grant.spec) {
         Ok(spec) => spec,
@@ -1465,7 +1465,7 @@ async fn run_sandbox_start_inner(
 
 async fn issue_sandbox_create(
     deps: &SandboxWorkerDeps,
-    handle: &AttemptHandle,
+    handle: &AttemptHandle<true>,
     spec: &HostSandboxObjectSpec,
     prepared: ValidatedCreateInput,
     has_live_sandbox_named: bool,
@@ -1900,9 +1900,10 @@ async fn issue_sandbox_create(
     match create_res {
         Ok(IncarnationCreate::Ready(sandbox)) => {
             if let Some(carrier_ref) = carrier.as_ref() {
+                let obs_handle = handle.without_create_unwind();
                 let mounts_ok = ctx
                     .run_cancellable(crate::observe::Observation::credential_mounts(
-                        handle,
+                        &obs_handle,
                         &deps.docker_socket,
                         &sandbox.id,
                         &sandbox.name,
@@ -1976,6 +1977,7 @@ async fn issue_sandbox_create(
         Ok(IncarnationCreate::Rejected(resident)) => {
             let absent = resident.is_none();
             let resident_id = resident.map(|s| s.id);
+            let stop_handle = handle.without_create_unwind();
             let stopped = execute_physical_stop_once(
                 PhysicalStopPorts {
                     client: &deps.client,
@@ -1987,7 +1989,7 @@ async fn issue_sandbox_create(
                     #[cfg(test)]
                     fixture_stop_cgroup_root: &deps.fixture_stop_cgroup_root,
                 },
-                handle,
+                &stop_handle,
                 &name,
                 resident_id.as_deref(),
                 &storage,
@@ -2028,115 +2030,177 @@ async fn issue_sandbox_create(
     }
 }
 
-/// Closed set of the five pre-Gateway Create unwind and failure-inspection actions (R2-3).
+/// Closed set of the five pre-Gateway Create unwind and failure-inspection actions (R2-3 item 5).
 ///
-/// Private to `sandbox_worker` and constructed only from a Create attempt's owned resources
-/// (`&SandboxWorkerDeps`); a Stop attempt cannot build or submit any variant.
-enum CreateUnwind {
-    FailureInspect {
-        volumes: PersistentVolumeStore,
-        has_no_live: bool,
-        storage: StorageAttachmentRequest,
-    },
-    CloseIngress {
-        ingress: DockerIngressHandle,
-        name: String,
-    },
-    WithdrawProjection {
-        sources: SourceProjection,
-        name: String,
-    },
-    UnwindCarrier {
-        carrier: CredentialCarrier,
-    },
-    ReleaseStorage {
-        volumes: PersistentVolumeStore,
-        name: String,
-        storage: StorageAttachmentRequest,
-    },
-}
+/// Encapsulated in a private submodule with module-private variants and constructors requiring
+/// `&SandboxWorkerDeps`, so neither Stop (`SandboxStopWorkerDeps`) nor any other worker can
+/// construct or submit a Create unwind action.
+mod create_unwind {
+    use super::{
+        AttemptHandle, CredentialCarrier, DockerIngressHandle, PersistentVolumeStore,
+        SandboxWorkerDeps, SourceProjection, StorageAttachmentRequest, StorageEvidence,
+        WriterAbsenceProof, inspect_create_failure,
+    };
 
-enum CreateUnwindOutput {
-    FailureInspect(Result<(StorageEvidence, String), &'static str>),
-    OkFlag(bool),
-    Carrier(Result<(), &'static str>, CredentialCarrier),
-}
-
-impl CreateUnwindAction for CreateUnwind {
-    type Output = CreateUnwindOutput;
-
-    fn label(&self) -> &'static str {
-        match self {
-            Self::FailureInspect { .. } => "sandbox-create-failure-inspect",
-            Self::CloseIngress { .. } => "sandbox-unwind-ingress",
-            Self::WithdrawProjection { .. } => "sandbox-unwind-projection",
-            Self::UnwindCarrier { .. } => "sandbox-unwind-carrier",
-            Self::ReleaseStorage { .. } => "sandbox-unwind-storage",
-        }
+    enum Kind {
+        FailureInspect {
+            volumes: PersistentVolumeStore,
+            has_no_live: bool,
+            storage: StorageAttachmentRequest,
+        },
+        CloseIngress {
+            ingress: DockerIngressHandle,
+            name: String,
+        },
+        WithdrawProjection {
+            sources: SourceProjection,
+            name: String,
+        },
+        UnwindCarrier {
+            carrier: CredentialCarrier,
+        },
+        ReleaseStorage {
+            volumes: PersistentVolumeStore,
+            name: String,
+            storage: StorageAttachmentRequest,
+        },
     }
 
-    fn execute(self) -> Self::Output {
-        match self {
-            Self::FailureInspect {
-                volumes,
-                has_no_live,
-                storage,
-            } => CreateUnwindOutput::FailureInspect(inspect_create_failure(
-                &volumes,
-                has_no_live,
-                &storage,
-            )),
-            Self::CloseIngress { ingress, name } => CreateUnwindOutput::OkFlag(matches!(
-                ingress.close(&name),
-                Ok(Some(admitted)) if admitted.is_empty()
-            )),
-            Self::WithdrawProjection { sources, name } => CreateUnwindOutput::OkFlag(
-                sources
-                    .withdraw(&name)
-                    .and_then(|()| sources.require_absent(&name))
-                    .is_ok(),
-            ),
-            Self::UnwindCarrier { mut carrier } => {
-                let res = carrier
-                    .withdraw_sources()
-                    .and_then(|()| carrier.remove_after_absence());
-                CreateUnwindOutput::Carrier(res, carrier)
+    pub(super) struct CreateUnwind(Kind);
+
+    pub(super) enum Output {
+        FailureInspect(Result<(StorageEvidence, String), &'static str>),
+        OkFlag(bool),
+        Carrier(Result<(), &'static str>, CredentialCarrier),
+    }
+
+    impl CreateUnwind {
+        pub(super) fn failure_inspect(
+            deps: &SandboxWorkerDeps,
+            has_live_sandbox_named: bool,
+            storage: &StorageAttachmentRequest,
+        ) -> Self {
+            Self(Kind::FailureInspect {
+                volumes: deps.persistent_volumes.clone(),
+                has_no_live: !has_live_sandbox_named,
+                storage: storage.clone(),
+            })
+        }
+
+        pub(super) fn close_ingress(deps: &SandboxWorkerDeps, name: &str) -> Option<Self> {
+            deps.docker_ingress.clone().map(|ingress| {
+                Self(Kind::CloseIngress {
+                    ingress,
+                    name: name.to_owned(),
+                })
+            })
+        }
+
+        pub(super) fn withdraw_projection(deps: &SandboxWorkerDeps, name: &str) -> Option<Self> {
+            deps.source_projection.clone().map(|sources| {
+                Self(Kind::WithdrawProjection {
+                    sources,
+                    name: name.to_owned(),
+                })
+            })
+        }
+
+        pub(super) fn unwind_carrier(
+            _deps: &SandboxWorkerDeps,
+            carrier: CredentialCarrier,
+        ) -> Self {
+            Self(Kind::UnwindCarrier { carrier })
+        }
+
+        pub(super) fn release_storage(
+            deps: &SandboxWorkerDeps,
+            name: &str,
+            storage: &StorageAttachmentRequest,
+        ) -> Self {
+            Self(Kind::ReleaseStorage {
+                volumes: deps.persistent_volumes.clone(),
+                name: name.to_owned(),
+                storage: storage.clone(),
+            })
+        }
+
+        fn label(&self) -> &'static str {
+            match &self.0 {
+                Kind::FailureInspect { .. } => "sandbox-create-failure-inspect",
+                Kind::CloseIngress { .. } => "sandbox-unwind-ingress",
+                Kind::WithdrawProjection { .. } => "sandbox-unwind-projection",
+                Kind::UnwindCarrier { .. } => "sandbox-unwind-carrier",
+                Kind::ReleaseStorage { .. } => "sandbox-unwind-storage",
             }
-            Self::ReleaseStorage {
-                mut volumes,
-                name,
-                storage,
-            } => CreateUnwindOutput::OkFlag(
-                volumes
-                    .release_unsubmitted_writer(&WriterAbsenceProof::for_sandbox(&name), &storage)
-                    .is_ok(),
-            ),
+        }
+
+        fn execute(self) -> Output {
+            match self.0 {
+                Kind::FailureInspect {
+                    volumes,
+                    has_no_live,
+                    storage,
+                } => Output::FailureInspect(inspect_create_failure(
+                    &volumes,
+                    has_no_live,
+                    &storage,
+                )),
+                Kind::CloseIngress { ingress, name } => Output::OkFlag(matches!(
+                    ingress.close(&name),
+                    Ok(Some(admitted)) if admitted.is_empty()
+                )),
+                Kind::WithdrawProjection { sources, name } => Output::OkFlag(
+                    sources
+                        .withdraw(&name)
+                        .and_then(|()| sources.require_absent(&name))
+                        .is_ok(),
+                ),
+                Kind::UnwindCarrier { mut carrier } => {
+                    let res = carrier
+                        .withdraw_sources()
+                        .and_then(|()| carrier.remove_after_absence());
+                    Output::Carrier(res, carrier)
+                }
+                Kind::ReleaseStorage {
+                    mut volumes,
+                    name,
+                    storage,
+                } => Output::OkFlag(
+                    volumes
+                        .release_unsubmitted_writer(
+                            &WriterAbsenceProof::for_sandbox(&name),
+                            &storage,
+                        )
+                        .is_ok(),
+                ),
+            }
+        }
+
+        pub(super) async fn run(self, handle: &AttemptHandle<true>) -> Result<Output, String> {
+            let label = self.label();
+            handle.run_create_unwind(label, move || self.execute()).await
         }
     }
 }
 
 async fn classify_pre_dispatch_storage_failure<T>(
     deps: &SandboxWorkerDeps,
-    handle: &AttemptHandle,
+    handle: &AttemptHandle<true>,
     has_live_sandbox_named: bool,
     storage: &StorageAttachmentRequest,
 ) -> IssueResult<T> {
     #[cfg(test)]
     crate::exec_core::test_points::hit_after_layout_refusal_async().await;
-    let action = CreateUnwind::FailureInspect {
-        volumes: deps.persistent_volumes.clone(),
-        has_no_live: !has_live_sandbox_named,
-        storage: storage.clone(),
-    };
-    match handle.run_create_unwind(action).await {
-        Ok(CreateUnwindOutput::FailureInspect(Ok((storage_evidence, outcome_digest)))) => {
+    let action = create_unwind::CreateUnwind::failure_inspect(deps, has_live_sandbox_named, storage);
+    match action.run(handle).await {
+        Ok(create_unwind::Output::FailureInspect(Ok((storage_evidence, outcome_digest)))) => {
             IssueResult::ProvedPreDispatchFailure {
                 cause: "effect_failed".to_owned(),
                 storage_evidence,
                 outcome_digest,
             }
         }
-        Ok(CreateUnwindOutput::FailureInspect(Err(reason))) => IssueResult::Uncertain {
+        Ok(create_unwind::Output::FailureInspect(Err(reason))) => IssueResult::Uncertain {
             what: reason.to_owned(),
             inspection: "required".to_owned(),
         },
@@ -2149,7 +2213,7 @@ async fn classify_pre_dispatch_storage_failure<T>(
 
 async fn unwind_pre_gateway_create(
     deps: &SandboxWorkerDeps,
-    handle: &AttemptHandle,
+    handle: &AttemptHandle<true>,
     name: &str,
     storage: &StorageAttachmentRequest,
     carrier: &mut Option<CredentialCarrier>,
@@ -2157,42 +2221,30 @@ async fn unwind_pre_gateway_create(
 ) -> bool {
     let mut all_ok = true;
     if facts.ingress_admitted
-        && let Some(ingress) = deps.docker_ingress.clone()
+        && let Some(action) = create_unwind::CreateUnwind::close_ingress(deps, name)
         && !matches!(
-            handle
-                .run_create_unwind(CreateUnwind::CloseIngress {
-                    ingress,
-                    name: name.to_owned(),
-                })
-                .await,
-            Ok(CreateUnwindOutput::OkFlag(true))
+            action.run(handle).await,
+            Ok(create_unwind::Output::OkFlag(true))
         )
     {
         all_ok = false;
     }
     if facts.projection_prepared
-        && let Some(sources) = deps.source_projection.clone()
+        && let Some(action) = create_unwind::CreateUnwind::withdraw_projection(deps, name)
         && !matches!(
-            handle
-                .run_create_unwind(CreateUnwind::WithdrawProjection {
-                    sources,
-                    name: name.to_owned(),
-                })
-                .await,
-            Ok(CreateUnwindOutput::OkFlag(true))
+            action.run(handle).await,
+            Ok(create_unwind::Output::OkFlag(true))
         )
     {
         all_ok = false;
     }
     if let Some(taken_carrier) = carrier.take() {
-        match handle
-            .run_create_unwind(CreateUnwind::UnwindCarrier {
-                carrier: taken_carrier,
-            })
+        match create_unwind::CreateUnwind::unwind_carrier(deps, taken_carrier)
+            .run(handle)
             .await
         {
-            Ok(CreateUnwindOutput::Carrier(Ok(()), _)) => {}
-            Ok(CreateUnwindOutput::Carrier(Err(_), back)) => {
+            Ok(create_unwind::Output::Carrier(Ok(()), _)) => {}
+            Ok(create_unwind::Output::Carrier(Err(_), back)) => {
                 *carrier = Some(back);
                 all_ok = false;
             }
@@ -2203,14 +2255,10 @@ async fn unwind_pre_gateway_create(
     }
     if facts.storage_attached
         && !matches!(
-            handle
-                .run_create_unwind(CreateUnwind::ReleaseStorage {
-                    volumes: deps.persistent_volumes.clone(),
-                    name: name.to_owned(),
-                    storage: storage.clone(),
-                })
+            create_unwind::CreateUnwind::release_storage(deps, name, storage)
+                .run(handle)
                 .await,
-            Ok(CreateUnwindOutput::OkFlag(true))
+            Ok(create_unwind::Output::OkFlag(true))
         )
     {
         all_ok = false;
@@ -3413,7 +3461,7 @@ mod tests {
             .expect("spawn sandbox start");
 
         assert!(matches!(
-            runtime.spawn(grant, loans, move |g, l, h| run_sandbox_start_attempt(
+            runtime.spawn_sandbox_create(grant, loans, move |g, l, h| run_sandbox_start_attempt(
                 deps, g, l, h
             )),
             SpawnOutcome::Registered { .. }
@@ -3538,9 +3586,13 @@ mod tests {
         );
         let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
-            runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                run_sandbox_start_attempt(deps, g, l, h)
-            }),
+            runtime.spawn_sandbox_create(
+                grant,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| {
+                    run_sandbox_start_attempt(deps, g, l, h)
+                },
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice = done_rx.recv().await.expect("invalid spec exit");

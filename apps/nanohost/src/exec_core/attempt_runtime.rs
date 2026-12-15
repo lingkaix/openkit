@@ -401,6 +401,7 @@ impl AttemptCompletionSlot {
 struct SharedAttemptEntry {
     slot: Mutex<AttemptCompletionSlot>,
     ctx: super::exec_ctx::ExecCtx,
+    lane: BlockingLane,
     done_tx: mpsc::UnboundedSender<AttemptExitNotice>,
     reaper_tx: mpsc::UnboundedSender<ReapSignal>,
     runtime: Weak<AttemptRuntimeInner>,
@@ -677,25 +678,20 @@ where
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
 }
 
-/// Closed pre-Gateway Create unwind / failure-inspection action executed on the isolated cleanup
-/// pool (R2-3). Intentionally not implemented for arbitrary closures.
-pub trait CreateUnwindAction: Send + 'static {
-    type Output: Send + 'static;
-
-    fn label(&self) -> &'static str;
-
-    fn execute(self) -> Self::Output;
-}
-
 /// Handle passed to a spawned worker so it can register children, adopt standing services,
 /// and offload local non-secret staging cleanup onto the isolated cleanup lane.
+///
+/// Only `AttemptHandle<true>` (minted exclusively by `AttemptRuntime::spawn_sandbox_create`
+/// for `HostObjectKind::Sandbox` + `AttemptOp::StartObject`) exposes `run_create_unwind`.
+/// All other workers (Image, Storage, Transfer, and Sandbox Stop) receive `AttemptHandle<false>`.
 #[derive(Clone)]
-pub struct AttemptHandle {
+pub struct AttemptHandle<const CREATE_UNWIND: bool = false> {
     key: AttemptKey,
     entry: Arc<SharedAttemptEntry>,
     runtime: AttemptRuntime,
-    lane: BlockingLane,
-    op: AttemptOp,
+    /// Single absolute capped deadline computed once at entry from `entry.ctx` (R2-3 item 4).
+    /// Once stored, capped blocking calls read this fixed instant and never recompute `now + cap`.
+    capped_ctx: Option<ExecCtx>,
 }
 
 /// Typed outcome error from `AttemptHandle::run_blocking` and `AttemptHandle::run_blocking_capped`.
@@ -708,7 +704,7 @@ pub enum BlockingError {
 }
 
 #[allow(dead_code)]
-impl AttemptHandle {
+impl<const CREATE_UNWIND: bool> AttemptHandle<CREATE_UNWIND> {
     /// Returns the exact attempt key for this worker.
     pub fn key(&self) -> &AttemptKey {
         &self.key
@@ -732,20 +728,43 @@ impl AttemptHandle {
             .cleanup_for_entry(&self.key, Arc::clone(&self.entry), stage)
     }
 
-    /// Returns a child `ExecCtx` derived from this attempt's original entry context,
-    /// capped to `min(entry_deadline, clock.now() + cap)` on the attempt's `Clock` (R2-3).
-    pub fn entry_ctx_capped(&self, cap: Duration) -> ExecCtx {
-        self.entry.ctx.with_capped_duration(cap)
+    /// Returns a cloned handle carrying a single absolute capped deadline computed once as
+    /// `min(effective_deadline, clock.now() + cap)` on the attempt's `Clock` (R2-3 item 4).
+    /// Subsequent `run_blocking_capped` calls read the stored instant and never recompute `now + cap`.
+    pub fn with_cap(&self, cap: Duration) -> Self {
+        let capped = self.effective_ctx().with_capped_duration(cap);
+        Self {
+            key: self.key.clone(),
+            entry: Arc::clone(&self.entry),
+            runtime: self.runtime.clone(),
+            capped_ctx: Some(capped),
+        }
     }
 
-    /// Selects worker pool capacity for a blocking job. Reads `self.lane` only here (U5 / R2-3).
+    /// Returns the active context bound to this handle (the stored capped instant if `with_cap`
+    /// was called, otherwise the original entry context).
+    pub fn effective_ctx(&self) -> &ExecCtx {
+        self.capped_ctx.as_ref().unwrap_or(&self.entry.ctx)
+    }
+
+    /// Downgrades to an ordinary `AttemptHandle<false>` without Create unwind capability.
+    pub fn without_create_unwind(&self) -> AttemptHandle<false> {
+        AttemptHandle {
+            key: self.key.clone(),
+            entry: Arc::clone(&self.entry),
+            runtime: self.runtime.clone(),
+            capped_ctx: self.capped_ctx.clone(),
+        }
+    }
+
+    /// Selects worker pool capacity for a blocking job. Reads `self.entry.lane` only here (U5 / R2-3).
     // Owner of attempt runtime task/blocking/cleanup spawning.
     #[allow(clippy::disallowed_methods)]
     fn dispatch_on_lane<F>(&self, job: F, #[cfg(test)] record_ordinary_queued: bool)
     where
         F: FnOnce() + Send + 'static,
     {
-        match self.lane {
+        match self.entry.lane {
             BlockingLane::Release => {
                 // R10 / B9: approved Stop runs on its own release worker pool independent of Tokio's
                 // ordinary blocking pool so busy ordinary work never stalls ingress close or teardown.
@@ -882,6 +901,10 @@ impl AttemptHandle {
         );
         #[cfg(test)]
         super::test_points::record_blocking_label_queued(&label);
+        #[cfg(test)]
+        if is_metadata {
+            super::test_points::hit_metadata_waiter_blocking();
+        }
 
         let aborted = tokio::select! {
             biased;
@@ -958,8 +981,11 @@ impl AttemptHandle {
         (returned, result)
     }
 
-    /// Runs a capped blocking job (such as metadata observation) via the single handover gate,
-    /// deriving `min(entry_deadline, clock.now() + cap)` from the attempt's original entry context (R2-3).
+    /// Runs a capped blocking job (such as metadata observation) via the single handover gate.
+    ///
+    /// When this handle was created via `with_cap`, reads the stored absolute deadline instant
+    /// directly without recomputing `now + cap`. Otherwise derives `min(entry_deadline, now + cap)`
+    /// once from the attempt's original entry context (R2-3 item 4).
     pub async fn run_blocking_capped<T, F>(
         &self,
         cap: Duration,
@@ -970,7 +996,12 @@ impl AttemptHandle {
         F: FnOnce(ExecCtx) -> T + Send + 'static,
         T: Send + 'static,
     {
-        let effective_ctx = self.entry.ctx.with_capped_duration(cap);
+        #[cfg(test)]
+        super::test_points::hit_metadata_cap_handoff_blocking();
+        let effective_ctx = match &self.capped_ctx {
+            Some(stored) => stored.clone(),
+            None => self.entry.ctx.with_capped_duration(cap),
+        };
         let ctx_for_work = effective_ctx.clone();
         self.run_blocking_inner(
             effective_ctx,
@@ -979,45 +1010,6 @@ impl AttemptHandle {
             move || work(ctx_for_work),
         )
         .await
-    }
-
-    /// Runs one closed pre-Gateway Create unwind / failure-inspection action on the isolated
-    /// cleanup pool as a registered `ChildResource::Thread` child (D3 / H13 / R2-3).
-    ///
-    /// A Stop attempt cannot invoke Create unwind.
-    pub async fn run_create_unwind<A: CreateUnwindAction>(
-        &self,
-        action: A,
-    ) -> Result<A::Output, String> {
-        if self.op != AttemptOp::StartObject {
-            return Err("create unwind is not permitted on Stop attempts".to_owned());
-        }
-        let label = action.label();
-        let ticket = self
-            .register_child(ChildResource::Thread {
-                label: label.to_owned(),
-            })
-            .ok_or_else(|| format!("attempt {:?} is not active", self.key.attempt_id))?;
-        let job = move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                action.execute()
-            }));
-            (outcome, ticket)
-        };
-        let joined = spawn_epoch_blocking("attempt.blocking.cleanup", job)
-            .await
-            .map_err(|_| format!("attempt blocking child '{label}' cleanup worker closed"));
-        match joined {
-            Ok((Ok(value), ticket)) => {
-                let _ = ticket.mark_joined(true, None);
-                Ok(value)
-            }
-            Ok((Err(_panic), ticket)) => {
-                drop(ticket);
-                Err(format!("attempt blocking child '{label}' panicked"))
-            }
-            Err(err) => Err(err),
-        }
     }
 
     /// Adopts a standing service under this incarnation and spawns its long-lived async task
@@ -1035,6 +1027,48 @@ impl AttemptHandle {
     {
         self.adopt_standing(service)?;
         Ok(tokio::spawn(fut))
+    }
+}
+
+impl AttemptHandle<true> {
+    /// Runs one closed pre-Gateway Create unwind / failure-inspection step on the isolated
+    /// cleanup pool as a registered `ChildResource::Thread` child (D3 / H13 / R2-3 item 5).
+    ///
+    /// Exists only on `AttemptHandle<true>`, minted solely for `HostObjectKind::Sandbox` +
+    /// `AttemptOp::StartObject`. Only `workers::sandbox_worker::create_unwind::CreateUnwind::run`
+    /// may call this method (enforced statically by `check-host-exec.mjs`).
+    pub async fn run_create_unwind<T, F>(
+        &self,
+        label: &'static str,
+        action: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let ticket = self
+            .register_child(ChildResource::Thread {
+                label: label.to_owned(),
+            })
+            .ok_or_else(|| format!("attempt {:?} is not active", self.key.attempt_id))?;
+        let job = move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action));
+            (outcome, ticket)
+        };
+        let joined = spawn_epoch_blocking("attempt.blocking.cleanup", job)
+            .await
+            .map_err(|_| format!("attempt blocking child '{label}' cleanup worker closed"));
+        match joined {
+            Ok((Ok(value), ticket)) => {
+                let _ = ticket.mark_joined(true, None);
+                Ok(value)
+            }
+            Ok((Err(_panic), ticket)) => {
+                drop(ticket);
+                Err(format!("attempt blocking child '{label}' panicked"))
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -1314,8 +1348,6 @@ impl AttemptRuntime {
 
     /// Spawns one attempt on the execution lanes wrapped in `AttemptExitGuard` (Delta 1:
     /// `spawn(Grant, Loans) -> Registered | Failed(Loans)`).
-    // Owner of attempt runtime task/blocking/cleanup spawning.
-    #[allow(clippy::disallowed_methods)]
     pub fn spawn<F, Fut>(
         &self,
         grant: AttemptGrant,
@@ -1323,7 +1355,46 @@ impl AttemptRuntime {
         work: F,
     ) -> SpawnOutcome
     where
-        F: FnOnce(AttemptGrant, AttemptLoans, AttemptHandle) -> Fut + Send + 'static,
+        F: FnOnce(AttemptGrant, AttemptLoans, AttemptHandle<false>) -> Fut + Send + 'static,
+        Fut: Future<Output = AttemptWorkResult> + Send + 'static,
+    {
+        self.spawn_inner::<false, F, Fut>(grant, loans, work)
+    }
+
+    /// Spawns one Sandbox Create attempt with `AttemptHandle<true>`, the sole handle type that
+    /// permits closed pre-Gateway Create unwind (R2-3 item 5).
+    pub fn spawn_sandbox_create<F, Fut>(
+        &self,
+        grant: AttemptGrant,
+        loans: AttemptLoans,
+        work: F,
+    ) -> SpawnOutcome
+    where
+        F: FnOnce(AttemptGrant, AttemptLoans, AttemptHandle<true>) -> Fut + Send + 'static,
+        Fut: Future<Output = AttemptWorkResult> + Send + 'static,
+    {
+        if grant.kind != HostObjectKind::Sandbox || grant.op != AttemptOp::StartObject {
+            return SpawnOutcome::Failed {
+                grant,
+                loans,
+                reason: "spawn_sandbox_create requires Sandbox StartObject".to_owned(),
+            };
+        }
+        self.spawn_inner::<true, F, Fut>(grant, loans, work)
+    }
+
+    // Owner of attempt runtime task/blocking/cleanup spawning.
+    #[allow(clippy::disallowed_methods)]
+    fn spawn_inner<const CREATE_UNWIND: bool, F, Fut>(
+        &self,
+        grant: AttemptGrant,
+        loans: AttemptLoans,
+        work: F,
+    ) -> SpawnOutcome
+    where
+        F: FnOnce(AttemptGrant, AttemptLoans, AttemptHandle<CREATE_UNWIND>) -> Fut
+            + Send
+            + 'static,
         Fut: Future<Output = AttemptWorkResult> + Send + 'static,
     {
         if self.inner.closed.load(Ordering::SeqCst) {
@@ -1347,9 +1418,15 @@ impl AttemptRuntime {
         };
         let key = grant.key.clone();
         let ctx_for_attempt = grant.ctx.clone();
+        let lane = if grant.op == AttemptOp::StopObject {
+            BlockingLane::Release
+        } else {
+            BlockingLane::Ordinary
+        };
         let entry = Arc::new(SharedAttemptEntry {
             slot: Mutex::new(AttemptCompletionSlot::new(key.clone())),
             ctx: ctx_for_attempt.clone(),
+            lane,
             done_tx: self.inner.done_tx.clone(),
             reaper_tx: self.inner.reaper_tx.clone(),
             runtime: Arc::downgrade(&self.inner),
@@ -1358,17 +1435,11 @@ impl AttemptRuntime {
         // the worker registers itself into the off-loop `active` table on its own task.
         self.inner.active_count.fetch_add(1, Ordering::SeqCst);
 
-        let lane = if grant.op == AttemptOp::StopObject {
-            BlockingLane::Release
-        } else {
-            BlockingLane::Ordinary
-        };
-        let handle = AttemptHandle {
+        let handle = AttemptHandle::<CREATE_UNWIND> {
             key: key.clone(),
             entry: Arc::clone(&entry),
             runtime: self.clone(),
-            lane,
-            op: grant.op,
+            capped_ctx: None,
         };
         let guard = AttemptExitGuard::new(Arc::clone(&entry));
         let runtime_cleanup = self.clone();

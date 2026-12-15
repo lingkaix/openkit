@@ -760,7 +760,7 @@ impl SessionControlLoop {
                         HostObjectKind::Sandbox => match op {
                             AttemptOp::StartObject => {
                                 let deps = self.sandbox_deps.clone();
-                                self.attempt_runtime.spawn(
+                                self.attempt_runtime.spawn_sandbox_create(
                                     grant,
                                     loans,
                                     move |g, l, h| async move {
