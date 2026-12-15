@@ -4539,12 +4539,19 @@ export function isNanoHostHarnessIngressClosed(
   );
 }
 
-/** Restores the admitted Sandbox drain only while the original idle Harness conditions hold. */
+/** Core decision authorizing an idle-drain restore for one Sandbox incarnation. */
+export type CoreIdleRestoreDecision = {
+  readonly kind: 'allow-idle-restore';
+  readonly sandboxRuntimeId: string;
+  readonly requireIdleBindings: boolean;
+};
+
+/** Restores the admitted Sandbox drain only after Core's desired record allows it and idle Harness conditions hold. */
 export function restoreIdleSandboxDrainRecords(
   owner: { readonly sqlite: Database.Database },
-  sandboxRuntimeId: string,
-  requireIdleBindings: boolean
+  decision: CoreIdleRestoreDecision
 ): void {
+  const { sandboxRuntimeId, requireIdleBindings } = decision;
   const restored = drizzle(
     owner.sqlite
   ).run(sql`UPDATE sandbox_runtime_records SET drain_state = 'accepting'
