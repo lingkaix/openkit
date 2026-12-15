@@ -2002,8 +2002,12 @@ function validateHostDesiredObjectAdmission(input: {
         receiptRequired: true,
       });
     }
-    if (input.requireAllocationAttempt) {
-      if (obligationHooks.hasSchedulerExecutionAttempt(parsedSandboxSpec.data.attemptId) !== true) {
+    const hasCallerOriginalRef =
+      cleanedMeta?.originalExecutionRef !== undefined && cleanedMeta?.originalExecutionRef !== null;
+    const hasAttempt =
+      obligationHooks.hasSchedulerExecutionAttempt(parsedSandboxSpec.data.attemptId) === true;
+    if (input.requireAllocationAttempt || hasCallerOriginalRef) {
+      if (!hasAttempt) {
         throw new NanoHostDesiredObjectsRefusal(
           'nanohost_object_protocol_fault',
           `Core Sandbox allocation ${parsedSandboxSpec.data.createRequestId} requires an existing scheduler execution attempt (${parsedSandboxSpec.data.attemptId}).`
@@ -2012,10 +2016,7 @@ function validateHostDesiredObjectAdmission(input: {
     }
     let sandboxAllocation: { readonly executionId: string; readonly stepId: string } | null = null;
     let admitAllocation = false;
-    if (
-      object.want === 'run' &&
-      obligationHooks.hasSchedulerExecutionAttempt(parsedSandboxSpec.data.attemptId) === true
-    ) {
+    if (object.want === 'run' && hasAttempt) {
       const expectedExecutionId = `sandbox-allocation:${parsedSandboxSpec.data.createRequestId}`;
       const expectedStepId = `admit:${parsedSandboxSpec.data.incarnationId}`;
       const callerRef = isPlainRecord(cleanedMeta?.originalExecutionRef)
@@ -2045,10 +2046,7 @@ function validateHostDesiredObjectAdmission(input: {
         attemptId: parsedSandboxSpec.data.attemptId,
         createRequestId: parsedSandboxSpec.data.createRequestId,
       };
-    } else if (
-      cleanedMeta?.originalExecutionRef !== undefined &&
-      cleanedMeta?.originalExecutionRef !== null
-    ) {
+    } else if (hasCallerOriginalRef) {
       const resolved = obligationHooks.resolveExecutionStepBinding({
         kind: 'sandbox.allocate',
         targetId,

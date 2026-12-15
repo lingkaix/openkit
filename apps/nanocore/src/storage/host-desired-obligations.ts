@@ -640,6 +640,20 @@ function resolveCoreExecutionStepBinding(
       reason: `Core sandbox allocation step (${executionId}/${stepId}) createRequestId (${step.carriage.requestId}) does not match ${input.expectedCreateRequestId}.`,
     };
   }
+  if (typeof step.control.attemptId !== 'string' || step.control.attemptId.length === 0) {
+    return {
+      kind: 'invalid',
+      reason: `Core sandbox allocation step (${executionId}/${stepId}) is missing attemptId.`,
+    };
+  }
+  try {
+    requireSchedulerExecutionAttempt(db, step.control.attemptId);
+  } catch {
+    return {
+      kind: 'invalid',
+      reason: `Core sandbox allocation step (${executionId}/${stepId}) references missing scheduler execution attempt ${step.control.attemptId}.`,
+    };
+  }
   if (input.requireOpen && (root.phase === 'closed' || step.state !== 'intent')) {
     return {
       kind: 'invalid',
