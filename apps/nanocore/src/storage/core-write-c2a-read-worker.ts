@@ -74,6 +74,7 @@ import {
   WorkerStorageBindingError,
   type WorkerStorageSelectionInput,
 } from '../runtime/worker-storage-binding-records.js';
+import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
 import { readCommunicationDisclosure } from './communication-disclosure-native.js';
@@ -715,6 +716,58 @@ const pairedQueries = {
       attemptId
     ),
   }),
+  'nanohost.core-inspect': (
+    { core, sqlite }: NativeCorePair,
+    original: ReturnType<typeof requireSchedulerExecutionAttempt>
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, original.attemptId);
+    if (!isDeepStrictEqual(attempt, original)) return null;
+    const anchor = getWorkerBackendSession({ sqlite }, attempt.attemptId);
+    const submissionId = commandInputHash({
+      attemptId: attempt.attemptId,
+      inputRef: attempt.inputRef,
+      operation: 'submit',
+    });
+    // Active binding ownership outlives the shared command cell, which siblings may already use.
+    const native =
+      attempt.operationId === submissionId && anchor
+        ? drizzle(sqlite).get<{ incarnationId: string }>(sql`
+        SELECT s.sandbox_runtime_id AS incarnationId
+        FROM harness_residency b
+        JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+        JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
+        JOIN nanohost_runtime_targets r ON r.target_id = s.runtime_target_id
+        JOIN worker_backend_sessions w ON w.attempt_id = b.occupied_attempt_id
+        WHERE b.launch_id = ${attempt.launchId} AND b.occupied_attempt_id = ${attempt.attemptId} AND b.occupied_turn_id = ${attempt.turnId}
+          AND b.workspace_id = ${attempt.workspaceId} AND b.thread_id = ${attempt.threadId} AND b.occupied_turn_id IS NOT NULL
+          AND w.package_snapshot_id = ${attempt.inputRef} AND w.launch_id = b.launch_id
+          AND w.workspace_id = b.workspace_id AND w.thread_id = b.thread_id AND w.turn_id = b.occupied_turn_id
+          AND s.runtime_target_id = ${anchor.runtimeTargetId} AND s.origin_physical_epoch = ${anchor.originPhysicalEpoch}
+          AND r.physical_epoch = s.origin_physical_epoch AND r.ready = 1
+          AND h.lifecycle_state = 'open' AND h.active_turn_count > 0 AND s.lifecycle_state = 'open'
+      `)
+        : undefined;
+    const nativeAccepted =
+      !!native &&
+      !!anchor &&
+      nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) === native.incarnationId;
+    const final =
+      attempt.launchId && attempt.inputRef
+        ? getWorkerControlAcceptedFinalStatus(
+            { sqlite },
+            {
+              launchId: attempt.launchId,
+              packageSnapshotId: attempt.inputRef,
+              requestId: requireSchedulerExecutionAttemptAdmissionContext(core, attempt.attemptId)
+                .requestId,
+              workspaceId: attempt.workspaceId,
+              threadId: attempt.threadId,
+              turnId: attempt.turnId,
+            }
+          )
+        : null;
+    return { nativeAccepted, launching: anchor?.state === 'launching', final: !!final };
+  },
   'nanohost.core-closeout': ({ core, sqlite }: NativeCorePair, attemptId: string) => {
     const original = readRetainedNanoHostSubmission(core, attemptId);
     if (!original || original.lease.attempt.phase !== 'closing' || original.lease.attempt.fenceRef)
