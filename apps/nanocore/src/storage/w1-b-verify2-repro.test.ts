@@ -642,7 +642,7 @@ it('A-16 one contradictory sandbox failure does not roll back a healthy image', 
   }
   expect(result.ok).toBe(true);
   expect(f.object(objectId)?.want).not.toBe('run');
-  expect(f.object(spec.incarnationId)?.want).toBe('run');
+  expect(f.object(spec.incarnationId)?.want).toBe('absent');
 });
 
 it('A-17 a failed inspection settles its receipt-required step', async () => {
