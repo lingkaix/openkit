@@ -397,6 +397,15 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
 
 export type CoreWriteReadQueryName = keyof CoreWriteReadQueryMap;
 
+export type CommunicationSnapshotRead = <
+  Name extends Extract<keyof OwnerReadQueries, `communication.${string}`>,
+>(
+  name: Name,
+  params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+) => Promise<
+  import('./storage-owner.js').StorageResult<'communication', CoreWriteReadQueryMap[Name]['result']>
+>;
+
 export type NanoHostSnapshotQuery = Exclude<
   Extract<CoreWriteReadQueryName, `nanohost.${string}`>,
   'nanohost.desired-object' | 'nanohost.desired-set' | 'nanohost.object-blob'

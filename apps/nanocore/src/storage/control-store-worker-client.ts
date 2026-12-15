@@ -5763,7 +5763,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       };
       const communication = createCommunicationDiscord({
         status,
-        read,
+        readSnapshot,
         writer,
         withAuthority,
         kernel,
@@ -5789,7 +5789,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         },
       });
       const attention: CommunicationAttentionOwner = {
-        read,
+        readSnapshot,
         enqueue: (rawInput) => {
           const input = freezeEntry(rawInput);
           return write({ stage: 'enqueue-attention', input }, (rawReply) => {

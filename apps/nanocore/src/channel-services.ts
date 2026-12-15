@@ -16,12 +16,7 @@ import {
 import type { createDiscordRestTransport } from './channels/discord-rest.js';
 import type { CoreMode } from './config/mode.js';
 import type { FsStore } from './lib/store.js';
-import {
-  type AttentionDelivery,
-  type AttentionNotifications,
-  getAttentionForRecipientInDb,
-  pageAttentionForRecipientInDb,
-} from './notifications/attention.js';
+import type { AttentionDelivery, AttentionNotifications } from './notifications/attention.js';
 import { AttentionError } from './notifications/attention-error.js';
 import { type FamilyImplementations, publicOperationActor } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
@@ -238,8 +233,12 @@ type ChannelDiscordHandler = Extract<
 /** App operations and signed ingress consume a single selected owner. */
 export interface ChannelServices {
   readonly discord: Pick<ChannelDiscordHandler, 'beginPairing' | 'handleVerified'> | null;
-  readonly binding: (actor: Actor) => { discordUserId: string; pairedAt: number } | null;
-  readonly notifications: Pick<AttentionNotifications, 'pageForActor'>;
+  readonly binding: (actor: Actor) => Promise<{ discordUserId: string; pairedAt: number } | null>;
+  readonly notifications: {
+    pageForActor: (
+      ...args: Parameters<AttentionNotifications['pageForActor']>
+    ) => Promise<ReturnType<AttentionNotifications['pageForActor']>>;
+  };
   readonly send: (
     actor: Actor,
     deliveryId: string,
@@ -317,20 +316,18 @@ export function createCommunicationChannelServices(
   if (result?.state === 'unavailable') return result;
   const discord: ChannelsPort | null = result?.value ?? null;
 
-  function binding(actor: Actor) {
+  async function binding(actor: Actor) {
     if (!ordinaryActor(actor.userId)) return null;
-    return requireChannelStorage(communication.storage.readBinding(actor.userId));
+    return requireChannelStorage(await communication.storage.readBinding(actor.userId));
   }
 
   async function send(actor: Actor, deliveryId: string, expectedAttemptId: number | null) {
     const delivery = requireChannelStorage(
-      attention.read((sqlite) =>
-        getAttentionForRecipientInDb(sqlite, deliveryId, actor.userId, eligible)
-      )
+      await attention.readSnapshot('communication.delivery', [deliveryId, actor.userId])
     );
-    if (!delivery)
+    if (!delivery || !eligible(delivery))
       throw new OperationError('notification_unavailable', 'The notification is unavailable.', 404);
-    const selected = binding(actor);
+    const selected = await binding(actor);
     if (!discord || !transport || !selected)
       throw new OperationError('channel_unavailable', 'Discord sending is unavailable.', 503);
     const source = canonicalJsonText(delivery.source);
@@ -345,8 +342,8 @@ export function createCommunicationChannelServices(
               retry: expectedAttemptId !== null,
             },
             withBinding: communication.withBinding,
-            readBinding: (userId) => {
-              const current = communication.storage.readBinding(userId);
+            readBinding: async (userId) => {
+              const current = await communication.storage.readBinding(userId);
               return current.state === 'ready' && current.value?.revision !== selected.revision
                 ? { state: 'ready', value: null }
                 : current;
@@ -385,7 +382,7 @@ export function createCommunicationChannelServices(
       )
     );
     const delivery = requireChannelStorage(observed);
-    if (delivery?.status === 'queued' && discord && transport && binding(actor))
+    if (delivery?.status === 'queued' && discord && transport && (await binding(actor)))
       void send(actor, delivery.id, null).catch(() => undefined);
   }
 
@@ -393,19 +390,33 @@ export function createCommunicationChannelServices(
     state: 'ready',
     value: {
       discord,
-      binding: (actor) => {
-        const selected = binding(actor);
+      binding: async (actor) => {
+        const selected = await binding(actor);
         return (
           selected && { discordUserId: selected.externalAccountId, pairedAt: selected.pairedAt }
         );
       },
       notifications: {
-        pageForActor: (userId, page, isReadable) =>
-          requireChannelStorage(
-            attention.read((sqlite) =>
-              pageAttentionForRecipientInDb(sqlite, userId, page, isReadable)
-            )
-          ),
+        pageForActor: async (userId, page, isReadable) => {
+          const limit = page.limit ?? 50;
+          const items: AttentionDelivery[] = [];
+          let cursor = page.cursor;
+          for (;;) {
+            const batch = requireChannelStorage(
+              await attention.readSnapshot('communication.recipient-page', [
+                userId,
+                { limit, cursor },
+              ])
+            );
+            for (const delivery of batch.items) {
+              cursor = { createdAt: delivery.createdAt, id: delivery.id };
+              if (!isReadable(delivery)) continue;
+              if (items.length === limit) return { items, hasMore: true };
+              items.push(delivery);
+            }
+            if (!batch.hasMore) return { items, hasMore: false };
+          }
+        },
       },
       send,
       attentionRaised,
@@ -431,12 +442,12 @@ export function createChannelOperationImplementations(services: ChannelServices 
     return services;
   };
   return {
-    'channel.discord.status': (_input, context) => {
+    'channel.discord.status': async (_input, context) => {
       const actor = publicOperationActor(context);
       return {
         configured: Boolean(services?.discord),
         sendingAvailable: services?.sendingAvailable ?? false,
-        binding: services?.binding(actor) ?? null,
+        binding: (await services?.binding(actor)) ?? null,
       };
     },
     'channel.discord.pair': (_input, context) => {
@@ -445,10 +456,10 @@ export function createChannelOperationImplementations(services: ChannelServices 
         throw new OperationError('channel_unavailable', 'Discord is not configured.', 503);
       return discord.beginPairing(publicOperationActor(context));
     },
-    'notification.list': (input, context) => {
+    'notification.list': async (input, context) => {
       const userId = publicOperationActor(context).userId;
       const position = decodeNotificationListCursor(input.cursor, userId);
-      const { items: deliveries, hasMore } = requireServices().notifications.pageForActor(
+      const { items: deliveries, hasMore } = await requireServices().notifications.pageForActor(
         userId,
         { limit: input.limit, cursor: position },
         requireServices().readableDelivery

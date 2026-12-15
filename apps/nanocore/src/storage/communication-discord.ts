@@ -1,4 +1,3 @@
-import type Database from 'better-sqlite3';
 import type { CommunicationCredentials } from '../auth/credential-operations.js';
 import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import type {
@@ -6,17 +5,10 @@ import type {
   DiscordChannelStorage,
 } from '../channels/discord-owner.js';
 import { OperationError } from '../operation-error-core.js';
-import { readCommunicationDisclosure } from './communication-disclosure-native.js';
+
 import { admitDiscordOwners, requireChannelStorage } from './communication-inbound.js';
-import {
-  type ChannelOriginClaim,
-  readChannelInboundProof,
-} from './communication-inbound-native.js';
-import {
-  readCommunicationBinding,
-  readCommunicationBindingForAccount,
-  readPairingChallengeUser,
-} from './communication-pairing-native.js';
+import type { ChannelOriginClaim } from './communication-inbound-native.js';
+
 import type { CommunicationStore } from './communication-port.js';
 import {
   type DiscordRetentionAck,
@@ -79,7 +71,7 @@ export type WithCommunicationBinding = <Result>(
 /** Composes the binding admission shared by DM commands, credential unbind and Attention. */
 export function createCommunicationDiscord(input: {
   readonly status: () => StorageStatus<'communication'>;
-  readonly read: <T>(read: (sqlite: Database.Database) => T) => Result<T>;
+  readonly readSnapshot: import('./core-write-reads.js').CommunicationSnapshotRead;
   readonly writer: CommunicationDiscordWrites;
   readonly withAuthority: WithPairingAuthority;
   readonly pairingAuditReady: () => void;
@@ -99,7 +91,7 @@ export function createCommunicationDiscord(input: {
     selection: DiscordRetentionSelection
   ) => Promise<RetentionResult>;
 } {
-  const { read, writer, withAuthority } = input;
+  const { readSnapshot, writer, withAuthority } = input;
   const now = input.now ?? Date.now;
   const posting = new Set<string>();
 
@@ -132,9 +124,9 @@ export function createCommunicationDiscord(input: {
   const storage: DiscordChannelStorage = {
     status: input.status,
     stageEnvelope: writer.stageEnvelope,
-    readBinding: (userId) => read((sqlite) => readCommunicationBinding(sqlite, userId)),
+    readBinding: (userId) => readSnapshot('communication.binding', [userId]),
     resolveBinding: (externalAccountId) =>
-      read((sqlite) => readCommunicationBindingForAccount(sqlite, externalAccountId)),
+      readSnapshot('communication.account', [externalAccountId]),
     revokeChallenges: (actor) =>
       withBinding(actor.userId, () =>
         withAuthority({ userId: actor.userId, actor }, (authority) =>
@@ -148,9 +140,10 @@ export function createCommunicationDiscord(input: {
         )
       ),
     pair: async (pairing) => {
-      const user = read((sqlite) =>
-        readPairingChallengeUser(sqlite, pairing.challengeDigest, now())
-      );
+      const user = await readSnapshot('communication.challenge-user', [
+        pairing.challengeDigest,
+        now(),
+      ]);
       if (user.state !== 'ready') return user;
       if (!user.value)
         throw new OperationError(
@@ -168,8 +161,7 @@ export function createCommunicationDiscord(input: {
       });
     },
     unbind: revoke,
-    readDisclosure: (selection) =>
-      read((sqlite) => readCommunicationDisclosure(sqlite, selection, now())),
+    readDisclosure: (selection) => readSnapshot('communication.disclosure', [selection, now()]),
     writeDisclosure: (disclosure) =>
       withBinding(disclosure.userId, () =>
         withAuthority({ userId: disclosure.userId }, (authority) =>
@@ -178,11 +170,11 @@ export function createCommunicationDiscord(input: {
       ),
     decideInbound: ({ origin, inputHash }, decide) =>
       withBinding(origin.userId, async () => {
-        const binding = requireChannelStorage(storage.readBinding(origin.userId));
+        const binding = requireChannelStorage(await storage.readBinding(origin.userId));
         if (!binding || binding.revision !== origin.bindingRevision)
           return { state: 'ready', value: { state: 'refused' } };
         const disclosure = requireChannelStorage(
-          storage.readDisclosure({
+          await storage.readDisclosure({
             workspaceId: origin.workspaceId,
             threadId: origin.threadId,
             pendingRequestId: origin.pendingRequestId,
@@ -199,7 +191,7 @@ export function createCommunicationDiscord(input: {
         return { state: 'ready', value: { state: 'completed', reply: await decide() } };
       }),
     readInboundProof: (envelope, origin) =>
-      read((sqlite) => readChannelInboundProof(sqlite, envelope, origin)),
+      readSnapshot('communication.inbound-proof', [envelope, origin]),
     settleInbound: writer.settleInbound,
     settleHandled: writer.settleHandled,
     settleRefusal: writer.settleRefusal,

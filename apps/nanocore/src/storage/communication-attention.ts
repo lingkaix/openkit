@@ -1,4 +1,3 @@
-import type Database from 'better-sqlite3';
 import type { z } from 'zod';
 import type { createDiscordRestTransport } from '../channels/discord-rest.js';
 import {
@@ -31,7 +30,7 @@ interface CommunicationAttentionWriters {
 
 /** Admitted reader and covering writer acknowledgements supplied by App composition. */
 export interface CommunicationAttentionOwner extends CommunicationAttentionWriters {
-  readonly read: <T>(read: (sqlite: Database.Database) => T) => StorageResult<'communication', T>;
+  readonly readSnapshot: import('./core-write-reads.js').CommunicationSnapshotRead;
   readonly enqueue: (
     input: z.infer<typeof AttentionEnqueueSchema>
   ) => Promise<StorageResult<'communication', AttentionDelivery>>;
@@ -85,7 +84,7 @@ export function sendCommunicationAttention(input: {
   readonly withBinding: WithCommunicationBinding;
   readonly readBinding: (
     userId: string
-  ) => StorageResult<'communication', CommunicationBinding | null>;
+  ) => Promise<StorageResult<'communication', CommunicationBinding | null>>;
   readonly writer: CommunicationAttentionWriters;
   readonly isEligible: AttentionEligibility;
   readonly buildAppPath: (source: AttentionSource) => string;
@@ -94,7 +93,7 @@ export function sendCommunicationAttention(input: {
 }): Promise<AttentionDelivery> {
   const { recipientUserId } = input.selection;
   return input.withBinding(recipientUserId, async () => {
-    const selected = requireChannelStorage(input.readBinding(recipientUserId));
+    const selected = requireChannelStorage(await input.readBinding(recipientUserId));
     if (!selected) throw new AttentionError('attention_not_eligible');
     const delivery = requireChannelStorage(
       await input.writer.claim({
@@ -111,12 +110,13 @@ export function sendCommunicationAttention(input: {
     ) {
       throw new AttentionError('attention_attempt_conflict');
     }
-    const eligible = () =>
-      input.isEligible(delivery) &&
-      requireChannelStorage(input.readBinding(recipientUserId))?.revision === selected.revision;
+    const eligible = async () =>
+      requireChannelStorage(await input.readBinding(recipientUserId))?.revision ===
+        selected.revision && input.isEligible(delivery);
+    const admitted = await eligible();
     return deliverClaimedAttention(delivery, {
       buildAppPath: input.buildAppPath,
-      isEligible: eligible,
+      isEligible: () => admitted && input.isEligible(delivery),
       transport: (payload) =>
         input.send({
           discordUserId: selected.externalAccountId,

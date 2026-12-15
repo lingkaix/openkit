@@ -5,13 +5,24 @@ import {
   isNanoHostTransportIdentityActive,
 } from '../auth/nanohost-transport-token-store.js';
 import {
+  getAttentionForRecipientInDb,
+  pageAttentionForRecipientInDb,
+} from '../notifications/attention.js';
+import {
   readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
-import { readPendingPairingAuditInDb } from './communication-pairing-native.js';
+import { readCommunicationDisclosure } from './communication-disclosure-native.js';
+import { readChannelInboundProof } from './communication-inbound-native.js';
+import {
+  readCommunicationBinding,
+  readCommunicationBindingForAccount,
+  readPairingChallengeUser,
+  readPendingPairingAuditInDb,
+} from './communication-pairing-native.js';
 import { readWorkerCollectionLoss } from './control-store-input.js';
 import {
   listWorkspaceExecutionIdsByWorkId,
@@ -57,6 +68,18 @@ import {
 
 /** Only this worker can associate an owner query with an executable reader. */
 const ownerQueries = {
+  'communication.binding': readCommunicationBinding,
+  'communication.account': readCommunicationBindingForAccount,
+  'communication.challenge-user': readPairingChallengeUser,
+  'communication.disclosure': readCommunicationDisclosure,
+  'communication.inbound-proof': readChannelInboundProof,
+  'communication.delivery': (sqlite: Database.Database, id: string, userId: string) =>
+    getAttentionForRecipientInDb(sqlite, id, userId, () => true),
+  'communication.recipient-page': (
+    sqlite: Database.Database,
+    userId: string,
+    page: Parameters<typeof pageAttentionForRecipientInDb>[2]
+  ) => pageAttentionForRecipientInDb(sqlite, userId, page, () => true),
   'nanohost.available': (_db: Database.Database) => true,
   'nanohost.transport-identity': (
     sqlite: Database.Database,

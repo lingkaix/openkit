@@ -62,7 +62,7 @@ export interface DiscordChannelStorage extends Pick<CommunicationStore, 'status'
   readInboundProof(
     envelope: ChannelInboundEnvelope,
     origin: ChannelInboundOrigin | null
-  ): StorageResult<'communication', ChannelInboundProof | null>;
+  ): Promise<StorageResult<'communication', ChannelInboundProof | null>>;
   settleInbound(settlement: ChannelOriginSettlement): Promise<StorageResult<'communication', void>>;
   settleHandled(receipt: ChannelInboundReceipt): Promise<StorageResult<'communication', void>>;
   settleRefusal(refusal: ChannelInboundRefusal): Promise<StorageResult<'communication', void>>;
@@ -70,10 +70,10 @@ export interface DiscordChannelStorage extends Pick<CommunicationStore, 'status'
     envelope: ChannelInboundEnvelope,
     externalAccountId: string
   ): Promise<StorageResult<'communication', 'staged-now' | 'inspect-original' | 'conflict'>>;
-  readBinding(userId: string): StorageResult<'communication', CommunicationBinding | null>;
+  readBinding(userId: string): Promise<StorageResult<'communication', CommunicationBinding | null>>;
   resolveBinding(
     externalAccountId: string
-  ): StorageResult<'communication', CommunicationBinding | null>;
+  ): Promise<StorageResult<'communication', CommunicationBinding | null>>;
   revokeChallenges(actor: Actor): Promise<StorageResult<'communication', void>>;
   unbind(
     selection: Parameters<CommunicationStore['unbind']>[0],
@@ -92,9 +92,11 @@ export interface DiscordChannelStorage extends Pick<CommunicationStore, 'status'
   ): Promise<StorageResult<'communication', void>>;
   readDisclosure(
     key: CommunicationDisclosureKey
-  ): StorageResult<
-    'communication',
-    Pick<CommunicationDisclosureWrite, 'kind' | 'contentDigest'> | null
+  ): Promise<
+    StorageResult<
+      'communication',
+      Pick<CommunicationDisclosureWrite, 'kind' | 'contentDigest'> | null
+    >
   >;
 }
 
@@ -213,8 +215,8 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
   const reply = (text: string, link = appUrl.origin) =>
     discordPrivateReply(`${text}\nOpen OpenKit: ${link}`);
 
-  function binding(actor: Actor) {
-    return requireChannelStorage(storage.readBinding(actor.userId));
+  async function binding(actor: Actor) {
+    return requireChannelStorage(await storage.readBinding(actor.userId));
   }
 
   function admitActor(actor: Actor): void {
@@ -245,7 +247,7 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
   /** Revokes the selected binding or the outstanding challenges under observed absence. */
   async function revoke(actor: Actor): Promise<void> {
     admitActor(actor);
-    const current = binding(actor);
+    const current = await binding(actor);
     if (!current) {
       requireChannelStorage(await storage.revokeChallenges(actor));
       return;
@@ -274,19 +276,20 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
     return view;
   }
 
-  function admitBinding(actor: Actor, revision: string) {
+  async function admitBinding(actor: Actor, revision: string) {
+    const current = await binding(actor);
     admitActor(actor);
-    if (binding(actor)?.revision !== revision)
+    if (current?.revision !== revision)
       throw new OperationError('channel_binding_unavailable', 'Current binding unavailable.', 403);
   }
 
-  function admitDisclosedSource(
+  async function admitDisclosedSource(
     actor: Actor,
     target: PendingTarget,
     revision: string,
     original: AvailablePending
   ) {
-    admitBinding(actor, revision);
+    await admitBinding(actor, revision);
     if (discordViewDigest(currentView(actor, target)) !== discordViewDigest(original)) {
       throw new OperationError(
         'channel_disclosure_changed',
@@ -363,8 +366,8 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
       userId: actor.userId,
       tokenDigest: discordDigest(values.disclosure!),
     };
-    const readDisclosure = () => {
-      const current = requireChannelStorage(storage.readDisclosure(disclosureKey));
+    const readDisclosure = async () => {
+      const current = requireChannelStorage(await storage.readDisclosure(disclosureKey));
       if (!current)
         throw new OperationError(
           'channel_disclosure_unavailable',
@@ -373,7 +376,7 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
         );
       return current;
     };
-    const initial = readDisclosure();
+    const initial = await readDisclosure();
     const view = currentView(actor, target);
     const compareDisclosure = (disclosure: typeof initial) => {
       if (disclosure.kind !== view.kind || disclosure.contentDigest !== discordViewDigest(view))
@@ -384,9 +387,9 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
         );
     };
     compareDisclosure(initial);
-    const checkDisclosure = () => {
-      admitDisclosedSource(actor, target, selected.revision, view);
-      compareDisclosure(readDisclosure());
+    const checkDisclosure = async () => {
+      compareDisclosure(await readDisclosure());
+      await admitDisclosedSource(actor, target, selected.revision, view);
     };
     if ((name === 'answer') !== (view.kind === 'user-input'))
       throw new OperationError('unsupported_request_kind', 'Unsupported request kind.', 400);
@@ -434,7 +437,7 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
 
         // The Communication posting gate remains held across this ACK and Pending admission.
         try {
-          checkDisclosure();
+          await checkDisclosure();
         } catch (error) {
           const code = definiteRefusalCode(error);
           return code ? refuse(envelope, origin, code) : unknownReply;
@@ -485,7 +488,7 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
   ): Promise<boolean> {
     if (!origin || receipt.disposition !== 'applied' || receipt.result.kind !== 'pending-decision')
       return false;
-    const proof = requireChannelStorage(storage.readInboundProof(receipt.intent, origin));
+    const proof = requireChannelStorage(await storage.readInboundProof(receipt.intent, origin));
     if (proof?.state === 'redacted')
       return (
         expectedInputHash === undefined &&
@@ -516,7 +519,7 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
     externalAccountId: string
   ): Promise<boolean> {
     const actor = options.resolveActor(origin.userId);
-    const selected = requireChannelStorage(storage.resolveBinding(externalAccountId));
+    const selected = requireChannelStorage(await storage.resolveBinding(externalAccountId));
     if (
       !actor ||
       selected?.userId !== origin.userId ||
@@ -544,7 +547,7 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
           original.receipt.disposition === 'applied' &&
           original.receipt.result.kind === 'handled'
         ) {
-          const proof = requireChannelStorage(storage.readInboundProof(envelope, null));
+          const proof = requireChannelStorage(await storage.readInboundProof(envelope, null));
           if (!proof) return unknownReply;
           if (proof.receiptDigest !== original.receipt.receiptDigest)
             requireChannelStorage(await storage.settleHandled(original.receipt));
@@ -553,13 +556,15 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
         return (await recoverSettlement(original)) ? handledReply : unknownReply;
       }
       if (original.state === 'reserved') {
-        const proof = requireChannelStorage(storage.readInboundProof(envelope, null));
+        const proof = requireChannelStorage(await storage.readInboundProof(envelope, null));
         if (!proof?.refusalCode) return unknownReply;
         await settleHandled(envelope);
         return refusalReply(proof.refusalCode);
       }
       if (original.state === 'origin-bound') {
-        const proof = requireChannelStorage(storage.readInboundProof(envelope, original.origin));
+        const proof = requireChannelStorage(
+          await storage.readInboundProof(envelope, original.origin)
+        );
         if (proof?.refusalCode) return refusalReply(proof.refusalCode);
         if (!proof?.inputHash) return unknownReply;
         if (await recoverOriginal(original.origin, proof.inputHash, externalAccountId))
@@ -651,7 +656,7 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
             : 'disclosure,request,thread,workspace';
       if (names !== expectedNames)
         throw new OperationError('unsupported_input', 'Unsupported input.', 400);
-      const selected = requireChannelStorage(storage.resolveBinding(externalAccountId));
+      const selected = requireChannelStorage(await storage.resolveBinding(externalAccountId));
       if (!selected)
         throw new OperationError(
           'channel_binding_unavailable',
@@ -674,7 +679,7 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
         await settleHandled(envelope);
         const link =
           options.resolveActor(actor.userId)?.userId === actor.userId &&
-          binding(actor)?.revision === selected.revision &&
+          (await binding(actor))?.revision === selected.revision &&
           (approval || options.inspectPending({ actor, ...target }).status === 'app-only')
             ? options.requestLink({ actor, ...target })
             : null;
@@ -717,9 +722,9 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
         })
       );
       try {
-        admitDisclosedSource(actor, target, selected.revision, view);
+        await admitDisclosedSource(actor, target, selected.revision, view);
         await settleHandled(envelope);
-        admitDisclosedSource(actor, target, selected.revision, view);
+        await admitDisclosedSource(actor, target, selected.revision, view);
       } catch (error) {
         const code = definiteRefusalCode(error);
         // A stored disclosure digest alone sends no content to Discord.
