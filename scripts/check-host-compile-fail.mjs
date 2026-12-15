@@ -15,6 +15,8 @@ const worker = 'src/workers/host_caller.rs';
 const sibling = 'src/host_caller.rs';
 const sandbox = 'src/workers/sandbox_worker.rs';
 const image = 'src/workers/image_acquisition.rs';
+const session = 'src/session/nanocore_session.rs';
+const facade = 'src/session/mod.rs';
 
 function check(caller, test, source, errors) {
   writeFileSync(join(cwd, caller), source);
@@ -53,7 +55,9 @@ function check(caller, test, source, errors) {
 
 function probe(file, test, caller, after) {
   let source = readFileSync(join(app, 'compile-fail', file), 'utf8');
-  if (after) {
+  if (caller === session || caller === facade) {
+    source = readFileSync(join(cwd, caller), 'utf8') + '\n' + source;
+  } else if (after) {
     // Use the receiver in scope in the shipping caller, not a synthetic type.
     const original = readFileSync(join(cwd, caller), 'utf8');
     const parts = original.split(after);
@@ -136,7 +140,10 @@ try {
         'src/main.rs',
         'let authority = session_inputs.rendezvous_url.as_str();',
       ],
-      ['image-sender.rs', false, image, 'let sender = self.sender.clone();']
+      ['image-sender.rs', false, image, 'let sender = self.sender.clone();'],
+      ['session-seals.rs', false, session],
+      ['session-record.rs', false, session],
+      ['session-spawn.rs', false, facade]
     );
   }
   for (const [file, test, caller, after] of cases) {
