@@ -978,14 +978,12 @@ export class CoreWriteC1ReadWorkerClient {
           return;
         }
         timer = scheduleMonotonicTimer(() => {
-          this.pending.delete(id);
           finishReject(new Error('Read deadline expired.'));
         }, remaining);
         timer.unref?.();
       }
       if (signal) {
         onAbort = () => {
-          this.pending.delete(id);
           finishReject(new Error('Read signal aborted.'));
         };
         signal.addEventListener('abort', onAbort, { once: true });

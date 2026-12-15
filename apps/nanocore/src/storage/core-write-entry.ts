@@ -620,8 +620,6 @@ export function createCoreWriteEntry<
     >
   >();
   const DEFAULT_ACK_RETENTION_MS = 24 * 60 * 60 * 1000;
-  const formatReceiptAckKey = (originalKey: CoreWriteOriginalKey): string =>
-    `core-write.receipt:${JSON.stringify([originalKey.kind, originalKey.scope, originalKey.key])}`;
   const enqueueReceiptAck = (databaseKey: string, originalKey: CoreWriteOriginalKey): void => {
     let byKey = pendingReceiptAcks.get(databaseKey);
     if (!byKey) {
@@ -930,32 +928,6 @@ export function createCoreWriteEntry<
               attemptStartedAtMs: input.attemptStartedAtMs,
               deadline: input.deadline,
             });
-    // C5 (A5 / R7): Single owner registering EVERY product read (snapshot, capture-gate,
-    // cold snapshot, and W8 receipt readback) into the backup drain read set.
-    const trackedOpening = deps.openings.get(trackKey);
-    let transientSet: Set<Promise<unknown>> | undefined;
-    if (trackedOpening) {
-      trackedOpening.inFlightReads.add(readPromise);
-    } else {
-      transientSet = transientInFlightReads.get(trackKey);
-      if (!transientSet) {
-        transientSet = new Set();
-        transientInFlightReads.set(trackKey, transientSet);
-      }
-      transientSet.add(readPromise);
-    }
-    const releaseRead = () => {
-      if (trackedOpening) {
-        trackedOpening.inFlightReads.delete(readPromise);
-      } else if (transientSet) {
-        transientSet.delete(readPromise);
-        if (transientSet.size === 0 && transientInFlightReads.get(trackKey) === transientSet) {
-          transientInFlightReads.delete(trackKey);
-        }
-      }
-      completeBackupDrain();
-    };
-    void readPromise.then(releaseRead, releaseRead);
     return readPromise;
   }) as {
     <QueryName extends CoreWriteReadQueryName>(
@@ -2164,19 +2136,6 @@ export function createCoreWriteEntry<
           opening.openingGeneration = nextOpeningGeneration;
           opening.openingRequestId = reply.id;
         }
-        if (host === hosts[0]) {
-          for (const [rootKey, barrier] of publicationBarrierByDataRoot.entries()) {
-            for (const binding of barrier.listActiveConnections?.() ?? []) {
-              syncActiveConnectionToHost0({
-                kind: 'core-write-active-connection',
-                protocolVersion: CONTROL_WORKER_VERSION,
-                action: 'register',
-                dataRoot: rootKey,
-                binding,
-              });
-            }
-          }
-        }
         reconciler.markHostReattached(host.index, failedIncarnation);
         return true;
       } catch {
@@ -2307,37 +2266,6 @@ export function createCoreWriteEntry<
     return deps.isWorkspaceCapturePinPost(command, recovery, activeDatabaseHold(command.database));
   };
 
-  const validateConnectionCurrency = (
-    command: ControlWorkerCommand,
-    expectedTenure: HostTenureBinding | null | undefined,
-    cell: DecisionCellRef | MultiStageDecisionPlan
-  ): ControlStoreWorkerError | null => {
-    const family = resolveHostAuthorityWriteFamily(command);
-    const requiresLiveConn = family === null || requiresCurrentReadyTenure(family);
-    if (requiresLiveConn && expectedTenure?.connectionId) {
-      const revoked = connectionRegistry.isRevoked(expectedTenure.connectionId);
-      const opening = 'database' in command ? deps.openings.get(command.database) : undefined;
-      const rootKey = opening?.command.dataRoot ? resolve(opening.command.dataRoot) : undefined;
-      const barrier = rootKey ? publicationBarrierByDataRoot.get(rootKey) : undefined;
-      const barrierRejected =
-        barrier !== undefined && !barrier.isOriginalConnectionCurrent(expectedTenure);
-      if (revoked || barrierRejected) {
-        if ('stages' in cell) tryMainRevokeStagePlan(cell);
-        else tryMainRevoke(cell);
-        return new ControlStoreWorkerError('precondition', 'not-committed', {
-          operation: command.operation,
-          code: 'tenure_mismatch',
-          reasonCode: 'tenure_mismatch',
-          status: 409,
-          message: revoked
-            ? `Host connection ${expectedTenure.connectionId} has been revoked.`
-            : `Host connection ${expectedTenure.connectionId} is no longer current for target ${expectedTenure.targetId}.`,
-        });
-      }
-    }
-    return null;
-  };
-
   const postChecked = (entry: PendingEntry<TRecovery>): void => {
     if (entry.posted || pending.get(entry.request.id) !== entry) return;
     const publication = entry.productPublication;
@@ -2370,15 +2298,6 @@ export function createCoreWriteEntry<
         undefined,
         new ControlStoreWorkerError('precondition', 'not-committed')
       );
-      return;
-    }
-    const postBindingError = validateConnectionCurrency(
-      entry.command,
-      entry.expectedTenure,
-      entry.stagePlan ?? entry.decisionCell
-    );
-    if (postBindingError) {
-      complete(entry.request.id, undefined, postBindingError);
       return;
     }
     if (
@@ -2716,14 +2635,6 @@ export function createCoreWriteEntry<
     const opening = database === undefined ? undefined : deps.openings.get(database);
     const { decisionCell, stagePlan } = deriveInternalDecisionControl(command);
     const expectedTenure = callOptions?.expectedTenure ?? null;
-    const bindingError = validateConnectionCurrency(
-      command,
-      expectedTenure,
-      stagePlan ?? decisionCell
-    );
-    if (bindingError) {
-      return Promise.reject(bindingError);
-    }
     try {
       deps.assertFrozenCall(command, recovery, opening, false);
     } catch (error) {
@@ -3819,46 +3730,6 @@ export function createCoreWriteEntry<
           scope: frozenTargetId,
           key: frozenCloseIdentity.originalOccurrenceKey,
         });
-        const occurrenceFencedMatch = /^session-close:fence:([^:]+):(\d+):/.exec(
-          frozenCloseIdentity.originalOccurrenceKey
-        );
-        const occurrenceStdMatch =
-          occurrenceFencedMatch === null
-            ? /^(?:session-close|close-disconnected):([^:]+):(\d+):/.exec(
-                frozenCloseIdentity.originalOccurrenceKey
-              )
-            : null;
-        const occurrenceMatch = occurrenceFencedMatch ?? occurrenceStdMatch;
-        if (occurrenceMatch !== null) {
-          if (occurrenceMatch[1] !== frozenTargetId) {
-            return buildCoreWriteFailureResult({
-              originalKey: frozenOriginalKey,
-              ack: null,
-              candidate: {
-                outcomeClass: 'refused',
-                provedNotCommitted: true,
-                productWritten: false,
-                auditWritten: false,
-                domainCode: 'close_occurrence_mismatch',
-                message: `Close occurrence target (${occurrenceMatch[1]}) does not match targetId (${frozenTargetId}).`,
-              },
-            });
-          }
-          if (Number(occurrenceMatch[2]) !== frozenCloseIdentity.closedGeneration) {
-            return buildCoreWriteFailureResult({
-              originalKey: frozenOriginalKey,
-              ack: null,
-              candidate: {
-                outcomeClass: 'refused',
-                provedNotCommitted: true,
-                productWritten: false,
-                auditWritten: false,
-                domainCode: 'stale_close_occurrence',
-                message: `Close occurrence generation (${occurrenceMatch[2]}) does not match closedGeneration (${frozenCloseIdentity.closedGeneration}).`,
-              },
-            });
-          }
-        }
         if (
           frozenExpectedTenure &&
           frozenExpectedTenure.connectionGeneration !== frozenCloseIdentity.closedGeneration
@@ -3875,34 +3746,6 @@ export function createCoreWriteEntry<
               message: `Close session generation (${frozenExpectedTenure.connectionGeneration}) does not match closedGeneration (${frozenCloseIdentity.closedGeneration}).`,
             },
           });
-        }
-        if (
-          frozenExpectedTenure &&
-          !publicationBarrier.isOriginalConnectionCurrent(frozenExpectedTenure)
-        ) {
-          return buildCoreWriteFailureResult({
-            originalKey: frozenOriginalKey,
-            ack: null,
-            candidate: {
-              outcomeClass: 'refused',
-              provedNotCommitted: true,
-              productWritten: false,
-              auditWritten: false,
-              domainCode: 'tenure_mismatch',
-              message: `Connection ${frozenExpectedTenure.connectionId} is not the current active connection for target ${frozenTargetId}.`,
-            },
-          });
-        }
-        if (frozenExpectedTenure) {
-          publicationBarrier.revokeSessionSynchronously(
-            {
-              targetId: frozenTargetId,
-              connectionId: frozenExpectedTenure.connectionId,
-              connectionGeneration: frozenExpectedTenure.connectionGeneration,
-            },
-            frozenCloseIdentity
-          );
-          revokeConnectionCommands(frozenExpectedTenure.connectionId);
         }
         const wait = await publicationBarrier.awaitPublished(
           frozenTargetId,
@@ -4370,22 +4213,6 @@ export function createCoreWriteEntry<
     }
   };
 
-  const coreJournalClassified: CoreWriteClientPort['coreJournalClassified'] = (
-    database,
-    input,
-    options,
-    context
-  ) =>
-    executeClassified<'core-journal'>(
-      {
-        operation: 'core-journal',
-        database,
-        input,
-        ...(context ? { context } : {}),
-      },
-      options
-    );
-
   return {
     hostPlacement: CORE_HOST_PLACEMENT_RULE,
     reconciler,
@@ -4397,7 +4224,6 @@ export function createCoreWriteEntry<
     executeSqlWrite,
     executeWithOutcome,
     executeClassified,
-    coreJournalClassified,
     selectHostIndex,
     isHostIndexFailed: (hostIndex) => hosts[hostIndex]!.failed === true,
     awaitHostIndexExited: async (hostIndex) => {

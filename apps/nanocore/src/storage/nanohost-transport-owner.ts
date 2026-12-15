@@ -368,16 +368,6 @@ export function createTargetPublicationBarrier(
 
     revokeSessionSynchronously(binding, closeIdentity): void {
       revokedConnections.add(binding.connectionId);
-      const current = activeConnectionByTarget.get(binding.targetId);
-      if (current && current.connectionId === binding.connectionId) {
-        activeConnectionByTarget.delete(binding.targetId);
-      } else {
-        for (const [targetId, active] of activeConnectionByTarget.entries()) {
-          if (active.connectionId === binding.connectionId) {
-            activeConnectionByTarget.delete(targetId);
-          }
-        }
-      }
       pendingCloseByOccurrence.set(closeIdentity.originalOccurrenceKey, closeIdentity);
       connectionRevoker?.(binding.connectionId);
       recordDiagnostic({
@@ -393,7 +383,6 @@ export function createTargetPublicationBarrier(
     isOriginalConnectionCurrent(expected): boolean {
       if (revokedConnections.has(expected.connectionId)) return false;
       const current = activeConnectionByTarget.get(expected.targetId);
-      if (!current) return true;
       return (
         current.connectionId === expected.connectionId &&
         current.connectionGeneration === expected.connectionGeneration &&
@@ -421,10 +410,6 @@ export function createTargetPublicationBarrier(
       for (const existing of activeConnectionByTarget.values()) {
         observer(existing);
       }
-    },
-
-    listActiveConnections(): readonly HostTenureBinding[] {
-      return [...activeConnectionByTarget.values()];
     },
 
     activeStage(targetId): TargetPublicationStage | null {
@@ -516,16 +501,7 @@ export function resolveTargetPublicationBarrier(
       defaultBarriersByOwner.set(storageOrOwner.owner, explicit);
       return explicit;
     }
-    let existing = defaultBarriersByOwner.get(storageOrOwner.owner);
-    if (!existing) {
-      const revoke = getDefaultRevokeConnectionCommands();
-      existing = createTargetPublicationBarrier({
-        owner: 'nanohost-transport-owner',
-        ...(revoke ? { revokeConnectionCommands: revoke } : {}),
-      });
-      defaultBarriersByOwner.set(storageOrOwner.owner, existing);
-    }
-    return existing;
+    return defaultBarriersByOwner.get(storageOrOwner.owner);
   }
   return defaultBarriersByOwner.get(storageOrOwner);
 }
@@ -581,7 +557,6 @@ export interface AdmittedNanoHostTransportStorage {
       readonly target: NanoHostRuntimeTargetRecord;
       closeDisconnected(authoritativeGeneration: number | null): Promise<void>;
     }>;
-    read<Value>(query: (sqlite: Database.Database) => Value): StorageResult<'nanohost', Value>;
     /** Reads the original incarnation's durable ingress decision through the admitted owner. */
     readIngressSealed(incarnationId: string): StorageResult<'nanohost', boolean>;
     /** Reads only the admitted RuntimeTarget when a separate Native write is awaiting its ACK. */

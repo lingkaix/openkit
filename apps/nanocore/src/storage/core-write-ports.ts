@@ -473,10 +473,6 @@ export interface CoreWriteClientPort {
     };
     readonly untrackedObjects: readonly HostObjectStatus[];
   } | null>;
-
-  readonly reader: BoundedSnapshotReader;
-  readonly reconciler: CoreWriteLostAckReconciler;
-  readonly hostPlacement: CoreHostPlacementRule;
 }
 
 /**
@@ -579,9 +575,7 @@ export function resolveCoreWriteClientPort(client: unknown): CoreWriteClientPort
   if (
     typeof candidate.coreJournalClassified === 'function' &&
     typeof candidate.bindAdmittedNanoHostOwnerV2 === 'function' &&
-    typeof candidate.revokeConnectionCommands === 'function' &&
-    candidate.reader !== undefined &&
-    candidate.reconciler !== undefined
+    typeof candidate.revokeConnectionCommands === 'function'
   ) {
     return candidate as CoreWriteClientPort;
   }

@@ -6508,10 +6508,6 @@ function flush(owner: OwnedDatabase): void {
           apply(sqlite, [request.protocolAudit!]);
           return refusal!;
         }
-        enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead, {
-          activeByTarget: owner.activeConnectionByTarget,
-          revokedIds: revokedConnectionIds,
-        });
         const ackOwnerKind: CoreWriteReceiptOwnerKind | null =
           isRefusalAudit || isPumpOutbox
             ? null
@@ -6544,43 +6540,11 @@ function flush(owner: OwnedDatabase): void {
             !v101.keyless &&
             (v101.originalKey.scope !== advMut.targetId ||
               v101.originalKey.key !== advMut.advanceRequestId);
-          const collidesWithObjectId =
-            !badAdvanceId &&
-            readNanoHostDesiredObject(sqlite, advMut.targetId, advMut.advanceRequestId) !== null;
-          if (badAdvanceId || badBoundReceiptKey || collidesWithObjectId) {
+          if (badAdvanceId || badBoundReceiptKey) {
             throw new NanoHostDesiredObjectsRefusal(
               'nanohost_object_protocol_fault',
               'advance-want requires an explicit advanceRequestId bound to its own receipt key and distinct from any desired object admission key.'
             );
-          }
-        }
-        // K6 (A11 / UA19): Check the worker's authoritative Sync cursor BEFORE receipt lookup so
-        // an older committed receipt (e.g. seq=1) can never revive after a newer heartbeat (seq=2).
-        if (
-          isApplySync &&
-          request.operation === 'core-journal' &&
-          request.input.kind === 'host-desired-objects' &&
-          request.input.mutation.kind === 'apply-sync'
-        ) {
-          const syncCursor = owner.hostSyncCursorByTarget.get(request.input.mutation.targetId);
-          const syncInv = request.input.mutation.inventory;
-          if (syncCursor) {
-            if (syncInv.session.connectionGeneration < syncCursor.generation) {
-              throw new NanoHostDesiredObjectsRefusal(
-                'nanohost_object_sync_rejected',
-                'Host inventory carries a stale connection generation.'
-              );
-            }
-            if (
-              syncCursor.epoch === syncInv.session.physicalEpoch &&
-              syncCursor.generation === syncInv.session.connectionGeneration &&
-              syncInv.seq < syncCursor.seq
-            ) {
-              throw new NanoHostDesiredObjectsRefusal(
-                'nanohost_object_sync_rejected',
-                'Host inventory sequence regressed behind accepted session cursor.'
-              );
-            }
           }
         }
         if (writeReceiptOwnerKind !== null) {
@@ -6761,70 +6725,6 @@ function flush(owner: OwnedDatabase): void {
     let outcome: ControlWorkerReply;
     let commitSucceeded = false;
     const checkpointBlocked = txResult.reason === 'checkpoint-pressure';
-
-    if (
-      (txResult.reason === 'committed' || txResult.reason === 'no-write-verified') &&
-      txResult.value &&
-      isApplySync &&
-      request.operation === 'core-journal' &&
-      request.input.kind === 'host-desired-objects' &&
-      request.input.mutation.kind === 'apply-sync' &&
-      txResult.value.status === 'ok' &&
-      txResult.value.operation === 'core-journal' &&
-      typeof txResult.value.result === 'string'
-    ) {
-      const parsedSync = JSON.parse(txResult.value.result) as {
-        readonly kind?: unknown;
-        readonly lastSync?: StoredHostDesiredSyncCoordinates;
-        readonly untrackedObjects?: readonly HostObjectStatus[];
-        readonly exactCursorReplay?: boolean;
-      };
-      if (
-        parsedSync.kind === 'apply-sync' &&
-        parsedSync.lastSync &&
-        Array.isArray(parsedSync.untrackedObjects)
-      ) {
-        const syncTargetId = request.input.mutation.targetId;
-        const nextCoords = parsedSync.lastSync;
-        const existingCensus = owner.hostCensusByTarget.get(syncTargetId);
-        const censusAdvances =
-          !existingCensus ||
-          nextCoords.epoch !== existingCensus.lastSync.epoch ||
-          (nextCoords.generation ?? 0) > (existingCensus.lastSync.generation ?? 0) ||
-          ((nextCoords.generation ?? 0) === (existingCensus.lastSync.generation ?? 0) &&
-            (nextCoords.seq ?? 0) >= (existingCensus.lastSync.seq ?? 0));
-        if (censusAdvances) {
-          owner.hostCensusByTarget.set(syncTargetId, {
-            lastSync: nextCoords,
-            untrackedObjects: parsedSync.untrackedObjects,
-          });
-        }
-        if (
-          !parsedSync.exactCursorReplay &&
-          nextCoords.epoch !== null &&
-          nextCoords.generation !== null &&
-          nextCoords.seq !== null &&
-          nextCoords.digest !== null
-        ) {
-          const existingCursor = owner.hostSyncCursorByTarget.get(syncTargetId);
-          const cursorAdvances =
-            !existingCursor ||
-            nextCoords.epoch !== existingCursor.epoch ||
-            nextCoords.generation > existingCursor.generation ||
-            (nextCoords.generation === existingCursor.generation &&
-              nextCoords.seq >= existingCursor.seq);
-          if (cursorAdvances) {
-            owner.hostSyncCursorByTarget.set(syncTargetId, {
-              epoch: nextCoords.epoch,
-              generation: nextCoords.generation,
-              seq: nextCoords.seq,
-              digest: nextCoords.digest,
-              replyJson: txResult.value.result,
-            });
-          }
-        }
-      }
-    }
 
     if (txResult.reason === 'committed' && txResult.value) {
       commitSucceeded = true;
@@ -8318,13 +8218,6 @@ function receive(value: unknown, privateResultPort = false): void {
       }
     } else if (value.action === 'revoke' && value.connectionId) {
       revokedConnectionIds.add(value.connectionId);
-      for (const db of databases.values()) {
-        for (const [tId, binding] of db.activeConnectionByTarget) {
-          if (binding.connectionId === value.connectionId) {
-            db.activeConnectionByTarget.delete(tId);
-          }
-        }
-      }
     }
     return;
   }

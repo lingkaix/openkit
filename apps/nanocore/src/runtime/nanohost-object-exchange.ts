@@ -743,8 +743,6 @@ export function createNanoHostObjectExchange(
 ): NanoHostObjectExchange {
   const now = deps.now ?? (() => new Date().toISOString());
   const consumers = new Map<HostDesiredObject['kind'], HostObjectStatusConsumer[]>();
-  /** Waiters receive committed worker records directly with zero Main-thread SQLite reads (B-P5 / R9). */
-  const waiters = new Map<string, Set<(record: StoredNanoHostDesiredObject) => void>>();
   const readyWaiters = new Set<() => void>();
   let lastAcceptedSyncSessionKey: string | null = null;
 
@@ -794,10 +792,6 @@ export function createNanoHostObjectExchange(
       }
     });
   }
-  /** Strictly one Sync in flight per physical connection (K6 / A10). */
-  const inFlightExchangeByConnection = new WeakMap<object, Promise<void>>();
-  /** Physical connections whose Sync outcome became unknown require a new Ready before any further Sync (K6 / A11). */
-  const lostSyncConnections = new WeakSet<object>();
 
   function committedStatusOf(
     record: StoredNanoHostDesiredObject | null | undefined
@@ -805,26 +799,6 @@ export function createNanoHostObjectExchange(
     return record?.lastStatus ?? null;
   }
 
-  function emitCommitNoticeForMutation(result: ControlNanoHostDesiredObjectsResult): void {
-    switch (result.kind) {
-      case 'upsert':
-      case 'admit-sandbox-allocation':
-        notifyWaiters(result.record.targetId, result.record);
-        break;
-      case 'advance-want':
-        if (result.record) {
-          notifyWaiters(result.record.targetId, result.record);
-        }
-        break;
-      case 'apply-sync':
-        for (const update of result.observedUpdates) {
-          notifyWaiters(update.record.targetId, structuredClone(update.record));
-        }
-        break;
-      case 'withdraw-core-sandbox-allocation':
-        break;
-    }
-  }
   /**
    * Ephemeral live-only byte/secret providers for active `transfer` objects (R6).
    * Secrets (`runtime-credential`, `providerBinding`, `checkValues`) NEVER enter SQLite specs or blobs;
@@ -849,8 +823,6 @@ export function createNanoHostObjectExchange(
     }
   }
 
-  const waiterKey = (targetId: string, objectId: string) => `${targetId}\u0000${objectId}`;
-
   function buildHostTenureBinding(
     readiness: NanoHostExchangeReadiness | null | undefined
   ): HostTenureBinding | null {
@@ -870,67 +842,6 @@ export function createNanoHostObjectExchange(
       connectionId: readiness.connectionId,
       receiptStoreId: readiness.receiptStoreId,
     };
-  }
-
-  function buildMutationOriginalKey(
-    mutation: ControlNanoHostDesiredObjectsInput
-  ): CoreWriteOriginalKey {
-    switch (mutation.kind) {
-      case 'upsert':
-        return {
-          kind: 'host-desired-object',
-          scope: mutation.targetId,
-          key:
-            mutation.object.want === 'run'
-              ? mutation.object.id
-              : `withdraw:${mutation.object.id}:${mutation.object.want}:${sha256Hex(
-                  canonicalJsonText({
-                    spec: mutation.object.spec,
-                    settlementMeta: mutation.settlementMeta ?? null,
-                  })
-                ).slice(0, 16)}`,
-        };
-      case 'admit-sandbox-allocation':
-        return {
-          kind: 'host-desired-object',
-          scope: mutation.targetId,
-          key: mutation.spec.incarnationId,
-        };
-      case 'advance-want':
-        return {
-          kind: 'host-desired-object',
-          scope: mutation.targetId,
-          key:
-            mutation.advanceRequestId ??
-            `advance-want:${mutation.objectId}:${mutation.want}:${sha256Hex(
-              canonicalJsonText(mutation.settlementMetaPatch ?? null)
-            ).slice(0, 16)}`,
-        };
-      case 'withdraw-core-sandbox-allocation':
-        return {
-          kind: 'host-desired-object',
-          scope: mutation.targetId,
-          key: `withdraw-allocation:${mutation.createRequestId}`,
-        };
-      case 'apply-sync':
-        return {
-          kind: 'revision',
-          scope: mutation.targetId,
-          key: `sync:${mutation.inventory.session.physicalEpoch}:${mutation.inventory.session.connectionGeneration}:${mutation.inventory.seq}`,
-        };
-    }
-  }
-
-  function notifyWaiters(targetId: string, record: StoredNanoHostDesiredObject): void {
-    const cloned = structuredClone(record);
-    const callbacks = waiters.get(waiterKey(targetId, cloned.objectId));
-    if (callbacks) {
-      for (const notify of [...callbacks]) notify(structuredClone(cloned));
-    }
-    const coreDb = deps.readCoreDb();
-    if (coreDb) {
-      emitSharedCommitNotice(coreDb.dataRoot, targetId, cloned.objectId);
-    }
   }
 
   function requireCoreDb(): CoreDb {
@@ -1018,20 +929,6 @@ export function createNanoHostObjectExchange(
         'NanoHost operation allowance ended before commit.'
       );
     }
-    const storage = entry.readiness?.nativeStorage ?? deps.readNativeStorage();
-    const barrier = storage?.v2?.publicationBarrier ?? storage?.publicationBarrier;
-    if (
-      entry.readiness?.connectionId &&
-      entry.tenure &&
-      barrier &&
-      !barrier.isOriginalConnectionCurrent(entry.tenure)
-    ) {
-      throw new NanoHostObjectExchangeError(
-        409,
-        'nanohost_object_session_mismatch',
-        'Host connection tenure was revoked before desired-object write.'
-      );
-    }
   }
 
   async function mutateHostDesiredObjects(
@@ -1065,10 +962,8 @@ export function createNanoHostObjectExchange(
     const storage = effectiveReadiness?.nativeStorage ?? deps.readNativeStorage();
     const v2 = storage?.v2;
     const deadline = options?.deadline ?? deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS);
-    const hasExplicitConnectionId = Boolean(effectiveReadiness?.connectionId);
     const tenure = buildHostTenureBinding(effectiveReadiness);
-    const originalKey = options?.originalKey ?? buildMutationOriginalKey(mutation);
-    const barrier = v2?.publicationBarrier ?? storage?.publicationBarrier;
+    const originalKey = options?.originalKey;
     if (v2 && mutation.kind !== 'admit-sandbox-allocation') {
       let lastTemporaryOutcome:
         | Extract<CoreWriteClassifiedOutcome, { readonly outcomeClass: 'temporary' }>
@@ -1079,18 +974,6 @@ export function createNanoHostObjectExchange(
             409,
             'nanohost_object_write_cancelled',
             'Desired-object write was cancelled or expired before commit.'
-          );
-        }
-        if (
-          hasExplicitConnectionId &&
-          tenure &&
-          barrier &&
-          !barrier.isOriginalConnectionCurrent(tenure)
-        ) {
-          throw new NanoHostObjectExchangeError(
-            409,
-            'nanohost_object_session_mismatch',
-            'Host connection tenure was revoked before desired-object write.'
           );
         }
         const { result: submitted, inputDigest } = await v2.client.coreJournalClassified(
@@ -1121,7 +1004,6 @@ export function createNanoHostObjectExchange(
             parsed.kind === 'apply-sync' && submitted.ack?.exactReplay === true
               ? { ...parsed, exactCursorReplay: true }
               : parsed;
-          emitCommitNoticeForMutation(resultWithReplay);
           return resultWithReplay;
         }
         if (submitted.outcome.outcomeClass === 'temporary') {
@@ -1156,73 +1038,11 @@ export function createNanoHostObjectExchange(
       }
     }
 
-    if (options?.signal?.aborted || remainingTimeMs(deadline) <= 0) {
-      throw new NanoHostObjectExchangeError(
-        409,
-        'nanohost_object_write_cancelled',
-        'Desired-object write was cancelled or expired before commit.'
-      );
-    }
-    if (
-      hasExplicitConnectionId &&
-      tenure &&
-      barrier &&
-      !barrier.isOriginalConnectionCurrent(tenure)
-    ) {
-      throw new NanoHostObjectExchangeError(
-        409,
-        'nanohost_object_session_mismatch',
-        'Host connection tenure was revoked before desired-object write.'
-      );
-    }
-    const serverRoot = join(coreDb.dataRoot, 'server');
-    const path = join(serverRoot, 'db', 'core.sqlite');
-    const database = `core:${path}`;
-    const client = getControlStoreWorkerClient();
-    const rawOutcome = await client.runOperation(async () => {
-      await client.open({
-        database,
-        path,
-        dataRoot: coreDb.dataRoot,
-        create: false,
-        initialize: 'core',
-        productOwner: { kind: 'server' },
-        contentMount: {
-          root: join(serverRoot, 'evidence', 'backend'),
-          mount: 'backend-evidence',
-          knowledgeBaseId: null,
-        },
-      });
-      return await client.coreJournal(
-        database,
-        { kind: 'host-desired-objects', mutation },
-        {
-          originalKey,
-          expectedTenure: tenure,
-          deadline,
-          ...(options?.signal ? { signal: options.signal } : {}),
-        },
-        options?.observedAt ? { observedAt: options.observedAt } : undefined
-      );
-    });
-    const raw = rawOutcome.result;
-    if (raw === null) {
-      if (rawOutcome.replyNotRetained) {
-        return { kind: 'committed-reply-not-retained' };
-      }
-      throw new NanoHostObjectExchangeError(
-        500,
-        'nanohost_object_protocol_fault',
-        'Host desired-object mutation returned no result.'
-      );
-    }
-    const parsed = ControlNanoHostDesiredObjectsResultSchema.parse(JSON.parse(raw));
-    const resultWithReplay =
-      parsed.kind === 'apply-sync' && rawOutcome.disposition === 'exact-replay'
-        ? { ...parsed, exactCursorReplay: true }
-        : parsed;
-    emitCommitNoticeForMutation(resultWithReplay);
-    return resultWithReplay;
+    throw new NanoHostObjectExchangeError(
+      503,
+      'nanohost_object_storage_unavailable',
+      'NanoHost Core V2 storage entry is unavailable.'
+    );
   }
 
   function translateRefusal(error: unknown): never {
@@ -1575,20 +1395,12 @@ export function createNanoHostObjectExchange(
         : new Error('NanoHost object wait aborted.');
     }
     return new Promise<HostObjectStatus>((resolve, reject) => {
-      const key = waiterKey(targetId, objectId);
-      let set = waiters.get(key);
-      if (!set) {
-        set = new Set();
-        waiters.set(key, set);
-      }
       let settled = false;
       let abortCleanup: Disposable | undefined;
       let sharedUnsubscribe: (() => void) | undefined;
       const cleanup = () => {
         if (settled) return;
         settled = true;
-        set?.delete(onRecord);
-        if (set?.size === 0) waiters.delete(key);
         sharedUnsubscribe?.();
         abortCleanup?.[Symbol.dispose]();
       };
@@ -1627,7 +1439,6 @@ export function createNanoHostObjectExchange(
             : new Error('NanoHost object wait aborted.')
         );
       };
-      set.add(onRecord);
       const coreDb = deps.readCoreDb();
       if (coreDb) {
         sharedUnsubscribe = subscribeSharedCommitNotice(
@@ -1765,36 +1576,10 @@ export function createNanoHostObjectExchange(
     }
   }
 
-  async function exchange(physicalConnection: object, body: Uint8Array): Promise<HostDesiredSet> {
-    const prior = inFlightExchangeByConnection.get(physicalConnection) ?? Promise.resolve();
-    let releaseTurn!: () => void;
-    const currentTurn = new Promise<void>((resolve) => {
-      releaseTurn = resolve;
-    });
-    const chained = prior.then(() => currentTurn);
-    inFlightExchangeByConnection.set(physicalConnection, chained);
-    await prior;
-    try {
-      return await exchangeSerialized(physicalConnection, body);
-    } finally {
-      releaseTurn();
-      if (inFlightExchangeByConnection.get(physicalConnection) === chained) {
-        inFlightExchangeByConnection.delete(physicalConnection);
-      }
-    }
-  }
-
   async function exchangeSerialized(
     physicalConnection: object,
     body: Uint8Array
   ): Promise<HostDesiredSet> {
-    if (lostSyncConnections.has(physicalConnection)) {
-      throw new NanoHostObjectExchangeError(
-        409,
-        'nanohost_object_sync_rejected',
-        'Host connection lost Sync acknowledgement and requires a new Ready session.'
-      );
-    }
     if (body.byteLength > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
       throw new NanoHostObjectExchangeError(
         409,
@@ -1846,13 +1631,6 @@ export function createNanoHostObjectExchange(
     // unmodified authenticated inventory (zero pre-Sync SQLite reads, zero pre-Sync Native writes,
     // zero synthetic inventory rewriting). All cross-store handoffs run strictly from committed
     // `syncResult.pendingNativeHandoffs` (covering initial commits AND replays).
-    if (tenure && barrier && !barrier.isOriginalConnectionCurrent(tenure)) {
-      throw new NanoHostObjectExchangeError(
-        409,
-        'nanohost_object_session_mismatch',
-        'Host connection tenure was revoked before object exchange.'
-      );
-    }
     const v2 = readiness.nativeStorage?.v2;
     if (v2) {
       const liveTarget = await v2.readNanoHostSnapshot(
@@ -1908,20 +1686,7 @@ export function createNanoHostObjectExchange(
         );
       }
       return reply;
-    })().catch((error) => {
-      if (
-        (error instanceof NanoHostClassifiedWriteError &&
-          error.outcome.outcomeClass === 'unknown' &&
-          error.outcome.productWritten !== false) ||
-        (typeof error === 'object' &&
-          error !== null &&
-          'commit' in error &&
-          (error as { readonly commit?: unknown }).commit === 'unknown')
-      ) {
-        lostSyncConnections.add(physicalConnection);
-      }
-      return translateRefusal(error);
-    });
+    })().catch((error) => translateRefusal(error));
 
     const recordById = new Map<string, StoredNanoHostDesiredObject>();
     for (const record of syncResult.records) {
@@ -1930,7 +1695,6 @@ export function createNanoHostObjectExchange(
     for (const update of syncResult.observedUpdates) {
       recordById.set(update.record.objectId, structuredClone(update.record));
     }
-    const notifiedRecordsById = new Map<string, StoredNanoHostDesiredObject>();
     for (const update of syncResult.observedUpdates) {
       await runBuiltinStatusObserver(
         structuredClone(update.record),
@@ -1939,7 +1703,6 @@ export function createNanoHostObjectExchange(
         observedAt,
         physicalConnection
       );
-      notifiedRecordsById.set(update.record.objectId, structuredClone(update.record));
     }
 
     const completeOutboxHandoff = async (handoffInput: {
@@ -1969,9 +1732,7 @@ export function createNanoHostObjectExchange(
         readonly revision: number;
         readonly record: StoredNanoHostDesiredObject;
       };
-      notifyWaiters(completed.record.targetId, completed.record);
       recordById.set(completed.record.objectId, completed.record);
-      notifiedRecordsById.set(completed.record.objectId, completed.record);
     };
 
     // B-P5 / R8 / SUP-W1-OUTBOX-SEAL-1214 / SUP-W1-PUMP-NO-RECEIPT-1214: Drain pending outbox rows
@@ -2030,11 +1791,6 @@ export function createNanoHostObjectExchange(
           }).catch((error) => translateRefusal(error));
         }
       }
-    }
-
-    // K7 (A12, R9): Wake all waiters for committed facts BEFORE and independent of status consumers.
-    for (const record of notifiedRecordsById.values()) {
-      notifyWaiters(readiness.targetId, structuredClone(record));
     }
 
     // RB13 / Ruling 8: Pass an independent deep clone to every status consumer so no consumer can

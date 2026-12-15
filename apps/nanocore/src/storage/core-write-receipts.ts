@@ -327,11 +327,6 @@ function originalKeysEqual(a: CoreWriteOriginalKey, b: CoreWriteOriginalKey): bo
   return a.kind === b.kind && a.scope === b.scope && a.key === b.key;
 }
 
-/** Encodes a collision-free canonical `idempotency_requests.request_key` / Native `original_key` under the internal verb scope (WA1/DA18). */
-function formatCoreWriteReceiptKey(originalKey: CoreWriteOriginalKey): string {
-  return `${CORE_WRITE_RECEIPT_COMMAND_NAME}:${JSON.stringify([originalKey.kind, originalKey.scope, originalKey.key])}`;
-}
-
 /** Reads an existing deciding receipt row from the database's existing receipt owner without requiring a write transaction. */
 export function readDecidingReceiptRow(
   sqlite: Database.Database,

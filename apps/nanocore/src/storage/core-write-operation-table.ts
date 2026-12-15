@@ -311,8 +311,7 @@ function liveHostPermission<K extends CoreWriteMutationKey>(): CoreWritePermissi
         currentReady.identityId !== expectedTenure.identityId ||
         currentReady.physicalEpoch !== expectedTenure.physicalEpoch ||
         currentReady.connectionGeneration !== expectedTenure.connectionGeneration ||
-        (currentReady.activeConnectionId !== undefined &&
-          currentReady.activeConnectionId !== expectedTenure.connectionId)
+        currentReady.activeConnectionId !== expectedTenure.connectionId
       ) {
         return {
           ok: false,
@@ -340,20 +339,6 @@ function workerControlPermission<
             reason: 'Worker-control mutation requires authenticated Worker binding evidence.',
           },
   };
-}
-
-function parseCloseOccurrenceTargetAndGeneration(
-  key: string
-): { readonly targetId: string; readonly generation: number } | null {
-  const fenced = /^session-close:fence:([^:]+):(\d+):/.exec(key);
-  if (fenced) {
-    return { targetId: fenced[1]!, generation: Number(fenced[2]) };
-  }
-  const standard = /^(?:session-close|close-disconnected):([^:]+):(\d+):/.exec(key);
-  if (standard) {
-    return { targetId: standard[1]!, generation: Number(standard[2]) };
-  }
-  return null;
 }
 
 function originalConnectionClosePermission<
@@ -391,23 +376,6 @@ function originalConnectionClosePermission<
           code: 'close_occurrence_mismatch',
           reason: `Close occurrence scope (${originalKey.scope}) does not match target (${extractedTargetId}).`,
         };
-      }
-      const parsed = parseCloseOccurrenceTargetAndGeneration(closeIdentity.originalOccurrenceKey);
-      if (parsed !== null) {
-        if (extractedTargetId !== null && parsed.targetId !== extractedTargetId) {
-          return {
-            ok: false,
-            code: 'close_occurrence_mismatch',
-            reason: `Close occurrence target (${parsed.targetId}) does not match target (${extractedTargetId}).`,
-          };
-        }
-        if (parsed.generation !== closeIdentity.closedGeneration) {
-          return {
-            ok: false,
-            code: 'close_occurrence_mismatch',
-            reason: `Close occurrence generation (${parsed.generation}) does not match closedGeneration (${closeIdentity.closedGeneration}).`,
-          };
-        }
       }
       return { ok: true };
     },
