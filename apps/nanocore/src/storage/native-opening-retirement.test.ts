@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Worker as NativeWorker } from 'node:worker_threads';
 import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
 import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
@@ -113,6 +114,8 @@ const observation = vi.hoisted(() => ({
   releaseTerminalRelease: undefined as undefined | (() => void),
   terminalReleaseCaptured: undefined as undefined | (() => void),
   userMain: [] as Array<Database.Database>,
+  readerGate: new SharedArrayBuffer(16),
+  reader: undefined as undefined | { readonly: boolean; queryOnly: number; name: string },
 }));
 vi.mock('better-sqlite3', async (load) => {
   const actual = await load<{ default: typeof Database }>();
@@ -143,6 +146,49 @@ vi.mock('node:worker_threads', async (load) => {
   return {
     ...actual,
     Worker: class extends actual.Worker {
+      constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
+        const name = String(filename);
+        if (!name.includes('core-write-c2a-read-worker')) {
+          super(filename, options);
+          return;
+        }
+        const entry = name.startsWith('file:') ? name : pathToFileURL(name).href;
+        const prelude = `
+          (async () => {
+            const { parentPort, workerData } = require('node:worker_threads');
+            const { createRequire } = require('node:module');
+            const Original = createRequire(workerData.requireFrom)('better-sqlite3');
+            const gate = workerData.readerGate;
+            const prepare = Original.prototype.prepare;
+            Original.prototype.prepare = function (...args) {
+              if (this.readonly === true && Atomics.load(gate, 0) === 1) {
+                let queryOnly = -1;
+                try { queryOnly = Number(this.pragma('query_only', { simple: true })); } catch (error) {}
+                if (Atomics.compareExchange(gate, 1, 0, 1) === 0) {
+                  parentPort.postMessage({
+                    retirementFixture: 'reader',
+                    readonly: true,
+                    queryOnly,
+                    name: this.name,
+                  });
+                  while (Atomics.load(gate, 2) === 0) Atomics.wait(gate, 2, 0);
+                }
+              }
+              return prepare.apply(this, args);
+            };
+            await import(workerData.entry);
+          })().catch(error => { setImmediate(() => { throw error; }); });`;
+        super(prelude, {
+          ...options,
+          eval: true,
+          workerData: {
+            requireFrom: fileURLToPath(new URL('../../package.json', import.meta.url)),
+            entry,
+            userPath: observation.userPath,
+            readerGate: new Int32Array(observation.readerGate),
+          },
+        });
+      }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
         const frame = args[0] as Record<string, unknown>;
         const message =
@@ -188,6 +234,14 @@ vi.mock('node:worker_threads', async (load) => {
         const value = args[0];
         if (event === 'message' && typeof value === 'object' && value !== null) {
           const frame = value as Record<string, unknown>;
+          if (frame.retirementFixture === 'reader') {
+            observation.reader = {
+              readonly: frame.readonly === true,
+              queryOnly: Number(frame.queryOnly ?? -1),
+              name: String(frame.name ?? ''),
+            };
+            return true;
+          }
           const message =
             frame.kind === 'core-write-reply' ? (frame.reply as Record<string, unknown>) : frame;
           const request = observation.requests.find(
@@ -228,6 +282,9 @@ const result = <T>(promise: Promise<T>): Promise<Outcome<T>> =>
 const readers = new Set<Database.Database>();
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
+  const readerGate = new Int32Array(observation.readerGate);
+  Atomics.store(readerGate, 2, 1);
+  Atomics.notify(readerGate, 2);
   observation.releaseUserAck?.();
   observation.releaseCoreSharing?.();
   observation.releaseTerminalRelease?.();
@@ -244,6 +301,8 @@ afterEach(async () => {
   observation.userMain = [];
   observation.holdUserAck = false;
   observation.userAckCaptured = undefined;
+  observation.readerGate = new SharedArrayBuffer(16);
+  observation.reader = undefined;
   observation.holdCoreSharing = false;
   observation.coreSharingCaptured = undefined;
   observation.holdTerminalRelease = false;
@@ -503,44 +562,72 @@ it('refuses late User OPEN and reader acquisition while preserving the earlier a
     acceptedSettled = true;
   });
   await ack;
-  const userCommand = command(key, true),
-    entered = draining(path),
-    closing = result(f.client.close(key));
-  await entered;
+  const userCommand = command(key, true);
+  const readerGate = new Int32Array(observation.readerGate);
+  Atomics.store(readerGate, 0, 1);
+  const reading = f.client.readUserSnapshot(f.root, f.userId, 'user.readiness', []);
+  observation.releaseUserAck?.();
   let lateOpen: Outcome<void> | undefined, lateRead: StorageResult<'user', boolean> | undefined;
-  const lateOpening = result(f.client.open(userCommand)).then((value) => {
-    lateOpen = value;
-    return value;
-  });
-  const lateReading = f.client
-    .readUserSnapshot(f.root, f.userId, 'user.readiness', [])
-    .then((value) => {
-      lateRead = value;
-      return value;
-    });
-  let migrationTimestamps: number[] = [];
+  let lateOpening: Promise<Outcome<void>> | undefined;
+  let lateReading: Promise<StorageResult<'user', boolean>> | undefined;
+  let closing: Promise<Outcome<void>> | undefined;
   let closed: Outcome<void> | undefined;
   try {
-    await f.client.checkpoint(f.database); // Real sibling native ACK supplies progress while the original User ACK remains held.
+    await Promise.race([
+      (async () => {
+        while (Atomics.load(readerGate, 1) !== 1)
+          await new Promise((resolve) => setImmediate(resolve));
+      })(),
+      reading.then((value) => {
+        throw new Error(
+          `Accepted User read finished before the worker reader was held: ${JSON.stringify(value)}`
+        );
+      }),
+    ]);
+    for (let turn = 0; turn < 20 && observation.reader === undefined; turn++)
+      await new Promise((resolve) => setImmediate(resolve));
+    expect(posted('close', key)).toHaveLength(0);
+    expect(observation.userMain).toHaveLength(0);
+    expect(observation.reader).toMatchObject({ readonly: true, queryOnly: 1, name: path });
+    closing = result(f.client.close(key));
+    lateOpening = result(f.client.open(userCommand)).then((value) => {
+      lateOpen = value;
+      return value;
+    });
+    lateReading = f.client
+      .readUserSnapshot(f.root, f.userId, 'user.readiness', [])
+      .then((value) => {
+        lateRead = value;
+        return value;
+      });
+    await new Promise((resolve) => setImmediate(resolve));
     expect(lateOpen).toBeDefined();
     expectBusy(lateOpen!);
     expect(lateRead).toBeDefined();
     expect(lateRead).toMatchObject({ state: 'unavailable', reason: 'busy' });
     expect(posted('open', key)).toHaveLength(1);
     expect(posted('close', key)).toHaveLength(0);
-    expect(observation.userMain).toHaveLength(0);
-    expect(acceptedSettled).toBe(false);
-  } finally {
-    observation.releaseUserAck?.();
+    Atomics.store(readerGate, 2, 1);
+    Atomics.notify(readerGate, 2);
     await accepted;
-    migrationTimestamps = readUserEvidence<{ created_at: number }>(
-      f.root,
-      f.userId,
-      'SELECT created_at FROM __drizzle_migrations ORDER BY created_at'
-    ).map((row) => row.created_at);
+    expect(acceptedSettled).toBe(true);
+    expect(await reading).toEqual({ state: 'ready', value: true });
     closed = await closing;
-    await Promise.allSettled([lateOpening, lateReading]);
+  } finally {
+    Atomics.store(readerGate, 2, 1);
+    Atomics.notify(readerGate, 2);
+    observation.releaseUserAck?.();
+    await Promise.allSettled(
+      [accepted, reading, lateOpening, lateReading, closing].filter(
+        (item): item is Promise<unknown> => item !== undefined
+      )
+    );
   }
+  const migrationTimestamps = readUserEvidence<{ created_at: number }>(
+    f.root,
+    f.userId,
+    'SELECT created_at FROM __drizzle_migrations ORDER BY created_at'
+  ).map((row) => row.created_at);
   const journal = JSON.parse(
     readFileSync(new URL('../../drizzle/user/meta/_journal.json', import.meta.url), 'utf8')
   ) as { entries: Array<{ when: number }> };
@@ -549,7 +636,7 @@ it('refuses late User OPEN and reader acquisition while preserving the earlier a
   );
   expect(closed).toEqual({ status: 'fulfilled', value: undefined });
   expect(acknowledged('close', key)).toHaveLength(1);
-  // The late named read must already have refused while the original ACK was held.
+  // The late named read must already have refused busy while the accepted reader is still live.
   expect(lateRead).toMatchObject({ state: 'unavailable', reason: 'busy' });
   clean(path);
 });

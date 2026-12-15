@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Worker as NativeWorker } from 'node:worker_threads';
 import { allocateEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
@@ -34,6 +35,14 @@ const observed = vi.hoisted(() => ({
   holdPath: '',
   captured: undefined as undefined | (() => void),
   release: undefined as undefined | (() => void),
+  snapshotPosts: 0,
+  readers: [] as Array<{
+    phase: 'opened' | 'closed';
+    readonly: boolean;
+    queryOnly: number;
+    name: string;
+    order: number;
+  }>,
 }));
 vi.mock('better-sqlite3', async (load) => {
   const actual = await load<{ default: typeof Database }>();
@@ -54,7 +63,67 @@ vi.mock('node:worker_threads', async (load) => {
   return {
     ...actual,
     Worker: class extends actual.Worker {
+      constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
+        const name = String(filename);
+        if (!name.includes('core-write-c2a-read-worker')) {
+          super(filename, options);
+          return;
+        }
+        const entry = name.startsWith('file:') ? name : pathToFileURL(name).href;
+        const prelude = `
+          (async () => {
+            const { parentPort, workerData } = require('node:worker_threads');
+            const { createRequire } = require('node:module');
+            const Original = createRequire(workerData.requireFrom)('better-sqlite3');
+            const seen = new WeakSet();
+            const nativeClose = Original.prototype.close;
+            Original.prototype.close = function (...args) {
+              const selected = seen.has(this);
+              const name = this.name;
+              const result = nativeClose.apply(this, args);
+              if (selected)
+                parentPort.postMessage({
+                  admissionFixture: 'reader',
+                  phase: 'closed',
+                  readonly: this.readonly === true,
+                  name,
+                });
+              return result;
+            };
+            const prepare = Original.prototype.prepare;
+            Original.prototype.prepare = function (...args) {
+              if (!seen.has(this)) {
+                seen.add(this);
+                let queryOnly = -1;
+                try { queryOnly = Number(this.pragma('query_only', { simple: true })); } catch (error) {}
+                parentPort.postMessage({
+                  admissionFixture: 'reader',
+                  phase: 'opened',
+                  readonly: this.readonly === true,
+                  queryOnly,
+                  name: this.name,
+                });
+              }
+              return prepare.apply(this, args);
+            };
+            await import(workerData.entry);
+          })().catch(error => { setImmediate(() => { throw error; }); });`;
+        super(prelude, {
+          ...options,
+          eval: true,
+          workerData: {
+            requireFrom: fileURLToPath(new URL('../../package.json', import.meta.url)),
+            entry,
+          },
+        });
+      }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
+        const frame = args[0] as { kind?: string; request?: { queryName?: string } };
+        if (
+          frame?.kind === 'read-snapshot' &&
+          String(frame.request?.queryName ?? '').startsWith('user.')
+        )
+          observed.snapshotPosts++;
         const message = observedWorkerCommand(args[0]);
         if (message)
           observed.posts.push({
@@ -65,6 +134,25 @@ vi.mock('node:worker_threads', async (load) => {
         super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
+        const signal = args[0] as
+          | {
+              admissionFixture?: string;
+              phase?: string;
+              readonly?: boolean;
+              queryOnly?: number;
+              name?: string;
+            }
+          | undefined;
+        if (event === 'message' && signal?.admissionFixture === 'reader') {
+          observed.readers.push({
+            phase: signal.phase === 'closed' ? 'closed' : 'opened',
+            readonly: signal.readonly === true,
+            queryOnly: Number(signal.queryOnly ?? -1),
+            name: String(signal.name ?? ''),
+            order: ++observed.order,
+          });
+          return true;
+        }
         const message = observedWorkerReply(args[0]);
         if (event === 'message' && message) {
           const request = observed.posts.find(
@@ -112,6 +200,8 @@ afterEach(async () => {
   observed.holdPath = '';
   observed.captured = undefined;
   observed.release = undefined;
+  observed.snapshotPosts = 0;
+  observed.readers = [];
 });
 function posts(operation: string, database: string) {
   return observed.posts.filter(
@@ -259,6 +349,8 @@ it('joins the real pending original User OPEN acknowledgement before named readi
     expect(posts('open', key)).toHaveLength(1);
     expect(acks('open', key)).toHaveLength(0);
     expect(observed.main).toHaveLength(0);
+    expect(observed.snapshotPosts).toBe(0);
+    expect(observed.readers).toEqual([]);
   } finally {
     observed.release?.();
   }
@@ -266,6 +358,10 @@ it('joins the real pending original User OPEN acknowledgement before named readi
   expect(acks('open', key)).toHaveLength(1);
   expect(observed.main).toHaveLength(0);
   expect(readiness).toEqual({ state: 'ready', value: true });
+  const opened = observed.readers.filter((row) => row.phase === 'opened' && row.name === f.path);
+  expect(opened.length).toBeGreaterThan(0);
+  expect(opened[0]).toMatchObject({ readonly: true, queryOnly: 1 });
+  expect(opened[0]!.order).toBeGreaterThan(acks('open', key)[0]!.order);
   const journal = JSON.parse(
     readFileSync(new URL('../../drizzle/user/meta/_journal.json', import.meta.url), 'utf8')
   ) as { entries: Array<{ when: number }> };
@@ -282,6 +378,7 @@ it('joins the real pending original User OPEN acknowledgement before named readi
   });
   await f.client.close(key);
   expect(acks('close', key)).toHaveLength(1);
+  expect(observed.readers.some((row) => row.phase === 'closed' && row.name === f.path)).toBe(true);
   expect(existsSync(`${f.path}-wal`)).toBe(false);
   expect(existsSync(`${f.path}-shm`)).toBe(false);
 });

@@ -62,8 +62,22 @@ vi.mock('node:worker_threads', async (load) => {
           const {parentPort, workerData} = require('node:worker_threads');
           const Database = require(workerData.databaseModule);
           const nativeClose = Database.prototype.close;
+          const nativePrepare = Database.prototype.prepare;
           let selectedPath = workerData.selectedPath;
           const gate = workerData.gate;
+          Database.prototype.prepare = function(...args) {
+            if (
+              workerData.holdReads === true &&
+              this.readonly === true &&
+              this.name === selectedPath &&
+              gate.length > 6 &&
+              Atomics.load(gate, 4) === 1 &&
+              Atomics.compareExchange(gate, 5, 0, 1) === 0
+            ) {
+              while (Atomics.load(gate, 6) === 0) Atomics.wait(gate, 6, 0);
+            }
+            return nativePrepare.apply(this, args);
+          };
           Database.prototype.close = function(...args) {
             const selected = !this.readonly && this.name === selectedPath;
             const retained = selected && Atomics.load(gate, 0) === 1;
@@ -102,6 +116,7 @@ vi.mock('node:worker_threads', async (load) => {
             databaseModule: require.resolve('better-sqlite3'),
             gate: new Int32Array(observation.gate),
             selectedPath: observation.selectedPath,
+            holdReads: String(filename).includes('core-write-c2a-read-worker'),
           },
         });
         observation.workers.push(this);
@@ -167,7 +182,7 @@ vi.mock('node:worker_threads', async (load) => {
 
 /** Arms one fixed physical path and four scalar observations for this fixture lifetime. */
 function arm(path = ''): Int32Array {
-  observation.gate = new SharedArrayBuffer(4 * Int32Array.BYTES_PER_ELEMENT);
+  observation.gate = new SharedArrayBuffer(8 * Int32Array.BYTES_PER_ELEMENT);
   observation.selectedPath = path;
   observation.holdOpenAck = false;
   observation.openAckCaptured = undefined;
@@ -359,6 +374,8 @@ it('joins an accepted first User open ACK before physical close and serves the c
   onTestFinished(async () => {
     observation.holdOpenAck = false;
     Atomics.store(gate, 0, 0);
+    Atomics.store(gate, 6, 1);
+    Atomics.notify(gate, 6);
     await close?.catch(() => {});
     await shutdownControlStoreWorkerClient();
     rmSync(root, { recursive: true, force: true });
@@ -370,30 +387,41 @@ it('joins an accepted first User open ACK before physical close and serves the c
   await capturedAck;
   const worker = observation.paths.get(path)!;
   expect(worker).toBeDefined();
+  Atomics.store(gate, 4, 1);
   const reading = client.readUserSnapshot(root, FIXTURE_LOCAL_USER_ID, 'user.readiness', []);
+  expect(Atomics.load(gate, 2), 'physical close before the original User open ACK').toBe(0);
+  expect(settled).toBe(false);
+  worker.releaseOpenAck();
+  await opening;
+  await Promise.race([
+    (async () => {
+      while (Atomics.load(gate, 5) !== 1) await nextTurn();
+    })(),
+    reading.then(() => {
+      throw new Error('Named User read finished before the worker reader was held');
+    }),
+  ]);
   close = client.close(`user:${path}`);
   const outcome = close.then(
     () => ({ ok: true as const }),
     (error: unknown) => ({ ok: false as const, error })
   );
   try {
-    await nextTurn();
-    await Promise.race([worker.observe(path), outcome]);
-    expect(Atomics.load(gate, 2), 'physical close before the original User open ACK').toBe(0);
-    expect(settled).toBe(false);
-    worker.releaseOpenAck();
-    await opening;
+    expect(
+      await client.readUserSnapshot(root, FIXTURE_LOCAL_USER_ID, 'user.readiness', [])
+    ).toMatchObject({ state: 'unavailable', reason: 'busy' });
     await nextTurn();
     await Promise.race([worker.observe(path), outcome]);
     expect(Atomics.load(gate, 2), 'physical close while the named User read is outstanding').toBe(
       0
     );
+    Atomics.store(gate, 6, 1);
+    Atomics.notify(gate, 6);
     expect(await reading).toEqual({ state: 'ready', value: true });
-    expect(
-      await client.readUserSnapshot(root, FIXTURE_LOCAL_USER_ID, 'user.readiness', [])
-    ).toEqual({ state: 'unavailable', reason: 'busy' });
   } finally {
     if (observation.holdOpenAck) worker.releaseOpenAck();
+    Atomics.store(gate, 6, 1);
+    Atomics.notify(gate, 6);
     await opening;
     Atomics.store(gate, 0, 0);
     await outcome;
