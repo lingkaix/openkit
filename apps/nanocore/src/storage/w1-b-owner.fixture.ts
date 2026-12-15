@@ -30,7 +30,7 @@ beforeAll(async () => {
     const {openCoreDb,readWorkspaceLifecycle}=await load('db.ts');
     const {applyControlCoreJournal}=await load('core-journal-native.ts');
     const {applyCoreImageResultInDb}=await load('core-journal-obligations.ts');
-    const {writeExecutionJournalIntent,executionJournalProcessWitness}=await load('../runtime/execution-journal.ts');
+    const {writeExecutionJournalIntent,executionJournalProcessWitness,writeRetirementInspectionStep,settleRetirementInspectionResult}=await load('../runtime/execution-journal.ts');
     const {settleCoreIdleDeleteReceipt}=await load('../runtime/core-journal-records.ts');
     const {createCoreHostObligationHooks}=await load('host-desired-obligations.ts');
     parentPort.on('message', ({root,input,pin,current,options})=>{
@@ -45,6 +45,8 @@ beforeAll(async () => {
           readAuthoritativeReadyFacts:()=>current,
           readWorkspaceLifecycle,
           writeAllocationStep:writeExecutionJournalIntent,
+          writeInspectionStep:writeRetirementInspectionStep,
+          settleInspectionResult:settleRetirementInspectionResult,
           settleIdleDelete:settleCoreIdleDeleteReceipt,
           settleImageResult:options.noImageWriter?undefined:(db,input,decision)=>applyCoreImageResultInDb(db,input,
             {readTarget:()=>({state:'ready',value:current})}, {skipNanoHostPeerCheck:true},decision),
