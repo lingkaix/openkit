@@ -1838,10 +1838,13 @@ function transitionImageDesiredObject(
   ctx: DesiredObjectTransitionContext
 ): DesiredObjectStatusTransition {
   const { observer, obligationHooks } = ctx;
-  // R8 / RB20: Prepared image handoff is determined strictly by the committed object's settlement metadata,
-  // NEVER by caller-supplied Sync options.
+  // R8 / R10 / RB20 / UB7: Prepared image handoff is determined strictly by the committed build
+  // decision (`spec.operation === 'build'`) or committed settlement metadata, NEVER optional caller flags.
+  const parsedImageSpec = JSON.parse(row.specJson) as { readonly operation?: unknown };
   const requiresNativeHandoff =
-    meta?.requiresNativeImageHandoff === true || hasPreparedImageSettlementMeta(meta);
+    parsedImageSpec.operation === 'build' ||
+    meta?.requiresNativeImageHandoff === true ||
+    hasPreparedImageSettlementMeta(meta);
 
   if (status.phase === 'succeeded') {
     if (typeof status.result.digest !== 'string' || !SHA256_DIGEST_RE.test(status.result.digest)) {
@@ -1905,7 +1908,7 @@ function transitionImageDesiredObject(
         acquisitionDecisionDigest = prepared.acquisitionDecisionDigest;
       }
     }
-    if (requiresNativeHandoff && hasPreparedImageSettlementMeta(meta)) {
+    if (requiresNativeHandoff) {
       return {
         action: 'pending-handoff',
         handoff: {
@@ -3143,6 +3146,9 @@ export function applyNanoHostDesiredObjectsMutation(
               inputDigest: baseMeta.inputDigest ?? null,
               requestId: pendingHandoff.originalKey,
               resultDigest: pendingHandoff.resultDigest,
+              ...(baseMeta.originalExecutionRef !== undefined
+                ? { originalExecutionRef: baseMeta.originalExecutionRef }
+                : {}),
               ...(pendingHandoff.acquisitionDecisionDigest !== undefined
                 ? { acquisitionDecisionDigest: pendingHandoff.acquisitionDecisionDigest }
                 : {}),
@@ -3517,45 +3523,37 @@ export function reconcileNativeHandoffOutboxInTx(
           return null;
         }
       } else {
-        // sandbox-runtime: verify committed Native stop receipt OR settle Core's own open idle-delete
-        // step strictly from the outbox's durable projection. If neither holds, STAY PENDING.
-        const nativeVerified =
-          obligationHooks?.verifyNativeHandoffReceipt?.({
-            targetId: input.targetId,
-            objectId: input.objectId,
-            handoffKind: input.handoffKind,
-            originalKey,
-            resultDigest,
-            meta: baseMeta,
-          }) === true;
-        let coreIdleDeleteSettled = false;
-        if (!nativeVerified && obligationHooks) {
-          const parsedSpec = HostSandboxObjectSpecSchema.safeParse(JSON.parse(existing.specJson));
-          const proj = outboxRow.projection;
-          const deleteRequestId =
-            typeof proj.deleteRequestId === 'string'
-              ? proj.deleteRequestId
-              : parsedSpec.success
-                ? parsedSpec.data.deleteRequestId
-                : originalKey;
+        // sandbox-runtime (UB15 / R10): If THIS Delete still has an open Core idle-delete step,
+        // settle THAT step strictly from the outbox's durable projection before completing;
+        // otherwise require committed Native stop evidence matching THIS Sandbox's exact binding.
+        const parsedSpec = HostSandboxObjectSpecSchema.safeParse(JSON.parse(existing.specJson));
+        const proj = outboxRow.projection;
+        const deleteRequestId =
+          typeof proj.deleteRequestId === 'string'
+            ? proj.deleteRequestId
+            : parsedSpec.success
+              ? parsedSpec.data.deleteRequestId
+              : originalKey;
+        const idleScope = {
+          targetId: existing.targetId,
+          incarnationId: existing.objectId,
+          ...(parsedSpec.success
+            ? {
+                sandboxBindingRef: parsedSpec.data.sandboxBindingRef,
+                attemptId: parsedSpec.data.attemptId,
+              }
+            : {}),
+        };
+        const hasOpenIdleDelete =
+          obligationHooks !== undefined &&
+          obligationHooks.hasOpenIdleDeleteObligation(deleteRequestId, idleScope);
+        if (hasOpenIdleDelete) {
           const receiptResult = isPlainRecord(proj.receiptResult) ? proj.receiptResult : null;
           const observer = isPlainRecord(proj.observer)
             ? (proj.observer as unknown as HostDesiredSyncObserver)
             : null;
-          const idleScope = {
-            targetId: existing.targetId,
-            incarnationId: existing.objectId,
-            ...(parsedSpec.success
-              ? {
-                  sandboxBindingRef: parsedSpec.data.sandboxBindingRef,
-                  attemptId: parsedSpec.data.attemptId,
-                }
-              : {}),
-          };
-          if (
-            receiptResult &&
-            obligationHooks.hasOpenIdleDeleteObligation(deleteRequestId, idleScope)
-          ) {
+          let coreIdleDeleteSettled = false;
+          if (receiptResult) {
             const prepared = obligationHooks.prepareIdleDeleteSettlement({
               deleteRequestId,
               receiptResult,
@@ -3565,9 +3563,27 @@ export function reconcileNativeHandoffOutboxInTx(
               coreIdleDeleteSettled = prepared();
             }
           }
-        }
-        if (!nativeVerified && !coreIdleDeleteSettled) {
-          return null;
+          if (!coreIdleDeleteSettled) {
+            return null;
+          }
+        } else {
+          const nativeVerified =
+            obligationHooks?.verifyNativeHandoffReceipt?.({
+              targetId: input.targetId,
+              objectId: input.objectId,
+              handoffKind: input.handoffKind,
+              originalKey,
+              resultDigest,
+              meta: {
+                ...baseMeta,
+                ...(parsedSpec.success
+                  ? { sandboxBindingRef: parsedSpec.data.sandboxBindingRef }
+                  : {}),
+              },
+            }) === true;
+          if (!nativeVerified) {
+            return null;
+          }
         }
       }
 

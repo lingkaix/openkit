@@ -1444,6 +1444,15 @@ export function isCoreCommittedImageHandoffValid(
     readonly outcome:
       | { readonly kind: 'success'; readonly imageDigest: string }
       | { readonly kind: 'failure' };
+  },
+  originalExecution?: {
+    readonly execution: {
+      readonly owner:
+        | { readonly kind: 'server' }
+        | { readonly kind: 'workspace'; readonly workspaceId: string };
+      readonly executionId: string;
+    };
+    readonly stepId: string;
   }
 ): boolean {
   const coreCheck = withOptionalPeerRead(openPeerRead, coreDbPath(dataRoot), (coreSqlite) => ({
@@ -1465,13 +1474,33 @@ export function isCoreCommittedImageHandoffValid(
       ? settlement.outcome.imageDigest
       : 'failure:effect_failed';
   const meta = desired.settlementMeta ?? {};
+  // UB8 / R10: When Core's handoff/meta carries an originalExecutionRef, Native MUST verify that
+  // the caller's originalExecution matches it (fail closed on missing or mismatched execution/step).
+  const executionMatches = (proj: Record<string, unknown>): boolean => {
+    const rawExpected = proj.originalExecutionRef ?? meta.originalExecutionRef;
+    if (rawExpected === undefined || rawExpected === null) return true;
+    if (typeof rawExpected !== 'object' || Array.isArray(rawExpected)) return false;
+    const expectedRef = rawExpected as Record<string, unknown>;
+    if (
+      typeof expectedRef.executionId !== 'string' ||
+      typeof expectedRef.stepId !== 'string' ||
+      !originalExecution
+    ) {
+      return false;
+    }
+    return (
+      originalExecution.execution.executionId === expectedRef.executionId &&
+      originalExecution.stepId === expectedRef.stepId
+    );
+  };
   // RB05: Verify FULL committed build/acquire input projection as well as output digest.
   const projectionMatches = (proj: Record<string, unknown>): boolean =>
     proj.operation === settlement.operation &&
     proj.authoredArtifactId === settlement.authoredArtifactId &&
     proj.authoredArtifactVersion === settlement.authoredArtifactVersion &&
     proj.authoredContentDigest === settlement.authoredContentDigest &&
-    proj.inputDigest === settlement.inputDigest;
+    proj.inputDigest === settlement.inputDigest &&
+    executionMatches(proj);
   if (outbox !== null) {
     return (
       outbox.originalKey === settlement.requestId &&

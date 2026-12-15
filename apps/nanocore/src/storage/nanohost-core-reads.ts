@@ -1358,13 +1358,23 @@ export function matchesNativeSandboxStopReceipt(
       sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sandbox_runtime_records'`
     ) !== undefined;
   if (!hasSandboxTable) return false;
-  const row = orm.get<{ readonly lifecycleState: string }>(sql`
-    SELECT lifecycle_state AS lifecycleState
+  const row = orm.get<{
+    readonly lifecycleState: string;
+    readonly sandboxBindingRef: string | null;
+  }>(sql`
+    SELECT lifecycle_state AS lifecycleState, sandbox_binding_ref AS sandboxBindingRef
     FROM sandbox_runtime_records
     WHERE sandbox_runtime_id = ${input.objectId}
     LIMIT 1
   `);
-  return row?.lifecycleState === 'stopped';
+  if (row?.lifecycleState !== 'stopped') return false;
+  if (
+    typeof input.meta.sandboxBindingRef !== 'string' ||
+    input.meta.sandboxBindingRef.length === 0
+  ) {
+    return false;
+  }
+  return row.sandboxBindingRef === input.meta.sandboxBindingRef;
 }
 
 export { createNanoHostCoreReads } from './nanohost-core-reads-factory.js';
