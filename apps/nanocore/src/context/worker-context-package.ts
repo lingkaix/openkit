@@ -1466,7 +1466,28 @@ export function writeWorkerContextPackageTrace(input: {
   readonly trace: WorkerContextPackageTrace;
   readonly workspaceRoot: string;
 }): WorkerContextPackageTrace {
-  const trace = verifyWorkerContextPackageTrace(input);
+  return persistVerifiedContextTrace(input, verifyWorkerContextPackageTrace(input));
+}
+
+/** Wait for the exact Native owner before verifying first-delivery sources and publishing. */
+export function* writeWorkerContextPackageTraceSteps(
+  input: Parameters<typeof verifyWorkerContextPackageTraceSteps>[0] &
+    Pick<WorkerContextPackageAuthorityReader, 'readSourceFile'>
+): Generator<void, WorkerContextPackageTrace, void> {
+  const trace = yield* verifyWorkerContextPackageTraceSteps(input);
+  return persistVerifiedContextTrace(
+    { workspaceRoot: input.workspaceRoot, authorities: input },
+    trace
+  );
+}
+
+function persistVerifiedContextTrace(
+  input: {
+    workspaceRoot: string;
+    authorities: Pick<WorkerContextPackageAuthorityReader, 'readSourceFile'>;
+  },
+  trace: WorkerContextPackageTrace
+) {
   const path = workerContextPackageTracePath(input.workspaceRoot, trace.threadId, trace.turnId);
   if (!existsSync(path)) {
     for (const source of trace.sourceFiles ?? []) {
@@ -1821,7 +1842,7 @@ export function verifyPortableWorkerContextPackageTrace(input: {
 }
 
 /** Runs the original verifyPortableWorkerContextPackageTrace branch through its shared owner steps. */
-function* verifyPortableWorkerContextPackageTraceSteps(input: {
+export function* verifyPortableWorkerContextPackageTraceSteps(input: {
   readonly authorities: WorkerContextPackageAuthorityStepReader;
   readonly trace: WorkerContextPackageTrace;
   readonly workspaceRoot: string;

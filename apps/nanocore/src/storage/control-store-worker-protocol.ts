@@ -1408,6 +1408,8 @@ export type ControlWorkerCommand =
           readonly operation: 'write';
           readonly statements: readonly ControlSqlStatement[];
           readonly workspaceRestore?: ControlWorkspaceRestorePublication;
+          readonly nanoHostPeers?: NanoHostProofPeers;
+          readonly stoppedNanoHostIdentity?: string;
           readonly receiptAction?: ControlWriteReceiptAction;
         }
       | { readonly operation: 'recovery-history'; readonly workspaceId: string }

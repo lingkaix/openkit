@@ -120,7 +120,7 @@ async function submitJournalLease(
     inputRef: schedulerFixtureInput(lineage.workspaceId, lineage.turnId, input.text),
     workspaceId: lineage.workspaceId,
   });
-  submitTestNanoHostWorkerLease(
+  await submitTestNanoHostWorkerLease(
     coreDb,
     entry,
     input.binding,
@@ -696,7 +696,7 @@ async function nativeReceiver(
   );
   const launchId = testEntityId('launch', 'ret2-native');
   const pkg = await resolveAgentEnvironmentPackage({
-    captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
+    captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
     agentSetup: createTestAgentSetup(),
     launchId,
     triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },

@@ -85,7 +85,7 @@ export interface ThreadTimelineReadInput {
   readonly onSourceAdmissionCheck?: (recheck: () => boolean) => void;
   readonly input: ThreadTimelineInput;
   readonly steerEvidence?:
-    | import('./storage/core-write-reads.js').CoreWriteReadQueryMap['nanohost.steer-evidence']['result']
+    | import('./storage/core-write-reads.js').CoreWriteReadQueryMap['nanohost.core-steer-evidence']['result']
     | undefined;
 }
 
@@ -723,7 +723,7 @@ async function threadTimelineReadSteps(owner: ThreadTimelineReadInput, signal?: 
   if (owner.coreDb && owner.inflightCommands?.get(owner.store)?.size) {
     const snapshot = await getControlStoreWorkerClient().readNanoHostSnapshot(
       owner.coreDb.dataRoot,
-      'nanohost.steer-evidence',
+      'nanohost.core-steer-evidence',
       [input.workspaceId, input.threadId],
       signal
     );

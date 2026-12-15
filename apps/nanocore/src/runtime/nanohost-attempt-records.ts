@@ -3,21 +3,10 @@ import type { Database } from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { OperationError } from '../operation-error.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
+import type { CoreDb } from '../storage/db.js';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
-import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
+
 import {
-  readNanoHostCleanupOnly,
-  readNanoHostInitialImageDecision,
-  readNanoHostRecoveryLease,
-} from '../storage/nanohost-recovery-native.js';
-import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
-import {
-  projectWorkerBinding,
-  resolveAdmittedNanoHostWorkerBinding,
-} from '../storage/nanohost-worker-binding.js';
-import {
-  findNamedAgentEnvironmentPackageSnapshot,
   findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync,
   sessionCompatibilityKeyFromPackage,
 } from './aep-snapshot-ledger.js';
@@ -31,7 +20,7 @@ import {
   NANO_HOST_HEARTBEAT_BUDGET_MS,
   nanoHostStartupDeadline,
 } from './nanohost-attempt-clocks.js';
-import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
+
 import type { WorkerControlLineage } from './worker-control-gateway.js';
 
 /** Adapter-private native liveness and credentials extend the generic attempt, never its phases. */
@@ -52,21 +41,6 @@ export interface NanoHostExecutionAttemptRecord extends SchedulerExecutionAttemp
   readonly workerControlTokenHash: string | null;
   readonly workerInferenceTokenHash: string | null;
   readonly workerCapabilityTokenHash: string | null;
-}
-
-/** Native projections use the current acknowledged opening and its read snapshot. */
-function readAttemptEvidence<Value>(
-  coreDb: CoreDb,
-  query: Parameters<typeof readNanoHostObservation<Value>>[1]
-): Value {
-  const observed = readNanoHostObservation(coreDb.dataRoot, query);
-  if (observed.state !== 'ready')
-    throw new OperationError(
-      'operation_storage_unavailable',
-      'NanoHost execution evidence is unavailable.',
-      503
-    );
-  return observed.value;
 }
 
 /** JOIN identifies the launch. A current participant identifies the run, even after BIND. */
@@ -193,24 +167,15 @@ export async function listResidentWorkers(core: CoreDb, workspaceId: string) {
   return rows;
 }
 
-/** A UI projection cannot confer control authority. */
-export function observeResidentWorker(
-  core: CoreDb,
-  scope: { workspaceId: string; threadId: string }
-) {
-  const observed = readNanoHostObservation(core.dataRoot, (sqlite) =>
-    readResidentWorker(sqlite, scope)
-  );
-  return observed.state === 'ready' ? observed.value : null;
-}
-
 /** Match occupancy with the exact submitted Core attempt and its package. */
-export function readOccupiedWorker(
+export async function readOccupiedWorker(
   core: CoreDb,
   target: { workspaceId: string; threadId: string; turnId: string },
   allowClosing = false
 ) {
-  const row = observeResidentWorker(core, target);
+  const row = await requireNanoHostSnapshot(core, 'nanohost.resident-worker', [
+    { workspaceId: target.workspaceId, threadId: target.threadId },
+  ]);
   if (
     !row ||
     row.occupiedTurnId !== target.turnId ||
@@ -405,99 +370,27 @@ export function bindNanoHostAttemptRouteTokenHashes(
   return nativeWriterRequired();
 }
 
-/**
- * Resolves a non-secret sandbox binding and optional route token through durable attempt records.
- *
- * @param coreDb Open Core database handle.
- * @param input Binding, lineage, and optional family-authentication input.
- * @returns Accepted attempt or stable rejection reason.
- */
-export function resolveNanoHostAttemptTokenBinding(
-  coreDb: CoreDb,
-  input: ResolveNanoHostAttemptTokenBindingInput
-): NanoHostAttemptTokenBindingResolution {
-  const { token, tokenFamily } = input;
-  if ((token === undefined) !== (tokenFamily === undefined))
-    return { status: 'rejected', reason: 'binding-not-found' };
-  return readAttemptEvidence(coreDb, (sqlite) =>
-    resolveAdmittedNanoHostWorkerBinding(coreDb, sqlite, projectWorkerBinding(input), input.now?.())
-  );
-}
-
-/** Resolves the exact Turn lease; a resident Sandbox may be shared by several leases. */
-export function resolveLiveNanoHostAttemptLease(
-  coreDb: CoreDb,
-  input: Pick<ResolveNanoHostAttemptTokenBindingInput, 'lineage' | 'now'> & {
-    readonly attemptId: string;
-  }
-): NanoHostAttemptTokenBindingResolution {
-  const original = readRetainedNanoHostSubmission(coreDb, input.attemptId);
-  if (!original) return { status: 'rejected', reason: 'binding-not-found' };
-  const resolved = resolveNanoHostAttemptTokenBinding(coreDb, {
-    ...input,
-    sandboxBindingRef: original.lease.attempt.bindingRef,
-  });
-  return resolved.status === 'accepted' && resolved.attempt.attemptId !== input.attemptId
-    ? { status: 'rejected', reason: 'lineage-mismatch' }
-    : resolved;
-}
-
-/** Derives the pre-submit hold from the exact original image occurrence. */
-function hasUnknownOriginalImage(
-  coreDb: CoreDb,
-  attempt: SchedulerExecutionAttemptRecord
-): boolean {
-  if (attempt.phase !== 'closing' || attempt.disposition !== 'unknown' || !attempt.operationId)
-    return false;
-  const observed = readNanoHostObservation(coreDb.dataRoot, (sqlite) => {
-    const retained = readNanoHostCleanupOnly(sqlite, attempt);
-    if (!retained) return false;
-    const { session } = retained;
-    const target = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
-    if (!target) return false;
-    const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
-    try {
-      const pkg = findNamedAgentEnvironmentPackageSnapshot(
-        workspace,
-        workspace.workspaceId,
-        session.launchId,
-        session.packageSnapshotId
-      );
-      return (
-        pkg !== null &&
-        readNanoHostInitialImageDecision(
-          workspace,
-          pkg.snapshot,
-          attempt,
-          session,
-          target,
-          new Date().toISOString()
-        ) === 'unknown-hold'
-      );
-    } finally {
-      workspace.sqlite.close();
-    }
-  });
-  return observed.state === 'ready' && observed.value;
-}
-
 /** Reads the exact original submission, or the clock-only projection before a submit exists. */
-export function requireNanoHostExecutionAttempt(
+export async function requireNanoHostExecutionAttempt(
   coreDb: CoreDb,
   attemptId: string
-): NanoHostExecutionAttemptRecord {
+): Promise<NanoHostExecutionAttemptRecord> {
   const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
   const { launchId, inputRef, bindingRef } = attempt;
   if (attempt.backendId !== 'nanohost' || !launchId || !inputRef || !bindingRef)
     throw new Error('NanoHost attempt has no complete preparation binding.');
-  if (attempt.deadline !== null) {
-    const original = readRetainedNanoHostSubmission(coreDb, attemptId);
-    if (!original) throw new Error('NanoHost attempt has no original submitted grant.');
-    return readAttemptEvidence(
-      coreDb,
-      (sqlite) => readNanoHostRecoveryLease(sqlite, original.lease).attempt
-    );
-  }
+  if (attempt.deadline !== null)
+    return requireNanoHostSnapshot(coreDb, 'nanohost.core-submitted-attempt', [attemptId]);
+  const unknownImage =
+    attempt.phase === 'closing' &&
+    attempt.disposition === 'unknown' &&
+    !!attempt.operationId &&
+    (await requireNanoHostSnapshot(coreDb, 'nanohost.core-workspace-unknown-image', [
+      attempt.workspaceId,
+      attempt,
+    ]));
+  if (!isDeepStrictEqual(attempt, requireSchedulerExecutionAttempt(coreDb, attemptId)))
+    throw new Error('NanoHost execution changed during preparation inspection.');
 
   const startupDeadline = nanoHostStartupDeadline(attempt);
   return {
@@ -511,7 +404,7 @@ export function requireNanoHostExecutionAttempt(
     sessionCompatibilityKey: null,
     lastAcceptedHeartbeatAt: null,
     lastWorkerSequence: null,
-    recoveryState: hasUnknownOriginalImage(coreDb, attempt) ? 'needs-evidence' : null,
+    recoveryState: unknownImage ? 'needs-evidence' : null,
     recoveryDeadline: null,
     workerProcessKeyHash: null,
     workerControlTokenHash: null,
@@ -556,14 +449,4 @@ export function armNanoHostAttemptReconnect(
 /** Needs-evidence follows the separate Core close on the admitted recovery owner. */
 export function markNanoHostAttemptNeedsEvidence(_coreDb: CoreDb, _attemptId: string): void {
   nativeWriterRequired();
-}
-
-/** Adapter-private contradictions prevent a stopped-server no-effect proof from discarding owned execution. */
-export function hasNanoHostAttemptOwnershipEvidence(coreDb: CoreDb, attemptId: string): boolean {
-  requireSchedulerExecutionAttempt(coreDb, attemptId);
-  return readAttemptEvidence(coreDb, (sqlite) =>
-    Boolean(
-      sqlite.prepare('SELECT 1 FROM worker_backend_sessions WHERE attempt_id = ?').get(attemptId)
-    )
-  );
 }

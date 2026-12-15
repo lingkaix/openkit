@@ -98,7 +98,7 @@ async function fixture(privateThread = false) {
       itemIds,
     });
   }
-  const receipts = (ownerUserId = userId, threadId = thread.id) =>
+  const receipts = async (ownerUserId = userId, threadId = thread.id) =>
     readThreadReceiptMembership({
       coreDb,
       userId: ownerUserId,
@@ -352,7 +352,7 @@ describe('Bounded earlier-unread proof before B', () => {
       createdAt: '2020-01-01T00:00:00.000Z',
     });
     await f.mark([last.id, first.id]);
-    expect(f.receipts()).toEqual([last.id, first.id]);
+    expect(await f.receipts()).toEqual([last.id, first.id]);
     await f.message('Unread after the last read, outside the prefix');
     const body = projection(await f.read());
     expect(body.catchUpAnchor).toEqual({ turnId: f.turn.id, itemId: last.id });
@@ -426,8 +426,8 @@ describe('Bounded earlier-unread proof before B', () => {
     const otherBoundary = await f.message('Read only by the second viewer');
     await f.mark([rootSeen.id]);
     await f.mark([otherBoundary.id], f.otherUserId);
-    const beforeRoot = f.receipts(),
-      beforeOther = f.receipts(f.otherUserId);
+    const beforeRoot = await f.receipts();
+    const beforeOther = await f.receipts(f.otherUserId);
     const root = projection(await f.read());
     expect(root.catchUpAnchor).toEqual({ turnId: f.turn.id, itemId: rootBoundary.id });
     expect(root.earlierUnread).toEqual({
@@ -448,8 +448,8 @@ describe('Bounded earlier-unread proof before B', () => {
       capped: false,
       oldest: { turnId: f.turn.id, itemId: oldest.id },
     });
-    expect(f.receipts()).toEqual(beforeRoot);
-    expect(f.receipts(f.otherUserId)).toEqual(beforeOther);
+    expect(await f.receipts()).toEqual(beforeRoot);
+    expect(await f.receipts(f.otherUserId)).toEqual(beforeOther);
   }, 30_000);
 
   it('uses current revisions and the unchanged completion, text, own-input and hidden-gate predicates', async () => {
@@ -514,7 +514,7 @@ describe('Bounded earlier-unread proof before B', () => {
       for (let index = 0; index < count; index++) messages.push(await f.message('x'));
       await f.mark(messages.map((item) => item.id));
       await f.message('Own B', { kind: 'own' });
-      const before = f.receipts();
+      const before = await f.receipts();
       const probe = observeProbe(f.store);
       const body = projection(await f.read());
       expect(body.earlierUnread).toEqual(
@@ -523,7 +523,7 @@ describe('Bounded earlier-unread proof before B', () => {
       expect(probe.positions).toBeGreaterThan(0);
       expect(probe.positions).toBeLessThanOrEqual(128);
       expect(probe.bodies).toEqual([]);
-      expect(f.receipts()).toEqual(before);
+      expect(await f.receipts()).toEqual(before);
     },
     30_000
   );
@@ -646,7 +646,7 @@ describe('Bounded earlier-unread proof before B', () => {
     const oldest = await f.message('Unread hole after the read large body');
     await f.mark([large.id]);
     await f.message('Own B', { kind: 'own' });
-    const before = f.receipts();
+    const before = await f.receipts();
     const probe = observeProbe(f.store);
     expect(projection(await f.read()).earlierUnread).toEqual({
       count: 1,
@@ -655,7 +655,7 @@ describe('Bounded earlier-unread proof before B', () => {
     });
     expect(probe.bodies).toEqual([oldest.id]);
     expect(probe.requests).not.toContain(large.id);
-    expect(f.receipts()).toEqual(before);
+    expect(await f.receipts()).toEqual(before);
   }, 30_000);
 
   it('uses the current revised body size rather than the small first-revision descriptor', async () => {

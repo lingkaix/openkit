@@ -19,7 +19,6 @@ import {
 import { readCoreIdleDeleteReceipt } from '../runtime/core-journal-records.js';
 import { readExecutionJournalInvocation } from '../runtime/execution-journal.js';
 import type { NanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   createNanoHostSessionDispatch,
   type NanoHostSessionDispatch,
@@ -36,6 +35,7 @@ import type { CoreDb } from '../storage/db.js';
 import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import {
   currentAdmittedTestNanoHostStorage,
+  readAdmittedNanoHostNamed,
   readAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
 import { createRealBackedModeledNanoHostExchange } from './modeled-nanohost-exchange.js';
@@ -582,9 +582,9 @@ export function withStockIdleDeleteReception(
       stepId: `effect:${deleteRequestId}`,
     });
     if (readCoreIdleDeleteReceipt(coreDb, original)) return outcome;
-    const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      getNanoHostRuntimeTarget({ sqlite }, original.control.target!.targetId)
-    );
+    const target = await readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', {
+      targetId: original.control.target!.targetId,
+    });
     if (!target?.physicalEpoch)
       throw new Error('The fixture has no matching idle Delete observer.');
     const physicalEpoch = target.physicalEpoch;

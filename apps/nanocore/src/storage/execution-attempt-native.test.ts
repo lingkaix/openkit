@@ -606,7 +606,7 @@ it('projects an admitted NanoHost lease and its separate closing acknowledgement
   };
   let attemptId: string;
   try {
-    attemptId = submitTestNanoHostWorkerLease(
+    attemptId = await submitTestNanoHostWorkerLease(
       originalCore,
       entry,
       'binding-native-8',

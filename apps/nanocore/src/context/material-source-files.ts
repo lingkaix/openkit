@@ -13,7 +13,7 @@ const MAX_MATERIAL_SOURCE_BYTES = 16_777_216;
 export async function prepareMaterialSourceInput(input: {
   readonly workspaceId: string;
   readonly selection: WorkerContextPackageMaterialSelectionInput;
-  readonly assertCurrent: () => void;
+  readonly assertCurrent: () => void | Promise<void>;
   readonly signal?: AbortSignal;
 }): Promise<{
   readonly selection: WorkerContextPackageMaterialSelectionInput;
@@ -22,7 +22,7 @@ export async function prepareMaterialSourceInput(input: {
   const signal = input.signal ?? new AbortController().signal;
   const assertCurrent = input.assertCurrent;
   signal.throwIfAborted();
-  assertCurrent();
+  await assertCurrent();
   const selection = { ...input.selection };
   if (selection.sensitivity === 'restricted') throw new Error('Material source is unavailable.');
   // Check the UTF-8 allocation bound before copying the canonical SQLite text.
@@ -53,12 +53,12 @@ export async function prepareMaterialSourceInput(input: {
       byteLength,
       read: async (offset, maximum, currentSignal) => {
         currentSignal.throwIfAborted();
-        assertCurrent();
+        await assertCurrent();
         return original.subarray(offset, offset + maximum);
       },
-      assertUnchanged: (currentSignal) => {
+      assertUnchanged: async (currentSignal) => {
         currentSignal.throwIfAborted();
-        assertCurrent();
+        await assertCurrent();
       },
     },
     {
@@ -83,7 +83,7 @@ export async function prepareMaterialSourceInput(input: {
     truncated: page.truncated,
     availability: page.truncated ? 'incomplete' : 'available',
   };
-  assertCurrent();
+  await assertCurrent();
   return {
     selection: { ...selection, deliveredContent: page.text, projection },
     source: {
@@ -95,19 +95,19 @@ export async function prepareMaterialSourceInput(input: {
       packagePath,
       projection,
       deliveredBytes,
-      assertUnchanged: (currentSignal = signal) => {
+      assertUnchanged: async (currentSignal = signal) => {
         currentSignal.throwIfAborted();
-        assertCurrent();
+        await assertCurrent();
       },
       open: async function* (currentSignal) {
         for (let offset = 0; offset < original.byteLength; offset += 65_536) {
           currentSignal.throwIfAborted();
-          assertCurrent();
+          await assertCurrent();
           // Yield a copy: a consumer cannot modify the captured immutable original.
           yield Buffer.from(original.subarray(offset, offset + 65_536));
         }
         currentSignal.throwIfAborted();
-        assertCurrent();
+        await assertCurrent();
       },
     },
   };

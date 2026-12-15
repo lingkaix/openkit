@@ -34,9 +34,15 @@ import {
   checkMemoryForgetIntent,
   prepareMemoryForget,
   prepareMemoryForgetCommand,
+  prepareMemoryForgetEvidence,
 } from './memory-forget.js';
 import { diffMemoryHistory, readMemoryHistory, restoreMemoryHistory } from './memory-history.js';
-import { editMemoryPage, readMemoryPage, saveMemoryPage } from './memory-lifecycle.js';
+import {
+  editMemoryPage,
+  readMemoryPage,
+  readMemoryUser,
+  saveMemoryPage,
+} from './memory-lifecycle.js';
 import { readMemorySuppressions } from './memory-maintenance.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { updateOkfFrontmatter } from './okf.js';
@@ -78,7 +84,7 @@ async function fixture(sourceBacked = false) {
   const workspaceDb = openWorkspaceDb(dataRoot, DEMO_WORKSPACE_ID);
   applyScopedMigrations(userDb);
   applyScopedMigrations(workspaceDb);
-  const writer = {
+  const setup = {
     coreDb,
     userDb,
     workspaceDb,
@@ -90,24 +96,25 @@ async function fixture(sourceBacked = false) {
   const notebook = new KnowledgeNotebook({
     repositoryPath: join(dataRoot, 'users', userId, 'memory', 'notebook.git'),
   });
+  const initialized = initializeScopedNotebook({
+    ...setup,
+    target: { kind: 'user' },
+    initialization: { requestId: randomUUID(), instructionReference: 'test:memory-forget' },
+  });
+  const registered = { ...setup, userDb: await readMemoryUser(dataRoot, userId) };
   const source = sourceBacked
-    ? await registerUserKnowledgeSource(writer, {
+    ? await registerUserKnowledgeSource(registered, {
         requestId: randomUUID(),
         kind: 'document',
         title: 'Personal evidence',
         content: 'Independent retained Source bytes.\r\n',
       })
     : null;
+  const writer = { ...setup, userDb: await readMemoryUser(dataRoot, userId) };
   const references = source
     ? [`source:${source.id}`, `source:${source.id}@${source.contentDigest}`]
     : [];
-  const base = source
-    ? notebook.publishedRevision()
-    : initializeScopedNotebook({
-        ...writer,
-        target: { kind: 'user' },
-        initialization: { requestId: randomUUID(), instructionReference: 'test:memory-forget' },
-      });
+  const base = source ? notebook.publishedRevision() : initialized;
   const content = (body: string) =>
     serializeKnowledgePageFixture(
       {
@@ -151,8 +158,8 @@ async function fixture(sourceBacked = false) {
     store,
     inflightCommands: writer.inflightCommands,
     repositoryWorkspaceDb: openWorkspace,
-    checkCommandIntent: (sqlite, record, decidingActor) =>
-      checkMemoryForgetIntent(sqlite, record, decidingActor, coreDb, store),
+    checkCommandIntent: (sqlite, record, decidingActor, memoryUser) =>
+      checkMemoryForgetIntent(sqlite, record, decidingActor, coreDb, store, memoryUser),
   });
   const decide = (
     pendingRequestId: string,
@@ -182,15 +189,28 @@ async function fixture(sourceBacked = false) {
       workspaceId: request.workspaceId,
       threadId: request.threadId,
     });
+  const result = {
+    writer,
+    userDb,
+    request,
+    apply,
+    decide,
+    content,
+    saved,
+    notebook,
+    turn,
+    thread,
+    source,
+  };
   onTestFinished(async () => {
     vi.restoreAllMocks();
-    writer.workspaceDb.sqlite.close();
-    if (writer.userDb.sqlite.open) writer.userDb.sqlite.close();
+    if (result.writer.workspaceDb.sqlite.open) result.writer.workspaceDb.sqlite.close();
+    if (result.userDb.sqlite.open) result.userDb.sqlite.close();
     coreDb.sqlite.close();
     await shutdownControlStoreWorkerClient();
     rmSync(dataRoot, { recursive: true, force: true });
   });
-  return { writer, request, apply, decide, content, saved, notebook, turn, thread, source };
+  return result;
 }
 
 describe('Item-confirmed self Memory forget', () => {
@@ -203,6 +223,7 @@ describe('Item-confirmed self Memory forget', () => {
       title: 'Other retained Source',
       content: 'Independent retained Source bytes.\r\n',
     });
+    f.writer.userDb = await readMemoryUser(f.writer.coreDb.dataRoot, f.writer.actor.userId);
     const sourceBase = f.notebook.publishedRevision();
     f.request.notebookRevision = sourceBase;
     const prepared = await prepareMemoryForget(f.writer, f.request);
@@ -212,6 +233,7 @@ describe('Item-confirmed self Memory forget', () => {
       store: f.writer.store,
       coreDb: f.writer.coreDb,
       actor: f.writer.actor,
+      memoryUser: f.writer.userDb,
     });
     expect(preview.status).toBe('available');
     if (preview.status !== 'available') throw new Error('Source retention disclosure unavailable.');
@@ -253,6 +275,7 @@ describe('Item-confirmed self Memory forget', () => {
         store: f.writer.store,
         coreDb: f.writer.coreDb,
         actor: f.writer.actor,
+        memoryUser: f.writer.userDb,
       }).status
     ).toBe('unavailable');
     expect(
@@ -344,6 +367,7 @@ describe('Item-confirmed self Memory forget', () => {
           store: f.writer.store,
           coreDb: f.writer.coreDb,
           actor: f.writer.actor,
+          memoryUser: f.writer.userDb,
         }).status
       ).toBe('unavailable');
       if (stage === 'grant')
@@ -361,7 +385,8 @@ describe('Item-confirmed self Memory forget', () => {
             record,
             f.writer.actor,
             f.writer.coreDb,
-            f.writer.store
+            f.writer.store,
+            f.writer.userDb
           )
         ).toThrowError(expect.objectContaining({ code: 'recovery_required' }));
         await expect(prepareMemoryForget(f.writer, f.request)).rejects.toThrowError(
@@ -411,15 +436,19 @@ describe('Item-confirmed self Memory forget', () => {
     f.request.notebookRevision = restoredRevision;
     const prepared = await prepareMemoryForget(f.writer, f.request);
     const record = readPendingRequest(f.writer.workspaceDb.sqlite, prepared.pendingRequestId)!;
-    f.writer.userDb.sqlite.close();
+    f.userDb.sqlite.close();
     const database = userDbPath(f.writer.coreDb.dataRoot, f.writer.actor.userId);
     rmSync(database);
+    expect(
+      await prepareMemoryForgetEvidence(record, f.writer.coreDb.dataRoot, f.writer.actor)
+    ).toBeNull();
     expect(
       projectApprovalEffect({
         record,
         store: f.writer.store,
         coreDb: f.writer.coreDb,
         actor: f.writer.actor,
+        memoryUser: f.writer.userDb,
       }).status
     ).toBe('unavailable');
     expect(existsSync(database)).toBe(false);
@@ -437,6 +466,7 @@ describe('Item-confirmed self Memory forget', () => {
         store: f.writer.store,
         coreDb: f.writer.coreDb,
         actor: administrator,
+        memoryUser: f.writer.userDb,
       }).status
     ).toBe('unavailable');
     await expect(
@@ -448,7 +478,8 @@ describe('Item-confirmed self Memory forget', () => {
         record,
         administrator,
         f.writer.coreDb,
-        f.writer.store
+        f.writer.store,
+        f.writer.userDb
       )
     ).toThrowError(expect.objectContaining({ code: 'workspace_access_denied' }));
     expect(f.notebook.publishedRevision()).toBe(f.saved.notebookRevision);
@@ -487,7 +518,13 @@ describe('Item-confirmed self Memory forget', () => {
     const record = readPendingRequest(f.writer.workspaceDb.sqlite, prepared.pendingRequestId)!;
     const actor = administrativeReviewer(f.writer.coreDb);
     const preview = () =>
-      projectApprovalEffect({ record, store: f.writer.store, coreDb: f.writer.coreDb, actor });
+      projectApprovalEffect({
+        record,
+        store: f.writer.store,
+        coreDb: f.writer.coreDb,
+        actor,
+        memoryUser: f.writer.userDb,
+      });
     expect(preview().status).toBe('available');
     f.writer.coreDb.sqlite.transaction(() =>
       disableCanonicalUser(f.writer.coreDb, f.writer.actor.userId)
@@ -543,6 +580,7 @@ describe('Item-confirmed self Memory forget', () => {
       store: f.writer.store,
       coreDb: f.writer.coreDb,
       actor: f.writer.actor,
+      memoryUser: f.writer.userDb,
     });
     expect(preview.status).toBe('available');
     if (preview.status !== 'available') throw new Error('Exact detail unavailable');
@@ -624,9 +662,10 @@ describe('Item-confirmed self Memory forget', () => {
       summary: 'Save a new preference',
     });
     f.writer.workspaceDb.sqlite.close();
-    f.writer.userDb.sqlite.close();
+    f.userDb.sqlite.close();
     f.writer.workspaceDb = openWorkspaceDb(f.writer.coreDb.dataRoot, f.request.workspaceId);
-    f.writer.userDb = openUserDb(f.writer.coreDb.dataRoot, f.writer.actor.userId);
+    f.userDb = openUserDb(f.writer.coreDb.dataRoot, f.writer.actor.userId);
+    f.writer.userDb = await readMemoryUser(f.writer.coreDb.dataRoot, f.writer.actor.userId);
     expect(await f.apply(prepared.pendingRequestId)).toEqual(removed);
     expect(f.notebook.publishedRevision()).toBe(later.notebookRevision);
     expect(readMemoryPage(f.writer, 'new-preference')?.content).toContain('Later saved content.');
@@ -665,6 +704,7 @@ describe('Item-confirmed self Memory forget', () => {
         store: f.writer.store,
         coreDb: f.writer.coreDb,
         actor: f.writer.actor,
+        memoryUser: f.writer.userDb,
       })
     ).toMatchObject({ status: 'unavailable' });
   });

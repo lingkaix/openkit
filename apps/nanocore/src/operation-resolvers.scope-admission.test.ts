@@ -133,7 +133,7 @@ describe('quarantined Workspace native admission', () => {
       expect(ownerFailure.message).not.toContain(thread.name);
       expect(await refusal(outsiderId)).toBe(outsiderBefore);
       expect(reads).not.toHaveBeenCalled();
-      const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+      const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
         dataRoot,
         workspace.id,
         () => []
@@ -282,7 +282,7 @@ describe('administrator attempt-abandonment scoped admission', () => {
         status: 403,
       });
 
-      const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+      const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
         dataRoot,
         workspace.id,
         () => []

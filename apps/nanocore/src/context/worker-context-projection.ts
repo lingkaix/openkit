@@ -29,13 +29,12 @@ import {
 } from '../storage/workspace-file-records.js';
 
 import {
-  createWorkerContextPackageAuthorityReader,
   createWorkerContextPackageAuthorityStepReader,
+  readCurrentWorkerContextTrace,
+  withWorkerContextHandoffs,
 } from './worker-context-authorities.js';
 import {
-  readPortableWorkerContextPackageTrace,
   readPortableWorkerContextPackageTraceSteps,
-  readWorkerContextPackageTrace,
   type WorkerContextPackageTrace,
 } from './worker-context-package.js';
 
@@ -79,19 +78,21 @@ export interface WorkerContextProjectionInput {
  * @returns Digest from the fully verified immutable Context Package trace.
  * @throws Error when the strict trace or any required authority is unavailable or contradictory.
  */
-export function readStrictWorkerContextPackageDigest(
+export async function readStrictWorkerContextPackageDigest(
   input: WorkerContextProjectionInput & { readonly turnId: string }
-): string {
+): Promise<string> {
   const workspaceId = input.workspaceDb.workspaceId;
   const workspaceRoot = resolveDataRootPath(input.workspaceDb.dataRoot, 'workspaces', workspaceId);
 
-  return readWorkerContextPackageTrace({
-    authorities: createWorkerContextPackageAuthorityReader(input),
-    threadId: input.threadId,
-    turnId: input.turnId,
-    workspaceId,
-    workspaceRoot,
-  }).contextPackageDigest;
+  return (
+    await readCurrentWorkerContextTrace({
+      ...input,
+      threadId: input.threadId,
+      turnId: input.turnId,
+      workspaceId,
+      workspaceRoot,
+    })
+  ).contextPackageDigest;
 }
 
 /**
@@ -107,16 +108,12 @@ export function readStrictWorkerContextPackageDigest(
  * @param input Existing authorities plus the Thread whose Turns are inspected.
  * @returns Proven initiating-request summaries in Thread Turn order.
  */
-export function projectThreadTaskInputs(input: WorkerContextProjectionInput): ThreadTaskInput[] {
+export async function projectThreadTaskInputs(
+  input: WorkerContextProjectionInput
+): Promise<ThreadTaskInput[]> {
   const workspaceId = input.workspaceDb.workspaceId;
   const workspaceRoot = resolveDataRootPath(input.workspaceDb.dataRoot, 'workspaces', workspaceId);
   const turns = input.store.listThreadTurns(workspaceId, input.threadId);
-  let authorities: ReturnType<typeof createWorkerContextPackageAuthorityReader>;
-  try {
-    authorities = createWorkerContextPackageAuthorityReader(input);
-  } catch {
-    return [];
-  }
 
   const itemsById = new Map(
     input.store.listThreadItems(workspaceId, input.threadId).flatMap((item) => {
@@ -135,8 +132,8 @@ export function projectThreadTaskInputs(input: WorkerContextProjectionInput): Th
   for (const turn of turns) {
     if (![...itemsById.values()].some(({ item }) => item.turnId === turn.id)) continue;
     try {
-      const trace = readWorkerContextPackageTrace({
-        authorities,
+      const trace = await readCurrentWorkerContextTrace({
+        ...input,
         threadId: input.threadId,
         turnId: turn.id,
         workspaceId,
@@ -195,14 +192,12 @@ export function projectVerifiedThreadMaterialTraces(input: {
 }
 
 /** Reads and fully verifies every accepted trace file present in one Thread. */
-export function readVerifiedThreadWorkerContextTraces(
+export async function readVerifiedThreadWorkerContextTraces(
   input: WorkerContextProjectionInput
-): VerifiedWorkerContextTrace[] {
-  const steps = readVerifiedThreadWorkerContextTracesWithOwners(input, true);
-  for (;;) {
-    const step = steps.next();
-    if (step.done) return step.value;
-  }
+): Promise<VerifiedWorkerContextTrace[]> {
+  return withWorkerContextHandoffs(input.coreDb.dataRoot, (readNativeBackendHandoff) =>
+    readVerifiedThreadWorkerContextTracesWithOwners({ ...input, readNativeBackendHandoff }, true)
+  );
 }
 
 /**
@@ -292,12 +287,7 @@ function* readVerifiedThreadWorkerContextTracesWithOwners(
     | 'readPortableWorkerContextPackageTrace'
     | 'turn.startedAt' = 'createWorkerContextPackageAuthorityReader';
   try {
-    const authorities = synchronousLeafReads
-      ? createWorkerContextPackageAuthorityReader(input)
-      : null;
-    const authoritySteps = synchronousLeafReads
-      ? null
-      : createWorkerContextPackageAuthorityStepReader(input);
+    const authorities = createWorkerContextPackageAuthorityStepReader(input);
     const traces: VerifiedWorkerContextTrace[] = [];
     for (const turn of turnsWithTrace) {
       failedCheck = 'assertCanonicalDirectory';
@@ -317,12 +307,10 @@ function* readVerifiedThreadWorkerContextTracesWithOwners(
         turnId: turn.id,
         workspaceRoot,
       };
-      const verified = authorities
-        ? readPortableWorkerContextPackageTrace({ ...traceInput, authorities })
-        : yield* readPortableWorkerContextPackageTraceSteps({
-            ...traceInput,
-            authorities: authoritySteps!,
-          });
+      const verified = yield* readPortableWorkerContextPackageTraceSteps({
+        ...traceInput,
+        authorities,
+      });
       failedCheck = 'turn.startedAt';
       if (!turn.startedAt) {
         throw new Error('Worker Context Package Turn lacks its start time.');
@@ -345,10 +333,10 @@ function* readVerifiedThreadWorkerContextTracesWithOwners(
  * @returns Read-only revision projections backed only by current durable owners.
  * @throws GoalSteeringAuthorityError when a trace or pending owner is contradictory.
  */
-export function projectThreadMaterialContext(
+export async function projectThreadMaterialContext(
   input: WorkerContextProjectionInput & { readonly materialId: string }
-): ThreadMaterialTraceProjection {
-  const verifiedTraces = readVerifiedThreadWorkerContextTraces(input);
+): Promise<ThreadMaterialTraceProjection> {
+  const verifiedTraces = await readVerifiedThreadWorkerContextTraces(input);
   const nonTerminalTurns = input.store
     .listThreadTurns(input.workspaceDb.workspaceId, input.threadId)
     .filter((turn) => !isSealedTurnTerminal(turn.status));

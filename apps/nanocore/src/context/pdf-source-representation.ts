@@ -62,7 +62,7 @@ export async function searchPdfSourceSnapshot(input: {
   readonly source: WorkerContextPackageSourceFile;
   readonly currentSource?: WorkerContextPackageSourceFileInput | undefined;
   readonly admission?: FileStorageAdmission | undefined;
-  readonly assertCurrent: () => void;
+  readonly assertCurrent: () => void | Promise<void>;
   readonly query: Pick<RetrievalQuery, 'mode' | 'query' | 'limit'>;
   readonly signal?: AbortSignal;
 }): Promise<{ status: 'ready'; result: RetrievalResult } | SourceViewUnavailable> {
@@ -70,7 +70,7 @@ export async function searchPdfSourceSnapshot(input: {
   let reservation: ReturnType<FileStorageAdmission['reserve']> | undefined;
   try {
     input.signal?.throwIfAborted();
-    input.assertCurrent();
+    await input.assertCurrent();
     const current = input.currentSource;
     if (!input.source.projection.pdfTextLayer)
       return { status: 'unavailable', reason: 'unsupported' };
@@ -102,7 +102,7 @@ export async function searchPdfSourceSnapshot(input: {
       join(input.workspaceRoot, 'threads', input.threadId)
     );
     await service.search({ ...input.query, scopes: [] }, input.signal);
-    input.assertCurrent();
+    await input.assertCurrent();
     const view = {
       scope: createHash('sha256')
         .update(JSON.stringify([input.threadId, input.turnId, input.source.packagePath]))
@@ -110,11 +110,11 @@ export async function searchPdfSourceSnapshot(input: {
       documents: [document],
     };
     const generation = await service.inspect(view.scope, input.signal);
-    input.assertCurrent();
+    await input.assertCurrent();
     await service.publish(view, generation, input.signal);
-    input.assertCurrent();
+    await input.assertCurrent();
     const result = await service.search({ ...input.query, scopes: [view] }, input.signal);
-    input.assertCurrent();
+    await input.assertCurrent();
     input.signal?.throwIfAborted();
     // Each query returns at most twenty previews, each at most fifty lines and the kernel byte cap.
     for (const hit of result.hits) {

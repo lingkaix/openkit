@@ -18,6 +18,7 @@ import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { prepareCommunicationOwner } from '../app.js';
 import { listServerAuditEvents, recordServerAuditEvent } from '../audit-events.js';
 import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import { startCapabilityCall } from '../capability/usage-ledger.js';
@@ -37,6 +38,7 @@ import {
   openCoreDb,
   openCoreDbWithIntegrityCheck,
   openExistingCoreDbWithIntegrityCheck,
+  openServerOwnerReadConnection,
   openUserDb,
   openUserReadDb,
   openWorkspaceDb,
@@ -52,6 +54,7 @@ import {
   applyMigrations,
   applyScopedMigrations,
   listAppliedNativeMigrationIds,
+  ServerOwnerAdmissionError,
 } from './migrate.js';
 import { verifyAndMigrateExistingScopedDatabases } from './workspace-storage-migration.js';
 
@@ -1206,6 +1209,29 @@ function tableColumns(
     .map((column) => (column as { name: string }).name);
 }
 
+/** The query-only opener passes dev:ino. An empty identity is not a file. */
+function requireOwnerFileIdentity(identity: string): void {
+  if (!/^\d+:\d+$/.test(identity)) throw new ServerOwnerAdmissionError('recovery-required');
+}
+
+/** Status is ready. The read case does not call the kernel methods. */
+function healthyCommunicationKernel(): NonNullable<
+  Parameters<typeof prepareCommunicationOwner>[0]['kernel']
+> {
+  const unused = async () => {
+    throw new Error('This Communication case only reads the bound snapshot.');
+  };
+  return {
+    status: () => ({ state: 'ready', owner: 'control-kernel' }),
+    reserveChannelInbound: unused,
+    inspectChannelInbound: unused,
+    bindChannelInboundOrigin: unused,
+    settleChannelInbound: unused,
+    inspectPairingAudit: unused,
+    relayPairingAudit: unused,
+  };
+}
+
 /**
  * Lists recorded native migration ids in stable order.
  *
@@ -1307,9 +1333,22 @@ describe('split Server owner admission through the native worker', () => {
         { mode: 'run', sql: "INSERT INTO owner_rows VALUES (1, 'legacy')", parameters: [] },
       ])
     ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
-    const admitted = await client.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [
+    const evidence = await openServerOwnerReadConnection(
       dataRoot,
-    ]);
+      work.owner,
+      requireOwnerFileIdentity
+    );
+    try {
+      expect(evidence.open).toBe(true);
+      expect(evidence.readonly).toBe(true);
+      expect(evidence.pragma('query_only', { simple: true })).toBe(1);
+      expect(evidence.prepare('SELECT * FROM owner_rows').all()).toEqual([]);
+      expect(evidence.prepare('SELECT created_at FROM __drizzle_migrations').all()).toEqual([
+        { created_at: 1000 },
+      ]);
+    } finally {
+      evidence.close();
+    }
     const racing = client.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [
       dataRoot,
     ]);
@@ -1328,7 +1367,6 @@ describe('split Server owner admission through the native worker', () => {
       await expect
         .poll(() => client.openServerOwner(dataRoot, work), { timeout: 3_000 })
         .toEqual({ state: 'unavailable', owner: work.owner, reason: 'recovery-required' });
-      expect(admitted).toMatchObject({ state: 'ready', value: { threads: [] } });
     } finally {
       await closed;
     }
@@ -1430,34 +1468,73 @@ describe('split Server owner admission through the native worker', () => {
       const shipped = new URL(`../../drizzle/services/communication/${file}`, import.meta.url);
       writeFileSync(join(journal, file), readFileSync(shipped));
     }
-    writeJournal('services/server-work', baseline);
+    const shippedWork = readFileSync(
+      new URL('../../drizzle/services/server-work/0000_baseline.sql', import.meta.url)
+    );
+    writeJournal(
+      'services/server-work',
+      `${shippedWork}\n--> statement-breakpoint\nCREATE TABLE owner_rows (id INTEGER PRIMARY KEY, content TEXT NOT NULL);\n`
+    );
     const client = getControlStoreWorkerClient();
-    await expect(client.provisionServerOwner(dataRoot, communication)).resolves.toEqual({
-      state: 'ready',
-      owner: communication.owner,
-    });
-    await client.closeServerOwner(dataRoot, communication.owner);
-    await client.provisionServerOwner(dataRoot, work);
-    const path = serverStoragePath(dataRoot, communication.owner);
-    const tampered = new Database(path, { fileMustExist: true });
+    const coreDb = openCoreDb(dataRoot);
     try {
-      const original = tampered.prepare('SELECT hash FROM __drizzle_migrations').all();
-      tampered.exec('DROP INDEX channel_bindings_active_user');
-      expect(tampered.prepare('SELECT hash FROM __drizzle_migrations').all()).toEqual(original);
+      const userId = 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b';
+      await expect(client.provisionServerOwner(dataRoot, communication)).resolves.toEqual({
+        state: 'ready',
+        owner: communication.owner,
+      });
+      const bound = await prepareCommunicationOwner({
+        coreDb,
+        mode: 'local',
+        kernel: healthyCommunicationKernel(),
+      });
+      expect(bound.state).toBe('ready');
+      if (bound.state !== 'ready') throw new Error('Communication binding is not ready.');
+      const readBinding = () => bound.value.owners.communication.storage.readBinding(userId);
+      await expect(readBinding()).resolves.toEqual({ state: 'ready', value: null });
+      await client.closeServerOwner(dataRoot, communication.owner);
+      await expect(client.provisionServerOwner(dataRoot, work)).resolves.toEqual({
+        state: 'ready',
+        owner: work.owner,
+      });
+      const path = serverStoragePath(dataRoot, communication.owner);
+      const tampered = new Database(path, { fileMustExist: true });
+      try {
+        const original = tampered.prepare('SELECT hash FROM __drizzle_migrations').all();
+        tampered.exec('DROP INDEX channel_bindings_active_user');
+        expect(tampered.prepare('SELECT hash FROM __drizzle_migrations').all()).toEqual(original);
+      } finally {
+        tampered.close();
+      }
+      const bytes = readFileSync(path);
+      await expect(client.openServerOwner(dataRoot, communication)).resolves.toEqual({
+        state: 'unavailable',
+        owner: communication.owner,
+        reason: 'unsupported',
+      });
+      await expect(readBinding()).resolves.toEqual({
+        state: 'unavailable',
+        owner: communication.owner,
+        reason: 'recovery-required',
+      });
+      expect(readFileSync(path)).toEqual(bytes);
+      expect(readdirSync(dirname(path))).toEqual(['state.sqlite']);
+      const sibling = await openServerOwnerReadConnection(
+        dataRoot,
+        work.owner,
+        requireOwnerFileIdentity
+      );
+      try {
+        expect(sibling.prepare('SELECT * FROM owner_rows').all()).toEqual([]);
+      } finally {
+        sibling.close();
+      }
+      await expect(
+        client.readServerWorkSnapshot(dataRoot, 'server-work.intent', ['missing-intent'])
+      ).resolves.toEqual({ state: 'ready', value: null });
     } finally {
-      tampered.close();
+      coreDb.sqlite.close();
     }
-    const bytes = readFileSync(path);
-    await expect(client.openServerOwner(dataRoot, communication)).resolves.toEqual({
-      state: 'unavailable',
-      owner: communication.owner,
-      reason: 'unsupported',
-    });
-    expect(readFileSync(path)).toEqual(bytes);
-    expect(readdirSync(dirname(path))).toEqual(['state.sqlite']);
-    await expect(
-      client.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [dataRoot])
-    ).resolves.toMatchObject({ state: 'ready', value: { threads: [] } });
   });
 
   it('holds a supported existing prefix with pending DDL until a verified copy path is available', async () => {

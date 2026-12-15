@@ -602,7 +602,7 @@ describe('departed User owner withdrawal', () => {
 
   it('retains the explicit Workspace mutation fence despite departed User admission', async () => {
     const f = await fixture();
-    const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
       f.coreDb.dataRoot,
       f.workspace.id,
       () => []

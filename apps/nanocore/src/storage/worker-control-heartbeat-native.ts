@@ -2,12 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalJsonText } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import {
-  acceptNanoHostAttemptHeartbeatByBinding,
-  adoptNanoHostAttemptReconnectHash,
-  NanoHostAttemptHeartbeatRejectedError,
-  resolveNanoHostAttemptTokenBinding,
-} from '../runtime/nanohost-attempt-records.js';
+
 import {
   acceptWorkerControlSequence,
   matchesAcceptedWorkerControlSequence,
@@ -162,98 +157,18 @@ function requireOriginalWorkerControlCoordinates(
 
 /** Applies reconnect adoption, the original fingerprint and attempt liveness in one existing savepoint. */
 export function applyControlWorkerHeartbeat(
-  ...args:
-    | [db: CoreDb, input: ControlWorkerHeartbeatInput, content?: ArrayBuffer | undefined]
-    | [
-        admitted: {
-          readonly sqlite: Database.Database;
-          readonly original: NanoHostWorkerCoordinates;
-          readonly input: ControlWorkerHeartbeatCommand;
-        },
-      ]
-    | [
-        admitted: {
-          readonly sqlite: Database.Database;
-          readonly coreDb: CoreDb;
-          readonly input: ControlWorkerHeartbeatCommand;
-        },
-      ]
+  admission: {
+    readonly sqlite: Database.Database;
+    readonly input: ControlWorkerHeartbeatCommand;
+  } & ({ readonly original: NanoHostWorkerCoordinates } | { readonly coreDb: CoreDb })
 ): ControlWorkerHeartbeatResult {
-  if (args.length === 1) {
-    const admission = args[0];
-    const { sqlite, input } = admission;
-    assertControlProductWriter(sqlite);
-    const original =
-      'coreDb' in admission
-        ? requireOriginalWorkerControlCoordinates(admission.coreDb, sqlite, input)
-        : admission.original;
-    return applyAdmittedNanoHostWorkerHeartbeat(sqlite, original, input);
-  }
-  const [db, input, content] = args;
-  assertControlProductWriter(db.sqlite);
-  if (!content) throw new ControlProductPreconditionError();
-  const payload = ControlWorkerHeartbeatPayloadSchema.parse(
-    JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(content))
-  );
-  if (!isDeepStrictEqual(payload.request.lineage, input.lineage))
-    throw new ControlProductPreconditionError();
-  const acceptedAt = payload.acceptedAt ?? new Date().toISOString();
-  assertWorkerControlHash(db, input);
-  const fingerprint = canonicalJsonText(payload.request);
-  try {
-    if (payload.reconnectProcessKeyHash)
-      adoptNanoHostAttemptReconnectHash(db, {
-        acceptedAt,
-        lineage: input.lineage,
-        sandboxBindingRef: input.sandboxBindingRef,
-        workerSequence: payload.request.sequence,
-        processKeyHash: payload.reconnectProcessKeyHash,
-        heartbeatFingerprint: fingerprint,
-      });
-    const resolution = resolveNanoHostAttemptTokenBinding(db, {
-      lineage: input.lineage,
-      sandboxBindingRef: input.sandboxBindingRef,
-      now: () => acceptedAt,
-    });
-    if (resolution.status === 'rejected') refuseBinding(resolution.reason);
-    return settleNanoHostWorkerHeartbeat(
-      db.sqlite,
-      { lineage: input.lineage, payload },
-      acceptedAt,
-      () =>
-        acceptNanoHostAttemptHeartbeatByBinding(db, {
-          acceptedAt,
-          lineage: input.lineage,
-          sandboxBindingRef: input.sandboxBindingRef,
-          workerSequence: payload.request.sequence,
-          ...(payload.request.body.processKeyHash
-            ? { workerProcessKeyHash: payload.request.body.processKeyHash }
-            : {}),
-        })
-    );
-  } catch (error) {
-    if (!(error instanceof NanoHostAttemptHeartbeatRejectedError)) throw error;
-    if (error.reason === 'heartbeat-already-accepted')
-      throw new WorkerHeartbeatRefusal(
-        'worker_control_heartbeat_already_accepted',
-        error.message,
-        409
-      );
-    if (error.reason === 'sequence-stale')
-      throw new WorkerHeartbeatRefusal(
-        'worker_control_sequence_stale',
-        'Worker control heartbeat sequence is stale.',
-        409
-      );
-    if (error.reason === 'attempt-changed')
-      throw new WorkerHeartbeatRefusal(
-        'worker_control_identity_conflict',
-        'Worker control heartbeat identity conflicts with the durable lease binding.',
-        409
-      );
-    if (error.reason === 'reconnect-required') refuseBinding('reconnect-required');
-    refuseBinding('attempt-not-live');
-  }
+  const { sqlite, input } = admission;
+  assertControlProductWriter(sqlite);
+  const original =
+    'coreDb' in admission
+      ? requireOriginalWorkerControlCoordinates(admission.coreDb, sqlite, input)
+      : admission.original;
+  return applyAdmittedNanoHostWorkerHeartbeat(sqlite, original, input);
 }
 
 /** Commits the admitted Native heartbeat fingerprint and liveness CAS in one writer savepoint. */
@@ -286,57 +201,25 @@ function settleNanoHostWorkerHeartbeat(
   };
 }
 
-/** Requires the current exact route-token family hashes on the deciding Core connection. */
-function assertWorkerControlHash(
-  db: CoreDb,
-  input: Pick<ControlWorkerHeartbeatInput, 'sandboxBindingRef' | 'tokenHash'>
-): void {
-  // Credential proof remains valid only against the current exact attempt, not Main's earlier view.
-  const hashes = db.sqlite
-    .prepare(`SELECT worker_control_token_hash AS control, worker_inference_token_hash AS inference,
-    worker_capability_token_hash AS capability FROM scheduler_execution_attempts WHERE binding_ref = ?`)
-    .get(input.sandboxBindingRef) as
-    | { control: string | null; inference: string | null; capability: string | null }
-    | undefined;
-  if (
-    !hashes?.control ||
-    !hashes.inference ||
-    !hashes.capability ||
-    !/^[0-9a-f]{64}$/.test(hashes.control) ||
-    !timingSafeEqual(Buffer.from(input.tokenHash), Buffer.from(hashes.control))
-  )
-    refuseBinding('binding-not-found');
-}
-
 /** Revalidates the original live worker-control authority for every nonterminal stage. */
 export function requireWorkerControlBinding(
   db: CoreDb,
   input: Pick<ControlWorkerHeartbeatInput, 'lineage' | 'sandboxBindingRef' | 'tokenHash'>,
   observedAt: string,
-  admitted?: {
+  admitted: {
     readonly sqlite: Database.Database;
     readonly recordLineage?: ControlWorkerHeartbeatInput['lineage'];
   }
 ): void {
-  if (admitted) {
-    const { sqlite, recordLineage } = admitted;
-    const original = requireOriginalWorkerControlCoordinates(db, sqlite, input);
-    const native = inspectNanoHostWorkerBinding(sqlite, original, {
-      ...input,
-      tokenFamily: 'worker-control',
-    });
-    if (native.status === 'rejected') refuseBinding(native.reason);
-    if (recordLineage && !matchesNanoHostWorkerLineage(original, recordLineage))
-      refuseBinding('lineage-mismatch');
-    const live = nanoHostWorkerBindingLiveness(native, observedAt);
-    if (live.status === 'rejected') refuseBinding(live.reason);
-    return;
-  }
-  assertWorkerControlHash(db, input);
-  const resolution = resolveNanoHostAttemptTokenBinding(db, {
-    lineage: input.lineage,
-    sandboxBindingRef: input.sandboxBindingRef,
-    now: () => observedAt,
+  const { sqlite, recordLineage } = admitted;
+  const original = requireOriginalWorkerControlCoordinates(db, sqlite, input);
+  const native = inspectNanoHostWorkerBinding(sqlite, original, {
+    ...input,
+    tokenFamily: 'worker-control',
   });
-  if (resolution.status === 'rejected') refuseBinding(resolution.reason);
+  if (native.status === 'rejected') refuseBinding(native.reason);
+  if (recordLineage && !matchesNanoHostWorkerLineage(original, recordLineage))
+    refuseBinding('lineage-mismatch');
+  const live = nanoHostWorkerBindingLiveness(native, observedAt);
+  if (live.status === 'rejected') refuseBinding(live.reason);
 }

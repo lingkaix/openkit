@@ -593,7 +593,7 @@ async function createWorkerInferenceRouteFixture(
       durableNanoHostStorage = await openAdmittedTestNanoHost(appCoreDb);
     const submittedAttempt = options.durableAuthority
       ? // The original Native submit carries the three route-token hashes (K8 owner).
-        submitTestNanoHostWorkerLease(
+        await submitTestNanoHostWorkerLease(
           appCoreDb,
           entry,
           sandboxBindingRef,

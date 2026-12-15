@@ -837,7 +837,7 @@ it('S4P FIX-2 refuses a stale lifecycle OPEN with ordinary admission open or cou
   const f = await fixture(false);
   const client = getControlStoreWorkerClient();
   await client.close(f.database);
-  const freeze = client.tryFreezeWorkspace(f.dataRoot, DEMO_WORKSPACE_ID, () => []);
+  const freeze = await client.tryFreezeWorkspace(f.dataRoot, DEMO_WORKSPACE_ID, () => []);
   if (freeze.status !== 'frozen') throw new Error('Expected a fresh exact capture freeze.');
   const call = bindWorkspaceCapturePinOwner(f.core, {
     workspaceId: DEMO_WORKSPACE_ID,

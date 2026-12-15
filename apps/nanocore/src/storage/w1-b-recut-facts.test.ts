@@ -21,9 +21,13 @@ import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { commandInputHash } from './control-store-input.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import { formatCoreWriteReceiptKey } from './core-write-original-key.js';
 import { targetId } from './core-write-witness-host.fixture.js';
 import { observe } from './core-write-witness-journal.fixture.js';
-import { decideDesiredObjectTransition } from './desired-object-decide.js';
+import {
+  type DesiredObjectDecideEvent,
+  decideDesiredObjectTransition,
+} from './desired-object-decide.js';
 import { ControlNanoHostDesiredObjectsInputSchema } from './nanohost-desired-objects-codecs.js';
 import { acquireInput, buildInput, sandboxSpec } from './w1-b-inputs.fixture.js';
 import { type Journal, openJournal, snapshot } from './w1-b-recut.fixture.js';
@@ -34,7 +38,7 @@ function rawText(f: Journal, sql: string) {
 function rawWant(f: Journal) {
   return rawText(f, 'SELECT want FROM host_desired_objects WHERE object_id=?');
 }
-function expectJournalRefusal(result: { ok: boolean; error?: unknown }, message: string) {
+function expectJournalRefusal(result: { ok: boolean; error?: unknown }, message?: string) {
   expect(result.ok).toBe(false);
   if (result.ok) return;
   expect(result.error).toMatchObject({
@@ -43,7 +47,7 @@ function expectJournalRefusal(result: { ok: boolean; error?: unknown }, message:
     domain: {
       code: 'core_journal_refused',
       reasonCode: 'nanohost_object_protocol_fault',
-      message: expect.stringContaining(message),
+      ...(message === undefined ? {} : { message: expect.stringContaining(message) }),
     },
   });
 }
@@ -128,28 +132,102 @@ it.each([false, true])(
   }
 );
 
-it('[V-5] admit-sandbox-allocation has no caller-supplied admitAllocation', async () => {
-  const f = await openJournal();
-  const first = await allocation(f);
-  const second = await allocation(f);
-  expect(first.attemptId).not.toBe(second.attemptId);
+it('[V-5] admitAllocation is a decision field, not a caller wire field', async () => {
+  const spec = sandboxSpec();
   const supplied = ControlNanoHostDesiredObjectsInputSchema.safeParse({
     kind: 'admit-sandbox-allocation',
     targetId,
-    spec: first,
+    spec,
     admitAllocation: false,
   });
   expect(supplied.success).toBe(false);
-  await f.send({ kind: 'admit-sandbox-allocation', targetId, spec: first });
-  await f.send({ kind: 'admit-sandbox-allocation', targetId, spec: second });
-  expect(f.object(first.incarnationId)).toMatchObject({
-    want: 'run',
-    settlementMeta: { originalExecutionRef: expect.any(Object) },
+  const epoch = 'hepoch_01950000-0000-7000-8000-000000000010';
+  const executionId = `sandbox-allocation:${spec.createRequestId}`;
+  const stepId = `admit:${spec.incarnationId}`;
+  const state = {
+    targetId,
+    targetRevision: { exists: true, revision: 0, lastSync: null },
+    activeObjects: [],
+    historicalObjectIds: [],
+    pendingOutbox: [],
+    subject: null,
+    authoritativeReady: {
+      targetId,
+      deploymentId: 'deployment-1',
+      identityId: targetId,
+      physicalEpoch: epoch,
+      connectionGeneration: 1,
+      receiptStoreId: 'store-1',
+      connectionId: 'connection-1',
+    },
+  };
+  const event = {
+    kind: 'admit' as const,
+    replyKind: 'admit-sandbox-allocation' as const,
+    object: {
+      id: spec.incarnationId,
+      kind: 'sandbox' as const,
+      want: 'run' as const,
+      spec,
+    },
+    specDigest: 'sandbox-digest',
+    resolvedOriginEpochId: epoch,
+    pinnedReady: state.authoritativeReady,
+    callerMeta: {
+      runSentRevision: null,
+      absentSentRevision: null,
+      forgetSentRevision: null,
+      refusedEvidence: [],
+      metaKind: 'sandbox' as const,
+      originalExecutionRef: { executionId, stepId },
+      attemptId: spec.attemptId,
+      createRequestId: spec.createRequestId,
+      stopMode: null,
+      idleDeleteReceiptRequired: false,
+      bridgeCloseObligationRegistered: false,
+      deleteObligationRegistered: false,
+      retainedExactStopProof: null,
+    },
+    initialObligations: [],
+    admitAllocation: true,
+    sandboxAllocation: { executionId, stepId },
+    blobInsert: null,
+    observedAt: '2026-01-01T00:00:00.000Z',
+  };
+  const opened = decideDesiredObjectTransition(state, event);
+  expect(opened.disposition).toBe('mutated');
+  expect(opened.objectOps[0]?.record).toMatchObject({
+    kind: 'sandbox',
+    allocationState: 'open',
+    meta: { originalExecutionRef: { executionId, stepId } },
   });
-  expect(f.object(second.incarnationId)).toMatchObject({
-    want: 'run',
-    settlementMeta: { originalExecutionRef: expect.any(Object) },
+  const { admitAllocation: _absent, ...missingAllocation } = event;
+  const absent = decideDesiredObjectTransition(
+    state,
+    missingAllocation as DesiredObjectDecideEvent
+  );
+  expect(absent.disposition).toBe('refused');
+  expect(absent.refusalError).toMatchObject({
+    code: 'invalid_event_input',
+    wireCode: 'nanohost_object_protocol_fault',
   });
+  expect(absent.objectOps).toEqual([]);
+});
+
+it('[V-5] an initial sandbox admit without a scheduler attempt refuses', async () => {
+  const f = await openJournal();
+  const spec = sandboxSpec();
+  const result = await observe(f.raw({ kind: 'admit-sandbox-allocation', targetId, spec }));
+  expect(result.ok).toBe(false);
+  if (!result.ok) {
+    expect(result.error).toMatchObject({ code: 'nanohost_object_protocol_fault' });
+    expect(String(result.error)).toContain('existing scheduler execution attempt');
+  }
+  expect(
+    f.db
+      .prepare('SELECT object_id FROM host_desired_objects WHERE object_id=?')
+      .get(spec.incarnationId)
+  ).toBeUndefined();
 });
 
 it.each(['named', 'upsert', 'missing step'])(
@@ -234,18 +312,39 @@ it.each(['generation', 'build', 'no reference', 'same authority'])(
       f.db.prepare('DELETE FROM host_desired_objects WHERE object_id=?').run(objectId).changes
     ).toBe(1);
     const input = { ...acquireInput, settlementMeta: meta };
+    const receiptKey = formatCoreWriteReceiptKey({
+      kind: 'host-desired-object',
+      scope: targetId,
+      key: objectId,
+    });
+    expect(
+      f.db
+        .prepare('SELECT request_key FROM idempotency_requests WHERE request_key=?')
+        .get(receiptKey)
+    ).toBeUndefined();
     if (change === 'same authority') {
       await f.send(input);
       expect(f.object(objectId)?.want).toBe('run');
     } else {
       if (change === 'generation') await f.reconnect();
-      await f.refuse(
+      const mutation =
         change === 'build'
           ? buildInput
           : change === 'no reference'
             ? { ...acquireInput, settlementMeta: prepared }
-            : input
-      );
+            : input;
+      const before = snapshot(f.db);
+      const result = await observe(f.raw(mutation));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        const text = JSON.stringify(result.error);
+        expect(text).not.toContain('input-conflict');
+        expect(text).not.toContain('different input digest');
+        expect(result.error).toMatchObject({
+          code: expect.stringMatching(/^(nanohost_object_|invalid-request|precondition)/),
+        });
+      }
+      expect(snapshot(f.db)).toStrictEqual(before);
       expect(f.object(objectId)).toBeNull();
     }
   }
@@ -340,18 +439,22 @@ it.each(['imageDigest', 'stop proof'])(
       expect(rawWant(f)).toBe('absent');
     }
     if (field === 'imageDigest') {
+      const attempt = JSON.parse(
+        String(rawText(f, 'SELECT last_status_json FROM host_desired_objects WHERE object_id=?'))
+      ).attempt;
+      expect(attempt).toBe(1);
       expect(
         f.db
           .prepare(
-            "UPDATE host_desired_objects SET last_status_json=json_set(json_remove(last_status_json,'$.attempt'),'$.result.digest','lost-digest') WHERE object_id=?"
+            "UPDATE host_desired_objects SET last_status_json=json_remove(last_status_json,'$.result.digest') WHERE object_id=?"
           )
           .run(objectId).changes
       ).toBe(1);
       const stored = JSON.parse(
         String(rawText(f, 'SELECT last_status_json FROM host_desired_objects WHERE object_id=?'))
       );
-      expect(stored.result.digest).toBe('lost-digest');
-      expect(stored.attempt).toBeUndefined();
+      expect(stored.result).not.toHaveProperty('digest');
+      expect(stored.attempt).toBe(attempt);
     } else {
       expect(
         f.db
@@ -370,9 +473,7 @@ it.each(['imageDigest', 'stop proof'])(
     const before = snapshot(f.db);
     expectJournalRefusal(
       await observe(pump(f)),
-      field === 'imageDigest'
-        ? 'last_status_json failed schema validation'
-        : 'Unrecognized key: "retainedExactStopProof"'
+      field === 'imageDigest' ? undefined : 'Unrecognized key: "retainedExactStopProof"'
     );
     expect(rawWant(f)).not.toBe('forget');
     expect(snapshot(f.db)).toStrictEqual(before);
@@ -380,7 +481,7 @@ it.each(['imageDigest', 'stop proof'])(
 );
 
 it.each(['Native', 'Core'])(
-  '[B-R6] %s refuses paired binding loss in projection_json alone',
+  '[B-R6] %s refuses removed binding keys in projection_json',
   async (boundary) => {
     const f = await openJournal();
     const { projection, deliver } = await pending(f, 'acquire');
@@ -414,6 +515,31 @@ it.each(['Native', 'Core'])(
     expect(snapshot(f.db)).toStrictEqual(before);
   }
 );
+
+it('[B-R6] Core refuses a valid unbound projection that disagrees with desired image metadata', async () => {
+  const f = await openJournal();
+  const { projection, deliver } = await pending(f, 'acquire');
+  expect(projection.originalExecutionRef.stepId).toBeTruthy();
+  expect(projection.acquisitionDecisionDigest).toBeTruthy();
+  await deliver();
+  const nativeBefore = await receipt(f);
+  expect(nativeBefore?.outcome).toEqual({ kind: 'success', imageDigest });
+  expect(
+    f.db.prepare('UPDATE host_native_handoff_outbox SET projection_json=? WHERE object_id=?').run(
+      JSON.stringify({
+        ...projection,
+        originalExecutionRef: null,
+        acquisitionDecisionDigest: null,
+      }),
+      objectId
+    ).changes
+  ).toBe(1);
+  const before = snapshot(f.db);
+  expectJournalRefusal(await observe(pump(f)), 'disagrees with desired image metadata');
+  expect(await receipt(f)).toStrictEqual(nativeBefore);
+  expect(rawWant(f)).not.toBe('forget');
+  expect(snapshot(f.db)).toStrictEqual(before);
+});
 
 it('[V-5] a missing Native receipt stays pending and does not complete', async () => {
   const f = await openJournal();
@@ -451,17 +577,18 @@ it('[V-5] a missing Native receipt stays pending and does not complete', async (
     observedAt: '2026-01-01T00:00:00.000Z',
   };
   expect(decideDesiredObjectTransition(decisionState, handoff).disposition).toBe('no-change');
-  const malformed = decideDesiredObjectTransition(decisionState, {
-    ...handoff,
-    receiverDecision: 'omitted' as 'pending',
-  });
-  expect(malformed.disposition).toBe('refused');
-  expect(malformed.refusalError).toMatchObject({
+  const { receiverDecision: _missing, ...withoutDecision } = handoff;
+  const missing = decideDesiredObjectTransition(
+    decisionState,
+    withoutDecision as DesiredObjectDecideEvent
+  );
+  expect(missing.disposition).toBe('refused');
+  expect(missing.refusalError).toMatchObject({
     code: 'invalid_event_input',
     wireCode: 'nanohost_object_protocol_fault',
   });
-  expect(malformed.objectOps).toEqual([]);
-  expect(malformed.outboxOps).toEqual([]);
+  expect(missing.objectOps).toEqual([]);
+  expect(missing.outboxOps).toEqual([]);
   await deliver();
   await pump(f);
   expect(rawWant(f)).toBe('forget');

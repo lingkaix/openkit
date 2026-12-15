@@ -15,11 +15,13 @@ import {
   disposeTestStore,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
-import { openWorkspaceDb, serverStoragePath } from './db.js';
+import { bindServerWorkProductReadHandle } from './control-store-product-records.js';
+import { openServerOwnerReadConnection, openWorkspaceDb, serverStoragePath } from './db.js';
 import {
   applyNativeScopeMigrations,
   applyServerOwnerJournal,
   listAppliedNativeMigrationIds,
+  ServerOwnerAdmissionError,
 } from './migrate.js';
 import { serverWorkProductScope } from './server-work-product-reads.js';
 import { nativeProductScope, readNativeThreadItem } from './workspace-file-records.js';
@@ -90,7 +92,16 @@ it.each(['server-work', 'workspace'] as const)(
     const target = server
       ? new Database(serverStoragePath(sourceRoot, 'server-work'), { fileMustExist: true })
       : openWorkspaceDb(sourceRoot, DEMO_WORKSPACE_ID).sqlite;
+    let admitted: ReturnType<typeof bindServerWorkProductReadHandle> | undefined;
     try {
+      if (server)
+        admitted = bindServerWorkProductReadHandle(
+          serverStoragePath(sourceRoot, 'server-work'),
+          await openServerOwnerReadConnection(sourceRoot, 'server-work', (identity) => {
+            if (!/^\d+:\d+$/.test(identity))
+              throw new ServerOwnerAdmissionError('recovery-required');
+          })
+        );
       if (server) {
         expect(target.prepare('SELECT COUNT(*) AS n FROM __drizzle_migrations').get()).toEqual({
           n: 1,
@@ -124,12 +135,13 @@ it.each(['server-work', 'workspace'] as const)(
       if (server) applyServerOwnerJournal(target, 'server-work', () => new Database(':memory:'));
       else applyNativeScopeMigrations(target, 'workspace');
       expect(target.serialize()).toEqual(before);
-      const targetScope = server
-        ? serverWorkProductScope(sourceRoot)
+      const targetScope = admitted
+        ? { ...serverWorkProductScope(sourceRoot), sqlite: admitted.sqlite }
         : nativeProductScope(sourceRoot, turn.owner);
       expect(readNativeThreadItem(targetScope, thread.id, large.id)).toEqual(large);
       expect(readNativeThreadItem(targetScope, thread.id, small.id)?.status).toBe('completed');
     } finally {
+      if (admitted?.sqlite.open) admitted.close();
       target.close();
     }
   }

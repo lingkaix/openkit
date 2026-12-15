@@ -419,7 +419,7 @@ async function workerFixture() {
     null,
     { agentId: setup.manifest.id, executorKind: 'worker', status: 'pending' }
   );
-  const coverage = g.store.getTurnCaptureCoverage(turn.id);
+  const coverage = await g.store.getTurnCaptureCoverage(turn.id);
   expect(coverage).toBeDefined();
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb: g.coreDb,
@@ -491,7 +491,7 @@ async function workerFixture() {
     inference: randomBytes(32).toString('base64url'),
   };
   // The original Native submit carries the three route-token hashes (K8 owner).
-  const attempt = submitTestNanoHostWorkerLease(
+  const attempt = await submitTestNanoHostWorkerLease(
     g.coreDb,
     requireSchedulerAdmissionEntry(g.coreDb, queueEntryId),
     binding,

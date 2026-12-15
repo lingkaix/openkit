@@ -1998,12 +1998,14 @@ describe('nanohost desired objects store and exchange', () => {
       lastObservedSeq: null,
       want: 'run',
     });
-    expect(f.receipt()).toBeNull();
+    expect(await f.receipt()).toBeNull();
     expect(renewals() - baseline).toBe(0);
     // A corrected resend with the same seq=1 must succeed because the rejected Sync left no seq trace.
     const corrected = await f.sync(1, admitted.revision, success({ digest: TEST_DIGEST }));
     expect(corrected.objects[0]).toMatchObject({ id: preparedId, want: 'forget' });
-    expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest: TEST_DIGEST } });
+    expect(await f.receipt()).toMatchObject({
+      outcome: { kind: 'success', imageDigest: TEST_DIGEST },
+    });
     expect(renewals() - baseline).toBe(1);
   });
 

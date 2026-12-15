@@ -274,8 +274,14 @@ export async function hasWorkerCheckpointNeverSubmittedProof(
   const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, attempt.attemptId);
   if (getSchedulerPreparationClaims(coreDb).has(admission.queueEntryId)) return false;
   if (attempt.terminalCause === 'restart-before-effects') {
-    const native = requireNanoHostExecutionAttempt(coreDb, attempt.attemptId);
-    if (native.recoveryState !== null || native.recoveryDeadline !== null) return false;
+    const native = await requireNanoHostExecutionAttempt(coreDb, attempt.attemptId);
+    if (
+      native.recoveryState !== null ||
+      native.recoveryDeadline !== null ||
+      getSchedulerPreparationClaims(coreDb).has(admission.queueEntryId) ||
+      !isDeepStrictEqual(attempts, listSchedulerExecutionAttemptsForTurn(coreDb, checkpoint))
+    )
+      return false;
   }
   const turn = store.getTurn(checkpoint.workspaceId, checkpoint.threadId, checkpoint.turnId);
   const launchId = checkpoint.workerSessionId;

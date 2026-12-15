@@ -146,7 +146,7 @@ describe('Worker environment runtime effects', () => {
     );
     expect(getLocalUserId(coreDb)).toBe(actor.id);
     expect(
-      (await createTestServerWorkStore(coreDb)).getServerTurn(thread.id, publicationTurn.id)
+      await (await createTestServerWorkStore(coreDb)).getServerTurn(thread.id, publicationTurn.id)
     ).toMatchObject({
       id: publicationTurn.id,
       owner: { kind: 'server' },
@@ -261,7 +261,7 @@ describe('Worker environment runtime effects', () => {
     );
     expect(getLocalUserId(coreDb)).toBe(actor.id);
     expect(
-      (await createTestServerWorkStore(coreDb)).getServerTurn(thread.id, publicationTurn.id)
+      await (await createTestServerWorkStore(coreDb)).getServerTurn(thread.id, publicationTurn.id)
     ).toMatchObject({
       id: publicationTurn.id,
       owner: { kind: 'server' },

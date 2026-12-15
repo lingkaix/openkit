@@ -352,7 +352,7 @@ describe('Worker environment activation', () => {
       ...storage,
       admitImageEnvironment: async (candidate, measurement) => {
         await storage.admitImageEnvironment(candidate, measurement);
-        competingCapture = freeze();
+        competingCapture = await freeze();
       },
       runtimeEffects: {
         inspectImage: async () => ({
@@ -385,7 +385,7 @@ describe('Worker environment activation', () => {
           fixture.administrationThreadId
         )
       ).toMatchObject([{ status: 'completed' }]);
-      const afterActivation = freeze();
+      const afterActivation = await freeze();
       try {
         expect(afterActivation.status).toBe('frozen');
       } finally {

@@ -221,10 +221,9 @@ async function fixture(scope: Scope, deadlineMs = 300_000) {
             )
           ).execute()
         : maintainUserMemoryAgent(dependencies satisfies UserMemoryMaintenanceDependencies, input);
-  const readTurn = (turnId: string) =>
-    scope === 'server' ? store.getServerTurnById(turnId) : store.getTurnById(turnId);
+  const readTurn = async (turnId: string) =>
+    scope === 'server' ? await store.getServerTurnById(turnId) : store.getTurnById(turnId);
   return {
-    serverWorkReader: options.serverWorkReader,
     dataRoot,
     store,
     workspace,
@@ -291,7 +290,9 @@ describe.each(['workspace', 'server', 'user'] as const)('%s notebook editor dead
       vi.useFakeTimers({ toFake: ['Date'] });
       const result = await f.maintain();
       expect(run).toHaveBeenCalledTimes(1);
-      expect(f.readTurn(result.turnId).internalExecution?.limits?.deadlineMs).toBe(deadlineMs);
+      expect((await f.readTurn(result.turnId)).internalExecution?.limits?.deadlineMs).toBe(
+        deadlineMs
+      );
       expect(editorObservation).toMatchObject({ kind: 'returned' });
       if (editorObservation?.kind !== 'returned') throw new Error('Editor did not return.');
       expect(editorObservation.result.isError).not.toBe(true);
@@ -302,13 +303,12 @@ describe.each(['workspace', 'server', 'user'] as const)('%s notebook editor dead
         truncated: false,
       });
       expect(result.outcome).toBe('no-change');
-      expect(f.readTurn(result.turnId).status).toBe('completed');
+      expect((await f.readTurn(result.turnId)).status).toBe('completed');
       expect(f.notebook.publishedRevision()).toBe(f.baseRevision);
       expect(f.notebook.readRevision(f.baseRevision).files['index.md']).toBe(f.overview);
       expect(
-        f
-          .readTurn(result.turnId)
-          .items.filter((item) => item.type === 'status' && item.knowledgeMaintenanceResult)
+        (await f.readTurn(result.turnId)).items
+          .filter((item) => item.type === 'status' && item.knowledgeMaintenanceResult)
           .map((item) => item.knowledgeMaintenanceResult)
       ).toEqual([result]);
     }
@@ -336,7 +336,7 @@ describe.each(['workspace', 'server', 'user'] as const)('%s notebook editor dead
     vi.useFakeTimers({ toFake: ['Date'] });
     const result = await f.maintain();
     expect(run).toHaveBeenCalledTimes(1);
-    expect(f.readTurn(result.turnId).internalExecution?.limits?.deadlineMs).toBe(600_000);
+    expect((await f.readTurn(result.turnId)).internalExecution?.limits?.deadlineMs).toBe(600_000);
     expect(editorObservation).toBe('threw');
     expect(result.outcome).toBe('failed');
     expect(f.caller.signal.aborted).toBe(true);
@@ -508,7 +508,7 @@ it.each([
     await vi.advanceTimersByTimeAsync(0);
     expect(result.outcome).toBe('failed');
     expect.soft(result.summary).toContain('knowledge_manager_timeout');
-    expect.soft(f.readTurn(result.turnId)).toMatchObject({
+    expect.soft(await f.readTurn(result.turnId)).toMatchObject({
       status: 'failed',
       error: { code: 'knowledge_manager_timeout' },
       internalExecution: { limits: { deadlineMs: 90_000 } },
@@ -666,7 +666,7 @@ it('returns the owned timeout code in the Server maintenance summary without pub
   expect(providerSignal?.aborted).toBe(false);
   await vi.advanceTimersByTimeAsync(90_000);
   const result = await pending;
-  const settledTurn = f.readTurn(result.turnId);
+  const settledTurn = await f.readTurn(result.turnId);
   expect(result.outcome).toBe('failed');
   expect.soft(result.summary).toContain('knowledge_manager_timeout');
   expect(settledTurn).toMatchObject({
@@ -684,10 +684,11 @@ it('returns the owned timeout code in the Server maintenance summary without pub
   expect(callerSignal?.aborted).toBe(false);
   expect(providerSignal?.aborted).toBe(true);
   // The Turn deadline can return while the original Gateway Call still awaits its Server ACK.
-  const readCalls = () => listServerCapabilityCalls(f.dependencies.coreDb, f.serverWorkReader);
+  const readCalls = () =>
+    listServerCapabilityCalls(f.dependencies.coreDb, f.store.getServerWorkProducts());
   await vi.waitFor(
-    () =>
-      expect(readCalls()).toEqual([
+    async () =>
+      expect(await readCalls()).toEqual([
         expect.objectContaining({
           status: 'timed-out',
           turnId: result.turnId,
@@ -695,12 +696,12 @@ it('returns the owned timeout code in the Server maintenance summary without pub
       ]),
     { timeout: 5000 }
   );
-  const settledCalls = readCalls();
+  const settledCalls = await readCalls();
   response.resolve({ id: 'late-response', object: 'response', output: [] });
   await vi.advanceTimersByTimeAsync(0);
   expect(createResponses).toHaveBeenCalledTimes(1);
-  expect(f.readTurn(result.turnId)).toEqual(settledTurn);
-  expect(readCalls()).toEqual(settledCalls);
+  expect(await f.readTurn(result.turnId)).toEqual(settledTurn);
+  expect(await readCalls()).toEqual(settledCalls);
   expect(f.notebook.publishedRevision()).toBe(f.baseRevision);
   expect(f.notebook.readRevision(f.baseRevision).files['index.md']).toBe(f.overview);
 });

@@ -120,11 +120,11 @@ it('[R5 B-F7] a successful image cannot complete after its stored digest is corr
         .get(objectId)
     )
   );
-  expect(status).toMatchObject({ phase: 'succeeded', result: { digest: imageDigest } });
+  expect(status).toMatchObject({ phase: 'succeeded', result: { digest: imageDigest }, attempt: 1 });
   expect(
     f.core.sqlite
       .prepare(
-        "UPDATE host_desired_objects SET last_status_json=json_set(json_remove(last_status_json,'$.attempt'),'$.result.digest','lost-digest') WHERE object_id=?"
+        "UPDATE host_desired_objects SET last_status_json=json_remove(last_status_json,'$.result.digest') WHERE object_id=?"
       )
       .run(objectId).changes
   ).toBe(1);
@@ -136,14 +136,15 @@ it('[R5 B-F7] a successful image cannot complete after its stored digest is corr
         .get(objectId)
     )
   );
-  expect(stored.result.digest).toBe('lost-digest');
-  expect(stored.attempt).toBeUndefined();
+  expect(stored.result).not.toHaveProperty('digest');
+  expect(stored.attempt).toBe(status.attempt);
   const before = f.core.sqlite
     .prepare('SELECT want, forgotten_at FROM host_desired_objects WHERE object_id=?')
     .get(objectId);
   const result = await f.pump(true);
   expect(result.ok).toBe(false);
   expect(result.code).toBe('nanohost_object_protocol_fault');
+  expect(result.changes).toBe(0);
   expect(
     f.core.sqlite
       .prepare('SELECT want, forgotten_at FROM host_desired_objects WHERE object_id=?')

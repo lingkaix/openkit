@@ -355,6 +355,7 @@ export async function runWorkspaceRecoveryCli(
           },
           offlineMove: {
             rootLockId: root.rootLockId,
+            lock: root.lock,
             assertCurrent: root.assertCurrent,
             readVolumeRefs: () => root.readVolumeRefs(args.workspaceId),
           },

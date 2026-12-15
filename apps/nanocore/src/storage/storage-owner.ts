@@ -16,6 +16,7 @@ export type StorageUnavailable<Owner extends StorageOwner | 'user'> = {
   readonly state: 'unavailable';
   readonly owner: Owner;
   readonly reason:
+    | (Owner extends 'user' ? 'busy' : never)
     | 'disabled'
     | 'missing'
     | 'unsupported'

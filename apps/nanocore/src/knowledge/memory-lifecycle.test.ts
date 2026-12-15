@@ -27,6 +27,7 @@ import {
   listMemoryPages,
   memoryPageFacts,
   readMemoryPage,
+  readMemoryUser,
   recordMemorySuppression,
   saveMemoryPage,
 } from './memory-lifecycle.js';
@@ -44,7 +45,7 @@ const alice = 'usr_00000000-0000-7000-8000-000000000001';
 const bob = 'usr_00000000-0000-7000-8000-000000000002';
 
 /** Real self admission, scoped SQLite receipts and immutable Git pages supply the oracle. */
-function fixture() {
+async function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'memory-native-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
@@ -58,11 +59,11 @@ function fixture() {
   applyScopedMigrations(userDb);
   onTestFinished(() => {
     vi.restoreAllMocks();
-    userDb.sqlite.close();
+    if (userDb.sqlite.open) userDb.sqlite.close();
     coreDb.sqlite.close();
     rmSync(dataRoot, { recursive: true, force: true });
   });
-  const input = {
+  const setup = {
     coreDb,
     userDb,
     actor: { kind: 'session' as const, userId: alice },
@@ -71,10 +72,11 @@ function fixture() {
     inflightCommands: new WeakMap(),
   };
   const baseRevision = initializeScopedNotebook({
-    ...input,
+    ...setup,
     target: { kind: 'user' },
     initialization: { requestId: randomUUID(), instructionReference: 'test:fresh-memory' },
   });
+  const input = { ...setup, userDb: await readMemoryUser(dataRoot, alice) };
   const root = join(dataRoot, 'users', alice, 'memory');
   const notebook = new KnowledgeNotebook({ repositoryPath: join(root, 'notebook.git') });
   const request = (
@@ -103,7 +105,7 @@ function fixture() {
 
 describe('explicit native self Memory', () => {
   it('admits delegated Memory with current self Sources while keeping pending pages unavailable', async () => {
-    const f = fixture();
+    const f = await fixture();
     const source = await registerUserKnowledgeSource(f.input, {
       requestId: randomUUID(),
       kind: 'document',
@@ -133,7 +135,7 @@ describe('explicit native self Memory', () => {
   });
 
   it('saves, lists, reads and edits exact User-authored bytes with current self literal Source citations', async () => {
-    const f = fixture();
+    const f = await fixture();
     const source = await registerUserKnowledgeSource(f.input, {
       requestId: randomUUID(),
       kind: 'document',
@@ -166,7 +168,7 @@ describe('explicit native self Memory', () => {
   });
 
   it('refuses foreign, missing and wrong-digest Source references before publication', async () => {
-    const f = fixture();
+    const f = await fixture();
     const source = await registerUserKnowledgeSource(f.input, {
       requestId: randomUUID(),
       kind: 'document',
@@ -175,9 +177,15 @@ describe('explicit native self Memory', () => {
     });
     const bobDb = openUserDb(f.input.coreDb.dataRoot, bob);
     applyScopedMigrations(bobDb);
-    onTestFinished(() => bobDb.sqlite.close());
+    onTestFinished(() => {
+      if (bobDb.sqlite.open) bobDb.sqlite.close();
+    });
     const foreign = await registerUserKnowledgeSource(
-      { ...f.input, userDb: bobDb, actor: { kind: 'session', userId: bob } },
+      {
+        ...f.input,
+        userDb: await readMemoryUser(f.input.coreDb.dataRoot, bob),
+        actor: { kind: 'session', userId: bob },
+      },
       {
         requestId: randomUUID(),
         kind: 'document',
@@ -203,7 +211,7 @@ describe('explicit native self Memory', () => {
   });
 
   it('preserves saved pages when raw originals are unavailable and refuses lost Knowledge Base authority at final publication', async () => {
-    const f = fixture();
+    const f = await fixture();
     const source = await registerUserKnowledgeSource(f.input, {
       requestId: randomUUID(),
       kind: 'document',
@@ -262,7 +270,7 @@ describe('explicit native self Memory', () => {
   });
 
   it('saves, lists and reads exact authored bytes, edits one fixed base and replays the original receipt', async () => {
-    const f = fixture();
+    const f = await fixture();
     const request = f.request();
     const saved = await saveMemoryPage(f.input, request);
     const selected = readMemoryPage(f.input, request.pageId);
@@ -298,7 +306,7 @@ describe('explicit native self Memory', () => {
   });
 
   it('refuses foreign handles, Workers and disabled current authority without returning private metadata', async () => {
-    const f = fixture();
+    const f = await fixture();
     await saveMemoryPage(f.input, f.request());
     expect(() => listMemoryPages({ ...f.input, actor: { kind: 'session', userId: bob } })).toThrow(
       'Scoped notebook access denied.'
@@ -316,7 +324,7 @@ describe('explicit native self Memory', () => {
   });
 
   it('refuses malformed Source references and unsafe identities before effects', async () => {
-    const f = fixture();
+    const f = await fixture();
     const request = f.request();
     await expect(
       saveMemoryPage(f.input, {
@@ -332,7 +340,7 @@ describe('explicit native self Memory', () => {
   });
 
   it('uses current bearer authority and recognizes personal sensitivity without widening restricted reads', async () => {
-    const f = fixture();
+    const f = await fixture();
     const issued = createOpenKitAccessTokenRecord(f.input.coreDb, {
       ownerUserId: alice,
       scope: 'server-admin',
@@ -369,7 +377,7 @@ describe('explicit native self Memory', () => {
   });
 
   it('does not disclose retained unjoined Source metadata or bodies through the self reader', async () => {
-    const f = fixture();
+    const f = await fixture();
     const request = f.request();
     const saved = await saveMemoryPage(f.input, request);
     // Seed exact retained bytes below publication admission to exercise the reader's independent source boundary.
@@ -389,7 +397,7 @@ describe('explicit native self Memory', () => {
   });
 
   it('hides suppressed identities and bytes across restart, retains only exact minimal evidence and reserves the id', async () => {
-    const f = fixture();
+    const f = await fixture();
     const request = f.request();
     const saved = await saveMemoryPage(f.input, request);
     const current = readMemoryPage(f.input, request.pageId)!;
@@ -442,7 +450,7 @@ describe('explicit native self Memory', () => {
   });
 
   it('rechecks suppression after candidate preparation before the Git CAS', async () => {
-    const f = fixture();
+    const f = await fixture();
     const saved = await saveMemoryPage(f.input, f.request());
     const selected = readMemoryPage(f.input, 'preferences')!;
     const prepare = KnowledgeNotebook.prototype.prepareAsync;
@@ -466,7 +474,7 @@ describe('explicit native self Memory', () => {
   });
 
   it('refuses malformed retained suppression without leaking decoder content or repairing bytes', async () => {
-    const f = fixture();
+    const f = await fixture();
     await saveMemoryPage(f.input, f.request());
     const selected = readMemoryPage(f.input, 'preferences')!;
     recordMemorySuppression(f.input, {

@@ -190,7 +190,7 @@ async function createRestorableWorkerControlFixture(
   });
   const environmentPackage = AgentEnvironmentPackageSchema.parse(
     await resolveAgentEnvironmentPackage({
-      captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
+      captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
       agentSetup,
       coreDb,
       readNanoHostEnvironment: nanoHost.storage.owner.read,
@@ -250,7 +250,7 @@ async function createRestorableWorkerControlFixture(
   const workerInferenceToken = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
   const workerCapabilityToken = 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC';
 
-  submitTestNanoHostWorkerLease(
+  await submitTestNanoHostWorkerLease(
     coreDb,
     entry,
     sandboxBindingRef,
@@ -563,7 +563,7 @@ async function createClosedPredecessorFixture(
     });
     return AgentEnvironmentPackageSchema.parse(
       await resolveAgentEnvironmentPackage({
-        captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
+        captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
         agentSetup,
         coreDb,
         readNanoHostEnvironment: storage.value.owner.read,
@@ -644,7 +644,7 @@ async function createClosedPredecessorFixture(
       workspaceId: environmentPackage.scope.workspaceId,
     });
     const [control, inference, capability] = owner.tokens as [string, string, string];
-    submitTestNanoHostWorkerLease(
+    await submitTestNanoHostWorkerLease(
       coreDb,
       entry,
       `lease-binding:restore-isolation-${owner.name}`,

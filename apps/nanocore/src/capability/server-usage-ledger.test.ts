@@ -56,7 +56,6 @@ async function fixture() {
   const coreDb = openCoreDb(dataRoot);
   let native: Awaited<ReturnType<typeof openTestServerWork>> | undefined;
   onTestFinished(async () => {
-    native?.reader.close();
     await shutdownControlStoreWorkerClient();
     coreDb.sqlite.close();
     rmSync(dataRoot, { recursive: true, force: true });
@@ -83,13 +82,13 @@ async function fixture() {
   native = opening;
   const run = <Value>(effect: () => Promise<Value>) =>
     withServerWorkProducer(opening.binding, effect);
-  const readCalls = () => listServerCapabilityCalls(coreDb, opening.reader);
-  const finishAfterAdmission = (callId: string) => {
-    const admitted = readCalls().find(({ id }) => id === callId);
+  const readCalls = () => listServerCapabilityCalls(coreDb, opening.store.getServerWorkProducts());
+  const finishAfterAdmission = async (callId: string) => {
+    const admitted = (await readCalls()).find(({ id }) => id === callId);
     if (!admitted) throw new Error('Expected the acknowledged Server Call.');
     return new Date(Date.parse(admitted.startedAt) + 1);
   };
-  const readUsage = () => listServerUsageRecords(coreDb, opening.reader);
+  const readUsage = () => listServerUsageRecords(coreDb, opening.store.getServerWorkProducts());
   const readAudit = (verb: string) =>
     listServerAuditEvents(coreDb).filter((event) => event.action === `server-work.${verb}`);
   const context = {
@@ -151,7 +150,7 @@ it('refuses Server Security Review before posting any Call to the worker', async
       })
     ).rejects.toMatchObject({ code: 'operation_storage_unavailable', status: 503 });
     expect(post).not.toHaveBeenCalled();
-    expect(f.readCalls()).toEqual([]);
+    expect(await f.readCalls()).toEqual([]);
   } finally {
     post.mockRestore();
   }
@@ -174,11 +173,11 @@ it('retains Server calls and measured usage in the Server owner and reopens with
     await call.writeRouteLineage({ logicalModelId, entry: attempt });
     const ids = await call.recordUsage({ records: [measurement] });
     expect(await call.recordUsage({ records: [measurement] })).toEqual(ids);
-    await call.finish({ status: 'succeeded', now: f.finishAfterAdmission(call.call.id) });
+    await call.finish({ status: 'succeeded', now: await f.finishAfterAdmission(call.call.id) });
     return call.call;
   });
-  const [retained] = f.readCalls();
-  const [usage] = f.readUsage();
+  const [retained] = await f.readCalls();
+  const [usage] = await f.readUsage();
   expect(CapabilityCallSchema.parse(retained)).toMatchObject({
     owner: { kind: 'server' },
     status: 'succeeded',
@@ -205,7 +204,6 @@ it('retains Server calls and measured usage in the Server owner and reopens with
   expect(f.readAudit('settle-usage')).toHaveLength(1);
   expect(f.readAudit('settle-call')).toHaveLength(1);
 
-  f.reader.close();
   await shutdownControlStoreWorkerClient();
   const reopened = await openTestServerWork(f.coreDb, f.config);
   try {
@@ -214,8 +212,12 @@ it('retains Server calls and measured usage in the Server owner and reopens with
         openServerGatewayCall(reopened.binding, { context: f.context, logicalModelId })
       )
     ).rejects.toMatchObject({ code: 'recovery_required' });
-    expect(listServerCapabilityCalls(f.coreDb, reopened.reader)).toEqual([retained]);
-    expect(listServerUsageRecords(f.coreDb, reopened.reader)).toEqual([usage]);
+    expect(
+      await listServerCapabilityCalls(f.coreDb, reopened.store.getServerWorkProducts())
+    ).toEqual([retained]);
+    expect(await listServerUsageRecords(f.coreDb, reopened.store.getServerWorkProducts())).toEqual([
+      usage,
+    ]);
     expect(f.readAudit('admit-call')).toHaveLength(1);
     expect(f.readAudit('settle-call')).toHaveLength(1);
     await expect(recoverRunningCapabilityCalls({ workspaceDb: f.coreDb })).resolves.toEqual({
@@ -224,7 +226,7 @@ it('retains Server calls and measured usage in the Server owner and reopens with
       reason: 'disabled',
     });
   } finally {
-    reopened.reader.close();
+    await shutdownControlStoreWorkerClient();
   }
 });
 
@@ -244,7 +246,7 @@ it.each(['llm', 'mcp'] as const)(
         })
       )
     ).rejects.toMatchObject({ code: 'operation_storage_unavailable' });
-    expect(f.readCalls()).toEqual([]);
+    expect(await f.readCalls()).toEqual([]);
     expect(f.readAudit('admit-call')).toEqual([]);
   }
 );
@@ -257,8 +259,8 @@ it('holds Server admission when its covering Core Audit fails', async () => {
   await expect(f.run(() => f.start())).rejects.toMatchObject({
     code: 'operation_storage_unavailable',
   });
-  expect(f.readCalls()).toEqual([]);
-  expect(f.readUsage()).toEqual([]);
+  expect(await f.readCalls()).toEqual([]);
+  expect(await f.readUsage()).toEqual([]);
   expect(f.readAudit('admit-call')).toEqual([]);
   f.coreDb.sqlite.exec('DROP TRIGGER refuse_server_call_admission');
   const fresh = await f.run(() => f.start({ context: { ...f.context, requestId: randomUUID() } }));
@@ -274,23 +276,26 @@ it('preserves acknowledged Server usage when the terminal Core Audit refuses', a
     await call.recordUsage({ records: [measurement] });
     return call;
   });
-  const originalUsage = f.readUsage();
+  const originalUsage = await f.readUsage();
   f.coreDb.sqlite.exec(`CREATE TRIGGER refuse_server_call_finish BEFORE INSERT ON audit_events
     WHEN NEW.action = 'server-work.settle-call'
     BEGIN SELECT RAISE(ABORT, 'fixture terminal Audit refusal'); END`);
-  const terminal = { status: 'succeeded', now: f.finishAfterAdmission(call.call.id) } as const;
+  const terminal = {
+    status: 'succeeded',
+    now: await f.finishAfterAdmission(call.call.id),
+  } as const;
   await expect(f.run(() => call.finish(terminal))).rejects.toMatchObject({
     code: 'operation_storage_unavailable',
   });
-  expect(f.readCalls()).toEqual([
+  expect(await f.readCalls()).toEqual([
     expect.objectContaining({ status: 'running', completedAt: null }),
   ]);
-  expect(f.readUsage()).toEqual(originalUsage);
+  expect(await f.readUsage()).toEqual(originalUsage);
   expect(f.readAudit('settle-call')).toEqual([]);
   f.coreDb.sqlite.exec('DROP TRIGGER refuse_server_call_finish');
   await f.run(() => call.finish(terminal));
-  expect(f.readCalls()).toEqual([expect.objectContaining({ status: 'succeeded' })]);
-  expect(f.readUsage()).toEqual(originalUsage);
+  expect(await f.readCalls()).toEqual([expect.objectContaining({ status: 'succeeded' })]);
+  expect(await f.readUsage()).toEqual(originalUsage);
   expect(f.readAudit('settle-call')).toHaveLength(1);
 });
 
@@ -298,11 +303,13 @@ it('refuses Workspace addressing before admission and retains native Server sche
   const f = await fixture();
   const malformed = { ...f.context, workspaceId: 'ws_00000000-0000-7000-8000-000000000001' };
   await expect(f.run(() => f.start({ context: malformed }))).rejects.toThrow();
-  expect(f.readCalls()).toEqual([]);
+  expect(await f.readCalls()).toEqual([]);
   expect(f.readAudit('admit-call')).toEqual([]);
   const schemaSnapshotId = `sha256:${'a'.repeat(64)}`;
   const call = await f.run(() => f.start({ context: { ...f.context, schemaSnapshotId } }));
-  expect(f.readCalls()).toEqual([expect.objectContaining({ id: call.call.id, schemaSnapshotId })]);
+  expect(await f.readCalls()).toEqual([
+    expect.objectContaining({ id: call.call.id, schemaSnapshotId }),
+  ]);
   expectNoCoreProducts(f.coreDb);
 });
 
@@ -316,10 +323,10 @@ it('refuses a failed Server measurement and accepts the original Call closeout',
       BEGIN SELECT RAISE(ABORT, 'fixture Server usage refusal'); END`)
     );
     await expect(call.recordUsage({ records: [measurement] })).rejects.toThrow();
-    expect(f.readUsage()).toEqual([]);
+    expect(await f.readUsage()).toEqual([]);
     await call.finish({ status: 'failed', errorCode: 'usage_record_failed' });
   });
-  expect(f.readCalls()).toEqual([
+  expect(await f.readCalls()).toEqual([
     expect.objectContaining({ status: 'failed', errorCode: 'usage_record_failed' }),
   ]);
   expect(f.readAudit('settle-call')).toHaveLength(1);
@@ -349,12 +356,12 @@ it('requires Gateway-entry eligibility for the original Server prompt digest', a
       continue;
     }
     const call = await admission;
-    expect(f.readCalls().find((entry) => entry.id === call.call.id)).toHaveProperty(
+    expect((await f.readCalls()).find((entry) => entry.id === call.call.id)).toHaveProperty(
       'systemPromptDigest',
       systemPromptDigest
     );
   }
-  expect(f.readCalls()).toHaveLength(2);
+  expect(await f.readCalls()).toHaveLength(2);
 });
 
 it('preserves the first Server measurement when a later measurement refuses', async () => {
@@ -375,20 +382,24 @@ it('preserves the first Server measurement when a later measurement refuses', as
         ],
       })
     ).rejects.toThrow();
-    expect(f.readUsage()).toEqual([
+    expect(await f.readUsage()).toEqual([
       expect.objectContaining({ capabilityCallId: call.call.id, quantity: 5 }),
     ]);
     await call.finish({ status: 'failed', errorCode: 'usage_record_failed' });
   });
   expect(f.readAudit('settle-usage')).toHaveLength(2);
-  expect(
-    f.reader.sqlite
-      .prepare(`SELECT count(*) FROM server_work_intents
-      WHERE json_extract(intent_json, '$.verb') = 'settle-usage' AND receipt_json IS NOT NULL`)
+  let settledUsageIntents = 0;
+  f.withServerSql((sqlite) => {
+    settledUsageIntents = sqlite
+      .prepare(
+        `SELECT count(*) FROM server_work_intents
+         WHERE json_extract(intent_json, '$.verb') = 'settle-usage' AND receipt_json IS NOT NULL`
+      )
       .pluck()
-      .get()
-  ).toBe(1);
-  expect(f.readCalls()).toEqual([
+      .get() as number;
+  });
+  expect(settledUsageIntents).toBe(1);
+  expect(await f.readCalls()).toEqual([
     expect.objectContaining({ status: 'failed', errorCode: 'usage_record_failed' }),
   ]);
 });
@@ -402,12 +413,12 @@ it('requires the original admission Audit and preserves exact Server delivered a
       .run(version);
   const terminal = {
     status: 'succeeded',
-    now: f.finishAfterAdmission(call.call.id),
+    now: await f.finishAfterAdmission(call.call.id),
     deliveredKnowledgeAnswer: 'Exact Server delivered answer',
   } as const;
   setVersion(2);
   await expect(f.run(() => call.finish(terminal))).rejects.toThrow();
-  expect(f.readCalls()).toEqual([
+  expect(await f.readCalls()).toEqual([
     expect.objectContaining({ status: 'running', completedAt: null }),
   ]);
   setVersion(1);
@@ -421,7 +432,7 @@ it('requires the original admission Audit and preserves exact Server delivered a
       })
     )
   ).rejects.toThrow();
-  expect(f.readCalls()).toEqual([
+  expect(await f.readCalls()).toEqual([
     expect.objectContaining({
       id: call.call.id,
       status: 'succeeded',
@@ -492,8 +503,8 @@ it('never diagnoses a failure or retries a second Server measurement after an un
         return request?.operation === 'server-work-owner' && request.mutation.kind === 'settle';
       })
     ).toHaveLength(1);
-    expect(f.readUsage()).toEqual([expect.objectContaining({ quantity: 4 })]);
-    expect(f.readCalls()).toEqual([
+    expect(await f.readUsage()).toEqual([expect.objectContaining({ quantity: 4 })]);
+    expect(await f.readCalls()).toEqual([
       expect.objectContaining({ status: 'running', errorCode: null }),
     ]);
     expect(f.readAudit('settle-call')).toEqual([]);

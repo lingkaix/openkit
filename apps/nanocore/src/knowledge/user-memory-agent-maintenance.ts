@@ -26,7 +26,7 @@ import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { MemoryUser } from '../storage/user-memory-records.js';
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import { admitControlMaintenance } from './knowledge-agent-maintenance.js';
-import { admitMemoryContext, readMemorySnapshot } from './memory-lifecycle.js';
+import { admitMemoryContext, readMemorySnapshot, readMemoryUser } from './memory-lifecycle.js';
 import { readMemorySuppressions } from './memory-maintenance.js';
 import { KnowledgeNotebook, NotebookError } from './notebook.js';
 import {
@@ -271,6 +271,8 @@ export async function prepareUserMemoryMaintenance(
         if (started || closed) throw new NotebookError('invalid_request');
         started = true;
         try {
+          input.signal.throwIfAborted();
+          admitMemoryContext(context, 'knowledge.write');
           // Source capture is a Notebook commit. Fix the editor base only after that capture,
           // after native admission has retained the maintenance Turn for the existing daily scanner.
           const supplied =
@@ -292,6 +294,13 @@ export async function prepareUserMemoryMaintenance(
                     content: input.tellContent,
                   }
                 );
+          // Preparation can cross initialization, the Turn ACK and a new Source commit.
+          // Select fresh evidence once, after all of them, before opening the editor.
+          input.signal.throwIfAborted();
+          admitMemoryContext(context, 'knowledge.write');
+          context.userDb = await readMemoryUser(coreDb.dataRoot, userDb.userId);
+          input.signal.throwIfAborted();
+          admitMemoryContext(context, 'knowledge.write');
           baseRevision = notebook.publishedRevision();
           const files: Record<string, string> = {};
           const sourceFiles: Record<string, string> = {};
@@ -554,7 +563,7 @@ export async function prepareUserMemoryMaintenance(
                   try {
                     const published = await publishNotebook(
                       {
-                        owner: { kind: 'user', userDb },
+                        owner: { kind: 'user', userDb: context.userDb },
                         store,
                         inflightCommands: dependencies.inflightCommands,
                         notebook,
@@ -806,7 +815,7 @@ export async function prepareUserMemoryMaintenance(
             ],
             readEvidence: (items) =>
               readInternalContextEvidence({
-                memoryUser: userDb,
+                memoryUser: context.userDb,
                 store,
                 coreDb,
                 workspaceId,

@@ -11,6 +11,7 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openCoreDb, openUserDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { readMemoryUser } from './memory-lifecycle.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { parseOkfDocument } from './okf.js';
 import { listUserKnowledgeSources, readUserKnowledgeSource } from './scoped-knowledge-sources.js';
@@ -75,7 +76,7 @@ it('reports native no-change through the recorded result and replay despite a mi
   });
   const dependencies = {
     coreDb,
-    userDb,
+    userDb: await readMemoryUser(dataRoot, userId),
     store,
     runtimeConfigManager: {
       current: () => ({
@@ -119,12 +120,13 @@ it('reports native no-change through the recorded result and replay despite a mi
   expect(notebook().publishedRevision()).toBe(baseRevision);
   expect(notebook().readRevision(baseRevision).files).toEqual(baseFiles);
   expect(JSON.stringify(baseFiles)).not.toContain('I prefer green labels.');
-  const sources = listUserKnowledgeSources({ coreDb, userDb, actor });
+  const admitted = await readMemoryUser(dataRoot, userId);
+  const sources = listUserKnowledgeSources({ coreDb, userDb: admitted, actor });
   expect(sources).toHaveLength(1);
   const source = sources[0]!;
-  expect((await readUserKnowledgeSource({ coreDb, userDb, actor }, source.id))?.content).toBe(
-    input.tellContent
-  );
+  expect(
+    (await readUserKnowledgeSource({ coreDb, userDb: admitted, actor }, source.id))?.content
+  ).toBe(input.tellContent);
   // Capture commits the Source pointer before the editor base without publishing a Memory page.
   const captured = notebook().readRevision(baseRevision);
   expect(captured.parentRevision).not.toBeNull();
@@ -175,5 +177,7 @@ it('reports native no-change through the recorded result and replay despite a mi
   expect(await runUserMemoryMaintenanceCommand(dependencies, input)).toEqual(result);
   expect(run).toHaveBeenCalledTimes(1);
   expect(notebook().publishedRevision()).toBe(baseRevision);
-  expect(listUserKnowledgeSources({ coreDb, userDb, actor })).toEqual(sources);
+  expect(
+    listUserKnowledgeSources({ coreDb, userDb: await readMemoryUser(dataRoot, userId), actor })
+  ).toEqual(sources);
 });

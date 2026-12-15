@@ -10,12 +10,12 @@ import { allocateEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
 import { refuseScope } from '../bootstrap/readiness.js';
-import { OperationError } from '../operation-error-core.js';
 import {
   observedWorkerCommand,
   observedWorkerReply,
 } from '../test-support/control-worker-observation.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { readUserEvidence } from '../test-support/user-read-evidence.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -23,7 +23,7 @@ import {
 import { openCoreDb } from './db.js';
 import { coreDbPath, userDbPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
-import { openInitializedUserReadDb } from './server-owner-bindings.js';
+import { initializeUserStorage } from './server-owner-bindings.js';
 
 const observed = vi.hoisted(() => ({
   order: 0,
@@ -96,12 +96,8 @@ vi.mock('node:worker_threads', async (load) => {
   };
 });
 const cleanup: Array<() => void> = [];
-const pendingReads: Array<Promise<{ sqlite: Database.Database }>> = [];
 afterEach(async () => {
   observed.release?.();
-  for (const result of await Promise.allSettled(pendingReads.splice(0))) {
-    if (result.status === 'fulfilled' && result.value.sqlite.open) result.value.sqlite.close();
-  }
   for (const { sqlite } of observed.main) if (sqlite.open) sqlite.close();
   try {
     await shutdownControlStoreWorkerClient();
@@ -171,28 +167,14 @@ function snapshot(root: string): unknown[] {
   }
   return rows;
 }
-async function outcome<T>(value: Promise<T> | undefined) {
-  if (value === undefined) return { status: 'absent' } as const;
-  return value.then(
-    (result) => ({ status: 'fulfilled', result }) as const,
-    (error) => ({ status: 'rejected', error }) as const
-  );
-}
-function refused(value: Awaited<ReturnType<typeof outcome>>) {
-  expect(value.status).toBe('rejected');
-  if (value.status !== 'rejected') throw new Error('A quarantined User was admitted.');
-  expect(value.error).toBeInstanceOf(OperationError);
-  expect(value.error).toMatchObject({ code: 'recovery_required', status: 409 });
-}
 function report(name: string, value: Record<string, unknown>) {
   process.stderr.write(`${JSON.stringify({ existingUserReadAdmission: { name, ...value } })}\n`);
 }
 
-it('refuses quarantined existing and missing Users before native admission, Main reading or layout changes', async () => {
+it('refuses quarantined existing and missing Users before native admission or layout changes', async () => {
   const f = await fixture(),
     key = `user:${f.path}`;
-  const original = await openInitializedUserReadDb(f.client, f.root, f.userId);
-  original.sqlite.close();
+  await initializeUserStorage(f.client, f.root, f.userId);
   await f.client.close(key);
   expect(acks('close', key)).toHaveLength(1);
   expect(existsSync(`${f.path}-wal`)).toBe(false);
@@ -204,27 +186,20 @@ it('refuses quarantined existing and missing Users before native admission, Main
   expect(existsSync(missingRoot)).toBe(false);
   const retained = snapshot(userRoot),
     offerCount = posts('open', key).length;
-  refuseScope(f.root, { scope: 'user', id: f.userId, check: 'records' });
-  refuseScope(f.root, { scope: 'user', id: missingId, check: 'records' });
   observed.selected.add(f.path);
   observed.selected.add(missingPath);
-  const existing = await outcome(
-    openInitializedUserReadDb(f.client, f.root, f.userId, { existingOnly: true })
-  );
-  const missing = await outcome(
-    openInitializedUserReadDb(f.client, f.root, missingId, { existingOnly: true })
-  );
+  refuseScope(f.root, { scope: 'user', id: f.userId, check: 'records' });
+  refuseScope(f.root, { scope: 'user', id: missingId, check: 'records' });
+  const existing = await f.client.readUserSnapshot(f.root, f.userId, 'user.readiness', []);
+  const missing = await f.client.readUserSnapshot(f.root, missingId, 'user.readiness', []);
   report('quarantined', {
-    existingStatus: existing.status,
-    missingStatus: missing.status,
-    selectedMainConstructors: observed.main.length,
-    extraExistingNativeOpenOffers: posts('open', key).length - offerCount,
-    missingNativeOpenOffers: posts('open', `user:${missingPath}`).length,
+    existing,
+    missing,
     retainedSourceUnchanged: JSON.stringify(snapshot(userRoot)) === JSON.stringify(retained),
     missingDirectoryCreated: existsSync(missingRoot),
   });
-  refused(existing);
-  refused(missing);
+  expect(existing).toEqual({ state: 'unavailable', owner: 'user', reason: 'recovery-required' });
+  expect(missing).toEqual({ state: 'unavailable', owner: 'user', reason: 'recovery-required' });
   expect(posts('open', key)).toHaveLength(offerCount);
   expect(posts('open', `user:${missingPath}`)).toHaveLength(0);
   expect(observed.main).toHaveLength(0);
@@ -232,30 +207,30 @@ it('refuses quarantined existing and missing Users before native admission, Main
   expect(existsSync(missingRoot)).toBe(false);
 });
 
-it('returns undefined synchronously for a genuinely absent admitted User without creating its directory or posting OPEN', async () => {
+it('reports a genuinely absent admitted User as missing without creating its directory', async () => {
   const f = await fixture(),
     missingId = allocateEntityId('usr'),
     missingPath = userDbPath(f.root, missingId),
     scopeRoot = dirname(dirname(missingPath));
   observed.selected.add(missingPath);
   expect(existsSync(scopeRoot)).toBe(false);
-  const selected = openInitializedUserReadDb(f.client, f.root, missingId, { existingOnly: true });
-  expect(selected).toBeUndefined(); // A Promise resolving undefined still yields and must fail this contract.
+  const selected = await f.client.readUserSnapshot(f.root, missingId, 'user.readiness', []);
+  expect(selected).toEqual({ state: 'unavailable', owner: 'user', reason: 'missing' });
+  expect(posts('open', `user:${missingPath}`)).toHaveLength(0);
+  expect(observed.main).toHaveLength(0);
   expect(existsSync(scopeRoot)).toBe(false);
   await f.client.checkpoint(f.coreKey);
   expect(acks('checkpoint', f.coreKey)).toHaveLength(1);
   expect(posts('open', `user:${missingPath}`)).toHaveLength(0);
   expect(observed.main).toHaveLength(0);
   expect(existsSync(scopeRoot)).toBe(false);
-  report('missing-synchronous', {
-    selectedWasUndefined: selected === undefined,
-    mainConstructors: observed.main.length,
-    nativeOpenOffers: 0,
+  report('missing', {
+    selected,
     directoryCreated: existsSync(scopeRoot),
   });
 });
 
-it('joins the real pending original User OPEN acknowledgement before returning an existing-only readonly reader', async () => {
+it('joins the real pending original User OPEN acknowledgement before named readiness returns the current journal', async () => {
   const f = await fixture(),
     key = `user:${f.path}`;
   expect(existsSync(f.path)).toBe(false);
@@ -264,64 +239,49 @@ it('joins the real pending original User OPEN acknowledgement before returning a
   const captured = new Promise<void>((resolve) => {
     observed.captured = resolve;
   });
-  const original = openInitializedUserReadDb(f.client, f.root, f.userId);
-  pendingReads.push(original);
+  let originalSettled = false;
+  const original = initializeUserStorage(f.client, f.root, f.userId).then(() => {
+    originalSettled = true;
+  });
   await captured; // Only the genuine successful native OPEN reply reaches this boundary; it is not fabricated.
   expect(existsSync(f.path)).toBe(true);
   let resolved = false;
-  const selected = openInitializedUserReadDb(f.client, f.root, f.userId, { existingOnly: true });
-  expect(selected).toBeDefined();
-  const joined = selected!.then((reader) => {
-    resolved = true;
-    return reader;
-  });
-  pendingReads.push(joined);
+  const selected = f.client
+    .readUserSnapshot(f.root, f.userId, 'user.readiness', [])
+    .then((result) => {
+      resolved = true;
+      return result;
+    });
   try {
     await f.client.checkpoint(f.coreKey); // A genuine sibling ACK proves event-loop progress while User readiness remains held.
     expect(resolved).toBe(false);
-    expect(observed.main).toHaveLength(0);
+    expect(originalSettled).toBe(false);
     expect(posts('open', key)).toHaveLength(1);
     expect(acks('open', key)).toHaveLength(0);
+    expect(observed.main).toHaveLength(0);
   } finally {
     observed.release?.();
   }
-  const [first, reader] = await Promise.all([original, joined]);
-  try {
-    expect(acks('open', key)).toHaveLength(1);
-    const acknowledged = acks('open', key)[0]!.order;
-    expect(observed.main.length).toBeGreaterThan(0);
-    for (const actual of [first, reader])
-      expect(observed.main.some((row) => row.sqlite === actual.sqlite)).toBe(true);
-    for (const actual of observed.main) {
-      expect(actual.order).toBeGreaterThan(acknowledged);
-      expect(actual.sqlite.readonly).toBe(true);
-      expect(actual.sqlite.pragma('query_only', { simple: true })).toBe(1);
-    }
-    const journal = JSON.parse(
-      readFileSync(new URL('../../drizzle/user/meta/_journal.json', import.meta.url), 'utf8')
-    ) as { entries: Array<{ when: number }> };
-    const timestamps = journal.entries.map((entry) => entry.when).sort((a, b) => a - b);
-    for (const actual of [first, reader])
-      expect(
-        actual.sqlite
-          .prepare('SELECT created_at FROM __drizzle_migrations ORDER BY created_at')
-          .pluck()
-          .all()
-      ).toEqual(timestamps);
-    report('pending-original-open', {
-      nativeOpenOffers: posts('open', key).length,
-      originalAckCount: acks('open', key).length,
-      acknowledged,
-      mainReaderOrders: observed.main.map((row) => row.order),
-      currentJournal: timestamps,
-    });
-  } finally {
-    first.sqlite.close();
-    reader.sqlite.close();
-  }
+  const readiness = await Promise.all([original, selected]).then(([, result]) => result);
+  expect(acks('open', key)).toHaveLength(1);
+  expect(observed.main).toHaveLength(0);
+  expect(readiness).toEqual({ state: 'ready', value: true });
+  const journal = JSON.parse(
+    readFileSync(new URL('../../drizzle/user/meta/_journal.json', import.meta.url), 'utf8')
+  ) as { entries: Array<{ when: number }> };
+  const timestamps = journal.entries.map((entry) => entry.when).sort((a, b) => a - b);
+  expect(
+    readUserEvidence<{ created_at: number }>(
+      f.root,
+      f.userId,
+      'SELECT created_at FROM __drizzle_migrations ORDER BY created_at'
+    ).map((row) => row.created_at)
+  ).toEqual(timestamps);
+  report('pending-original-open', {
+    currentJournal: timestamps,
+  });
   await f.client.close(key);
   expect(acks('close', key)).toHaveLength(1);
-  for (const actual of observed.main) expect(actual.sqlite.open).toBe(false);
   expect(existsSync(`${f.path}-wal`)).toBe(false);
   expect(existsSync(`${f.path}-shm`)).toBe(false);
 });
