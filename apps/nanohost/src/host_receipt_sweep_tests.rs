@@ -32,6 +32,7 @@ enum Command {
     Admit,
     Settle,
     Recover,
+    RecoveredSettle,
     Retire,
 }
 
@@ -168,6 +169,17 @@ async fn exercise(
     key: &ReceiptKey,
     faults: &[(usize, Fault)],
 ) -> Vec<Call> {
+    run_command(cmd, key, faults, None).await.0
+}
+
+// Reuse the same command and trace for the writer exit sweep. The second
+// result records whether the old reader stopped giving definite answers.
+async fn run_command(
+    cmd: Command,
+    key: &ReceiptKey,
+    faults: &[(usize, Fault)],
+    end_at: Option<usize>,
+) -> (Vec<Call>, bool) {
     let dir = root("receipt-sweep");
     let files = dir.0.join("receipts");
     let (_host, mut s) = session(&dir.0);
@@ -179,7 +191,7 @@ async fn exercise(
     } else {
         None
     };
-    if cmd == Command::Recover {
+    if matches!(cmd, Command::Recover | Command::RecoveredSettle) {
         admit_without_settlement(&ctx, &store, key.clone()).await;
         store.check_identity().unwrap();
     }
@@ -200,6 +212,11 @@ async fn exercise(
             if !uncertain(&reader, &key) {
                 exposed.store(true, SeqCst);
             }
+            if end_at == Some(call.seq) {
+                // End only this test's dedicated writer. Its normal stack
+                // cleanup releases the store lock and closes the reply.
+                std::panic::resume_unwind(Box::new("receipt writer test exit"));
+            }
             match plan.iter().find(|(seq, _)| *seq == call.seq) {
                 Some((_, fault)) => inject(call, *fault, &changed),
                 None => Action::Proceed,
@@ -207,7 +224,7 @@ async fn exercise(
         })
     };
 
-    let mut armed = (cmd != Command::Settle).then(arm);
+    let mut armed = (!matches!(cmd, Command::Settle | Command::RecoveredSettle)).then(arm);
     let mut callbacks = 0;
     let result = match cmd {
         Command::Admit | Command::Settle => Some(
@@ -240,8 +257,15 @@ async fn exercise(
             )
             .await,
         ),
-        Command::Recover => Some(
+        Command::Recover | Command::RecoveredSettle => Some(
             GuardedMutation::recover_pending_async(&ctx, &store, key.clone(), |_| {
+                if cmd == Command::RecoveredSettle {
+                    armed = Some(arm());
+                    return ready(IssueResult::Proved {
+                        value: (),
+                        settlement: Some(memory::settlement(key)),
+                    });
+                }
                 callbacks += 1;
                 ready(pending())
             })
@@ -250,13 +274,17 @@ async fn exercise(
         Command::Retire => {
             let version = reader.version();
             store.enqueue_retire(permit.unwrap());
-            timeout(LIMIT, async {
-                while reader.version() == version {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("T18 did not publish a decision");
+            if end_at.is_some() {
+                assert!(store.check_identity().is_err());
+            } else {
+                timeout(LIMIT, async {
+                    while reader.version() == version {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("T18 did not publish a decision");
+            }
             None
         }
     };
@@ -272,6 +300,19 @@ async fn exercise(
     }
     let result = result.map(|r| r.into_kind());
     let answers = receipt_answers(&store, key);
+    if let Some(seq) = end_at {
+        assert_eq!(calls.len(), seq);
+        assert!(store.check_identity().is_err());
+        assert_eq!(callbacks, 0);
+        assert!(!matches!(result, Some(DispositionKind::ProvedOutcome { .. })));
+        let ended = uncertain(&reader, key) && uncertain(&reader, &other);
+        let successor = lifetime::successor_admits(
+            &dir.0, &s.worker_env.physical_epoch, &reader, &other,
+        ).await;
+        let closed = ended && successor && uncertain(&reader, key)
+            && receipt_answers(&store, &other) == ("unknown", "unknown");
+        return (calls, closed);
+    }
     let path = files.join(format!("{}.json", request(key)));
     if let Some(&(seq, fault)) = faults.last() {
         let call = &calls[seq - 1];
@@ -307,7 +348,7 @@ async fn exercise(
                 assert!(matches!(result, Some(DispositionKind::PendingRecovery { .. })));
                 assert_eq!(answers, ("admitted", "admitted"));
             }
-            Command::Settle => {
+            Command::Settle | Command::RecoveredSettle => {
                 assert!(matches!(
                     result,
                     Some(DispositionKind::ProvedOutcome { value: Some(()), replayed: None })
@@ -325,7 +366,7 @@ async fn exercise(
             }
         }
     }
-    calls
+    (calls, true)
 }
 
 // A directory sync immediately after the identity rename commits that identity.
@@ -412,3 +453,9 @@ async fn r3_receipt_sweep_recover() {
 async fn r3_receipt_sweep_retire() {
     sweep(Command::Retire).await;
 }
+
+#[path = "host_receipt_lifetime_tests.rs"]
+mod lifetime;
+
+#[path = "host_receipt_memory_tests.rs"]
+mod memory;
