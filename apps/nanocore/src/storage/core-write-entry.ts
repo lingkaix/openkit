@@ -397,10 +397,12 @@ interface CoreWriteEntryDeps<
   };
   readonly nanoHostStoreDescriptor: ServerOwnerDescriptor;
   readonly reserveScopeReadAcquisition: (path: string) => () => void;
-  readonly runUserOperation: (
-    resource: Omit<OpenCommand, 'operation'>,
-    operation: () => Promise<null>
-  ) => Promise<null>;
+  readonly runProducer: <T>(
+    resource: Omit<OpenCommand, 'operation'> | undefined,
+    operation: () => Promise<T>,
+    publication?: PublicationIdentity,
+    closeout?: CloseoutIdentity
+  ) => Promise<T>;
   readonly serverOwnerUnavailable: <
     Owner extends 'server-work' | 'communication' | 'nanohost' | 'user',
   >(
@@ -488,6 +490,17 @@ interface CoreWriteEntryDeps<
   readonly resumeNanoHostJournalReceivers: () => void;
 }
 
+interface PublicationIdentity {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly turnId: string;
+}
+
+interface CloseoutIdentity {
+  readonly database: string;
+  readonly callId: string;
+}
+
 /** Sealed Core write entry instance owned exclusively by `ControlStoreWorkerClient`. */
 export interface CoreWriteEntry<
   TOpening extends CoreWriteEntryOpening = CoreWriteEntryOpening,
@@ -496,6 +509,11 @@ export interface CoreWriteEntry<
   readonly hostPlacement: CoreHostPlacementRule;
   readonly reconciler: CoreWriteC1Reconciler;
   readonly reader: BoundedSnapshotReader;
+  runOperation<T>(
+    operation: () => Promise<T>,
+    publication?: PublicationIdentity,
+    closeout?: CloseoutIdentity
+  ): Promise<T>;
   readUserSnapshot<Name extends Extract<CoreWriteReadQueryName, `user.${string}`>>(
     dataRoot: string,
     userId: string,
@@ -4891,6 +4909,15 @@ export function createCoreWriteEntry<
         return deps.serverOwnerUnavailable(owner, error);
       }
     },
+    /** Public producers carry identities only. Credits and leases never come from callers. */
+    async runOperation(operation, publication, closeout) {
+      return deps.runProducer(
+        undefined,
+        operation,
+        freezeEntry(publication),
+        freezeEntry(closeout)
+      );
+    },
     /** One User journal stage, with the receipt and its Audit in the same deciding transaction. */
     async userNotebookStage(
       dataRoot: string,
@@ -4901,7 +4928,7 @@ export function createCoreWriteEntry<
       const path = userDbPath(dataRoot, input.userId);
       const database = `user:${path}`;
       const command = { database, path, create: false, initialize: 'user' as const };
-      return deps.runUserOperation(command, async () => {
+      return deps.runProducer(command, async () => {
         await deps.openDatabase(command);
         assertScopeAdmitted(dataRoot, 'user', input.userId);
         const reply = await executeInternal({
