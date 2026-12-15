@@ -795,10 +795,7 @@ const localOwnerQueries = {
     backendSessionId: string,
     attemptId: string
   ) => readNanoHostCreatorForMember({ sqlite }, backendSessionId, attemptId),
-  'nanohost.original-placement': (
-    sqlite: Database.Database,
-    input: Parameters<typeof readNanoHostOriginalPlacementForSandbox>[1]
-  ) => readNanoHostOriginalPlacementForSandbox({ sqlite }, input),
+
   'nanohost.matches-incarnation': (
     sqlite: Database.Database,
     bindingRef: string,
@@ -2347,11 +2344,44 @@ const pairedQueries = {
     });
     return { sessions, storage, bindings, unproved };
   },
+  'nanohost.core-reuse-placement': (
+    { core, sqlite }: NativeCorePair,
+    input: Parameters<typeof readNanoHostOriginalPlacementForSandbox>[1] & { workspaceId: string }
+  ) => ({
+    original: readNanoHostOriginalPlacementForSandbox({ sqlite }, input),
+    workspace: readWorkspaceLifecycle(core.sqlite, input.workspaceId),
+  }),
+  'nanohost.core-retirement-claim': (
+    { core }: NativeCorePair,
+    attemptId: string,
+    backendId: string,
+    scope: { launchId: string; workspaceId: string; threadId: string; turnId: string },
+    unsubmitted: boolean
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    return (
+      attempt.phase === 'open' &&
+      attempt.operationId === null &&
+      attempt.backendId === backendId &&
+      attempt.launchId === scope.launchId &&
+      attempt.workspaceId === scope.workspaceId &&
+      attempt.threadId === scope.threadId &&
+      attempt.turnId === scope.turnId &&
+      (!unsubmitted || (attempt.disposition === 'not_accepted' && attempt.deadline === null))
+    );
+  },
+  'nanohost.core-capture-owner': ({ core, sqlite }: NativeCorePair, attemptId: string) => {
+    if (requireSchedulerExecutionAttempt(core, attemptId).phase !== 'closed') return null;
+    const anchor = getWorkerBackendSession({ sqlite }, attemptId);
+    if (!anchor) throw new Error('Idle capture lost its original backend session.');
+    return anchor;
+  },
   'nanohost.core-capacity': (
     { core, sqlite }: NativeCorePair,
     backendId: string,
     environmentPackage: Parameters<typeof nonClosedSandboxAttempts>[2],
-    runtimeTargetId: string
+    runtimeTargetId: string,
+    localAttempts: readonly { attemptId: string; sandboxBindingRef: string }[]
   ) => {
     const native = { sqlite };
     const current = getNanoHostRuntimeTarget(native, runtimeTargetId);
@@ -2414,6 +2444,13 @@ const pairedQueries = {
       freshEmpty,
       unplaced,
       priorResident,
+      closedAttempts: localAttempts
+        .filter(
+          ({ attemptId, sandboxBindingRef }) =>
+            sandboxes.some((sandbox) => sandbox.sandboxBindingRef === sandboxBindingRef) &&
+            requireSchedulerExecutionAttempt(core, attemptId).phase === 'closed'
+        )
+        .map((value) => value.attemptId),
       sandboxes: sandboxes.map((sandbox) => {
         const sandboxOriginPhysicalEpoch = requireStoredNanoHostPhysicalEpoch(
           sandbox.originPhysicalEpoch
@@ -2503,6 +2540,21 @@ const pairedQueries = {
           retainedHandles,
           domainAttempts,
           openAttempt,
+          conflictingLaunch: bindings.some((binding) =>
+            drizzle(core.sqlite).get(sql`
+            SELECT 1 FROM scheduler_execution_attempts a
+            JOIN scheduler_admission_entries q
+              ON q.queue_entry_id=a.queue_entry_id AND q.workspace_id=a.workspace_id
+              AND q.thread_id=a.thread_id AND q.turn_id=a.turn_id
+            WHERE a.launch_id = ${binding.launchId}
+              AND a.phase <> 'closed'
+              AND NOT (a.workspace_id = ${environmentPackage.scope.workspaceId}
+                AND a.thread_id = ${environmentPackage.scope.threadId}
+                AND a.turn_id = ${environmentPackage.scope.turnId}
+                AND q.backend_id = ${backendId} AND a.phase = 'open' AND a.operation_id IS NULL)
+            LIMIT 1
+          `)
+          ),
           retirementOwner,
         };
       }),
@@ -2999,6 +3051,26 @@ const membershipQueries = {
       text,
       binding: { ...binding, resultAvailable: !!result, consumed },
     };
+  },
+  'nanohost.core-workspace-retirement-admission': (
+    { core }: WorkspaceEvidence,
+    workspaceId: string,
+    attemptId: string,
+    turnId: string
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    return (
+      attempt.phase === 'open' &&
+      attempt.workspaceId === workspaceId &&
+      attempt.turnId === turnId &&
+      readWorkspaceLifecycle(core.sqlite, workspaceId)?.state === 'active' &&
+      currentSchedulerAdmissionWorkspaceAuthority(
+        core,
+        requireSchedulerExecutionAttemptAdmissionContext(core, attemptId),
+        'runtime.launch',
+        true
+      )
+    );
   },
   'nanohost.core-workspace-fixed-effect': (
     pair: WorkspaceEvidence,
