@@ -77,6 +77,7 @@ import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-sett
 import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  isWorkspaceWorkerStorageProvedAbsent,
   listWorkerStorageBindings,
   selectWorkerStorageBinding,
   WorkerStorageBindingError,
@@ -122,8 +123,9 @@ import {
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from './db.js';
-import { coreDbPath, serverStoragePath, workspaceDbPath } from './fs-layout.js';
+import { coreDbPath, serverStoragePath, userDbPath, workspaceDbPath } from './fs-layout.js';
 import { readActiveParticipantLaunchesWithJoinCommit } from './lifecycle-commit-p03.js';
+import { hasPendingUserMigrations } from './migrate.js';
 import {
   createNanoHostCoreReads,
   executeBoundedSnapshotRead,
@@ -171,6 +173,10 @@ import {
   readTaskRetirementAddressesForJ2,
   readTaskRetirementAddressesForSandboxStop,
 } from './task-execution-census.js';
+import {
+  readThreadReadReceipt,
+  readThreadReadReceiptByteSize,
+} from './thread-read-membership-native.js';
 import { readWorkerFinalEvidenceOrNull } from './worker-control-final-status-codecs.js';
 
 /** Only this worker can associate an owner query with an executable reader. */
@@ -181,7 +187,26 @@ function requireIdleEvidence<Value>(
   return result.value;
 }
 
+const userQueries = {
+  'user.readiness': (db: import('./db.js').UserDb) => !hasPendingUserMigrations(db.sqlite),
+  'user.thread-membership': readThreadReadReceipt,
+  'user.thread-window': (
+    db: import('./db.js').UserDb,
+    workspaceId: string,
+    threadId: string,
+    maxBytes: number
+  ) => {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error('Invalid receipt budget.');
+    const bytes = readThreadReadReceiptByteSize(db, workspaceId, threadId);
+    return {
+      bytes,
+      items: bytes > maxBytes ? null : readThreadReadReceipt(db, workspaceId, threadId),
+    };
+  },
+} as const;
 const localOwnerQueries = {
+  'nanohost.workspace-storage-absent': (sqlite: Database.Database, workspaceId: string) =>
+    isWorkspaceWorkerStorageProvedAbsent({ sqlite }, workspaceId),
   'nanohost.rejected-evidence': (sqlite: Database.Database, workspaceId: string) =>
     listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, workspaceId),
   'nanohost.steer-evidence': (sqlite: Database.Database, workspaceId: string, threadId: string) =>
@@ -1144,7 +1169,10 @@ const workspaceQueries = {
       : hasNanoHostUnusedFailedStartAnchorProof(coreDb, workspaceDb, pkg, attempt.attemptId, owner);
   },
 } as const;
-type OwnerQueries = typeof ownerQueries & typeof pairedQueries & typeof workspaceQueries;
+type OwnerQueries = typeof ownerQueries &
+  typeof pairedQueries &
+  typeof workspaceQueries &
+  typeof userQueries;
 export type OwnerReadQueries = {
   readonly [Name in keyof OwnerQueries]: {
     readonly params: Parameters<OwnerQueries[Name]> extends [unknown, ...infer Args]
@@ -1263,6 +1291,42 @@ function executeSnapshot(
   readerGeneration: ReaderGeneration,
   [corePeer, workspacePeer]: readonly (VerifiedReadOpening | undefined)[]
 ) {
+  if (Object.hasOwn(userQueries, request.queryName)) {
+    const name = request.queryName as keyof typeof userQueries;
+    const scope = request.userScope;
+    if (
+      !scope ||
+      !Array.isArray(request.params) ||
+      opening.path !== userDbPath(scope.dataRoot, scope.userId) ||
+      opening.databaseKey !== `user:${opening.path}`
+    )
+      return { state: 'failed-verification' as const, reason: 'Invalid User snapshot binding.' };
+    const args = request.params;
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => {
+        const db = {
+          scope: 'user' as const,
+          dataRoot: scope.dataRoot,
+          userId: scope.userId,
+          sqlite,
+        };
+        if (name !== 'user.readiness' && hasPendingUserMigrations(sqlite))
+          return {
+            state: 'failed-verification' as const,
+            reason: 'User storage requires migration.',
+          };
+        return {
+          state: 'value' as const,
+          openingGeneration: opening.openingGeneration,
+          readerGeneration,
+          value: Reflect.apply(userQueries[name], undefined, [db, ...args]),
+        };
+      }
+    );
+  }
   const withWorkspace = Object.hasOwn(workspaceQueries, request.queryName);
   if (withWorkspace || Object.hasOwn(pairedQueries, request.queryName)) {
     const root = opening.dataRoot;

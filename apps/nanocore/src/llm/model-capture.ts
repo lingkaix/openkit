@@ -22,6 +22,7 @@ import {
   appendWorkObservation,
   type ControlWorkObservationPreparation,
   ObservationCollectionStoppedError,
+  type readAdmittedObservationCutoff,
   type readControlWorkObservationTurnBinding,
   readWorkObservationTurnBinding,
   requireRetainedObservation,
@@ -34,6 +35,7 @@ interface ServerCapture {
   readonly binding: ServerWorkCommandBinding;
   readonly admission: Awaited<ReturnType<FsStore['getServerTurnAdmission']>>;
   readonly observation: ReturnType<typeof readControlWorkObservationTurnBinding>;
+  readonly readCutoff: () => Promise<ReturnType<typeof readAdmittedObservationCutoff>>;
   readonly append: (input: ControlWorkObservationPreparation) => Promise<unknown>;
 }
 
@@ -153,6 +155,16 @@ export async function withTurnModelCapture<T>(
       binding,
       admission,
       observation,
+      readCutoff: async () => {
+        const cutoff = await store
+          .getServerWorkProducts()
+          .read('server-work.observation-cutoff', [
+            admission.target.threadId,
+            admission.target.turnId,
+          ]);
+        if (store.getServerWorkBinding() !== binding) throw serverWorkUnavailable();
+        return cutoff;
+      },
       append: async (draft) => {
         const result = await write.call(binding.owner, admission, draft);
         if (result.state !== 'ready') throw serverWorkUnavailable();

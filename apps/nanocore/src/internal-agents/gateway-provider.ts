@@ -143,11 +143,11 @@ export function createInternalAgentGatewayProvider(
       captureStop.abort(error);
       options.capture.onCollectionStop?.(error);
     };
-    const requireObservationAdmission = () => {
+    const requireObservationAdmission = async () => {
       const cutoff =
         workspaceDb.scope === 'workspace'
           ? readAdmittedObservationCutoff(workspaceDb, lineage)
-          : serverCapture?.read().turn.observationCutoff?.summary;
+          : await serverCapture!.readCutoff();
       if (!cutoff) return;
       const error = new ObservationCollectionStoppedError('closed', cutoff);
       onCollectionStop(error);
@@ -162,7 +162,9 @@ export function createInternalAgentGatewayProvider(
     let observedTransportCause: ReturnType<typeof internalGatewayTransportCause>;
     let dispatchCorrelation: { corr: string; attempt: number } | undefined;
     try {
-      requireObservationAdmission();
+      await requireObservationAdmission();
+      request.signal.throwIfAborted();
+      if (workspaceDb.scope === 'core' && !executionStarted) options.assertExecutionAvailable?.();
       if (workspaceDb.scope === 'core' && serverCapture && context && 'owner' in context) {
         serverWorkCall = await openServerGatewayCall(serverCapture.binding, {
           context: { ...context, ...lineage, requestId: context.requestId ?? randomUUID() },
@@ -304,7 +306,8 @@ export function createInternalAgentGatewayProvider(
                         final.codexTurnState
                       );
                       await execution.assertAuthority?.();
-                      requireObservationAdmission();
+                      await requireObservationAdmission();
+                      execution.signal.throwIfAborted();
                       if (!executionStarted) options.assertExecutionAvailable?.();
                       // Stock handoff precedes asynchronous auth; only this final boundary admits the first request.
                       await serverWorkCall?.claimContact();

@@ -1533,6 +1533,7 @@ export function createCoreWriteEntry<
       return 'core';
     if (name.startsWith('core.')) return 'core';
     if (name.startsWith('workspace.')) return 'workspace';
+    if (name.startsWith('user.')) return 'user';
     if (name.startsWith('nanohost.')) return 'nanohost';
     if (name.startsWith('communication.')) return 'communication';
     if (name.startsWith('server-work.')) return 'server-work';

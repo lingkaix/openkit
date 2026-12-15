@@ -1,25 +1,23 @@
 import { join } from 'node:path';
 import type { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import type { StorageResult } from './core-write-ports.js';
+import type { CoreWriteReadQueryMap } from './core-write-reads.js';
 import { serverStoragePath } from './fs-layout.js';
 import { ServerOwnerAdmissionError } from './migrate.js';
 import type { ServerThreadRecords, serverWorkProductQueries } from './server-thread-records.js';
 import { serverWorkUnavailable } from './server-work-command.js';
-import type { readStagedServerWork } from './server-work-intents.js';
 import type { NativeProductScope } from './workspace-file-records.js';
 
-type ProductQueries = typeof serverWorkProductQueries & {
-  'server-work.staged': typeof readStagedServerWork;
-};
+type ProductQueryName = keyof typeof serverWorkProductQueries | 'server-work.staged';
 
 /** Boot records and named snapshots checked against the admitted owner on every read. */
 export interface ServerWorkProducts {
   readonly dataRoot: string;
   readonly records: ServerThreadRecords;
-  read<Name extends keyof ProductQueries>(
+  read<Name extends ProductQueryName>(
     name: Name,
-    params: Parameters<ProductQueries[Name]> extends [unknown, ...infer Args] ? Args : never
-  ): Promise<ReturnType<ProductQueries[Name]>>;
+    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+  ): Promise<CoreWriteReadQueryMap[Name]['result']>;
 }
 
 /** Loads Server history once for file admission and Store initialization. No handle crosses Main. */
