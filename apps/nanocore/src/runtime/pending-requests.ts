@@ -411,6 +411,8 @@ export interface RaisePendingRequestInput {
   };
   /** Exact governed-command intent. */
   readonly governedIntent?: Readonly<Record<string, unknown>> | null;
+  /** Chunked UTF-16 JSON wire form of `governedIntent` for bounded worker transport. */
+  readonly governedIntentChunks?: readonly string[];
   /** Exact work proposed by the Assistant under independent current authority. */
   readonly assistantHandoff?: AssistantHandoff | null;
   /** User-input questions. */

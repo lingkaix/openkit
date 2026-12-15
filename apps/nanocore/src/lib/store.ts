@@ -3711,13 +3711,30 @@ export class FsStore {
   public async applyPendingRequestCommand(
     ...args: Parameters<FsStore['applyPendingRequestCommandPublication']>
   ): Promise<ControlPendingCommandResult> {
-    const turns = [...new Set((args[2]?.items ?? []).map((item) => item.turnId))];
+    const [workspaceId, rawInput, publication] = args;
+    const input: ControlPendingCommandInput =
+      rawInput.action === 'raise' && rawInput.input.governedIntent
+        ? (() => {
+            const { governedIntent, ...rest } = rawInput.input;
+            const serialized = JSON.stringify(governedIntent);
+            const chunkChars = 128 * 1024;
+            const governedIntentChunks: string[] = [];
+            for (let offset = 0; offset < serialized.length; offset += chunkChars)
+              governedIntentChunks.push(serialized.slice(offset, offset + chunkChars));
+            return { ...rawInput, input: { ...rest, governedIntentChunks } };
+          })()
+        : rawInput;
+    const wireArgs: Parameters<FsStore['applyPendingRequestCommandPublication']> = [
+      workspaceId,
+      input,
+      publication ?? {},
+    ];
+    const turns = [...new Set((publication?.items ?? []).map((item) => item.turnId))];
     if (!turns.length) {
-      const owned = dealiasPlainTurnInput(args);
+      const owned = dealiasPlainTurnInput(wireArgs);
       return this.applyPendingRequestCommandPublication(...owned);
     }
-    if (args[2] === undefined) args[2] = {};
-    return this.publishTurn({ kind: 'workspace', workspaceId: args[0] }, turns, args, (owned) =>
+    return this.publishTurn({ kind: 'workspace', workspaceId }, turns, wireArgs, (owned) =>
       this.applyPendingRequestCommandPublication(...owned)
     );
   }

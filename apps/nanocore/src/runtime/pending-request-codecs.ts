@@ -94,6 +94,11 @@ const NativeRaisePendingRequestSchema = z
       .strict()
       .optional(),
     governedIntent: z.record(z.string(), z.json()).nullable().optional(),
+    governedIntentChunks: z
+      .array(z.string().max(128 * 1024))
+      .min(1)
+      .max(16)
+      .optional(),
     assistantHandoff: AssistantHandoffSchema.nullable().optional(),
     questions: z.array(UserInputQuestionSchema.strict()).nullable().optional(),
     questionDigest: z.string().nullable().optional(),
@@ -108,24 +113,48 @@ const NativeRaisePendingRequestSchema = z
     now: z.string().datetime(),
   })
   .strict()
-  .transform((value): RaisePendingRequestInput => {
+  .transform((value, ctx): RaisePendingRequestInput => {
     const {
       agentId,
       launchId,
       call,
       governedIntent,
+      governedIntentChunks,
       assistantHandoff,
       questions,
       questionDigest,
       approval,
       ...required
     } = value;
+    if (governedIntent !== undefined && governedIntentChunks !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['governedIntentChunks'],
+        message: 'governedIntent and governedIntentChunks are mutually exclusive.',
+      });
+      return z.NEVER;
+    }
+    let decodedGovernedIntent = governedIntent;
+    if (governedIntentChunks !== undefined) {
+      try {
+        decodedGovernedIntent = z
+          .record(z.string(), z.json())
+          .parse(JSON.parse(governedIntentChunks.join('')));
+      } catch {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['governedIntentChunks'],
+          message: 'governedIntentChunks must decode to a JSON object.',
+        });
+        return z.NEVER;
+      }
+    }
     return {
       ...required,
       ...(agentId !== undefined ? { agentId } : {}),
       ...(launchId !== undefined ? { launchId } : {}),
       ...(call !== undefined ? { call } : {}),
-      ...(governedIntent !== undefined ? { governedIntent } : {}),
+      ...(decodedGovernedIntent !== undefined ? { governedIntent: decodedGovernedIntent } : {}),
       ...(assistantHandoff !== undefined ? { assistantHandoff } : {}),
       ...(questions !== undefined ? { questions } : {}),
       ...(questionDigest !== undefined ? { questionDigest } : {}),
