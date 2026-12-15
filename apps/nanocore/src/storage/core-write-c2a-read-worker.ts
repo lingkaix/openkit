@@ -147,7 +147,10 @@ import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-f
 import { readWorkerControlDuplicateReceipt } from '../runtime/worker-control-final-status.js';
 import type { WorkerControlLineage } from '../runtime/worker-control-gateway.js';
 import { planWorkerControlRestore } from '../runtime/worker-control-rebuild.js';
-import { listWorkerControlAcceptedEvents } from '../runtime/worker-control-records.js';
+import {
+  listWorkerControlAcceptedEvents,
+  workerObservationRecordId,
+} from '../runtime/worker-control-records.js';
 import { listWorkerControlRejectedEvidenceForWorkspace } from '../runtime/worker-control-rejected-evidence.js';
 import { matchesAcceptedWorkerControlSequence } from '../runtime/worker-control-sequences.js';
 import { assertCurrentWorkerCredentialAuthority } from '../runtime/worker-credential-authority.js';
@@ -296,6 +299,7 @@ import {
   readThreadReadReceiptByteSize,
 } from './thread-read-membership-native.js';
 import { userProductQueries } from './user-memory-records.js';
+import { readControlWorkObservations } from './work-observations.js';
 import {
   readQueuedSandboxTurn,
   reconstructDurableHarnessSessionSelection,
@@ -2045,6 +2049,32 @@ const pairedQueries = {
     };
   },
   'nanohost.core-submitted-attempt': submittedAttempt,
+  'nanohost.core-transcript-lease': (
+    pair: NativeCorePair,
+    attemptId: string,
+    lineage: WorkerControlLineage
+  ) => {
+    const matches = listSchedulerExecutionAttemptsForTurn(pair.core, lineage).filter(
+      (lease) =>
+        lease.attemptId === attemptId &&
+        lease.launchId === lineage.launchId &&
+        lease.inputRef === lineage.packageSnapshotId &&
+        !isSchedulerExecutionBusyRefusal(lease)
+    );
+    if (matches.length !== 1) return null;
+    const {
+      bindingRef,
+      workerControlTokenHash,
+      workerInferenceTokenHash,
+      workerCapabilityTokenHash,
+    } = submittedAttempt(pair, attemptId);
+    return {
+      bindingRef,
+      workerControlTokenHash,
+      workerInferenceTokenHash,
+      workerCapabilityTokenHash,
+    };
+  },
   'nanohost.core-carriage': (
     pair: NativeCorePair,
     input: {
@@ -3525,6 +3555,38 @@ const workspaceQueries = {
       !Object.hasOwn(record, 'login') &&
       (!Array.isArray(record.requiredFeatures) ||
         !record.requiredFeatures.includes(NATIVE_THREAD_LOGIN_FEATURE))
+    );
+  },
+  'nanohost.core-workspace-transcript': (
+    { sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    lineage: WorkerControlLineage
+  ) => {
+    if (lineage.workspaceId !== workspaceId) throw new Error('Transcript Workspace owner changed.');
+    const published = new Set<string>();
+    let afterSequence = 0;
+    for (;;) {
+      const page = readControlWorkObservations(
+        workspaceDb.sqlite,
+        { kind: 'workspace', workspaceId },
+        {
+          threadId: lineage.threadId,
+          turnId: lineage.turnId,
+          afterSequence,
+          limit: 128,
+        }
+      );
+      for (const row of page) if (row.type === 'content.published') published.add(row.id);
+      if (page.length < 128) break;
+      afterSequence = page.at(-1)!.seq;
+    }
+    return listWorkerControlAcceptedEvents({ sqlite }, lineage).filter(
+      ({ event }) =>
+        event.type === 'observation.recorded' &&
+        event.data.content.state === 'expected' &&
+        !published.has(
+          `${workerObservationRecordId(lineage.packageSnapshotId, event.data.observationId)}:publication`
+        )
     );
   },
   'nanohost.core-workspace-login-thread': (

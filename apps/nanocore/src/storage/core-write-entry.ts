@@ -972,6 +972,7 @@ export function createCoreWriteEntry<
     'nanohost.core-workspace-close-replay': true,
     'nanohost.core-workspace-login-departure': true,
     'nanohost.core-workspace-login-thread': true,
+    'nanohost.core-workspace-transcript': true,
     'nanohost.core-workspace-login-open': true,
     'nanohost.core-workspace-collection': true,
     'nanohost.core-workspace-collection-effect': true,

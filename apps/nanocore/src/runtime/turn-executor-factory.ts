@@ -87,7 +87,6 @@ import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-trans
 import type { NativeThreadLogin } from '../storage/native-thread-login.js';
 import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
 
-import { readWorkObservations } from '../storage/work-observations.js';
 import {
   type FrozenThreadContinuityBasis,
   readThreadResumeProof,
@@ -128,7 +127,6 @@ export { readTurnNanoHostRuntimeTarget };
 import {
   acceptSchedulerExecutionObservation,
   commitClosingSchedulerAttemptFence,
-  isSchedulerExecutionBusyRefusal,
   listSchedulerExecutionAttemptsForTurn,
   recordSchedulerExecutionOperation,
   requireSchedulerExecutionAttempt,
@@ -280,7 +278,6 @@ import {
 import {
   type getWorkerControlAcceptedFinalStatus,
   waitForWorkerControlFinalStatus,
-  workerObservationRecordId,
 } from './worker-control-records.js';
 import {
   requireWorkerCredentialCheckValues,
@@ -8437,27 +8434,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const itemsBytes = await exportTranscriptFile(transcript.itemsPath);
     const observationSources: NonNullable<WorkerTranscriptPayload['observationSources']> = [];
     const lineage = { ...session.environmentPackage.scope, packageSnapshotId };
-    const observationDb = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, lineage.workspaceId);
-    let publications: Set<string>;
-    try {
-      publications = new Set(
-        readWorkObservations(observationDb, lineage)
-          .filter((row) => row.type === 'content.published')
-          .map((row) => row.id)
-      );
-    } finally {
-      observationDb.sqlite.close();
-    }
-    for (const metadata of await this.observations.snapshot('nanohost.worker-events', [lineage])) {
-      // Ordinary transcript reconciliation separately verifies these original accepted envelopes.
-      if (
-        metadata.event.type !== 'observation.recorded' ||
-        metadata.event.data.content.state !== 'expected' ||
-        publications.has(
-          `${workerObservationRecordId(packageSnapshotId, metadata.event.data.observationId)}:publication`
-        )
-      )
-        continue;
+    const unpublished = await this.observations.snapshot('nanohost.core-workspace-transcript', [
+      lineage.workspaceId,
+      lineage,
+    ]);
+    for (const metadata of unpublished) {
+      // Original envelopes are separately verified during transcript reconciliation.
+      if (this.sessions.get(packageSnapshotId) !== session)
+        throw new Error('Transcript owner changed before export.');
       const { relativePath, slot } = resolveNanoHostExportPath(
         session.environmentPackage,
         `${transcript.root}/${workerObservationSourceRelativePath(metadata.sequence)}`
@@ -8559,20 +8543,22 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): Promise<WorkerCredentialCheckValues> {
     try {
       const scope = session.environmentPackage.scope;
-      const leases = listSchedulerExecutionAttemptsForTurn(this.coreDb, scope)
-        .filter(
-          (lease) =>
-            lease.attemptId === session.attemptId &&
-            lease.launchId === scope.launchId &&
-            lease.inputRef === session.environmentPackage.snapshotId
-        )
-        .filter((attempt) => !isSchedulerExecutionBusyRefusal(attempt));
+      const lineage = { ...scope, packageSnapshotId: session.environmentPackage.snapshotId };
       signal?.throwIfAborted();
-      const lease =
-        leases.length === 1 ? await this.readSubmittedAttempt(leases[0]!.attemptId) : null;
+      const readLease = () =>
+        this.observations.snapshot('nanohost.core-transcript-lease', [session.attemptId, lineage]);
+      const lease = await readLease();
+      signal?.throwIfAborted();
       if (!lease || !lease.bindingRef)
         throw new Error('Original lease association is unavailable.');
       const runtime = await this.collectionRuntimeCheckValues(session, workspaceDb, signal);
+      const current = await readLease();
+      signal?.throwIfAborted();
+      if (
+        this.sessions.get(lineage.packageSnapshotId) !== session ||
+        !isDeepStrictEqual(current, lease)
+      )
+        throw new Error('Transcript lease changed during comparison.');
       const evidence = requireWorkerCredentialCheckValues({
         sensitiveValues: [
           ...runtime.runtimeEnv,
