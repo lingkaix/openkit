@@ -1809,11 +1809,18 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                 let original = standing(create_a, &epoch_before);
                 let stopped = absent(original.clone());
                 let next = standing(create_b, &epoch_before);
+                let mut successor = step(vec![stopped.clone(), next], SECOND_SBXI, "standing");
+                // Observe before run_plan drops the driver: outer cancellation
+                // deliberately ends the Epoch, unlike a same-Epoch Stop.
+                let marker = root.0.join("fence-started");
+                successor.observed = Some(Box::new(move || {
+                    assert!(!marker.exists(), "exact stop must not fence the Epoch");
+                }));
                 let (outcome, readiness, captured, _) = run_plan(
                     &root, coordinator, vec![
                         step(vec![original], VECTOR_SBXI, "standing"),
-                        step(vec![stopped.clone()], VECTOR_SBXI, "stopped"),
-                        step(vec![stopped, next], SECOND_SBXI, "standing"),
+                        step(vec![stopped], VECTOR_SBXI, "stopped"),
+                        successor,
                     ], timeout,
                 ).await;
                 let stop_reply = captured.get(1);
@@ -1829,10 +1836,6 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                     "same-Epoch serial stop must not rebuild or re-ready the Epoch"
                 );
                 assert_eq!(readiness[0]["physicalEpoch"], epoch_before);
-                assert!(
-                    !root.0.join("fence-started").exists(),
-                    "exact stop must not fence the Epoch"
-                );
                 assert_eq!(captured.len(), 3);
                 let gw_calls = gateway.calls();
                 assert!(

@@ -17,7 +17,7 @@ fn failed_stock_export_does_not_change_local_storage_result() {
         .unwrap();
     let root =
         std::env::temp_dir().join(format!("nanohost-telemetry-export-{}", std::process::id()));
-    let mut owner = runtime.block_on(async {
+    let (coordinator, mut owner) = runtime.block_on(async {
         let (coordinator, _) =
             crate::epoch_runtime::EpochCoordinator::admitted_collection_fixture(&root).await;
         let mut session = crate::boundary_tests::create_receipt_witness_tests::open_session(
@@ -31,7 +31,7 @@ fn failed_stock_export_does_not_change_local_storage_result() {
                 crate::epoch_runtime::EpochCoordinator::COLLECTION_FIXTURE_ID,
             ),
         );
-        session
+        (coordinator, session)
     });
     async fn inspect(owner: &mut crate::SessionControlLoop, id: String) -> serde_json::Value {
         use crate::exec_core::ExecutorOutcome;
@@ -80,5 +80,6 @@ fn failed_stock_export_does_not_change_local_storage_result() {
     global::set_tracer_provider(opentelemetry::trace::noop::NoopTracerProvider::new());
     let _ = provider.shutdown_with_timeout(std::time::Duration::from_millis(20));
     drop(owner);
+    drop(coordinator);
     std::fs::remove_dir_all(root).unwrap();
 }
