@@ -596,6 +596,9 @@ export async function createNativeTaskAdmissionFixture(
     ...(useSharedDesiredLifecycle && runtimeTarget.physicalEpoch && runtimeTarget.receiptStoreId
       ? {
           sharedLifecycle: {
+            ...(options.readIdlePeer
+              ? { readConnectionId: () => options.readIdlePeer!().connectionId }
+              : {}),
             coreDb,
             storage: admitted.value,
             targetId: runtimeTarget.targetId,

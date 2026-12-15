@@ -2172,8 +2172,18 @@ describe('createConfiguredTurnExecutor', () => {
       });
       const joined = Promise.withResolvers<harnessRecords.NanoHostHarnessCommand>();
       const release = Promise.withResolvers<void>();
+      let orderedPeer: {
+        dispatch: NanoHostSessionDispatch;
+        client: ClientHttp2Session;
+        connectionId: string;
+      } | undefined;
+      const currentPeer = () => {
+        if (!orderedPeer) throw new Error('Stock peer has not authenticated.');
+        return orderedPeer;
+      };
       const native = await createNativeTaskAdmissionFixture(coreDb, store, {
         shareDesiredLifecycle: true,
+        ...(scenario === 'ordered' ? { readIdlePeer: currentPeer } : {}),
         readRuntimeConfig: () => snapshot,
         afterHarnessQueue: async (command) => {
           if (scenario !== 'ordered' || command.operation !== 'session.open') return;
@@ -2192,7 +2202,9 @@ describe('createConfiguredTurnExecutor', () => {
         const peer = withStockNanoHostStopPeer(
           coreDb,
           { ...target, physicalEpoch: target.physicalEpoch },
-          async (_dispatcher, client) => {
+          async (dispatch, client, _reconnect, connectionId) => {
+            if (!connectionId) throw new Error('Missing stock peer connection ID.');
+            orderedPeer = { dispatch, client, connectionId };
             ready.resolve(client);
             await finish.promise;
           },
