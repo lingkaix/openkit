@@ -24,10 +24,13 @@ import {
 import { openCoreDb, openCoreReadDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
-import { openAdmittedTestNanoHost, reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
+import {
+  openAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
+  reopenAdmittedTestNanoHost,
+} from './admitted-nanohost.js';
 import { testNanoHostParticipantOwner } from './nanohost-harness.js';
 import { createTestHarnessOnReadySandbox } from './sandbox-volume-fixture.js';
 
@@ -57,9 +60,8 @@ const nativeStorage =
   successorPort === undefined
     ? await openAdmittedTestNanoHost(coreDb)
     : await reopenAdmittedTestNanoHost(coreDb);
-const { readTarget } = createNanoHostCoreReads(nativeStorage.value.owner);
-const observeTarget = () => {
-  const observed = readTarget(identityId);
+const observeTarget = async () => {
+  const observed = await nativeStorage.value.owner.readRuntimeTarget(identityId);
   assert.equal(observed.state, 'ready');
   return observed.value;
 };
@@ -107,7 +109,7 @@ if (successorPort === undefined) {
   app.use('/api/nanohost/transport/session/readiness', async (context, next) => {
     await next();
     assert.equal(context.res.status, 204);
-    const target = observeTarget();
+    const target = await observeTarget();
     assert(target?.physicalEpoch);
     await createTestHarnessOnReadySandbox(coreDb, nativeStorage.value.owner, {
       adapterId: 'codex',
@@ -141,7 +143,7 @@ app.use('/worker-control/harness/poll', async (context, next) => {
   // A second successor poll proves the same shim received the first reply.
   if (poll === (successorPort === undefined ? 1 : 2)) {
     assert.equal(context.res.status, 204, 'the resident Harness has no queued work');
-    const target = observeTarget();
+    const target = await observeTarget();
     assert(target?.ready);
     emit({
       generation: target.connectionGeneration,
@@ -168,15 +170,14 @@ registerNanoHostSessionSemanticRoutes({
     async dispatch(query) {
       // This fixture carries only idle polls. Use the original binding and queue
       // lookup on the admitted reader, which refuses any actual dispatch write.
-      const observed = nativeStorage.value.owner.read((sqlite) =>
+      const observed = readAdmittedTestNanoHost(coreDb, (sqlite) =>
         dispatchNanoHostHarnessOperation(coreDb, query, {
           owner: { sqlite },
           participantOwner: testNanoHostParticipantOwner,
         })
       );
-      assert.equal(observed.state, 'ready');
-      assert.equal(observed.value, null, 'the resident Harness has no queued work');
-      return observed.value;
+      assert.equal(observed, null, 'the resident Harness has no queued work');
+      return observed;
     },
     async settle() {
       throw new Error('The idle Harness fixture does not settle operations.');
@@ -205,7 +206,7 @@ process.once('SIGTERM', async () => {
   );
   await authority.closeAllPhysicalConnections();
   await listenerClosed;
-  const target = observeTarget();
+  const target = await observeTarget();
   assert(target);
   emit({ stopped: true, ready: target.ready, generation: target.connectionGeneration });
   coreDb.sqlite.close();
