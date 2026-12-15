@@ -94,9 +94,7 @@ export interface SandboxRuntimeSnapshotRow {
 export interface CoreWriteReadQueryMap extends OwnerReadQueries {
   readonly 'core.cleanup-view': {
     readonly params: import('../runtime/administrator-cleanup-view.js').CleanupProjectionInput;
-    readonly result: ReturnType<
-      typeof import('../runtime/administrator-cleanup-view.js').projectRuntimeCleanupView
-    >;
+    readonly result: import('../runtime/administrator-cleanup-view.js').CleanupProjection;
   };
   readonly 'workspace.containment-delete': {
     readonly params: {
