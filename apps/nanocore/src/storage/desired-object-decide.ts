@@ -1231,7 +1231,7 @@ function decideDesiredObjectTransitionCore(
         lastObservedAttempt: attempt,
       };
 
-      const recordNonProof = (reason: string): DesiredObjectDecideOutput => {
+      const recordNonProof = (reason: string): RawDesiredObjectDecideOutput => {
         const refusalRecord: DesiredRefusalRecord = {
           objectId: state.objectId,
           seq: event.syncSeq,
@@ -1261,7 +1261,7 @@ function decideDesiredObjectTransitionCore(
         reason: string,
         failedCheck: string,
         adjudicatedStatus?: HostObjectStatus
-      ): DesiredObjectDecideOutput => {
+      ): RawDesiredObjectDecideOutput => {
         const refusalRecord: DesiredRefusalRecord = {
           objectId: state.objectId,
           seq: event.syncSeq,
