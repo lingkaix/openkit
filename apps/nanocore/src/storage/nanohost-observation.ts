@@ -1,5 +1,6 @@
 import { OperationError } from '../operation-error.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import { freezeEntry, freezePlainEntryValue } from './core-write-command.js';
 import type { TargetPublicationBarrier } from './core-write-ports.js';
 import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-ports.js';
 import type {
@@ -64,6 +65,9 @@ export async function requireNanoHostObservationAsync<QueryName extends CoreWrit
     readonly signal?: AbortSignal | undefined;
   }
 ): Promise<CoreWriteReadQueryMap[QueryName]['result'] | null> {
+  params = freezePlainEntryValue(params);
+  options = freezeEntry(options);
+  const { dataRoot } = freezeEntry(coreDb);
   const deadline = options?.deadline ?? deadlineFromTimeoutMs(DEFAULT_OBSERVATION_TIMEOUT_MS);
   const barrier =
     options?.publicationBarrier ??
@@ -81,7 +85,7 @@ export async function requireNanoHostObservationAsync<QueryName extends CoreWrit
   }
   const result = options?.storage?.v2
     ? await options.storage.v2.readNanoHostSnapshot(queryName, params, deadline, options?.signal)
-    : await readNanoHostObservationAsync(coreDb.dataRoot, queryName, params, {
+    : await readNanoHostObservationAsync(dataRoot, queryName, params, {
         deadline,
         ...(options?.signal ? { signal: options.signal } : {}),
       });

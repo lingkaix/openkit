@@ -1,3 +1,4 @@
+import { freezeCallOptions, freezePlainEntryValue } from './core-write-command.js';
 import type { AdmittedNanoHostOwnerV2 } from './core-write-ports.js';
 import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-ports.js';
 import type {
@@ -35,6 +36,8 @@ export async function readNanoHostObservationAsync<QueryName extends CoreWriteRe
     readonly signal?: AbortSignal;
   }
 ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>> {
+  params = freezePlainEntryValue(params);
+  options = freezeCallOptions(options);
   const binding = snapshotBinding;
   if (!binding) {
     return {
