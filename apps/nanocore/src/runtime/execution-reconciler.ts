@@ -55,7 +55,7 @@ function readIdleCreator(
 }
 
 /** The creator keys Delete even when a later member owns the journal step. */
-export function readIdleDeleteOccurrence(
+function readIdleDeleteOccurrence(
   db: CoreDb,
   session: WorkerBackendSessionRecord,
   creator: NanoHostCreatorSession
@@ -100,19 +100,23 @@ export function readIdleDeleteOccurrence(
   return { root, original, requestId, ref };
 }
 
-/** Only the linked Core consumption completes idle cleanup. */
-export function readConsumedIdleDelete(
+/** The pending authority and a completed receipt must refer to the same checked occurrence. */
+export function readIdleDeleteEvidence(
   db: CoreDb,
   session: WorkerBackendSessionRecord,
   creator: NanoHostCreatorSession
 ) {
   const occurrence = readIdleDeleteOccurrence(db, session, creator);
-  if (
-    !occurrence ||
-    occurrence.root.phase !== 'closed' ||
-    occurrence.original.state !== 'completed'
-  )
-    return null;
+  if (!occurrence) return null;
+  return { ...occurrence, consumed: readIdleCompletion(db, session, occurrence) };
+}
+
+function readIdleCompletion(
+  db: CoreDb,
+  session: WorkerBackendSessionRecord,
+  occurrence: NonNullable<ReturnType<typeof readIdleDeleteOccurrence>>
+) {
+  if (occurrence.root.phase !== 'closed' || occurrence.original.state !== 'completed') return null;
   const { original, requestId, ref } = occurrence;
   const receipt = readCoreIdleDeleteReceipt(db, original);
   if (
@@ -131,6 +135,15 @@ export function readConsumedIdleDelete(
     observer: receipt.observer,
     result: receipt.result,
   };
+}
+
+/** Only the linked Core consumption completes idle cleanup. */
+export function readConsumedIdleDelete(
+  db: CoreDb,
+  session: WorkerBackendSessionRecord,
+  creator: NanoHostCreatorSession
+) {
+  return readIdleDeleteEvidence(db, session, creator)?.consumed ?? null;
 }
 
 /**
