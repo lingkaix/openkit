@@ -12,6 +12,10 @@ import {
   type ControlWorkerReply,
   type ControlWorkerRequest,
 } from './storage/control-store-worker-protocol.js';
+import { createCoreWriteReadWorkerState } from './storage/core-write-c2a-read-worker.js';
+import type { OpeningGeneration } from './storage/core-write-lifecycle.js';
+import { deadlineFromTimeoutMs } from './storage/core-write-time.js';
+import { serverStoragePath } from './storage/db.js';
 import * as observations from './storage/nanohost-observation.js';
 import { vaultFixtureFile } from './storage/test-support/vault-owner-files.js';
 import { importWorkspaceVaultGrants } from './storage/test-support/vault-retained-fixtures.js';
@@ -29,6 +33,7 @@ import fs, {
   cpSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -2342,8 +2347,10 @@ describe('worker MCP routes', () => {
       const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
       const client = new Client({ name: 'work-peers', version: '1.0.0' });
       const laterClient = new Client({ name: 'later-work-peers', version: '1.0.0' });
-      const observe = observations.requireNanoHostObservation;
-      const observation = vi.spyOn(observations, 'requireNanoHostObservation');
+      const observe = observations.requireNanoHostSnapshot;
+      const observation = vi
+        .spyOn(observations, 'requireNanoHostSnapshot')
+        .mockImplementation((core, name, params, read) => observe(core, name, params, read));
       const task = (requestId: string, secret: string) =>
         taskApp.request(
           ...operationRequest(
@@ -2558,43 +2565,86 @@ describe('worker MCP routes', () => {
         };
         for (const [index, turn] of [peer, protectedTurn, queued].entries())
           claimPeer(index, turn.id);
-        observation.mockImplementation((db, query, read) =>
-          observe(
-            db,
-            (sqlite) => {
-              if (db.dataRoot !== coreDb.dataRoot || !peersByIndex.size) return query(sqlite);
-              const path = join(dataRoot, `peer-observation-${randomUUID()}.sqlite`);
-              writeFileSync(path, sqlite.serialize(), { flag: 'wx' });
-              const snapshot = new Database(path, { fileMustExist: true });
-              try {
-                const claims = Array.from(peersByIndex, ([index, turnId]) => {
-                  const binding = bindingInputs[index]!;
-                  const sandboxRuntimeId = snapshot
-                    .prepare(
-                      'SELECT sandbox_runtime_id FROM harness_instance_records WHERE harness_instance_id=?'
-                    )
-                    .pluck()
-                    .get(binding.harnessInstanceId) as string;
-                  return testHarnessJoin({
-                    ...binding,
-                    turnId,
-                    sandboxRuntimeId,
-                    attemptId: testEntityId('attempt', binding.launchId),
-                    agentId: 'agent_codex_host',
-                    harnessSequence: 1,
-                    originalLaunchRef: binding.launchId,
-                  });
-                });
-                sandboxFixture(path)('peers', claims);
-                return snapshot.transaction(() => query(snapshot))();
-              } finally {
-                snapshot.close();
-                rmSync(path);
-              }
-            },
-            read
-          )
-        );
+        observation.mockImplementation(async (core, name, params, read) => {
+          if (
+            name !== 'nanohost.worker-peers' ||
+            core.dataRoot !== coreDb.dataRoot ||
+            peersByIndex.size === 0
+          ) {
+            return observe(core, name, params, read);
+          }
+          // Claims exist only on a copy. The product named read still runs; the durable file does not change.
+          const live = new Database(serverStoragePath(core.dataRoot, 'nanohost'), {
+            readonly: true,
+            fileMustExist: true,
+          });
+          const snapshotRoot = mkdtempSync(join(tmpdir(), 'peer-observation-'));
+          const snapshotPath = serverStoragePath(snapshotRoot, 'nanohost');
+          try {
+            mkdirSync(dirname(snapshotPath), { recursive: true });
+            const bytes = live.serialize();
+            live.close();
+            writeFileSync(snapshotPath, bytes, { flag: 'wx' });
+            const snapshot = new Database(snapshotPath, { fileMustExist: true });
+            const claims = Array.from(peersByIndex, ([index, turnId]) => {
+              const binding = bindingInputs[index]!;
+              const sandboxRuntimeId = snapshot
+                .prepare(
+                  'SELECT sandbox_runtime_id FROM harness_instance_records WHERE harness_instance_id=?'
+                )
+                .pluck()
+                .get(binding.harnessInstanceId) as string;
+              return testHarnessJoin({
+                ...binding,
+                turnId,
+                sandboxRuntimeId,
+                attemptId: testEntityId('attempt', binding.launchId),
+                agentId: 'agent_codex_host',
+                harnessSequence: 1,
+                originalLaunchRef: binding.launchId,
+              });
+            });
+            snapshot.close();
+            sandboxFixture(snapshotPath)('peers', claims);
+            const stat = lstatSync(snapshotPath, { bigint: true });
+            const readWorker = createCoreWriteReadWorkerState();
+            const openingGeneration = 1 as OpeningGeneration;
+            const databaseKey = `nanohost:${snapshotPath}`;
+            readWorker.handleMessage({
+              kind: 'read-register-opening',
+              id: 1,
+              opening: {
+                databaseKey,
+                path: snapshotPath,
+                identity: `${stat.dev}:${stat.ino}`,
+                openingGeneration,
+                dataRoot: snapshotRoot,
+              },
+            });
+            const reply = readWorker.handleMessage({
+              kind: 'read-snapshot',
+              id: 2,
+              request: {
+                commandClass: 'read',
+                databaseKey,
+                expectedOpeningGeneration: openingGeneration,
+                queryName: name,
+                params,
+                deadline: deadlineFromTimeoutMs(10_000),
+              },
+              peers: [],
+            });
+            if (reply.kind !== 'read-snapshot-reply') {
+              throw new Error('NanoHost worker-peers snapshot is unavailable.');
+            }
+            if (reply.result.state === 'value') return reply.result.value;
+            if (reply.result.state === 'proved-absent') return null;
+            throw new Error(`NanoHost worker-peers snapshot is ${reply.result.state}.`);
+          } finally {
+            if (live.open) live.close();
+            rmSync(snapshotRoot, { recursive: true, force: true });
+          }
+        });
         const rawEvidence = Buffer.from('restricted-raw-canary credential-canary');
         retainWorkObservationBody(workspaceDb, {
           bundleId: 'evidence_peer_private',

@@ -307,9 +307,12 @@ import {
   mutateAdmittedTestNanoHost,
   mutateStoppedTestNanoHost,
   openAdmittedTestNanoHost,
+  readAdmittedBackendSession,
   readAdmittedNanoHostAggregate,
+  readAdmittedNanoHostNamed,
   readAdmittedTestNanoHost,
   readAdmittedTestNanoHostSettled,
+  readTestEvidence,
   readStoppedTestNanoHost,
   reopenAdmittedTestNanoHost,
   testNanoHostRecoveryJoins,
@@ -16240,18 +16243,15 @@ describe('createConfiguredTurnExecutor', () => {
         receiptStoreId: former.receiptStoreId!,
         observedAt: new Date().toISOString(),
       });
-      const readBackend = (attemptId: string) =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          getWorkerBackendSession({ sqlite }, attemptId)
-        );
+      const readBackend = (attemptId: string) => readAdmittedBackendSession(coreDb, attemptId);
       const readResident = (incarnationId: string) =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
             .get(incarnationId)
         );
       const readHarness = (incarnationId: string) =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare('SELECT * FROM harness_instance_records WHERE sandbox_runtime_id = ?')
             .all(incarnationId)
@@ -16297,13 +16297,11 @@ describe('createConfiguredTurnExecutor', () => {
         const history = store.getTurnEvents(first.entry.turnId);
         const prior = threadProof(coreDb, first.entry)!;
         expect(prior.launchId).toBe(first.launchId);
-        const original = readBackend(first.attemptId)!;
+        const original = (await readBackend(first.attemptId))!;
         const incarnation = nanoHostIncarnationIdFromBackendSessionId(original.backendSessionId);
         const readStorage = () =>
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            getWorkerStorageBinding({ sqlite }, prior.retainedStorage)
-          );
-        const storage = readStorage()!;
+          readFactoryStorageBinding(coreDb, prior.retainedStorage!.storageRef);
+        const storage = (await readStorage())!;
         expect(original.originPhysicalEpoch).toBe(former.physicalEpoch);
         expect(readResident(incarnation)).toBeDefined();
         expect(readHarness(incarnation)).not.toEqual([]);
@@ -16346,7 +16344,7 @@ describe('createConfiguredTurnExecutor', () => {
         const resident = readResident(incarnation);
         const harness = readHarness(incarnation);
         inspectWriter = ({ input, requestId }) => {
-          const observing = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          const observing = readTestEvidence(coreDb, (sqlite) =>
             getNanoHostRuntimeTarget({ sqlite }, former.targetId)
           );
           expect(observing).toMatchObject({ ready: true, physicalEpoch: epochC });
@@ -16430,9 +16428,9 @@ describe('createConfiguredTurnExecutor', () => {
             observedAt: new Date().toISOString(),
           });
           expect(
-            readAdmittedTestNanoHost(coreDb, (sqlite) =>
-              getNanoHostRuntimeTarget({ sqlite }, 'target_r0_foreign')
-            )
+            await readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', {
+              targetId: 'target_r0_foreign',
+            })
           ).toMatchObject({
             ready: true,
             predecessorFenced: true,
@@ -16478,7 +16476,7 @@ describe('createConfiguredTurnExecutor', () => {
           writerReleasedBy ??= epochC;
         }
         if (guard === 'watermark') {
-          const originHistory = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          const originHistory = readTestEvidence(coreDb, (sqlite) =>
             readNanoHostPhysicalEpochHistory(sqlite, {
               deploymentId: former.deploymentId,
               runtimeTargetId: former.targetId,
@@ -16540,7 +16538,7 @@ describe('createConfiguredTurnExecutor', () => {
             expect(readResident(incarnation)).toEqual(resident);
           }
           expect(readHarness(incarnation)).toEqual(harness);
-          expect(readStorage()).toEqual(storage);
+          expect(await readStorage()).toEqual(storage);
           expect(
             effects.some(
               ({ kind, input }) =>
@@ -16579,12 +16577,12 @@ describe('createConfiguredTurnExecutor', () => {
                 isRecord(input.storage) && input.storage.storageRef === storage.storageRef
             )
           ).toBe(false);
-          const retained = readStorage();
+          const retained = await readStorage();
           expect(retained).toMatchObject({
             storageRef: storage.storageRef,
             targets: storage.targets,
           });
-          const incomingBinding = readBackend(queued.attemptId)?.sandboxBindingRef;
+          const incomingBinding = (await readBackend(queued.attemptId))?.sandboxBindingRef;
           if (incomingBinding) expect(retained!.currentSandboxBindingRef).not.toBe(incomingBinding);
           return;
         }
@@ -16624,12 +16622,16 @@ describe('createConfiguredTurnExecutor', () => {
             (await joined!.complete()).startedTurns.map(({ handle }) => handle.turn.id)
           ).toEqual([queued.entry.turnId]);
           expect(store.getTurnById(queued.entry.turnId).status).toBe('completed');
-          expect(readBackend(queued.attemptId)?.originPhysicalEpoch).toBe(epochC);
+          expect((await readBackend(queued.attemptId))?.originPhysicalEpoch).toBe(epochC);
           expect(readResident(incarnation)).toMatchObject({ lifecycle_state: 'stopped' });
           expect(readHarness(incarnation)).toMatchObject([{ drain_state: "draining", operation_state: "settled" }]);
-          expect(readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-            .prepare("SELECT state FROM participant_launches WHERE sandbox_incarnation = ?")
-            .all(incarnation))).toEqual([{ state: "disposed" }]);
+          expect(
+            readTestEvidence(coreDb, (sqlite) =>
+              sqlite
+                .prepare('SELECT state FROM participant_launches WHERE sandbox_incarnation = ?')
+                .all(incarnation)
+            )
+          ).toEqual([{ state: 'disposed' }]);
         }
         expect(store.getTurnEvents(first.entry.turnId)).toEqual(history);
         expect(store.getTurnById(first.entry.turnId).status).toBe('completed');
@@ -16637,7 +16639,7 @@ describe('createConfiguredTurnExecutor', () => {
           const newIncarnation = String(creates[0]!.input.incarnationId);
           const current = readResident(newIncarnation);
           const currentHarness = readHarness(newIncarnation);
-          const currentStorage = readStorage();
+          const currentStorage = await readStorage();
           expect(current).toBeDefined();
           expect(currentHarness).not.toEqual([]);
           expect(currentStorage?.state).toBe('attached');
@@ -16658,23 +16660,21 @@ describe('createConfiguredTurnExecutor', () => {
             reconnectedReady ?? ready
           );
           expect(
-            readAdmittedTestNanoHost(reopened, (sqlite) =>
+            readTestEvidence(reopened, (sqlite) =>
               sqlite
                 .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
                 .get(newIncarnation)
             )
           ).toEqual(current);
           expect(
-            readAdmittedTestNanoHost(reopened, (sqlite) =>
+            readTestEvidence(reopened, (sqlite) =>
               sqlite
                 .prepare('SELECT * FROM harness_instance_records WHERE sandbox_runtime_id = ?')
                 .all(newIncarnation)
             )
           ).toEqual(currentHarness);
           expect(
-            readAdmittedTestNanoHost(reopened, (sqlite) =>
-              getWorkerStorageBinding({ sqlite }, { storageRef: storage.storageRef })
-            )
+            await readFactoryStorageBinding(reopened, storage.storageRef)
           ).toEqual(currentStorage);
           expect(outside.effects).toHaveLength(effectCount);
         }
