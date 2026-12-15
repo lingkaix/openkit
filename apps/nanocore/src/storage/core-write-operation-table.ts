@@ -294,13 +294,6 @@ export function deriveTableOriginalKey(
   if (command.operation === 'core-journal' && command.input.kind === 'host-desired-objects') {
     return deriveDesiredObjectOriginalKey(command.input.mutation);
   }
-  if (command.operation === 'core-journal' && command.input.kind === 'image-intent') {
-    return {
-      kind: 'host-desired-object',
-      scope: command.input.target.targetId,
-      key: command.input.objectId,
-    };
-  }
   if (command.operation === 'nanohost-owner') {
     const mutation = command.mutation;
     if (mutation.kind === 'runtime-target-close') {
