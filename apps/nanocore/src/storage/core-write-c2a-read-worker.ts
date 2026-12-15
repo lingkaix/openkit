@@ -16,6 +16,7 @@ import {
   type CleanupProjectionInput,
   projectRuntimeCleanupView,
 } from '../runtime/administrator-cleanup-view.js';
+import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
   isSchedulerExecutionBusyRefusal,
   listOpenSchedulerExecutionAttempts,
@@ -31,7 +32,10 @@ import {
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import { hasNanoHostAttemptPreEffectProof } from '../runtime/nanohost-attempt-recovery.js';
+import {
+  hasNanoHostAttemptPreEffectProof,
+  hasNanoHostUnusedFailedStartAnchorProof,
+} from '../runtime/nanohost-attempt-recovery.js';
 import {
   createNanoHostEffectRequest,
   nanoHostExactDeleteDigest,
@@ -74,6 +78,7 @@ import {
 } from './control-store-read-metadata.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
+  hasClosedNanoHostImageRefusalRelease,
   inspectAcceptedNanoHostFinalInDb,
   nanoHostTerminalReleaseWorkspaceStep,
   verifyNanoHostCleanupSubmitPlacement,
@@ -106,6 +111,7 @@ import {
   readNanoHostCleanupOnly,
   readNanoHostPhysicalCleanupReceipt,
   readNanoHostRecoveryLease,
+  readRestartUnusedNanoHostPreparation,
 } from './nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import {
@@ -566,7 +572,75 @@ const pairedQueries = {
     return evidence.proof.recoveryState === 'needs-evidence' ? attempt : null;
   },
 } as const;
-type OwnerQueries = typeof ownerQueries & typeof pairedQueries;
+type WorkspaceEvidence = NativeCorePair & { workspaceDb: WorkspaceDb };
+const workspaceQueries = {
+  'nanohost.core-workspace-image-release': (
+    { core, sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    original: ReturnType<typeof requireSchedulerExecutionAttempt>
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, original.attemptId);
+    return (
+      attempt.workspaceId === workspaceId &&
+      isDeepStrictEqual(attempt, original) &&
+      hasClosedNanoHostImageRefusalRelease(core, attempt, {
+        native: sqlite,
+        workspace: workspaceDb,
+      })
+    );
+  },
+  'nanohost.core-workspace-never-submitted': (
+    { core: coreDb, sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    original: ReturnType<typeof requireSchedulerExecutionAttempt>,
+    packageHash: string
+  ) => {
+    if (original.workspaceId !== workspaceId) return false;
+    const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, original);
+    const attempt = attempts.find((row) => row.attemptId === original.attemptId);
+    if (!attempt?.inputRef || !isDeepStrictEqual(attempt, original)) return false;
+    const pkg = requireAgentEnvironmentPackageSnapshot(
+      workspaceDb,
+      workspaceId,
+      attempt.inputRef
+    ).snapshot;
+    if (commandInputHash(pkg) !== packageHash) return false;
+    const launchId = attempt.launchId;
+    const owner = { sqlite };
+    if (
+      attempts.some(
+        (sibling, index) =>
+          sibling.attemptId !== attempt.attemptId &&
+          (!isSchedulerExecutionBusyRefusal(sibling) ||
+            index >= attempts.indexOf(attempt) ||
+            sibling.createdAt > attempt.createdAt ||
+            !hasNanoHostAttemptPreEffectProof(coreDb, sibling.attemptId, owner))
+      )
+    )
+      return false;
+    if (
+      sqlite
+        .prepare(`SELECT 1 FROM worker_backend_sessions
+          WHERE (turn_id = ? OR launch_id = ?) AND attempt_id <> ? LIMIT 1`)
+        .get(attempt.turnId, launchId, attempt.attemptId)
+    )
+      return false;
+    if (
+      sqlite
+        .prepare(`SELECT 1 FROM worker_control_records WHERE turn_id = @turn
+        UNION ALL SELECT 1 FROM worker_control_rejected_evidence WHERE turn_id = @turn
+        UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints WHERE turn_id = @turn LIMIT 1`)
+        .get({ turn: attempt.turnId })
+    )
+      return false;
+    return attempt.terminalCause === 'restart-before-effects'
+      ? hasNanoHostAttemptPreEffectProof(coreDb, attempt.attemptId, owner) ||
+          readRestartUnusedNanoHostPreparation(coreDb, sqlite, workspaceDb, pkg, attempt)?.session
+            .state === 'cleaned'
+      : hasNanoHostUnusedFailedStartAnchorProof(coreDb, workspaceDb, pkg, attempt.attemptId, owner);
+  },
+} as const;
+type OwnerQueries = typeof ownerQueries & typeof pairedQueries & typeof workspaceQueries;
 export type OwnerReadQueries = {
   readonly [Name in keyof OwnerQueries]: {
     readonly params: Parameters<OwnerQueries[Name]> extends [unknown, ...infer Args]
@@ -689,9 +763,10 @@ function executeSnapshot(
   opening: VerifiedReadOpening,
   request: BoundedSnapshotReadRequest,
   readerGeneration: ReaderGeneration,
-  corePeer?: VerifiedReadOpening
+  [corePeer, workspacePeer]: readonly (VerifiedReadOpening | undefined)[]
 ) {
-  if (Object.hasOwn(pairedQueries, request.queryName)) {
+  const withWorkspace = Object.hasOwn(workspaceQueries, request.queryName);
+  if (withWorkspace || Object.hasOwn(pairedQueries, request.queryName)) {
     const root = opening.dataRoot;
     if (
       !corePeer ||
@@ -703,7 +778,9 @@ function executeSnapshot(
     )
       return { state: 'failed-verification' as const, reason: 'Invalid Native/Core pair.' };
     const params = request.params;
-    const query = pairedQueries[request.queryName as keyof typeof pairedQueries];
+    const query = withWorkspace
+      ? workspaceQueries[request.queryName as keyof typeof workspaceQueries]
+      : pairedQueries[request.queryName as keyof typeof pairedQueries];
     return runInVerifiedShortSnapshot(
       corePeer,
       corePeer.openingGeneration,
@@ -713,15 +790,32 @@ function executeSnapshot(
           opening,
           request.expectedOpeningGeneration,
           request.deadline,
-          (sqlite) => ({
-            state: 'value',
-            openingGeneration: opening.openingGeneration,
-            readerGeneration,
-            value: Reflect.apply(query, undefined, [
-              { core: bindCoreSqlite(coreSqlite, root), sqlite },
-              ...params,
-            ]),
-          })
+          (sqlite) => {
+            const execute = (workspaceDb?: WorkspaceDb) => ({
+              state: 'value' as const,
+              openingGeneration: opening.openingGeneration,
+              readerGeneration,
+              value: Reflect.apply(query, undefined, [
+                { core: bindCoreSqlite(coreSqlite, root), sqlite, workspaceDb },
+                ...params,
+              ]),
+            });
+            if (!withWorkspace) return execute();
+            const workspaceId = params[0];
+            if (
+              !workspacePeer ||
+              typeof workspaceId !== 'string' ||
+              workspacePeer.dataRoot !== root ||
+              workspacePeer.path !== workspaceDbPath(root, workspaceId)
+            )
+              return { state: 'failed-verification' as const, reason: 'Invalid Workspace peer.' };
+            return runInVerifiedShortSnapshot(
+              workspacePeer,
+              workspacePeer.openingGeneration,
+              request.deadline,
+              (workspace) => execute(bindWorkspaceSqlite(workspace, root, workspaceId))
+            );
+          }
         )
     );
   }
@@ -836,7 +930,7 @@ export type CoreWriteReadWorkerRequest =
       readonly kind: 'read-snapshot';
       readonly id: number;
       readonly request: BoundedSnapshotReadRequest;
-      readonly corePeer?: VerifiedReadOpening;
+      readonly peers: readonly VerifiedReadOpening[];
     }
   | {
       readonly kind: 'read-capture-gate';
@@ -969,17 +1063,16 @@ export function createCoreWriteReadWorkerState(
         activeReads += 1;
         const rg = allocateReaderGeneration();
         try {
-          const peer = message.corePeer && openings.get(message.corePeer.databaseKey);
-          const result = executeSnapshot(
-            opening,
-            message.request,
-            rg,
-            peer &&
-              peer.openingGeneration === message.corePeer?.openingGeneration &&
-              peer.identity === message.corePeer.identity
+          const peers = message.peers.map((expected) => {
+            const peer = openings.get(expected.databaseKey);
+            return peer &&
+              peer.openingGeneration === expected.openingGeneration &&
+              peer.identity === expected.identity &&
+              peer.path === expected.path
               ? peer
-              : undefined
-          );
+              : undefined;
+          });
+          const result = executeSnapshot(opening, message.request, rg, peers);
           return {
             kind: 'read-snapshot-reply',
             id: message.id,

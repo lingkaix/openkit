@@ -1158,7 +1158,7 @@ async function replayTaskModeCommand(
  * @throws TurnStartValidationError when retained owners contradict the recovery proof.
  */
 async function publishCheckpointNeverSubmittedFailure(input: TaskCheckpointOwners): Promise<void> {
-  if (!hasTaskCheckpointNeverSubmittedProof(input)) return;
+  if (!(await hasTaskCheckpointNeverSubmittedProof(input))) return;
   const turn = readTaskCheckpointProof(() => input.store.getTurnById(input.checkpoint.turnId));
   await terminalizeGovernedWorkerTurn({
     store: input.store,
@@ -1223,18 +1223,22 @@ function readTaskCheckpointProof<Value>(read: () => Value): Value {
 }
 
 /** Checks the exact accepted failed-start alternative without granting any write authority. */
-function hasTaskCheckpointNeverSubmittedProof(input: TaskCheckpointOwners): boolean {
+function hasTaskCheckpointNeverSubmittedProof(input: TaskCheckpointOwners): Promise<boolean> {
   const { coreDb, store, workspaceDb, checkpoint } = input;
-  return readTaskCheckpointProof(() =>
-    hasWorkerCheckpointNeverSubmittedProof(coreDb, store, workspaceDb, checkpoint)
+  return hasWorkerCheckpointNeverSubmittedProof(coreDb, store, workspaceDb, checkpoint).catch(
+    (error) => {
+      throw taskCheckpointRecoveryRefusal(error);
+    }
   );
 }
 
 /** Reads the exact retained terminal outcome under the typed checkpoint boundary. */
-function readTaskCheckpointStopReason(input: TaskCheckpointOwners): StopReason {
+function readTaskCheckpointStopReason(input: TaskCheckpointOwners): Promise<StopReason> {
   const { coreDb, store, workspaceDb, checkpoint } = input;
-  return readTaskCheckpointProof(() =>
-    recoverWorkerCheckpointStopReason(coreDb, store, workspaceDb, checkpoint)
+  return recoverWorkerCheckpointStopReason(coreDb, store, workspaceDb, checkpoint).catch(
+    (error) => {
+      throw taskCheckpointRecoveryRefusal(error);
+    }
   );
 }
 
@@ -1251,7 +1255,7 @@ async function recoverReplayWorkerCheckpoint(
   if (!checkpoint) return;
   const input = { ...owners, checkpoint };
   if (
-    hasTaskCheckpointNeverSubmittedProof(input) ||
+    (await hasTaskCheckpointNeverSubmittedProof(input)) ||
     readTaskCheckpointProof(() =>
       listSchedulerExecutionAttemptsForTurn(coreDb, checkpoint).some(
         (attempt) => attempt.terminalCause === 'restart-before-effects'
@@ -1415,7 +1419,7 @@ async function projectDirectTaskModeCheckpoint(
   const recoveringAcceptedFinalStatus =
     stage === 'running_worker' && checkpoint.stopReason === null;
 
-  const stopReason = readTaskCheckpointStopReason(input);
+  const stopReason = await readTaskCheckpointStopReason(input);
   if (recoveringAcceptedFinalStatus) {
     const contextAssembly = parseWorkerCheckpointContextAssembly(checkpoint.diagnosticsSummary);
     evidence = {
@@ -1840,7 +1844,7 @@ async function classifyConversationWorkerCheckpoint(
     return 'live';
   }
   const conversationTurn = input.store.getTurnById(checkpoint.turnId);
-  const neverSubmitted = hasTaskCheckpointNeverSubmittedProof(input);
+  const neverSubmitted = await hasTaskCheckpointNeverSubmittedProof(input);
   if (neverSubmitted) {
     const resultItem = conversationTurn.items.find(
       (item) => item.id === deriveEntityId('it', ['worker-result', conversationTurn.id])
@@ -1855,7 +1859,7 @@ async function classifyConversationWorkerCheckpoint(
       throw directTaskModeRecoveryError('The conversation Worker result is contradictory.');
     await publishCheckpointNeverSubmittedFailure(input);
   }
-  const stopReason = readTaskCheckpointStopReason(input);
+  const stopReason = await readTaskCheckpointStopReason(input);
   if (neverSubmitted)
     await persistConversationWorkerResultItem(
       input.store,
@@ -6492,12 +6496,12 @@ export function createTaskStartOperation({
                     if (
                       checkpoint?.stage !== 'running_worker' ||
                       checkpoint.stopReason !== null ||
-                      !hasTaskCheckpointNeverSubmittedProof({
+                      !(await hasTaskCheckpointNeverSubmittedProof({
                         coreDb,
                         store,
                         workspaceDb,
                         checkpoint,
-                      })
+                      }))
                     )
                       throw directTaskModeRecoveryError(
                         'The original Task worker closeout failed.'
