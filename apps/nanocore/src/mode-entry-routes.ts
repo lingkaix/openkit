@@ -143,7 +143,10 @@ import {
   type InflightIdempotentCommand,
   runIdempotentCommand,
 } from './runtime/idempotent-command.js';
-import { listResidentWorkers, observeResidentWorker } from './runtime/nanohost-attempt-records.js';
+import {
+  listResidentWorkers,
+  type readResidentWorker,
+} from './runtime/nanohost-attempt-records.js';
 import { TurnStartValidationError } from './runtime/orchestrator.js';
 import { PendingRequestCommandError } from './runtime/pending-request-error.js';
 import {
@@ -215,6 +218,7 @@ import {
 } from './storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
+import { requireNanoHostSnapshot } from './storage/nanohost-observation.js';
 import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
 
 import {
@@ -3112,6 +3116,7 @@ export function createConversationService({
     workspaceId: string,
     requestedThreadId: string | null,
     userId: string,
+    resident: ReturnType<typeof readResidentWorker>,
     readSteer?: (
       target: import('./runtime/types.js').TaskSteerRunTarget
     ) => import('./runtime/types.js').TaskSteerAvailability
@@ -3227,10 +3232,7 @@ export function createConversationService({
           (cut) => cut.activeTurn()?.record
         )
       : undefined;
-    const resident =
-      requestedThreadId && coreDb
-        ? observeResidentWorker(coreDb, { workspaceId, threadId: requestedThreadId })
-        : null;
+
     for (const session of resident ? [resident] : []) {
       const manifest = snapshot.agentManifests.find((entry) => entry.id === session.agentId);
       if (!manifest) continue;
@@ -3347,7 +3349,7 @@ export function createConversationService({
   }
 
   /** Reads the context-sensitive catalog after native Workspace and optional Thread admission. */
-  function targets(
+  async function targets(
     store: FsStore,
     input: { workspaceId: string; threadId?: string | undefined },
     actor: Actor,
@@ -3355,12 +3357,21 @@ export function createConversationService({
       target: import('./runtime/types.js').TaskSteerRunTarget
     ) => import('./runtime/types.js').TaskSteerAvailability
   ) {
+    const resident =
+      input.threadId && coreDb
+        ? await getControlStoreWorkerClient().readNanoHostSnapshot(
+            coreDb.dataRoot,
+            'nanohost.resident-worker',
+            [{ workspaceId: input.workspaceId, threadId: input.threadId }]
+          )
+        : null;
     store.getWorkspace(input.workspaceId);
     return conversationTargetCatalog(
       store,
       input.workspaceId,
       input.threadId ?? null,
       actor.userId,
+      resident?.state === 'ready' ? resident.value : null,
       readSteer
     );
   }
@@ -3421,6 +3432,12 @@ export function createConversationService({
     ): Promise<ConversationCommandResult> {
       // The request keeps its original command identity while continuation selects the linked storage segment.
       const requestedThreadId = threadId;
+      const resident =
+        coreDb && chatInput.targetRef.startsWith('running-worker:')
+          ? await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [
+              { workspaceId, threadId },
+            ])
+          : null;
       // A missing receipt cannot make an existing provider attempt fresh through changed routing.
       const providerTurnId = providerChatTurnId(
         triggerActor,
@@ -3473,7 +3490,8 @@ export function createConversationService({
         store,
         workspaceId,
         threadId,
-        actorId
+        actorId,
+        resident
       ).targets.find((candidate) => candidate.targetRef === chatInput.targetRef);
       if (!acceptedTarget) {
         throw new TurnStartValidationError(
@@ -3579,11 +3597,25 @@ export function createConversationService({
           }
         : {};
       if (filePayloadPaths) {
+        if (resident) {
+          const current = await requireNanoHostSnapshot(coreDb!, 'nanohost.resident-worker', [
+            { workspaceId, threadId },
+          ]);
+          if (!isDeepStrictEqual(current, resident))
+            throw new TurnStartValidationError(
+              'target_unavailable',
+              'The selected Worker changed during file transfer.',
+              409
+            );
+          files!.assertCurrent();
+          store.assertThreadIdle(workspaceId, threadId);
+        }
         const currentTarget = conversationTargetCatalog(
           store,
           workspaceId,
           threadId,
-          actorId
+          actorId,
+          resident
         ).targets.find((candidate) => candidate.targetRef === acceptedTarget.targetRef);
         if (!currentTarget || currentTarget.availability !== 'available')
           throw new TurnStartValidationError(
@@ -4051,6 +4083,7 @@ export function createConversationService({
             .filter((row) => !row.occupied && row.state === 'claimed')
             .find(
               (candidate) =>
+                candidate.id === resident?.id &&
                 candidate.threadId &&
                 `running-worker:${encodeURIComponent(candidate.threadId)}:${encodeURIComponent(candidate.agentId)}` ===
                   acceptedTarget.targetRef
