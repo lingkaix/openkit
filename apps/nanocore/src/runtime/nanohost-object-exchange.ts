@@ -673,9 +673,7 @@ export interface NanoHostObjectExchange {
     predicate: (status: HostObjectStatus, record: StoredNanoHostDesiredObject) => boolean,
     signal?: AbortSignal
   ): Promise<HostObjectStatus>;
-  /** Notifies waiters that a Host session has reached ready state (00:54Z SUP-ANSWER). */
-  notifySessionReady(): void;
-  /** Waits until a Host session is ready before recovery decisions read Host-owned object state (R5, 00:54Z). */
+  /** Waits until the current Host session completes its first accepted Sync before recovery reads Host-owned state (R5, 00:54Z/01:43Z). */
   waitForSessionReady(signal?: AbortSignal): Promise<void>;
   /** Durably admits one image object (idempotent by objectId; persists build input blob; never waits). */
   admitImageObject(request: HostImageAdmitRequest): Promise<HostImageAdmitResult>;
@@ -748,15 +746,28 @@ export function createNanoHostObjectExchange(
   /** Waiters receive committed worker records directly with zero Main-thread SQLite reads (B-P5 / R9). */
   const waiters = new Map<string, Set<(record: StoredNanoHostDesiredObject) => void>>();
   const readyWaiters = new Set<() => void>();
+  let lastAcceptedSyncSessionKey: string | null = null;
 
-  function notifySessionReady(): void {
+  function sessionSyncKey(readiness: NanoHostExchangeReadiness | null): string | null {
+    if (!readiness) return null;
+    return `${readiness.targetId}:${readiness.physicalEpoch}:${readiness.connectionGeneration}`;
+  }
+
+  function isCurrentSessionSyncReady(): boolean {
+    if (lastAcceptedSyncSessionKey === null) return false;
+    const currentKey = sessionSyncKey(deps.readCurrentReadiness());
+    return currentKey !== null && currentKey === lastAcceptedSyncSessionKey;
+  }
+
+  function notifyAcceptedSyncReady(readiness: NanoHostExchangeReadiness): void {
+    lastAcceptedSyncSessionKey = sessionSyncKey(readiness);
     if (readyWaiters.size === 0) return;
     for (const resolve of [...readyWaiters]) resolve();
     readyWaiters.clear();
   }
 
   function waitForSessionReady(signal?: AbortSignal): Promise<void> {
-    if (deps.readCurrentReadiness() !== null) return Promise.resolve();
+    if (isCurrentSessionSyncReady()) return Promise.resolve();
     if (signal?.aborted) {
       return Promise.reject(
         signal.reason instanceof Error ? signal.reason : new Error('Wait for Host ready aborted.')
@@ -777,7 +788,7 @@ export function createNanoHostObjectExchange(
       };
       readyWaiters.add(onReady);
       signal?.addEventListener('abort', onAbort, { once: true });
-      if (deps.readCurrentReadiness() !== null) {
+      if (isCurrentSessionSyncReady()) {
         readyWaiters.delete(onReady);
         onReady();
       }
@@ -1991,7 +2002,7 @@ export function createNanoHostObjectExchange(
     if (inventory.health.status === 'healthy') {
       deps.onHealthySync(readiness, observedAt);
     }
-    notifySessionReady();
+    notifyAcceptedSyncReady(readiness);
 
     for (const record of notifiedRecordsById.values()) {
       notifyWaiters(readiness.targetId, structuredClone(record));
@@ -3802,7 +3813,6 @@ export function createNanoHostObjectExchange(
     readDesiredSet,
     readHostCensus,
     waitForObjectStatus,
-    notifySessionReady,
     waitForSessionReady,
     admitImageObject,
     readImageObjectStatus,

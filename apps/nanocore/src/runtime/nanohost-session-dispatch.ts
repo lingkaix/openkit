@@ -1353,7 +1353,6 @@ export function createNanoHostSessionDispatch(
       readyPhysicalConnections.set(physicalConnection, acceptedReadiness);
       currentReadiness = acceptedReadiness;
       refreshHostLeaseTimer(runtimeTarget, observation.observedAt);
-      objectExchange.notifySessionReady();
     },
 
     async route(physicalConnection, request) {
