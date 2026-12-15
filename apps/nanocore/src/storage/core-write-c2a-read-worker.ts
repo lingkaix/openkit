@@ -14,13 +14,18 @@ import {
   type CleanupProjectionInput,
   projectRuntimeCleanupView,
 } from '../runtime/administrator-cleanup-view.js';
-import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
+import {
+  isSchedulerExecutionBusyRefusal,
+  listSchedulerExecutionAttemptsForTurn,
+  requireSchedulerExecutionAttempt,
+} from '../runtime/execution-attempt-records.js';
 import {
   readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
+import { hasNanoHostAttemptPreEffectProof } from '../runtime/nanohost-attempt-recovery.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import { listWorkerControlRejectedEvidenceForWorkspace } from '../runtime/worker-control-rejected-evidence.js';
 import {
@@ -75,6 +80,7 @@ import {
   readStagedServerWork,
 } from './server-work-intents.js';
 import {
+  readTaskNativeExecution,
   readTaskRetirementAddressesForHarnessClose,
   readTaskRetirementAddressesForJ2,
   readTaskRetirementAddressesForSandboxStop,
@@ -129,6 +135,14 @@ const ownerQueries = {
     page: Parameters<typeof pageAttentionForRecipientInDb>[2]
   ) => pageAttentionForRecipientInDb(sqlite, userId, page, () => true),
   'nanohost.available': (_db: Database.Database) => true,
+  'nanohost.turn-effects': (sqlite: Database.Database, turnId: string) =>
+    readTaskNativeExecution(sqlite, turnId, () => true),
+  'nanohost.report-owner': (sqlite: Database.Database, launchId: string) =>
+    drizzle(sqlite).all<{ attemptId: string; packageId: string }>(sql`
+ SELECT p.attempt_id AS attemptId,w.package_snapshot_id AS packageId
+ FROM participant_launches p JOIN worker_backend_sessions w ON p.attempt_id=w.attempt_id
+ AND w.launch_id=p.launch_id AND w.workspace_id=p.workspace_id AND w.thread_id=p.thread_id AND w.turn_id=p.turn_id
+ WHERE p.launch_id=${launchId} AND p.state IN ('claimed','closing') LIMIT 2`),
   'nanohost.idle-creator': (
     sqlite: Database.Database,
     session: Parameters<ReturnType<typeof createNanoHostCoreReads>['readCreator']>[0]
@@ -218,6 +232,23 @@ const ownerQueries = {
 
 type NativeCorePair = { core: CoreDb; sqlite: Database.Database };
 const pairedQueries = {
+  'nanohost.core-task-execution': (
+    { core, sqlite }: NativeCorePair,
+    scope: Parameters<typeof listSchedulerExecutionAttemptsForTurn>[1]
+  ) => {
+    const attempts = listSchedulerExecutionAttemptsForTurn(core, scope).filter(
+      (attempt) => !isSchedulerExecutionBusyRefusal(attempt)
+    );
+    const [attempt] = attempts;
+    const effects =
+      attempts.length > 1 ||
+      readTaskNativeExecution(
+        sqlite,
+        scope.turnId,
+        () => !attempt || hasNanoHostAttemptPreEffectProof(core, attempt.attemptId, { sqlite })
+      );
+    return { attempt, effects };
+  },
   'nanohost.core-cleanup-view': (
     { core, sqlite }: NativeCorePair,
     params: CleanupProjectionInput

@@ -1,5 +1,3 @@
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   type InterruptedWorkerRetryDecision,
   resolveInterruptedWorkerRetryWorkspaceDecision,
@@ -1181,12 +1179,10 @@ export async function publishRecoveredWorkerReport(
   packageId?: string,
   turnId?: string
 ) {
-  const read = getControlStoreWorkerClient().readAdmittedNanoHost(core.dataRoot, (sqlite) =>
-    drizzle(sqlite).all<{ attemptId: string; packageId: string }>(sql`
- SELECT p.attempt_id AS attemptId,w.package_snapshot_id AS packageId
- FROM participant_launches p JOIN worker_backend_sessions w ON p.attempt_id=w.attempt_id
- AND w.launch_id=p.launch_id AND w.workspace_id=p.workspace_id AND w.thread_id=p.thread_id AND w.turn_id=p.turn_id
- WHERE p.launch_id=${launchId} AND p.state IN ('claimed','closing') LIMIT 2`)
+  const read = await getControlStoreWorkerClient().readNanoHostSnapshot(
+    core.dataRoot,
+    'nanohost.report-owner',
+    [launchId]
   );
   if (read.state !== 'ready' || read.value.length !== 1)
     throw new Error('Missing Worker report owner.');
