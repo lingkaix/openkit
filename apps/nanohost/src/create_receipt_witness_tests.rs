@@ -2185,7 +2185,7 @@ pub(crate) fn start(
 
 // Standalone Stop witnesses start after an earlier physical Create. Recover through T17,
 // retaining the original release deadline even when the reducer has already spent part of it.
-pub(crate) fn start_stop(session: &mut SessionControlLoop, action: Dispatch) -> DispatchedAttempt {
+pub(crate) fn grant_stop(session: &mut SessionControlLoop, action: Dispatch) -> (AttemptGrant, AttemptLoans) {
     let Dispatch::StopObject { id, kind, spec, attempt, deadline_ms } = action else {
         panic!("expected a Stop");
     };
@@ -2207,6 +2207,11 @@ pub(crate) fn start_stop(session: &mut SessionControlLoop, action: Dispatch) -> 
     }).unwrap_or_else(|| panic!("no Stop grant for {id}: {:?}", status.objects));
     assert_eq!(grant.op, AttemptOp::StopObject);
     assert_eq!(session.control.kernel_exec_id_for(&grant.key), Some(attempt));
+    (grant, loans)
+}
+
+pub(crate) fn start_stop(session: &mut SessionControlLoop, action: Dispatch) -> DispatchedAttempt {
+    let (grant, loans) = grant_stop(session, action);
     let observed = DispatchedAttempt::from(&grant);
     let spawn = ControlAction::SpawnAttempt { grant, loans };
     assert!(session.apply_control_actions(vec![spawn], None, None).is_ok());

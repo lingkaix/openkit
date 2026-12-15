@@ -263,6 +263,11 @@ async fn cleanup_error_cannot_report_clean_success() {
 
 fn settled_stop(s: &mut SessionControlLoop, generation: u64) -> Vec<ControlAction> {
     resident(s, "native-a".into());
+    let actions = withdraw(s);
+    assert!(actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { grant, .. }
+        if grant.op == AttemptOp::StopObject && grant.spec["storage"]["attachmentGeneration"] == 1)));
+    // Settle after the grant so the worker reads the proof. A preseeded
+    // proof is handled by the control loop without a Stop attempt.
     let key = ReceiptKey::Stop {
         delete_request_id: "12".repeat(32), sandbox_id: ID.into(), incarnation_id: ID.into(),
     };
@@ -271,9 +276,6 @@ fn settled_stop(s: &mut SessionControlLoop, generation: u64) -> Vec<ControlActio
         storage_ref: "storage-one".into(), scope_digest: format!("sha256:{}", "b".repeat(64)),
         attachment_generation: generation, outcome_digest: format!("sha256:{}", "c".repeat(64)),
     }).unwrap();
-    let actions = withdraw(s);
-    assert!(actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { grant, .. }
-        if grant.op == AttemptOp::StopObject && grant.spec["storage"]["attachmentGeneration"] == 1)));
     actions
 }
 

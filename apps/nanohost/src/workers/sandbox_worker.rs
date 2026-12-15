@@ -3279,7 +3279,7 @@ mod tests {
             },
             clock.now(),
         );
-        let spec = valid_sandbox_spec(prior_epoch, "inc-prior-1");
+        let spec = valid_sandbox_spec(prior_epoch, "sbx-prior");
         let desired = HostDesiredSet {
             schema_version: 1,
             revision: 1,

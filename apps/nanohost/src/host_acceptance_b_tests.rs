@@ -404,11 +404,6 @@ fn settled_stop_readback_does_not_queue_behind_attempt_work() {
                 delete_request_id: object.spec["deleteRequestId"].as_str().unwrap().into(),
                 sandbox_id: ID.into(), incarnation_id: ID.into(),
             };
-            session.shared_receipts.seed_admitted_for_test(&key).unwrap();
-            session.shared_receipts.seed_settled_for_test(&key, GuardedReceiptSettlement::StopDeleted {
-                storage_ref: "volume-new".into(), scope_digest: format!("sha256:{}", "b".repeat(64)),
-                attachment_generation: 1, outcome_digest: format!("sha256:{}", "c".repeat(64)),
-            }).unwrap();
             let (entered, ready) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel::<()>();
             let worker = tokio::task::spawn_blocking(move || {
@@ -416,9 +411,17 @@ fn settled_stop_readback_does_not_queue_behind_attempt_work() {
                 let _ = wait.recv_timeout(LIMIT);
             });
             ready.await.unwrap();
-            crate::boundary_tests::create_receipt_witness_tests::start_stop(&mut session, Dispatch::StopObject {
+            let (grant, loans) = crate::boundary_tests::create_receipt_witness_tests::grant_stop(&mut session, Dispatch::StopObject {
                 id: object.id, kind: object.kind, spec: object.spec, attempt: 2, deadline_ms: 120_000,
             });
+            // Make the proof visible only after the loop has granted Stop.
+            session.shared_receipts.seed_admitted_for_test(&key).unwrap();
+            session.shared_receipts.seed_settled_for_test(&key, GuardedReceiptSettlement::StopDeleted {
+                storage_ref: "volume-new".into(), scope_digest: format!("sha256:{}", "b".repeat(64)),
+                attachment_generation: 1, outcome_digest: format!("sha256:{}", "c".repeat(64)),
+            }).unwrap();
+            let spawn = ControlAction::SpawnAttempt { grant, loans };
+            assert!(session.apply_control_actions(vec![spawn], None, None).is_ok());
             let read = timeout(Duration::from_secs(1), next_exit(&mut session)).await;
             drop(release);
             worker.await.unwrap();
