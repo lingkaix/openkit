@@ -56,7 +56,12 @@ export function checkSessionRules(file, source, text, closing, imports, flag) {
       if (name === 'run_sessions' && begin >= 0)
         cleanup(body.slice(begin, end < 0 ? undefined : end), start + begin);
     }
-    if (file === 'session/nanocore_session.rs' && name === 'spawn_guarded_attempt_task') return;
+    if (file === transport && name === 'spawn_guarded_attempt_task') return;
+    // Even an otherwise guarded task must not create its own second guard.
+    for (const m of body.matchAll(/\b(\w+)\s*(?:::\s*(?:<[^;{}]+>\s*::\s*)?new\b|\{)/g)) {
+      if ((aliases.get(m[1]) ?? m[1]).split('::').at(-1) === 'AttemptTaskGuard')
+        flag('SC3', start + m.index, 'only spawn_guarded_attempt_task may construct AttemptTaskGuard');
+    }
     for (const call of body.matchAll(/\b(\w+)\s*\(/g)) {
       const target = (aliases.get(call[1]) ?? call[1]).split('::').at(-1);
       if (!['spawn', 'spawn_local', 'spawn_epoch_standing_task'].includes(target)) continue;
@@ -104,6 +109,14 @@ export const sessionRuleSamples = [
     'SC3', 'observe/live_inspection.rs', close('self.current.' + method + '();'),
     close('self.alive.store(false, Ordering::Release);'),
   ]),
+  ['SC3', transport, 'fn spawn_commit_readiness() { let guard = AttemptTaskGuard::new(live); }',
+    'fn spawn_guarded_attempt_task<T>() { let guard = AttemptTaskGuard::new(live); }'],
+  ['SC3', transport, 'use self::AttemptTaskGuard as Guard; fn task() { Guard::new(live); }',
+    'fn task() { spawn_guarded_attempt_task(live); }'],
+  ['SC3', transport, 'fn task() { let guard = AttemptTaskGuard { live }; }',
+    'fn task() { guard.finish(result); }'],
+  ['SC3', driver, 'fn spawn_guarded_attempt_task() { session::AttemptTaskGuard::new(live); }',
+    'fn commit() { established.spawn_commit_readiness(work); }'],
   ['SC3', transport, 'fn handshake() { tokio::spawn(job); }',
     'fn handshake() { spawn_guarded_attempt_task(job); }'],
   ['SC3', driver, 'use tokio::spawn as launch; fn run_attempt() { launch(job); }',

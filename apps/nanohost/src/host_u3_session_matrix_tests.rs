@@ -322,3 +322,96 @@ async fn finish(host: &mut Host) {
         _ = until(|| points::outer_session_reconnect_decision_count() > 0) => {},
     }
 }
+
+// Round 1: the first end includes its class, even when the detector
+// cannot finish notifying waiters. These supplement the original 186 keys.
+async fn terminal_exchange(publish: Option<bool>) {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("cr2-terminal");
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    // Unlike the single-dial matrix fixture, serve a healthy successor so
+    // that a wrong retry is visible both at accept and at SessionConnected.
+    let peer = CorePeer::start(|request, _| {
+        if request.connection == 0 {
+            Reply::Status(400)
+        } else {
+            exchange(request, 2, &[])
+        }
+    }).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let observer = publish.map(|after| {
+        let (guard, pause) = points::arm_session_end_publish(after);
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            assert!(pause.wait_arrived_blocking(LIMIT), "exchange end did not reach pause");
+            std::thread::sleep(Duration::from_millis(900));
+            pause.release();
+        })
+    });
+    let terminal = match timeout(
+        Duration::from_millis(1800),
+        host.future.as_mut().unwrap().as_mut(),
+    ).await {
+        Ok(result) => {
+            assert!(result.is_err(), "unexpected successful Host exit");
+            true
+        }
+        Err(_) => false,
+    };
+    if let Some(observer) = observer {
+        observer.await.unwrap();
+    }
+    let first = points::first_session_end();
+    let retries = points::outer_session_reconnect_decision_count();
+    let dials = peer.dials.lock().unwrap().len();
+    let connected = points::observed_session_connected_generations();
+    let pause = match publish {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    println!(
+        "U3 case=paused-{pause} first_end={first:?} terminal={terminal} restarts={retries} dials={dials} Connected={connected:?}"
+    );
+    assert_eq!(first, Some(("object exchange rejected", true)));
+    assert_eq!((terminal, retries, dials, connected), (true, 0, 1, vec![1]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round1_exchange_400_before_publish() {
+    terminal_exchange(Some(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round1_exchange_400_after_publish() {
+    terminal_exchange(Some(true)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round1_exchange_400_unpaused() {
+    terminal_exchange(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round1_readiness_503_first_end() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("cr2-readiness-end");
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let peer = CorePeer::start_scripted(0, |_, _| Reply::Status(503)).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let result = timeout(LIMIT, host.future.as_mut().unwrap().as_mut())
+        .await.expect("terminal readiness rejection");
+    assert!(result.is_err());
+    assert!(peer.seen().iter().any(|request| request.path == READINESS));
+    assert!(points::observed_session_connected_generations().is_empty());
+    assert_eq!(persisted_readiness(&receipts), 0);
+    let first = points::first_session_end();
+    println!("U3 case=readiness-503 first_end={first:?}");
+    assert_eq!(first, Some(("outer-session readiness rejected", true)));
+}
