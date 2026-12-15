@@ -78,7 +78,7 @@ import type { NanoHostTransportTokenRecord } from '../auth/nanohost-transport-to
 import { type DataRootLock, retainDataRootLock } from '../bootstrap/lock.js';
 import { assertScopeAdmitted } from '../bootstrap/readiness.js';
 import type { DiscordChannelOwners } from '../channel-services.js';
-import { BootConfigError } from '../config/mode.js';
+
 import { KernelCommandError } from '../generative-kernel/errors.js';
 import {
   type ControlAppInput,
@@ -1090,14 +1090,6 @@ function isControlCapacityCommand(command: ControlWorkerCommand): boolean {
 // Physical host disposal never releases a logical Workspace exclusion.
 const workspaceMutationOwners = new Map<string, WorkspaceMutationScope>();
 type UserQuery = Extract<keyof CoreWriteReadQueryMap, `user.${string}`>;
-export interface UserSnapshot {
-  readonly dataRoot: string;
-  readonly userId: string;
-  read<Name extends UserQuery>(
-    name: Name,
-    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
-  ): Promise<CoreWriteReadQueryMap[Name]['result']>;
-}
 
 // The public port is closed: adding a class method does not grant callers a new operation.
 type ControlStorePort = Pick<
@@ -1143,7 +1135,7 @@ type ControlStorePort = Pick<
   | 'bindNanoHostOwner'
   | 'readNanoHostSnapshot'
   | 'readServerWorkSnapshot'
-  | 'bindUserSnapshot'
+  | 'readUserSnapshot'
   | 'readCoreSnapshotAtRoot'
   | 'readWorkspaceSnapshotAtRoot'
   | 'nanoHostEpochKernel'
@@ -3328,107 +3320,107 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   readonly readWorkspaceSnapshotAtRoot = this.#entry.readWorkspaceSnapshotAtRoot;
   readonly readNanoHostSnapshot = this.#entry.readNanoHostSnapshot;
 
-  /** Preserve synchronous existing-only absence; join any already pending first OPEN. */
-  bindUserSnapshot(
+  /** Join the original User OPEN. Absence is distinct from an uncertain or retired opening. */
+  async readUserSnapshot<Name extends UserQuery>(
     dataRoot: string,
     userId: string,
-    options: { readonly existingOnly?: true } = {}
-  ): Promise<UserSnapshot> | undefined {
-    options = freezeEntry(options);
+    queryName: Name,
+    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+  ): Promise<StorageResult<'user', CoreWriteReadQueryMap[Name]['result']>> {
+    const owner = 'user';
     try {
-      if (typeof dataRoot !== 'string' || typeof userId !== 'string')
+      params = freezeEntry(params);
+      if (
+        typeof dataRoot !== 'string' ||
+        typeof userId !== 'string' ||
+        typeof queryName !== 'string' ||
+        !queryName.startsWith('user.')
+      )
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-      if (options.existingOnly) assertScopeAdmitted(dataRoot, 'user', userId);
-      else ensureUserLayout(dataRoot, userId);
+      assertScopeAdmitted(dataRoot, 'user', userId);
       const path = userDbPath(dataRoot, userId);
       const database = `user:${path}`;
       const pending = this.#openings.get(database);
-      const exists = pending || statSync(path, { throwIfNoEntry: false });
-      if (!exists && options.existingOnly) return undefined;
       const release = reserveMainScopeReadAcquisition(path);
-      return (async () => {
-        try {
-          if (pending) {
-            if (pending.retirement) throw new ControlStoreWorkerError('busy', 'not-committed');
-            if (
-              !isDeepStrictEqual(pending.command, {
-                database,
-                path,
-                create: pending.command.create,
-                initialize: 'user',
-              })
-            )
-              throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-            if (!pending.acknowledged) await pending.promise;
-          } else {
-            await this.open({ database, path, create: !exists, initialize: 'user' });
-          }
-          const opening = pending ?? this.#openings.get(database);
+      try {
+        if (!pending) {
           if (
-            !opening?.identity ||
-            !opening.acknowledged ||
-            opening.command.initialize !== 'user' ||
-            opening.path !== path
+            !(await stat(path).catch((error: NodeJS.ErrnoException) => {
+              if (error.code === 'ENOENT') return undefined;
+              throw error;
+            }))
+          ) {
+            if (!this.#openings.has(database))
+              return { state: 'unavailable', owner, reason: 'missing' };
+          }
+        }
+        const initial = pending ?? this.#openings.get(database);
+        if (initial) {
+          if (
+            initial.retirement ||
+            !isDeepStrictEqual(initial.command, {
+              database,
+              path,
+              create: initial.command.create,
+              initialize: 'user',
+            })
           )
             throw new ControlStoreWorkerError('precondition', 'not-committed');
-          const generation = opening.openingGeneration;
-          const identity = opening.identity;
-          const assertCurrent = () => {
-            if (
-              this.#stopping ||
-              opening.retirement ||
-              opening.closing ||
-              opening.identity !== identity ||
-              opening.openingGeneration !== generation ||
-              this.#openings.get(database) !== opening ||
-              !opening.acknowledged
-            )
-              throw new ControlStoreWorkerError('precondition', 'not-committed');
-          };
-          const read = async <Name extends UserQuery>(
-            queryName: Name,
-            params: Readonly<CoreWriteReadQueryMap[Name]['params']>
-          ): Promise<CoreWriteReadQueryMap[Name]['result']> => {
-            params = freezeEntry(params);
-            if (typeof queryName !== 'string' || !queryName.startsWith('user.'))
-              throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-            assertCurrent();
-            const result = await this.#entry.reader.readSnapshot({
-              commandClass: 'read',
-              databaseKey: database,
-              expectedOpeningGeneration: generation,
-              userScope: { dataRoot, userId },
-              queryName,
-              params,
-              deadline: deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
-            });
-            assertCurrent();
-            if (result.state !== 'value')
-              throw new ControlStoreWorkerError('precondition', 'not-committed');
-            return result.value;
-          };
-          if (!(await read('user.readiness', [])))
-            throw new ControlStoreWorkerError('precondition', 'not-committed');
-          return Object.freeze({ dataRoot, userId, read });
-        } catch (error) {
+          if (!initial.acknowledged) await initial.promise;
+        } else await this.open({ database, path, create: false, initialize: 'user' });
+        const opening = initial ?? this.#openings.get(database);
+        if (
+          !opening?.identity ||
+          !opening.acknowledged ||
+          opening.command.initialize !== 'user' ||
+          opening.path !== path
+        )
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+        const generation = opening.openingGeneration;
+        const identity = opening.identity;
+        const assertCurrent = () => {
+          assertScopeAdmitted(dataRoot, 'user', userId);
           if (
-            error instanceof ControlStoreWorkerError &&
-            error.code === 'migration_unsupported_user'
-          ) {
-            const refusal = new BootConfigError(
-              error.code,
-              'Unsupported user native Drizzle ledger identity.'
-            );
-            refusal.cause = error;
-            throw refusal;
-          }
-          throw error;
-        } finally {
-          release();
-        }
-      })();
+            this.#stopping ||
+            opening.retirement ||
+            opening.closing ||
+            opening.identity !== identity ||
+            opening.openingGeneration !== generation ||
+            this.#openings.get(database) !== opening ||
+            !opening.acknowledged
+          )
+            throw new ControlStoreWorkerError('precondition', 'not-committed');
+        };
+        assertCurrent();
+        const result = await this.#entry.reader.readSnapshot({
+          commandClass: 'read',
+          databaseKey: database,
+          expectedOpeningGeneration: generation,
+          userScope: { dataRoot, userId },
+          queryName,
+          params,
+          deadline: deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
+        });
+        assertCurrent();
+        if (result.state !== 'value')
+          return {
+            state: 'unavailable',
+            owner,
+            reason: result.state === 'failed-verification' ? 'corrupt' : 'recovery-required',
+          };
+        return { state: 'ready', value: result.value };
+      } finally {
+        release();
+      }
     } catch (error) {
-      return Promise.reject(error);
+      return {
+        state: 'unavailable',
+        owner,
+        reason:
+          error instanceof ControlStoreWorkerError && error.code === 'migration_unsupported_user'
+            ? 'unsupported'
+            : 'recovery-required',
+      };
     }
   }
 
