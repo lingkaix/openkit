@@ -947,3 +947,106 @@ async fn r2_05_stop_waits_for_carrier_and_view_in_held_vault() {
     .expect("Stop did not release after vault cleanup");
     assert_eq!(s.sandbox_deps.vault.standing_counts(), (0, 0, 0));
 }
+
+// B4: Forget must retire exactly the settlement observed at Absent. Change the
+// on-disk record only after the Host has accepted that settlement.
+async fn check_t18_reread(key: ReceiptKey, change: impl FnOnce(&mut Value)) {
+    use crate::boundary_tests::host_u3_cases_b_tests::seed_stop;
+    use crate::exec_core::ReadbackEvidence;
+
+    let dir = root("t18-reread");
+    let (_host, mut s) = session(&dir.0);
+    let store = &s.shared_receipts;
+    let stop_q = seed_stop(store, ID);
+    store.seed_admitted_for_test(&original()).unwrap();
+    store
+        .seed_settled_for_test(
+            &original(),
+            GuardedReceiptSettlement::CreateCreated {
+                outcome_digest: format!("sha256:{}", "e".repeat(64)),
+            },
+        )
+        .unwrap();
+    let q = match &key {
+        ReceiptKey::Create { request_id, .. } => request_id,
+        ReceiptKey::Stop { delete_request_id, .. } => {
+            assert_eq!(*delete_request_id, stop_q);
+            delete_request_id
+        }
+    };
+    fixture::resident(&mut s, "native-id".into());
+    send(&mut s, 2, vec![sandbox(ID, Absent)]).await;
+    assert_eq!(status(&mut s, ID)["phase"], "absent");
+    let before = s.shared_receipts.snapshot();
+    assert_eq!(before.lookup(q).0, "settled");
+    assert!(matches!(before.readback(&key), Ok(ReadbackEvidence::Settled(_))));
+
+    let path = dir.0.join("receipts").join(format!("{q}.json"));
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let original_record = record.clone();
+    change(&mut record);
+    let changed = record != original_record;
+    let bytes = serde_json::to_vec(&record).unwrap();
+    if changed {
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    send(&mut s, 3, vec![sandbox(ID, Forget)]).await;
+    s.shared_receipts.check_identity().unwrap();
+    let state = s.shared_receipts.lookup_receipt(q).0;
+    let read = s.shared_receipts.snapshot().readback(&key);
+    if changed {
+        assert_eq!(
+            (path.is_file(), state, read.is_err()),
+            (true, "unknown", true),
+            "T18 reread of {key:?}: {read:?}"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    } else {
+        assert_eq!(state, "retired");
+        assert!(!path.exists());
+        assert!(read.is_err());
+    }
+}
+
+fn t18_stop_key() -> ReceiptKey {
+    let q = sandbox(ID, Absent).spec["deleteRequestId"].as_str().unwrap().to_owned();
+    ReceiptStore::stop_key(q, ID.into(), ID.into())
+}
+
+#[tokio::test]
+async fn r2_01_t18_unchanged_records_retire() {
+    check_t18_reread(original(), |_| {}).await;
+    check_t18_reread(t18_stop_key(), |_| {}).await;
+}
+
+#[tokio::test]
+async fn r2_01_t18_changed_create_kind_preserves_digest_and_file() {
+    check_t18_reread(original(), |record| {
+        let outcome = &mut record["outcome"];
+        assert_eq!(outcome["outcomeDigest"], format!("sha256:{}", "e".repeat(64)));
+        assert_ne!(outcome["kind"], "effect_failed");
+        outcome["kind"] = json!("effect_failed");
+        outcome["storageEvidence"] = json!({"kind": "not_touched"});
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r2_01_t18_changed_stop_scope_preserves_digest_and_file() {
+    check_t18_reread(t18_stop_key(), |record| {
+        assert_eq!(record["outcome"]["outcomeDigest"], format!("sha256:{}", "c".repeat(64)));
+        let scope = &mut record["extensions"]["scopeDigest"];
+        assert_eq!(*scope, format!("sha256:{}", "b".repeat(64)));
+        *scope = json!(format!("sha256:{}", "d".repeat(64)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r2_01_t18_pending_stop_cannot_report_settled() {
+    check_t18_reread(t18_stop_key(), |record| {
+        assert!(record["outcome"].is_object());
+        record["outcome"] = Value::Null;
+    })
+    .await;
+}
