@@ -52,9 +52,11 @@ import {
 } from './core-write-test-seams.js';
 import {
   type AbsoluteMonotonicDeadline,
+  cancelMonotonicTimer,
   deadlineFromTimeoutMs,
   hasRemainingTime,
   nowMonotonicMs,
+  scheduleMonotonicTimer,
 } from './core-write-time.js';
 
 /** Product readback delegate invoked by C1 off Main via the bounded read worker (W8, A5, A6, A21, 01:15Z SUP-ANSWER). */
@@ -924,7 +926,7 @@ export class CoreWriteC1ReadWorkerClient {
       let onAbort: (() => void) | undefined;
       const cleanup = () => {
         if (timer !== undefined) {
-          clearTimeout(timer);
+          cancelMonotonicTimer(timer);
           timer = undefined;
         }
         if (onAbort && signal) {
@@ -950,7 +952,7 @@ export class CoreWriteC1ReadWorkerClient {
           finishReject(new Error('Read deadline expired.'));
           return;
         }
-        timer = setTimeout(() => {
+        timer = scheduleMonotonicTimer(() => {
           this.pending.delete(id);
           finishReject(new Error('Read deadline expired.'));
         }, remaining);
@@ -1271,7 +1273,7 @@ export class CoreWriteC1ReadWorkerClient {
           }
         }),
         new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 1_000);
+          const timer = scheduleMonotonicTimer(resolve, 1_000);
           timer.unref?.();
         }),
       ]);
