@@ -6040,10 +6040,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     const commit = this.commitNanoHostCloseout;
     const session = lifecycle.session!;
     if (!coreDb || !read || !commit) throw nanoHostCloseoutHeld();
-    const original = readRetainedNanoHostSubmission(coreDb, session.attemptId);
-    if (!original || original.lease.attempt.phase !== 'closing' || original.lease.attempt.fenceRef)
-      throw nanoHostCloseoutHeld();
-    const { lease } = original;
+
     const readCurrent = async () => {
       const current = await requireNanoHostSnapshot(
         coreDb,
@@ -6053,16 +6050,19 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
       if (
         !current ||
-        !isDeepStrictEqual(current.lease, lease) ||
+        current.lease.attempt.attemptId !== session.attemptId ||
+        current.lease.attempt.phase !== 'closing' ||
+        current.lease.attempt.fenceRef ||
         !isDeepStrictEqual(current.session, lifecycle.session)
       )
         throw nanoHostCloseoutHeld();
       return current;
     };
-    const { target } = await readCurrent();
+    const { target, lease } = await readCurrent();
     const observe = async () => {
       const current = await readCurrent();
-      if (!isDeepStrictEqual(current.target, target)) throw nanoHostCloseoutHeld();
+      if (!isDeepStrictEqual(current.target, target) || !isDeepStrictEqual(current.lease, lease))
+        throw nanoHostCloseoutHeld();
       return current;
     };
     return {
@@ -6153,41 +6153,32 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       this.readNanoHostEnvironment &&
       this.nanoHostHarnessWriter
     ) {
-      const attempt = requireSchedulerExecutionAttempt(this.coreDb, lifecycle.session.attemptId);
-      const retirable =
-        attempt.backendId === 'nanohost' &&
-        attempt.deadline === null &&
-        ((attempt.phase === 'closing' &&
-          (attempt.terminalCause === 'restart-interrupted' ||
-            attempt.terminalCause === 'execution-failed')) ||
-          (attempt.phase === 'closed' &&
-            attempt.operationId === null &&
-            attempt.terminalCause === 'turn-start-failed'));
-      if (retirable) {
-        const hasLiveReservation = await this.readNanoHostEnvironment('nanohost.live-reservation', [
-          attempt.attemptId,
-        ]);
-        if (
-          !isDeepStrictEqual(
-            attempt,
-            requireSchedulerExecutionAttempt(this.coreDb, attempt.attemptId)
+      const owner = lifecycle.session;
+      const reservation = await this.readNanoHostEnvironment(
+        'nanohost.core-retirable-reservation',
+        [owner.attemptId]
+      );
+      if (reservation.state !== 'ready' || lifecycle.session !== owner)
+        throw nanoHostCloseoutHeld();
+      if (reservation.value) {
+        await retireUnusedNanoHostSandboxTurn(this.nanoHostHarnessWriter(), {
+          attemptId: owner.attemptId,
+          timestamp: this.currentTime(),
+        });
+        const refreshed = await this.readNanoHostEnvironment('nanohost.backend-session', {
+          attemptId: owner.attemptId,
+        });
+        if (lifecycle.session !== owner) throw nanoHostCloseoutHeld();
+        if (refreshed.state === 'ready' && refreshed.value) {
+          if (
+            refreshed.value.backendSessionId !== owner.backendSessionId ||
+            refreshed.value.attemptId !== owner.attemptId
           )
-        )
-          throw nanoHostCloseoutHeld();
-        if (hasLiveReservation.state === 'ready' && hasLiveReservation.value) {
-          await retireUnusedNanoHostSandboxTurn(this.nanoHostHarnessWriter(), {
-            attemptId: attempt.attemptId,
-            timestamp: this.currentTime(),
-          });
-          const refreshed = await this.readNanoHostEnvironment('nanohost.backend-session', {
-            attemptId: lifecycle.session.attemptId,
-          });
-          if (refreshed.state === 'ready' && refreshed.value) {
-            lifecycle.session = refreshed.value;
-            lifecycle.physicalCleanedAt = refreshed.value.physicalCleanedAt;
-            lifecycle.workspaceHandoffState = refreshed.value.workspaceHandoffState;
-            if (lifecycle.session.state === 'cleaned') return;
-          }
+            throw nanoHostCloseoutHeld();
+          lifecycle.session = refreshed.value;
+          lifecycle.physicalCleanedAt = refreshed.value.physicalCleanedAt;
+          lifecycle.workspaceHandoffState = refreshed.value.workspaceHandoffState;
+          if (lifecycle.session.state === 'cleaned') return;
         }
       }
     }
@@ -6200,17 +6191,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       this.cleanupPreparation &&
       this.readNanoHostEnvironment
     ) {
-      const attempt = requireSchedulerExecutionAttempt(this.coreDb, lifecycle.session.attemptId);
-      const observed = await this.readNanoHostEnvironment('nanohost.cleanup-only', [attempt]);
-      if (
-        observed.state !== 'ready' ||
-        !isDeepStrictEqual(
-          attempt,
-          requireSchedulerExecutionAttempt(this.coreDb, attempt.attemptId)
-        )
-      )
-        throw nanoHostCloseoutHeld();
-      if (observed.value) unusedAttempt = attempt;
+      const owner = lifecycle.session;
+      const observed = await this.readNanoHostEnvironment('nanohost.core-unused-attempt', [
+        owner.attemptId,
+      ]);
+      if (observed.state !== 'ready' || lifecycle.session !== owner) throw nanoHostCloseoutHeld();
+      unusedAttempt = observed.value;
     }
     const adoptPreparation =
       unusedAttempt && this.cleanupPreparation

@@ -929,7 +929,6 @@ const localOwnerQueries = {
       sql`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=${binding} AND (${epoch} IS NULL OR origin_physical_epoch=${epoch}) AND lifecycle_state<>'stopped'`
     ),
   'nanohost.launch-committed': hasParticipantLaunchOriginalCommit,
-  'nanohost.live-reservation': hasLiveSandboxTurnReservation,
   'nanohost.cleanup-only': readNanoHostCleanupOnly,
   'nanohost.worker-events': (sqlite: Database.Database, lineage: WorkerControlLineage) =>
     listWorkerControlAcceptedEvents({ sqlite }, lineage),
@@ -2948,6 +2947,23 @@ const pairedQueries = {
       return receipt ? [{ attemptId, receipt }] : [];
     });
     return { anchors, receipts };
+  },
+  'nanohost.core-retirable-reservation': ({ core, sqlite }: NativeCorePair, attemptId: string) => {
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    const retirable =
+      attempt.backendId === 'nanohost' &&
+      attempt.deadline === null &&
+      ((attempt.phase === 'closing' &&
+        (attempt.terminalCause === 'restart-interrupted' ||
+          attempt.terminalCause === 'execution-failed')) ||
+        (attempt.phase === 'closed' &&
+          attempt.operationId === null &&
+          attempt.terminalCause === 'turn-start-failed'));
+    return retirable && hasLiveSandboxTurnReservation(sqlite, attemptId);
+  },
+  'nanohost.core-unused-attempt': ({ core, sqlite }: NativeCorePair, attemptId: string) => {
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    return readNanoHostCleanupOnly(sqlite, attempt) ? attempt : null;
   },
   'nanohost.core-closeout': ({ core, sqlite }: NativeCorePair, attemptId: string) => {
     const original = readRetainedNanoHostSubmission(core, attemptId);
