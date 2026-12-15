@@ -4712,17 +4712,19 @@ mod tests {
         );
 
         // R7: member failure has priority over publishing a ready inventory.
-        // The failure branch awaits the same coordinator before returning.
+        // The biased exchange wait must observe a member exit before a ready reply.
         let main_src = include_str!("../main.rs");
         let driver = main_src
-            .split_once("async fn await_io_result<")
+            .split_once("async fn await_established_io<")
             .unwrap()
             .1
             .split_once("fn drain_object_events(")
             .unwrap()
             .0;
         let select = driver.split_once("biased;").unwrap().1;
-        assert!(select.contains("member_failure.cancelled()"));
+        let before_result = select.split_once("res = &mut *rx").unwrap().0;
+        assert!(before_result.contains("member_failure.cancelled()"));
+        assert!(before_result.contains("return Err(DriveInterrupt::MemberFailed)"));
         let publication = main_src
             .split_once("async fn run_object_exchange(")
             .unwrap()
@@ -4730,15 +4732,28 @@ mod tests {
             .split_once("match exchanged {")
             .unwrap()
             .0;
+        assert!(publication.contains(".await_established_io("));
         let checkpoint = publication
             .split_once("Err(DriveInterrupt::MemberFailed) => {")
             .unwrap()
-            .1;
-        let (joined, failure) = checkpoint
-            .split_once("return Err(attach_member_failure(")
+            .1
+            .split_once("Err(DriveInterrupt::ConnectionClosed")
+            .unwrap()
+            .0;
+        assert!(checkpoint.contains("return Err(AttemptExit::MemberFailed("));
+        assert!(checkpoint.contains("nanohost epoch member failed"));
+        // CR2 Rule 3: join in the driver after the attempt, not in the exchange.
+        let cleanup = main_src
+            .split_once("Err(AttemptExit::MemberFailed(base)) => {")
+            .unwrap()
+            .1
+            .split_once("Err(AttemptExit::Failure(err))")
+            .unwrap()
+            .0;
+        let (joined, _) = cleanup
+            .split_once("Err(attach_member_failure(base, fault))")
             .unwrap();
-        assert!(joined.contains("coordinator.wait().await"));
-        assert!(failure.contains("nanohost epoch member failed"));
+        assert!(joined.contains("let fault = coordinator.wait().await"));
     }
 
     /// Stops every short-lived shell child when the observation test returns.
@@ -6553,11 +6568,22 @@ mod tests {
             "openkit-wp5-f6-runtime-{}-{nonce}",
             std::process::id()
         ));
+        let monitor = EpochMemberMonitor::start(Vec::new());
+        let signal = monitor.member_failure_signal.clone();
+        let fence = monitor.fence.clone();
+        assert!(!signal.is_failed());
         let normal = {
-            let _monitor = EpochMemberMonitor::start(Vec::new());
+            let _monitor = monitor;
             Ok::<(), &'static str>(())
         };
         assert_eq!(normal, Ok(()));
+        assert!(signal.is_failed(), "teardown must end the Epoch");
+        // Keep a sender alive: the supervisor must have exited on the stop
+        // request, not because its last sender disappeared.
+        assert!(matches!(
+            fence.try_send(None),
+            Err(std::sync::mpsc::TrySendError::Disconnected(None))
+        ));
         let original_error = {
             let _monitor = EpochMemberMonitor::start(Vec::new());
             Err::<(), &'static str>("post-readiness session failed")
@@ -6592,8 +6618,11 @@ mod tests {
             .split_once("impl EpochCoordinator")
             .expect("end of monitor teardown")
             .0;
-        assert!(monitor_drop.contains("self.fence.send(None)"));
-        assert!(monitor_drop.contains("worker.join()"));
+        let (before_stop, after_stop) = monitor_drop
+            .split_once("self.fence.try_send(None)")
+            .expect("nonblocking stop request");
+        assert!(before_stop.contains("self.member_failure_signal.fail()"));
+        assert!(after_stop.contains("worker.join()"));
     }
 
     #[test]
