@@ -272,27 +272,6 @@ function trySanitizeStorageInspectResult(
   }
 }
 
-function assertSandboxObjectIdentity(
-  objectId: string,
-  spec: {
-    readonly incarnationId: string;
-    readonly sandboxId: string;
-    readonly backendSessionId: string;
-  }
-): void {
-  if (
-    !isEntityId('sbxi', objectId) ||
-    objectId !== spec.incarnationId ||
-    objectId !== spec.sandboxId ||
-    objectId !== spec.backendSessionId
-  ) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Sandbox desired object ${objectId} must be a valid sbxi entity matching spec incarnationId, sandboxId, and backendSessionId.`
-    );
-  }
-}
-
 function withExactRowRefusal<T>(fn: () => T): T {
   try {
     return fn();
@@ -1095,7 +1074,6 @@ function validateHostDesiredObjectAdmission(input: {
   let callerMeta = input.callerMeta;
 
   if (object.kind === 'sandbox') {
-    assertSandboxObjectIdentity(object.id, object.spec);
     if (originEpochId !== null && originEpochId !== object.spec.originPhysicalEpoch) {
       throw new NanoHostDesiredObjectsRefusal(
         'nanohost_object_spec_conflict',
