@@ -9,16 +9,29 @@ import type { ControlWorkerDomainRefusal, ControlWorkerFailureCode } from './cor
 
 /** A refusal or uncertain result, never a substitute for the original SQL command receipt. */
 export class ControlStoreWorkerError extends Error {
+  /** Stable code of the wrapped cause when present; public message and HTTP serialization stay unchanged. */
+  readonly causeCode?: string | undefined;
+
   /** Creates a redacted failure; unknown results require original-request inspection. */
   constructor(
     readonly code: ControlWorkerFailureCode,
     readonly commit: 'not-committed' | 'unknown',
     readonly domain?: ControlWorkerDomainRefusal,
     readonly classified?: CoreWriteClassifiedOutcome,
-    readonly ack?: CommandFinalAck | null
+    readonly ack?: CommandFinalAck | null,
+    options?: ErrorOptions
   ) {
-    super('Control database writer operation failed.');
+    super('Control database writer operation failed.', options);
     this.name = 'ControlStoreWorkerError';
+    const cause = options?.cause;
+    if (
+      cause !== null &&
+      typeof cause === 'object' &&
+      'code' in cause &&
+      typeof (cause as { code?: unknown }).code === 'string'
+    ) {
+      this.causeCode = (cause as { code: string }).code;
+    }
   }
 }
 

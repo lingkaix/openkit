@@ -1353,7 +1353,14 @@ export function createCoreWriteEntry<
       return freezePlainEntryValue(value);
     } catch (error) {
       if (error instanceof CoreWriteEntryError) {
-        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+        throw new ControlStoreWorkerError(
+          'invalid-request',
+          'not-committed',
+          undefined,
+          undefined,
+          undefined,
+          { cause: error }
+        );
       }
       throw error;
     }
@@ -2465,7 +2472,14 @@ export function createCoreWriteEntry<
     } catch (error) {
       return Promise.reject(
         error instanceof CoreWriteEntryError
-          ? new ControlStoreWorkerError('invalid-request', 'not-committed')
+          ? new ControlStoreWorkerError(
+              'invalid-request',
+              'not-committed',
+              undefined,
+              undefined,
+              undefined,
+              { cause: error }
+            )
           : error
       );
     }
@@ -3095,7 +3109,11 @@ export function createCoreWriteEntry<
                 undefined,
                 new ControlStoreWorkerError(
                   error instanceof ControlStoreWorkerError ? error.code : 'unavailable',
-                  'not-committed'
+                  'not-committed',
+                  undefined,
+                  undefined,
+                  undefined,
+                  { cause: error }
                 )
               );
             }
@@ -3342,7 +3360,9 @@ export function createCoreWriteEntry<
       const workerErr =
         error instanceof ControlStoreWorkerError
           ? error
-          : new ControlStoreWorkerError('unavailable', 'unknown');
+          : new ControlStoreWorkerError('unavailable', 'unknown', undefined, undefined, undefined, {
+              cause: error,
+            });
       const workerAck = workerErr.ack ?? null;
       const baseClassified = classifyControlStoreWorkerFailure({
         originalKey,
@@ -3799,7 +3819,14 @@ export function createCoreWriteEntry<
       options = freezeCallOptions(rawOptions);
     } catch (error) {
       if (error instanceof CoreWriteEntryError) {
-        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+        throw new ControlStoreWorkerError(
+          'invalid-request',
+          'not-committed',
+          undefined,
+          undefined,
+          undefined,
+          { cause: error }
+        );
       }
       throw error;
     }
