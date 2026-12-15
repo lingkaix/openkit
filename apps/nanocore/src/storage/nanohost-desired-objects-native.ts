@@ -181,6 +181,8 @@ export interface HostDesiredSyncObligationHooks {
           readonly requireOpen: boolean;
           /** Spec imageReference on admission; `null` for post-admission lookups. */
           readonly expectedImageReference: string | null;
+          /** Current authoritative Ready context on admission; `null` for post-admission lookups. */
+          readonly expectedAuthoritativeReady: DesiredAuthoritativeReadyContext | null;
         }
       | {
           readonly kind: 'sandbox.allocate';
@@ -2210,15 +2212,16 @@ function validateHostDesiredObjectAdmission(input: {
           400
         );
       }
+      const stepBinding = obligationHooks.resolveExecutionStepBinding({
+        kind: 'image.acquire',
+        targetId,
+        objectId: object.id,
+        meta: cleanedMeta,
+        requireOpen: object.want === 'run',
+        expectedImageReference: spec.imageReference,
+        expectedAuthoritativeReady: authoritativeReady,
+      });
       if (hasExecRef) {
-        const stepBinding = obligationHooks.resolveExecutionStepBinding({
-          kind: 'image.acquire',
-          targetId,
-          objectId: object.id,
-          meta: cleanedMeta,
-          requireOpen: object.want === 'run',
-          expectedImageReference: spec.imageReference,
-        });
         if (stepBinding.kind !== 'bound') {
           throw new NanoHostDesiredObjectsRefusal(
             'nanohost_object_protocol_fault',
@@ -2237,10 +2240,41 @@ function validateHostDesiredObjectAdmission(input: {
             receiptRequired: false,
           });
         }
+      } else if (stepBinding.kind !== 'none') {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          stepBinding.kind === 'invalid'
+            ? stepBinding.reason
+            : `Image acquire ${object.id} cannot omit originalExecutionRef for a bound Core intent.`,
+          400
+        );
       }
       requiresPreparedImageHandoff = true;
-    } else if (blob) {
-      storeVerifiedObjectBlob(orm, blob, observedAt);
+    } else {
+      if (spec.operation === 'acquire') {
+        const stepBinding = obligationHooks.resolveExecutionStepBinding({
+          kind: 'image.acquire',
+          targetId,
+          objectId: object.id,
+          meta: null,
+          requireOpen: object.want === 'run',
+          expectedImageReference:
+            typeof spec.imageReference === 'string' ? spec.imageReference : null,
+          expectedAuthoritativeReady: authoritativeReady,
+        });
+        if (stepBinding.kind !== 'none') {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            stepBinding.kind === 'invalid'
+              ? stepBinding.reason
+              : `Image acquire ${object.id} cannot bypass a bound Core intent.`,
+            400
+          );
+        }
+      }
+      if (blob) {
+        storeVerifiedObjectBlob(orm, blob, observedAt);
+      }
     }
 
     let resolvedEpoch: string | null = originEpochId;
