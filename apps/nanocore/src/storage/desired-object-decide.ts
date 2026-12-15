@@ -562,9 +562,7 @@ function validatePureSettlementMetaPatch(
     return { ok: false, reason: 'settlementMetaPatch must be a plain object or null.' };
   }
   const base: Readonly<Record<string, unknown>> =
-    existing.settlementMeta !== null && existing.settlementMeta !== undefined
-      ? existing.settlementMeta
-      : {};
+    existing.settlementMeta !== null ? existing.settlementMeta : {};
   let hasChange = false;
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) {
@@ -882,11 +880,42 @@ function decideDesiredObjectTransitionCore(
   state: DesiredObjectDecisionState,
   event: DesiredObjectDecideEvent
 ): RawDesiredObjectDecideOutput {
+  if (
+    state.existing === undefined ||
+    state.authoritativeReady === undefined ||
+    typeof state.targetId !== 'string' ||
+    typeof state.objectId !== 'string' ||
+    typeof state.currentRevision !== 'number'
+  ) {
+    return refusedOutput(
+      state,
+      'invalid_event_input',
+      'Decision state requires explicit closed fields (null when absent, never undefined).'
+    );
+  }
   if (state.existing !== null) {
     const existing = state.existing;
     if (
       (existing.settlementMeta !== null && !isPlainObject(existing.settlementMeta)) ||
       typeof existing.releaseProved !== 'boolean' ||
+      (existing.want !== 'run' && existing.want !== 'absent' && existing.want !== 'forget') ||
+      (existing.contactLevel !== 0 && existing.contactLevel !== 1 && existing.contactLevel !== 2) ||
+      typeof existing.desiredRevision !== 'number' ||
+      typeof existing.originEpochId !== 'string' ||
+      !isPlainObject(existing.spec) ||
+      typeof existing.specDigest !== 'string' ||
+      !isPlainObject(existing.stepOutcome) ||
+      !isPlainObject(existing.handoff) ||
+      (existing.allocationState !== 'none' &&
+        existing.allocationState !== 'open' &&
+        existing.allocationState !== 'settled-ready' &&
+        existing.allocationState !== 'closed-cancelled' &&
+        existing.allocationState !== 'closed-failed' &&
+        existing.allocationState !== 'released') ||
+      !Array.isArray(existing.obligations) ||
+      !Array.isArray(existing.refusalRecords) ||
+      typeof existing.createdAt !== 'string' ||
+      typeof existing.updatedAt !== 'string' ||
       (existing.forgetSentRevision !== null &&
         (typeof existing.forgetSentRevision !== 'number' ||
           !Number.isSafeInteger(existing.forgetSentRevision))) ||
@@ -1515,6 +1544,29 @@ function decideDesiredObjectTransitionCore(
     }
 
     case 'sync-report': {
+      if (
+        (event.status !== null && !isPlainObject(event.status)) ||
+        typeof event.requiresPreparedImageHandoff !== 'boolean' ||
+        (event.acquisitionDecisionDigest !== null &&
+          typeof event.acquisitionDecisionDigest !== 'string') ||
+        typeof event.awaitsAttachedStorageDelete !== 'boolean' ||
+        (event.sandboxStopHandoffDigest !== null &&
+          typeof event.sandboxStopHandoffDigest !== 'string') ||
+        (event.sandboxStopHandoffProjection !== null &&
+          !isPlainObject(event.sandboxStopHandoffProjection)) ||
+        (event.observer !== null && !isPlainObject(event.observer)) ||
+        (event.sanitizedStorageResult !== null && !isPlainObject(event.sanitizedStorageResult)) ||
+        (event.refusalEpoch !== null && typeof event.refusalEpoch !== 'string') ||
+        typeof event.epochReplacementFenceVerified !== 'boolean' ||
+        typeof event.operatorFenceAttestationVerified !== 'boolean' ||
+        (event.contradictoryFinal !== null && !isPlainObject(event.contradictoryFinal))
+      ) {
+        return refusedOutput(
+          state,
+          'invalid_event_input',
+          'sync-report requires explicit closed fields (null when absent, never undefined).'
+        );
+      }
       const existing = state.existing;
       if (!existing) {
         return refusedOutput(

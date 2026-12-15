@@ -103,9 +103,11 @@ function readRetirementInspectionIntentForSync(core: CoreDb, requestId: string) 
   if (!hasControlExecution(core, ref.execution.executionId)) return null;
   const root = readExecutionJournalRoot(core, ref.execution);
   const step = readExecutionJournalInvocation(core, ref);
-  const reader = RetirementInspectionIntentSchema.safeParse(
-    JSON.parse(step.control.inputRefs[0] ?? 'null')
-  );
+  const rawInputRef = step.control.inputRefs[0];
+  if (typeof rawInputRef !== 'string') {
+    throw new CoreJournalRefusal('Original NanoHost retirement inspection conflicts.');
+  }
+  const reader = RetirementInspectionIntentSchema.safeParse(JSON.parse(rawInputRef));
   if (
     root.definitionVersion !== CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION ||
     root.workId !== requestId ||
@@ -139,9 +141,11 @@ function readRetirementInspectionReceiptForSync(
   if (!linked)
     throw new CoreJournalRefusal('NanoHost retirement inspection consumption is missing.');
   const consumption = linked.inspection;
-  const receipt = RetirementInspectionReceiptSchema.parse(
-    JSON.parse(consumption.control.outputRefs[0] ?? 'null')
-  );
+  const rawOutputRef = consumption.control.outputRefs[0];
+  if (typeof rawOutputRef !== 'string') {
+    throw new CoreJournalRefusal('NanoHost retirement inspection consumption conflicts.');
+  }
+  const receipt = RetirementInspectionReceiptSchema.parse(JSON.parse(rawOutputRef));
   const resultDigest = commandInputHash(receipt.result);
   if (
     receipt.requestId !== intent.requestId ||
@@ -1524,10 +1528,11 @@ export function evaluateRetainedExactStopForIdleDelete(
           readonly writerObservation?: Record<string, unknown>;
         })
       : null;
-  const proof = proofFromStatus ?? proofFromMeta;
+  const proof = proofFromStatus !== null ? proofFromStatus : proofFromMeta;
   if (!proof) return null;
-  const writerObservation = proof.writerObservation ?? {};
-  const hasWriterObservation = Object.keys(writerObservation).length > 0;
+  const writerObservation = proof.writerObservation;
+  const hasWriterObservation =
+    writerObservation !== undefined && Object.keys(writerObservation).length > 0;
   const parsedResult = RetainedIdleDeleteExactStopResultSchema.safeParse({
     requestId: input.deleteRequestId,
     state: 'deleted',
@@ -1596,9 +1601,9 @@ export function readCoreSandboxAllocationByCreateKey(
   const originPhysicalEpoch = step.control.inputRefs[3];
   const storedTargetId = step.control.inputRefs[6];
   if (!incarnationId || !attemptId || !sandboxBindingRef || !originPhysicalEpoch) return null;
-  // B-P3 / D17 / D21: Never guess target_id via a cross-target LIMIT 1 scan.
-  const targetId = storedTargetId ?? expectedTargetId;
-  if (!targetId) return null;
+  // B-P3 / D17 / D21: Stored target_id is required on the allocation step; never default to caller input.
+  if (typeof storedTargetId !== 'string' || storedTargetId.length === 0) return null;
+  const targetId = storedTargetId;
   if (expectedTargetId !== undefined && targetId !== expectedTargetId) return null;
   const desired = readNanoHostDesiredObject(db.sqlite, targetId, incarnationId);
   if (!desired) return null;
@@ -1670,9 +1675,15 @@ export function withdrawCoreOnlySandboxAllocationInDb(
     input.observedAt,
     null
   );
+  if (advanced.kind === 'advance-want' && advanced.record === null) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Core Sandbox allocation ${input.createRequestId} advance-want returned no persisted record.`
+    );
+  }
   return {
     withdrawn: true,
-    want: advanced.kind === 'advance-want' ? (advanced.record?.want ?? desired.want) : 'absent',
+    want: advanced.kind === 'advance-want' ? advanced.record!.want : 'absent',
   };
 }
 

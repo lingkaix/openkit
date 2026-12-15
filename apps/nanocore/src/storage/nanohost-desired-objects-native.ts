@@ -294,15 +294,75 @@ interface VerifiedHandoffCompletion {
   readonly completedAt: string;
 }
 
+function parseStoredSettlementMetaJson(
+  objectId: string,
+  raw: string | null
+): Record<string, unknown> | null {
+  if (raw === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Retained desired object ${objectId} settlement_meta_json is not valid JSON.`
+    );
+  }
+  if (!isPlainRecord(parsed)) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Retained desired object ${objectId} settlement_meta_json must be a JSON object.`
+    );
+  }
+  return parsed;
+}
+
+function parseStoredLastStatusJson(objectId: string, raw: string | null): HostObjectStatus | null {
+  if (raw === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Retained desired object ${objectId} last_status_json is not valid JSON.`
+    );
+  }
+  const checked = HostObjectStatusSchema.safeParse(parsed);
+  if (!checked.success) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Retained desired object ${objectId} last_status_json failed schema validation.`
+    );
+  }
+  return checked.data;
+}
+
 function restorePersistedStepOutcome(
   existing: typeof hostDesiredObjects.$inferSelect,
   meta: Record<string, unknown> | null,
   lastStatus: HostObjectStatus | null
 ): DesiredStepOutcome {
-  if (isPlainRecord(meta?.decidedStepOutcome)) {
+  if (
+    meta !== null &&
+    Object.hasOwn(meta, 'decidedStepOutcome') &&
+    meta.decidedStepOutcome !== null
+  ) {
+    if (!isPlainRecord(meta.decidedStepOutcome)) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Retained desired object ${existing.objectId} has malformed decidedStepOutcome metadata.`
+      );
+    }
     const raw = meta.decidedStepOutcome;
     if (raw.state === 'open') return { state: 'open' };
-    if (raw.state === 'succeeded' && typeof raw.settledAt === 'string') {
+    if (
+      raw.state === 'succeeded' &&
+      typeof raw.settledAt === 'string' &&
+      (raw.imageDigest === null ||
+        raw.imageDigest === undefined ||
+        typeof raw.imageDigest === 'string')
+    ) {
       return {
         state: 'succeeded',
         imageDigest: typeof raw.imageDigest === 'string' ? raw.imageDigest : null,
@@ -313,7 +373,10 @@ function restorePersistedStepOutcome(
       raw.state === 'failed' &&
       (raw.owner === 'host' || raw.owner === 'core') &&
       typeof raw.reason === 'string' &&
-      typeof raw.settledAt === 'string'
+      typeof raw.settledAt === 'string' &&
+      (raw.failedCheck === null ||
+        raw.failedCheck === undefined ||
+        typeof raw.failedCheck === 'string')
     ) {
       return {
         state: 'failed',
@@ -337,6 +400,10 @@ function restorePersistedStepOutcome(
     ) {
       return { state: 'unknown', reason: raw.reason, settledAt: raw.settledAt };
     }
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Retained desired object ${existing.objectId} has incomplete or invalid decidedStepOutcome (${String(raw.state)}).`
+    );
   }
   if (existing.settledAt === null) {
     return { state: 'open' };
@@ -423,9 +490,7 @@ function loadDesiredObjectDecisionState(input: {
     };
   }
   const spec = JSON.parse(existing.specJson) as Record<string, unknown>;
-  const meta = existing.settlementMetaJson
-    ? (JSON.parse(existing.settlementMetaJson) as Record<string, unknown>)
-    : null;
+  const meta = parseStoredSettlementMetaJson(existing.objectId, existing.settlementMetaJson);
   const incarnationId =
     existing.kind === 'sandbox' && typeof spec.incarnationId === 'string'
       ? spec.incarnationId
@@ -470,9 +535,15 @@ function loadDesiredObjectDecisionState(input: {
       receiptRequired: true,
     });
   } else if (existing.kind === 'sandbox' && meta?.idleDeleteReceiptRequired === true) {
+    if (deleteRequestId === null) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Retained Sandbox desired object ${existing.objectId} requires idleDeleteReceiptRequired without spec.deleteRequestId.`
+      );
+    }
     obligations.push({
       kind: 'idle-delete',
-      obligationId: `idle-cleanup:${deleteRequestId ?? existing.objectId}`,
+      obligationId: `idle-cleanup:${deleteRequestId}`,
       occurrenceId: deleteRequestId,
       open: false,
       receiptRequired: true,
@@ -533,30 +604,90 @@ function loadDesiredObjectDecisionState(input: {
           completedAt: realCompletedOutbox.completedAt!,
         }
       : { state: 'none' };
-  const lastStatus = existing.lastStatusJson
-    ? (JSON.parse(existing.lastStatusJson) as HostObjectStatus)
-    : null;
+  const lastStatus = parseStoredLastStatusJson(existing.objectId, existing.lastStatusJson);
   const stepOutcome = restorePersistedStepOutcome(existing, meta, lastStatus);
-  const retainedExactStopProof = isPlainRecord(meta?.retainedExactStopProof)
-    ? meta.retainedExactStopProof
-    : null;
+  let retainedExactStopProof: Record<string, unknown> | null = null;
+  if (
+    meta !== null &&
+    Object.hasOwn(meta, 'retainedExactStopProof') &&
+    meta.retainedExactStopProof !== null
+  ) {
+    if (!isPlainRecord(meta.retainedExactStopProof)) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Retained desired object ${existing.objectId} has malformed retainedExactStopProof metadata.`
+      );
+    }
+    retainedExactStopProof = meta.retainedExactStopProof;
+  }
+  if (
+    meta !== null &&
+    Object.hasOwn(meta, 'releaseProved') &&
+    meta.releaseProved !== null &&
+    typeof meta.releaseProved !== 'boolean'
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Retained desired object ${existing.objectId} has malformed releaseProved metadata.`
+    );
+  }
   // B-F7: A Forget timestamp NEVER implies releaseProved; only durable release evidence sets it.
   const releaseProved = meta?.releaseProved === true || retainedExactStopProof !== null;
-  const existingRefusals = Array.isArray(meta?.refusedEvidence)
-    ? (meta.refusedEvidence as Array<Record<string, unknown>>).flatMap((item) =>
-        typeof item.seq === 'number' && typeof item.reason === 'string'
-          ? [
-              {
-                objectId: existing.objectId,
-                seq: item.seq,
-                disposition: 'non-proof' as const,
-                reason: item.reason,
-                observedAt: existing.updatedAt,
-              },
-            ]
-          : []
-      )
-    : [];
+  let existingRefusals: Array<{
+    readonly objectId: string;
+    readonly seq: number;
+    readonly disposition: 'non-proof';
+    readonly reason: string;
+    readonly observedAt: string;
+  }> = [];
+  if (meta !== null && Object.hasOwn(meta, 'refusedEvidence') && meta.refusedEvidence !== null) {
+    if (!Array.isArray(meta.refusedEvidence)) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Retained desired object ${existing.objectId} has malformed refusedEvidence metadata.`
+      );
+    }
+    existingRefusals = (meta.refusedEvidence as Array<Record<string, unknown>>).flatMap((item) =>
+      isPlainRecord(item) && typeof item.seq === 'number' && typeof item.reason === 'string'
+        ? [
+            {
+              objectId: existing.objectId,
+              seq: item.seq,
+              disposition: 'non-proof' as const,
+              reason: item.reason,
+              observedAt: existing.updatedAt,
+            },
+          ]
+        : []
+    );
+  }
+  let forgetSentRevision: number | null = null;
+  if (
+    meta !== null &&
+    Object.hasOwn(meta, 'forgetSentRevision') &&
+    meta.forgetSentRevision !== null
+  ) {
+    if (
+      typeof meta.forgetSentRevision !== 'number' ||
+      !Number.isSafeInteger(meta.forgetSentRevision)
+    ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Retained desired object ${existing.objectId} has malformed forgetSentRevision metadata.`
+      );
+    }
+    forgetSentRevision = meta.forgetSentRevision;
+  }
+  let lastSentRevision: number | null = null;
+  if (meta !== null && Object.hasOwn(meta, 'lastSentRevision') && meta.lastSentRevision !== null) {
+    if (typeof meta.lastSentRevision !== 'number' || !Number.isSafeInteger(meta.lastSentRevision)) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Retained desired object ${existing.objectId} has malformed lastSentRevision metadata.`
+      );
+    }
+    lastSentRevision = meta.lastSentRevision;
+  }
   const recordState: DesiredObjectRecordState = {
     targetId: existing.targetId,
     objectId: existing.objectId,
@@ -566,7 +697,7 @@ function loadDesiredObjectDecisionState(input: {
     specDigest: existing.specDigest,
     desiredRevision: existing.desiredRevision,
     contactLevel: normalizeContactLevel(existing.everContacted),
-    originEpochId: existing.originEpochId ?? '',
+    originEpochId: existing.originEpochId !== null ? existing.originEpochId : '',
     incarnationId,
     createRequestId,
     stepOutcome,
@@ -579,14 +710,8 @@ function loadDesiredObjectDecisionState(input: {
     lastObservedEpoch: existing.lastObservedEpoch,
     lastObservedSeq: existing.lastObservedSeq,
     lastObservedAttempt: existing.lastObservedAttempt,
-    forgetSentRevision:
-      typeof meta?.forgetSentRevision === 'number' && Number.isInteger(meta.forgetSentRevision)
-        ? meta.forgetSentRevision
-        : null,
-    lastSentRevision:
-      typeof meta?.lastSentRevision === 'number' && Number.isInteger(meta.lastSentRevision)
-        ? meta.lastSentRevision
-        : null,
+    forgetSentRevision,
+    lastSentRevision,
     settlementMeta: meta,
     refusalRecords: existingRefusals,
     createdAt: existing.createdAt,
@@ -918,12 +1043,8 @@ function decodeStoredRow(row: typeof hostDesiredObjects.$inferSelect): StoredNan
     }
   }
   const spec = parsedSpec;
-  const settlementMeta = row.settlementMetaJson
-    ? (JSON.parse(row.settlementMetaJson) as Record<string, unknown>)
-    : null;
-  const lastStatus = row.lastStatusJson
-    ? HostObjectStatusSchema.parse(JSON.parse(row.lastStatusJson))
-    : null;
+  const settlementMeta = parseStoredSettlementMetaJson(row.objectId, row.settlementMetaJson);
+  const lastStatus = parseStoredLastStatusJson(row.objectId, row.lastStatusJson);
   const contactLevel = normalizeContactLevel(row.everContacted);
   return {
     targetId: row.targetId,
