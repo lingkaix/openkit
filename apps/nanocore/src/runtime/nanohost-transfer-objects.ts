@@ -6,6 +6,7 @@ import {
   type HostTransferObjectSpec,
 } from '@openkit/worker-protocol';
 import type {
+  HostTransferAdmitRequest,
   HostTransferCollectChecks,
   HostTransferImportPayload,
   NanoHostObjectExchange,
@@ -208,9 +209,7 @@ export async function executeTurnTransferObject(
     readonly attemptId: string;
     readonly requestId: string;
     readonly carriage: Readonly<Record<string, unknown>>;
-    readonly beforeDelivery?:
-      | (() => Promise<() => void> | (() => void) | Promise<void> | void)
-      | undefined;
+    readonly beforeDelivery?: HostTransferAdmitRequest['beforeDelivery'];
     readonly consumeResult?:
       | ((value: Readonly<Record<string, unknown>>) => Promise<void>)
       | undefined;
