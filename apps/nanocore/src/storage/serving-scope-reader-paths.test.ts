@@ -119,6 +119,7 @@ vi.mock('node:worker_threads', async (load) => {
                     code,
                     unchanged: JSON.stringify(after) === JSON.stringify(before),
                     inTransaction: this.inTransaction === true,
+                    ledger: before.length,
                   }) + '\\n');
                 }
               }
@@ -223,29 +224,53 @@ function observeServingOpens(paths: readonly string[]) {
     }
     return close.call(this);
   });
+  let workerReportFrozen = false;
+  const loadWorkerReport = () => {
+    const report = process.env.OPENKIT_SERVING_READER_FENCE;
+    const rows: Array<{
+      path: string;
+      readonly: boolean;
+      queryOnly: number;
+      code: string;
+      unchanged: boolean;
+      inTransaction: boolean;
+      ledger: number;
+    }> = [];
+    if (!report || !existsSync(report)) return rows;
+    for (const line of readFileSync(report, 'utf8').split('\n')) {
+      if (!line) continue;
+      const row = JSON.parse(line) as {
+        error?: string;
+        path: string;
+        readonly: boolean;
+        queryOnly: number;
+        code: string;
+        unchanged: boolean;
+        inTransaction: boolean;
+        ledger: number;
+      };
+      if (row.error) throw new Error(row.error);
+      rows.push(row);
+    }
+    return rows;
+  };
   return {
     stop() {
       observation.active = false;
+      const rows = loadWorkerReport();
+      const serverPath = paths.find((path) => path.includes('/server-work/'));
+      expect(serverPath).toBeTruthy();
+      expect(rows.some((row) => row.path === realpathSync(serverPath!))).toBe(true);
+      for (const row of rows) {
+        expect(row.inTransaction).toBe(false);
+        expect(row.ledger).toBeGreaterThan(0);
+        challenges.push(row);
+      }
+      workerReportFrozen = true;
+      delete process.env.OPENKIT_SERVING_READER_FENCE;
     },
     assert() {
-      const report = process.env.OPENKIT_SERVING_READER_FENCE;
-      if (report && existsSync(report)) {
-        for (const line of readFileSync(report, 'utf8').split('\n')) {
-          if (!line) continue;
-          const row = JSON.parse(line) as {
-            error?: string;
-            path: string;
-            readonly: boolean;
-            queryOnly: number;
-            code: string;
-            unchanged: boolean;
-            inTransaction: boolean;
-          };
-          if (row.error) throw new Error(row.error);
-          expect(row.inTransaction).toBe(false);
-          challenges.push(row);
-        }
-      }
+      expect(workerReportFrozen).toBe(true);
       // Core Storage65/79; Durable Execution589: actual separate reader must refuse writes.
       expect(observation.opened.size).toBeGreaterThan(0);
       expect([...observation.opened.values()].every((x) => x.readonlyAtOpen)).toBe(true);
