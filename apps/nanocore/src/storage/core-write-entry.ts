@@ -2447,6 +2447,7 @@ export function createCoreWriteEntry<
       case 'core-journal':
         if (
           command.input.kind === 'host-desired-objects' ||
+          command.input.kind === 'read-original-allocation' ||
           command.input.kind === '__internal-pump-native-handoff-outbox'
         )
           keys.add(native);
