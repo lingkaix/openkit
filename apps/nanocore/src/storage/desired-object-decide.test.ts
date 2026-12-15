@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { HostObjectStatus } from '@openkit/worker-protocol';
 import { describe, expect, it } from 'vitest';
 import {
@@ -14,6 +15,7 @@ import {
   NanoHostDesiredObjectsRefusal,
   type ParsedStoredOutboxRow,
   parseCallerSettlementMeta,
+  parseStoredDesiredObjectRow,
   parseStoredSettlementMetaJson,
   type StoredRefusedEvidenceEntry,
   type StoredSettlementMeta,
@@ -195,7 +197,7 @@ function priorOf(state: State, objectId: string): Row | undefined {
   );
 }
 
-function assertClosedPlan(state: State, out: Output): void {
+function assertClosedPlan(state: State, event: Event, out: Output): void {
   expect(Object.keys(out).sort()).toEqual([...planKeys].sort());
   expect(out.journalStepOps.map((op) => op.transition)).toEqual([...out.stepTransitions]);
   expect(out.journalAllocationOps.map((op) => op.transition)).toEqual([
@@ -204,8 +206,10 @@ function assertClosedPlan(state: State, out: Output): void {
   const wantOrder = { run: 0, absent: 1, forget: 2 } as const;
   for (const op of out.objectOps) {
     const next = op.record;
-    const prior = priorOf(state, next.objectId);
-    if (prior !== undefined) {
+    if (op.kind === 'update') {
+      const prior = priorOf(state, next.objectId);
+      expect(prior, `update ${next.objectId} has no prior`).toBeDefined();
+      if (prior === undefined) continue;
       expect([next.targetId, next.objectId, next.kind]).toEqual([
         prior.targetId,
         prior.objectId,
@@ -222,6 +226,18 @@ function assertClosedPlan(state: State, out: Output): void {
         expect(next.desiredRevision).toBe(out.nextRevision);
       }
       if (prior.stepOutcome.state !== 'open') expect(next.stepOutcome).toEqual(prior.stepOutcome);
+    } else {
+      expect(event.kind, `insert ${next.objectId} is not an admission`).toBe('admit');
+      if (event.kind !== 'admit') continue;
+      expect([next.targetId, next.objectId, next.kind]).toEqual([
+        state.targetId,
+        event.object.id,
+        event.object.kind,
+      ]);
+      expect(next.spec).toEqual(event.object.spec);
+      expect(next.specDigest).toEqual(event.specDigest);
+      expect(next.originEpochId).toEqual(event.resolvedOriginEpochId);
+      expect(next.createdAt).toEqual(event.observedAt);
     }
     if (next.want === 'forget') {
       expect(next.obligations.filter((item) => item.open)).toEqual([]);
@@ -233,6 +249,7 @@ function assertClosedPlan(state: State, out: Output): void {
     for (const refusal of out.reply.perObjectRefusals ?? []) {
       if (refusal.disposition !== 'non-proof') continue;
       const prior = priorOf(state, refusal.objectId);
+      expect(prior, `non-proof ${refusal.objectId} has no prior`).toBeDefined();
       const next = out.objectOps.find((op) => op.record.objectId === refusal.objectId)?.record;
       if (prior !== undefined && next !== undefined) {
         expect(next.lastStatus).toEqual(prior.lastStatus);
@@ -296,7 +313,7 @@ function decide(state: State, event: Event): Output {
   const out = decideDesiredObjectTransition(state, event);
   expect({ state, event }).toEqual(before);
   expect(decideDesiredObjectTransition(state, event)).toEqual(out);
-  assertClosedPlan(state, out);
+  assertClosedPlan(state, event, out);
   return out;
 }
 function written(out: Output): Row {
@@ -1445,6 +1462,98 @@ describe('per-kind admission and stored metadata', () => {
     ).toThrow(NanoHostDesiredObjectsRefusal);
   });
 
+  it.each([null, '{}'] as const)(
+    'row decode of settlementMetaJson %s completes the pending handoff exactly',
+    (representation) => {
+      const stored = {
+        targetId: ready.targetId,
+        objectId: imageId,
+        kind: 'image' as const,
+        want: 'absent' as const,
+        specJson: JSON.stringify(imageSpec),
+        specDigest: sha256CanonicalJson(imageSpec),
+        desiredRevision: 17,
+        everContacted: 2 as const,
+        originEpochId: epoch,
+        settlementMetaJson: representation,
+        createdAt,
+        updatedAt: createdAt,
+        lastObservedEpoch: null,
+        lastObservedSeq: null,
+        lastObservedAttempt: null,
+        lastStatusJson: null,
+        settledAt: null,
+        forgottenAt: null,
+        schemaVersion: 1,
+      };
+      const decoded = parseStoredDesiredObjectRow(stored);
+      expect(parseStoredSettlementMetaJson('image', imageSpec, representation, imageId)).toEqual(
+        decoded.meta
+      );
+      const base = pendingImage([]);
+      const subject = base.subject;
+      if (subject === null) throw new Error('expected pending image');
+      const withMeta = { ...subject, meta: decoded.meta };
+      const state = { ...base, subject: withMeta, activeObjects: [withMeta] };
+      const finished = decide(state, complete('verified'));
+      expect(finished.disposition).toBe('mutated');
+      expect(finished.objectOps).toEqual([
+        expect.objectContaining({
+          kind: 'update',
+          record: expect.objectContaining({
+            want: 'forget',
+            handoff: {
+              state: 'completed',
+              handoffId: pendingOutbox.handoffId,
+              handoffKind: 'image-prepared',
+              originalKey: imageId,
+              resultDigest: imageDigest,
+              completedAt: observedAt,
+            },
+          }),
+        }),
+      ]);
+      expect(finished.outboxOps).toEqual([
+        { kind: 'complete', handoffId: pendingOutbox.handoffId, completedAt: observedAt },
+      ]);
+      expect(finished.stepTransitions).toEqual([]);
+    }
+  );
+
+  it('omitted settlementMetaJson refuses at row decode', () => {
+    const stored = {
+      targetId: ready.targetId,
+      objectId: imageId,
+      kind: 'image' as const,
+      want: 'absent' as const,
+      specJson: JSON.stringify(imageSpec),
+      specDigest: sha256CanonicalJson(imageSpec),
+      desiredRevision: 17,
+      everContacted: 2 as const,
+      originEpochId: epoch,
+      settlementMetaJson: null,
+      createdAt,
+      updatedAt: createdAt,
+      lastObservedEpoch: null,
+      lastObservedSeq: null,
+      lastObservedAttempt: null,
+      lastStatusJson: null,
+      settledAt: null,
+      forgottenAt: null,
+      schemaVersion: 1,
+    };
+    Reflect.deleteProperty(stored, 'settlementMetaJson');
+    expect(() => parseStoredDesiredObjectRow(stored)).toThrow(NanoHostDesiredObjectsRefusal);
+    expect(() =>
+      parseStoredSettlementMetaJson(
+        'image',
+        imageSpec,
+        undefined as unknown as string | null,
+        imageId
+      )
+    ).toThrow(NanoHostDesiredObjectsRefusal);
+  });
+
   it.each(kinds)('%s refuses an omitted caller meta before any write', (kind) => {
     const event = admitKind(kind, ready);
     Reflect.deleteProperty(event, 'callerMeta');
@@ -1482,10 +1591,20 @@ describe('four-kind exposure, withdrawal and late reports', () => {
     expect(withdrawn.stepTransitions).toEqual([]);
     expect(withdrawn.allocationTransitions).toEqual([]);
     expect(withdrawn.outboxOps).toEqual([]);
-    const duplicate = decide(afterEmit, syncOf(afterEmit, [], 0, 2));
-    expect(duplicate.disposition).toBe('refused');
-    expect(duplicate.refusalError?.code).toBe('sync_rejected');
-    expect(duplicate.objectOps).toEqual([]);
+    const fresh = decide(afterEmit, syncOf(afterEmit, [], 0, 3));
+    expect(fresh.disposition).toBe('mutated');
+    expect(fresh.stepTransitions).toEqual([]);
+    expect(fresh.allocationTransitions).toEqual([]);
+    expect(fresh.outboxOps).toEqual([]);
+    const progressed = recordOf(fresh, objectIds[kind], emittedRow);
+    expect(progressed.contactLevel).toBe(emittedRow.contactLevel);
+    expect(progressed.want).toBe(emittedRow.want);
+    expect(progressed.meta.runSentRevision).toBe(emittedRow.meta.runSentRevision);
+    expect(fresh.revisionOp).toMatchObject({
+      kind: 'update',
+      lastSyncSeq: 3,
+      lastSentRevision: emittedRow.meta.runSentRevision,
+    });
 
     const cancelled = decide(state, withdraw(objectIds[kind]));
     const cancelledRow = written(cancelled);
@@ -2220,7 +2339,31 @@ describe('forget stamp and prepared handoff', () => {
       });
       expect(next.stepOutcome).toMatchObject({ state: 'succeeded', imageDigest });
     }
-    const accepted = commit(state, direct);
+    const directInsert = direct.outboxOps[0];
+    const rolledInsert = rolled.outboxOps[0];
+    if (directInsert?.kind !== 'insert' || rolledInsert?.kind !== 'insert') {
+      throw new Error('expected handoff insert');
+    }
+    function keptOutbox(insert: typeof directInsert): ParsedStoredOutboxRow {
+      if (insert?.kind !== 'insert') throw new Error('expected handoff insert');
+      return {
+        handoffId: insert.handoffId,
+        targetId: insert.targetId,
+        objectId: insert.objectId,
+        handoffKind: insert.handoffKind,
+        originalKey: insert.originalKey,
+        resultDigest: insert.resultDigest,
+        projection: insert.projection as ParsedStoredOutboxRow['projection'],
+        rawProjection: insert.projection,
+        state: 'pending',
+        createdAt: insert.createdAt,
+        completedAt: null,
+      };
+    }
+    const accepted = {
+      ...commit(state, direct),
+      pendingOutbox: [keptOutbox(directInsert)],
+    };
     const laterUnknown = decide(
       accepted,
       syncOf(
@@ -2247,66 +2390,41 @@ describe('forget stamp and prepared handoff', () => {
     expect(recordOf(laterUnknown, imageId, written(direct)).stepOutcome).toEqual(
       written(direct).stepOutcome
     );
-    const insert = direct.outboxOps[0];
-    if (insert?.kind !== 'insert') throw new Error('expected handoff insert');
-    const pending: State = {
-      ...accepted,
-      pendingOutbox: [
-        {
-          handoffId: insert.handoffId,
-          targetId: insert.targetId,
-          objectId: insert.objectId,
-          handoffKind: insert.handoffKind,
-          originalKey: insert.originalKey,
-          resultDigest: insert.resultDigest,
-          projection: insert.projection as ParsedStoredOutboxRow['projection'],
-          rawProjection: insert.projection,
-          state: 'pending',
-          createdAt: insert.createdAt,
-          completedAt: null,
-        },
-      ],
-    };
-    const finished = decide(pending, {
-      kind: 'complete-handoff',
-      objectId: imageId,
-      handoffId: insert.handoffId,
-      handoffKind: 'image-prepared',
-      originalKey: imageId,
-      resultDigest: imageDigest,
-      receiverDecision: 'verified',
-      refusalReason: null,
-      stepTerminalVerified: true,
-      idleDeleteClosed: false,
-      observedAt,
-    });
-    expect(finished.outboxOps).toEqual([
-      { kind: 'complete', handoffId: insert.handoffId, completedAt: observedAt },
-    ]);
-    expect(written(finished).want).toBe('forget');
-    expect(written(finished).handoff).toMatchObject({
-      state: 'completed',
-      resultDigest: imageDigest,
-    });
-    expect(written(finished).stepOutcome).toEqual(written(direct).stepOutcome);
-    const again = decide(
-      { ...commit(pending, finished), pendingOutbox: [] },
-      {
+    const orders = [
+      { ...commit(afterUnknown, rolled), pendingOutbox: [keptOutbox(rolledInsert)] },
+      { ...commit(accepted, laterUnknown), pendingOutbox: [keptOutbox(directInsert)] },
+    ];
+    for (const pending of orders) {
+      const insert = pending.pendingOutbox[0];
+      if (insert === undefined) throw new Error('expected the inserted outbox to survive');
+      const finished = decide(pending, {
         kind: 'complete-handoff',
         objectId: imageId,
         handoffId: insert.handoffId,
         handoffKind: 'image-prepared',
-        originalKey: imageId,
-        resultDigest: imageDigest,
+        originalKey: insert.originalKey,
+        resultDigest: insert.resultDigest,
         receiverDecision: 'verified',
         refusalReason: null,
         stepTerminalVerified: true,
         idleDeleteClosed: false,
         observedAt,
-      }
-    );
-    expect(again.disposition).toBe('no-change');
-    expect(again.outboxOps).toEqual([]);
+      });
+      expect(finished.outboxOps).toEqual([
+        { kind: 'complete', handoffId: insert.handoffId, completedAt: observedAt },
+      ]);
+      expect(finished.objectOps).toEqual([expect.objectContaining({ kind: 'update' })]);
+      expect(written(finished).want).toBe('forget');
+      expect(written(finished).handoff).toEqual({
+        state: 'completed',
+        handoffId: insert.handoffId,
+        handoffKind: 'image-prepared',
+        originalKey: insert.originalKey,
+        resultDigest: insert.resultDigest,
+        completedAt: observedAt,
+      });
+      expect(written(finished).stepOutcome).toEqual(written(direct).stepOutcome);
+    }
   });
 
   it.each([true, false])(
@@ -2428,6 +2546,8 @@ describe('apply driver', () => {
   it('apply has no implicit receiver and does not read through the writer', async () => {
     const { ts, apply } = await loadApply();
     const reads: string[] = [];
+    const writers = new Set(['sqlite', 'orm']);
+    const sinkHelpers = new Set(['drizzle', 'runExactChanges', 'upsertNativeHandoffOutboxInTx']);
     function checkInputs(node: import('typescript6').Node) {
       if (
         node.kind === ts.SyntaxKind.ThisKeyword ||
@@ -2435,15 +2555,24 @@ describe('apply driver', () => {
       ) {
         reads.push(`implicit ${node.getText()}`);
       }
-      if (
-        ts.isPropertyAccessExpression(node) &&
-        ts.isIdentifier(node.expression) &&
-        (node.expression.text === 'orm' || node.expression.text === 'sqlite') &&
-        node.name.text !== 'insert' &&
-        node.name.text !== 'update' &&
-        node.name.text !== 'delete'
-      ) {
-        reads.push(node.getText());
+      if (ts.isIdentifier(node) && writers.has(node.text)) {
+        const use = node.parent;
+        const declared =
+          (ts.isVariableDeclaration(use) || ts.isBindingElement(use)) && use.name === node;
+        if (!declared) {
+          if (ts.isPropertyAccessExpression(use) && use.expression === node) {
+            if (!['insert', 'update', 'delete'].includes(use.name.text)) reads.push(use.getText());
+          } else if (
+            ts.isCallExpression(use) &&
+            ts.isIdentifier(use.expression) &&
+            sinkHelpers.has(use.expression.text) &&
+            use.arguments.some((argument) => argument === node)
+          ) {
+            // Explicit sink construction or a write helper may receive the writer.
+          } else {
+            reads.push(use.getText());
+          }
+        }
       }
       ts.forEachChild(node, checkInputs);
     }
