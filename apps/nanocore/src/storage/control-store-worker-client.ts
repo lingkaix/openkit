@@ -9461,7 +9461,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const opening = this.openings.get(database);
       if (!opening?.command.dataRoot || opening.command.productOwner?.kind !== 'server')
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-      await this.entry.awaitOpeningHostReattach(opening);
+      await this.entry.awaitSupervised(this.entry.awaitOpeningHostReattach(opening), options);
       let workspaceId: string | undefined;
       if (input.kind === 'idle-intent') workspaceId = input.package.workspaceId;
       else if (input.kind === 'sandbox-release-refusal-handoff')
@@ -9493,14 +9493,25 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             stepId: 'quarantine',
           };
         }
-        const resolved = await this.reader.readSnapshot({
-          commandClass: 'read',
-          databaseKey: database,
-          expectedOpeningGeneration: opening.openingGeneration,
-          queryName: 'core.journal-workspace-scope',
-          params: scopeParams,
-          deadline: deadlineFromTimeoutMs(10_000),
-        });
+        const defaultScopeDeadline = deadlineFromTimeoutMs(10_000);
+        const scopeDeadline =
+          options?.deadline && options.deadline.deadlineMs < defaultScopeDeadline.deadlineMs
+            ? options.deadline
+            : defaultScopeDeadline;
+        const resolved = await this.entry.awaitSupervised(
+          this.reader.readSnapshot(
+            {
+              commandClass: 'read',
+              databaseKey: database,
+              expectedOpeningGeneration: opening.openingGeneration,
+              queryName: 'core.journal-workspace-scope',
+              params: scopeParams,
+              deadline: scopeDeadline,
+            },
+            options?.signal
+          ),
+          options
+        );
         if (resolved.state === 'failed-verification') {
           throw new ControlStoreWorkerError('invalid-request', 'not-committed');
         }
@@ -10865,13 +10876,16 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       if (database !== `workspace:${retiredWorkspacePath}`)
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       closeWorkspaceProductReadHandles(retiredWorkspacePath);
-      await drainMainScopeReadHandles([retiredWorkspacePath], false);
+      await this.entry.awaitSupervised(
+        drainMainScopeReadHandles([retiredWorkspacePath], false),
+        callOptions
+      );
       if (!opening) return;
     }
     if (opening?.retirement && !opening.retirement.settled) {
       if (opening.retirement.operation !== 'close')
         throw new ControlStoreWorkerError('busy', 'not-committed');
-      return opening.retirement.promise;
+      return this.entry.awaitSupervised(opening.retirement.promise, callOptions);
     }
     const assertPreCommitLive = () => this.entry.assertAdmitted(callOptions);
     const awaitPreCommit = <T>(work: Promise<T>): Promise<T> =>
