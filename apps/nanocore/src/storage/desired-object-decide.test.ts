@@ -1462,31 +1462,57 @@ describe('per-kind admission and stored metadata', () => {
     ).toThrow(NanoHostDesiredObjectsRefusal);
   });
 
-  it.each([null, '{}'] as const)(
+  function storedImageRow(settlementMetaJson: string | null) {
+    return {
+      targetId: ready.targetId,
+      objectId: imageId,
+      kind: 'image' as const,
+      want: 'absent' as const,
+      specJson: JSON.stringify(imageSpec),
+      specDigest: sha256CanonicalJson(imageSpec),
+      desiredRevision: 17,
+      everContacted: 2 as const,
+      originEpochId: epoch,
+      settlementMetaJson,
+      createdAt,
+      updatedAt: createdAt,
+      lastObservedEpoch: null,
+      lastObservedSeq: null,
+      lastObservedAttempt: null,
+      lastStatusJson: null,
+      settledAt: null,
+      forgottenAt: null,
+      schemaVersion: 1,
+    };
+  }
+
+  it('stored {} refuses with nanohost_object_protocol_fault and writes no row', () => {
+    const protocolFault = expect.objectContaining({
+      name: 'NanoHostDesiredObjectsRefusal',
+      code: 'nanohost_object_protocol_fault',
+    });
+    expect(() => parseStoredDesiredObjectRow(storedImageRow('{}'))).toThrow(protocolFault);
+    expect(() => parseStoredSettlementMetaJson('image', imageSpec, '{}', imageId)).toThrow(
+      protocolFault
+    );
+  });
+
+  it.each([
+    ['sql null', null],
+    [
+      'closed nulls',
+      JSON.stringify({
+        runSentRevision: null,
+        absentSentRevision: null,
+        forgetSentRevision: null,
+        refusedEvidence: [],
+      }),
+    ],
+  ] as const)(
     'row decode of settlementMetaJson %s completes the pending handoff exactly',
-    (representation) => {
-      const stored = {
-        targetId: ready.targetId,
-        objectId: imageId,
-        kind: 'image' as const,
-        want: 'absent' as const,
-        specJson: JSON.stringify(imageSpec),
-        specDigest: sha256CanonicalJson(imageSpec),
-        desiredRevision: 17,
-        everContacted: 2 as const,
-        originEpochId: epoch,
-        settlementMetaJson: representation,
-        createdAt,
-        updatedAt: createdAt,
-        lastObservedEpoch: null,
-        lastObservedSeq: null,
-        lastObservedAttempt: null,
-        lastStatusJson: null,
-        settledAt: null,
-        forgottenAt: null,
-        schemaVersion: 1,
-      };
-      const decoded = parseStoredDesiredObjectRow(stored);
+    (_label, representation) => {
+      const decoded = parseStoredDesiredObjectRow(storedImageRow(representation));
+      expect(decoded.meta).toEqual(imageMeta());
       expect(parseStoredSettlementMetaJson('image', imageSpec, representation, imageId)).toEqual(
         decoded.meta
       );
