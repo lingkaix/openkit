@@ -9,7 +9,6 @@ import { sql } from 'drizzle-orm';
 
 import type { FsStore, TerminalTurnPublication } from '../lib/store.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { hasCoreWorkerFinalIntake } from '../storage/core-journal-native.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
 import {
   closeSchedulerExecutionAttemptWithoutEffects,
@@ -35,19 +34,13 @@ class WorkerFailurePublicationHeld extends Error {
 }
 
 /** Preserves accepted-final authority through the live, restart and scheduler failure boundaries. */
-export function acceptedWorkerFinalCloseoutHold(
-  error: unknown,
-  evidence?: true | { readonly coreDb: CoreDb; readonly attemptId: string }
-): Error | null {
+export function acceptedWorkerFinalCloseoutHold(error: unknown, accepted = false): Error | null {
   let cause = error;
   for (let depth = 0; cause instanceof Error && depth < 8; depth += 1) {
     if (cause instanceof WorkerFailurePublicationHeld) return error as Error;
     cause = cause.cause;
   }
-  return evidence === true ||
-    (evidence && hasCoreWorkerFinalIntake(evidence.coreDb, evidence.attemptId))
-    ? new WorkerFailurePublicationHeld(error)
-    : null;
+  return accepted ? new WorkerFailurePublicationHeld(error) : null;
 }
 
 /** Generic failure needs an acknowledged exclusion of first-final admission, or its exact Core readback. */

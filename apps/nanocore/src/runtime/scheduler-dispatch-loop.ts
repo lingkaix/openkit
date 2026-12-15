@@ -63,7 +63,9 @@ import {
   createSchedulerExecutionAttempt,
   ExecutionAttemptRefusal,
   markSchedulerExecutionAttemptClosing,
+  readWorkerAttemptStatus,
   requireSchedulerExecutionAttempt,
+  requireSchedulerExecutionAttemptAsync,
   type SchedulerExecutionAttemptRecord,
 } from './execution-attempts.js';
 import type { ExecutionBackend } from './execution-backend.js';
@@ -645,8 +647,12 @@ async function dispatchSchedulerAdmission(
       expiration.promise,
     ]);
     if (
-      requireSchedulerExecutionAttempt(input.coreDb, attempt.attemptId).terminalCause ===
-      'preparation-deadline'
+      (
+        await Promise.race([
+          requireSchedulerExecutionAttemptAsync(input.coreDb, attempt.attemptId),
+          expiration.promise,
+        ])
+      ).terminalCause === 'preparation-deadline'
     )
       throw new TurnStartValidationError(
         'worker_preparation_failed',
@@ -760,7 +766,10 @@ async function dispatchSchedulerAdmission(
       configVersion: input.configVersion ?? null,
       ...(input.dependencies ? { dependencies: input.dependencies } : {}),
     });
-    const dispatchedAttempt = requireSchedulerExecutionAttempt(input.coreDb, attempt.attemptId);
+    const dispatchedAttempt = await requireSchedulerExecutionAttemptAsync(
+      input.coreDb,
+      attempt.attemptId
+    );
     if (dispatchedAttempt.terminalCause === 'sandbox-release-refusal')
       return {
         startedTurns: [],
@@ -780,10 +789,13 @@ async function dispatchSchedulerAdmission(
       terminalResult: { status: 'queued', reason: 'max-dispatches' },
     };
   } catch (error) {
-    const finalIntake = { coreDb: input.coreDb, attemptId: attempt.attemptId };
-    const hold = acceptedWorkerFinalCloseoutHold(error, finalIntake);
+    const hold = acceptedWorkerFinalCloseoutHold(error);
     if (hold) throw hold;
-    const current = requireSchedulerExecutionAttempt(input.coreDb, attempt.attemptId);
+    const { attempt: current, finalIntake } = await readWorkerAttemptStatus(
+      input.coreDb,
+      attempt.attemptId
+    );
+    if (finalIntake) throw acceptedWorkerFinalCloseoutHold(error, true);
     if (current.terminalCause === 'sandbox-release-refusal')
       return {
         startedTurns: [],
@@ -813,7 +825,7 @@ async function dispatchSchedulerAdmission(
     ) {
       if (
         !isDeepStrictEqual(
-          requireSchedulerExecutionAttempt(input.coreDb, current.attemptId),
+          await requireSchedulerExecutionAttemptAsync(input.coreDb, current.attemptId),
           current
         ) ||
         input.store.getTurnById(entry.turnId).status !== 'pending'

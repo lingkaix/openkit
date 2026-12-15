@@ -88,10 +88,7 @@ import type { FileStorageAdmission } from '../storage/artifacts/file-admission.j
 import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import {
-  hasCoreWorkerFinalIntake,
-  type NanoHostAcceptedFinalCommitment,
-} from '../storage/core-journal-native.js';
+import type { NanoHostAcceptedFinalCommitment } from '../storage/core-journal-native.js';
 import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
 import {
   bindWorkspaceSqlite,
@@ -117,7 +114,6 @@ import {
   matchesNanoHostCleanupInspection,
   type NanoHostRecoveryMutation,
 } from '../storage/nanohost-recovery-native.js';
-import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import { readWorkspaceObservationCutoff } from '../storage/work-observations.js';
@@ -188,6 +184,8 @@ import {
   listOpenSchedulerExecutionAttempts,
   listSchedulerExecutionAttemptsForTurn,
   markSchedulerExecutionAttemptClosing,
+  readRefusedWorkerSubmission,
+  readWorkerAttemptStatus,
   recordSchedulerExecutionOperation,
   requireSchedulerExecutionAttempt,
   requireSchedulerExecutionAttemptAsync,
@@ -1087,6 +1085,7 @@ export async function withPreparedWorkerSubmission<Value>(
   },
   submit: (attempt: WorkerSubmissionAttempt) => Promise<Value>
 ): Promise<Value> {
+  input = { ...input };
   const operationId = commandInputHash({
     attemptId: input.attemptId,
     inputRef: input.inputRef,
@@ -1106,22 +1105,20 @@ export async function withPreparedWorkerSubmission<Value>(
         error instanceof ExecutionAttemptRefusal &&
         error.message === 'Execution authority was revoked before the operation.'
       ) {
-        let original: WorkerSubmissionAttempt;
+        let original: WorkerSubmissionAttempt | null;
         try {
-          original = requireSchedulerExecutionAttempt(input.coreDb, input.attemptId);
+          original = await readRefusedWorkerSubmission(input.coreDb, input.attemptId);
         } catch {
           throw new NanoHostSubmissionHeld();
         }
         if (
-          original.phase === 'closing' &&
+          original?.phase === 'closing' &&
           original.terminalCause === 'authority-revoked' &&
           original.bindingRef === input.bindingRef &&
           original.inputRef === input.inputRef &&
           (original.operationId === null
             ? original.disposition === 'not_accepted'
-            : original.operationId !== operationId &&
-              original.disposition === 'accepted' &&
-              !readRetainedNanoHostSubmission(input.coreDb, original.attemptId)) &&
+            : original.operationId !== operationId && original.disposition === 'accepted') &&
           original.deadline === null
         )
           throw error;
@@ -3682,9 +3679,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     let primaryError: unknown;
     let cleanupFailureIndex = -1;
     const errors: unknown[] = [];
-    const finalIntake = this.coreDb
-      ? { coreDb: this.coreDb, attemptId: executionAttempt.attemptId }
-      : undefined;
 
     try {
       if (!context.agentSetup) {
@@ -4658,7 +4652,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     } catch (error) {
       let hold: Error | null;
       try {
-        hold = acceptedWorkerFinalCloseoutHold(error, workerFinalStatus ? true : finalIntake);
+        hold = acceptedWorkerFinalCloseoutHold(error, !!workerFinalStatus);
+        if (
+          !hold &&
+          (await readWorkerAttemptStatus(this.coreDb, executionAttempt.attemptId)).finalIntake
+        )
+          hold = acceptedWorkerFinalCloseoutHold(error, true);
       } catch (classificationError) {
         try {
           if (workspaceDb?.sqlite.open) workspaceDb.sqlite.close();
@@ -5232,7 +5231,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           this.releaseTerminalScopes &&
           this.readNanoHostEnvironment &&
           attempt.backendId === 'nanohost' &&
-          !hasCoreWorkerFinalIntake(this.coreDb, attemptId)
+          !(await readWorkerAttemptStatus(this.coreDb, attemptId)).finalIntake
         ) {
           const workspace = this.openWorkspaceDb(attempt.workspaceId);
           if (!workspace) throw nanoHostCloseoutHeld();

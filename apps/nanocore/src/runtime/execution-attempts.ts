@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { workspaceIdForOwner } from '@openkit/protocol';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   type ControlExecutionAttemptCommand,
@@ -31,17 +32,21 @@ export {
   schedulerExecutionCorrelation,
 } from './execution-attempt-records.js';
 
-async function readAttemptEvidence(
-  db: CoreDb,
-  attemptId: string,
-  query: 'core.scheduler-attempt' | 'core.worker-failure-close'
-) {
+async function readAttemptEvidence<
+  Query extends
+    | 'core.scheduler-attempt'
+    | 'core.worker-failure-close'
+    | 'core.worker-attempt-status'
+    | 'core.worker-refused-submission',
+>(db: CoreDb, attemptId: string, query: Query) {
   const opening = currentScopeLifetime(db, true);
   if (!opening) throw new Error('Core attempt owner is unavailable.');
-  const result = await getControlStoreWorkerClient().readCoreSnapshotAtRoot(db.dataRoot, query, {
-    attemptId,
-    path: opening.path,
-  });
+  const params: CoreWriteReadQueryMap[Query]['params'] = { attemptId, path: opening.path };
+  const result = await getControlStoreWorkerClient().readCoreSnapshotAtRoot(
+    db.dataRoot,
+    query,
+    params
+  );
   if (result.state !== 'value' || currentScopeLifetime(db, true) !== opening)
     throw new Error('Core attempt evidence is unavailable.');
   return result.value;
@@ -58,6 +63,16 @@ export async function requireSchedulerExecutionAttemptAsync(db: CoreDb, attemptI
 /** An uncertain failure close needs the original disposition and final-intake exclusion together. */
 export async function readWorkerFailureCloseAsync(db: CoreDb, attemptId: string) {
   return readAttemptEvidence(db, attemptId, 'core.worker-failure-close');
+}
+
+/** Observe final-intake exclusion with the original Scheduler disposition. */
+export function readWorkerAttemptStatus(db: CoreDb, attemptId: string) {
+  return readAttemptEvidence(db, attemptId, 'core.worker-attempt-status');
+}
+
+/** A prior preparation operation cannot substitute for a retained submission. */
+export function readRefusedWorkerSubmission(db: CoreDb, attemptId: string) {
+  return readAttemptEvidence(db, attemptId, 'core.worker-refused-submission');
 }
 
 const preparationPublicationTails = new Map<string, Promise<void>>();

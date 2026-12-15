@@ -204,6 +204,7 @@ import {
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   hasClosedNanoHostImageRefusalRelease,
+  hasCoreWorkerFinalIntake,
   inspectAcceptedNanoHostFinalInDb,
   nanoHostTerminalReleaseWorkspaceStep,
   readCoreWorkerFailureClose,
@@ -4488,6 +4489,8 @@ function executeSnapshot(
   }
   if (
     request.queryName === 'core.scheduler-attempt' ||
+    request.queryName === 'core.worker-attempt-status' ||
+    request.queryName === 'core.worker-refused-submission' ||
     request.queryName === 'core.worker-failure-close'
   ) {
     const { attemptId, path } =
@@ -4495,21 +4498,32 @@ function executeSnapshot(
     const root = opening.dataRoot;
     if (!root || opening.path !== path || opening.path !== coreDbPath(root))
       return { state: 'failed-verification' as const, reason: 'Invalid Core attempt binding.' };
-    return runInVerifiedShortSnapshot(
+    return runInVerifiedShortSnapshot<CoreWriteReadQueryMap[typeof request.queryName]['result']>(
       opening,
       request.expectedOpeningGeneration,
       request.deadline,
       (sqlite) => {
         const core = bindCoreSqlite(sqlite, root);
-        return {
-          state: 'value',
+        const reply = {
+          state: 'value' as const,
           openingGeneration: opening.openingGeneration,
           readerGeneration,
-          value:
-            request.queryName === 'core.worker-failure-close'
-              ? readCoreWorkerFailureClose(core, attemptId)
-              : requireSchedulerExecutionAttempt(core, attemptId),
         };
+        if (request.queryName === 'core.worker-failure-close')
+          return { ...reply, value: readCoreWorkerFailureClose(core, attemptId) };
+        const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+        if (request.queryName === 'core.worker-attempt-status')
+          return {
+            ...reply,
+            value: { attempt, finalIntake: hasCoreWorkerFinalIntake(core, attemptId) },
+          };
+        if (
+          request.queryName === 'core.worker-refused-submission' &&
+          attempt.operationId !== null &&
+          readRetainedNanoHostSubmission(core, attemptId)
+        )
+          return { ...reply, value: null };
+        return { ...reply, value: attempt };
       }
     );
   }
