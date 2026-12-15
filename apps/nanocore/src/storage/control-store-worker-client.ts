@@ -378,12 +378,10 @@ import {
   transitionNanoHostRuntimeTarget,
 } from './nanohost-epoch-invalidation.js';
 import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
-
 import type {
   NanoHostEpochKernelInput,
   NanoHostEpochKernelReply,
 } from './nanohost-epoch-kernel-codecs.js';
-
 import type { NanoHostStore } from './nanohost-port.js';
 import type { NanoHostRecoveryMutation } from './nanohost-recovery-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
@@ -406,6 +404,7 @@ import {
   type ControlRuntimeTargetResult,
   RuntimeTargetRefusal,
 } from './runtime-target-codecs.js';
+import { currentScopeLifetime } from './scope-lifetime.js';
 import type { ControlScopedNotebookSqlInput } from './scoped-notebook-sql-codecs.js';
 import {
   type ControlSecurityTrigger,
@@ -2210,8 +2209,13 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     const retainedParents: WorkspaceMutationLease[] = [];
     try {
       if (resource) {
-        const database =
-          'database' in resource ? resource.database : `${resource.scope}:${resource.sqlite.name}`;
+        let database: string;
+        if ('database' in resource) database = resource.database;
+        else {
+          const lifetime = currentScopeLifetime(resource);
+          if (!lifetime) throw new ControlStoreWorkerError('precondition', 'not-committed');
+          database = `${resource.scope}:${lifetime.path}`;
+        }
         if (!(inherited?.active && inherited.reservation === database))
           this.#assertScopeProducerAdmission(database);
         const admitted = this.#openings.get(database)?.command;
@@ -5264,7 +5268,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const core = this.#openings.get(database);
       if (
         !core?.acknowledged ||
-        core.path !== db.sqlite.name ||
+        core.path !== currentScopeLifetime(db)?.path ||
         core.command.initialize !== 'core' ||
         core.openingRequestId === undefined ||
         this.#entry.isOpeningHostFailed(core) ||
@@ -5335,7 +5339,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     const currentCore = () => {
       const opening = this.#openings.get(database);
       return opening?.acknowledged &&
-        opening.path === db.sqlite.name &&
+        opening.path === currentScopeLifetime(db)?.path &&
         !this.#entry.isOpeningHostFailed(opening) &&
         !opening.retirement
         ? opening
@@ -5630,7 +5634,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         const admitted = this.#openings.get(coreKey);
         if (
           !admitted?.acknowledged ||
-          coreDb.sqlite.name !== scope.path ||
+          currentScopeLifetime(coreDb)?.path !== scope.path ||
           this.#entry.hasRootBackupHold()
         )
           return communicationHeld;
@@ -5799,7 +5803,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     } as const;
     if (
       !opening?.acknowledged ||
-      opening.path !== db.sqlite.name ||
+      opening.path !== currentScopeLifetime(db)?.path ||
       opening.openingRequestId === undefined ||
       opening.command.initialize !== 'core' ||
       this.#entry.isOpeningHostFailed(opening) ||
@@ -5834,7 +5838,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     const currentCore = () => {
       const core = this.#openings.get(database);
       return core?.acknowledged &&
-        core.path === db.sqlite.name &&
+        core.path === currentScopeLifetime(db)?.path &&
         core.openingRequestId !== undefined &&
         core.command.initialize === 'core' &&
         !this.#entry.isOpeningHostFailed(core) &&
@@ -7193,7 +7197,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     value = freezeEntry(value);
     return this.runOperation(
       async () => {
-        if (!db.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
+        if (!currentScopeLifetime(db))
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
         const input = RuntimePolicyPublicationInputSchema.parse(value);
         const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
         const database = `core:${scope.path}`;
@@ -7206,7 +7211,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           productOwner: scope.owner,
           contentMount: scope.contentMount,
         });
-        if (!db.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
+        if (!currentScopeLifetime(db))
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
         const reply = await this.#entry.execute({
           operation: 'runtime-policy-publication',
           database,
@@ -7248,7 +7254,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     record = frozenRecord;
     return this.runOperation(
       async () => {
-        if (!db.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
+        if (!currentScopeLifetime(db))
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
         this.#entry.assertAdmitted(options);
         // Original public record helpers ignore additional row fields on replay; the private wire stays closed.
         const recordSchema = ControlVaultInputSchema.options.find(
@@ -7286,7 +7293,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           undefined,
           options
         );
-        if (!db.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
+        if (!currentScopeLifetime(db))
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
         try {
           // The writer, not a Main grant preflight, decides whether the receipt needs Native proof.
           const peerScope = vaultNanoHostPeerScope(input);
@@ -8028,7 +8036,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     return this.runOperation(
       async () => {
         const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
-        if (db.scope !== 'core' || db.sqlite.name !== scope.path)
+        if (db.scope !== 'core' || currentScopeLifetime(db)?.path !== scope.path)
           throw new ControlStoreWorkerError('invalid-request', 'not-committed');
         const database = `core:${scope.path}`;
         const admitted = this.#openings.get(database);
@@ -8081,7 +8089,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     return this.runOperation(
       async () => {
         const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
-        if (db.scope !== 'core' || db.sqlite.name !== scope.path)
+        if (db.scope !== 'core' || currentScopeLifetime(db)?.path !== scope.path)
           throw new ControlStoreWorkerError('invalid-request', 'not-committed');
         const database = `core:${scope.path}`;
         const admitted = this.#openings.get(database);
@@ -8138,7 +8146,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     return this.runOperation(
       async () => {
         const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
-        if (db.scope !== 'core' || db.sqlite.name !== scope.path)
+        if (db.scope !== 'core' || currentScopeLifetime(db)?.path !== scope.path)
           throw new ControlStoreWorkerError('invalid-request', 'not-committed');
         const database = `core:${scope.path}`;
         const admitted = this.#openings.get(database);
@@ -8195,7 +8203,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     return this.runOperation(
       async () => {
         const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
-        if (db.scope !== 'core' || db.sqlite.name !== scope.path)
+        if (db.scope !== 'core' || currentScopeLifetime(db)?.path !== scope.path)
           throw new ControlStoreWorkerError('invalid-request', 'not-committed');
         const database = `core:${scope.path}`;
         const admitted = this.#openings.get(database);
@@ -8272,7 +8280,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
         if (
           db.scope !== 'core' ||
-          db.sqlite.name !== scope.path ||
+          currentScopeLifetime(db)?.path !== scope.path ||
           !ControlSecurityTriggerSchema.safeParse(input).success
         )
           throw new ControlStoreWorkerError('invalid-request', 'not-committed');
@@ -8339,7 +8347,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<boolean> {
     input = freezeEntry(input);
     const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
-    if (db.scope !== 'core' || db.sqlite.name !== scope.path)
+    if (db.scope !== 'core' || currentScopeLifetime(db)?.path !== scope.path)
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     const database = `core:${scope.path}`;
     const admitted = this.#openings.get(database);
@@ -8453,7 +8461,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           (db.scope === 'core'
             ? input.workspaceId !== undefined
             : input.workspaceId !== db.workspaceId) ||
-          db.sqlite.name !== scope.path
+          currentScopeLifetime(db)?.path !== scope.path
         )
           throw new ControlStoreWorkerError('invalid-request', 'not-committed');
         const parsed = ControlStandaloneAuditInputSchema.safeParse(input);
@@ -8710,7 +8718,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               : { kind: 'workspace', workspaceId: receipt.scope.workspaceId }
           );
           const path = scope.path;
-          if (typeof owner !== 'string' && owner.sqlite.name !== path)
+          if (typeof owner !== 'string' && currentScopeLifetime(owner)?.path !== path)
             throw new ControlStoreWorkerError('invalid-request', 'not-committed');
           database = `${'coreId' in receipt.scope ? 'core' : 'workspace'}:${path}`;
           await this.open({
@@ -9033,11 +9041,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           kind: 'workspace',
           workspaceId: db.workspaceId,
         });
+        const lifetime = currentScopeLifetime(db, true);
         if (
           db.scope !== 'workspace' ||
-          !db.sqlite.open ||
-          db.sqlite.inTransaction ||
-          resolve(db.sqlite.name) !== resolve(scope.path) ||
+          !lifetime ||
+          resolve(lifetime.path) !== resolve(scope.path) ||
           input.request.workspaceId !== db.workspaceId ||
           input.candidateHead.workspaceId !== db.workspaceId
         )
@@ -9055,7 +9063,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         // Only a proved, uncommitted administrative readset conflict permits one recomputation.
         // The original reviewed input, candidate, timestamp and receipt remain exact on both attempts.
         for (let attempt = 0; attempt < 2; attempt += 1) {
-          if (!db.sqlite.open || db.sqlite.inTransaction)
+          if (currentScopeLifetime(db, true) !== lifetime)
             throw new ControlStoreWorkerError('precondition', 'not-committed');
           // Capture after opening. Posting recaptures synchronously with no await before postMessage.
           // A hold may retain this exact bounded frame, but changed facts refuse before posting.
@@ -9085,7 +9093,15 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               },
               {
                 materialParts: [json],
-                schemaApplicationFacts: { captured, capture: input.captureFacts },
+                schemaApplicationFacts: {
+                  captured,
+                  capture: () => {
+                    const facts = input.captureFacts();
+                    if (currentScopeLifetime(db, true) !== lifetime)
+                      throw new ControlStoreWorkerError('precondition', 'not-committed');
+                    return facts;
+                  },
+                },
               }
             );
             return (reply as Extract<Success, { operation: 'schema-application' }>).result;
