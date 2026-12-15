@@ -77,6 +77,7 @@ import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-sett
 import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  isWorkspaceWorkerStorageProvedAbsent,
   listWorkerStorageBindings,
   selectWorkerStorageBinding,
   WorkerStorageBindingError,
@@ -204,6 +205,8 @@ const userQueries = {
   },
 } as const;
 const localOwnerQueries = {
+  'nanohost.workspace-storage-absent': (sqlite: Database.Database, workspaceId: string) =>
+    isWorkspaceWorkerStorageProvedAbsent({ sqlite }, workspaceId),
   'nanohost.rejected-evidence': (sqlite: Database.Database, workspaceId: string) =>
     listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, workspaceId),
   'nanohost.steer-evidence': (sqlite: Database.Database, workspaceId: string, threadId: string) =>
