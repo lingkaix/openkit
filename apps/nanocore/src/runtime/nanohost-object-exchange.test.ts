@@ -9,6 +9,7 @@ import {
   NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS,
 } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it } from 'vitest';
+import { settlePreparedNanoHostImage } from '../app.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
   ControlNanoHostDesiredObjectsResultSchema,
@@ -28,6 +29,7 @@ import {
   createNanoHostObjectExchange,
   NanoHostObjectExchangeError,
 } from './nanohost-object-exchange.js';
+import { WorkerImageSettlementSchema } from './worker-image-settlements.js';
 
 const TEST_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000001';
 const TEST_STORE = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -68,6 +70,23 @@ async function openTestStorage() {
   });
   expect(ready.state).toBe('ready');
   return { coreDb, deploymentId, storage: nativeStorage.value };
+}
+
+function imageSettlement(
+  coreDb: ReturnType<typeof createTestCoreDb>,
+  storage: Awaited<ReturnType<typeof openTestStorage>>['storage']
+): Parameters<typeof createNanoHostObjectExchange>[0]['settlePreparedImage'] {
+  return ({ objectId, meta, outcome, readiness }) => {
+    const { targetId, identityId, deploymentId, physicalEpoch, connectionGeneration } = readiness;
+    return settlePreparedNanoHostImage(
+      coreDb,
+      { state: 'ready', value: storage },
+      {
+        target: { targetId, identityId, deploymentId, physicalEpoch, connectionGeneration },
+        settlement: WorkerImageSettlementSchema.parse({ ...meta, requestId: objectId, outcome }),
+      }
+    );
+  };
 }
 
 async function emitSandbox(
@@ -255,7 +274,9 @@ describe('nanohost desired objects store and exchange', () => {
           leaseRenewals += 1;
         },
         readSettledPreparedImage: async () => null,
-        settlePreparedImage: async ({ objectId, outcome }) => {
+        settlePreparedImage: async (input) => {
+          await imageSettlement(coreDb, storage)(input);
+          const { objectId, outcome } = input;
           settledImages.push(
             outcome.kind === 'success'
               ? { objectId, digest: outcome.imageDigest }
@@ -308,7 +329,7 @@ describe('nanohost desired objects store and exchange', () => {
         },
         settlementMeta: {
           operation: 'image.build',
-          authoredArtifactId: 'ar_1',
+          authoredArtifactId: 'ar_00000000-0000-7ce7-b2d8-9d02176fb5b5',
           authoredArtifactVersion: 1,
           authoredContentDigest: TEST_DIGEST,
           inputDigest: TEST_DIGEST,
@@ -418,7 +439,6 @@ describe('nanohost desired objects store and exchange', () => {
       const targetId = 'host-1';
       const physicalConnection = {};
       const createReceipts: string[] = [];
-      const stopReceipts: string[] = [];
       const readiness = {
         connectionId: randomUUID(),
         targetId,
@@ -443,10 +463,6 @@ describe('nanohost desired objects store and exchange', () => {
         settlePreparedImage: async () => {},
         settleSandboxCreateReceipt: async ({ spec, outcome }) => {
           if (outcome) createReceipts.push(`${spec.createRequestId}:${outcome.kind}`);
-        },
-        settleSandboxStopReceipt: async ({ result }) => {
-          stopReceipts.push(String(result.requestId));
-          return true;
         },
         createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
       });
@@ -591,14 +607,27 @@ describe('nanohost desired objects store and exchange', () => {
           })
         )
       );
-      expect(stopReceipts).toContain(deleteReqId);
-      expect(sync3.objects[0]).toMatchObject({ id: incarnationId, want: 'forget' });
-      expect(await stopPromise).toMatchObject({
-        state: 'deleted',
-        proofKind: 'exact',
+      const exact = {
         incarnationId,
         sandboxId: incarnationId,
+        originPhysicalEpoch: TEST_EPOCH,
+        observingPhysicalEpoch: TEST_EPOCH,
+        writerObservation: {
+          state: 'detached',
+          storageRef: 'wst_1',
+          scopeDigest: TEST_DIGEST,
+          attachmentGeneration: 1,
+        },
+      };
+      expect(
+        readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, incarnationId)
+      ).toMatchObject({
+        want: 'forget',
+        spec: { deleteRequestId: deleteReqId },
+        lastStatus: { phase: 'absent', proof: { kind: 'exact_stop', ...exact } },
       });
+      expect(sync3.objects[0]).toMatchObject({ id: incarnationId, want: 'forget' });
+      expect(await stopPromise).toMatchObject({ state: 'deleted', proofKind: 'exact', ...exact });
     } finally {
       closeTestCoreDb(coreDb);
     }
@@ -1432,7 +1461,7 @@ describe('nanohost desired objects store and exchange', () => {
         readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
-        settlePreparedImage: async () => {},
+        settlePreparedImage: imageSettlement(coreDb, storage),
         createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
       });
 
@@ -1472,7 +1501,7 @@ describe('nanohost desired objects store and exchange', () => {
         },
         settlementMeta: {
           operation: 'image.build',
-          authoredArtifactId: 'ar_forget_rev',
+          authoredArtifactId: 'ar_00000000-0000-7ce7-b2d8-9d02176fb5b6',
           authoredArtifactVersion: 1,
           authoredContentDigest: TEST_DIGEST,
           inputDigest: TEST_DIGEST,

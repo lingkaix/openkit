@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -77,6 +77,7 @@ function makeReadiness(storage: TestStorage['storage'], deploymentId: string) {
     physicalEpoch: TEST_EPOCH,
     receiptStoreId: TEST_STORE,
     nativeStorage: storage,
+    connectionId: randomUUID(),
   };
 }
 
@@ -213,7 +214,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       const stored = readNanoHostDesiredObject(coreDb.sqlite, targetId, objectId);
       expect(stored?.desiredRevision).toBe(firstRevision);
       expect(stored?.lastStatus?.phase).toBe('attempting');
-      expect(stored?.lastStatus?.attempt).toBe(1);
+      expect(stored?.lastStatus).toMatchObject({ attempt: 1 });
 
       // Build input blob survived and matches the admitted bytes exactly once (FORMAT-03).
       const blob = readNanoHostObjectBlob(coreDb.sqlite, dockerfileDigest);
@@ -323,7 +324,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       // and the restarted Core never re-issues the object with a fresh revision.
       const stored = readNanoHostDesiredObject(coreDb.sqlite, targetId, objectId);
       expect(stored?.desiredRevision).toBe(1);
-      expect(stored?.lastStatus?.attempt).toBe(1);
+      expect(stored?.lastStatus).toMatchObject({ attempt: 1 });
       expect(stored?.settledAt).toBeNull();
     } finally {
       coreDb.sqlite.close();
@@ -335,7 +336,6 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
     try {
       const physicalConnection = {};
       const readiness = makeReadiness(storage, deploymentId);
-      const stopReceipts: string[] = [];
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: (conn) => {
           if (conn !== physicalConnection) throw new Error('wrong connection');
@@ -349,10 +349,6 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
         settleSandboxCreateReceipt: async () => {},
-        settleSandboxStopReceipt: async ({ result }) => {
-          stopReceipts.push(String(result.requestId));
-          return true;
-        },
         createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
       });
 
@@ -382,7 +378,9 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
           },
         },
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await expect
+        .poll(() => exchange.readDesiredObject(readiness.targetId, incarnationId)?.want)
+        .toBe('run');
       const sync1 = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
       await exchange.exchange(
         physicalConnection,
@@ -413,7 +411,9 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         deleteRequestId: deleteReqId,
         originPhysicalEpoch: TEST_EPOCH,
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await expect
+        .poll(() => exchange.readDesiredObject(readiness.targetId, incarnationId)?.want)
+        .toBe('absent');
 
       // Stale running report crossing the stop: the desired set still commands absent (stop dominates).
       const staleSync = await exchange.exchange(
@@ -438,7 +438,14 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       );
       expect(staleSync.objects[0]).toMatchObject({ id: incarnationId, want: 'absent' });
       // No capacity release, no settlement on a stale presence report.
-      expect(stopReceipts).toEqual([]);
+      expect(
+        readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, incarnationId)
+      ).toMatchObject({
+        want: 'absent',
+        settledAt: null,
+        forgottenAt: null,
+        spec: { deleteRequestId: deleteReqId },
+      });
 
       // Omission: the object vanishes from the inventory without a proof. The inventory is a
       // full snapshot, so an omission inconsistent with the claimed appliedRevision is rejected
@@ -446,7 +453,14 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       await expect(
         exchange.exchange(physicalConnection, makeSync(4, staleSync.revision, []))
       ).rejects.toThrow(/omitted desired object/);
-      expect(stopReceipts).toEqual([]);
+      expect(
+        readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, incarnationId)
+      ).toMatchObject({
+        want: 'absent',
+        settledAt: null,
+        forgottenAt: null,
+        spec: { deleteRequestId: deleteReqId },
+      });
       const afterOmission = readNanoHostDesiredObject(
         coreDb.sqlite,
         readiness.targetId,
@@ -480,9 +494,27 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
           },
         ])
       );
-      expect(stopReceipts).toContain(deleteReqId);
+      const exact = {
+        incarnationId,
+        sandboxId: incarnationId,
+        originPhysicalEpoch: TEST_EPOCH,
+        observingPhysicalEpoch: TEST_EPOCH,
+        writerObservation: {
+          state: 'detached',
+          storageRef: 'wst_c1',
+          scopeDigest: TEST_DIGEST,
+          attachmentGeneration: 1,
+        },
+      };
+      expect(
+        readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, incarnationId)
+      ).toMatchObject({
+        want: 'forget',
+        spec: { deleteRequestId: deleteReqId },
+        lastStatus: { phase: 'absent', proof: { kind: 'exact_stop', ...exact } },
+      });
       expect(proofSync.objects[0]).toMatchObject({ id: incarnationId, want: 'forget' });
-      expect(await stopPromise).toMatchObject({ state: 'deleted', proofKind: 'exact' });
+      expect(await stopPromise).toMatchObject({ state: 'deleted', proofKind: 'exact', ...exact });
     } finally {
       coreDb.sqlite.close();
     }
@@ -935,7 +967,9 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         },
       });
       void run.catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await expect
+        .poll(() => exchange.readDesiredObject(readiness.targetId, objectId)?.want)
+        .toBe('run');
       const sync1 = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
       // The Host reports the object outcome unknown (T16: standing health loss mid-effect).
       await exchange.exchange(
@@ -1103,7 +1137,9 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       });
       const revisionBeforeClose = exchange.readDesiredSet('host-1').revision;
       // The Host confirms the forget revision applied and omits the object: the tombstone closes.
-      await exchange.exchange(physicalConnection, makeSync(3, sync2.revision, []));
+      const closure = await exchange.exchange(physicalConnection, makeSync(3, sync2.revision, []));
+      expect(closure.objects).toEqual([]);
+      expect(closure.revision).toBeGreaterThan(revisionBeforeClose);
       const revisionAfterClose = exchange.readDesiredSet('host-1').revision;
       // R2: the desired content changed (the entry is gone); the revision must advance so a
       // successor snapshot can never be mistaken for the pre-close set at the same revision.
