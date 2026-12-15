@@ -794,6 +794,59 @@ it.each([
   }
 );
 
+describe('[R4] closed decision inputs', () => {
+  it('does not infer Run from a missing initialWant', () => {
+    const complete = {
+      ...admit('image'),
+      initialWant: 'run' as const,
+      originEpochId: epoch,
+      incarnationId: null,
+      createRequestId: null,
+      initialSettlementMeta: null,
+    };
+    const state = initial('image');
+    expect(decide(state, complete).nextObject?.want).toBe('run');
+    const partial = structuredClone(complete);
+    Reflect.deleteProperty(partial, 'initialWant');
+    const out = decide(state, partial);
+    expect.soft(out.nextObject?.want).not.toBe('run');
+    expect(out.disposition).toBe('refused');
+  });
+
+  it('does not expose a never-sent Run without a reply revision', () => {
+    const state = stored('image');
+    const sent = { ...emit, sentRevision: 17 };
+    expect(decide(state, sent).nextObject?.contactLevel).toBe(1);
+    const partial = decide(state, emit);
+    expect.soft(partial.nextObject?.contactLevel).not.toBe(1);
+    expect(partial.disposition).toBe('refused');
+  });
+
+  it('does not treat missing send evidence as stronger than explicit null', () => {
+    const row = { contactLevel: 1 as const, want: 'absent' as const };
+    const input = neverStarted('sandbox', 12);
+    const sent = { ...row, lastSentRevision: 12 };
+    const unsent = { ...row, lastSentRevision: null };
+    expect(decide(stored('sandbox', sent), input).nextObject?.want).toBe('forget');
+    expect(decide(stored('sandbox', unsent), input).nextObject?.want).not.toBe('forget');
+    expect(decide(stored('sandbox', row), input).nextObject?.want).not.toBe('forget');
+  });
+
+  it('does not allow an identity field through the pure transfer Stage', () => {
+    const state = stored('transfer');
+    // This adversarial wire value deliberately bypasses the owner's patch validation.
+    const body: unknown = {
+      kind: 'record-staged-transfer',
+      pinnedReady: ready,
+      settlementMetaPatch: { operation: 'image.build' },
+    };
+    const stage = keyed('transfer', body as Body<Keyed>);
+    const out = decide(state, stage);
+    expect.soft(out.nextObject).not.toMatchObject({ settlementMeta: { operation: 'image.build' } });
+    expect(out.disposition).toBe('refused');
+  });
+});
+
 describe('adjacent orders and rollback', () => {
   it.each(kinds)('%s exposure before and after withdrawal', (kind) => {
     const state = stored(kind);
