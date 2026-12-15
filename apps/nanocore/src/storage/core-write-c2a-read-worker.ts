@@ -3089,11 +3089,6 @@ export type CoreWriteReadWorkerRequest =
       readonly attemptStartedAtMs?: number | undefined;
     }
   | {
-      readonly kind: 'read-drain';
-      readonly id: number;
-      readonly databaseKey?: string | undefined;
-    }
-  | {
       readonly kind: 'read-shutdown';
       readonly id: number;
     };
@@ -3126,11 +3121,6 @@ export type CoreWriteReadWorkerReply =
       readonly kind: 'read-product-readback-reply';
       readonly id: number;
       readonly evidence: CoreWriteReadbackEvidence;
-    }
-  | {
-      readonly kind: 'read-drain-ok';
-      readonly id: number;
-      readonly drainedReaderGeneration: ReaderGeneration;
     }
   | {
       readonly kind: 'read-shutdown-ok';
@@ -3290,19 +3280,7 @@ export function createCoreWriteReadWorkerState(
           evidence,
         };
       }
-      case 'read-drain': {
-        if (message.databaseKey !== undefined) {
-          const existing = openings.get(message.databaseKey);
-          if (existing) {
-            openings.set(message.databaseKey, { ...existing, closing: true });
-          }
-        }
-        return {
-          kind: 'read-drain-ok',
-          id: message.id,
-          drainedReaderGeneration: nextReaderGeneration as ReaderGeneration,
-        };
-      }
+
       case 'read-shutdown': {
         openings.clear();
         return {
