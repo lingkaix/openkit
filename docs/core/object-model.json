@@ -1620,11 +1620,11 @@
           },
           {
             "module": "M8",
-            "operation": "derive physical Epoch as SHA-256 of the fresh epoch name",
+            "operation": "EpochPlan::fresh mints a fresh physical Epoch name as a UUID v7 with the hepoch_ prefix. A new 128-bit discriminator from the OS random device, stamped with the RFC 9562 timestamp, version, and variant, makes each call a new identity. The name is not a SHA-256 of a reusable epoch name. Epoch start then refuses an existing epoch directory, so that identity is not reused.",
             "citation": {
-              "path": "apps/nanohost/src/epoch_coordinator.rs",
-              "lineStart": 536,
-              "lineEnd": 539
+              "path": "apps/nanohost/src/epoch_runtime/epoch_coordinator.rs",
+              "lineStart": 356,
+              "lineEnd": 372
             }
           }
         ]
