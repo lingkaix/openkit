@@ -2963,14 +2963,42 @@ function decideCompleteHandoff(
   if (existing === null) {
     return noChangeOutput(state, null);
   }
+  if (existing.handoff.state === 'completed') {
+    if (
+      existing.handoff.handoffKind === event.handoffKind &&
+      existing.handoff.originalKey === event.originalKey &&
+      existing.handoff.resultDigest === event.resultDigest
+    ) {
+      return noChangeOutput(state, null);
+    }
+    return refusedOutput(
+      state,
+      'handoff_mismatch',
+      'nanohost_object_protocol_fault',
+      `Completed handoff for ${existing.objectId} conflicts with ${event.handoffId}.`
+    );
+  }
   const pendingOutbox = state.pendingOutbox.find((row) => row.handoffId === event.handoffId);
   if (pendingOutbox === undefined || pendingOutbox.state !== 'pending') {
+    if (existing.handoff.state === 'pending') {
+      return refusedOutput(
+        state,
+        'handoff_mismatch',
+        'nanohost_object_protocol_fault',
+        `Pending handoff for ${existing.objectId} does not match ${event.handoffId}.`
+      );
+    }
     return noChangeOutput(state, null);
   }
   if (
+    pendingOutbox.objectId !== existing.objectId ||
     pendingOutbox.handoffKind !== event.handoffKind ||
     pendingOutbox.originalKey !== event.originalKey ||
-    pendingOutbox.resultDigest !== event.resultDigest
+    pendingOutbox.resultDigest !== event.resultDigest ||
+    (existing.handoff.state === 'pending' &&
+      (existing.handoff.handoffKind !== event.handoffKind ||
+        existing.handoff.originalKey !== event.originalKey ||
+        existing.handoff.resultDigest !== event.resultDigest))
   ) {
     return refusedOutput(
       state,
@@ -2990,7 +3018,12 @@ function decideCompleteHandoff(
     return refusedOutput(state, 'handoff_mismatch', 'nanohost_object_protocol_fault', reason);
   }
   if (event.handoffKind === 'image-prepared' && !event.stepTerminalVerified) {
-    return noChangeOutput(state, null);
+    return refusedOutput(
+      state,
+      'handoff_mismatch',
+      'nanohost_object_protocol_fault',
+      `Image handoff ${event.handoffId} cannot complete because the bound Core execution step is not verified terminal.`
+    );
   }
 
   const remainingOtherPending = state.pendingOutbox.some(
