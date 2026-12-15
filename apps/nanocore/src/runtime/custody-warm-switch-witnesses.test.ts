@@ -32,6 +32,7 @@ import {
 } from '../scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { readOriginalWorkerRetirementMemberClaim } from '../storage/core-journal-native.js';
+import { deadlineFromTimeoutMs, formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { ensureLayout } from '../storage/fs-layout.js';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
@@ -39,6 +40,7 @@ import { getVaultGrant } from '../storage/vault-native-codecs.js';
 import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
 import {
   currentAdmittedTestNanoHostOwner,
+  currentAdmittedTestNanoHostStorage,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readTestEvidence,
@@ -558,12 +560,14 @@ function expectDrainedWithoutTurnover(
 }
 
 /** Reads what the shared route-token gate serves, or the refusal it raises. */
-function serve(
+async function serve(
   fixture: Awaited<ReturnType<typeof createWarmSwitchFixture>>,
   authorization: string
 ) {
   try {
-    return { pkg: fixture.native.workerControlGateway.authenticatePackageToken(authorization) };
+    return {
+      pkg: await fixture.native.workerControlGateway.authenticatePackageToken(authorization),
+    };
   } catch (refusal) {
     return { refusal };
   }
@@ -682,13 +686,29 @@ async function observeNextEpoch(
   const original = (await requireNanoHostSnapshot(f.coreDb, 'nanohost.runtime-target', {
     targetId: 'target_local',
   }))!;
-  await transitionTestNativeRuntimeTarget(f.coreDb, {
-    kind: 'close',
-    targetId: original.targetId,
+  const storage = currentAdmittedTestNanoHostStorage(f.coreDb);
+  if (!storage?.v2) throw new Error('Admitted NanoHost storage cannot submit target close.');
+  const closeIdentity = {
+    originalOccurrenceKey: formatCloseOccurrenceKey({
+      form: 'session-close',
+      targetId: original.targetId,
+      generation: original.connectionGeneration,
+      id: randomUUID(),
+    }),
     closedGeneration: original.connectionGeneration,
-    authoritativeGeneration: null,
-    observedAt: new Date().toISOString(),
+    observedAuthorityGeneration: null,
+    entry: 'session-close' as const,
+  };
+  const closed = await storage.v2.submitTargetClose({
+    targetId: original.targetId,
+    closeIdentity,
+    expectedTenure: null,
+    deadline: deadlineFromTimeoutMs(5_000),
+    liveControl: {},
   });
+  if (!closed.ok) {
+    throw new Error(`NanoHost fixture close failed: ${JSON.stringify(closed.outcome, null, 2)}`);
+  }
   const next = await transitionTestNativeRuntimeTarget(f.coreDb, {
     kind: 'allocate',
     targetId: original.targetId,
@@ -1523,7 +1543,7 @@ describe('custody warm participant switch witnesses', () => {
       const continued = await fixture.admit('continued', A, false, a.launchId);
       expect(continued.launchId).toBe(a.launchId);
       expect(await fixture.incarnationOf(continued.attempt.attemptId)).toBe(incarnation);
-      expect(serve(fixture, continued.authorization).pkg?.scope.launchId).toBe(a.launchId);
+      expect((await serve(fixture, continued.authorization)).pkg?.scope.launchId).toBe(a.launchId);
       await continued.complete();
     } finally {
       spy.mockRestore();
@@ -1805,7 +1825,7 @@ describe('custody warm participant switch witnesses', () => {
         [incarnation]
       );
       // Before B's first command, B's package and what B's route serves carry B's mediated policy.
-      const served = serve(fixture, b.authorization).pkg;
+      const served = (await serve(fixture, b.authorization)).pkg;
       for (const pkg of [b.pkg, served]) {
         expect(pkg?.llm.preferredLogicalModelId).toBe(B_MODEL);
         expect(pkg?.supply.mcpServers.map((server) => server.id)).toContain('custody-b-echo');
@@ -1846,11 +1866,11 @@ describe('custody warm participant switch witnesses', () => {
       );
       expect(a.pkg.vault.grants.map((grant) => grant.id)).toContain(fixture.helperGrantId);
       // One token gate serves the inference Gateway, MCP routes and the credential helper.
-      const stale = serve(fixture, a.authorization);
+      const stale = await serve(fixture, a.authorization);
       expect(stale.pkg).toBeUndefined();
       expect(stale.refusal).toBeInstanceOf(WorkerControlGatewayError);
       expect((stale.refusal as WorkerControlGatewayError).status).toBeGreaterThanOrEqual(400);
-      const live = serve(fixture, b.authorization).pkg;
+      const live = (await serve(fixture, b.authorization)).pkg;
       expect(live?.scope).toMatchObject({ launchId: b.launchId });
       expect(live?.vault.grants.map((grant) => grant.id)).toContain(fixture.helperGrantId);
       expect(getVaultGrant(fixture.coreDb, fixture.helperGrantId)?.status).toBe('active');
