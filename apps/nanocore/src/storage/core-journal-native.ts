@@ -4254,8 +4254,7 @@ export function reserveCoreIdleCleanupInDb(
       if (coveredReceipt && coversAttachedStorage) {
         const written = writeExecutionJournalIntent(db, intent, input.processWitness);
         if (expectedKind === 'release') {
-          const { requestId: _ignoredReqId, ...outcome } = coveredReceipt.result;
-          desiredBridge.settleIdleDelete(db, intent, outcome, coveredReceipt);
+          settleIdleDelete(db, intent, coveredReceipt);
         }
         return encodeExecutionJournalValue(written);
       }
@@ -4910,17 +4909,32 @@ export function readCoreIdleDeleteScope(db: CoreDb, requestId: string): string |
   return readCoreIdleDeleteOccurrence(db, requestId)?.workspaceId ?? null;
 }
 
+function settleIdleDelete(
+  db: CoreDb,
+  intent: ExecutionJournalIntent,
+  receipt: ControlCoreIdleDeleteResult['receipt']
+): void {
+  const { requestId: _requestId, ...outcome } = receipt.result;
+  settleCoreIdleDeleteReceipt(
+    db,
+    { ...intent, control: { ...intent.control, outputRefs: [] } },
+    'failureCode' in outcome ? 'failed' : 'completed',
+    commandInputHash(outcome),
+    executionJournalProcessWitness(),
+    receipt
+  );
+}
+
 /** Consumes a normalized result received on the protected port with its held Native peer. */
 export function applyCoreIdleDeleteResult(
   db: CoreDb,
   input: ControlCoreIdleDeleteResult,
-  native: CoreDb['sqlite'],
-  desiredBridge: CoreJournalDesiredBridge
+  native: CoreDb['sqlite']
 ): 'consumed' {
   assertControlProductWriter(db.sqlite);
   if (!native.readonly || !native.inTransaction) throw new ControlProductPreconditionError();
   const { receipt } = input;
-  const { requestId, ...outcome } = receipt.result;
+  const { requestId } = receipt.result;
   const { observer } = receipt;
   const occurrence = readCoreIdleDeleteOccurrence(db, requestId);
   if (
@@ -4949,7 +4963,7 @@ export function applyCoreIdleDeleteResult(
   if (input.resultOnly)
     throw new CoreJournalRefusal('Core idle Delete has no retained authenticated receipt.');
   const intent = readRetainedExecutionJournalIntent(db, occurrence.original.ref);
-  desiredBridge.settleIdleDelete(db, intent, outcome, receipt);
+  settleIdleDelete(db, intent, receipt);
   return 'consumed';
 }
 

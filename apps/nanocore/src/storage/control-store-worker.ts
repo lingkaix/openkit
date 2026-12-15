@@ -4971,7 +4971,7 @@ const transactionHandlers: {
             sqlite
               .transaction(() => {
                 if (input.kind === 'idle-delete-result')
-                  return applyCoreIdleDeleteResult(db, input, sqlite, desiredBridge);
+                  return applyCoreIdleDeleteResult(db, input, sqlite);
                 if (input.kind === 'retirement-inspection-intent') {
                   if (!request.v101) throw new ControlProductPreconditionError();
                   const v101 = request.v101;

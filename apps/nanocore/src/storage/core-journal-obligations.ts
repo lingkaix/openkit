@@ -3,25 +3,17 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import {
-  abandonCoreImageJournal,
-  settleCoreIdleDeleteReceipt,
-} from '../runtime/core-journal-records.js';
+import { abandonCoreImageJournal } from '../runtime/core-journal-records.js';
 import {
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
   decodeExecutionJournalSpan,
-  executionJournalProcessWitness,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
   settleExecutionJournalStep,
   writeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
-import type {
-  CoreIdleDeleteReceipt,
-  ExecutionJournalIntent,
-  ExecutionStepRef,
-} from '../runtime/execution-step-journal.js';
+import type { ExecutionStepRef } from '../runtime/execution-step-journal.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import type { NanoHostParticipantOwner } from '../runtime/nanohost-harness-records.js';
 import { commandInputHash } from './control-store-input.js';
@@ -384,22 +376,6 @@ export function verifyFreshNativeIdleResident(params: {
   }
 }
 
-function settleIdleDelete(
-  db: CoreDb,
-  intent: ExecutionJournalIntent,
-  outcome: Record<string, unknown>,
-  receipt: CoreIdleDeleteReceipt
-): void {
-  settleCoreIdleDeleteReceipt(
-    db,
-    { ...intent, control: { ...intent.control, outputRefs: [] } },
-    'failureCode' in outcome ? 'failed' : 'completed',
-    commandInputHash(outcome),
-    executionJournalProcessWitness(),
-    receipt
-  );
-}
-
 /** Builds the frozen worker-only desired-object and obligation bridge for Core journal handlers. */
 export function createCoreJournalDesiredBridge(
   pinnedReady: HostTenureBinding | null,
@@ -444,7 +420,6 @@ export function createCoreJournalDesiredBridge(
         decision
       ),
     abandonCoreImage: abandonCoreImageJournal,
-    settleIdleDelete,
     verifyFreshNativeIdleResident,
     evaluateRetainedExactStopForIdleDelete,
     isImageDesiredObjectAlreadyObservable,

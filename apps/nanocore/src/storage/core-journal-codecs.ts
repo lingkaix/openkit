@@ -16,7 +16,6 @@ import { z } from 'zod';
 import {
   type CoreIdleDeleteReceipt,
   CoreIdleDeleteReceiptSchema,
-  type ExecutionJournalIntent,
   type ExecutionStepRef,
 } from '../runtime/execution-step-journal.js';
 import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
@@ -782,12 +781,7 @@ export interface CoreJournalDesiredBridge {
     decision?: DesiredStepTransition
   ) => string;
   readonly abandonCoreImage: (db: CoreDb, ref: ExecutionStepRef, accepted: boolean) => void;
-  readonly settleIdleDelete: (
-    db: CoreDb,
-    intent: ExecutionJournalIntent,
-    outcome: Record<string, unknown>,
-    receipt: CoreIdleDeleteReceipt
-  ) => void;
+
   readonly verifyFreshNativeIdleResident: (input: {
     readonly db: CoreDb;
     readonly nativePath: string;
