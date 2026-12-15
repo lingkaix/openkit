@@ -3006,7 +3006,7 @@ fn check_pending_receipt(
             let first: crate::contract::HostDesiredObject =
                 serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
             let (_guard, pause) = arm();
-            h::send(&mut s, 1, vec![first.clone()]).await;
+            h::send(&mut s, 1, vec![first]).await;
             tokio::time::timeout(h::LIMIT, pause.wait_arrived())
                 .await
                 .unwrap();
@@ -3021,9 +3021,13 @@ fn check_pending_receipt(
                 ))
                 .unwrap();
             other.spec["createRequestId"] = json!(q);
-            h::send(&mut s, 2, vec![first, other.clone()]).await;
-            h::join(&mut s).await;
-            let before = h::status(&mut s, &other.id);
+            // A second Run with this request id on the writer's session
+            // conflicts at admission. Observe the same pending index from
+            // a separate session so the prior-Epoch reader actually runs.
+            let mut reader = session_with_store(&host, store.clone());
+            h::send(&mut reader, 1, vec![other.clone()]).await;
+            h::join(&mut reader).await;
+            let before = h::status(&mut reader, &other.id);
             pause.release();
             h::join(&mut s).await;
             assert!(on_disk);
