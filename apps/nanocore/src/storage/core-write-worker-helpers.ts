@@ -1586,31 +1586,12 @@ export function isCoreCommittedImageHandoffValid(
     ) {
       return false;
     }
-    const rawRef = proj.originalExecutionRef;
-    // Only an unbound acquire or build can have no step. Reject half of a binding pair.
-    if (rawRef === undefined || rawRef === null) {
-      return proj.acquisitionDecisionDigest === rawRef;
-    }
-    if (
-      settlement.operation !== 'image.acquire' ||
-      typeof rawRef !== 'object' ||
-      Array.isArray(rawRef)
-    )
-      return false;
-    const refRecord = rawRef as Record<string, unknown>;
-    const refKeys = Object.keys(refRecord).filter((k) => refRecord[k] !== undefined);
-    if (
-      refKeys.length !== 2 ||
-      typeof refRecord.executionId !== 'string' ||
-      refRecord.executionId.length === 0 ||
-      typeof refRecord.stepId !== 'string' ||
-      refRecord.stepId.length === 0
-    ) {
-      return false;
-    }
+    const ref = proj.originalExecutionRef;
+    if (ref === null) return proj.acquisitionDecisionDigest === null;
+    if (settlement.operation !== 'image.acquire' || !proj.acquisitionDecisionDigest) return false;
     return verifyCommittedCoreImageAcquireStep(coreSqlite, {
-      executionId: refRecord.executionId,
-      stepId: refRecord.stepId,
+      executionId: ref.executionId,
+      stepId: ref.stepId,
       requestId: settlement.requestId,
       targetId,
       expectedOutcome: settlement.outcome.kind,
