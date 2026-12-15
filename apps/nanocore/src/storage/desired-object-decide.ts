@@ -1,8 +1,4 @@
-import {
-  canonicalJsonText,
-  compareCodeUnits,
-  SandboxStoppedWriterObservationSchema,
-} from '@openkit/protocol';
+import { canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
 import {
   type HostDesiredObject,
   HostDesiredObjectSchema,
@@ -14,7 +10,10 @@ import {
 } from '@openkit/worker-protocol';
 import type { z } from 'zod';
 import {
+  type CallerSettlementMeta,
   type ControlNanoHostDesiredObjectsResult,
+  checkDesiredObjectStatus,
+  initialSettlementMeta,
   type ParsedHostDesiredRevisionRow,
   type ParsedSandboxWithdrawPatch,
   type ParsedStoredOutboxRow,
@@ -180,7 +179,7 @@ export type DesiredObjectDecideEvent =
       readonly specDigest: string;
       readonly resolvedOriginEpochId: string | null;
       readonly pinnedReady: DesiredAuthoritativeReadyContext | null;
-      readonly callerMeta: StoredSettlementMeta;
+      readonly callerMeta: CallerSettlementMeta;
       readonly initialObligations: readonly DesiredBoundObligation[];
       readonly admitAllocation: boolean;
       readonly sandboxAllocation: { readonly executionId: string; readonly stepId: string } | null;
@@ -375,7 +374,6 @@ export interface DesiredObjectDecideOutput {
 }
 
 const VALID_SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/;
-const VALID_HEX_REQUEST_ID = /^[0-9a-f]{64}$/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -704,19 +702,10 @@ function judgeAbsenceProof(
   }
 ): AbsenceProofVerdict {
   const id = existing.objectId;
-  if (existing.want === 'run') {
-    return { valid: false, reason: `Host reported absent for ${id} while its want is run.` };
-  }
   const receiptOpen = hasOpenReceiptObligation(existing.obligations);
   if (proof.kind === 'never_started') {
     if (existing.contactLevel >= 2) {
       return { valid: false, reason: `never_started refused after Host already reported ${id}.` };
-    }
-    if (existing.originEpochId === null || existing.originEpochId !== report.sessionEpoch) {
-      return {
-        valid: false,
-        reason: `never_started from Epoch ${report.sessionEpoch} cannot prove ${id} never started in its origin Epoch ${String(existing.originEpochId)}.`,
-      };
     }
     const absentSent = existing.meta.absentSentRevision;
     if (absentSent === null || absentSent < existing.desiredRevision) {
@@ -745,12 +734,6 @@ function judgeAbsenceProof(
     };
   }
   if (proof.kind === 'exact_stop') {
-    if (existing.kind !== 'sandbox' || existing.meta.metaKind !== 'sandbox') {
-      return {
-        valid: false,
-        reason: `exact stop proof cannot discharge ${existing.kind} object ${id}.`,
-      };
-    }
     return {
       valid: true,
       cause: 'exact_stop',
@@ -760,12 +743,7 @@ function judgeAbsenceProof(
   }
   const verified =
     proof.kind === 'epoch_replacement'
-      ? report.fact !== null &&
-        report.fact.epochReplacementFenceVerified &&
-        existing.originEpochId !== null &&
-        proof.originPhysicalEpoch === existing.originEpochId &&
-        proof.observingPhysicalEpoch === report.sessionEpoch &&
-        proof.observingPhysicalEpoch !== proof.originPhysicalEpoch
+      ? report.fact !== null && report.fact.epochReplacementFenceVerified
       : report.fact !== null && report.fact.operatorFenceAttestationVerified;
   if (!verified) {
     return { valid: false, reason: `Host ${proof.kind} proof for ${id} is unverified.` };
@@ -838,52 +816,6 @@ function canDischargeToForget(
     return true;
   }
   return record.want !== 'run' && (releaseProvedNow || retainedReleaseEvidence(record));
-}
-
-/**
- * Class 2 (SUP-W1-B-SIBLING-ISOLATION-1215): a Sandbox stop proof that names another
- * incarnation, another Sandbox, another Epoch, an invalid writer observation, or a Sandbox without
- * a valid delete request contradicts Core's durable facts. Returns the reason, or `null`.
- */
-function exactStopConflict(
-  existing: DesiredObjectRecordState,
-  proof: Extract<DesiredAbsenceProof, { readonly kind: 'exact_stop' }>,
-  sessionEpoch: string
-): string | null {
-  const spec = existing.spec;
-  if (
-    proof.incarnationId !== existing.objectId ||
-    proof.incarnationId !== spec.incarnationId ||
-    proof.sandboxId !== spec.sandboxId ||
-    proof.observingPhysicalEpoch !== sessionEpoch ||
-    proof.originPhysicalEpoch !== spec.originPhysicalEpoch ||
-    (existing.originEpochId !== null && proof.originPhysicalEpoch !== existing.originEpochId) ||
-    proof.originPhysicalEpoch !== sessionEpoch
-  ) {
-    return `Host Sandbox exact_stop proof (${proof.incarnationId}) conflicts with original incarnation or authenticated readiness for ${existing.objectId}.`;
-  }
-  if (Object.keys(proof.writerObservation).length > 0) {
-    const parsedObs = SandboxStoppedWriterObservationSchema.safeParse(proof.writerObservation);
-    if (!parsedObs.success) {
-      return `Host Sandbox ${existing.objectId} exact_stop proof carries an invalid writerObservation.`;
-    }
-    if (
-      isPlainObject(spec.storage) &&
-      parsedObs.data.state === 'detached' &&
-      (parsedObs.data.storageRef !== spec.storage.storageRef ||
-        parsedObs.data.scopeDigest !== spec.storage.scopeDigest ||
-        parsedObs.data.attachmentGeneration !== spec.storage.attachmentGeneration)
-    ) {
-      return `Host Sandbox ${existing.objectId} exact_stop detached writerObservation disagrees with spec.storage.`;
-    }
-  }
-  if (
-    typeof spec.deleteRequestId !== 'string' ||
-    !VALID_HEX_REQUEST_ID.test(spec.deleteRequestId)
-  ) {
-    return `Host Sandbox ${existing.objectId} exact_stop requires a valid 64-hex deleteRequestId.`;
-  }
-  return null;
 }
 
 /**
@@ -1348,12 +1280,12 @@ function decideWithdrawRecord(
 
 /**
  * K5 (A-10): Which immutable settlement field a repeated admission would change, or `null`.
- * A field the caller omits (parsed as null or false) is not a change; a supplied field must equal
+ * A field the caller omits (parsed as null) is not a change; a supplied field must equal
  * the stored one. On Absent the Sandbox withdrawal fields belong to the withdrawal patch instead.
  */
 function immutableMetaConflict(
   existing: StoredSettlementMeta,
-  caller: StoredSettlementMeta,
+  caller: CallerSettlementMeta,
   want: DesiredObjectWant
 ): string | null {
   if (existing.metaKind !== caller.metaKind) return 'metadata kind';
@@ -1364,7 +1296,8 @@ function immutableMetaConflict(
       existing.authoredArtifactVersion !== caller.authoredArtifactVersion ||
       existing.authoredContentDigest !== caller.authoredContentDigest ||
       existing.inputDigest !== caller.inputDigest ||
-      existing.requiresNativeImageHandoff !== caller.requiresNativeImageHandoff
+      (caller.requiresNativeImageHandoff !== null &&
+        existing.requiresNativeImageHandoff !== caller.requiresNativeImageHandoff)
     ) {
       return 'prepared image identity';
     }
@@ -1388,9 +1321,12 @@ function immutableMetaConflict(
     if (
       want === 'run' &&
       ((caller.stopMode !== null && caller.stopMode !== existing.stopMode) ||
-        (caller.idleDeleteReceiptRequired && !existing.idleDeleteReceiptRequired) ||
-        (caller.bridgeCloseObligationRegistered && !existing.bridgeCloseObligationRegistered) ||
-        (caller.deleteObligationRegistered && !existing.deleteObligationRegistered))
+        (caller.idleDeleteReceiptRequired !== null &&
+          caller.idleDeleteReceiptRequired !== existing.idleDeleteReceiptRequired) ||
+        (caller.bridgeCloseObligationRegistered !== null &&
+          caller.bridgeCloseObligationRegistered !== existing.bridgeCloseObligationRegistered) ||
+        (caller.deleteObligationRegistered !== null &&
+          caller.deleteObligationRegistered !== existing.deleteObligationRegistered))
     ) {
       return 'Sandbox withdrawal fields on Run';
     }
@@ -1398,7 +1334,8 @@ function immutableMetaConflict(
   }
   if (existing.metaKind === 'storage' && caller.metaKind === 'storage') {
     if (
-      (caller.retirementInspection && !existing.retirementInspection) ||
+      (caller.retirementInspection !== null &&
+        caller.retirementInspection !== existing.retirementInspection) ||
       (caller.writerHold !== null && !stableEqual(caller.writerHold, existing.writerHold))
     ) {
       return 'storage metadata';
@@ -1568,17 +1505,7 @@ function decideAdmit(
     }
 
     // Existing row with object.want === 'absent': delegate to unified withdrawal transition.
-    const withdrawPatch: ParsedSandboxWithdrawPatch | null =
-      event.callerMeta.metaKind === 'sandbox'
-        ? {
-            stopMode: event.callerMeta.stopMode,
-            idleDeleteReceiptRequired: event.callerMeta.idleDeleteReceiptRequired ? true : null,
-            bridgeCloseObligationRegistered: event.callerMeta.bridgeCloseObligationRegistered
-              ? true
-              : null,
-            deleteObligationRegistered: event.callerMeta.deleteObligationRegistered ? true : null,
-          }
-        : null;
+    const withdrawPatch = event.callerMeta.metaKind === 'sandbox' ? event.callerMeta : null;
     let explicitIdle: DesiredBoundObligation | null = null;
     for (const o of event.initialObligations) {
       if (o.kind === 'idle-delete') {
@@ -1618,7 +1545,7 @@ function decideAdmit(
     desiredRevision: nextRevision,
     contactLevel: 0,
     originEpochId: resolvedOriginEpochId,
-    meta: event.callerMeta,
+    meta: initialSettlementMeta(event.callerMeta),
     stepOutcome: { state: 'open' },
     handoff: { state: 'none' },
     allocationState: event.admitAllocation ? 'open' : 'none',
@@ -1931,14 +1858,6 @@ function decideApplySync(
   for (const row of state.activeObjects) {
     const reported = reportedById.get(row.objectId);
     if (reported !== undefined) {
-      if (reported.kind !== row.kind) {
-        return refusedOutput(
-          state,
-          'protocol_fault',
-          'nanohost_object_protocol_fault',
-          `Host inventory kind ${reported.kind} disagrees with Core desired object ${row.objectId} (${row.kind}).`
-        );
-      }
       continue;
     }
     const forgetWasSent =
@@ -2012,22 +1931,12 @@ function decideApplySync(
       }
       continue;
     }
-    // A Forget row has left the desired set; a late report about it changes nothing.
-    if (existing.want === 'forget') {
-      continue;
+    const issue = checkDesiredObjectStatus(existing, status, inventory.session.physicalEpoch);
+    if (issue?.kind === 'conflict') {
+      return refusedOutput(state, 'protocol_fault', 'nanohost_object_protocol_fault', issue.reason);
     }
-    // Class 2 (SUP-W1-B-SIBLING-ISOLATION-1215): a stop proof naming another object's durable
-    // identity contradicts Core facts whatever the exposure level; the whole exchange refuses.
-    if (
-      existing.kind === 'sandbox' &&
-      status.phase === 'absent' &&
-      status.proof.kind === 'exact_stop'
-    ) {
-      const conflict = exactStopConflict(existing, status.proof, inventory.session.physicalEpoch);
-      if (conflict !== null) {
-        return refusedOutput(state, 'protocol_fault', 'nanohost_object_protocol_fault', conflict);
-      }
-    }
+    // Late reports cannot change a Forget row.
+    if (existing.want === 'forget') continue;
     const fact: DesiredSyncReportFact | null = Object.hasOwn(
       event.reportFactsByObjectId,
       existing.objectId
@@ -2054,6 +1963,10 @@ function decideApplySync(
       });
     };
 
+    if (issue !== null) {
+      recordNonProof(issue.reason);
+      continue;
+    }
     // Reject attempt regression on the same Epoch as non-proof.
     if (
       existing.lastObservedEpoch === inventory.session.physicalEpoch &&
@@ -2373,16 +2286,6 @@ function decideApplySync(
     }
 
     if (status.phase === 'succeeded') {
-      if (existing.meta.runSentRevision === null) {
-        recordNonProof(
-          `Host reported succeeded for ${existing.objectId} whose Run was never emitted.`
-        );
-        continue;
-      }
-      if (existing.kind === 'sandbox') {
-        recordNonProof(`Standing Sandbox ${existing.objectId} cannot report phase succeeded.`);
-        continue;
-      }
       const inapplicable = successInapplicable(existing, status);
       if (inapplicable !== null) {
         recordNonProof(inapplicable);
@@ -2572,16 +2475,6 @@ function decideApplySync(
     }
 
     if (status.phase === 'running') {
-      if (existing.meta.runSentRevision === null) {
-        recordNonProof(
-          `Host reported running for ${existing.objectId} whose Run was never emitted.`
-        );
-        continue;
-      }
-      if (existing.kind !== 'sandbox') {
-        recordNonProof(`Non-sandbox object ${existing.objectId} cannot report phase running.`);
-        continue;
-      }
       const opensReady = existing.allocationState === 'open' && createRequestId !== null;
       if (existing.contactLevel === 2 && stableEqual(existing.lastStatus, status) && !opensReady) {
         continue;

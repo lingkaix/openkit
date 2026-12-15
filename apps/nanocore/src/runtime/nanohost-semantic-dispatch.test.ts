@@ -333,7 +333,7 @@ describe('private native Login dispatch plumbing, not Core permission', () => {
       const release = Promise.withResolvers<void>();
       let held = false;
       let calls = 0;
-      let assertSnapshotCurrent: (() => void) | undefined;
+      let assertSnapshotCurrent: (() => Promise<void>) | undefined;
       let pending: ReturnType<typeof f.post> | undefined;
       try {
         if (!f.dispatch.bindHarnessLogin || !f.dispatch.harnessLogin) {
@@ -345,7 +345,7 @@ describe('private native Login dispatch plumbing, not Core permission', () => {
             readonly runtimeTargetId: string;
             readonly physicalEpoch: string;
             readonly connectionGeneration: number;
-            readonly assertCurrent: () => void;
+            readonly assertCurrent: () => Promise<void>;
           }
         ) => {
           calls++;
@@ -366,7 +366,7 @@ describe('private native Login dispatch plumbing, not Core permission', () => {
             'physicalEpoch',
             'runtimeTargetId',
           ]);
-          physical.assertCurrent();
+          await physical.assertCurrent();
           assertSnapshotCurrent = () => physical.assertCurrent();
           if (held) {
             entered.resolve();
@@ -411,7 +411,7 @@ describe('private native Login dispatch plumbing, not Core permission', () => {
             f.authority.fencePredecessor(f.target.identityId, 1);
             expect(f.authority.mayCarryWork(f.physical())).toBe(false);
           }
-          expect(() => assertSnapshotCurrent?.()).toThrow();
+          await expect(assertSnapshotCurrent?.()).rejects.toThrow();
           release.resolve();
           expect((await pending)[':status']).toBe(409);
           expect(calls).toBe(2);
@@ -441,7 +441,7 @@ it('carries real private semantic H2 request cancellation into the bound handler
     if (!f.dispatch.bindHarnessLogin)
       throw new Error('Actual private Login handler binding is unavailable.');
     f.dispatch.bindHarnessLogin(async (request, physical) => {
-      physical.assertCurrent();
+      await physical.assertCurrent();
       receivedSignal = request.signal;
       expect(receivedSignal.aborted).toBe(false);
       const onAbort = () => cancelled.resolve();
@@ -450,7 +450,7 @@ it('carries real private semantic H2 request cancellation into the bound handler
       try {
         await cancelled.promise;
         expect(receivedSignal.aborted).toBe(true);
-        physical.assertCurrent();
+        await physical.assertCurrent();
         return new Response(null, { status: 204 });
       } finally {
         receivedSignal.removeEventListener('abort', onAbort);
