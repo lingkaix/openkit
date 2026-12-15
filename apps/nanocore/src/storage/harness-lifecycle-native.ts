@@ -49,7 +49,11 @@ import {
   reserveSandboxDeleteRepeatInTransaction,
   resolveWorkerStorageWriterHoldInTransaction,
 } from './sandbox-allocation-native.js';
-import { adoptIdleSandboxInTransaction } from './sandbox-participant-native.js';
+import {
+  adoptIdleSandboxInTransaction,
+  closeSandboxParticipantInTransaction,
+} from './sandbox-participant-native.js';
+import { beginSandboxStopInTransaction } from './sandbox-stop-atomic.js';
 
 /** Applies a Harness tuple on the admitted owner. Mixed decisions require the Core binding. */
 export function applyControlHarnessLifecycle(
