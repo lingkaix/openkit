@@ -22,6 +22,7 @@ import {
   once,
 } from 'node:events';
 import type { ClientHttp2Session } from 'node:http2';
+import { createRequire } from 'node:module';
 import {
   cpSync,
   createReadStream,
@@ -3698,6 +3699,7 @@ describe('createConfiguredTurnExecutor', () => {
         eval: true,
         workerData: {
           path, incarnation: cut.incarnation,
+          databaseModule: createRequire(import.meta.url).resolve('better-sqlite3'),
           owner: join(tmpdir(), 'nanocore-worker', 'dist', 'storage', 'sandbox-allocation-native.js'),
         },
       });
