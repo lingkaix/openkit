@@ -2023,3 +2023,32 @@ pub(crate) fn hit_session_end_publish(after: bool, reason: &'static str) {
         }
     }
 }
+
+static SESSION_END_STEP_SLOTS: [OnceLock<Mutex<Option<Arc<PauseInner>>>>; 3] = [
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+];
+
+pub(crate) fn arm_session_end_step(step: u8) -> (PauseGuard, PauseController) {
+    let idx = usize::from(step);
+    assert!(idx < SESSION_END_STEP_SLOTS.len(), "unknown session end step {step}");
+    arm_slot(slot(&SESSION_END_STEP_SLOTS[idx]))
+}
+
+pub(crate) fn hit_session_end_step(step: u8, check: impl FnOnce()) {
+    let idx = usize::from(step);
+    if let Some(gate) = SESSION_END_STEP_SLOTS
+        .get(idx)
+        .and_then(|s| current_slot(slot(s)))
+    {
+        check();
+        if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(|| gate.arrive_and_wait_blocking());
+        } else {
+            gate.arrive_and_wait_blocking();
+        }
+    }
+}

@@ -1527,9 +1527,30 @@ impl SessionLiveness {
     pub fn trip(&self, failure: OuterSessionFailure) {
         let is_first = self.inner.first_failure.set(failure).is_ok();
         self.inner.state.store(LIVENESS_ENDED, Ordering::SeqCst);
+        #[cfg(test)]
+        if is_first {
+            cr2::hit_session_end_step(0, || {
+                assert!(self.is_closed());
+                assert!(self.closed_failure(1).is_some());
+            });
+        }
         self.inner.closed.store(true, Ordering::SeqCst);
+        #[cfg(test)]
+        if is_first {
+            cr2::hit_session_end_step(1, || {
+                assert!(self.is_closed());
+                assert!(self.closed_failure(1).is_some());
+            });
+        }
         if let Some(active) = &self.inner.observation_active {
             active.store(false, Ordering::Release);
+        }
+        #[cfg(test)]
+        if is_first {
+            cr2::hit_session_end_step(2, || {
+                assert!(self.is_closed());
+                assert!(self.closed_failure(1).is_some());
+            });
         }
         if is_first {
             let winning = self
