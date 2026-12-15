@@ -34,6 +34,26 @@ const reports = [
     },
   },
 ];
+it('[B-2] omission cannot acknowledge an unsent post-pump Forget', async () => {
+  const f = await open();
+  const admitted = await build(f);
+  const first = await f.sync(1, 0);
+  expect(first.objects).toMatchObject([{ id: objectId, want: 'run' }]);
+  const reply = await f.sync(2, admitted.revision, success({ digest: imageDigest }));
+  expect(reply.objects).toMatchObject([{ id: objectId, want: 'run' }]);
+  const row = f.object(objectId)!;
+  expect(row.want).toBe('forget');
+  expect(row.desiredRevision).toBeGreaterThan(reply.revision);
+  expect(row.forgottenAt).toBeNull();
+  // A Host can guess the next revision. It cannot have received it in either Run reply.
+  const next = await f.sync(3, row.desiredRevision).catch((error: unknown) => {
+    expect(error).toMatchObject({ code: 'nanohost_object_protocol_fault' });
+    return null;
+  });
+  expect(f.object(objectId)).toMatchObject({ want: 'forget', forgottenAt: null });
+  if (next) expect(next.objects).toMatchObject([{ id: objectId, want: 'forget' }]);
+});
+
 const matrix = [0, 1, 2].flatMap((contact) =>
   [false, true].flatMap((withdrawn) => reports.map((report) => ({ contact, withdrawn, ...report })))
 );
