@@ -1138,7 +1138,7 @@ export async function raiseRecordedPendingRequest(
     store,
     sqlite,
     { action: 'raise', workspaceId: input.workspaceId, threadId: input.threadId, input },
-    { items: [item] }
+    { items: [structuredClone(item)] }
   );
   if (!record) throw associationGap();
   syncApproval(store, record);
