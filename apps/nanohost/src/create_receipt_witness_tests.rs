@@ -465,6 +465,8 @@ pub(crate) enum Reply {
     /// Delay one exchange ACK without blocking other HTTP/2 streams.
     Held(tokio::sync::oneshot::Receiver<()>, Value),
 
+    /// Keep this stream open without replying. Other streams can still progress.
+    Pending,
     /// Closes the physical connection without an answer: the response is lost.
     Close,
 }
@@ -497,6 +499,21 @@ impl CorePeer {
 
     /// Reopens the peer without lowering the durable connection generation.
     async fn start_after(
+        previous_generation: usize,
+        mut script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
+    ) -> Self {
+        Self::start_scripted(previous_generation, move |request, prior| {
+            if request.path == READINESS {
+                Reply::Status(204)
+            } else {
+                script(request, prior)
+            }
+        })
+        .await
+    }
+
+    /// Keep real admission but let the test choose the readiness response too.
+    async fn start_scripted(
         previous_generation: usize,
         script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
     ) -> Self {
@@ -608,8 +625,6 @@ async fn serve_connection(
                             "mayCarryWork": true,
                             "role": "authoritative"
                         }))
-                    } else if path == READINESS {
-                        Reply::Status(204)
                     } else {
                         let previous = log.lock().unwrap().clone();
                         let mut script = script.lock().unwrap();
@@ -618,6 +633,7 @@ async fn serve_connection(
                     log.lock().unwrap().push(seen);
                     changed.send_modify(|version| *version += 1);
                 let (status, payload) = match reply {
+                    Reply::Pending => std::future::pending().await,
                     Reply::Close => return true,
                     Reply::Status(status) => (status, None),
                     Reply::Json(body) => (200, Some(body)),

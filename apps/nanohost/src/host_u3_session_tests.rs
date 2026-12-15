@@ -629,3 +629,296 @@ async fn r2_04_review_member_end_before_handshake_receive() {
 async fn r2_04_review_member_end_after_handshake_receive() {
     member_end_at_handshake(false).await;
 }
+
+// Reviewer B, round 3. Keep the reply decision local to this peer, and log
+// the request before waiting so a missing response cannot mean "not sent".
+async fn readiness_peer(status: Option<u16>) -> CorePeer {
+    CorePeer::start_scripted(0, move |request, _| {
+        if request.path == READINESS {
+            status.map_or(Reply::Pending, Reply::Status)
+        } else {
+            exchange(request, 1, &[])
+        }
+    })
+    .await
+}
+
+fn persisted_readiness(receipts: &Path) -> u64 {
+    let identity: Value = serde_json::from_slice(
+        &std::fs::read(receipts.join(".store-identity.json")).unwrap(),
+    )
+    .unwrap();
+    identity["lastReadinessGeneration"].as_u64().unwrap()
+}
+
+async fn member_exit_during_inspection(hold_reply: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    if run_in_child() {
+        return;
+    }
+    let dir = root("member-inspection");
+    let receipts = receipt_root(&dir.0);
+    let (mut coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    let inspection = crate::observe::InspectionState::new(
+        coordinator.physical_epoch().to_owned(),
+        child.id(),
+    )
+    .unwrap();
+    // Install the same inspection state in both the monitor and the session.
+    coordinator.fixture_invalidation_reports_with_inspection(
+        dir.0.join("fence-started"),
+        child,
+        inspection.clone(),
+    );
+    let peer = readiness_peer(Some(204)).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let (guard, drain) = points::arm_pre_connect_drain();
+    let observer = tokio::spawn(async move {
+        let _guard = guard;
+        timeout(LIMIT, drain.wait_arrived()).await.expect("before drain");
+        let flag = points::first_session_liveness_closed_flag().unwrap();
+        assert!(!flag.load(SeqCst));
+        let (held, release) = inspection.fixture_hold_reply_guard();
+        held.recv_timeout(Duration::from_secs(2)).expect("inspection reply held");
+        if !hold_reply {
+            release.send(()).unwrap();
+        }
+        let prior = points::member_exit_observed_count();
+        drop(input);
+        until(|| points::member_exit_observed_count() > prior).await;
+        sleep(Duration::from_millis(80)).await;
+        assert!(points::observed_session_connected_generations().is_empty());
+        drain.release();
+        sleep(Duration::from_millis(300)).await;
+        let observed = (flag.load(SeqCst), points::observed_session_connected_generations());
+        if hold_reply {
+            release.send(()).unwrap();
+        }
+        observed
+    });
+    let result = timeout(LIMIT, host.future.as_mut().unwrap().as_mut())
+        .await
+        .expect("terminal member failure");
+    let observed = observer.await.unwrap();
+    assert!(result.is_err());
+    assert_eq!(
+        observed,
+        (true, Vec::<u64>::new()),
+        "monitor saw exit before drain resumed, hold_reply={hold_reply}: ended, Connected"
+    );
+    assert!(points::observed_session_connected_generations().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_04_r3_member_exit_with_reply_held() {
+    member_exit_during_inspection(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_04_r3_member_exit_with_reply_released() {
+    member_exit_during_inspection(false).await;
+}
+
+async fn readiness_result_before_join(fail: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    if run_in_child() {
+        return;
+    }
+    let dir = root("readiness-join");
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let peer = readiness_peer(Some(204)).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let (_guard, before) = points::arm_readiness_write_before_record();
+    let (_task, sent) = points::arm_readiness_result_sent();
+    let (during, flag) = driving(&mut host, async {
+        timeout(LIMIT, before.wait_arrived()).await.expect("before record");
+        until(|| points::handshake_results_sent_ok() == 1).await;
+        let flag = points::first_session_liveness_closed_flag().unwrap();
+        assert!(!flag.load(SeqCst));
+        if fail {
+            std::fs::rename(
+                receipts.join(".store-identity.json"),
+                receipts.join("held-identity"),
+            )
+            .unwrap();
+        }
+        before.release();
+        timeout(LIMIT, sent.wait_arrived()).await.expect("writer result sent");
+        if fail {
+            until(|| points::readiness_error_received_count() == 1).await;
+        }
+        sleep(Duration::from_millis(180)).await;
+        let during = flag.load(SeqCst);
+        sent.release();
+        (during, flag)
+    })
+    .await;
+    if fail {
+        let result = timeout(LIMIT, host.future.as_mut().unwrap().as_mut())
+            .await
+            .expect("terminal record failure");
+        assert!(result.is_err());
+        assert!(points::observed_session_connected_generations().is_empty());
+        assert_eq!(
+            (during, flag.load(SeqCst)),
+            (true, true),
+            "driver received writer error: ended after 180 ms during join, after join"
+        );
+    } else {
+        driving(&mut host, until(|| peer.seen().iter().any(|r| r.path == EXCHANGE))).await;
+        assert!(!during && !flag.load(SeqCst));
+        assert_eq!(points::readiness_error_received_count(), 0);
+        assert_eq!(points::observed_session_connected_generations(), [1]);
+        assert_eq!(persisted_readiness(&receipts), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_04_r3_writer_error_ends_before_join() {
+    readiness_result_before_join(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_04_r3_writer_success_stays_live() {
+    readiness_result_before_join(false).await;
+}
+
+async fn cancel_outer_session(ready: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    if run_in_child() {
+        return;
+    }
+    let dir = root("outer-cancel");
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let peer = readiness_peer(ready.then_some(204)).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let target = if ready { EXCHANGE } else { READINESS };
+    driving(&mut host, until(|| peer.seen().iter().any(|r| r.path == target))).await;
+    let flag = points::first_session_liveness_closed_flag().unwrap();
+    assert!(!flag.load(SeqCst));
+    assert_eq!(points::handshake_results_sent_ok(), usize::from(ready));
+    assert_eq!(points::h2_driver_exit_count(), 0);
+    // Current-thread runtime: do not yield between dropping run_sessions
+    // and checking its latch. A later H2 exit must not satisfy this check.
+    drop(host.future.take());
+    let at_return = flag.load(SeqCst);
+    sleep(Duration::from_millis(180)).await;
+    assert!(
+        at_return,
+        "ready={ready} ended at return={at_return}, at 180 ms={}, H2 exits={}",
+        flag.load(SeqCst),
+        points::h2_driver_exit_count()
+    );
+}
+
+#[tokio::test]
+async fn r2_04_r3_cancel_during_handshake() {
+    cancel_outer_session(false).await;
+}
+
+#[tokio::test]
+async fn r2_04_r3_cancel_when_connected() {
+    cancel_outer_session(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_04_r3_ack_not_consumed_before_send() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("ack-before-send");
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let peer = readiness_peer(Some(204)).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let (_guard, send) = points::arm_readiness_before_send();
+    let early = driving(&mut host, async {
+        timeout(LIMIT, send.wait_arrived()).await.expect("before readiness send");
+        assert!(!peer.seen().iter().any(|r| r.path == READINESS));
+        let early = points::observed_ack_hook_consumed_generations();
+        send.release();
+        until(|| peer.seen().iter().any(|r| r.path == EXCHANGE)).await;
+        early
+    })
+    .await;
+    assert_eq!(points::observed_ack_hook_consumed_generations(), [1]);
+    assert_eq!(persisted_readiness(&receipts), 1);
+    assert!(early.is_empty(), "ACK already consumed before send: {early:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_04_r3_readiness_503_does_not_record() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("readiness-503");
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let peer = readiness_peer(Some(503)).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let result = timeout(LIMIT, host.future.as_mut().unwrap().as_mut())
+        .await
+        .expect("terminal 503");
+    assert!(result.is_err());
+    assert_eq!(peer.seen().iter().filter(|r| r.path == READINESS).count(), 1);
+    assert_eq!(points::handshake_results_sent_ok(), 0);
+    assert!(points::observed_session_connected_generations().is_empty());
+    let flag = points::first_session_liveness_closed_flag().unwrap();
+    assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        (persisted_readiness(&receipts), points::ack_hook_consumed_count()),
+        (0, 0),
+        "503 is not an ACK: generation, ACKs consumed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_04_r3_unanswered_readiness_does_not_record() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    if run_in_child() {
+        return;
+    }
+    let dir = root("readiness-pending");
+    let receipts = receipt_root(&dir.0);
+    let (mut coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let child = monitored_child(&mut coordinator, &dir.0);
+    let peer = readiness_peer(None).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let (_guard, cleanup) = points::arm_member_monitor_after_fail();
+    let before = driving(&mut host, async {
+        until(|| peer.seen().iter().any(|r| r.path == READINESS)).await;
+        sleep(Duration::from_millis(300)).await;
+        let before = persisted_readiness(&receipts);
+        let flag = points::first_session_liveness_closed_flag().unwrap();
+        assert!(!flag.load(SeqCst));
+        drop(child);
+        timeout(LIMIT, cleanup.wait_arrived()).await.expect("monitor saw exit");
+        let ended = flag.load(SeqCst);
+        cleanup.release();
+        assert!(ended);
+        before
+    })
+    .await;
+    let result = timeout(LIMIT, host.future.as_mut().unwrap().as_mut())
+        .await
+        .expect("terminal member failure");
+    assert!(result.is_err());
+    assert_eq!(points::handshake_results_sent_ok(), 0);
+    assert!(points::observed_session_connected_generations().is_empty());
+    assert_eq!(
+        (before, persisted_readiness(&receipts), points::ack_hook_consumed_count()),
+        (0, 0, 0),
+        "Core never replied: generation before exit, after cleanup, ACKs consumed"
+    );
+}
