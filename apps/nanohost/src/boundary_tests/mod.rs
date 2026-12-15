@@ -47,6 +47,8 @@ pub(crate) mod epoch_rebuild_tests;
 pub(crate) mod image_import_tests;
 #[path = "../live_inspection_tests.rs"]
 pub(crate) mod live_inspection_tests;
+#[cfg(target_os = "linux")]
+mod p29_native_inspection;
 #[path = "../host_acceptance_a_tests.rs"]
 pub(crate) mod host_acceptance_a_tests;
 #[path = "../host_acceptance_b_tests.rs"]

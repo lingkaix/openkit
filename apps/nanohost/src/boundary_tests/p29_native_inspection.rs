@@ -1,9 +1,8 @@
-// Verification-only composition of the unchanged P02 producer and its accepted fixture hooks.
-use std::io::{BufRead, Write};
+//! Native half of scripts/host-worker-update/native-inspection.test.mjs.
 use std::process::{Child, Command};
 use std::sync::Arc;
 
-use live_inspection::{InspectionServer, InspectionState, test_support};
+use crate::observe::{InspectionServer, InspectionState, test_support};
 
 /// Terminates only the fixture-owned Gateway process on every ordinary exit.
 struct Gateway(Child);
@@ -14,12 +13,13 @@ impl Drop for Gateway {
     }
 }
 
-/// Reads nonce requests while keeping the actual coordinator and measured member alive.
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let mut args = std::env::args().skip(1);
-    let root = std::path::PathBuf::from(args.next().expect("private fixture root"));
-    let mode = args.next().expect("fixture scenario");
+/// The Node consumer supplies one nonce and a private directory per invocation.
+#[tokio::test]
+#[ignore = "driven by the P29 native-inspection Node test"]
+async fn inspect() {
+    let root = std::env::current_dir().unwrap();
+    let mode = std::env::var("P29_FIXTURE_MODE").unwrap();
+    let request: serde_json::Value = serde_json::from_reader(std::io::stdin().lock()).unwrap();
     let gateway = Gateway(Command::new("/bin/sleep").arg("60").spawn().unwrap());
     let state = InspectionState::new(
         "hepoch_019af584-2222-7abc-8123-456789abcdef".into(),
@@ -57,7 +57,7 @@ async fn main() {
         "MainPID=FIXTURE_PID",
         &format!("MainPID={}", std::process::id()),
     );
-    let server = InspectionServer::start_fixture(
+    let _server = InspectionServer::start_fixture(
         state,
         test_support::Fixture {
             endpoint: endpoint.clone(),
@@ -69,15 +69,8 @@ async fn main() {
         },
     )
     .unwrap();
-    for line in std::io::stdin().lock().lines() {
-        let request: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
-        let nonce = request["nonce"].as_str().unwrap();
-        let reply = test_support::inspect_at(nonce, &endpoint, uid)
-            .await
-            .unwrap();
-        println!("{}", serde_json::to_string(&reply).unwrap());
-        std::io::stdout().flush().unwrap();
-    }
-    drop(server);
-    drop(gateway);
+    let nonce = request["nonce"].as_str().unwrap();
+    let reply = test_support::inspect_at(nonce, &endpoint, uid).await.unwrap();
+    // Keep libtest's own status output out of the operator response.
+    std::fs::write(root.join("reply.json"), serde_json::to_vec(&reply).unwrap()).unwrap();
 }
