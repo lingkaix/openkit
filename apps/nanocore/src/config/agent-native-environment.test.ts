@@ -10,8 +10,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
 import { registerOperationJsonRoutes } from '../operation-json-routes.js';
 import {
+  harnessSlotRequest,
   openNanoHostHarnessHandle,
   prepareNanoHostHarnessOperation,
+  readNanoHostHarnessSlot,
 } from '../runtime/nanohost-harness-records.js';
 import {
   admitWorkerImageEnvironment,
@@ -305,18 +307,19 @@ describe('Agent public native environment administration', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     };
     for (const nativeEnvironment of [undefined, { DEFAULT: 'wrong', EMPTY: '' }])
-      expect(() =>
-        prepareNanoHostHarnessOperation(
-          f.db,
-          {
-            harnessInstanceId: 'harness-native',
-            operation: 'session.open',
-            body: { ...body, ...(nativeEnvironment ? { nativeEnvironment } : {}) },
-            timestamp: now,
-          },
-          { sqlite: f.native.sqlite }
-        )
-      ).toThrow('exact binding');
+      expect(() => {
+        const input = {
+          harnessInstanceId: 'harness-native',
+          operation: 'session.open' as const,
+          body: { ...body, ...(nativeEnvironment ? { nativeEnvironment } : {}) },
+          timestamp: now,
+        };
+        const request = harnessSlotRequest(input);
+        return prepareNanoHostHarnessOperation(
+          { ...input, body: request.body },
+          readNanoHostHarnessSlot(f.db, { sqlite: f.native.sqlite }, request)
+        );
+      }).toThrow('exact binding');
     f.native.setup((sqlite) =>
       sqlite.prepare('UPDATE harness_handles SET native_environment_applied = 1').run()
     );
