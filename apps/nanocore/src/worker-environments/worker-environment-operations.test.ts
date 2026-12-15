@@ -26,10 +26,7 @@ import {
   createWorkerEnvironmentRuntimeEffects,
   type WorkerEnvironmentRuntimeEffects,
 } from '../runtime/worker-environment-runtime-effects.js';
-import {
-  isWorkspaceWorkerStorageProvedAbsent,
-  prepareWorkerStorageContributor,
-} from '../runtime/worker-storage-binding-records.js';
+import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
   activateWorkerStorageAttachment,
@@ -275,7 +272,7 @@ async function createFixture(
   const runtimeEffects: WorkerEnvironmentRuntimeEffects = {
     inspectImage: vi.fn(),
     inspectStorage: async ({ authorize, binding: current }) => {
-      if (!authorize()) throw new Error('Current administrator authority is required.');
+      if (!(await authorize())) throw new Error('Current administrator authority is required.');
       return {
         attachment: null,
         capacity: { availableBytes: 512, totalBytes: 1024 },
@@ -311,6 +308,23 @@ async function createFixture(
     threadId: thread.id,
     workspaceId: workspace.id,
   };
+}
+
+/** Reads whether the admitted workspace ledger has no live storage binding. */
+async function readWorkspaceStorageProvedAbsent(coreDb: CoreDb, workspaceId: string) {
+  const owner = currentAdmittedTestNanoHostOwner(coreDb);
+  if (!owner) throw new Error('NanoHost fixture read: missing');
+  const result = await owner.readSnapshot('nanohost.worker-storage-binding', { workspaceId });
+  switch (result.state) {
+    case 'ready':
+      return result.value.length === 0;
+    case 'unavailable':
+      throw new Error(`NanoHost fixture read: ${result.reason}`);
+    default: {
+      const unreachable: never = result;
+      throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
+    }
+  }
 }
 
 /** Reads one storage binding through the admitted owner's named snapshot. */
@@ -790,7 +804,7 @@ describe('Worker environment operations', () => {
   });
 
   it('reports owner-observed unknown storage state and rechecks authority inside the host seam', async () => {
-    let authorizeAtEffect: (() => boolean) | undefined;
+    let authorizeAtEffect: (() => boolean | Promise<boolean>) | undefined;
     const fixture = await createFixture({
       inspectStorage: async ({ authorize, binding }) => {
         authorizeAtEffect = authorize;
@@ -799,7 +813,7 @@ describe('Worker environment operations', () => {
             `UPDATE openkit_access_tokens SET status = 'revoked', revoked_at = ? WHERE token_id = ?`
           )
           .run(NOW, 'token_admin_local');
-        if (!authorize()) throw new Error('Current administrator authority is required.');
+        if (!(await authorize())) throw new Error('Current administrator authority is required.');
         return {
           attachment: null,
           capacity: { availableBytes: 0, totalBytes: 1024 },
@@ -818,7 +832,7 @@ describe('Worker environment operations', () => {
         { storageRef: fixture.binding.storageRef }
       )
     ).rejects.toThrow('Current administrator authority is required.');
-    expect(authorizeAtEffect?.()).toBe(false);
+    expect(await authorizeAtEffect?.()).toBe(false);
   });
 
   it.each(['dispatch', 'publication'] as const)(
@@ -831,9 +845,9 @@ describe('Worker environment operations', () => {
       const purgeStorage = vi.fn();
       const fixture = await createFixture({
         inspectStorage: async ({ authorize, binding }) => {
-          expect(authorize()).toBe(true);
+          expect(await authorize()).toBe(true);
           if (boundary === 'dispatch') await addContributor();
-          authorizedAtDispatch = authorize();
+          authorizedAtDispatch = await authorize();
           if (!authorizedAtDispatch) {
             changesAfterAdmission = fixture.coreDb.sqlite.prepare('SELECT total_changes()').get();
             throw new Error('Worker environment operation is not authorized.');
@@ -885,9 +899,7 @@ describe('Worker environment operations', () => {
         changesAfterAdmission
       );
       expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-          getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
-        )
+        await readAdmittedStorageBinding(fixture.coreDb, fixture.binding.storageRef)
       ).toMatchObject({ state: 'attached', revision: fixture.binding.revision + 1 });
     }
   );
@@ -899,7 +911,7 @@ describe('Worker environment operations', () => {
       let changesAfterRevocation: unknown;
       const fixture = await createFixture({
         inspectStorage: async ({ authorize, binding }) => {
-          expect(authorize()).toBe(true);
+          expect(await authorize()).toBe(true);
           await Promise.resolve();
           fixture.coreDb.sqlite
             .prepare(
@@ -951,11 +963,9 @@ describe('Worker environment operations', () => {
       expect(fixture.coreDb.sqlite.prepare('SELECT total_changes()').get()).toEqual(
         changesAfterRevocation
       );
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-          getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
-        )
-      ).toEqual(fixture.binding);
+      expect(await readAdmittedStorageBinding(fixture.coreDb, fixture.binding.storageRef)).toEqual(
+        fixture.binding
+      );
     }
   );
 
@@ -969,7 +979,7 @@ describe('Worker environment operations', () => {
           ).run('removed', NOW, fixture.workspaceId);
         });
         await Promise.resolve();
-        expect(authorize()).toBe(true);
+        expect(await authorize()).toBe(true);
         return {
           attachment: { generation: binding.attachmentGeneration, sandboxId: rawSandboxId },
           capacity: { availableBytes: 0, totalBytes: 1024 },
@@ -1006,7 +1016,7 @@ describe('Worker environment operations', () => {
     const rawSandboxId = 'raw-native-sandbox-sentinel';
     const fixture = await createFixture({
       inspectStorage: async ({ authorize, binding }) => {
-        if (!authorize()) throw new Error('Current administrator authority is required.');
+        if (!(await authorize())) throw new Error('Current administrator authority is required.');
         return {
           attachment: { generation: binding.attachmentGeneration, sandboxId: rawSandboxId },
           capacity: { availableBytes: 512, totalBytes: 1024 },
@@ -1079,7 +1089,7 @@ describe('Worker environment operations', () => {
         authorize,
         binding,
       }: Parameters<WorkerEnvironmentRuntimeEffects['purgeStorage']>[0]) => {
-        if (!authorize()) throw new Error('Current purge authority is required.');
+        if (!(await authorize())) throw new Error('Current purge authority is required.');
         return { state: 'purged' as const, storageRef: binding.storageRef };
       }
     );
@@ -1114,7 +1124,7 @@ describe('Worker environment operations', () => {
           authorize,
           binding,
         }: Parameters<WorkerEnvironmentRuntimeEffects['purgeStorage']>[0]) => {
-          if (!authorize()) throw new Error('Current purge authority is required.');
+          if (!(await authorize())) throw new Error('Current purge authority is required.');
           rmSync(retainedFile);
           return { state: 'purged' as const, storageRef: binding.storageRef };
         }
@@ -1228,7 +1238,7 @@ describe('Worker environment operations', () => {
     const fixture = await createFixture({
       purgeStorage: async ({ authorize, binding }) => {
         purgeCalls += 1;
-        if (!authorize()) throw new Error('Current administrator authority is required.');
+        if (!(await authorize())) throw new Error('Current administrator authority is required.');
         return { state: 'purged', storageRef: binding.storageRef };
       },
     });
@@ -1810,7 +1820,7 @@ const operations = createWorkerEnvironmentOperations({
       throw new Error('Unexpected inspectStorage during initial idle purge');
     },
     purgeStorage: async ({ authorize, binding }) => {
-      if (!authorize()) throw new Error('Unauthorized purgeStorage');
+      if (!(await authorize())) throw new Error('Unauthorized purgeStorage');
       dispatched.push('storage.purge');
       return { state: 'purged', storageRef: binding.storageRef };
     },
@@ -2169,11 +2179,9 @@ describe('HP28 pending Worker environment purge recovery', () => {
         }
       )
     ).rejects.toThrow('Worker storage is fenced.');
-    expect(
-      readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
-        isWorkspaceWorkerStorageProvedAbsent({ sqlite }, crashed.workspaceId)
-      )
-    ).toBe(false);
+    expect(await readWorkspaceStorageProvedAbsent(reopened.coreDb, crashed.workspaceId)).toBe(
+      false
+    );
   }, 90_000);
 
   for (const { label, cut, hostInspectState } of [
@@ -2292,11 +2300,9 @@ describe('HP28 pending Worker environment purge recovery', () => {
         ]);
       }
       expect(await reopened.readBinding(settled.storageRef)).toEqual(settled);
-      expect(
-        readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
-          isWorkspaceWorkerStorageProvedAbsent({ sqlite }, crashed.workspaceId)
-        )
-      ).toBe(erased);
+      expect(await readWorkspaceStorageProvedAbsent(reopened.coreDb, crashed.workspaceId)).toBe(
+        erased
+      );
     }, 90_000);
   }
 
@@ -2320,7 +2326,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
       },
       purgeStorage: async ({ authorize, binding }) => {
         purgeCalls += 1;
-        if (!authorize()) throw new Error('Unauthorized live purge.');
+        if (!(await authorize())) throw new Error('Unauthorized live purge.');
         if (binding.storageRef === fixture.binding.storageRef) {
           enteredFirstPurge.resolve();
           await releaseFirstPurge.promise;
