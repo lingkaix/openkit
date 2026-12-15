@@ -151,7 +151,7 @@ export async function runIdempotentCommand<T>(options: IdempotentCommandOptions<
             dataRoot,
             owner.userId,
             'user.command-receipt',
-            [key]
+            [key, new Date().toISOString()]
           );
           await options.recheckAdmission?.();
           if (result.state === 'ready') return result.value;

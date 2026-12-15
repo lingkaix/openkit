@@ -208,8 +208,7 @@ const userQueries = {
     db: import('./db.js').UserDb,
     reference: Parameters<typeof readPolicyStatementUseCount>[1]
   ) => readPolicyStatementUseCount(db, reference),
-  'user.command-receipt': (db: import('./db.js').UserDb, key: string) =>
-    getCommandRequestRecordFromDb(db, key, new Date().toISOString()),
+  'user.command-receipt': getCommandRequestRecordFromDb,
   ...userProductQueries,
   'user.readiness': (db: import('./db.js').UserDb) => !hasPendingUserMigrations(db.sqlite),
   'user.thread-membership': readThreadReadReceipt,
