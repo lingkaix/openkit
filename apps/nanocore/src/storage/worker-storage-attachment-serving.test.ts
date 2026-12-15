@@ -17,7 +17,6 @@ import {
 } from '../runtime/worker-storage-bindings.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
-  admittedTestNanoHostRead,
   bumpAdmittedTestStorageRevision,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -40,10 +39,15 @@ type ServingOwner = Extract<
 >['value']['owner'];
 
 async function readAdmittedStorageBinding(owner: ServingOwner, storageRef: string) {
-  const result = await owner.readSnapshot('nanohost.storage-binding-by-ref', { storageRef });
+  const result = await owner.readSnapshot('nanohost.attachment-evidence', [storageRef]);
   if (result.state !== 'ready') throw new Error('Serving fixture binding is unavailable.');
-  if (result.value === null) throw new Error('Serving fixture binding is absent.');
-  return result.value;
+  if (result.value.kind === 'unsupported')
+    throw new TypeError('Unsupported retained record format.');
+  if (result.value.kind === 'refused') {
+    throw new Error(`Serving fixture binding was refused: ${result.value.message}`);
+  }
+  if (!result.value.binding) throw new Error('Serving fixture binding is absent.');
+  return result.value.binding;
 }
 
 async function readAdmittedSandboxServing(owner: ServingOwner, sandboxBindingRef: string) {
@@ -127,7 +131,7 @@ async function setupAttachment() {
   const admitted: AdmittedWorkerStorageAttachment = {
     attemptId,
     target,
-    read: admittedTestNanoHostRead(core),
+    readSnapshot: storage.value.owner.readSnapshot,
     authorizeContributor: authorized,
     expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
     async write(command, authority) {

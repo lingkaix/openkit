@@ -4197,7 +4197,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
         contributor.responsibleUserId === responsibleUserId &&
         store.getThread(workspaceId, contributor.threadId).visibility === 'workspace' &&
         currentSchedulerAdmissionWorkspaceAuthority(db, admission, 'runtime.launch', true) !== null;
-      const placed = nativeOwner.readRuntimeTarget(target.targetId);
+      const placed = await nativeOwner.readRuntimeTarget(target.targetId);
       if (placed.state !== 'ready' || !placed.value) throw new Error('Missing admitted target.');
       // Reserve through the Native writer under the separate, admitted Thread claim.
       // The fixture does not submit a Worker on that claim.
@@ -4219,7 +4219,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
           attemptId: claim.attemptId,
           target: placed.value,
           write: nativeOwner.writeStorageAttachment,
-          read: nativeOwner.read,
+          readSnapshot: nativeOwner.readSnapshot,
           authorizeContributor,
           expectedAttempt: {
             expectedAttemptBackendId: 'nanohost',

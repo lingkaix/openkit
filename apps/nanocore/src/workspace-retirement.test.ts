@@ -355,7 +355,7 @@ async function retainRuntimeFences(f: {
       const owner: AdmittedWorkerStorageAttachment = {
         attemptId,
         target,
-        read: nanoHost.read,
+        readSnapshot: nanoHost.readSnapshot,
         write: nanoHost.writeStorageAttachment,
         authorizeContributor: () => true,
         // The production storageAttachmentAdmission predicate: the open, pre-submission attempt

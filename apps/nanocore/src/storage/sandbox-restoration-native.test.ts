@@ -198,7 +198,7 @@ async function fixture(capture = false, drain = true, idle = false) {
       {
         attemptId,
         target,
-        read: owner.read,
+        readSnapshot: owner.readSnapshot,
         write: owner.writeStorageAttachment,
         authorizeContributor,
         expectedAttempt: { expectedAttemptBackendId: 'nanohost' },

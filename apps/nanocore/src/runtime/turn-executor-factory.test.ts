@@ -1280,18 +1280,19 @@ async function anchorNanoHostMaterialization(
  * The backend's admitted storage attachment (`storageAttachmentAdmission`, keep identical): the open attempt's
  * exact ready RuntimeTarget on the root's admitted NanoHost owner. Undefined when the root has no admitted owner.
  */
-function admittedTestStorageAttachment(
+async function admittedTestStorageAttachment(
   coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>,
   attemptId: string,
   runtimeTargetId: string
-): AdmittedWorkerStorageAttachment | undefined {
+): Promise<AdmittedWorkerStorageAttachment | undefined> {
   const nanoHost = currentAdmittedTestNanoHostOwner(coreDb);
-  const target = nanoHost?.readRuntimeTarget(runtimeTargetId);
-  if (!nanoHost || target?.state !== 'ready' || !target.value) return undefined;
+  if (!nanoHost) return undefined;
+  const target = await nanoHost.readRuntimeTarget(runtimeTargetId);
+  if (target.state !== 'ready' || !target.value) return undefined;
   return {
     attemptId,
     target: target.value,
-    read: nanoHost.read,
+    readSnapshot: nanoHost.readSnapshot,
     write: nanoHost.writeStorageAttachment,
     authorizeContributor: () => true,
     expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
@@ -1383,14 +1384,14 @@ async function attachNanoHostStorageFixture(
     );
   const nanoHost =
     currentAdmittedTestNanoHostOwner(coreDb) ?? (await reopenAdmittedTestNanoHost(coreDb)).value.owner;
-  const target = nanoHost.readRuntimeTarget(input.runtimeTargetId);
+  const target = await nanoHost.readRuntimeTarget(input.runtimeTargetId);
   // Without a ready target the fixture keeps the unowned call, which production refuses.
   return reserveAndActivate(
     target.state === 'ready' && target.value
       ? {
           attemptId,
           target: target.value,
-          read: nanoHost.read,
+          readSnapshot: nanoHost.readSnapshot,
           write: nanoHost.writeStorageAttachment,
           authorizeContributor: () => true,
           expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
@@ -1445,14 +1446,14 @@ async function withHistoryStorageAttempt<Value>(
   });
   const nanoHost =
     currentAdmittedTestNanoHostOwner(coreDb) ?? (await reopenAdmittedTestNanoHost(coreDb)).value.owner;
-  const target = nanoHost.readRuntimeTarget(input.runtimeTargetId);
+  const target = await nanoHost.readRuntimeTarget(input.runtimeTargetId);
   if (target.state !== 'ready' || !target.value)
     throw new Error('History storage fixture target is not ready.');
   try {
     return await run({
       attemptId,
       target: target.value,
-      read: nanoHost.read,
+      readSnapshot: nanoHost.readSnapshot,
       write: nanoHost.writeStorageAttachment,
       authorizeContributor: () => true,
       expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
@@ -24672,7 +24673,7 @@ describe('retired Workspace resident isolation', () => {
             {
               target: target.value,
               attemptId: contributor.attemptId,
-              read: owner.read,
+              readSnapshot: owner.readSnapshot,
               write: owner.writeStorageAttachment,
               authorizeContributor,
               expectedAttempt: {
