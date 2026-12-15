@@ -1755,7 +1755,44 @@ export async function prepareControlItemAppend(
   mount: ControlProductContentMount | undefined
 ) {
   if (isMainThread || db.sqlite.inTransaction) throw new ControlProductPreconditionError();
-  const item = ItemSchema.parse(input.item);
+  let item: z.infer<typeof ItemSchema>;
+  let stagedContent: Pick<ControlProductEntry, 'content' | 'publication'> | undefined;
+  if ('stagedItem' in input) {
+    const staged = input.stagedItem;
+    if (
+      !mount ||
+      ('representation' in staged.content.reference &&
+        staged.content.reference.representation === 'inline') ||
+      !staged.publication?.temporary ||
+      staged.content.byteLength > CONTROL_PRODUCT_LIMITS.immutableBodyBytes
+    ) {
+      throw new ControlProductPreconditionError();
+    }
+    const storageContent = staged.content as StorageContent;
+    const digestHex = storageContent.reference.contentDigest.slice('sha256:'.length);
+    if (!staged.publication.temporary.startsWith(`.${digestHex}.`)) {
+      throw new ControlProductPreconditionError();
+    }
+    const stagedPath = join(mount.root, staged.publication.temporary);
+    const handle = await open(stagedPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    let bytes: Buffer;
+    try {
+      bytes = await readControlContentFile(handle, storageContent);
+    } finally {
+      await handle.close();
+    }
+    const decoded = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
+    item = readRetainedV1(decoded, (raw) => ItemSchema.parse(raw));
+    if (item.id !== staged.id || item.turnId !== staged.turnId) {
+      throw new ControlProductPreconditionError();
+    }
+    stagedContent = {
+      content: staged.content,
+      publication: staged.publication,
+    };
+  } else {
+    item = ItemSchema.parse(input.item);
+  }
   const owner: ControlProductOwner = { kind: 'workspace', workspaceId: db.workspaceId };
   assertControlProductOwner(owner, item.owner);
   const head = readProduct(db.sqlite, owner, 'turn', item.turnId);
@@ -1813,17 +1850,41 @@ export async function prepareControlItemAppend(
     sequence: sequence + 1,
     revision: prior?.revision ?? 0,
     replay: false,
+    ...(stagedContent && !previous ? { stagedContent } : {}),
   };
 }
-/** Complete event intent; native preparation owns its sequence and retained dependencies. */
-export const ControlEventAppendSchema = z
+/** Staged descriptor for an oversized Turn event body externalized before the R2 size cap (P3). */
+const StagedControlEventAppendSchema = z
   .object({
-    turnId: z.string().min(1),
-    event: SseEventEnvelopeSchema.omit({ protocolVersion: true, sequence: true, timestamp: true }),
-    timestamp: SseEventEnvelopeSchema.shape.timestamp,
-    category: ControlPublicationInputSchema.shape.category.optional(),
+    capacityEligible: z.boolean(),
+    content: ControlProductEntrySchema.shape.content,
+    publication: ControlProductEntrySchema.shape.publication,
   })
   .strict();
+
+/** Complete event intent; native preparation owns its sequence and retained dependencies. */
+export const ControlEventAppendSchema = z.union([
+  z
+    .object({
+      turnId: z.string().min(1),
+      event: SseEventEnvelopeSchema.omit({
+        protocolVersion: true,
+        sequence: true,
+        timestamp: true,
+      }),
+      timestamp: SseEventEnvelopeSchema.shape.timestamp,
+      category: ControlPublicationInputSchema.shape.category.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      turnId: z.string().min(1),
+      stagedEvent: StagedControlEventAppendSchema,
+      timestamp: SseEventEnvelopeSchema.shape.timestamp,
+      category: ControlPublicationInputSchema.shape.category.optional(),
+    })
+    .strict(),
+]);
 export type ControlEventAppend = z.infer<typeof ControlEventAppendSchema>;
 /** Acknowledged event envelope, including its native allocated sequence. */
 export type ControlEventAppendResult = z.infer<typeof SseEventEnvelopeSchema>;
@@ -1841,7 +1902,7 @@ type EventTurn = Pick<
  */
 export function eventAgreesWithSealedTurnOutcome(
   turn: EventTurn,
-  event: Pick<ControlEventAppend['event'], 'data'>
+  event: Pick<Extract<ControlEventAppend, { event: unknown }>['event'], 'data'>
 ): boolean {
   const data = event.data as {
     type?: unknown;
@@ -1892,7 +1953,7 @@ export function eventAgreesWithSealedTurnOutcome(
  */
 export function eventConflictsWithSealedTurnOutcome(
   turn: EventTurn,
-  event: Pick<ControlEventAppend['event'], 'data'>
+  event: Pick<Extract<ControlEventAppend, { event: unknown }>['event'], 'data'>
 ): boolean {
   const data = event.data as {
     stopReason?: unknown;
@@ -1920,10 +1981,52 @@ export function eventConflictsWithSealedTurnOutcome(
 /** Resolves event replay, current lineage and sequence from the owning database before SQL. */
 export async function prepareControlEventAppend(
   db: WorkspaceDb,
-  input: ControlEventAppend,
+  rawInput: ControlEventAppend,
   mount: ControlProductContentMount | undefined
 ) {
   if (isMainThread || db.sqlite.inTransaction) throw new ControlProductPreconditionError();
+  let input: Extract<ControlEventAppend, { event: unknown }>;
+  if ('stagedEvent' in rawInput) {
+    const staged = rawInput.stagedEvent;
+    if (
+      !mount ||
+      ('representation' in staged.content.reference &&
+        staged.content.reference.representation === 'inline') ||
+      !staged.publication?.temporary ||
+      staged.content.byteLength > CONTROL_PRODUCT_LIMITS.immutableBodyBytes
+    ) {
+      throw new ControlProductPreconditionError();
+    }
+    const storageContent = staged.content as StorageContent;
+    const digestHex = storageContent.reference.contentDigest.slice('sha256:'.length);
+    if (!staged.publication.temporary.startsWith(`.${digestHex}.`)) {
+      throw new ControlProductPreconditionError();
+    }
+    const stagedPath = join(mount.root, staged.publication.temporary);
+    const handle = await open(stagedPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    let bytes: Buffer;
+    try {
+      bytes = await readControlContentFile(handle, storageContent);
+    } finally {
+      await handle.close();
+    }
+    const decoded = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
+    const parsedEvent = readRetainedV1(decoded, (raw) =>
+      SseEventEnvelopeSchema.omit({
+        protocolVersion: true,
+        sequence: true,
+        timestamp: true,
+      }).parse(raw)
+    );
+    input = {
+      turnId: rawInput.turnId,
+      event: parsedEvent,
+      timestamp: rawInput.timestamp,
+      ...(rawInput.category ? { category: rawInput.category } : {}),
+    };
+  } else {
+    input = rawInput;
+  }
   const owner: ControlProductOwner = { kind: 'workspace', workspaceId: db.workspaceId };
   const head = readProduct(db.sqlite, owner, 'turn', input.turnId);
   if (!head) throw new ControlProductPreconditionError();

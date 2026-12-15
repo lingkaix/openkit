@@ -7014,6 +7014,94 @@ export class FsStore {
 
   /** Original Item publication, progress, artifact protection and closeout boundary. */
   private async publishItem(...args: Parameters<FsStore['createItemPublication']>): Promise<Item> {
+    const rawItem = args[0];
+    const shouldExternalize =
+      this.dataRoot !== undefined &&
+      rawItem.owner.kind === 'workspace' &&
+      Buffer.byteLength(JSON.stringify(rawItem), 'utf8') > 65_536;
+    if (shouldExternalize) {
+      const parsedItem = ItemSchema.parse(rawItem);
+      const scope = this.nativeScope(parsedItem.owner);
+      const stagingRoot = join(dirname(dirname(scope.contentMount.root)), 'runtime', 'staging');
+      const staged = await prepareRetainedProductJson(
+        scope.contentMount,
+        scope.owner,
+        stagingRoot,
+        writeRetainedV1(parsedItem)
+      );
+      if (staged.publication) {
+        const capacityEligible =
+          parsedItem.type === 'approval-decision' ||
+          parsedItem.type === 'user-input-response' ||
+          (parsedItem.type === 'tool-call' && parsedItem.status !== 'in_progress') ||
+          (parsedItem.type === 'status' && parsedItem.status !== 'in_progress');
+        const stagedItem = {
+          id: parsedItem.id,
+          turnId: parsedItem.turnId,
+          capacityEligible,
+          content: staged.content,
+          publication: staged.publication,
+        };
+        const stagedArgs = [stagedItem, args[1], args[3], args[4]] as const;
+        let committed = false;
+        const publishStaged = async (): Promise<Item> => {
+          try {
+            const result = await this.publishTurn(
+              parsedItem.owner,
+              [parsedItem.turnId],
+              stagedArgs,
+              async (owned) => {
+                if (this.serverItems.has(parsedItem.id))
+                  throw new Error(`Item already exists: ${parsedItem.id}`);
+                const client = getControlStoreWorkerClient();
+                const database = `workspace:${scope.path}`;
+                await client.open({
+                  database,
+                  path: scope.path,
+                  dataRoot: this.dataRoot!,
+                  create: false,
+                  initialize: 'workspace',
+                  productOwner: scope.owner,
+                  contentMount: scope.contentMount,
+                });
+                return client.appendItem(
+                  database,
+                  {
+                    stagedItem: owned[0],
+                    ...(owned[1] && { category: owned[1].category }),
+                    ...(owned[3] && { artifactCommit: owned[3] }),
+                  },
+                  owned[2]
+                );
+              },
+              parsedItem.type === 'tool-call' && parsedItem.status !== 'in_progress'
+                ? (parsedItem.causationId ?? undefined)
+                : undefined,
+              args[2] === RETAINED_PROGRESS_PUBLICATION &&
+                parsedItem.type === 'status' &&
+                parsedItem.owner.kind === 'workspace'
+                ? { stagedItem, ...(args[1] && { category: args[1].category }) }
+                : undefined
+            );
+            committed = true;
+            return result;
+          } finally {
+            if (!committed && staged.publication) {
+              discardStagedFiles([
+                { temporary: join(scope.contentMount.root, staged.publication.temporary) },
+              ]);
+            }
+          }
+        };
+        return parsedItem.type === 'artifact-reference' && parsedItem.owner.kind === 'workspace'
+          ? this.protectArtifactReference(
+              parsedItem.owner.workspaceId,
+              parsedItem.artifactId,
+              publishStaged
+            )
+          : publishStaged();
+      }
+    }
     const publish = () =>
       this.publishTurn(
         args[0].owner,
@@ -7194,6 +7282,12 @@ export class FsStore {
     const args = [itemId, input] as const;
     const item = this.workspaceItemById(args[0]);
     if (!item) throw new StoreRecordNotFoundError(`Item not found: ${args[0]}`);
+    if (this.dataRoot && Buffer.byteLength(JSON.stringify(input), 'utf8') > 65_536) {
+      const cloned = structuredClone(input);
+      return this.publishTurn(item.owner, [item.turnId], null, () =>
+        this.updateItemPublication(itemId, cloned)
+      );
+    }
     return this.publishTurn(item.owner, [item.turnId], args, (owned) =>
       this.updateItemPublication(...owned)
     );
@@ -9610,6 +9704,72 @@ export class FsStore {
    * @throws Error when the stream is missing, lineage is invalid, or a post-terminal write is not admitted.
    */
   public async persistTurnEvent(turnId: string, event: TurnEventInput): Promise<SseEventEnvelope> {
+    if (this.dataRoot && Buffer.byteLength(JSON.stringify(event), 'utf8') > 65_536) {
+      const owner = { kind: 'workspace' as const, workspaceId: event.workspaceId };
+      const scope = this.nativeScope(owner);
+      const projectedEvent = {
+        ...event,
+        requestId: projectTurnEventRequestId(event.requestId, event.workspaceId, event.threadId),
+      };
+      const stagingRoot = join(dirname(dirname(scope.contentMount.root)), 'runtime', 'staging');
+      const staged = await prepareRetainedProductJson(
+        scope.contentMount,
+        scope.owner,
+        stagingRoot,
+        writeRetainedV1(projectedEvent)
+      );
+      if (staged.publication) {
+        const data = event.data;
+        const capacityEligible =
+          data.type === 'turn-completed' ||
+          data.type === 'approval-resolved' ||
+          (data.type === 'turn-updated' &&
+            data.turn.status !== 'pending' &&
+            data.turn.status !== 'running') ||
+          ((data.type === 'item-created' || data.type === 'item-completed') &&
+            (data.item.type === 'approval-decision' ||
+              data.item.type === 'user-input-response' ||
+              (data.item.type === 'tool-call' && data.item.status !== 'in_progress') ||
+              (data.item.type === 'status' && data.item.status !== 'in_progress')));
+        const stagedEvent = {
+          capacityEligible,
+          content: staged.content,
+          publication: staged.publication,
+        };
+        try {
+          return await this.publishTurn(
+            owner,
+            [turnId],
+            [turnId, stagedEvent] as const,
+            async (owned) => {
+              this.validateItemDeltaPublication(owner, owned[0], event.data);
+              const client = getControlStoreWorkerClient();
+              const database = `workspace:${scope.path}`;
+              await client.open({
+                database,
+                path: scope.path,
+                dataRoot: this.dataRoot!,
+                create: false,
+                initialize: 'workspace',
+                productOwner: scope.owner,
+                contentMount: scope.contentMount,
+              });
+              const envelope = await client.appendEvent(database, {
+                turnId: owned[0],
+                stagedEvent: owned[1],
+                timestamp: now(),
+              });
+              this.acknowledgedTurnEvents.set(envelope, structuredClone(envelope));
+              return envelope;
+            }
+          );
+        } finally {
+          discardStagedFiles([
+            { temporary: join(scope.contentMount.root, staged.publication.temporary) },
+          ]);
+        }
+      }
+    }
     const args = [turnId, event] as const;
     const owner = this.dataRoot
       ? { kind: 'workspace' as const, workspaceId: args[1].workspaceId }
@@ -9643,6 +9803,71 @@ export class FsStore {
     const owner = this.dataRoot
       ? { kind: 'workspace' as const, workspaceId: workspaceEvent.workspaceId }
       : this.getTurnById(turnId).owner;
+    if (this.dataRoot && Buffer.byteLength(JSON.stringify(workspaceEvent), 'utf8') > 65_536) {
+      const scope = this.nativeScope(owner);
+      const projectedEvent = {
+        ...workspaceEvent,
+        requestId: projectTurnEventRequestId(
+          workspaceEvent.requestId,
+          workspaceEvent.workspaceId,
+          workspaceEvent.threadId
+        ),
+      };
+      const stagingRoot = join(dirname(dirname(scope.contentMount.root)), 'runtime', 'staging');
+      const staged = await prepareRetainedProductJson(
+        scope.contentMount,
+        scope.owner,
+        stagingRoot,
+        writeRetainedV1(projectedEvent)
+      );
+      if (staged.publication) {
+        const data = workspaceEvent.data;
+        const capacityEligible =
+          data.type === 'turn-completed' ||
+          data.type === 'approval-resolved' ||
+          (data.type === 'turn-updated' &&
+            data.turn.status !== 'pending' &&
+            data.turn.status !== 'running') ||
+          ((data.type === 'item-created' || data.type === 'item-completed') &&
+            (data.item.type === 'approval-decision' ||
+              data.item.type === 'user-input-response' ||
+              (data.item.type === 'tool-call' && data.item.status !== 'in_progress') ||
+              (data.item.type === 'status' && data.item.status !== 'in_progress')));
+        const stagedEvent = {
+          capacityEligible,
+          content: staged.content,
+          publication: staged.publication,
+        };
+        try {
+          return await this.publishTurn(owner, [turnId], { turnId, stagedEvent }, async (owned) => {
+            this.validateItemDeltaPublication(owner, owned.turnId, workspaceEvent.data);
+            const client = getControlStoreWorkerClient();
+            const database = `workspace:${scope.path}`;
+            await client.open({
+              database,
+              path: scope.path,
+              dataRoot: this.dataRoot!,
+              create: false,
+              initialize: 'workspace',
+              productOwner: scope.owner,
+              contentMount: scope.contentMount,
+            });
+            const envelope = await client.appendEvent(database, {
+              turnId: owned.turnId,
+              stagedEvent: owned.stagedEvent,
+              timestamp: now(),
+              category: 'already-decided-publication',
+            });
+            this.acknowledgedTurnEvents.set(envelope, structuredClone(envelope));
+            return envelope;
+          });
+        } finally {
+          discardStagedFiles([
+            { temporary: join(scope.contentMount.root, staged.publication.temporary) },
+          ]);
+        }
+      }
+    }
     return this.publishTurn(owner, [turnId], { turnId, event: workspaceEvent }, (owned) =>
       this.persistTurnEventPublication(owned.turnId, owned.event, {
         category: 'already-decided-publication',

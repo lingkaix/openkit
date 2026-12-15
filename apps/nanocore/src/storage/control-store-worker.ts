@@ -3680,7 +3680,11 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     case 'item':
     case 'event': {
       const turnId =
-        request.operation === 'item' ? request.input.item.turnId : request.input.turnId;
+        request.operation === 'item'
+          ? 'stagedItem' in request.input
+            ? request.input.stagedItem.turnId
+            : request.input.item.turnId
+          : request.input.turnId;
       lanes.add(turnId);
       break;
     }
@@ -4227,7 +4231,12 @@ function applyEntryAppend(
 ): ControlWorkerReply {
   const plan = request.operation === 'item' ? request.preparedItem : request.preparedEvent;
   if (!owner.productOwner || !plan || !owner.scopeDb) throw new ControlProductPreconditionError();
-  const turnId = request.operation === 'item' ? request.input.item.turnId : request.input.turnId;
+  const turnId =
+    request.operation === 'item'
+      ? 'stagedItem' in request.input
+        ? request.input.stagedItem.turnId
+        : request.input.item.turnId
+      : request.input.turnId;
   if (readProduct(sqlite, owner.productOwner, 'turn', turnId)?.revision !== plan.head.revision)
     throw new ControlProductPreconditionError();
   if (request.operation === 'item' && request.mcpCall) {
@@ -9034,13 +9043,15 @@ function receive(value: unknown, privateResultPort = false): void {
               const body = value.operation === 'item' ? preparedItem!.item : preparedEvent!.event;
               const turnId = body.turnId!;
               if (!plan.replay) {
-                const retainedBody = writeRetainedV1(body);
-                const content = await prepareRetainedProductJson(
-                  owner.contentMount,
-                  { kind: 'workspace', workspaceId: owner.scopeDb.workspaceId },
-                  join(dirname(dirname(owner.path)), 'runtime', 'staging'),
-                  retainedBody
-                );
+                const content =
+                  value.operation === 'item' && preparedItem!.stagedContent
+                    ? preparedItem!.stagedContent
+                    : await prepareRetainedProductJson(
+                        owner.contentMount,
+                        { kind: 'workspace', workspaceId: owner.scopeDb.workspaceId },
+                        join(dirname(dirname(owner.path)), 'runtime', 'staging'),
+                        writeRetainedV1(body)
+                      );
                 const entries = [
                   {
                     kind: value.operation as 'item' | 'event',

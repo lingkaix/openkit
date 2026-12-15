@@ -938,7 +938,10 @@ async function preparePendingPlanGroups(
     } else {
       const append = await prepareControlItemAppend(db, group.input, mount);
       const turnId = append.item.turnId!;
-      if (append.previous && !isDeepStrictEqual(append.previous, group.input.item))
+      if (
+        append.previous &&
+        !isDeepStrictEqual(append.previous, 'item' in group.input ? group.input.item : append.item)
+      )
         throw new ControlProductPreconditionError();
       if (append.replay || append.previous) {
         groups.push({
