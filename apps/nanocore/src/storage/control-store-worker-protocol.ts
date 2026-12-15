@@ -18,6 +18,7 @@ import {
   type UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import type { HostObjectStatus } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import type {
   ControlReviewCommandInput,
@@ -195,6 +196,7 @@ import type {
   ServerOwnerDescriptor,
   UnscopedOpenFile,
 } from './core-write-types.js';
+import type { StoredHostDesiredSyncCoordinates } from './nanohost-desired-objects-codecs.js';
 
 export {
   CONTROL_WORKER_LIMITS,
@@ -2800,6 +2802,27 @@ export interface CoreWriteOriginalSlotWireMessage {
   readonly message: OriginalSlotMessage;
 }
 
+/** Private read-only query for the Core write worker's in-memory Host untracked census (01:46Z T25). */
+export interface CoreWriteWireHostCensusQueryMessage {
+  readonly kind: 'core-write-host-census-query';
+  readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+  readonly queryId: number;
+  readonly database: string;
+  readonly targetId: string;
+}
+
+/** Private read-only reply carrying the Core write worker's in-memory Host untracked census (01:46Z T25). */
+export interface CoreWriteWireHostCensusReplyMessage {
+  readonly kind: 'core-write-host-census-reply';
+  readonly protocolVersion: typeof CONTROL_WORKER_VERSION;
+  readonly queryId: number;
+  readonly census: {
+    readonly targetId: string;
+    readonly lastSync: StoredHostDesiredSyncCoordinates;
+    readonly untrackedObjects: readonly HostObjectStatus[];
+  } | null;
+}
+
 /** Private v101 test-only worker seam control frames (C0 R1/R2); dormant unless explicitly armed. */
 export type CoreWriteTestSeamControlMessage =
   | {
@@ -3130,5 +3153,38 @@ export function isCoreWriteWireBarrierReplyMessage(
     typeof value.reply.barrierId === 'string' &&
     typeof value.reply.barrierKind === 'string' &&
     VALID_BARRIER_KINDS.has(value.reply.barrierKind)
+  );
+}
+
+/** Validates a private read-only Host census query sent from Main to the Core write worker (01:46Z T25). */
+export function isCoreWriteWireHostCensusQueryMessage(
+  value: unknown
+): value is CoreWriteWireHostCensusQueryMessage {
+  if (!isRecord(value)) return false;
+  return (
+    value.kind === 'core-write-host-census-query' &&
+    value.protocolVersion === CONTROL_WORKER_VERSION &&
+    typeof value.queryId === 'number' &&
+    Number.isSafeInteger(value.queryId) &&
+    value.queryId > 0 &&
+    typeof value.database === 'string' &&
+    value.database.length > 0 &&
+    typeof value.targetId === 'string' &&
+    value.targetId.length > 0
+  );
+}
+
+/** Validates a private read-only Host census reply sent from the Core write worker back to Main (01:46Z T25). */
+export function isCoreWriteWireHostCensusReplyMessage(
+  value: unknown
+): value is CoreWriteWireHostCensusReplyMessage {
+  if (!isRecord(value)) return false;
+  return (
+    value.kind === 'core-write-host-census-reply' &&
+    value.protocolVersion === CONTROL_WORKER_VERSION &&
+    typeof value.queryId === 'number' &&
+    Number.isSafeInteger(value.queryId) &&
+    value.queryId > 0 &&
+    (value.census === null || isRecord(value.census))
   );
 }

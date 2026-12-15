@@ -1502,6 +1502,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     this.entry.coreJournalClassified;
   readonly pumpNativeHandoffOutbox: CoreWriteClientPort['pumpNativeHandoffOutbox'] =
     this.entry.pumpNativeHandoffOutbox;
+  readonly readHostCensus: CoreWriteClientPort['readHostCensus'] = this.entry.readHostCensus;
 
   /** Returns the actual logical scope gates; physical host disposal never releases them. */
   private workspaceMutations(dataRoot: string): WorkspaceMutationScope {

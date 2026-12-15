@@ -1,4 +1,5 @@
 import { types } from 'node:util';
+import type { HostObjectStatus } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
 import type { ControlCoreJournalInput } from './core-journal-codecs.js';
 import type {
@@ -451,6 +452,22 @@ export interface CoreWriteClientPort {
     readonly objectId: string;
     readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
   }): Promise<string | null>;
+
+  /** Read-only query of the Core write worker's in-memory untracked Host census (01:46Z T25; zero SQLite writes). */
+  readHostCensus(input: {
+    readonly databaseKey: string;
+    readonly targetId: string;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<{
+    readonly targetId: string;
+    readonly lastSync: {
+      readonly epoch: string | null;
+      readonly generation: number | null;
+      readonly seq: number | null;
+      readonly digest: string | null;
+    };
+    readonly untrackedObjects: readonly HostObjectStatus[];
+  } | null>;
 
   readonly reader: BoundedSnapshotReader;
   readonly reconciler: CoreWriteLostAckReconciler;

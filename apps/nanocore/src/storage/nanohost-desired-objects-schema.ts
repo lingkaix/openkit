@@ -9,7 +9,6 @@ export const hostDesiredRevisions = sqliteTable('host_desired_revisions', {
   lastSyncGeneration: integer('last_sync_generation'),
   lastSyncSeq: integer('last_sync_seq'),
   lastSyncDigest: text('last_sync_digest'),
-  untrackedCensusJson: text('untracked_census_json'),
   updatedAt: text('updated_at').notNull(),
   schemaVersion: integer('schema_version').notNull().default(writeRetainedV1({}).schemaVersion),
 });

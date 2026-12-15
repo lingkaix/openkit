@@ -30,6 +30,7 @@ import {
   syncCanonicalDirectory,
   writeCanonicalFileAtomic,
 } from '@openkit/storage';
+import type { HostObjectStatus } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -329,6 +330,7 @@ import {
   type CoreWriteTestSeamEventMessage,
   type CoreWriteWireBarrierMessage,
   type CoreWriteWireBarrierReplyMessage,
+  type CoreWriteWireHostCensusReplyMessage,
   hashNanoHostFinalDecision,
   hashNanoHostRecoveryObservation,
   isControlWorkerReply,
@@ -337,6 +339,7 @@ import {
   isCoreWriteTestSeamControlMessage,
   isCoreWriteWireBarrierMessage,
   isCoreWriteWireCommandRequest,
+  isCoreWriteWireHostCensusQueryMessage,
   type NanoHostOwnerMutation,
   type NanoHostOwnerMutationResult,
   NanoHostOwnerRefusalSchema,
@@ -520,7 +523,10 @@ import {
   createNanoHostCoreReads,
   readCurrentHostReadyFactsFromNative,
 } from './nanohost-core-reads.js';
-import { NanoHostDesiredObjectsRefusal } from './nanohost-desired-objects-codecs.js';
+import {
+  NanoHostDesiredObjectsRefusal,
+  type StoredHostDesiredSyncCoordinates,
+} from './nanohost-desired-objects-codecs.js';
 import { readNanoHostDesiredObject } from './nanohost-desired-objects-native.js';
 import {
   applyNanoHostRuntimeTargetMutation,
@@ -887,6 +893,14 @@ interface OwnedDatabase {
   readonly openingGeneration: OpeningGeneration;
   barrierEpoch: number;
   readonly completedCommandIds: Set<number>;
+  /** Latest accepted-Sync untracked Host census per target, held strictly in worker memory (01:46Z T25). */
+  readonly hostCensusByTarget: Map<
+    string,
+    {
+      readonly lastSync: StoredHostDesiredSyncCoordinates;
+      readonly untrackedObjects: readonly HostObjectStatus[];
+    }
+  >;
   closing: boolean;
   immediate: ReturnType<typeof setImmediate> | null;
   poisoned: boolean;
@@ -6636,6 +6650,34 @@ function flush(owner: OwnedDatabase): void {
     let commitSucceeded = false;
     const checkpointBlocked = txResult.reason === 'checkpoint-pressure';
 
+    if (
+      (txResult.reason === 'committed' || txResult.reason === 'no-write-verified') &&
+      txResult.value &&
+      isApplySync &&
+      request.operation === 'core-journal' &&
+      request.input.kind === 'host-desired-objects' &&
+      request.input.mutation.kind === 'apply-sync' &&
+      txResult.value.status === 'ok' &&
+      txResult.value.operation === 'core-journal' &&
+      typeof txResult.value.result === 'string'
+    ) {
+      const parsedSync = JSON.parse(txResult.value.result) as {
+        readonly kind?: unknown;
+        readonly lastSync?: StoredHostDesiredSyncCoordinates;
+        readonly untrackedObjects?: readonly HostObjectStatus[];
+      };
+      if (
+        parsedSync.kind === 'apply-sync' &&
+        parsedSync.lastSync &&
+        Array.isArray(parsedSync.untrackedObjects)
+      ) {
+        owner.hostCensusByTarget.set(request.input.mutation.targetId, {
+          lastSync: parsedSync.lastSync,
+          untrackedObjects: parsedSync.untrackedObjects,
+        });
+      }
+    }
+
     if (txResult.reason === 'committed' && txResult.value) {
       commitSucceeded = true;
       outcome = txResult.value;
@@ -8010,6 +8052,7 @@ async function openDatabase(request: OpenRequest): Promise<void> {
           request.openingGeneration ?? ((request.id > 0 ? request.id : 1) as OpeningGeneration),
         barrierEpoch: request.barrierContext?.barrier.crossPortOrder.barrierEpoch ?? 0,
         completedCommandIds: new Set(),
+        hostCensusByTarget: new Map(),
         closing: false,
         immediate: null,
         poisoned: false,
@@ -8098,6 +8141,23 @@ function receive(value: unknown, privateResultPort = false): void {
         );
       }
     }
+    return;
+  }
+  if (isCoreWriteWireHostCensusQueryMessage(value)) {
+    const entry = databases.get(value.database)?.hostCensusByTarget.get(value.targetId) ?? null;
+    const response: CoreWriteWireHostCensusReplyMessage = {
+      kind: 'core-write-host-census-reply',
+      protocolVersion: CONTROL_WORKER_VERSION,
+      queryId: value.queryId,
+      census: entry
+        ? {
+            targetId: value.targetId,
+            lastSync: entry.lastSync,
+            untrackedObjects: entry.untrackedObjects,
+          }
+        : null,
+    };
+    port.postMessage(response);
     return;
   }
   if (isCoreWriteWireBarrierMessage(value)) {

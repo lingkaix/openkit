@@ -1310,7 +1310,6 @@ export function createNanoHostObjectExchange(
     readonly objects: readonly HostDesiredObject[];
     readonly records: readonly StoredNanoHostDesiredObject[];
     readonly lastSync: StoredHostDesiredSyncCoordinates | null;
-    readonly untrackedCensus: readonly HostObjectStatus[];
   }> {
     const v2 = deps.readNativeStorage()?.v2;
     if (!v2) {
@@ -1332,7 +1331,7 @@ export function createNanoHostObjectExchange(
       signal
     );
     if (observed.state === 'proved-absent') {
-      return { revision: 0, objects: [], records: [], lastSync: null, untrackedCensus: [] };
+      return { revision: 0, objects: [], records: [], lastSync: null };
     }
     if (observed.state === 'value') {
       return {
@@ -1340,7 +1339,6 @@ export function createNanoHostObjectExchange(
         objects: observed.value.objects,
         records: observed.value.records,
         lastSync: observed.value.lastSync,
-        untrackedCensus: observed.value.untrackedCensus,
       };
     }
     throw new NanoHostObjectExchangeError(
@@ -1358,23 +1356,24 @@ export function createNanoHostObjectExchange(
     readonly lastSync: StoredHostDesiredSyncCoordinates | null;
     readonly untrackedObjects: readonly HostObjectStatus[];
   } | null> {
+    const v2 = deps.readNativeStorage()?.v2;
+    if (!v2) return null;
+    const census = await v2.client.readHostCensus({
+      databaseKey: v2.coreOpening.databaseKey,
+      targetId,
+      signal,
+    });
+    if (!census) return null;
     const current = deps.readCurrentReadiness();
-    if (!current || current.targetId !== targetId || !isCurrentSessionSyncReady()) {
-      return null;
-    }
-    const set = await readDesiredSet(targetId, signal);
     if (
-      !set.lastSync ||
-      set.lastSync.epoch !== current.physicalEpoch ||
-      set.lastSync.generation !== current.connectionGeneration
+      current &&
+      current.targetId === targetId &&
+      (census.lastSync.epoch !== current.physicalEpoch ||
+        census.lastSync.generation !== current.connectionGeneration)
     ) {
       return null;
     }
-    return {
-      targetId,
-      lastSync: set.lastSync,
-      untrackedObjects: set.untrackedCensus,
-    };
+    return census;
   }
 
   function resolveTargetId(explicitTargetId?: string): string | null {

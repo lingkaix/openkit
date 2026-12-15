@@ -156,6 +156,14 @@ export const ControlNanoHostDesiredObjectsResultSchema = z.discriminatedUnion('k
           .strict()
       ),
       untrackedObjects: z.array(HostObjectStatusSchema),
+      lastSync: z
+        .object({
+          epoch: z.string().min(1),
+          generation: z.number().int().nonnegative(),
+          seq: z.number().int().nonnegative(),
+          digest: z.string().min(1),
+        })
+        .strict(),
       coreSettledObjectIds: z.array(z.string().min(1)),
       pendingNativeHandoffs: z
         .array(

@@ -49,12 +49,15 @@ import {
   type CoreWriteOriginalSlotWireMessage,
   type CoreWriteTestSeamControlMessage,
   type CoreWriteTestSeamEventMessage,
+  type CoreWriteWireHostCensusQueryMessage,
+  type CoreWriteWireHostCensusReplyMessage,
   controlMaterialTransferSize,
   controlWorkerInputBytes,
   controlWorkObservationTransferSize,
   isControlWorkerReply,
   isControlWorkerRequest,
   isCoreWriteOriginalSlotWireMessage,
+  isCoreWriteWireHostCensusReplyMessage,
   isCoreWriteWireReplyEnvelope,
   type ServerOwnerDescriptor,
 } from './control-store-worker-protocol.js';
@@ -537,6 +540,7 @@ export interface CoreWriteEntry<
   reattachIsolatedHost(hostIndex: CoreWriteHostIndex, databaseKey?: string): Promise<boolean>;
   bindAdmittedNanoHostOwnerV2: CoreWriteClientPort['bindAdmittedNanoHostOwnerV2'];
   pumpNativeHandoffOutbox: CoreWriteClientPort['pumpNativeHandoffOutbox'];
+  readHostCensus: CoreWriteClientPort['readHostCensus'];
   hasRootBackupHold(): boolean;
   activeDatabaseHold(database: string): CoreWriteDatabaseHold<TRecovery> | undefined;
   hasDatabaseHold(database: string): boolean;
@@ -1030,6 +1034,70 @@ export function createCoreWriteEntry<
     return outcome.result;
   };
 
+  const pendingHostCensusQueries = new Map<
+    number,
+    {
+      readonly host: WriterHost;
+      readonly resolve: (census: CoreWriteWireHostCensusReplyMessage['census']) => void;
+      readonly reject: (error: unknown) => void;
+      readonly cleanup?: (() => void) | undefined;
+    }
+  >();
+  let nextHostCensusQueryId = 1;
+
+  const readHostCensus: CoreWriteClientPort['readHostCensus'] = async ({
+    databaseKey,
+    targetId,
+    signal,
+  }) => {
+    if (signal?.aborted) {
+      throw signal.reason ?? new Error('Host census read aborted.');
+    }
+    const opening = deps.openings.get(databaseKey);
+    const host = opening ? hosts[opening.hostIndex] : undefined;
+    if (!opening || !host?.worker || host.failed) return null;
+    const queryId = nextHostCensusQueryId++;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        pendingHostCensusQueries.delete(queryId);
+        reject(signal?.reason ?? new Error('Host census read aborted.'));
+      };
+      const cleanup = signal
+        ? () => {
+            signal.removeEventListener('abort', onAbort);
+          }
+        : undefined;
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      pendingHostCensusQueries.set(queryId, {
+        host,
+        resolve: (census) => {
+          cleanup?.();
+          resolve(census);
+        },
+        reject: (error) => {
+          cleanup?.();
+          reject(error);
+        },
+        cleanup,
+      });
+      const message: CoreWriteWireHostCensusQueryMessage = {
+        kind: 'core-write-host-census-query',
+        protocolVersion: CONTROL_WORKER_VERSION,
+        queryId,
+        database: databaseKey,
+        targetId,
+      };
+      try {
+        host.worker!.ref();
+        postRaw(host.worker!, message);
+      } catch (error) {
+        pendingHostCensusQueries.delete(queryId);
+        cleanup?.();
+        reject(error);
+      }
+    });
+  };
+
   const testSeamsController = new CoreWriteC1TestSeamController(reconciler, {
     postLockRelease: (worker) => {
       postRaw(worker, 'release');
@@ -1482,6 +1550,11 @@ export function createCoreWriteEntry<
         !posted
       );
     }
+    for (const [queryId, query] of pendingHostCensusQueries) {
+      if (query.host !== host) continue;
+      pendingHostCensusQueries.delete(queryId);
+      query.resolve(null);
+    }
     void host.worker?.terminate();
   };
 
@@ -1653,6 +1726,15 @@ export function createCoreWriteEntry<
         testSeamsController.notifyWorkerKilled(seamEvent.handleId, seamEvent.observation);
       } else if (seamEvent.event === 'reply-dropped') {
         testSeamsController.notifyReplyDropped(seamEvent.handleId, seamEvent.observation);
+      }
+      return;
+    }
+    if (isCoreWriteWireHostCensusReplyMessage(rawValue)) {
+      const pendingQuery = pendingHostCensusQueries.get(rawValue.queryId);
+      if (pendingQuery) {
+        pendingHostCensusQueries.delete(rawValue.queryId);
+        if (host.pending === 0 && pendingHostCensusQueries.size === 0) host.worker?.unref();
+        pendingQuery.resolve(rawValue.census);
       }
       return;
     }
@@ -4071,6 +4153,7 @@ export function createCoreWriteEntry<
     reattachIsolatedHost,
     bindAdmittedNanoHostOwnerV2,
     pumpNativeHandoffOutbox,
+    readHostCensus,
     hasRootBackupHold,
     activeDatabaseHold,
     hasDatabaseHold,

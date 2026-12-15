@@ -859,7 +859,7 @@
           "kind": "sql-ddl",
           "symbol": "idempotency_requests",
           "path": "apps/nanocore/drizzle/core/0000_baseline.sql",
-          "lineStart": 137,
+          "lineStart": 136,
           "lineEnd": 137
         }
       ],
@@ -1081,7 +1081,7 @@
           "kind": "sql-ddl",
           "symbol": "openkit_access_tokens",
           "path": "apps/nanocore/drizzle/core/0000_baseline.sql",
-          "lineStart": 165,
+          "lineStart": 164,
           "lineEnd": 165
         }
       ],
