@@ -2583,9 +2583,19 @@ async fn run_sessions(
                             )),
                         )
                         .await;
+                        #[cfg(test)]
+                        {
+                            let ok = res.is_ok();
+                            if hs_tx.send(res).is_ok() && ok {
+                                crate::exec_core::test_points::record_handshake_result_sent_ok();
+                            }
+                        }
+                        #[cfg(not(test))]
                         let _ = hs_tx.send(res);
                     }),
                 );
+                #[cfg(test)]
+                crate::exec_core::test_points::hit_handshake_before_recv_async().await;
                 let established = match session_loop
                     .await_unconnected_io(&member_failure, &mut hs_rx)
                     .await
@@ -2615,6 +2625,8 @@ async fn run_sessions(
                         ));
                     }
                 };
+                #[cfg(test)]
+                crate::exec_core::test_points::hit_handshake_after_recv_async().await;
                 let generation = established.generation;
                 let authority = session_inputs.rendezvous_url.as_str();
 

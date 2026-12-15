@@ -1709,3 +1709,63 @@ pub(crate) fn member_failure_coordinator_wait_entries() -> usize {
 pub(crate) fn reset_member_failure_coordinator_wait_entries() {
     MEMBER_FAILURE_COORDINATOR_WAIT_ENTRIES.store(0, Ordering::SeqCst);
 }
+
+// === 20. R2-4 round 2 handshake-handoff observation & pause points ===
+
+static HANDSHAKE_BEFORE_RECV_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static HANDSHAKE_BEFORE_RECV_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_handshake_before_recv() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&HANDSHAKE_BEFORE_RECV_SLOT))
+}
+
+pub(crate) async fn hit_handshake_before_recv_async() {
+    HANDSHAKE_BEFORE_RECV_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&HANDSHAKE_BEFORE_RECV_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn handshake_before_recv_hits() -> usize {
+    HANDSHAKE_BEFORE_RECV_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_handshake_before_recv_hits() {
+    HANDSHAKE_BEFORE_RECV_HITS.store(0, Ordering::SeqCst);
+}
+
+static HANDSHAKE_AFTER_RECV_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static HANDSHAKE_AFTER_RECV_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_handshake_after_recv() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&HANDSHAKE_AFTER_RECV_SLOT))
+}
+
+pub(crate) async fn hit_handshake_after_recv_async() {
+    HANDSHAKE_AFTER_RECV_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&HANDSHAKE_AFTER_RECV_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn handshake_after_recv_hits() -> usize {
+    HANDSHAKE_AFTER_RECV_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_handshake_after_recv_hits() {
+    HANDSHAKE_AFTER_RECV_HITS.store(0, Ordering::SeqCst);
+}
+
+static HANDSHAKE_RESULTS_SENT_OK: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn record_handshake_result_sent_ok() {
+    HANDSHAKE_RESULTS_SENT_OK.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn handshake_results_sent_ok() -> usize {
+    HANDSHAKE_RESULTS_SENT_OK.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_handshake_results_sent_ok() {
+    HANDSHAKE_RESULTS_SENT_OK.store(0, Ordering::SeqCst);
+}
