@@ -297,6 +297,9 @@ it.each(['generation', 'build', 'no reference', 'same authority'])(
     ).toBe(1);
     const input = { ...acquireInput, settlementMeta: meta };
     if (change === 'same authority') {
+      // image-intent now owns the object's host-desired-object receipt. Drop it so the
+      // upsert can prove the same authority, not a receipt collision.
+      f.db.prepare('DELETE FROM idempotency_requests WHERE instr(request_id, ?) > 0').run(objectId);
       await f.send(input);
       expect(f.object(objectId)?.want).toBe('run');
     } else {

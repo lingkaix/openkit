@@ -79,7 +79,11 @@ export async function openJournal(): Promise<Journal> {
     if (!result) throw new Error('No committed journal reply');
     return JSON.parse(result);
   }
-  function report(seq: number, appliedRevision = 0, ...objects: unknown[]) {
+  function report(
+    seq: number,
+    appliedRevision = 0,
+    ...objects: unknown[]
+  ): ReturnType<Journal['report']> {
     const { identityId, deploymentId, receiptStoreId, physicalEpoch, connectionGeneration } =
       tenure;
     return {

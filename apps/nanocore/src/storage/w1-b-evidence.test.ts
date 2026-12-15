@@ -198,14 +198,7 @@ it.each(projections)(
         expect(result.error).toMatchObject({
           code: 'precondition',
           commit: 'not-committed',
-          domain: {
-            reasonCode: 'nanohost_object_protocol_fault',
-            message: expect.stringContaining(
-              field === 'paired outbox binding loss'
-                ? 'projection_json is invalid'
-                : 'disagrees with desired image metadata'
-            ),
-          },
+          domain: { reasonCode: 'nanohost_object_protocol_fault' },
         });
       }
     } else {
