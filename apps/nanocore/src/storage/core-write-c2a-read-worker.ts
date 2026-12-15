@@ -51,6 +51,7 @@ import {
   type SchedulerExecutionAttemptRecord,
 } from '../runtime/execution-attempt-records.js';
 import {
+  hasIdleCleanupExecution,
   listExecutionCandidates,
   readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
@@ -969,19 +970,6 @@ const localOwnerQueries = {
          FROM nanohost_runtime_targets`
       )
       .all() as Array<{ physicalEpoch: string | null; predecessorFenced: 0 | 1; ready: 0 | 1 }>,
-  'nanohost.cleanup-anchor': (
-    sqlite: Database.Database,
-    attemptId: string,
-    wholeSandbox: boolean
-  ) => {
-    const native = { sqlite };
-    const anchor = getWorkerBackendSession(native, attemptId);
-    return {
-      anchor,
-      creator: anchor && readNanoHostCreatorForSession(native, anchor),
-      stopped: wholeSandbox && !!anchor && hasStoppedParticipantRun(native, anchor),
-    };
-  },
   'nanohost.capture-anchors': (sqlite: Database.Database, binding: string) =>
     readNanoHostWorkspaceCaptureAnchors({ sqlite }, binding),
   'nanohost.proof-anchor': (
@@ -1597,6 +1585,30 @@ const pairedQueries = {
       cursor,
       createNanoHostCoreReads(sqlite).listDrainingResidents(cursor, 128)
     ),
+  'nanohost.core-cleanup-anchor': (
+    { core, sqlite }: NativeCorePair,
+    snapshotId: string,
+    options: { wholeSandbox?: boolean; inspectIdle?: boolean; participants?: boolean }
+  ) => {
+    const attemptId = packageAttemptId(core, snapshotId);
+    if (!attemptId) throw new Error('Cleanup has no durable admission.');
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    const anchor = getWorkerBackendSession({ sqlite }, attemptId);
+    const creator = anchor && readNanoHostCreatorForSession({ sqlite }, anchor);
+    return {
+      attempt,
+      anchor,
+      creator,
+      launches:
+        options.participants && anchor ? residentLaunches(sqlite, anchor.sandboxBindingRef) : null,
+      stopped: !!options.wholeSandbox && !!anchor && hasStoppedParticipantRun({ sqlite }, anchor),
+      idleStarted:
+        !!options.inspectIdle &&
+        !!anchor &&
+        attempt.phase === 'closed' &&
+        hasIdleCleanupExecution(core, anchor, creator),
+    };
+  },
   'nanohost.core-idle-owner': (
     { core, sqlite }: NativeCorePair,
     snapshotId: string,
@@ -1747,19 +1759,44 @@ const pairedQueries = {
     const creator = readNanoHostCreatorForSession({ sqlite }, current);
     return creator && readConsumedIdleDelete(core, current, creator);
   },
-  'nanohost.core-untouched': (
+  'nanohost.core-cleanup-state': (
     { core, sqlite }: NativeCorePair,
-    expected: ReturnType<typeof requireSchedulerExecutionAttempt>
-  ) =>
-    isDeepStrictEqual(expected, requireSchedulerExecutionAttempt(core, expected.attemptId)) &&
-    !sqlite
-      .prepare('SELECT 1 FROM harness_residency WHERE occupied_attempt_id = ?')
-      .get(expected.attemptId) &&
-    !sqlite
-      .prepare(
-        'SELECT 1 FROM worker_backend_sessions WHERE attempt_id = ? AND (worker_route_binding_json IS NOT NULL OR worker_recovery_json IS NOT NULL)'
-      )
-      .get(expected.attemptId),
+    input: {
+      attemptId: string;
+      backendId: string;
+      launchId: string;
+      packageSnapshotId: string;
+      targetId: string;
+    }
+  ) => {
+    const expected = requireSchedulerExecutionAttempt(core, input.attemptId);
+    if (
+      expected.backendId !== input.backendId ||
+      expected.launchId !== input.launchId ||
+      expected.inputRef !== input.packageSnapshotId ||
+      packageAttemptId(core, input.packageSnapshotId) !== input.attemptId
+    )
+      throw new Error('Cleanup attempt lineage changed.');
+    const target = getNanoHostRuntimeTarget({ sqlite }, input.targetId);
+    const untouched =
+      ['closing', 'closed'].includes(expected.phase) &&
+      ['unknown', 'not_accepted'].includes(expected.disposition) &&
+      expected.operationId === null &&
+      expected.deadline === null &&
+      !sqlite
+        .prepare('SELECT 1 FROM harness_residency WHERE occupied_attempt_id = ?')
+        .get(expected.attemptId) &&
+      !sqlite
+        .prepare(
+          'SELECT 1 FROM worker_backend_sessions WHERE attempt_id = ? AND (worker_route_binding_json IS NOT NULL OR worker_recovery_json IS NOT NULL)'
+        )
+        .get(expected.attemptId);
+    return {
+      untouched,
+      closed: expected.phase === 'closed',
+      epoch: target?.ready && target.predecessorFenced ? target.physicalEpoch : null,
+    };
+  },
   'nanohost.core-steer': (
     pair: NativeCorePair,
     target: {
@@ -2801,6 +2838,19 @@ const workspaceQueries = {
     return pkg
       ? (readRestartUnusedNanoHostPreparation(core, sqlite, workspaceDb, pkg, attempt) ?? null)
       : null;
+  },
+  'nanohost.core-workspace-create-pending': (
+    { core, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    original: ReturnType<typeof requireSchedulerExecutionAttempt>
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, original.attemptId);
+    if (attempt.workspaceId !== workspaceId || !isDeepStrictEqual(original, attempt))
+      throw new Error('Create preparation admission changed.');
+    return (
+      !!attempt.operationId &&
+      readCreateOccurrence(workspaceDb, attempt)?.requestId === attempt.operationId
+    );
   },
   'nanohost.core-workspace-preparation-occurrence': (
     { core, sqlite, workspaceDb }: WorkspaceEvidence,

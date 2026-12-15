@@ -950,6 +950,7 @@ export function createCoreWriteEntry<
     'nanohost.core-workspace-cleanup-create': true,
     'nanohost.core-workspace-cleanup-observation': true,
     'nanohost.core-workspace-unused-preparation': true,
+    'nanohost.core-workspace-create-pending': true,
     'nanohost.core-workspace-preparation-occurrence': true,
     'nanohost.core-workspace-never-submitted': true,
     'nanohost.core-workspace-image-release': true,
