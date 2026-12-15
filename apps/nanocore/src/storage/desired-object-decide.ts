@@ -224,7 +224,6 @@ export type DesiredObjectDecideEvent =
       readonly kind: 'complete-handoff';
       readonly originalKey: CoreWriteOriginalKey;
       readonly inputDigest: string;
-      readonly handoffId?: string | undefined;
       readonly handoffKind: DesiredHandoffKind;
       readonly handoffOriginalKey: string;
       readonly resultDigest: string;
@@ -625,7 +624,7 @@ function finalizeDecisionOutput(
     event.kind === 'complete-handoff' && event.receiverDecision === 'committed'
       ? [
           {
-            handoffId: event.handoffId ?? canonicalHandoffId,
+            handoffId: canonicalHandoffId,
             handoffKind: event.handoffKind,
             originalKey: event.handoffOriginalKey,
             resultDigest: event.resultDigest,
@@ -962,6 +961,15 @@ function decideDesiredObjectTransitionCore(
           `Desired object ${state.objectId} not found.`
         );
       }
+      const canonicalHandoffId = `${state.targetId}:${state.objectId}:${event.handoffKind}`;
+      const suppliedHandoffId = (event as { readonly handoffId?: unknown }).handoffId;
+      if (suppliedHandoffId !== undefined && suppliedHandoffId !== canonicalHandoffId) {
+        return refusedOutput(
+          state,
+          'handoff_mismatch',
+          `Completion handoffId ${String(suppliedHandoffId)} does not match expected ${canonicalHandoffId}.`
+        );
+      }
       if (existing.handoff.state === 'completed') {
         if (
           existing.handoff.handoffKind === event.handoffKind &&
@@ -974,14 +982,6 @@ function decideDesiredObjectTransitionCore(
           state,
           'handoff_mismatch',
           'Completed handoff identity does not match completion event.'
-        );
-      }
-      const canonicalHandoffId = `${state.targetId}:${state.objectId}:${event.handoffKind}`;
-      if (event.handoffId !== undefined && event.handoffId !== canonicalHandoffId) {
-        return refusedOutput(
-          state,
-          'handoff_mismatch',
-          `Completion handoffId ${event.handoffId} does not match expected ${canonicalHandoffId}.`
         );
       }
       if (

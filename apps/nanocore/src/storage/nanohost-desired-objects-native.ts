@@ -3642,7 +3642,6 @@ function reconcileNativeHandoffOutboxInner(
             key: outboxRow.handoffId,
           },
           inputDigest: existing.specDigest,
-          handoffId: verifiedHandoff.handoffId,
           handoffKind: input.handoffKind,
           handoffOriginalKey: originalKey,
           resultDigest,
