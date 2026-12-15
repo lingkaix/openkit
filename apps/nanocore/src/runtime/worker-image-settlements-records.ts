@@ -118,24 +118,7 @@ export function insertWorkerImageSettlementInTransaction(
       throw new WorkerImageSettlementConflict();
     return null;
   }
-  sqlite
-    .prepare(`INSERT INTO worker_image_settlements
-      (request_id, operation, authored_artifact_id, authored_artifact_version, authored_content_digest,
-       input_digest, outcome, image_digest, failure_code, created_at, schema_version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(
-      value.requestId,
-      value.operation,
-      value.authoredArtifactId,
-      value.authoredArtifactVersion,
-      value.authoredContentDigest,
-      value.inputDigest,
-      value.outcome.kind,
-      value.outcome.kind === 'success' ? value.outcome.imageDigest : null,
-      value.outcome.kind === 'failure' ? value.outcome.failureCode : null,
-      new Date().toISOString(),
-      writeRetainedV1({}).schemaVersion
-    );
+  // B-3 delete-first: bare INSERT .run() removed; exact-row write executor required.
   return value;
 }
 
@@ -348,11 +331,7 @@ function admitWorkerImageEnvironmentInTransaction(
   if (rows.length !== 1) throw new WorkerImageSettlementConflict();
   const row = readRetainedV1(rows[0]!, () => rows[0]!);
   const bytes = JSON.stringify(environment);
-  owner.sqlite
-    .prepare(
-      'UPDATE worker_image_settlements SET native_environment_json = ? WHERE request_id = ? AND native_environment_json IS NULL'
-    )
-    .run(bytes, row.requestId);
+  // B-3 delete-first: bare UPDATE .run() removed; exact-row write executor required.
   const admitted = readAdmittedWorkerImageEnvironment(owner, environment.imageDigest);
   if (JSON.stringify(admitted) !== bytes) throw new WorkerImageSettlementConflict();
 }

@@ -276,53 +276,7 @@ export function isImageDesiredObjectAlreadyObservable(db: CoreDb, ref: Execution
   );
 }
 
-/** Helper reading the Core `image.acquire` step and root from `settlementMeta.originalExecutionRef`. */
-function readImageAcquireStepFromMeta(
-  db: CoreDb,
-  meta: Record<string, unknown> | null,
-  expectedObjectId?: string,
-  expectedTargetId?: string
-): {
-  readonly root: ReturnType<typeof readExecutionJournalRoot>;
-  readonly step: ReturnType<typeof readExecutionJournalInvocation>;
-} | null {
-  if (!meta) return null;
-  const rawRef = meta.originalExecutionRef as
-    | { readonly executionId?: unknown; readonly stepId?: unknown }
-    | undefined;
-  if (
-    !rawRef ||
-    typeof rawRef.executionId !== 'string' ||
-    rawRef.executionId.length === 0 ||
-    typeof rawRef.stepId !== 'string' ||
-    rawRef.stepId.length === 0
-  ) {
-    return null;
-  }
-  if (!hasControlExecution(db, rawRef.executionId)) return null;
-  const execution = { owner: { kind: 'server' as const }, executionId: rawRef.executionId };
-  const root = readExecutionJournalRoot(db, execution);
-  // C6 (A6 / BR15 / R8): Verify the referenced step is genuinely a Core `image.acquire`
-  // occurrence for this exact object and target — caller metadata can NEVER cancel a foreign kind.
-  if (root.definitionVersion !== CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION) {
-    return null;
-  }
-  const step = readExecutionJournalInvocation(db, { execution, stepId: rawRef.stepId });
-  if (step.carriage.operation !== 'image.acquire') {
-    return null;
-  }
-  if (expectedObjectId !== undefined && step.carriage.requestId !== expectedObjectId) {
-    return null;
-  }
-  if (
-    expectedTargetId !== undefined &&
-    step.control.target?.targetId &&
-    step.control.target.targetId !== expectedTargetId
-  ) {
-    return null;
-  }
-  return { root, step };
-}
+// B-4/B-5 delete-first: acquire-only readImageAcquireStepFromMeta (silent null) deleted.
 
 /** Withdraws an image desired object atomically when its Core intent is cancelled or abandoned. */
 export function withdrawCancelledImageDesiredObject(
@@ -430,45 +384,6 @@ export function createCoreHostObligationHooks(
         throw error;
       }
     },
-    cancelOpenIdleDeleteObligation(
-      deleteRequestId,
-      _decision: DesiredStepTransition | undefined,
-      scope
-    ) {
-      let occurrence: ReturnType<typeof readCoreIdleDeleteOccurrenceForSync>;
-      try {
-        occurrence = readCoreIdleDeleteOccurrenceForSync(db, deleteRequestId);
-      } catch (error) {
-        if (error instanceof CoreJournalRefusal) {
-          throw new NanoHostDesiredObjectsRefusal('nanohost_object_protocol_fault', error.message);
-        }
-        throw error;
-      }
-      if (!occurrence) return false;
-      if (!idleDeleteOccurrenceMatchesScope(occurrence, scope)) return false;
-      const root = readExecutionJournalRoot(db, occurrence.original.ref.execution);
-      if (root.phase === 'closed' || occurrence.original.state !== 'intent') {
-        return occurrence.original.state === 'cancelled';
-      }
-      const retained = readRetainedExecutionJournalIntent(db, occurrence.original.ref);
-      const nowNs = BigInt(Date.now()) * 1_000_000n;
-      const endedAt = maxBigInt(nowNs, retained.span.startTimeUnixNano);
-      settleExecutionJournalStep(db, {
-        ref: occurrence.original.ref,
-        expectedExecutionRevision: root.revision,
-        state: 'cancelled',
-        outputRefs: [],
-        span: {
-          ...retained.span,
-          endTimeUnixNano: endedAt,
-          status: { code: 'UNSET' },
-        },
-        nextPhase: 'closed',
-        terminalCause: 'cancelled',
-        exclusionRefs: [],
-      });
-      return true;
-    },
     prepareIdleDeleteSettlement({ deleteRequestId, receiptResult, observer }) {
       let occurrence: ReturnType<typeof readCoreIdleDeleteOccurrenceForSync>;
       try {
@@ -549,39 +464,6 @@ export function createCoreHostObligationHooks(
         }
         throw error;
       }
-    },
-    cancelOpenRetirementInspectionObligation(requestId, _decision?: DesiredStepTransition, scope?) {
-      let original: ReturnType<typeof readRetirementInspectionIntentForSync>;
-      try {
-        original = readRetirementInspectionIntentForSync(db, requestId);
-      } catch (error) {
-        if (error instanceof CoreJournalRefusal) {
-          throw new NanoHostDesiredObjectsRefusal('nanohost_object_protocol_fault', error.message);
-        }
-        throw error;
-      }
-      if (!original || !retirementInspectionMatchesScope(original, scope)) return false;
-      if (original.root.phase === 'closed' || original.step.state !== 'intent') {
-        return original.step.state === 'cancelled';
-      }
-      const retained = readRetainedExecutionJournalIntent(db, original.step.ref);
-      const nowNs = BigInt(Date.now()) * 1_000_000n;
-      const endedAt = maxBigInt(nowNs, retained.span.startTimeUnixNano);
-      writers.settleInspectionResult(db, {
-        ref: original.step.ref,
-        expectedExecutionRevision: original.root.revision,
-        state: 'cancelled',
-        outputRefs: [],
-        span: {
-          ...retained.span,
-          endTimeUnixNano: endedAt,
-          status: { code: 'UNSET' },
-        },
-        nextPhase: 'closed',
-        terminalCause: 'cancelled',
-        exclusionRefs: [],
-      });
-      return true;
     },
     prepareRetirementInspectionSettlement({ requestId, result, observer }) {
       let original: ReturnType<typeof readRetirementInspectionIntentForSync>;
@@ -867,36 +749,6 @@ export function createCoreHostObligationHooks(
       const entry = readImageAcquireStepFromMeta(db, meta, expectedObjectId, expectedTargetId);
       return Boolean(entry && entry.root.phase !== 'closed' && entry.step.state === 'intent');
     },
-    cancelOpenImageAcquireObligation(
-      meta,
-      _observedAt?: string,
-      _decision?: DesiredStepTransition,
-      expectedObjectId?: string,
-      expectedTargetId?: string
-    ) {
-      const entry = readImageAcquireStepFromMeta(db, meta, expectedObjectId, expectedTargetId);
-      if (!entry || entry.root.phase === 'closed' || entry.step.state !== 'intent') {
-        return false;
-      }
-      const retained = readRetainedExecutionJournalIntent(db, entry.step.ref);
-      const nowNs = BigInt(Date.now()) * 1_000_000n;
-      const endedAt = maxBigInt(nowNs, retained.span.startTimeUnixNano);
-      settleExecutionJournalStep(db, {
-        ref: entry.step.ref,
-        expectedExecutionRevision: entry.root.revision,
-        state: 'cancelled',
-        outputRefs: [],
-        span: {
-          ...retained.span,
-          endTimeUnixNano: endedAt,
-          status: { code: 'UNSET' },
-        },
-        nextPhase: 'closed',
-        terminalCause: 'cancelled',
-        exclusionRefs: [],
-      });
-      return true;
-    },
     isCancelledImageAcquireStep(meta, expectedObjectId, expectedTargetId) {
       const entry = readImageAcquireStepFromMeta(db, meta, expectedObjectId, expectedTargetId);
       return Boolean(entry && entry.step.state === 'cancelled');
@@ -913,47 +765,6 @@ export function createCoreHostObligationHooks(
       if (occurrence && record.incarnationId !== occurrence.incarnationId) {
         return false;
       }
-      return true;
-    },
-    cancelOrSettleCoreSandboxAllocation(
-      { createRequestId, targetId, incarnationId, state },
-      _transition?: DesiredAllocationTransition
-    ) {
-      const record = readCoreSandboxAllocationByCreateKey(db, createRequestId, targetId);
-      if (!record || record.rootPhase === 'closed' || record.stepState !== 'intent') {
-        return false;
-      }
-      if (incarnationId !== undefined && record.incarnationId !== incarnationId) {
-        return false;
-      }
-      if (targetId !== undefined && record.targetId !== targetId) {
-        return false;
-      }
-      const root = readExecutionJournalRoot(db, {
-        owner: { kind: 'server' },
-        executionId: record.executionId,
-      });
-      const stepRef: ExecutionStepRef = {
-        execution: { owner: { kind: 'server' }, executionId: record.executionId },
-        stepId: record.stepId,
-      };
-      const retained = readRetainedExecutionJournalIntent(db, stepRef);
-      const nowNs = BigInt(Date.now()) * 1_000_000n;
-      const endedAt = maxBigInt(nowNs, retained.span.startTimeUnixNano);
-      settleExecutionJournalStep(db, {
-        ref: stepRef,
-        expectedExecutionRevision: root.revision,
-        state,
-        outputRefs: [],
-        span: {
-          ...retained.span,
-          endTimeUnixNano: endedAt,
-          status: { code: state === 'cancelled' ? 'UNSET' : 'ERROR' },
-        },
-        nextPhase: 'closed',
-        terminalCause: state === 'cancelled' ? 'cancelled' : 'aborted',
-        exclusionRefs: [],
-      });
       return true;
     },
   };

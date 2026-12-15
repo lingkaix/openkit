@@ -1,9 +1,5 @@
 import type { HostObjectStatus } from '@openkit/worker-protocol';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
-import type {
-  CoreWriteReceiptDisposition,
-  CoreWriteReceiptLookupResult,
-} from './core-write-receipts.js';
 
 /** Closed set of Core desired Host object kinds (B-P1..B-P5). */
 type DesiredObjectKind = 'image' | 'sandbox' | 'storage' | 'transfer';
@@ -142,7 +138,6 @@ export interface DesiredObjectDecisionState {
   readonly currentRevision: number;
   readonly existing: DesiredObjectRecordState | null;
   readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
-  readonly existingReceipt: CoreWriteReceiptLookupResult;
 }
 
 /**
@@ -232,14 +227,6 @@ export interface DesiredAllocationTransition {
   readonly observedAt: string;
 }
 
-/** Deciding receipt row to persist in `idempotency_requests` in the same tx (B-P4, SUP-W1-RECEIPTS-1214). */
-interface DesiredReceiptMutation {
-  readonly originalKey: CoreWriteOriginalKey;
-  readonly inputDigest: string;
-  readonly disposition: CoreWriteReceiptDisposition;
-  readonly revision: number;
-}
-
 /** Downstream cross-store handoff to start ONLY after the Core transaction commits (B-P5). */
 interface DesiredHandoffStart {
   readonly objectId: string;
@@ -270,12 +257,11 @@ type DesiredDecideRefusalCode =
 
 /** Complete deterministic output of one call to `decideDesiredObjectTransition` (B-P1..B-P5). */
 export interface DesiredObjectDecideOutput {
-  readonly disposition: 'mutated' | 'no-change' | 'exact-replay' | 'refused';
+  readonly disposition: 'mutated' | 'no-change' | 'refused';
   readonly nextRevision: number;
   readonly nextObject: DesiredObjectRecordState | null;
   readonly stepTransitions: readonly DesiredStepTransition[];
   readonly allocationTransitions: readonly DesiredAllocationTransition[];
-  readonly receiptsToRecord: readonly DesiredReceiptMutation[];
   readonly handoffsToStart: readonly DesiredHandoffStart[];
   readonly waiterAnswers: readonly DesiredWaiterAnswer[];
   readonly refusalRecord: DesiredRefusalRecord | null;
@@ -330,7 +316,6 @@ function refusedOutput(
     nextObject: state.existing,
     stepTransitions: [],
     allocationTransitions: [],
-    receiptsToRecord: [],
     handoffsToStart: [],
     waiterAnswers: [],
     refusalRecord: null,
@@ -345,37 +330,9 @@ function noChangeOutput(state: DesiredObjectDecisionState): DesiredObjectDecideO
     nextObject: state.existing,
     stepTransitions: [],
     allocationTransitions: [],
-    receiptsToRecord: [],
     handoffsToStart: [],
     waiterAnswers: [],
     refusalRecord: null,
-  };
-}
-
-function exactReplayOutput(state: DesiredObjectDecisionState): DesiredObjectDecideOutput {
-  return {
-    disposition: 'exact-replay',
-    nextRevision: state.currentRevision,
-    nextObject: state.existing,
-    stepTransitions: [],
-    allocationTransitions: [],
-    receiptsToRecord: [],
-    handoffsToStart: [],
-    waiterAnswers: [],
-    refusalRecord: null,
-  };
-}
-
-function makeReceiptMutation(
-  event: Exclude<DesiredObjectDecideEvent, { readonly kind: 'sync-emit' }>,
-  revision: number,
-  disposition: CoreWriteReceiptDisposition = 'product-committed'
-): DesiredReceiptMutation {
-  return {
-    originalKey: event.originalKey,
-    inputDigest: event.inputDigest,
-    disposition,
-    revision,
   };
 }
 
@@ -448,20 +405,6 @@ export function decideDesiredObjectTransition(
   state: DesiredObjectDecisionState,
   event: DesiredObjectDecideEvent
 ): DesiredObjectDecideOutput {
-  // I6: Keyed events check existing receipt identity/digest independently of mutable row contents.
-  if (event.kind !== 'sync-emit') {
-    if (state.existingReceipt.status === 'input-conflict') {
-      return refusedOutput(
-        state,
-        'input_digest_conflict',
-        `Original key ${event.originalKey.key} already committed with a different input digest.`
-      );
-    }
-    if (state.existingReceipt.status === 'match') {
-      return exactReplayOutput(state);
-    }
-  }
-
   switch (event.kind) {
     case 'admit': {
       if (state.existing !== null) {
@@ -561,7 +504,6 @@ export function decideDesiredObjectTransition(
         nextObject,
         stepTransitions: [],
         allocationTransitions: [],
-        receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
         handoffsToStart: [],
         waiterAnswers: [],
         refusalRecord: null,
@@ -591,7 +533,6 @@ export function decideDesiredObjectTransition(
         nextObject,
         stepTransitions: [],
         allocationTransitions: [],
-        receiptsToRecord: [],
         handoffsToStart: [],
         waiterAnswers: [],
         refusalRecord: null,
@@ -677,7 +618,6 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions,
           allocationTransitions,
-          receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
           handoffsToStart: [],
           waiterAnswers,
           refusalRecord: null,
@@ -704,7 +644,6 @@ export function decideDesiredObjectTransition(
         nextObject,
         stepTransitions: [],
         allocationTransitions: [],
-        receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
         handoffsToStart: [],
         waiterAnswers: [],
         refusalRecord: null,
@@ -766,7 +705,6 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions: [],
           allocationTransitions: [],
-          receiptsToRecord: [makeReceiptMutation(event, state.currentRevision)],
           handoffsToStart: [],
           waiterAnswers: [],
           refusalRecord,
@@ -809,7 +747,6 @@ export function decideDesiredObjectTransition(
         nextObject,
         stepTransitions: [],
         allocationTransitions: [],
-        receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
         handoffsToStart: [],
         waiterAnswers,
         refusalRecord: null,
@@ -882,7 +819,6 @@ export function decideDesiredObjectTransition(
         nextObject,
         stepTransitions,
         allocationTransitions,
-        receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
         handoffsToStart: [],
         waiterAnswers,
         refusalRecord: null,
@@ -923,7 +859,6 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions: [],
           allocationTransitions: [],
-          receiptsToRecord: [makeReceiptMutation(event, state.currentRevision)],
           handoffsToStart: [],
           waiterAnswers: [],
           refusalRecord,
@@ -993,7 +928,6 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions,
           allocationTransitions,
-          receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
           handoffsToStart: [],
           waiterAnswers,
           refusalRecord,
@@ -1038,7 +972,6 @@ export function decideDesiredObjectTransition(
             nextObject,
             stepTransitions: [],
             allocationTransitions: [],
-            receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
             handoffsToStart: [],
             waiterAnswers: [],
             refusalRecord: null,
@@ -1106,7 +1039,6 @@ export function decideDesiredObjectTransition(
             nextObject,
             stepTransitions,
             allocationTransitions,
-            receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
             handoffsToStart: [],
             waiterAnswers: buildWaiterAnswers(
               state.objectId,
@@ -1166,7 +1098,6 @@ export function decideDesiredObjectTransition(
             nextObject,
             stepTransitions,
             allocationTransitions,
-            receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
             handoffsToStart: [],
             waiterAnswers: buildWaiterAnswers(
               state.objectId,
@@ -1200,7 +1131,6 @@ export function decideDesiredObjectTransition(
             nextObject,
             stepTransitions: [],
             allocationTransitions: [],
-            receiptsToRecord: [makeReceiptMutation(event, state.currentRevision)],
             handoffsToStart: [],
             waiterAnswers: [],
             refusalRecord: null,
@@ -1236,7 +1166,6 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions,
           allocationTransitions: [],
-          receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
           handoffsToStart: [],
           waiterAnswers: buildWaiterAnswers(
             state.objectId,
@@ -1290,7 +1219,6 @@ export function decideDesiredObjectTransition(
               nextObject,
               stepTransitions,
               allocationTransitions: [],
-              receiptsToRecord: [makeReceiptMutation(event, state.currentRevision)],
               handoffsToStart: [
                 {
                   objectId: state.objectId,
@@ -1322,7 +1250,6 @@ export function decideDesiredObjectTransition(
             nextObject,
             stepTransitions,
             allocationTransitions: [],
-            receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
             handoffsToStart: [],
             waiterAnswers: buildWaiterAnswers(
               state.objectId,
@@ -1390,7 +1317,6 @@ export function decideDesiredObjectTransition(
             nextObject,
             stepTransitions,
             allocationTransitions,
-            receiptsToRecord: [makeReceiptMutation(event, state.currentRevision)],
             handoffsToStart: [],
             waiterAnswers: buildWaiterAnswers(
               state.objectId,
@@ -1421,7 +1347,6 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions,
           allocationTransitions: [],
-          receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
           handoffsToStart: [],
           waiterAnswers: buildWaiterAnswers(
             state.objectId,
@@ -1477,7 +1402,6 @@ export function decideDesiredObjectTransition(
           nextObject,
           stepTransitions,
           allocationTransitions,
-          receiptsToRecord: [makeReceiptMutation(event, nextRevision)],
           handoffsToStart: [],
           waiterAnswers: buildWaiterAnswers(state.objectId, nextRevision, openBefore, failOutcome),
           refusalRecord: null,
@@ -1500,7 +1424,6 @@ export function decideDesiredObjectTransition(
         nextObject,
         stepTransitions: [],
         allocationTransitions: [],
-        receiptsToRecord: [makeReceiptMutation(event, state.currentRevision)],
         handoffsToStart: [],
         waiterAnswers: [],
         refusalRecord: null,
