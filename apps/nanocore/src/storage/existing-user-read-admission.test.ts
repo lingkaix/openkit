@@ -360,8 +360,12 @@ it('joins the real pending original User OPEN acknowledgement before named readi
   expect(readiness).toEqual({ state: 'ready', value: true });
   const opened = observed.readers.filter((row) => row.phase === 'opened' && row.name === f.path);
   expect(opened.length).toBeGreaterThan(0);
-  expect(opened[0]).toMatchObject({ readonly: true, queryOnly: 1 });
-  expect(opened[0]!.order).toBeGreaterThan(acks('open', key)[0]!.order);
+  const acknowledged = acks('open', key)[0]!.order;
+  // Every User reader, not only the first, is readonly, query_only and opened after the original ACK.
+  for (const reader of opened) {
+    expect(reader).toMatchObject({ readonly: true, queryOnly: 1 });
+    expect(reader.order).toBeGreaterThan(acknowledged);
+  }
   const journal = JSON.parse(
     readFileSync(new URL('../../drizzle/user/meta/_journal.json', import.meta.url), 'utf8')
   ) as { entries: Array<{ when: number }> };
@@ -378,7 +382,13 @@ it('joins the real pending original User OPEN acknowledgement before named readi
   });
   await f.client.close(key);
   expect(acks('close', key)).toHaveLength(1);
-  expect(observed.readers.some((row) => row.phase === 'closed' && row.name === f.path)).toBe(true);
+  // Each opened User reader is closed exactly once; none leaks past the owner CLOSE.
+  const readersAfterClose = observed.readers.filter((row) => row.name === f.path);
+  const openedAfterClose = readersAfterClose.filter((row) => row.phase === 'opened');
+  const closedAfterClose = readersAfterClose.filter((row) => row.phase === 'closed');
+  expect(openedAfterClose.length).toBeGreaterThanOrEqual(opened.length);
+  expect(closedAfterClose).toHaveLength(openedAfterClose.length);
+  for (const reader of closedAfterClose) expect(reader.readonly).toBe(true);
   expect(existsSync(`${f.path}-wal`)).toBe(false);
   expect(existsSync(`${f.path}-shm`)).toBe(false);
 });
