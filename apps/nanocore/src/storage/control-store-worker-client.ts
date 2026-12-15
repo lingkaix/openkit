@@ -9389,13 +9389,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     )
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     this.#assertAccepting();
-    if (input.kind === 'read-original-allocation') {
-      return this.#entry.executeWithOutcome<'core-journal', string | null>(
-        { operation: 'core-journal', database, input },
-        (reply) => reply.result,
-        { callOptions: options }
-      );
-    }
     let release: (() => void) | undefined;
     let nativeRead: Opening | undefined;
     try {
@@ -9405,6 +9398,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       if (!opening?.command.dataRoot || opening.command.productOwner?.kind !== 'server')
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
       await this.#entry.awaitSupervised(this.#entry.awaitOpeningHostReattach(opening), options);
+      // A lost allocation reply can arrive while the original writer is still isolated.
+      if (input.kind === 'read-original-allocation') {
+        return this.#entry.executeWithOutcome<'core-journal', string | null>(
+          { operation: 'core-journal', database, input },
+          (reply) => reply.result,
+          { callOptions: options }
+        );
+      }
       let workspaceId: string | undefined;
       if (input.kind === 'idle-intent') workspaceId = input.package.workspaceId;
       else if (input.kind === 'sandbox-release-refusal-handoff')

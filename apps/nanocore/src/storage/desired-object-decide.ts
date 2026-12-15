@@ -204,6 +204,8 @@ export type DesiredObjectDecideEvent =
       readonly observer?: Readonly<Record<string, unknown>> | null | undefined;
       readonly sanitizedStorageResult?: Readonly<Record<string, unknown>> | undefined;
       readonly refusalEpoch?: string | null | undefined;
+      readonly epochReplacementFenceVerified?: boolean | undefined;
+      readonly operatorFenceAttestationVerified?: boolean | undefined;
       readonly contradictoryFinal?:
         | {
             readonly reason: string;
@@ -236,6 +238,7 @@ export type DesiredObjectDecideEvent =
       readonly kind: 'record-staged-transfer';
       readonly originalKey: CoreWriteOriginalKey;
       readonly inputDigest: string;
+      readonly pinnedReady: DesiredAuthoritativeReadyContext | null;
       readonly settlementMetaPatch?: Readonly<Record<string, unknown>> | null | undefined;
       readonly observedAt: string;
     }
@@ -659,12 +662,49 @@ export function decideDesiredObjectTransition(
   return finalizeDecisionOutput(state, event, decideDesiredObjectTransitionCore(state, event));
 }
 
+function verifyAuthoritativeReadyPin(
+  state: DesiredObjectDecisionState,
+  pinnedReady: DesiredAuthoritativeReadyContext | null
+): RawDesiredObjectDecideOutput | null {
+  if (!state.authoritativeReady || !pinnedReady) {
+    return refusedOutput(
+      state,
+      'missing_authoritative_epoch',
+      'Admitting or updating a Run desired object requires both authoritative Ready facts and a pinned Ready session.'
+    );
+  }
+  if (
+    pinnedReady.targetId !== state.targetId ||
+    state.authoritativeReady.targetId !== state.targetId ||
+    pinnedReady.connectionId !== state.authoritativeReady.connectionId ||
+    pinnedReady.connectionGeneration !== state.authoritativeReady.connectionGeneration ||
+    pinnedReady.deploymentId !== state.authoritativeReady.deploymentId ||
+    pinnedReady.identityId !== state.authoritativeReady.identityId ||
+    pinnedReady.receiptStoreId !== state.authoritativeReady.receiptStoreId
+  ) {
+    return refusedOutput(
+      state,
+      'connection_mismatch',
+      'Pinned Ready context does not match the current authoritative Ready session.'
+    );
+  }
+  if (pinnedReady.physicalEpoch !== state.authoritativeReady.physicalEpoch) {
+    return refusedOutput(
+      state,
+      'epoch_mismatch',
+      `Pinned physicalEpoch ${pinnedReady.physicalEpoch} disagrees with authoritative Epoch ${state.authoritativeReady.physicalEpoch}.`
+    );
+  }
+  return null;
+}
+
 function decideDesiredObjectTransitionCore(
   state: DesiredObjectDecisionState,
   event: DesiredObjectDecideEvent
 ): RawDesiredObjectDecideOutput {
   switch (event.kind) {
     case 'admit': {
+      const initialWant = event.initialWant ?? 'run';
       if (state.existing !== null) {
         if (state.existing.specDigest !== event.specDigest) {
           return refusedOutput(
@@ -673,40 +713,15 @@ function decideDesiredObjectTransitionCore(
             `Desired object ${state.objectId} already exists with a different spec digest.`
           );
         }
+        if (initialWant === 'run') {
+          const readyRefusal = verifyAuthoritativeReadyPin(state, event.pinnedReady);
+          if (readyRefusal) return readyRefusal;
+        }
         return noChangeOutput(state);
       }
-      const initialWant = event.initialWant ?? 'run';
       if (initialWant === 'run') {
-        if (!state.authoritativeReady || !event.pinnedReady) {
-          return refusedOutput(
-            state,
-            'missing_authoritative_epoch',
-            'Admitting a desired object requires both authoritative Ready facts and a pinned Ready session.'
-          );
-        }
-        if (
-          event.pinnedReady.targetId !== state.targetId ||
-          state.authoritativeReady.targetId !== state.targetId ||
-          event.pinnedReady.connectionId !== state.authoritativeReady.connectionId ||
-          event.pinnedReady.connectionGeneration !==
-            state.authoritativeReady.connectionGeneration ||
-          event.pinnedReady.deploymentId !== state.authoritativeReady.deploymentId ||
-          event.pinnedReady.identityId !== state.authoritativeReady.identityId ||
-          event.pinnedReady.receiptStoreId !== state.authoritativeReady.receiptStoreId
-        ) {
-          return refusedOutput(
-            state,
-            'connection_mismatch',
-            'Pinned Ready context does not match the current authoritative Ready session.'
-          );
-        }
-        if (event.pinnedReady.physicalEpoch !== state.authoritativeReady.physicalEpoch) {
-          return refusedOutput(
-            state,
-            'epoch_mismatch',
-            `Pinned physicalEpoch ${event.pinnedReady.physicalEpoch} disagrees with authoritative Epoch ${state.authoritativeReady.physicalEpoch}.`
-          );
-        }
+        const readyRefusal = verifyAuthoritativeReadyPin(state, event.pinnedReady);
+        if (readyRefusal) return readyRefusal;
       }
       const resolvedOriginEpoch =
         event.originEpochId ?? state.authoritativeReady?.physicalEpoch ?? '';
@@ -1100,18 +1115,27 @@ function decideDesiredObjectTransitionCore(
           `Desired object ${state.objectId} not found.`
         );
       }
+      const readyRefusal = verifyAuthoritativeReadyPin(state, event.pinnedReady);
+      if (readyRefusal) return readyRefusal;
       if (existing.want === 'forget') {
         return noChangeOutput(state);
       }
-      if (
+      const hasMetaChange =
         event.settlementMetaPatch !== undefined &&
-        (event.settlementMetaPatch === null ||
-          !Object.entries(event.settlementMetaPatch).some(
-            ([key, value]) =>
-              value !== undefined && !stableEqual(existing.settlementMeta?.[key], value)
-          ))
-      ) {
+        event.settlementMetaPatch !== null &&
+        Object.entries(event.settlementMetaPatch).some(
+          ([key, value]) =>
+            value !== undefined && !stableEqual(existing.settlementMeta?.[key], value)
+        );
+      if (!hasMetaChange) {
         return noChangeOutput(state);
+      }
+      if (existing.kind !== 'transfer' || existing.want !== 'run' || existing.settledAt !== null) {
+        return refusedOutput(
+          state,
+          'spec_digest_mismatch',
+          `Desired object ${state.objectId} (${existing.kind}, want=${existing.want}) cannot accept staged transfer metadata.`
+        );
       }
       const nextObject: DesiredObjectRecordState = {
         ...existing,
@@ -1406,6 +1430,9 @@ function decideDesiredObjectTransitionCore(
           ) {
             return { ok: false, reason: 'epoch_replacement_mismatch' };
           }
+          if (event.epochReplacementFenceVerified !== true) {
+            return { ok: false, reason: 'epoch_replacement_fence_not_verified' };
+          }
           if (existing.obligations.some((o) => o.open && o.receiptRequired)) {
             return { ok: false, reason: 'epoch_replacement_cannot_satisfy_required_receipt' };
           }
@@ -1414,6 +1441,9 @@ function decideDesiredObjectTransitionCore(
         if (proof.kind === 'operator_fence') {
           if (proof.attestationRef.length === 0) {
             return { ok: false, reason: 'operator_fence_missing_attestation' };
+          }
+          if (event.operatorFenceAttestationVerified !== true) {
+            return { ok: false, reason: 'operator_fence_attestation_not_verified' };
           }
           if (existing.obligations.some((o) => o.open && o.receiptRequired)) {
             return { ok: false, reason: 'operator_fence_cannot_satisfy_required_receipt' };

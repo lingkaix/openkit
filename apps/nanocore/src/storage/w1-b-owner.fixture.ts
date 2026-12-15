@@ -11,6 +11,12 @@ import {
   imageDigest,
   objectId,
 } from '../test-support/core-write-witness-image.fixture.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import {
+  createTestServerThread,
+  createTestServerWorkStore,
+} from '../test-support/server-work-store.js';
+import { commandInputHash } from './control-store-input.js';
 import { host, physicalEpoch, targetId } from './core-write-witness-host.fixture.js';
 
 let writer: Worker;
@@ -22,22 +28,53 @@ beforeAll(async () => {
   (async()=>{
     const load=name=>import(new URL(name,workerData.base).href);
     const store=await load('nanohost-desired-objects-native.ts');
-    const {openCoreDb}=await load('db.ts');
+    const {openCoreDb,readWorkspaceLifecycle}=await load('db.ts');
+    const {applyControlCoreJournal}=await load('core-journal-native.ts');
+    const {applyCoreImageResultInDb}=await load('core-journal-obligations.ts');
+    const {writeExecutionJournalIntent,executionJournalProcessWitness}=await load('../runtime/execution-journal.ts');
+    const {settleCoreIdleDeleteReceipt}=await load('../runtime/core-journal-records.ts');
     const {createCoreHostObligationHooks}=await load('host-desired-obligations.ts');
     let cursor=null;
     parentPort.on('message', ({root,input,pin,current,options})=>{
       const core=openCoreDb(root);
       const db=core.sqlite;
-      const calls={native:0};
+      const calls={native:0,unsettled:0};
       if (options.reset) cursor=null;
       try {
         const hooks=createCoreHostObligationHooks(core,{
           readAuthoritativeReadyFacts:()=>current,
+          readWorkspaceLifecycle,
+          writeAllocationStep:writeExecutionJournalIntent,
+          settleIdleDelete:settleCoreIdleDeleteReceipt,
+          settleImageResult:options.noImageWriter?undefined:(db,input,decision)=>applyCoreImageResultInDb(db,input,
+            {readTarget:()=>({state:'ready',value:current})}, {skipNanoHostPeerCheck:true},decision),
           verifyNativeHandoffReceipt:()=>{calls.native++;return options.native===true},
         });
+        const apply=hooks.applyStepTransition;
+        hooks.applyStepTransition=(step)=>{
+          const result=apply(step);
+          if(result.settled===false)calls.unsettled++;
+          return result;
+        };
         const value=db.transaction(()=>{
+          // Use the production image-intent writer. The test bridge supplies the
+          // current six arguments to the B owner, not the pending half-A port.
+          if(input.kind==='image-intent'){
+            const bridge={buildObligationHooks:()=>hooks,
+              applyDesiredObjectsMutation:(sqlite,mutation,owner,at)=>
+                store.applyNanoHostDesiredObjectsMutation(sqlite,mutation,owner,pin,at,cursor)};
+            return JSON.parse(applyControlCoreJournal(core,input,bridge,{},undefined,
+              {readTarget:()=>({state:'ready',value:current})}));
+          }
+          if(input.kind==='seed-allocation'){
+            writeExecutionJournalIntent(core,input.intent,executionJournalProcessWitness());
+            return null;
+          }
           if(input.kind==='pump')return store.reconcileNativeHandoffOutboxInTx(db,input,hooks);
-          return store.applyNanoHostDesiredObjectsMutation(db,input,hooks,pin,new Date().toISOString(),cursor);
+          const evidence=options.truncateReply
+            ? {...cursor,replyJson:JSON.stringify({kind:'apply-sync',revision:JSON.parse(cursor.replyJson).revision})}
+            : options.resetCursor?null:cursor;
+          return store.applyNanoHostDesiredObjectsMutation(db,input,hooks,pin,new Date().toISOString(),evidence);
         }).immediate();
         if(value?.kind==='apply-sync')cursor={...value.lastSync,replyJson:JSON.stringify(value)};
         parentPort.postMessage({ok:true,value,calls});
@@ -69,7 +106,7 @@ interface Result {
     objects?: { id: string; want: string }[];
     pendingNativeHandoffs?: unknown[];
   } | null;
-  calls: { native: number };
+  calls: { native: number; unsettled: number };
   code?: string;
   error?: string;
 }
@@ -82,15 +119,24 @@ export async function owner() {
     reset = true;
   async function request(
     input: object,
-    options: { native?: boolean; stalePin?: boolean } = {}
+    options: {
+      native?: boolean;
+      stalePin?: boolean;
+      noImageWriter?: boolean;
+      truncateReply?: boolean;
+      resetCursor?: boolean;
+      missingConnectionId?: boolean;
+    } = {}
   ): Promise<Result> {
     const reply = once(writer, 'message');
+    const connectionId = options.missingConnectionId ? undefined : pin.connectionId;
     writer.postMessage({
       root: f.core.dataRoot,
       input,
-      current,
+      current: { ...current, connectionId },
       pin: {
         ...pin,
+        connectionId,
         physicalEpoch: current.physicalEpoch,
         connectionGeneration: current.connectionGeneration,
         receiptStoreId: options.stalePin ? 'b'.repeat(64) : pin.receiptStoreId,
@@ -149,6 +195,34 @@ export async function owner() {
       { native }
     );
   return { ...f, request, send, advance, inventory, sync, pump, current };
+}
+
+export async function admitImageIntent(f: Awaited<ReturnType<typeof owner>>) {
+  const actor = { kind: 'user' as const, id: ensureLocalUser(f.core) };
+  const store = await createTestServerWorkStore(f.core);
+  const thread = await createTestServerThread(store, f.core, 'W1', 'conversation');
+  const turn = await store.createServerTurn(thread.id, 'Original image', actor);
+  const { identityId, deploymentId, connectionGeneration } = f.current;
+  const settlementMeta = {
+    ...identity,
+    operation: 'image.acquire',
+    inputDigest: commandInputHash({ kind: 'reference', pullPolicy: 'never', ref: imageDigest }),
+  };
+  await f.send({
+    kind: 'image-intent',
+    actor,
+    workId: turn.id,
+    objectId,
+    imageReference: imageDigest,
+    target: { targetId, identityId, deploymentId, connectionGeneration, physicalEpoch },
+    settlementMeta,
+  });
+  const meta = f.object(objectId)?.settlementMeta;
+  expect(meta).toMatchObject({
+    ...settlementMeta,
+    originalExecutionRef: { executionId: expect.any(String), stepId: expect.any(String) },
+  });
+  return meta!;
 }
 
 export const acquireInput = {

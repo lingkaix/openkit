@@ -899,6 +899,38 @@ export function createCoreWriteEntry<
     }
   };
 
+  const workspacePeerQueries = {
+    'nanohost.core-workspace-never-submitted': true,
+    'nanohost.core-workspace-image-release': true,
+  } satisfies Record<Extract<CoreWriteReadQueryName, `nanohost.core-workspace-${string}`>, true>;
+
+  const workspaceReadOpening = async (
+    dataRoot: string,
+    workspaceId: string,
+    options: CoreWriteCallOptions
+  ) => {
+    const scope = deps.nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+    const database = `workspace:${scope.path}`;
+    if (!deps.openings.get(database)?.acknowledged) {
+      await deps.openDatabase(
+        {
+          database,
+          path: scope.path,
+          create: false,
+          initialize: 'workspace',
+          dataRoot,
+          productOwner: scope.owner,
+          contentMount: scope.contentMount,
+        },
+        undefined,
+        options
+      );
+    }
+    const opening = deps.openings.get(database);
+    if (!opening?.acknowledged) throw new ControlStoreWorkerError('not-open', 'not-committed');
+    return { database, opening };
+  };
+
   const submitRead = (async (
     input:
       | {
@@ -954,30 +986,53 @@ export function createCoreWriteEntry<
     const deadline = input.kind === 'product-readback' ? input.deadline : input.request.deadline;
     const options = { signal, deadline };
     try {
-      // A paired observation owns both physical flights until the read worker actually stops.
-      const paired =
-        input.kind === 'snapshot' && input.request.queryName.startsWith('nanohost.core-');
-      const peerKey =
-        paired && input.opening?.dataRoot
-          ? `core:${coreDbPath(input.opening.dataRoot)}`
-          : undefined;
-      const peer = peerKey ? deps.openings.get(peerKey) : undefined;
-      const keys = peerKey ? [trackKey, peerKey] : [trackKey];
+      // Every peer shares this physical read flight. Resolve names only from the admitted root.
+      const peers: CoreWriteEntryOpening[] = [];
+      if (input.kind === 'snapshot' && input.request.queryName.startsWith('nanohost.core-')) {
+        const root = input.opening.dataRoot;
+        const core = root && deps.openings.get('core:' + coreDbPath(root));
+        if (!core || !root) throw new ControlStoreWorkerError('unavailable', 'not-committed');
+        peers.push(core);
+        if (Object.hasOwn(workspacePeerQueries, input.request.queryName)) {
+          const { identity, openingGeneration } = core;
+          const params = input.request.params;
+          if (!Array.isArray(params) || typeof params[0] !== 'string')
+            throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+          const { opening } = await workspaceReadOpening(root, params[0], options);
+          if (core.identity !== identity || core.openingGeneration !== openingGeneration)
+            throw new ControlStoreWorkerError('unavailable', 'not-committed');
+          peers.push(opening);
+        }
+      }
+      const bindings = peers.map((peer) => {
+        if (!peer.identity) throw new ControlStoreWorkerError('unavailable', 'not-committed');
+        return {
+          databaseKey: peer.command.database,
+          path: peer.path,
+          identity: peer.identity,
+          openingGeneration: peer.openingGeneration,
+          dataRoot: peer.command.dataRoot,
+        };
+      });
+      const keys = [trackKey, ...bindings.map((b) => b.databaseKey)];
       for (;;) {
         const blocked = keys.find((key) => hasConflictingBackupTicket([key]));
         if (!blocked) break;
         await waitForDatabaseHoldReleased(blocked, options);
       }
       if (
-        paired &&
-        (!peerKey ||
-          !peer?.acknowledged ||
-          !peer.identity ||
-          peer.retirement ||
-          peer.closing ||
-          deps.openings.get(peerKey) !== peer ||
-          hosts[peer.hostIndex]!.failed ||
-          reconciler.isHostIsolated(peer.hostIndex))
+        peers.some(
+          (peer, i) =>
+            !peer.acknowledged ||
+            !peer.identity ||
+            peer.retirement ||
+            peer.closing ||
+            deps.openings.get(peer.command.database) !== peer ||
+            peer.identity !== bindings[i]!.identity ||
+            peer.openingGeneration !== bindings[i]!.openingGeneration ||
+            hosts[peer.hostIndex]!.failed ||
+            reconciler.isHostIsolated(peer.hostIndex)
+        )
       )
         throw new ControlStoreWorkerError('unavailable', 'not-committed');
       assertAdmitted(options);
@@ -988,7 +1043,8 @@ export function createCoreWriteEntry<
         (!opening?.acknowledged ||
           opening.retirement ||
           opening.closing ||
-          input.opening?.openingGeneration !== opening.openingGeneration)
+          input.opening?.openingGeneration !== opening.openingGeneration ||
+          input.opening.identity !== opening.identity)
       ) {
         throw new ControlStoreWorkerError('unavailable', 'not-committed');
       }
@@ -1001,9 +1057,9 @@ export function createCoreWriteEntry<
       if (!opening) transientInFlightReads.set(trackKey, reads);
       const flight = Promise.withResolvers<unknown>();
       reads.add(flight.promise);
-      peer?.inFlightReads.add(flight.promise);
+      for (const peer of peers) peer.inFlightReads.add(flight.promise);
       const release = () => {
-        peer?.inFlightReads.delete(flight.promise);
+        for (const peer of peers) peer.inFlightReads.delete(flight.promise);
         reads.delete(flight.promise);
         if (!opening && !reads.size) transientInFlightReads.delete(trackKey);
         completeBackupDrain();
@@ -1012,20 +1068,7 @@ export function createCoreWriteEntry<
       const dispatch = async () => {
         try {
           return await (input.kind === 'snapshot'
-            ? readWorkerClient.readSnapshot(
-                input.opening,
-                input.request,
-                signal,
-                peerKey && peer?.identity
-                  ? {
-                      databaseKey: peerKey,
-                      path: peer.path,
-                      identity: peer.identity,
-                      openingGeneration: peer.openingGeneration,
-                      dataRoot: peer.command.dataRoot,
-                    }
-                  : undefined
-              )
+            ? readWorkerClient.readSnapshot(input.opening, input.request, signal, bindings)
             : input.kind === 'capture-gate'
               ? readWorkerClient.readCaptureGate(input.opening, input.request, signal)
               : readWorkerClient.readProductReadback({
@@ -2447,6 +2490,7 @@ export function createCoreWriteEntry<
       case 'core-journal':
         if (
           command.input.kind === 'host-desired-objects' ||
+          command.input.kind === 'read-original-allocation' ||
           command.input.kind === '__internal-pump-native-handoff-outbox'
         )
           keys.add(native);
@@ -4719,25 +4763,7 @@ export function createCoreWriteEntry<
     ) {
       params = freezeEntry(params);
       const deadline = deadlineFromTimeoutMs(5_000);
-      const scope = deps.nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
-      const database = `workspace:${scope.path}`;
-      if (!deps.openings.get(database)?.acknowledged) {
-        await deps.openDatabase(
-          {
-            database,
-            path: scope.path,
-            create: false,
-            initialize: 'workspace',
-            dataRoot,
-            productOwner: scope.owner,
-            contentMount: scope.contentMount,
-          },
-          undefined,
-          { deadline }
-        );
-      }
-      const opening = deps.openings.get(database);
-      if (!opening?.acknowledged) throw new ControlStoreWorkerError('not-open', 'not-committed');
+      const { database, opening } = await workspaceReadOpening(dataRoot, workspaceId, { deadline });
       return reader.readSnapshot({
         commandClass: 'read',
         databaseKey: database,

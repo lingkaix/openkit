@@ -1030,11 +1030,11 @@ export class CoreWriteC1ReadWorkerClient {
     },
     request: BoundedSnapshotReadRequest<QueryName>,
     signal?: AbortSignal,
-    corePeer?: import('./nanohost-core-reads.js').VerifiedReadOpening
+    peers: readonly import('./nanohost-core-reads.js').VerifiedReadOpening[] = []
   ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>> {
     try {
-      if (corePeer) {
-        const peer = await this.ensureRegistered(corePeer, request.deadline, signal);
+      for (const peerOpening of peers) {
+        const peer = await this.ensureRegistered(peerOpening, request.deadline, signal);
         if (!peer.ok) return peer.result;
       }
       const reg = await this.ensureRegistered(opening, request.deadline, signal);
@@ -1044,7 +1044,7 @@ export class CoreWriteC1ReadWorkerClient {
           kind: 'read-snapshot',
           id,
           request,
-          ...(corePeer ? { corePeer } : {}),
+          peers,
         }),
         request.deadline,
         signal

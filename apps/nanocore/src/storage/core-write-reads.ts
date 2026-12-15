@@ -98,6 +98,13 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
       typeof import('../runtime/administrator-cleanup-view.js').projectRuntimeCleanupView
     >;
   };
+  readonly 'workspace.containment-delete': {
+    readonly params: {
+      readonly member: import('../runtime/worker-backend-session-records.js').WorkerBackendSessionRecord;
+      readonly placement: import('../runtime/nanohost-effect-identity.js').NanoHostCreatorSession;
+    };
+    readonly result: 'missing' | 'unproved' | 'consumed';
+  };
   readonly 'workspace.release-steps': {
     readonly params: {
       readonly attemptId: string;
