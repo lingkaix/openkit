@@ -45,9 +45,7 @@ it('rr-s1-commit-path h: acknowledges an all-settled Create page without reading
     currentPhysicalEpoch: epoch,
     readNative: (read) => {
       nativeReads++;
-      const result = native.storage.owner.read(read);
-      if (result.state !== 'ready') throw new Error('Test NanoHost reader unavailable.');
-      return result.value;
+      return read(native.sqlite);
     },
     retained: [{ requestId, attemptId: 'settled-attempt' }],
     seen: new Set(),

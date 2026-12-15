@@ -9,10 +9,9 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb, readDataRootDeploymentId } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import {
-  admittedTestNanoHostRead,
-  openAdmittedTestNanoHost,
-} from '../test-support/admitted-nanohost.js';
+import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
+import type { StorageResult } from '../storage/storage-owner.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
@@ -41,7 +40,6 @@ import {
   createNanoHostTransportTokenRecord,
   enrollNanoHostTransportIdentity,
   getNanoHostTransportTokenRecord,
-  isNanoHostTransportIdentityActive,
   prepareNanoHostTransportWriter,
   revokeNanoHostTransportTokenRecord,
   rotateNanoHostTransportTokenRecord,
@@ -169,6 +167,19 @@ function usableSlotCount(slots: ReturnType<typeof slotPair>): number {
   return [slots.A, slots.B].filter(slotHoldsUsableMaterial).length;
 }
 
+function readOwnerSnapshot<Value>(
+  owner: AdmittedNanoHostTransportStorage['owner'],
+  queryName: string,
+  params: readonly unknown[]
+): Promise<StorageResult<'nanohost', Value>> {
+  return (
+    owner.readSnapshot as (
+      queryName: string,
+      params: readonly unknown[]
+    ) => Promise<StorageResult<'nanohost', Value>>
+  )(queryName, params);
+}
+
 it.each(['committed', 'not-committed', 'unknown'] as const)(
   'enrolls the first named-slot credential with split RuntimeTarget and transport storage (%s)',
   async (acknowledgement) => {
@@ -213,8 +224,6 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
         credentialRef: 'fixture-nanohost-credential',
         credentialSlots: slots,
       },
-      readNanoHostTarget: (id) =>
-        admittedTestNanoHostRead(coreDb)((sqlite) => getNanoHostRuntimeTarget({ sqlite }, id)),
       async afterNanoHostTransportAcknowledgement<Value>(read: () => Value, signal?: AbortSignal) {
         identityReadQueued.resolve(signal);
         await ack.promise;
@@ -266,9 +275,10 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
       expect(existsSync(sink.secretPath)).toBe(retained);
       expect(existsSync(sink.companionPath)).toBe(retained);
       expect(
-        admittedTestNanoHostRead(coreDb)((sqlite) =>
-          isNanoHostTransportIdentityActive({ sqlite }, IDENTITY, deploymentId)
-        )
+        await readOwnerSnapshot<boolean>(storage.owner, 'nanohost.transport-identity', [
+          IDENTITY,
+          deploymentId,
+        ])
       ).toEqual({ state: 'ready', value: retained });
       expect(auditCount()).toBe(0);
       return;
@@ -290,11 +300,21 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
     expect(existsSync(slots.B.secretPath)).toBe(false);
     expect(existsSync(slots.B.companionPath)).toBe(false);
     expect(
-      admittedTestNanoHostRead(coreDb)((sqlite) => ({
-        identity: isNanoHostTransportIdentityActive({ sqlite }, IDENTITY, deploymentId),
-        record: getNanoHostTransportTokenRecord({ sqlite }, response.record.tokenId),
-      }))
-    ).toEqual({ state: 'ready', value: { identity: true, record: response.record } });
+      await readOwnerSnapshot<boolean>(storage.owner, 'nanohost.transport-identity', [
+        IDENTITY,
+        deploymentId,
+      ])
+    ).toEqual({ state: 'ready', value: true });
+    expect(
+      await readOwnerSnapshot<{ token: typeof response.record } | null>(
+        storage.owner,
+        'nanohost.transport-delivery',
+        [response.record.tokenId]
+      )
+    ).toEqual({
+      state: 'ready',
+      value: { token: response.record, issuanceGeneration: 1 },
+    });
     expect(
       coreDb.sqlite
         .prepare(
