@@ -25,7 +25,7 @@ export async function readTestNanoHostSandboxOriginEpoch(
     targetId: target.value.targetId,
   });
   if (rows.state !== 'ready') throw new Error('Test NanoHost reader unavailable.');
-  return rows.value.find((row) => row.incarnationId === sandboxRuntimeId)?.physicalEpoch;
+  return rows.value?.find((row) => row.incarnationId === sandboxRuntimeId)?.physicalEpoch;
 }
 
 /** Stages the Online Host projection of an admitted nonempty same-Epoch census. */
