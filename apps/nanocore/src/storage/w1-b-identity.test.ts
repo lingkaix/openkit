@@ -130,7 +130,7 @@ it('[B-F10] allocation requires the scheduler attempt, not a synthesized step id
   expect(f.object(spec.incarnationId)).toBeNull();
 });
 
-it('[B-F10] an alternate allocation ref cannot borrow a different createRequestId', async () => {
+async function seedAllocation() {
   const f = await owner();
   const spec = sandboxSpec();
   const executionId = `sandbox-allocation:${spec.createRequestId}`;
@@ -166,6 +166,23 @@ it('[B-F10] an alternate allocation ref cannot borrow a different createRequestI
     timestamp: new Date().toISOString(),
   });
   await f.send({ kind: 'seed-allocation', intent });
+  return { f, spec, executionId, stepId };
+}
+
+it('[R4 B-F10] a matching create key cannot replace the missing scheduler attempt', async () => {
+  const { f, spec, executionId, stepId } = await seedAllocation();
+  const result = await f.request({
+    kind: 'upsert',
+    targetId,
+    object: { id: spec.incarnationId, kind: 'sandbox', want: 'run', spec },
+    settlementMeta: { originalExecutionRef: { executionId, stepId } },
+  });
+  expect.soft(result.ok).toBe(false);
+  expect(f.object(spec.incarnationId)).toBeNull();
+});
+
+it('[B-F10] an alternate allocation ref cannot borrow a different createRequestId', async () => {
+  const { f, spec, executionId, stepId } = await seedAllocation();
   const other = 'e'.repeat(64);
   expect(other).not.toBe(spec.createRequestId);
   const result = await f.request({
