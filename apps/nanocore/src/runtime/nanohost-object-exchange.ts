@@ -1946,7 +1946,23 @@ export function createNanoHostObjectExchange(
       notifyWaiters(completed.record.targetId, completed.record);
       finalRevision = completed.revision;
       if (completed.objects) {
-        finalObjects = [...completed.objects];
+        // DB20 / UB13: Only apply the completed handoff's own projection change to the Sync reply;
+        // never emit a late-admitted sibling Run that apply-sync did not durably mark contacted.
+        const updatedObject = completed.objects.find(
+          (entry) => entry.id === completed.record.objectId
+        );
+        if (updatedObject) {
+          const existingIndex = finalObjects.findIndex(
+            (entry) => entry.id === completed.record.objectId
+          );
+          if (existingIndex >= 0) {
+            finalObjects = finalObjects.map((entry, index) =>
+              index === existingIndex ? updatedObject : entry
+            );
+          }
+        } else {
+          finalObjects = finalObjects.filter((entry) => entry.id !== completed.record.objectId);
+        }
       }
       recordById.set(completed.record.objectId, completed.record);
       notifiedRecordsById.set(completed.record.objectId, completed.record);
