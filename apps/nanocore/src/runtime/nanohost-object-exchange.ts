@@ -2488,7 +2488,28 @@ export function createNanoHostObjectExchange(
       // `host_desired_objects` atomically in one `core.sqlite` transaction; never perform a
       // second repair upsert if the committed desired row is missing (W1-U2 A3).
       if (journal?.desiredCommitted) {
-        const committed = await readDesiredObject(targetId, request.objectId, entry.signal);
+        let committed: StoredNanoHostDesiredObject | null;
+        try {
+          committed = await readDesiredObject(targetId, request.objectId, entry.signal);
+        } catch (readError) {
+          if (entry.signal?.aborted) {
+            await journal.abandon(false);
+            throw new NanoHostObjectExchangeError(
+              409,
+              'recovery_required',
+              'NanoHost image admission was cancelled after intent commit; outcome is unknown.'
+            );
+          }
+          throw readError;
+        }
+        if (entry.signal?.aborted) {
+          await journal.abandon(false);
+          throw new NanoHostObjectExchangeError(
+            409,
+            'recovery_required',
+            'NanoHost image admission was cancelled after intent commit; outcome is unknown.'
+          );
+        }
         if (!committed) {
           throw new NanoHostObjectExchangeError(
             500,

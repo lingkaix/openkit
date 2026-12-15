@@ -784,10 +784,11 @@ export function createNanoHostSessionDispatch(
         );
       }
       if (signal?.aborted) {
+        await abandonImageExecution(coreDb, admitted.ref, false);
         throw new NanoHostObjectExchangeError(
           409,
-          'nanohost_object_write_cancelled',
-          'NanoHost image admission was cancelled.'
+          'recovery_required',
+          'NanoHost image admission was cancelled after intent commit; outcome is unknown.'
         );
       }
       return {
