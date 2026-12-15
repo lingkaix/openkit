@@ -534,7 +534,7 @@
     },
     {
       "family": "Core write deciding receipts and prune horizon",
-      "predecessorLocation": "`idempotency_requests` (Core/Workspace/User/App), `lifecycle_original_commits` (Workspace/ServerWork), and per-database receipt prune horizon (Core/Workspace/User/App)",
+      "predecessorLocation": "`idempotency_requests` (Core/Workspace/User/App), `lifecycle_original_commits` (Workspace/ServerWork), and `receipt_prune_horizon` (Core/Workspace/User/App/ServerWork)",
       "predecessorOwner": "C/storage/core-write-receipts.ts; W1 oracle (w1-entry-compare-1214.md, rulings 4 and 4a)",
       "class": "canonical deciding-receipt replay and horizon-faithful readback authority",
       "versionMarkerOrIdentity": "Fresh-install baseline columns `acknowledged_at` (nullable), `expires_at` (nullable until caller ACK), `receipt_seq`, and single-row prune horizon `(id=1, pruned_through_seq, pruned_through_ms, prune_generation)`",
