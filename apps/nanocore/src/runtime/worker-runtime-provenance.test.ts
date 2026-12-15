@@ -38,6 +38,7 @@ import { openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
 import { appendWorkObservation } from '../storage/work-observations.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
+import { controlWorkerRequest } from '../test-support/control-native-transport.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
@@ -1661,7 +1662,7 @@ vi.mock('node:worker_threads', async (importOriginal) => {
       this.once('exit', () => observer.port1.close());
       const postMessage = this.postMessage;
       this.postMessage = ((value: unknown, ...args: unknown[]) => {
-        const files = admittedFiles(value);
+        const files = admittedFiles(controlWorkerRequest(value));
         const replace = nativeProvenanceInterception.replaceOneAdmittedStage;
         if (files?.[0] && replace) {
           nativeProvenanceInterception.replaceOneAdmittedStage = undefined;

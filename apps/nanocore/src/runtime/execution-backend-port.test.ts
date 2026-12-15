@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultWorkerControlGateway } from '../app.js';
-
 import { commandRequestExpiresAt, commandRequestKey } from '../lib/store.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import {
@@ -27,6 +26,7 @@ import {
   createTestAgentSetup,
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
+import { controlWorkerRequest } from '../test-support/control-native-transport.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -522,7 +522,7 @@ describe('execution backend port through real Core coordination', () => {
         this: Worker,
         ...args: Parameters<Worker['postMessage']>
       ) {
-        const message: unknown = args[0];
+        const message: unknown = controlWorkerRequest(args[0]);
         if (
           revoked === false &&
           typeof message === 'object' &&

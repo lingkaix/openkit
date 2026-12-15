@@ -78,8 +78,9 @@ vi.mock('node:worker_threads', async (load) => {
             const originalExec = Database.prototype.exec;
             const gate = workerData.snapshotGate;
             let crossing = false;
-            parentPort.on('message', value => {
-              if (value.operation === 'nanohost-owner' && value.mutation?.kind === 'backend-session' &&
+            parentPort.on('message', frame => {
+              const value = frame?.command;
+              if (value?.operation === 'nanohost-owner' && value.mutation?.kind === 'backend-session' &&
                   value.mutation.input.kind === 'transition' &&
                   Atomics.compareExchange(gate, 0, 1, 0) === 1) {
                 crossing = true;
