@@ -30,7 +30,6 @@ import { createExecutionStepJournalReader } from '../runtime/execution-journal.j
 import type { ExecutionJournalRef } from '../runtime/execution-step-journal.js';
 import { runIdempotentCommand } from '../runtime/idempotent-command.js';
 import * as harnessOwner from '../runtime/nanohost-harness.js';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import type {
   NanoHostSessionDispatch,
   NanoHostSessionEffectRequest,
@@ -39,13 +38,9 @@ import { runSchedulerDispatchLoop } from '../runtime/scheduler-dispatch-loop.js'
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import type { TurnExecutor } from '../runtime/types.js';
 import { getWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
-import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-records.js';
+import type { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-records.js';
 import { WorkerGovernanceCapacityUnavailableError } from '../runtime/worker-governance-backend.js';
-import {
-  getWorkerStorageBindingForSandbox,
-  listWorkerStorageBindings,
-  type WorkerStorageBinding,
-} from '../runtime/worker-storage-binding-records.js';
+import type { WorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { configuredFileStorageAdmission } from '../storage/configured-file-admission.js';
@@ -54,8 +49,7 @@ import { type openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import {
   currentAdmittedTestNanoHostStorage,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
-  readAdmittedTestNanoHostSettled,
+  readAdmittedNanoHostNamed,
   reopenAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
@@ -235,9 +229,7 @@ export async function createNativeTaskAdmissionFixture(
   const workerControlGateway =
     options.workerControlGateway ?? createDefaultWorkerControlGateway(coreDb, undefined, admitted);
   const readFinal = (lineage: Parameters<typeof getWorkerControlAcceptedFinalStatus>[1]) =>
-    readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
-    );
+    readAdmittedNanoHostNamed(coreDb, 'nanohost.worker-final', [lineage]);
   const steerCalls: import('../runtime/nanohost-harness.js').NanoHostHarnessCommand[] = [];
   const completion = Promise.withResolvers<void>();
   const launched = Promise.withResolvers<void>();
@@ -461,9 +453,9 @@ export async function createNativeTaskAdmissionFixture(
         },
       };
     if (request.kind === 'sandbox.create') {
-      const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        getNanoHostRuntimeTarget({ sqlite }, runtimeTarget.targetId)
-      );
+      const target = await readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', {
+        targetId: runtimeTarget.targetId,
+      });
       if (!target?.physicalEpoch) throw new Error('Native Create fixture lacks readiness.');
       return stockCreateReceipt(request.input, target.physicalEpoch).consumer;
     }
@@ -508,7 +500,7 @@ export async function createNativeTaskAdmissionFixture(
       );
       if (!transcript) throw new Error('Native trial has no submitted Turn.');
       const { lineage: nativeLineage, events: nativeEvents, input: nativeInput } = transcript;
-      if (peerFaults.failFileExport && readFinal(nativeLineage)?.status === 'failed') {
+      if (peerFaults.failFileExport && (await readFinal(nativeLineage))?.status === 'failed') {
         peerFaults.failedExportPaths.push(String(request.input.relativePath));
         throw new Error('Controlled required native export loss.');
       }
@@ -545,17 +537,19 @@ export async function createNativeTaskAdmissionFixture(
       const incarnationId = request.input.incarnationId;
       const writer =
         request.kind === 'sandbox.delete' && typeof incarnationId === 'string'
-          ? readAdmittedTestNanoHost(coreDb, (sqlite) => {
-              const sandboxBindingRef = sqlite
-                .prepare(
-                  'SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'
-                )
-                .pluck()
-                .get(incarnationId);
-              return typeof sandboxBindingRef === 'string'
-                ? getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef })
+          ? await (async () => {
+              const records = await readAdmittedNanoHostNamed(
+                coreDb,
+                'nanohost.sandbox-runtime-records',
+                { targetId: runtimeTarget.targetId }
+              );
+              const row = records.find((item) => item.incarnationId === incarnationId);
+              return row
+                ? readAdmittedNanoHostNamed(coreDb, 'nanohost.sandbox-storage', [
+                    row.sandboxBindingRef,
+                  ])
                 : undefined;
-            })
+            })()
           : undefined;
       if (writer && typeof incarnationId === 'string') detachedWriters.set(incarnationId, writer);
       outside.integrationBindingRef = undefined;
@@ -809,9 +803,7 @@ export async function createNativeTaskAdmissionFixture(
     if (stopped || turn.settled || !turn.acceptedStart || !turn.lineage) return;
     const lineage = turn.lineage;
     // A not-ready admitted read stays on `turn.failure`, which the turn join already throws.
-    turn.interrupt ??= readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
-      getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
-    ).then(
+    turn.interrupt ??= readAdmittedNanoHostNamed(coreDb, 'nanohost.worker-final', [lineage]).then(
       (recorded) => {
         if (recorded || stopped || turn.settled) return;
         return executor.interruptTurn(turn.ownerStore!, lineage.turnId).catch(() => undefined);
@@ -874,30 +866,44 @@ export async function createNativeTaskAdmissionFixture(
           !resident.nativeHandleReady
         )
           throw new Error('The original Harness peer has no live idle session to inspect.');
-        const { sandbox, target, storage } = readAdmittedTestNanoHost(coreDb, (sqlite) => {
-          const sandbox = sqlite
-            .prepare(`SELECT s.sandbox_runtime_id AS incarnationId,
-            s.sandbox_binding_ref AS bindingRef, s.sandbox_integration_binding_ref AS integrationRef,
-            s.runtime_target_id AS targetId FROM sandbox_runtime_records s
-            JOIN harness_instance_records h ON h.sandbox_runtime_id=s.sandbox_runtime_id
-            WHERE h.harness_instance_id=?`)
-            .get(command.harnessInstanceId) as {
-            incarnationId: string;
-            bindingRef: string;
-            integrationRef: string;
-            targetId: string;
-          };
-          return {
-            sandbox,
-            target: getNanoHostRuntimeTarget({ sqlite }, sandbox.targetId),
-            storage: getWorkerStorageBindingForSandbox(
-              { sqlite },
-              { sandboxBindingRef: sandbox.bindingRef }
-            ),
-          };
-        });
-        if (!target?.physicalEpoch || !storage)
+        const records = await readAdmittedNanoHostNamed(
+          coreDb,
+          'nanohost.sandbox-runtime-records',
+          {
+            targetId: runtimeTarget.targetId,
+          }
+        );
+        let census: Awaited<
+          ReturnType<typeof readAdmittedNanoHostNamed<`nanohost.prebind-census`>>
+        > = null;
+        for (const row of records) {
+          const handles = await readAdmittedNanoHostNamed(coreDb, 'nanohost.ready-handles', [
+            row.sandboxBindingRef,
+          ]);
+          const listed = handles.some(
+            (handle) => handle.harnessInstanceId === command.harnessInstanceId
+          );
+          const candidate = await readAdmittedNanoHostNamed(coreDb, 'nanohost.prebind-census', [
+            { sandboxBindingRef: row.sandboxBindingRef },
+          ]);
+          const inRoster =
+            candidate?.rows.some(
+              (entry) => entry.harnessInstanceId === command.harnessInstanceId
+            ) ?? false;
+          if (listed || inRoster) {
+            census = candidate;
+            break;
+          }
+        }
+        if (!census?.target?.physicalEpoch || !census.binding)
           throw new Error('The original Harness peer has no current Host and writer.');
+        const sandbox = {
+          incarnationId: census.sandbox.sandboxRuntimeId,
+          integrationRef: census.sandbox.sandboxIntegrationBindingRef,
+          bindingRef: census.sandbox.sandboxBindingRef,
+        };
+        const target = census.target;
+        const storage = census.binding;
         const releaseIdentity = options.releaseIdentity ?? TEST_WORKER_RELEASE_IDENTITY;
         const headers = {
           'x-openkit-integration-binding': sandbox.integrationRef,
@@ -1545,7 +1551,7 @@ export async function createS5LiveCoreFixture(
   optionsOrFactory:
     | Parameters<typeof createNativeTaskAdmissionFixture>[2]
     | ((
-        getPhysicalEpoch: () => string
+        getPhysicalEpoch: () => Promise<string>
       ) => Parameters<typeof createNativeTaskAdmissionFixture>[2]) = {}
 ) {
   const dataRoot = mkdtempSync(join(tmpdir(), `openkit-s5-${seed}-`));
@@ -1561,10 +1567,10 @@ export async function createS5LiveCoreFixture(
   // addresses the durable RuntimeTarget row by `nanoHostConfig.identityId`.
   await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId: 'target_local' });
 
-  const getPhysicalEpoch = () => {
-    const target = readAdmittedTestNanoHost(coreDb, (db) =>
-      getNanoHostRuntimeTarget({ sqlite: db }, 'target_local')
-    );
+  const getPhysicalEpoch = async () => {
+    const target = await readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', {
+      targetId: 'target_local',
+    });
     if (!target?.physicalEpoch) {
       throw new Error('Missing admitted RuntimeTarget physicalEpoch.');
     }
@@ -1653,9 +1659,7 @@ export async function createS5LiveCoreFixture(
       return listOpenSchedulerExecutionAttempts(coreDb);
     },
     readStorageBindings(workspaceId = DEMO_WORKSPACE_ID) {
-      return readAdmittedTestNanoHost(coreDb, (db) =>
-        listWorkerStorageBindings({ sqlite: db }, { authorizeContributor: () => true, workspaceId })
-      );
+      return readAdmittedNanoHostNamed(coreDb, 'nanohost.worker-storage-binding', { workspaceId });
     },
     /** Stops the live Core controller (simulating crash) without deleting the data root. */
     async crashCore() {

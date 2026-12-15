@@ -488,6 +488,12 @@ export interface CoreWriteEntry<
   readonly hostPlacement: CoreHostPlacementRule;
   readonly reconciler: CoreWriteC1Reconciler;
   readonly reader: BoundedSnapshotReader;
+  readUserSnapshot<Name extends Extract<CoreWriteReadQueryName, `user.${string}`>>(
+    opening: TOpening,
+    request: Omit<BoundedSnapshotReadRequest<Name>, 'expectedOpeningGeneration'> & {
+      userScope: { dataRoot: string; userId: string };
+    }
+  ): Promise<AsyncReadResult<CoreWriteReadQueryMap[Name]['result']>>;
   assertAdmitted(options?: CoreWriteCallOptions): void;
   isAdmitted(options?: CoreWriteCallOptions): boolean;
   awaitSupervised<T>(work: Promise<T>, options?: CoreWriteCallOptions): Promise<T>;
@@ -902,7 +908,12 @@ export function createCoreWriteEntry<
   };
 
   const workspacePeerQueries = {
+    'nanohost.core-workspace-unknown-image': true,
+    'nanohost.core-workspace-provenance': true,
+    'nanohost.core-workspace-release-proof': true,
+    'nanohost.core-workspace-create-proof': true,
     'nanohost.core-workspace-cleanup-create': true,
+    'nanohost.core-workspace-cleanup-observation': true,
     'nanohost.core-workspace-unused-preparation': true,
     'nanohost.core-workspace-preparation-occurrence': true,
     'nanohost.core-workspace-never-submitted': true,
@@ -984,7 +995,8 @@ export function createCoreWriteEntry<
           readonly attemptStartedAtMs?: number | undefined;
           readonly deadline: AbsoluteMonotonicDeadline;
         },
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    admittedUser?: TOpening
   ) => {
     const trackKey =
       input.kind === 'product-readback'
@@ -1048,8 +1060,7 @@ export function createCoreWriteEntry<
       if (
         !transient &&
         (!opening?.acknowledged ||
-          opening.retirement ||
-          opening.closing ||
+          ((opening.retirement || opening.closing) && opening !== admittedUser) ||
           input.opening?.openingGeneration !== opening.openingGeneration ||
           input.opening.identity !== opening.identity)
       ) {
@@ -1123,7 +1134,8 @@ export function createCoreWriteEntry<
         };
         readonly request: BoundedSnapshotReadRequest<QueryName>;
       },
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      admittedUser?: TOpening
     ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>>;
     (
       input: {
@@ -1544,7 +1556,8 @@ export function createCoreWriteEntry<
 
   const executeBoundedSnapshotRead = async <QueryName extends CoreWriteReadQueryName>(
     request: BoundedSnapshotReadRequest<QueryName>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    admittedUser?: TOpening
   ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>> => {
     if (signal?.aborted) {
       return { state: 'unavailable', kind: 'closing', reason: 'Read signal aborted.' };
@@ -1556,7 +1569,7 @@ export function createCoreWriteEntry<
     if (!opening?.acknowledged) {
       return { state: 'unavailable', kind: 'not-open', reason: 'Database is not open.' };
     }
-    if (opening.retirement || opening.closing) {
+    if ((opening.retirement || opening.closing) && opening !== admittedUser) {
       return { state: 'unavailable', kind: 'closing', reason: 'Database opening is retiring.' };
     }
     if (opening.openingGeneration !== request.expectedOpeningGeneration) {
@@ -1611,13 +1624,13 @@ export function createCoreWriteEntry<
           },
           request,
         },
-        signal
+        signal,
+        admittedUser
       );
     } finally {
       opening.activeReaders = Math.max(0, opening.activeReaders - 1);
     }
   };
-
   const reader: BoundedSnapshotReader = {
     readSnapshot: <QueryName extends CoreWriteReadQueryName>(
       rawRequest: BoundedSnapshotReadRequest<QueryName>,
@@ -4630,6 +4643,53 @@ export function createCoreWriteEntry<
     hostPlacement: CORE_HOST_PLACEMENT_RULE,
     reconciler,
     reader,
+    async readUserSnapshot(opening, raw) {
+      const request = freezePlainEntryValue(raw);
+      const {
+        databaseKey,
+        deadline,
+        userScope: { dataRoot, userId },
+      } = request;
+      if (opening.retirement || opening.closing)
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      if (deps.openings.get(databaseKey) !== opening || opening.command.initialize !== 'user')
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      // Register before waiting for OPEN. Close joins acquisition and then the physical
+      // Worker flight, even when the caller times out before the Worker reply.
+      const acquisition = Promise.withResolvers<void>();
+      opening.inFlightReads.add(acquisition.promise);
+      try {
+        if (!opening.acknowledged) await awaitSupervised(opening.promise, { deadline });
+        const identity = opening.identity;
+        const reattach = hosts[opening.hostIndex]!.reattachPromise;
+        if (reattach) await awaitSupervised(reattach, { deadline });
+        const expectedOpeningGeneration = opening.openingGeneration;
+        const assertCurrent = () => {
+          assertScopeAdmitted(dataRoot, 'user', userId);
+          if (
+            deps.isStoppingOrClosed() ||
+            !identity ||
+            !opening.acknowledged ||
+            deps.openings.get(databaseKey) !== opening ||
+            opening.identity !== identity ||
+            opening.openingGeneration !== expectedOpeningGeneration
+          )
+            throw new ControlStoreWorkerError('precondition', 'not-committed');
+        };
+        assertCurrent();
+        const result = await executeBoundedSnapshotRead(
+          { ...request, expectedOpeningGeneration },
+          undefined,
+          opening
+        );
+        assertCurrent();
+        return result;
+      } finally {
+        opening.inFlightReads.delete(acquisition.promise);
+        acquisition.resolve();
+        completeBackupDrain();
+      }
+    },
     assertAdmitted,
     isAdmitted,
     awaitSupervised,

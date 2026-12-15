@@ -163,7 +163,7 @@ it('D01 B01 S8 a Core decision abort cannot publish a Native build success', asy
   const f = await open();
   await build(f);
   const first = await f.sync(1, 0);
-  expect(f.receipt()).toBeNull();
+  expect(await f.receipt()).toBeNull();
   const send = () => f.sync(2, first.revision, success({ digest: imageDigest }));
   f.core.sqlite.exec(
     "CREATE TRIGGER reject_cursor BEFORE UPDATE OF last_sync_seq ON host_desired_revisions BEGIN SELECT RAISE(ABORT,'U4 Core Sync rollback'); END"
@@ -177,9 +177,9 @@ it('D01 B01 S8 a Core decision abort cannot publish a Native build success', asy
   expect(
     f.core.sqlite.prepare('SELECT last_sync_seq FROM host_desired_revisions').pluck().get()
   ).toBe(1);
-  expect.soft(f.receipt()).toBeNull();
+  expect.soft(await f.receipt()).toBeNull();
   await send();
-  expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
 });
 
 it('D02 B07 S8 pending acquisition cannot be displaced by a later unknown', async () => {
@@ -187,7 +187,7 @@ it('D02 B07 S8 pending acquisition cannot be displaced by a later unknown', asyn
   const a = await acquire(f);
   const admitted = await a.send();
   const send = () => f.sync(1, admitted.revision, success({ digest: imageDigest }));
-  expect(f.receipt()).toBeNull();
+  expect(await f.receipt()).toBeNull();
   await mutateAdmittedTestNanoHost(f.core, (sqlite) =>
     sqlite.exec(
       "CREATE TRIGGER stop_image BEFORE INSERT ON worker_image_settlements BEGIN SELECT RAISE(ABORT,'U4 handoff fault'); END"
@@ -195,7 +195,7 @@ it('D02 B07 S8 pending acquisition cannot be displaced by a later unknown', asyn
   );
   try {
     await expect(send()).rejects.toThrow();
-    expect(f.receipt()).toBeNull();
+    expect(await f.receipt()).toBeNull();
     expect(f.object(objectId)?.want).not.toBe('forget');
   } finally {
     await mutateAdmittedTestNanoHost(f.core, (sqlite) => sqlite.exec('DROP TRIGGER stop_image'));
@@ -210,7 +210,7 @@ it('D02 B07 S8 pending acquisition cannot be displaced by a later unknown', asyn
       inspection: 'missing',
     })
   );
-  if (!f.receipt()) expect(f.object(objectId)?.want).not.toBe('forget');
+  if (!(await f.receipt())) expect(f.object(objectId)?.want).not.toBe('forget');
 });
 
 it('D03 B06 S4 advancing a live Sandbox cannot invent an idle-delete obligation', async () => {
@@ -802,7 +802,7 @@ it('D22 B07 W8 the posted handoff completion remains recoverable after the write
     if (!(writer instanceof Worker)) throw new Error('Missing Core writer');
     await vi.waitFor(() => expect(writer.threadId).toBe(-1));
     await waitForRestart();
-    expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+    expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
     expect(f.object(objectId)).toMatchObject({
       want: 'forget',
       settlementMeta: { completedNativeHandoff: { handoffKind: 'image-prepared' } },

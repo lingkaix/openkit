@@ -8,15 +8,33 @@ import { FsStore } from '../lib/store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
-import { openControlStoreProductReadHandle } from './control-store-product-records.js';
+import { bindServerWorkProductReadHandle } from './control-store-product-records.js';
+import { openServerOwnerReadConnection } from './db.js';
 import { publishImmutableProductJson, readImmutableProductJson } from './immutable-content.js';
-import {
-  loadServerThreadRecords,
-  readServerTurnEvents,
-  readServerTurnRecord,
-} from './server-thread-records.js';
+import { ServerOwnerAdmissionError } from './migrate.js';
+import { loadServerThreadRecords, readServerTurnRecord } from './server-thread-records.js';
 import { serverWorkProductScope } from './server-work-product-reads.js';
 import { type NativeProductScope, readNativeProductEntries } from './workspace-file-records.js';
+
+function requireOwnerFileIdentity(identity: string): void {
+  if (!/^\d+:\d+$/.test(identity)) throw new ServerOwnerAdmissionError('recovery-required');
+}
+
+/** Admits a new query-only reader and loads every Server record through it. */
+async function readFreshServerRecords(dataRoot: string) {
+  const path = serverWorkProductScope(dataRoot).path;
+  const sqlite = await openServerOwnerReadConnection(
+    dataRoot,
+    'server-work',
+    requireOwnerFileIdentity
+  );
+  const reader = bindServerWorkProductReadHandle(path, sqlite);
+  try {
+    return loadServerThreadRecords(dataRoot, reader);
+  } finally {
+    reader.close();
+  }
+}
 
 const families = ['Server Turn', 'Server Item', 'Server transcript event'] as const;
 type RetainedFamily = (typeof families)[number];
@@ -103,9 +121,9 @@ async function createServerRetainedFixture() {
   const actor = { kind: 'user', id: ensureLocalUser(coreDb) } as const;
   const native = await openTestServerWork(coreDb);
   const placed = serverWorkProductScope(dataRoot);
-  const reader = openControlStoreProductReadHandle(placed.path, placed.owner);
+  let reader: ReturnType<typeof bindServerWorkProductReadHandle> | undefined;
   onTestFinished(async () => {
-    if (reader.sqlite.open) reader.close();
+    if (reader?.sqlite.open) reader.close();
     await disposeTestStore(dataRoot, coreDb);
   });
   const { store, products, binding } = native;
@@ -132,6 +150,12 @@ async function createServerRetainedFixture() {
     turnId: turn.id,
     data: { type: 'item-completed', itemId: item.id, item },
   });
+  const sqlite = await openServerOwnerReadConnection(
+    dataRoot,
+    'server-work',
+    requireOwnerFileIdentity
+  );
+  reader = bindServerWorkProductReadHandle(placed.path, sqlite);
   const scope = { ...placed, sqlite: reader.sqlite };
   const reopen = () => new FsStore({ dataRoot, serverWorkProducts: products, serverWork: binding });
   // Keep the original-file preservation predicate while later native rows select their own representation.
@@ -231,7 +255,7 @@ describe('native retained Server work formats', () => {
     expect(readServerTurnRecord(dataRoot, thread.id, turn.id, reader)).toMatchObject({
       id: turn.id,
     });
-    expect(readServerTurnEvents(dataRoot, turn, reader)).toHaveLength(1);
+    expect(loadServerThreadRecords(dataRoot, reader).turnEvents.get(turn.id)).toHaveLength(1);
     if (family === 'Server Turn') {
       await reopened.updateServerTurn(turn.id, {
         status: 'completed',
@@ -270,16 +294,16 @@ describe('native retained Server work formats', () => {
       await replaceServerRetainedRecord(scope, turn.id, family, record);
       const invalidBytes = readServerRetainedRecord(scope, turn.id, family).bytes;
 
-      await expect(reopen().getServerThread(thread.id)).rejects.toThrow();
+      await expect(readFreshServerRecords(dataRoot)).rejects.toThrow();
       if (family === 'Server Turn') {
         expect(() => readServerTurnRecord(dataRoot, thread.id, turn.id, reader)).toThrow();
         await expect(store.updateServerTurn(turn.id, { status: 'pending' })).rejects.toThrow();
       } else if (family === 'Server transcript event') {
-        expect(() => readServerTurnEvents(dataRoot, turn, reader)).toThrow();
+        expect(() => loadServerThreadRecords(dataRoot, reader)).toThrow();
       }
       expect(readServerRetainedRecord(scope, turn.id, family).bytes).toBe(invalidBytes);
       await replaceServerRetainedRecord(scope, turn.id, family, originalRecord);
-      expect(loadServerThreadRecords(dataRoot, reader).turns).toEqual([turn]);
+      expect((await readFreshServerRecords(dataRoot)).turns).toEqual([turn]);
     }
   });
 
@@ -332,7 +356,7 @@ describe('native retained Server work formats', () => {
   );
 
   it.each(families)('refuses %s unknown or contradictory owner authority', async (family) => {
-    const { dataRoot, reader, reopen, scope, thread, turn } = await createServerRetainedFixture();
+    const { dataRoot, scope, turn } = await createServerRetainedFixture();
     const original = readServerRetainedRecord(scope, turn.id, family).record;
     for (const owner of [
       { kind: 'server', futureAuthority: 'not-descriptive' },
@@ -341,11 +365,10 @@ describe('native retained Server work formats', () => {
     ]) {
       await replaceServerRetainedRecord(scope, turn.id, family, { ...original, owner });
       const invalidBytes = readServerRetainedRecord(scope, turn.id, family).bytes;
-      expect(() => loadServerThreadRecords(dataRoot, reader)).toThrow();
-      await expect(reopen().getServerThread(thread.id)).rejects.toThrow();
+      await expect(readFreshServerRecords(dataRoot)).rejects.toThrow();
       expect(readServerRetainedRecord(scope, turn.id, family).bytes).toBe(invalidBytes);
       await replaceServerRetainedRecord(scope, turn.id, family, original);
-      expect(loadServerThreadRecords(dataRoot, reader).turns).toEqual([turn]);
+      expect((await readFreshServerRecords(dataRoot)).turns).toEqual([turn]);
     }
   });
 

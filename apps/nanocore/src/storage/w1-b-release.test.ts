@@ -12,15 +12,6 @@ import {
 import { inventory, targetId } from './core-write-witness-host.fixture.js';
 
 const attempt = { id: objectId, kind: 'image', attempt: 1 };
-async function settlement(f: Awaited<ReturnType<typeof open>>) {
-  const settled = await f.storage.owner.readSnapshot('nanohost.image-settlement', {
-    requestId: objectId,
-  });
-  if (settled.state !== 'ready') {
-    throw new Error(`NanoHost image settlement read is ${settled.state}`);
-  }
-  return settled.value;
-}
 function handoff(f: Awaited<ReturnType<typeof open>>) {
   return f.core.sqlite
     .prepare(
@@ -111,7 +102,7 @@ it.each(matrix)(
         expect.objectContaining({ id: objectId, want: 'run' })
       );
       expect(f.object(objectId)?.want).toBe('forget');
-      expect(await settlement(f)).toBeNull();
+      expect(await f.receipt()).toBeNull();
       return;
     }
     // Contact 0 has not emitted. Claiming the local revision is a protocol fault (B-R3).
@@ -131,16 +122,16 @@ it.each(matrix)(
     expect(row.contactLevel).toBe(2);
     expect(row.forgottenAt).toBeNull();
     if (status.phase === 'failed') {
-      expect((await settlement(f))?.outcome).toEqual({
+      expect((await f.receipt())?.outcome).toEqual({
         kind: 'failure',
         failureCode: 'effect_failed',
       });
       expect(handoff(f)).toMatchObject({ state: 'completed', completed_at: expect.any(String) });
       expect(row.settlementMeta).not.toHaveProperty('completedNativeHandoff');
     } else if (status.phase === 'succeeded') {
-      expect((await settlement(f))?.outcome).toEqual({ kind: 'success', imageDigest });
+      expect((await f.receipt())?.outcome).toEqual({ kind: 'success', imageDigest });
     } else {
-      expect(await settlement(f)).toBeNull();
+      expect(await f.receipt()).toBeNull();
     }
     if (status.phase === 'succeeded' && !withdrawn) {
       // The only normal build completion exception. The first reply still predates the pump.
@@ -195,7 +186,7 @@ it.each([
     code: 'nanohost_object_sync_invalid',
   });
   expect(f.object(objectId)).toEqual(before);
-  expect(await settlement(f)).toBeNull();
+  expect(await f.receipt()).toBeNull();
 });
 
 it('[B-2] an open acquisition duty survives an ambiguous release', async () => {
@@ -212,7 +203,7 @@ it('[B-2] an open acquisition duty survives an ambiguous release', async () => {
   });
   expect(a.steps()).toMatchObject([{ state: 'intent' }]);
   expect(f.object(objectId)).toMatchObject({ want: 'absent', forgottenAt: null });
-  expect(await settlement(f)).toBeNull();
+  expect(await f.receipt()).toBeNull();
 });
 
 it('[B-2] never_started cancels the matching unstarted acquisition before Forget', async () => {
@@ -227,7 +218,7 @@ it('[B-2] never_started cancels the matching unstarted acquisition before Forget
   expect(a.steps()).toMatchObject([{ state: 'cancelled' }]);
   expect(reply.objects).toMatchObject([{ id: objectId, want: 'forget' }]);
   expect(f.object(objectId)?.forgottenAt).toBeNull();
-  expect(await settlement(f)).toBeNull();
+  expect(await f.receipt()).toBeNull();
 });
 
 it('[B-2] even a successful build cannot Forget while Native handoff is pending', async () => {
@@ -240,7 +231,7 @@ it('[B-2] even a successful build cannot Forget while Native handoff is pending'
   await f.sync(1, 0);
   await expect(f.sync(2, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
   expect(entered).toBe(true);
-  expect(await settlement(f)).toBeNull();
+  expect(await f.receipt()).toBeNull();
   expect(f.object(objectId)).toMatchObject({ want: 'run', forgottenAt: null });
   expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
   expect(handoff(f)).toMatchObject({ handoff_kind: 'image-prepared', state: 'pending' });

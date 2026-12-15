@@ -11,16 +11,14 @@ import {
   isSchedulerExecutionBusyRefusal,
   listSchedulerExecutionAttemptsForTurn,
   readSchedulerExecutionAttemptPagesForTurn,
-  type SchedulerExecutionAttemptRecord,
 } from '../runtime/execution-attempt-records.js';
-import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
+import type { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import {
   type CoreSchedulerQueueEntry,
   listSchedulerAdmissionEntriesForWorkspace,
   readSchedulerAdmissionPagesForWorkspace,
 } from '../scheduler-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
-import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import { verifyTurnFileInput } from '../storage/workspace-file-records.js';
 import {
   listWorkspaceInputSnapshots,
@@ -31,10 +29,75 @@ import {
   requireCompleteBackendWorkspaceHandleHandoffSteps,
 } from '../storage/workspace-handoff-read.js';
 import { getWorkspaceMaterial, getWorkspaceMaterialRevision } from '../workspace-materials.js';
-import type {
-  WorkerContextPackageAuthorityReader,
-  WorkerContextPackageAuthorityStepReader,
+import {
+  readPortableWorkerContextPackageTraceSteps,
+  type WorkerContextPackageAuthorityReader,
+  type WorkerContextPackageAuthorityStepReader,
+  type WorkerContextPackageTrace,
 } from './worker-context-package.js';
+
+type BackendSession = ReturnType<typeof getWorkerBackendSession>;
+type HandoffRead = (attemptId: string) => BackendSession | Generator<void, BackendSession, void>;
+
+/** Drive the portable verifier, waiting only at the exact Native owner step it reaches.
+ * Imported history and earlier refusals never open Native. Each lookup is one-use.
+ */
+export async function withWorkerContextHandoffs<T>(
+  dataRoot: string,
+  verify: (read: HandoffRead) => Generator<void, T, void>
+): Promise<T> {
+  let pending: Promise<void> | undefined;
+  const steps = verify(function* (attemptId) {
+    let session: BackendSession = null;
+    pending = import('../storage/nanohost-observation.js')
+      .then(({ requireNanoHostSnapshot }) =>
+        requireNanoHostSnapshot({ dataRoot }, 'nanohost.backend-session', { attemptId })
+      )
+      .then(
+        (value) => {
+          session = value;
+        },
+        () => {
+          /* A refused owner cannot prove a handoff. */
+        }
+      );
+    yield;
+    return session;
+  });
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+    if (pending) {
+      await pending;
+      pending = undefined;
+    }
+  }
+}
+
+/** Verify one delivery on Main, including the exact completed Native handoff. */
+export async function readCurrentWorkerContextTrace(
+  input: WorkerContextPackageAuthorityReaderInput & {
+    workspaceId: string;
+    threadId: string;
+    turnId: string;
+    workspaceRoot: string;
+  }
+): Promise<WorkerContextPackageTrace> {
+  const verified = await withWorkerContextHandoffs(
+    input.coreDb.dataRoot,
+    (readNativeBackendHandoff) =>
+      readPortableWorkerContextPackageTraceSteps({
+        ...input,
+        authorities: createWorkerContextPackageAuthorityStepReader({
+          ...input,
+          readNativeBackendHandoff,
+        }),
+      })
+  );
+  if (verified.verification !== 'strict')
+    throw new Error('Worker Context Package strict delivery rejects reserved import lineage.');
+  return verified.trace;
+}
 
 /** Dependencies for the shared read-only S39 authority map. */
 export interface WorkerContextPackageAuthorityReaderInput {
@@ -44,10 +107,8 @@ export interface WorkerContextPackageAuthorityReaderInput {
   readonly store: FsStore;
   /** Workspace database that owns package, Goal, Material, and handoff authority. */
   readonly workspaceDb: WorkspaceDb;
-  /** Schema apply observes this one admitted Native peer through its own read set. */
-  readonly readNativeBackendHandoff?:
-    | ((attemptId: string) => ReturnType<typeof getWorkerBackendSession>)
-    | undefined;
+  /** Schema apply supplies its pinned peer; Main supplies a lazy named snapshot step. */
+  readonly readNativeBackendHandoff?: HandoffRead | undefined;
 }
 
 /**
@@ -62,7 +123,13 @@ export function createWorkerContextPackageAuthorityReader(
   input: WorkerContextPackageAuthorityReaderInput
 ): WorkerContextPackageAuthorityReader {
   const { coreDb, store, workspaceDb } = input;
-  const steps = workerContextAuthoritySteps(coreDb, store, workspaceDb, true);
+  const steps = workerContextAuthoritySteps(
+    coreDb,
+    store,
+    workspaceDb,
+    true,
+    input.readNativeBackendHandoff
+  );
   return {
     readSourceFile: (source) =>
       readOrNull(() => {
@@ -242,37 +309,52 @@ function workerContextAuthoritySteps(
         if (!environmentPackage) {
           return null;
         }
-        const attempts: SchedulerExecutionAttemptRecord[] = [];
+
         const scope = {
           workspaceId,
           threadId: environmentPackage.scope.threadId,
           turnId: environmentPackage.scope.turnId,
         };
-        const pages = synchronousLeafReads
-          ? [listSchedulerExecutionAttemptsForTurn(coreDb, scope)]
-          : readSchedulerExecutionAttemptPagesForTurn(coreDb, scope);
-        for (const page of pages) {
-          attempts.push(...page);
-          yield;
-        }
-        const leases = attempts
-          .filter(
-            (lease) =>
-              lease.launchId === environmentPackage.scope.launchId &&
-              lease.inputRef === packageSnapshotId
+        const currentAttempt = function* () {
+          const pages = synchronousLeafReads
+            ? [listSchedulerExecutionAttemptsForTurn(coreDb, scope)]
+            : readSchedulerExecutionAttemptPagesForTurn(coreDb, scope);
+          let id: string | null = null;
+          for (const page of pages) {
+            for (const lease of page) {
+              if (
+                lease.launchId !== launchId ||
+                lease.inputRef !== packageSnapshotId ||
+                isSchedulerExecutionBusyRefusal(lease)
+              )
+                continue;
+              if (id !== null) return null;
+              id = lease.attemptId;
+            }
+            yield;
+          }
+          return id;
+        };
+        const attemptId = yield* currentAttempt();
+        if (!attemptId) return null;
+        const handoff = readNativeBackendHandoff?.(attemptId);
+        if (!handoff) return null;
+        const deferred = 'next' in handoff;
+        const session = deferred ? yield* handoff : handoff;
+        if (deferred) {
+          const current = yield* readAgentEnvironmentPackage(
+            workspaceId,
+            packageSnapshotId,
+            launchId
+          );
+          if (
+            !current ||
+            current.scope.threadId !== scope.threadId ||
+            current.scope.turnId !== scope.turnId
           )
-          .filter((attempt) => !isSchedulerExecutionBusyRefusal(attempt));
-        if (leases.length !== 1) {
-          return null;
+            return null;
+          if ((yield* currentAttempt()) !== attemptId) return null;
         }
-        const attemptId = leases[0]!.attemptId;
-        const observed = readNativeBackendHandoff
-          ? { state: 'ready' as const, value: readNativeBackendHandoff(attemptId) }
-          : readNanoHostObservation(coreDb.dataRoot, (sqlite) =>
-              getWorkerBackendSession({ sqlite }, attemptId)
-            );
-        if (observed.state !== 'ready') return null;
-        const session = observed.value;
         if (
           !session ||
           session.workspaceId !== workspaceId ||

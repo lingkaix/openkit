@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { MessageChannel, Worker } from 'node:worker_threads';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { onTestFinished } from 'vitest';
@@ -19,6 +20,7 @@ import {
 } from '../auth/nanohost-transport-token-store.js';
 import { isRc2SandboxIngressSealed } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-settlements-records.js';
 import {
   type NanoHostRuntimeTargetEpochKernel,
   type NanoHostRuntimeTargetEpochStore,
@@ -66,6 +68,47 @@ type Command =
 
 function ready<Value>(value: Value) {
   return { state: 'ready', value } as const;
+}
+
+/** The product `nanohost.image-environment` snapshot: confirmed defaults, and audience rows when asked. */
+function readFixtureImageEnvironment(
+  sqlite: Database.Database,
+  input: {
+    readonly imageDigest: string | null;
+    readonly inputDigest: string;
+    readonly mode: 'defaults' | 'audience';
+  }
+) {
+  let digest = input.imageDigest;
+  if (!digest) {
+    const matches = drizzle(sqlite).all<{ imageDigest: string }>(
+      sql`SELECT DISTINCT image_digest AS imageDigest FROM worker_image_settlements WHERE input_digest=${input.inputDigest} AND outcome='success' AND native_environment_json IS NOT NULL LIMIT 2`
+    );
+    if (matches.length === 1) digest = matches[0]!.imageDigest;
+  }
+  const defaults = digest ? readAdmittedWorkerImageEnvironment({ sqlite }, digest) : null;
+  const rows =
+    !defaults || input.mode !== 'audience'
+      ? []
+      : (drizzle(
+          sqlite
+        ).all(sql`SELECT b.schema_version AS schemaVersion, h.schema_version AS harnessSchemaVersion, b.workspace_id AS workspaceId, b.thread_id AS threadId, b.participant_state AS participantState, b.cleanup_state AS cleanupState, h.lifecycle_state AS harnessState, s.lifecycle_state AS sandboxState, t.ready AS targetReady, t.physical_epoch AS physicalEpoch, s.origin_physical_epoch AS originEpoch,
+        b.native_environment_json AS environment, b.native_environment_applied AS applied FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id LEFT JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id WHERE b.native_environment_json IS NOT NULL`) as {
+          schemaVersion: unknown;
+          harnessSchemaVersion: unknown;
+          workspaceId: string;
+          threadId: string;
+          participantState: string | null;
+          cleanupState: string;
+          harnessState: string;
+          sandboxState: string | null;
+          targetReady: number | null;
+          physicalEpoch: string | null;
+          originEpoch: string | null;
+          environment: string;
+          applied: number;
+        }[]);
+  return { defaults, rows };
 }
 
 interface NanoHostFixtureOwner {
@@ -267,6 +310,16 @@ export function openNanoHostTestOwner(): NanoHostFixtureOwner {
         if (name === 'nanohost.ingress-sealed') {
           const sealed = params as { readonly incarnationId: string };
           return ready(isRc2SandboxIngressSealed({ sqlite: reader }, sealed.incarnationId));
+        }
+        if (name === 'nanohost.image-environment') {
+          const [input] = params as readonly [
+            {
+              readonly imageDigest: string | null;
+              readonly inputDigest: string;
+              readonly mode: 'defaults' | 'audience';
+            },
+          ];
+          return ready(readFixtureImageEnvironment(reader, input));
         }
         if (name === 'nanohost.runtime-target') {
           const target = params as { readonly targetId?: string };

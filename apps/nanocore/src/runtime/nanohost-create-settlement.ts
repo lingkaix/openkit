@@ -1,25 +1,20 @@
+import { isDeepStrictEqual } from 'node:util';
 import { isSealedTurnTerminal, TurnStatusSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { FsStore } from '../lib/store.js';
-import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
+
 import { readProduct } from '../storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
-  borrowAdmittedWorkspaceReadDb,
   type CoreDb,
   openAdmittedWorkspaceReadDb,
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from '../storage/db.js';
-import {
-  readDurableOriginalCommitByKey,
-  readDurableOriginalCommitByRequestId,
-} from '../storage/lifecycle-commit-p03.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
+
 import { isSandboxReadyByBinding } from '../storage/sandbox-allocation-read.js';
-import {
-  findNamedAgentEnvironmentPackageSnapshot,
-  findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync,
-} from './aep-snapshot-ledger.js';
+import { findNamedAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
   acceptSchedulerExecutionObservation,
   listOpenSchedulerExecutionAttempts,
@@ -53,9 +48,8 @@ import {
   createNanoHostInitialImageRequest,
   nanoHostIncarnationIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
-import {
+import type {
   getWorkerBackendSession,
-  readNanoHostCreatorForSession,
   readNanoHostOriginalPlacement,
 } from './worker-backend-session-records.js';
 import { getWorkerCheckpoint } from './worker-checkpoints.js';
@@ -72,60 +66,10 @@ import {
 } from './worker-storage-bindings.js';
 
 type CreateOccurrence = NonNullable<ReturnType<typeof readCreateOccurrence>>;
-type NativeRead = <Value>(read: (sqlite: Database.Database) => Value) => Value;
+
 type CreateRecoveryStorage = {
   readonly workerStorageBinding: WriteNanoHostStorageTransition;
   readonly writeStorageAttachment: WriteNanoHostStorageAttachment;
-};
-
-/** Reads one exact Create receipt. Historical observation uses the physical creator's receipt after reuse. */
-export function readCreateReceiptSubject(
-  coreDb: CoreDb,
-  attempt: SchedulerExecutionAttemptRecord,
-  readNative: NativeRead,
-  target: { readonly identityId: string; readonly targetId: string; readonly deploymentId: string },
-  requireOriginalPlacement = false,
-  deferPackageCheck?: DeferredCreatePackage
-) {
-  if (requireOriginalPlacement) {
-    const creator = readNative((sqlite) => {
-      const owner = { sqlite };
-      const anchor = getWorkerBackendSession(owner, attempt.attemptId);
-      if (
-        !anchor ||
-        anchor.workspaceId !== attempt.workspaceId ||
-        anchor.threadId !== attempt.threadId ||
-        anchor.turnId !== attempt.turnId ||
-        anchor.launchId !== attempt.launchId ||
-        anchor.sandboxBindingRef !== attempt.bindingRef ||
-        anchor.packageSnapshotId !== attempt.inputRef
-      )
-        return null;
-      return readNanoHostCreatorForSession(owner, anchor);
-    });
-    if (!creator) return null;
-    if (creator.attemptId !== attempt.attemptId)
-      attempt = requireSchedulerExecutionAttempt(coreDb, creator.attemptId);
-  }
-  const workspace = borrowAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
-  const anchor = readNative((sqlite) => getWorkerBackendSession({ sqlite }, attempt.attemptId));
-  const placement = requireOriginalPlacement
-    ? {
-        generation: readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId)?.generation,
-        original: readNative((sqlite) =>
-          readNanoHostOriginalPlacement({ sqlite }, `worker_backend_sessions:${attempt.attemptId}`)
-        ),
-      }
-    : null;
-  return readJournalCreateSubject(workspace, attempt, anchor, target, placement, deferPackageCheck);
-}
-type DeferredCreatePackage = {
-  resolved?: SchedulerExecutionAttemptRecord;
-  header?: {
-    readonly create: NonNullable<ReturnType<typeof readCreateOccurrence>>;
-    readonly anchor: NonNullable<ReturnType<typeof getWorkerBackendSession>>;
-    readonly laterEffect: boolean;
-  };
 };
 
 /** Verify the receipt against the selected Workspace journal and the exact physical session. */
@@ -137,8 +81,7 @@ export function readJournalCreateSubject(
   placementProof: {
     readonly generation: number | null | undefined;
     readonly original: ReturnType<typeof readNanoHostOriginalPlacement>;
-  } | null,
-  deferPackageCheck?: DeferredCreatePackage
+  } | null
 ) {
   if (workspace.workspaceId !== attempt.workspaceId) return null;
   const create = readCreateOccurrence(workspace, attempt);
@@ -181,11 +124,7 @@ export function readJournalCreateSubject(
       LIMIT 1
     `)
     .get(create.original.ref.execution.executionId, create.ordinal, attempt.attemptId);
-  if (deferPackageCheck) {
-    deferPackageCheck.resolved = attempt;
-    deferPackageCheck.header = { create, anchor, laterEffect: Boolean(laterEffect) };
-    return null;
-  }
+
   // A submitted Turn cannot be pre-grant. Its exact historical Create and placement
   // still prove the Stop subject without decoding its old package as a current input.
   const pkg =
@@ -212,45 +151,7 @@ export function readJournalCreateSubject(
   };
 }
 
-export type CreateReceiptSubject = NonNullable<ReturnType<typeof readCreateReceiptSubject>>;
-
-/** Off-loop async variant of {@link readCreateReceiptSubject} for control-loop callers. */
-export async function readCreateReceiptSubjectAsync(
-  coreDb: CoreDb,
-  attempt: SchedulerExecutionAttemptRecord,
-  readNative: NativeRead,
-  target: { readonly identityId: string; readonly targetId: string; readonly deploymentId: string },
-  requireOriginalPlacement = false
-): Promise<CreateReceiptSubject | null> {
-  const deferred: Parameters<typeof readCreateReceiptSubject>[5] = {};
-  readCreateReceiptSubject(coreDb, attempt, readNative, target, requireOriginalPlacement, deferred);
-  if (!deferred.resolved || !deferred.header) return null;
-  const { resolved, header } = deferred;
-  const pkg =
-    resolved.deadline === null
-      ? (
-          await findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync(
-            coreDb.dataRoot,
-            resolved.workspaceId,
-            header.anchor.launchId,
-            header.anchor.packageSnapshotId
-          )
-        )?.snapshot
-      : undefined;
-  const preGrant =
-    !!pkg &&
-    resolved.deadline === null &&
-    !header.laterEffect &&
-    (resolved.operationId === null ||
-      createNanoHostInitialImageRequest(header.anchor, resolved.attemptId, pkg).requestId ===
-        resolved.operationId);
-  return {
-    create: header.create,
-    anchor: header.anchor,
-    preGrant,
-    sandboxId: nanoHostIncarnationIdFromBackendSessionId(header.anchor.backendSessionId),
-  };
-}
+export type CreateReceiptSubject = NonNullable<ReturnType<typeof readJournalCreateSubject>>;
 
 /** Settles the original Create journal entry before any scheduler or Volume write. */
 async function settleCreateJournal(
@@ -300,7 +201,7 @@ type NativeCreateSettlement = {
   readonly subject: NativeCreateSubject;
   readonly outcome: CreateReceiptOutcome;
   readonly currentPhysicalEpoch: string;
-  readonly readNative: <Value>(read: (sqlite: Database.Database) => Value) => Value;
+
   readonly attachment?: AdmittedWorkerStorageAttachment;
   readonly transition?: WriteNanoHostStorageTransition | undefined;
   readonly recoveryStorage?: CreateRecoveryStorage;
@@ -316,7 +217,7 @@ export async function settleCreateReceipt(
 }
 
 async function applyAcknowledgedCreate(input: NativeCreateSettlement): Promise<void> {
-  const { coreDb, subject, outcome, currentPhysicalEpoch, readNative } = input;
+  const { coreDb, subject, outcome, currentPhysicalEpoch } = input;
   const { create, anchor } = subject;
   const attempt = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
   if (attempt.operationId !== create.requestId || attempt.phase === 'closed') return;
@@ -328,9 +229,9 @@ async function applyAcknowledgedCreate(input: NativeCreateSettlement): Promise<v
     fenceRef: null,
     outcomeRef: null,
   });
-  const binding = readNative((sqlite) =>
-    getWorkerStorageBinding({ sqlite }, { storageRef: create.storageRef })
-  );
+  const binding = await requireNanoHostSnapshot(coreDb, 'nanohost.storage-binding-by-ref', {
+    storageRef: create.storageRef,
+  });
   if (binding?.attachmentGeneration === create.generation && binding.state === 'attached') {
     if (
       binding.workspaceId !== anchor.workspaceId ||
@@ -456,17 +357,20 @@ export async function retainCreateEpochHold(
     current.bindingRef !== attempt.bindingRef
   )
     return;
-  const fence = readAppliedNanoHostPhysicalEpochFence(
-    coreDb,
+  const fence = await requireNanoHostSnapshot(coreDb, 'nanohost.physical-epoch-fence', [
     {
       deploymentId,
       runtimeTargetId,
       physicalEpoch: originPhysicalEpoch,
       minimumGeneration: subject.create.connectionGeneration,
     },
-    current.fenceRef
-  );
-  if (!fence) return;
+    current.fenceRef,
+  ]);
+  if (
+    !fence ||
+    !isDeepStrictEqual(requireSchedulerExecutionAttempt(coreDb, attempt.attemptId), current)
+  )
+    return;
   const recordedFence = await acceptSchedulerExecutionObservation(coreDb, {
     ...schedulerExecutionCorrelation(current),
     disposition: current.disposition,
@@ -531,43 +435,37 @@ async function holdUnprovedCreate(
 
 /** Reads an exact closed disposition before acknowledging retirement of a retained key. */
 export function mayRetireCreateReceipt(
-  coreDb: CoreDb,
+  workspace: WorkspaceDb,
   attempt: SchedulerExecutionAttemptRecord,
   subject: CreateReceiptSubject,
-  readNative: <Value>(read: (sqlite: Database.Database) => Value) => Value
+  sqlite: Database.Database
 ): boolean {
   if (attempt.phase !== 'closed' || subject.anchor.state !== 'cleaned') return false;
-  const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
-  try {
-    const occurrence = subject.create.original;
-    const owner = occurrence.ref.execution.owner;
-    const root = readExecutionJournalRoot(workspace, occurrence.ref.execution);
-    const status = TurnStatusSchema.safeParse(
-      readProduct(workspace.sqlite, owner, 'turn', attempt.turnId)?.record.status
-    );
-    if (
-      root.phase !== 'closed' ||
-      !status.success ||
-      !isSealedTurnTerminal(status.data) ||
-      getWorkerCheckpoint(workspace, attempt.workspaceId, attempt.threadId, attempt.turnId)
-    )
-      return false;
-    if (!hasRetainedCreateDisposition(workspace, occurrence, attempt.fenceRef)) return false;
-    const binding = readNative((sqlite) =>
-      getWorkerStorageBinding({ sqlite }, { storageRef: subject.create.storageRef })
-    );
-    return (
-      !!binding &&
-      binding.workspaceId === subject.anchor.workspaceId &&
-      binding.deploymentId === subject.anchor.deploymentId &&
-      binding.runtimeTargetId === subject.anchor.runtimeTargetId &&
-      (binding.attachmentGeneration > subject.create.generation ||
-        (binding.attachmentGeneration === subject.create.generation &&
-          (binding.state === 'idle' || binding.currentSandboxBindingRef !== attempt.bindingRef)))
-    );
-  } finally {
-    workspace.sqlite.close();
-  }
+
+  const occurrence = subject.create.original;
+  const owner = occurrence.ref.execution.owner;
+  const root = readExecutionJournalRoot(workspace, occurrence.ref.execution);
+  const status = TurnStatusSchema.safeParse(
+    readProduct(workspace.sqlite, owner, 'turn', attempt.turnId)?.record.status
+  );
+  if (
+    root.phase !== 'closed' ||
+    !status.success ||
+    !isSealedTurnTerminal(status.data) ||
+    getWorkerCheckpoint(workspace, attempt.workspaceId, attempt.threadId, attempt.turnId)
+  )
+    return false;
+  if (!hasRetainedCreateDisposition(workspace, occurrence, attempt.fenceRef)) return false;
+  const binding = getWorkerStorageBinding({ sqlite }, { storageRef: subject.create.storageRef });
+  return (
+    !!binding &&
+    binding.workspaceId === subject.anchor.workspaceId &&
+    binding.deploymentId === subject.anchor.deploymentId &&
+    binding.runtimeTargetId === subject.anchor.runtimeTargetId &&
+    (binding.attachmentGeneration > subject.create.generation ||
+      (binding.attachmentGeneration === subject.create.generation &&
+        (binding.state === 'idle' || binding.currentSandboxBindingRef !== attempt.bindingRef)))
+  );
 }
 
 /** Resumes same-Epoch no-delivery retirement using the original reservation and immutable failed step. */
@@ -662,12 +560,12 @@ export async function retirePreGrantCreate(
 }
 
 /** Proves that the current Turn already consumed and applied this exact Create. */
-function hasAppliedLiveCreate(
-  coreDb: CoreDb,
+export function hasAppliedLiveCreate(
+  workspace: WorkspaceDb,
   attempt: SchedulerExecutionAttemptRecord,
   subject: CreateReceiptSubject,
   currentPhysicalEpoch: string,
-  readNative: NativeRead
+  sqlite: Database.Database
 ): boolean {
   const { create, anchor } = subject;
   if (
@@ -676,12 +574,12 @@ function hasAppliedLiveCreate(
     create.originPhysicalEpoch !== currentPhysicalEpoch
   )
     return false;
-  const { binding, sandboxReady } = readNative((sqlite) => ({
+  const { binding, sandboxReady } = {
     binding: getWorkerStorageBinding({ sqlite }, { storageRef: create.storageRef }),
     sandboxReady:
       anchor.sandboxBindingRef !== null &&
       isSandboxReadyByBinding(sqlite, anchor.sandboxBindingRef),
-  }));
+  };
   if (
     !sandboxReady ||
     binding?.state !== 'attached' ||
@@ -694,13 +592,9 @@ function hasAppliedLiveCreate(
     binding.currentSandboxBindingRef !== anchor.sandboxBindingRef
   )
     return false;
-  const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
-  try {
-    const original = readExecutionJournalInvocation(workspace, create.original.ref);
-    return readCreateSettlementDecision(workspace, original) === 'created';
-  } finally {
-    workspace.sqlite.close();
-  }
+
+  const original = readExecutionJournalInvocation(workspace, create.original.ref);
+  return readCreateSettlementDecision(workspace, original) === 'created';
 }
 
 /** Supplies bounded lookup correlation and exact retirement proof to authenticated transport. */
@@ -717,7 +611,7 @@ export const bindCreateReceiptRecovery =
     coreDb,
     target,
     currentPhysicalEpoch,
-    readNative,
+
     retained,
     seen,
     budget,
@@ -725,22 +619,9 @@ export const bindCreateReceiptRecovery =
   }) => {
     if (exactRequestId) {
       if (!journalOriginalCreate) return { queries: [], ackRequestIds: [] };
-      const intent = readNative((sqlite) => {
-        const original = readDurableOriginalCommitByKey(sqlite, `create:${exactRequestId}`);
-        if (!original) return null;
-        const retained = JSON.parse(original.intentJson) as {
-          attemptId?: string;
-          originPhysicalEpoch?: string;
-          sandboxRuntimeId?: string;
-          storageRef?: string;
-          attachmentGeneration?: number;
-        };
-        const placement = retained.attemptId
-          ? getWorkerBackendSession({ sqlite }, retained.attemptId)?.originalPlacement
-          : undefined;
-        if (placement && placement.incarnationId !== retained.sandboxRuntimeId) return null;
-        return retained;
-      });
+      const intent = await requireNanoHostSnapshot(coreDb, 'nanohost.create-intent', [
+        exactRequestId,
+      ]);
       if (
         !intent?.attemptId ||
         !intent.originPhysicalEpoch ||
@@ -788,7 +669,7 @@ export const bindCreateReceiptRecovery =
                 subject,
                 outcome,
                 currentPhysicalEpoch,
-                readNative,
+
                 recoveryStorage,
               });
             },
@@ -802,10 +683,7 @@ export const bindCreateReceiptRecovery =
     const unackedRetained: (typeof retained)[number][] = [];
     for (const key of retained) {
       try {
-        const durableCommit = readNative((sqlite) =>
-          readDurableOriginalCommitByRequestId(sqlite, key.requestId)
-        );
-        if (durableCommit?.originalKey.startsWith('create-settle:')) {
+        if (await requireNanoHostSnapshot(coreDb, 'nanohost.create-settled', [key.requestId])) {
           ackRequestIds.push(key.requestId);
           continue;
         }
@@ -823,17 +701,25 @@ export const bindCreateReceiptRecovery =
       if (queries.length >= budget) break;
       if (isRestartHeld?.(attempt.attemptId)) continue;
       if (attempt.backendId !== 'nanohost' || attempt.deadline !== null) continue;
-      let subject: ReturnType<typeof readCreateReceiptSubject>;
+      let subject: CreateReceiptSubject | null;
       try {
-        subject = readCreateReceiptSubject(coreDb, attempt, readNative, target);
-        // A live producer can still be preparing Bridge Open after it acknowledges Create.
-        // Leave the receipt retained for ordinary retirement once the Turn closes.
+        const proof = await requireNanoHostSnapshot(
+          coreDb,
+          'nanohost.core-workspace-create-proof',
+          [attempt.workspaceId, attempt, target.targetId, currentPhysicalEpoch, 'applied']
+        );
         if (
-          subject &&
-          subject.create.requestId === attempt.operationId &&
-          hasAppliedLiveCreate(coreDb, attempt, subject, currentPhysicalEpoch, readNative)
+          !proof ||
+          proof.subject.anchor.deploymentId !== target.deploymentId ||
+          proof.subject.create.identityId !== target.identityId ||
+          isRestartHeld?.(attempt.attemptId) ||
+          !isDeepStrictEqual(requireSchedulerExecutionAttempt(coreDb, attempt.attemptId), attempt)
         )
           continue;
+        subject = proof.subject;
+        // A live producer can still be preparing Bridge Open after it acknowledges Create.
+        // Leave the receipt retained for ordinary retirement once the Turn closes.
+        if (subject && subject.create.requestId === attempt.operationId && proof.applied) continue;
       } catch {
         // This occurrence has no readable exact lineage. Other attempts retain their own lookup.
         continue;
@@ -878,7 +764,7 @@ export const bindCreateReceiptRecovery =
             subject,
             outcome,
             currentPhysicalEpoch,
-            readNative,
+
             recoveryStorage,
           }),
         };
@@ -906,10 +792,17 @@ export const bindCreateReceiptRecovery =
       try {
         const attempt = requireSchedulerExecutionAttempt(coreDb, key.attemptId);
         if (attempt.phase !== 'closed' || attempt.backendId !== 'nanohost') continue;
-        const subject = readCreateReceiptSubject(coreDb, attempt, readNative, target);
+        const proof = await requireNanoHostSnapshot(
+          coreDb,
+          'nanohost.core-workspace-create-proof',
+          [attempt.workspaceId, attempt, target.targetId, currentPhysicalEpoch, 'retire']
+        );
         if (
-          subject?.create.requestId === key.requestId &&
-          mayRetireCreateReceipt(coreDb, attempt, subject, readNative)
+          proof?.retired &&
+          proof.subject.anchor.deploymentId === target.deploymentId &&
+          proof.subject.create.identityId === target.identityId &&
+          proof.subject.create.requestId === key.requestId &&
+          isDeepStrictEqual(requireSchedulerExecutionAttempt(coreDb, attempt.attemptId), attempt)
         )
           ackRequestIds.push(key.requestId);
       } catch {

@@ -583,7 +583,10 @@ describe('Notebook publication through existing Audit and command receipts', () 
     expect(
       f.workspaceDb.sqlite
         .prepare(
-          'SELECT command_name AS command, response_kind AS kind FROM idempotency_requests ORDER BY command_name'
+          `SELECT command_name AS command, response_kind AS kind
+           FROM idempotency_requests
+           WHERE command_name <> 'core-write.receipt'
+           ORDER BY command_name`
         )
         .all()
     ).toEqual([

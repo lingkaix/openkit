@@ -758,7 +758,7 @@ it('applies only a reviewed complete schema report and respects an existing exte
   const unauthorized = await call('knowledge.schema.apply', reader, applyInput);
   expect(unauthorized.response.status).toBe(403);
 
-  const competing = getControlStoreWorkerClient().tryFreezeWorkspace(
+  const competing = await getControlStoreWorkerClient().tryFreezeWorkspace(
     dataRoot,
     workspace.id,
     () => []

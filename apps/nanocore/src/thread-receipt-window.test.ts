@@ -148,20 +148,21 @@ function observeHistory() {
 /** Arms only after User initialization, so the later native OPEN is the publication cut. */
 function atPublication(action: () => Promise<void>) {
   const client = getControlStoreWorkerClient();
-  const initialized = serverOwnerBindings.openInitializedUserReadDb;
+  const initialize = serverOwnerBindings.initializeUserStorage;
   const open = client.open.bind(client);
   let reached = false;
-  vi.spyOn(serverOwnerBindings, 'openInitializedUserReadDb').mockImplementation((...args) =>
-    initialized(...args)?.then(async (db) => {
+  vi.spyOn(serverOwnerBindings, 'initializeUserStorage').mockImplementation(
+    async (worker, dataRoot, userId) => {
+      const result = await initialize(worker, dataRoot, userId);
       const spy = vi.spyOn(client, 'open').mockImplementation(async (...opening) => {
-        const result = await open(...opening);
+        const opened = await open(...opening);
         spy.mockRestore();
         reached = true;
         await action();
-        return result;
+        return opened;
       });
-      return db;
-    })
+      return result;
+    }
   );
   return () => reached;
 }
@@ -189,14 +190,21 @@ describe('bounded receipt public operation contract', () => {
     const selection = [eligible[40]!, excluded[0]!, eligible[41]!];
     const legacy = await full();
     const lookup = vi.spyOn(store, 'getThreadItem');
-    const open = serverOwnerBindings.openInitializedUserReadDb;
+    const client = getControlStoreWorkerClient();
+    const read = client.readUserSnapshot.bind(client);
     let beforeOpening: string[] = [];
     let openingCalls = 0;
-    vi.spyOn(serverOwnerBindings, 'openInitializedUserReadDb').mockImplementation((...args) => {
-      beforeOpening = lookup.mock.calls.map((call) => call[2]);
-      openingCalls = lookup.mock.calls.length;
-      return open(...args);
-    });
+    let recorded = false;
+    vi.spyOn(client, 'readUserSnapshot').mockImplementation(
+      (dataRoot, userId, queryName, params) => {
+        if (queryName === 'user.thread-membership' && !recorded) {
+          recorded = true;
+          beforeOpening = lookup.mock.calls.map((call) => call[2]);
+          openingCalls = lookup.mock.calls.length;
+        }
+        return read(dataRoot, userId, queryName, params);
+      }
+    );
     expect(await body('thread.read-state', selection)).toEqual(restricted(legacy, selection));
     expect(beforeOpening).toEqual(expect.arrayContaining(selection));
     const afterOpening = lookup.mock.calls.slice(openingCalls).map((call) => call[2]);
@@ -289,13 +297,16 @@ describe('bounded receipt public operation contract', () => {
 
   it('filters a selected message that loses eligibility during real native read opening', async () => {
     const target = eligible[30]!;
-    const open = serverOwnerBindings.openInitializedUserReadDb;
+    const client = getControlStoreWorkerClient();
+    const read = client.readUserSnapshot.bind(client);
     let reached = false;
-    vi.spyOn(serverOwnerBindings, 'openInitializedUserReadDb').mockImplementation((...args) =>
-      open(...args)?.then(async (db) => {
-        await store.updateItem(target, { text: ' ' });
-        reached = true;
-        return db;
+    vi.spyOn(client, 'readUserSnapshot').mockImplementation((dataRoot, userId, queryName, params) =>
+      read(dataRoot, userId, queryName, params).then(async (result) => {
+        if (queryName === 'user.thread-membership') {
+          await store.updateItem(target, { text: ' ' });
+          reached = true;
+        }
+        return result;
       })
     );
     try {
@@ -330,7 +341,8 @@ describe('bounded receipt public operation contract', () => {
   for (const operation of ['thread.read-state', 'thread.mark-read'] as const) {
     it(`rechecks current Thread admission after native opening for ${operation}`, async () => {
       const before = await full();
-      const open = serverOwnerBindings.openInitializedUserReadDb;
+      const client = getControlStoreWorkerClient();
+      const read = client.readUserSnapshot.bind(client);
       const getThread = store.getThread.bind(store);
       let revoked = false;
       let refused = false;
@@ -343,12 +355,24 @@ describe('bounded receipt public operation contract', () => {
         }
         return result;
       });
-      vi.spyOn(serverOwnerBindings, 'openInitializedUserReadDb').mockImplementation((...args) =>
-        open(...args)?.then(async (db) => {
-          revoked = true;
-          return db;
-        })
-      );
+      if (operation === 'thread.mark-read') {
+        const initialize = serverOwnerBindings.initializeUserStorage;
+        vi.spyOn(serverOwnerBindings, 'initializeUserStorage').mockImplementation(
+          async (worker, dataRoot, userId) => {
+            const result = await initialize(worker, dataRoot, userId);
+            revoked = true;
+            return result;
+          }
+        );
+      } else {
+        vi.spyOn(client, 'readUserSnapshot').mockImplementation(
+          (dataRoot, userId, queryName, params) =>
+            read(dataRoot, userId, queryName, params).then((result) => {
+              if (queryName === 'user.thread-membership') revoked = true;
+              return result;
+            })
+        );
+      }
       // Current admission may hide an inaccessible Thread as not found.
       expect([403, 404]).toContain((await request(operation, [eligible[34]!])).status);
       expect(refused).toBe(true);

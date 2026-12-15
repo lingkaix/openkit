@@ -1169,7 +1169,7 @@ export interface WorkerGovernanceBackend extends ExecutionBackend {
   readSteerAvailability?(
     packageSnapshotId: string,
     target: TaskSteerRunTarget
-  ): TaskSteerAvailability;
+  ): TaskSteerAvailability | Promise<TaskSteerAvailability>;
   /** Exact live input through the existing private Harness operation and consumer acknowledgement. */
   steerTurn?(
     packageSnapshotId: string,

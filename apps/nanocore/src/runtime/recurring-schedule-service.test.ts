@@ -114,7 +114,8 @@ it.each(['pause', 'stop', 'withdraw authority'] as const)(
       ]);
       expect(service.runOnce()).toBe(running);
       expect(
-        getControlStoreWorkerClient().tryFreezeWorkspace(f.root, f.workspaceId, () => []).status
+        (await getControlStoreWorkerClient().tryFreezeWorkspace(f.root, f.workspaceId, () => []))
+          .status
       ).toBe('busy');
       if (change === 'pause') paused = true;
       if (change === 'stop') service.stop();
@@ -208,7 +209,11 @@ it('allows a healthy sibling and maintenance to progress while the selected Work
   });
   const target = await f.store.createThread(sibling.id, 'Healthy');
   const healthy = await f.enable({ workspaceId: sibling.id, threadId: target.id });
-  const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(f.root, f.workspaceId, () => []);
+  const freeze = await getControlStoreWorkerClient().tryFreezeWorkspace(
+    f.root,
+    f.workspaceId,
+    () => []
+  );
   if (freeze.status !== 'frozen') throw new Error('Workspace not frozen');
   const service = f.start();
   try {

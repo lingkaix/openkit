@@ -29,7 +29,11 @@ it('ORACLE S7 refuses logical Workspace effects in Core while sibling Core publi
       .prepare('SELECT * FROM workspace_registry WHERE workspace_id=?')
       .get(target.id);
     expect(before).toBeUndefined();
-    const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, target.id, () => []);
+    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
+      dataRoot,
+      target.id,
+      () => []
+    );
     expect(frozen.status).toBe('frozen');
     if (frozen.status !== 'frozen') throw new Error('Expected actual target freeze.');
     releaseFreeze = frozen.release;
@@ -137,7 +141,11 @@ it('ORACLE S7 retains the logical Core target and its distinct original parent t
     expect(parent).not.toBeNull();
     await parent;
     for (const workspaceId of [target.id, original.id]) {
-      const cut = getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, workspaceId, () => []);
+      const cut = await getControlStoreWorkerClient().tryFreezeWorkspace(
+        dataRoot,
+        workspaceId,
+        () => []
+      );
       if (cut.status === 'frozen') cuts.push(cut.release);
       expect(cut.status).toBe('busy');
     }
@@ -150,7 +158,11 @@ it('ORACLE S7 retains the logical Core target and its distinct original parent t
         .get(target.id)
     ).toBe('active');
     for (const workspaceId of [target.id, original.id]) {
-      const cut = getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, workspaceId, () => []);
+      const cut = await getControlStoreWorkerClient().tryFreezeWorkspace(
+        dataRoot,
+        workspaceId,
+        () => []
+      );
       if (cut.status === 'frozen') cuts.push(cut.release);
       expect(cut.status).toBe('frozen');
     }

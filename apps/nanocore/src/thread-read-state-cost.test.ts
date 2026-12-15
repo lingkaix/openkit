@@ -135,13 +135,14 @@ describe('receipt cost and current-source preservation', () => {
   });
 
   it('does not publish a selected target that becomes empty during native opening', async () => {
-    const original = serverOwnerBindings.openInitializedUserReadDb;
+    const initialize = serverOwnerBindings.initializeUserStorage;
     const target = eligible[1]!;
-    vi.spyOn(serverOwnerBindings, 'openInitializedUserReadDb').mockImplementation((...args) =>
-      original(...args)?.then(async (db) => {
+    vi.spyOn(serverOwnerBindings, 'initializeUserStorage').mockImplementation(
+      async (client, dataRoot, userId) => {
+        const result = await initialize(client, dataRoot, userId);
         await store.updateItem(target, { text: ' ' });
-        return db;
-      })
+        return result;
+      }
     );
     try {
       await expect(markThreadRead({ ...owner(), itemIds: [target] })).rejects.toMatchObject({
@@ -157,12 +158,13 @@ describe('receipt cost and current-source preservation', () => {
   });
 
   it('projects current eligibility after an awaited native open', async () => {
-    const original = serverOwnerBindings.openInitializedUserReadDb;
+    const client = getControlStoreWorkerClient();
+    const read = client.readUserSnapshot.bind(client);
     const target = eligible[2]!;
-    vi.spyOn(serverOwnerBindings, 'openInitializedUserReadDb').mockImplementation((...args) =>
-      original(...args)?.then(async (db) => {
-        await store.updateItem(target, { text: ' ' });
-        return db;
+    vi.spyOn(client, 'readUserSnapshot').mockImplementation((dataRoot, userId, queryName, params) =>
+      read(dataRoot, userId, queryName, params).then(async (result) => {
+        if (queryName === 'user.thread-membership') await store.updateItem(target, { text: ' ' });
+        return result;
       })
     );
     try {
@@ -178,19 +180,20 @@ describe('receipt cost and current-source preservation', () => {
 
   it('rechecks admission at the last awaited native opening before publication', async () => {
     const client = getControlStoreWorkerClient();
-    const initialized = serverOwnerBindings.openInitializedUserReadDb;
+    const initialize = serverOwnerBindings.initializeUserStorage;
     const original = client.open.bind(client);
     let revoked = false;
-    vi.spyOn(serverOwnerBindings, 'openInitializedUserReadDb').mockImplementation((...args) =>
-      initialized(...args)?.then(async (db) => {
-        // Arm only after initialization: a warm User may not need an initial OPEN.
+    vi.spyOn(serverOwnerBindings, 'initializeUserStorage').mockImplementation(
+      async (worker, dataRoot, userId) => {
+        const result = await initialize(worker, dataRoot, userId);
+        // Arm only after initialization, so the later open is the publication cut.
         vi.spyOn(client, 'open').mockImplementation(async (...openArgs) => {
-          const result = await original(...openArgs);
+          const opened = await original(...openArgs);
           revoked = true;
-          return result;
+          return opened;
         });
-        return db;
-      })
+        return result;
+      }
     );
     const target = eligible[3]!;
     await expect(
@@ -209,21 +212,22 @@ describe('receipt cost and current-source preservation', () => {
 
   it('rejects a target that loses eligibility at the publication opening', async () => {
     const client = getControlStoreWorkerClient();
-    const initialized = serverOwnerBindings.openInitializedUserReadDb;
+    const initialize = serverOwnerBindings.initializeUserStorage;
     const original = client.open.bind(client);
     const target = eligible[4]!;
     let changed = false;
-    vi.spyOn(serverOwnerBindings, 'openInitializedUserReadDb').mockImplementation((...args) =>
-      initialized(...args)?.then(async (db) => {
+    vi.spyOn(serverOwnerBindings, 'initializeUserStorage').mockImplementation(
+      async (worker, dataRoot, userId) => {
+        const result = await initialize(worker, dataRoot, userId);
         const opening = vi.spyOn(client, 'open').mockImplementation(async (...openArgs) => {
-          const result = await original(...openArgs);
+          const opened = await original(...openArgs);
           opening.mockRestore();
           await store.updateItem(target, { text: ' ' });
           changed = true;
-          return result;
+          return opened;
         });
-        return db;
-      })
+        return result;
+      }
     );
     try {
       await expect(markThreadRead({ ...owner(), itemIds: [target] })).rejects.toMatchObject({

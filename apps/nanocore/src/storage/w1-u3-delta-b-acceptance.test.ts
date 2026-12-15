@@ -487,7 +487,7 @@ it('UB13 R8: a standalone handoff retry cannot expose another object without Syn
   });
   const admitted = await build(f);
   await expect(f.sync(1, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
-  expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
   expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toBeDefined();
   const sibling = '4'.repeat(64);
   await f.exchange.upsertDesiredObject(targetId, { ...image, id: sibling });
@@ -601,7 +601,7 @@ it('UB7 R10: an accepted image.build cannot bypass the handoff by omitting optio
   );
   if (!admitted.ok) return;
   await f.sync(1, admitted.value.revision, success({ digest: imageDigest }));
-  expect(f.receipt()).toBeNull();
+  expect(await f.receipt()).toBeNull();
   const outbox = f.core.sqlite
     .prepare('SELECT state FROM host_native_handoff_outbox WHERE object_id=?')
     .pluck()
@@ -638,7 +638,7 @@ it('UB8 R10: Native does not accept the correct acquisition digest for a differe
     objectId,
     handoffKind: 'image-prepared',
   });
-  expect.soft(f.receipt()?.requestId).toBeUndefined();
+  expect.soft((await f.receipt())?.requestId).toBeUndefined();
   expect(!!f.object(objectId)?.settlementMeta?.completedNativeHandoff).toBe(false);
 });
 

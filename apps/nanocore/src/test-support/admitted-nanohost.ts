@@ -4,6 +4,7 @@ import { prepareNanoHostOwner } from '../app.js';
 import type { CreateConfiguredTurnExecutorOptions } from '../runtime/turn-executor-factory.js';
 import type { WorkerGovernanceTurnExecutorOptions } from '../runtime/worker-governance-turn-executor.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import type { CoreWriteReadQueryMap, NanoHostSnapshotQuery } from '../storage/core-write-reads.js';
 import { type CoreDb, serverStoragePath } from '../storage/db.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
@@ -107,6 +108,30 @@ export async function readAdmittedBackendSession(
 }
 
 /**
+ * Reads one named NanoHost snapshot through the admitted owner.
+ * A missing owner or an unready snapshot throws. A ready null is a missing row.
+ */
+export async function readAdmittedNanoHostNamed<Name extends NanoHostSnapshotQuery>(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  name: Name,
+  params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+): Promise<CoreWriteReadQueryMap[Name]['result']> {
+  const owner = currentAdmittedTestNanoHostOwner(coreDb);
+  if (!owner) throw new Error('NanoHost fixture read: missing');
+  const result = await owner.readSnapshot(name, params);
+  switch (result.state) {
+    case 'ready':
+      return result.value;
+    case 'unavailable':
+      throw new Error(`NanoHost fixture read: ${result.reason}`);
+    default: {
+      const unreachable: never = result;
+      throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
+    }
+  }
+}
+
+/**
  * The callback reader is not an admitted owner read.
  * A zero-argument callback is the readiness fence; callers use `assertAdmittedNanoHostReady`.
  * A callback that needs rows needs a named snapshot.
@@ -175,6 +200,27 @@ export function readAdmittedNanoHostAggregate<Row>(
   });
   try {
     return sqlite.prepare(sql).get() as Row;
+  } finally {
+    sqlite.close();
+  }
+}
+
+/**
+ * Assertion-only read of NanoHost rows that have no named snapshot:
+ * harness operation and result bytes, a runtime target, and sandbox or volume rows.
+ * Opens a separate read-only handle, runs the read, and closes it.
+ * The result feeds expect() only. Do not pass it into product input or expectedRecovery.
+ */
+export function withNanoHostEvidence<Value>(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  read: (sqlite: Database.Database) => Value
+): Value {
+  const sqlite = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+    readonly: true,
+    fileMustExist: true,
+  });
+  try {
+    return read(sqlite);
   } finally {
     sqlite.close();
   }

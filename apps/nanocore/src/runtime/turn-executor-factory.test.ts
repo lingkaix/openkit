@@ -981,10 +981,8 @@ async function publishTestNanoHostWorkerFinal(
   const owner = currentAdmittedTestNanoHostOwner(coreDb);
   if (!original || !owner) throw new Error('Fixture final has no original Core grant or admitted owner.');
   // The Worker presents the control token issued to its Sandbox; the route admits only its hash.
-  const tokenHash = await readAdmittedTestNanoHostSettled(
-    coreDb,
-    (sqlite) => readNanoHostRecoveryLease(sqlite, original.lease).attempt.workerControlTokenHash
-  );
+  const submitted = await requireNanoHostExecutionAttempt(coreDb, attemptId);
+  const tokenHash = submitted.workerControlTokenHash;
   if (!tokenHash) throw new Error('Fixture final has no issued Worker control token.');
   await owner.workerControlFinalStatus({
     lineage: nanoHostWorkerLineage(original),
@@ -1701,7 +1699,7 @@ async function retainFixtureOriginalCreate(
 ) {
   const { nanoHostCreateReservationRef } = await import('./execution-journal.js');
   const { pinNanoHostOriginalReservation } = await import('./worker-backend-session-records.js');
-  const { readCreateReceiptSubject } = await import('./nanohost-create-settlement.js');
+  const { requireNanoHostSnapshot } = await import('../storage/nanohost-observation.js');
   const bindingRef = storage.currentSandboxBindingRef!;
   expect(bindingRef).toBe('sandbox-binding-capacity-guard');
   const attempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
@@ -1746,10 +1744,15 @@ async function retainFixtureOriginalCreate(
     control: { ...intent.control, authorityRefs: intent.control.authorityRefs.map((ref) =>
       ref === reservation('prepared') ? reservation('requested') : ref) },
   });
-  const subject = readCreateReceiptSubject(coreDb, attempt, (read) => readAdmittedTestNanoHost(coreDb, read), {
-    identityId: 'identity_capacity_guard', deploymentId: storage.deploymentId, targetId: storage.runtimeTargetId,
-  }, true);
-  expect(subject?.create.requestId).toBe(requestId);
+  const current = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
+  const proof = await requireNanoHostSnapshot(coreDb, 'nanohost.core-workspace-create-proof', [
+    current.workspaceId,
+    current,
+    storage.runtimeTargetId,
+    originPhysicalEpoch,
+    'observe',
+  ]);
+  expect(proof?.subject.create.requestId).toBe(requestId);
 }
 
 /** Attaches a modeled `NanoHostObjectExchange` in-place so late `.effect` overrides still intercept object calls. */
@@ -14097,7 +14100,7 @@ describe('createConfiguredTurnExecutor', () => {
           ),
           triggerActor: { kind: 'user', id: ownerUserId },
         });
-        const submitted = submitTestNanoHostWorkerLease(
+        const submitted = await submitTestNanoHostWorkerLease(
           coreDb,
           entry,
           'fixture-terminal-inspection-binding',
@@ -22079,7 +22082,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           });
           const revision = readPublishedWorkspaceRevision(coreDb, workspace.id);
           const client = getControlStoreWorkerClient();
-          const freeze = client.tryFreezeWorkspace(coreDb.dataRoot, workspace.id, () => []);
+          const freeze = await client.tryFreezeWorkspace(coreDb.dataRoot, workspace.id, () => []);
           if (freeze.status !== 'frozen') throw new Error('Idle test Workspace must freeze.');
           try {
             await client.workspaceDeletion(
@@ -23913,7 +23916,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         }
         expect(nativeStorage.value.owner.receiveEffectResult).toEqual(expect.any(Function));
         expect(nativeStorage.value.owner.receiveEffectResult).not.toBe(receiverBeforeBackup);
-        const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+        const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
           dataRoot,
           DEMO_WORKSPACE_ID,
           () => []

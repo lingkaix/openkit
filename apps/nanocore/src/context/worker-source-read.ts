@@ -17,12 +17,12 @@ import {
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
 import type { FsStore } from '../lib/store.js';
 import { readAuthorizedWorkspaceNotebookPages } from '../retrieval-knowledge-adapter.js';
-import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-records.js';
+
 import { findSchedulerAdmissionForWorkerLineage } from '../scheduler-records.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import { launchForTurn } from '../storage/turn-launch-records.js';
 import {
   getWorkspaceMaterial,
@@ -43,12 +43,11 @@ import type { MediaByteSource } from './media-process.js';
 import { PdfTextLayerEvidenceSchema } from './pdf-text-layer.js';
 import { prepareTurnFileSourceInputs } from './turn-source-files.js';
 import { isWeavonPlainRepresentationId, weavonFormatForMediaType } from './weavon-document-text.js';
-import { createWorkerContextPackageAuthorityReader } from './worker-context-authorities.js';
-import {
-  readWorkerContextPackageTrace,
-  type WorkerContextPackageKnowledgeSelection,
-  type WorkerContextPackageSourceFile,
-  type WorkerContextPackageSourceFileInput,
+import { readCurrentWorkerContextTrace } from './worker-context-authorities.js';
+import type {
+  WorkerContextPackageKnowledgeSelection,
+  WorkerContextPackageSourceFile,
+  WorkerContextPackageSourceFileInput,
 } from './worker-context-package.js';
 
 type Coverage =
@@ -85,7 +84,16 @@ export async function resolveCurrentWorkerSource(
   inventoryPath: string
 ) {
   const { scope } = input.environmentPackage;
-  const admit = (source?: WorkerContextPackageSourceFile) => {
+  const admit = async (source?: WorkerContextPackageSourceFile) => {
+    input.signal?.throwIfAborted();
+    input.requireAdmission?.();
+    const final = await requireNanoHostSnapshot(input.coreDb, 'nanohost.worker-final', [
+      {
+        ...scope,
+        packageSnapshotId: input.environmentPackage.snapshotId,
+        requestId: scope.requestId ?? null,
+      },
+    ]);
     input.signal?.throwIfAborted();
     input.requireAdmission?.();
     const turn = input.store.getTurnById(scope.turnId);
@@ -101,16 +109,7 @@ export async function resolveCurrentWorkerSource(
       launchForTurn(input.workspaceDb.sqlite, turn) !== scope.launchId ||
       turn.agentId !== input.environmentPackage.agent.agentId ||
       !currentSchedulerAdmissionWorkspaceAuthority(input.coreDb, admission, 'thread.read', true) ||
-      requireNanoHostObservation(input.coreDb, (sqlite) =>
-        getWorkerControlAcceptedFinalStatus(
-          { sqlite },
-          {
-            ...scope,
-            packageSnapshotId: input.environmentPackage.snapshotId,
-            requestId: scope.requestId ?? null,
-          }
-        )
-      )
+      final
     )
       throw new Error('Current source read admission is unavailable.');
     const userId = responsibleUserIdForActor(admission.triggerActor) ?? undefined;
@@ -205,14 +204,16 @@ export async function resolveCurrentWorkerSource(
     }
     return admission;
   };
-  admit();
+  await admit();
   const workspaceRoot = resolveDataRootPath(
     input.workspaceDb.dataRoot,
     'workspaces',
     scope.workspaceId
   );
-  const trace = readWorkerContextPackageTrace({
-    authorities: createWorkerContextPackageAuthorityReader(input),
+  const trace = await readCurrentWorkerContextTrace({
+    coreDb: input.coreDb,
+    store: input.store,
+    workspaceDb: input.workspaceDb,
     workspaceId: scope.workspaceId,
     threadId: scope.threadId,
     turnId: scope.turnId,
@@ -227,8 +228,8 @@ export async function resolveCurrentWorkerSource(
   const knowledge = trace.knowledgeSelections.find((entry) => entry.packagePath === inventoryPath);
   if ((!source && !knowledge) || (source && knowledge))
     throw new Error('Selected source is unavailable.');
-  const readKnowledge = () => {
-    const admission = admit();
+  const readKnowledge = async () => {
+    const admission = await admit();
     if (
       !knowledge?.notebookRevision ||
       knowledge.knowledgeBaseId !==
@@ -263,10 +264,10 @@ export async function resolveCurrentWorkerSource(
       throw new Error('Selected Knowledge is unavailable.');
     return page.content;
   };
-  admit(source);
-  if (knowledge) readKnowledge();
-  const assertCurrent = () => {
-    admit(source);
+  await admit(source);
+  if (knowledge) await readKnowledge();
+  const assertCurrent = async () => {
+    await admit(source);
   };
   let currentSource: WorkerContextPackageSourceFileInput | undefined;
   if (source?.source.kind === 'artifact') {
@@ -325,7 +326,7 @@ export async function resolveCurrentWorkerSource(
       currentSource.mediaType !== source.mediaType)
   )
     throw new Error('Selected exact original is unavailable.');
-  assertCurrent();
+  await assertCurrent();
   return {
     source,
     currentSource,
@@ -351,15 +352,15 @@ export async function readWorkerSourceSnapshot(input: {
   readonly currentSource?: WorkerContextPackageSourceFileInput | undefined;
   readonly knowledge?: WorkerContextPackageKnowledgeSelection | undefined;
   /** Private canonical pinned reader supplied only after current Worker and selection admission. */
-  readonly readKnowledge?: (() => string) | undefined;
-  readonly assertCurrent: () => void;
+  readonly readKnowledge?: (() => Promise<string> | string) | undefined;
+  readonly assertCurrent: () => void | Promise<void>;
   readonly mode?: 'preview' | 'read' | undefined;
   readonly cursor?: SourceViewCursor | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<WorkerSourceReadResult> {
   try {
     input.signal?.throwIfAborted();
-    input.assertCurrent();
+    await input.assertCurrent();
     if (input.knowledge) return await readKnowledgeSelection(input);
     if (!input.source) return unavailable('unavailable');
     const source = structuredClone(input.source);
@@ -416,7 +417,7 @@ export async function readWorkerSourceSnapshot(input: {
           read: reader.read,
           assertUnchanged: async (signal) => {
             signal.throwIfAborted();
-            input.assertCurrent();
+            await input.assertCurrent();
             await current.assertUnchanged(signal);
           },
         },
@@ -433,7 +434,7 @@ export async function readWorkerSourceSnapshot(input: {
           ? await view.read(input.cursor, input.signal)
           : await view.preview(input.signal);
       input.signal?.throwIfAborted();
-      input.assertCurrent();
+      await input.assertCurrent();
       return page.status === 'ready' ? { ...page, ...extra } : page;
     } finally {
       await reader.close();
@@ -457,7 +458,7 @@ export async function readWorkerSourceSnapshot(input: {
 export function workerSourceOriginal(input: {
   readonly source: WorkerContextPackageSourceFile;
   readonly currentSource?: WorkerContextPackageSourceFileInput | undefined;
-  readonly assertCurrent: () => void;
+  readonly assertCurrent: () => void | Promise<void>;
 }): MediaByteSource {
   const { source, currentSource } = input;
   if (
@@ -474,14 +475,14 @@ export function workerSourceOriginal(input: {
     originalDigest: source.originalDigest,
     byteLength: source.byteLength,
     async *open(signal) {
-      input.assertCurrent();
+      await input.assertCurrent();
       for await (const chunk of currentSource.open(signal)) {
         signal.throwIfAborted();
-        input.assertCurrent();
+        await input.assertCurrent();
         yield chunk;
       }
       await currentSource.assertUnchanged(signal);
-      input.assertCurrent();
+      await input.assertCurrent();
     },
   };
 }
@@ -522,7 +523,7 @@ export function sameCurrentRepresentation(
 /** Adapts the existing bounded stream supplier to the view's sequential verification and range reads without retaining a complete original. */
 function streamRangeReader(
   open: WorkerContextPackageSourceFileInput['open'],
-  assertCurrent: () => void
+  assertCurrent: () => void | Promise<void>
 ) {
   let iterator: AsyncIterator<Uint8Array> | undefined;
   let position = 0;
@@ -536,7 +537,7 @@ function streamRangeReader(
     close,
     async read(offset: number, maximum: number, signal: AbortSignal): Promise<Uint8Array> {
       signal.throwIfAborted();
-      assertCurrent();
+      await assertCurrent();
       if (!iterator || offset < position) {
         await close();
         iterator = open(signal)[Symbol.asyncIterator]();
@@ -558,7 +559,7 @@ function streamRangeReader(
       pending = pending.subarray(result.length);
       position += result.length;
       signal.throwIfAborted();
-      assertCurrent();
+      await assertCurrent();
       return result;
     },
   };
@@ -589,7 +590,7 @@ async function readKnowledgeSelection(
   )
     return unavailable('unavailable');
   if (input.cursor && input.mode !== 'read') return unavailable('invalid_request');
-  const bytes = Buffer.from(input.readKnowledge());
+  const bytes = Buffer.from(await input.readKnowledge());
   const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
   if (
     digest !== selected.contentDigest ||
@@ -616,9 +617,9 @@ async function readKnowledgeSelection(
         signal.throwIfAborted();
         return bytes.subarray(offset, offset + maximum);
       },
-      assertUnchanged: (signal) => {
+      assertUnchanged: async (signal) => {
         signal.throwIfAborted();
-        input.assertCurrent();
+        await input.assertCurrent();
       },
     },
     {
@@ -634,7 +635,7 @@ async function readKnowledgeSelection(
       ? await view.read(input.cursor, input.signal)
       : await view.preview(input.signal);
   // Re-open only the exact selected commit under fresh source and destination admission before disclosure.
-  if (input.readKnowledge() !== bytes.toString('utf8')) return unavailable('stale');
-  input.assertCurrent();
+  if ((await input.readKnowledge()) !== bytes.toString('utf8')) return unavailable('stale');
+  await input.assertCurrent();
   return page.status === 'ready' ? { ...page, ...extra } : page;
 }

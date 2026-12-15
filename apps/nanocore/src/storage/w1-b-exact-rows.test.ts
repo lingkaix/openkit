@@ -20,15 +20,6 @@ import { observe } from './core-write-witness-journal.fixture.js';
 import { countWrites, removeCounters, type Session, snapshot } from './w1-b-store.fixture.js';
 
 const succeeded = success({ digest: imageDigest });
-async function settlement(f: Awaited<ReturnType<typeof open>>) {
-  const settled = await f.storage.owner.readSnapshot('nanohost.image-settlement', {
-    requestId: objectId,
-  });
-  if (settled.state !== 'ready') {
-    throw new Error(`NanoHost image settlement read is ${settled.state}`);
-  }
-  return settled.value;
-}
 async function shortCore(f: Session, event: string, command: () => Promise<unknown>) {
   const db = f.core.sqlite;
   const before = snapshot(db);
@@ -51,7 +42,7 @@ it.each([
 ])('[B-3] admission rolls back a short %s', async (event) => {
   const f = await open();
   await shortCore(f, event, () => build(f));
-  expect(await settlement(f)).toBeNull();
+  expect(await f.receipt()).toBeNull();
 });
 
 it.each(['UPDATE ON host_desired_objects', 'UPDATE OF revision ON host_desired_revisions'])(
@@ -72,7 +63,7 @@ it.each(['INSERT ON host_native_handoff_outbox', 'UPDATE OF state ON control_exe
     const emitted = await f.sync(1, 0);
     expect(emitted.revision).toBe(admitted.revision);
     await shortCore(f, event, () => f.sync(2, emitted.revision, succeeded));
-    expect(await settlement(f)).toBeNull();
+    expect(await f.receipt()).toBeNull();
     expect(a.steps()).toMatchObject([{ state: 'intent' }]);
   }
 );
@@ -92,7 +83,7 @@ it('[B-3] short Native settlement leaves Native unchanged and the earlier Core d
   const f = await open();
   const admitted = await build(f);
   const event = ['INSERT ON worker_image_settlements'];
-  const before = await settlement(f);
+  const before = await f.receipt();
   const hits = await mutateAdmittedTestNanoHost(f.core, (db) => countWrites(db, event, true));
   try {
     const emitted = await f.sync(1, 0);
@@ -100,7 +91,7 @@ it('[B-3] short Native settlement leaves Native unchanged and the earlier Core d
     const result = await observe(f.sync(2, emitted.revision, succeeded));
     expect(hits()).toBe(1);
     expect.soft(result.ok).toBe(false);
-    expect(await settlement(f)).toStrictEqual(before);
+    expect(await f.receipt()).toStrictEqual(before);
     expect(f.object(objectId)).toMatchObject({ want: 'run' });
     expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
     expect(
@@ -122,7 +113,7 @@ it('[B-3] completion short by one rolls back only the final Core command', async
   const emitted = await f.sync(1, 0);
   expect(emitted.revision).toBe(admitted.revision);
   await expect(f.sync(2, emitted.revision, succeeded)).rejects.toThrow();
-  const receipt = await settlement(f);
+  const receipt = await f.receipt();
   expect(receipt?.outcome).toEqual({ kind: 'success', imageDigest });
   expect(
     f.core.sqlite
@@ -138,7 +129,7 @@ it('[B-3] completion short by one rolls back only the final Core command', async
       handoffKind: 'image-prepared',
     })
   );
-  expect(await settlement(f)).toStrictEqual(receipt);
+  expect(await f.receipt()).toStrictEqual(receipt);
 });
 
 it('[B-3] closing one tombstone must not even attempt a delete of a shared blob', async () => {

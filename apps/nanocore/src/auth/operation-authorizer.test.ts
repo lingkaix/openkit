@@ -1791,7 +1791,7 @@ describe('central Workspace operation authorizer', () => {
       ...fixture.actorState.current,
       sessionId: (await fixture.createSession()).id,
     };
-    const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const freeze = await getControlStoreWorkerClient().tryFreezeWorkspace(
       fixture.coreDb.dataRoot,
       fixture.workspace.id,
       () => []
@@ -1854,7 +1854,7 @@ describe('central Workspace operation authorizer', () => {
           )
         ).id,
       };
-      const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(
+      const freeze = await getControlStoreWorkerClient().tryFreezeWorkspace(
         fixture.coreDb.dataRoot,
         fixture.workspace.id,
         () => []
@@ -1949,7 +1949,7 @@ describe('central Workspace operation authorizer', () => {
   );
 
   it('does not advertise a timed retry for an unbound session or retained recovery fence', async () => {
-    const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const freeze = await getControlStoreWorkerClient().tryFreezeWorkspace(
       fixture.coreDb.dataRoot,
       fixture.workspace.id,
       () => []

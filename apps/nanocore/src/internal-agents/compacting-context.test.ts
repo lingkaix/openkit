@@ -428,9 +428,9 @@ it('uses the shared summary Item and exact current-run retrieval for a Server-ow
   );
   expect(exit.kind).toBe('quiescent');
   expect(provider).toHaveBeenCalledTimes(3);
-  const summary = store
-    .getServerTurnById(turn.id)
-    .items.find((item) => item.type === 'context-summary');
+  const summary = (await store.getServerTurnById(turn.id)).items.find(
+    (item) => item.type === 'context-summary'
+  );
   expect(summary).toMatchObject({
     type: 'context-summary',
     owner: { kind: 'server' },

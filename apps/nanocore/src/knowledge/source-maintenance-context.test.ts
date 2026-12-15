@@ -295,7 +295,7 @@ describe('canonical Source inputs to bounded maintenance', () => {
       signal: new AbortController().signal,
     });
     // The native admission ACK precedes this committed owner read; Provider execution stays lazy.
-    expect(f.store.getServerTurnById(prepared.turnId).id).toBe(prepared.turnId);
+    expect((await f.store.getServerTurnById(prepared.turnId)).id).toBe(prepared.turnId);
     expect(f.run).not.toHaveBeenCalled();
     expect(f.notebook.publishedRevision()).toBe(source.revision);
     expect(f.notebook.readSourcePointers(source.revision)[source.sourceId]).toBe(source.content);
@@ -315,7 +315,7 @@ describe('canonical Source inputs to bounded maintenance', () => {
         editorContent: original,
       },
     ]);
-    const turn = f.store.getServerTurnById(prepared.turnId);
+    const turn = await f.store.getServerTurnById(prepared.turnId);
     expect(turn.internalExecution?.knowledge).toMatchObject({
       ownerScope: f.scope,
       baseRevision: source.revision,

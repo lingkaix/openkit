@@ -845,7 +845,7 @@ describe('C-a snapshot authoritative blockers', () => {
       sqlite.close();
     }
     const inspect = () => readBlockers({ ...f, workspaceId, operation: 'restore' });
-    expect(inspect()).toContainEqual(
+    expect(await inspect()).toContainEqual(
       expect.objectContaining({
         kind: 'worker-residency',
         reason: 'cleanup-unproved',
@@ -863,7 +863,9 @@ describe('C-a snapshot authoritative blockers', () => {
       });
     renameSync(path, displaced);
     try {
-      expect(inspect()).toEqual([{ kind: 'unavailable', reason: 'unavailable', actions: [] }]);
+      expect(await inspect()).toEqual([
+        { kind: 'unavailable', reason: 'unavailable', actions: [] },
+      ]);
       await shutdownControlStoreWorkerClient();
       await expect(capture()).rejects.toMatchObject({ code: 'source-unavailable' });
       expect(existsSync(join(f.root, 'stopped-capture'))).toBe(false);
@@ -874,7 +876,7 @@ describe('C-a snapshot authoritative blockers', () => {
     }
     await expect(capture()).resolves.toMatchObject({ disposition: 'sealed' });
     await openAdmittedTestNanoHost(f.coreDb);
-    expect(inspect()).toContainEqual(
+    expect(await inspect()).toContainEqual(
       expect.objectContaining({
         reason: 'cleanup-unproved',
         reference: expect.objectContaining({ storageRef }),
@@ -893,7 +895,7 @@ describe('C-a snapshot authoritative blockers', () => {
       kind: 'user',
       id: f.ownerId,
     });
-    const blockers = readBlockers({ ...f, workspaceId });
+    const blockers = await readBlockers({ ...f, workspaceId });
     expect(blockers).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -950,7 +952,7 @@ describe('C-a snapshot authoritative blockers', () => {
       kind: 'user',
       id: f.ownerId,
     });
-    const before = readBlockers({ ...f, workspaceId });
+    const before = await readBlockers({ ...f, workspaceId });
     expect(before).toHaveLength(2);
     expect(before).toEqual(
       expect.arrayContaining([
@@ -993,7 +995,9 @@ describe('C-a snapshot authoritative blockers', () => {
         return Reflect.apply(parse, JSON, args);
       });
     try {
-      expect(stableBlockers(readBlockers({ ...f, workspaceId }))).toBe(stableBlockers(before));
+      expect(stableBlockers(await readBlockers({ ...f, workspaceId }))).toBe(
+        stableBlockers(before)
+      );
       // R1 admits active/unresolved candidates and addressed dependencies, not every retained Turn body.
       expect(decodedUnrelated).toEqual([]);
     } finally {
@@ -1089,7 +1093,7 @@ describe('C-a snapshot authoritative blockers', () => {
           ...f.source,
           store: new FsStore({ dataRoot: f.dataRoot }),
         };
-        expect(readBlockers({ ...source, workspaceId })).toEqual([]);
+        expect(await readBlockers({ ...source, workspaceId })).toEqual([]);
         f.coreDb.sqlite.pragma('ignore_check_constraints = ON');
         try {
           const { sql } = f.coreDb.sqlite
@@ -1111,7 +1115,7 @@ describe('C-a snapshot authoritative blockers', () => {
           f.coreDb.sqlite.pragma('ignore_check_constraints = OFF');
         }
       }
-      expect(readBlockers({ ...source, workspaceId })).toEqual(
+      expect(await readBlockers({ ...source, workspaceId })).toEqual(
         expect.arrayContaining([unavailable])
       );
       await refusal(
@@ -1148,7 +1152,7 @@ describe('C-a snapshot authoritative blockers', () => {
       db.sqlite.pragma('ignore_check_constraints = OFF');
     }
     // Terminal headers are inert for the fast census; complete private-cut validation still owns integrity.
-    expect(readBlockers({ ...f, workspaceId })).toEqual([]);
+    expect(await readBlockers({ ...f, workspaceId })).toEqual([]);
     const input = f.input();
     await expect(createWorkspaceBackup(input)).rejects.toThrow();
     expect(existsSync(join(input.bundleRoot, 'seal.json'))).toBe(false);
@@ -1174,7 +1178,7 @@ describe('C-a snapshot authoritative blockers', () => {
       id: f.ownerId,
     });
     const select = () => readBlockers({ ...f, workspaceId, canReadThread: () => false });
-    expect(select()).toEqual([unavailable]);
+    expect(await select()).toEqual([unavailable]);
     const queued = createSchedulerAdmissionEntry(f.coreDb, {
       queueEntryId: randomUUID(),
       backendId: 'nanohost',
@@ -1191,9 +1195,9 @@ describe('C-a snapshot authoritative blockers', () => {
       preparationInput: { admission: queued },
       now: () => new Date().toISOString(),
     });
-    expect(select()).toEqual([unavailable]);
-    expect(JSON.stringify(select())).not.toContain(privateThread.id);
-    expect(JSON.stringify(select())).not.toContain(first.id);
+    expect(await select()).toEqual([unavailable]);
+    expect(JSON.stringify(await select())).not.toContain(privateThread.id);
+    expect(JSON.stringify(await select())).not.toContain(first.id);
     f.coreDb.sqlite.close();
   });
 
@@ -1217,14 +1221,14 @@ describe('C-a snapshot authoritative blockers', () => {
       status: 'completed',
       completedAt: new Date().toISOString(),
     });
-    expect(readBlockers({ ...f, workspaceId })).toEqual([]);
+    expect(await readBlockers({ ...f, workspaceId })).toEqual([]);
     const attempt = createSchedulerExecutionAttempt(f.coreDb, {
       entry,
       attemptId: allocateEntityId('attempt'),
       preparationInput: { admission: entry },
       now: () => new Date().toISOString(),
     });
-    expect(readBlockers({ ...f, workspaceId })).toEqual(
+    expect(await readBlockers({ ...f, workspaceId })).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           kind: 'worker-attempt',
@@ -1266,7 +1270,7 @@ describe('C-a snapshot authoritative blockers', () => {
         status: 'completed',
         completedAt: new Date().toISOString(),
       });
-      expect(readBlockers({ ...f, workspaceId })).toEqual([]);
+      expect(await readBlockers({ ...f, workspaceId })).toEqual([]);
       claimOrRefuseGrant(
         db.sqlite,
         requestId,
@@ -1274,7 +1278,7 @@ describe('C-a snapshot authoritative blockers', () => {
         new Date().toISOString(),
         () => ({ outcome: 'claim' })
       );
-      expect(readBlockers({ ...f, workspaceId })).toEqual(
+      expect(await readBlockers({ ...f, workspaceId })).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
             kind: 'pending-request',
@@ -1314,7 +1318,7 @@ describe('C-a snapshot authoritative blockers', () => {
         status: 'completed',
         completedAt: new Date().toISOString(),
       });
-      expect(readBlockers({ ...f, workspaceId })).toEqual(
+      expect(await readBlockers({ ...f, workspaceId })).toEqual(
         expect.arrayContaining([expect.objectContaining({ kind: 'publication' })])
       );
       await refusal(f);
@@ -1330,7 +1334,7 @@ describe('C-a snapshot authoritative blockers', () => {
     const captureId = allocateEntityId('wsbak');
     try {
       protectCapture(db, workspaceId, captureId);
-      expect(readBlockers({ ...f, workspaceId })).toEqual(
+      expect(await readBlockers({ ...f, workspaceId })).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ kind: 'snapshot', reference: { backupId: captureId } }),
         ])
@@ -1339,7 +1343,7 @@ describe('C-a snapshot authoritative blockers', () => {
       const spy = vi.spyOn(f.coreDb.sqlite, 'prepare').mockImplementation(() => {
         throw new Error('Private unreadable authority path');
       });
-      expect(readBlockers({ ...f, workspaceId })).toEqual([unavailable]);
+      expect(await readBlockers({ ...f, workspaceId })).toEqual([unavailable]);
       spy.mockRestore();
     } finally {
       db.sqlite.close();
@@ -1565,7 +1569,7 @@ describe('C-a additional owner families', () => {
       status: 'active',
       scheduledAt: '2026-10-28T01:00:00.000Z',
     });
-    expect(readBlockers({ ...f, workspaceId })).toEqual([]);
+    expect(await readBlockers({ ...f, workspaceId })).toEqual([]);
     expect(await schedules.collectScanCandidates(now)).toEqual([]);
     const due = await schedules.createAutomation(f.ownerId, {
       workspaceId,
@@ -1580,7 +1584,7 @@ describe('C-a additional owner families', () => {
       scheduledAt: now,
     });
     const [slot] = await schedules.collectScanCandidates(now);
-    expect(readBlockers({ ...f, workspaceId })).toContainEqual(
+    expect(await readBlockers({ ...f, workspaceId })).toContainEqual(
       expect.objectContaining({
         kind: 'recurring-occurrence',
         reason: 'unproved-effect',
@@ -1588,7 +1592,7 @@ describe('C-a additional owner families', () => {
       })
     );
     await schedules.settle(slot!, { kind: 'refused', reason: 'thread_busy', at: now });
-    expect(readBlockers({ ...f, workspaceId })).toEqual([]);
+    expect(await readBlockers({ ...f, workspaceId })).toEqual([]);
 
     const release = getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, workspaceId)!;
     const capture = f.input();
@@ -1602,7 +1606,7 @@ describe('C-a additional owner families', () => {
     } finally {
       release();
     }
-    expect(readBlockers({ ...f, workspaceId })).toEqual([]);
+    expect(await readBlockers({ ...f, workspaceId })).toEqual([]);
   });
 
   it('refuses active recurring preparation without waiting for or interrupting its publisher', async () => {
@@ -1764,7 +1768,7 @@ describe('C-a additional owner families', () => {
       observedAt: now(),
     });
     await f.store.completeTurn(turn.id, { status: 'interrupted', completedAt: now() });
-    expect(readBlockers({ ...f, workspaceId })).toEqual(
+    expect(await readBlockers({ ...f, workspaceId })).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           kind: 'worker-residency',
@@ -1789,7 +1793,9 @@ describe('C-a additional owner families', () => {
       observedAt: now(),
     });
     expect(
-      readBlockers({ ...f, workspaceId }).filter((blocker) => blocker.kind === 'worker-residency')
+      (await readBlockers({ ...f, workspaceId })).filter(
+        (blocker) => blocker.kind === 'worker-residency'
+      )
     ).toEqual([]);
   });
 
@@ -1815,7 +1821,7 @@ describe('C-a additional owner families', () => {
         policyChecks: [],
         createdAt,
       });
-      expect(readBlockers({ ...f, workspaceId })).toEqual(
+      expect(await readBlockers({ ...f, workspaceId })).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ kind: 'synchronization', reference: { reviewId } }),
         ])
@@ -1838,7 +1844,7 @@ describe('C-a additional owner families', () => {
           appliedAt: createdAt,
         },
       });
-      expect(readBlockers({ ...f, workspaceId })).toEqual([]);
+      expect(await readBlockers({ ...f, workspaceId })).toEqual([]);
     } finally {
       db.sqlite.close();
     }
@@ -1907,7 +1913,7 @@ describe('C-a frozen scheduler pre-post ordering', () => {
         callerQueueEntryId: entry.queueEntryId,
         maxDispatches: 1,
       };
-      const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+      const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
         f.dataRoot,
         workspaceId,
         () => []
@@ -1980,7 +1986,7 @@ describe('C-a frozen scheduler pre-post ordering', () => {
       expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
         false
       );
-      const released = getControlStoreWorkerClient().tryFreezeWorkspace(
+      const released = await getControlStoreWorkerClient().tryFreezeWorkspace(
         f.dataRoot,
         workspaceId,
         () => []
@@ -2047,7 +2053,7 @@ describe('C-a observational cross-Workspace scheduler probes', () => {
     const backend = (['submit', 'inspect', 'cancel', 'release'] as const).map((method) =>
       vi.spyOn(executor, method)
     );
-    const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
       f.dataRoot,
       workspaceId,
       () => []
@@ -2094,7 +2100,7 @@ describe('C-a observational cross-Workspace scheduler probes', () => {
       expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
         true
       );
-      const availableB = getControlStoreWorkerClient().tryFreezeWorkspace(
+      const availableB = await getControlStoreWorkerClient().tryFreezeWorkspace(
         f.dataRoot,
         sibling.id,
         () => []
@@ -2153,7 +2159,7 @@ describe('C-a observational cross-Workspace scheduler probes', () => {
       });
       return db;
     });
-    const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
       f.dataRoot,
       workspaceId,
       () => []
@@ -2281,7 +2287,7 @@ describe('C-a private target refusal ordering', () => {
     const beforeTarget = tree(f.workspaceRoot);
     const beforePrivateTurn = f.store.getTurnById(privateTurn.id);
     const beforeCore = databaseRows(f.coreDb.sqlite.name, f.root);
-    const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
       f.dataRoot,
       workspaceId,
       () => []
@@ -2329,7 +2335,7 @@ describe('C-a nonwaiting native holds', () => {
   it('releases only capture ownership when deletion independently closes the same gate', async () => {
     const client = getControlStoreWorkerClient();
     const root = join(tmpdir(), `c-a-native-scope-${allocateEntityId('ws')}`);
-    const freeze = client.tryFreezeWorkspace(root, workspaceId, () => []);
+    const freeze = await client.tryFreezeWorkspace(root, workspaceId, () => []);
     expect(freeze.status).toBe('frozen');
     if (freeze.status !== 'frozen') throw new Error('Expected idle capture admission.');
     await client.closeWorkspaceMutations(root, workspaceId);
@@ -2584,7 +2590,7 @@ describe('C-a capture and existing deletion ownership', () => {
       status: 'completed',
       completedAt: new Date().toISOString(),
     });
-    expect(readBlockers({ ...f, workspaceId })).toEqual([]);
+    expect(await readBlockers({ ...f, workspaceId })).toEqual([]);
     // Select a real newly-published native Item/event payload in its create-only owner family.
     // Managed Knowledge originals retain their separate fallback-copy/expiry policy.
     const retained = Object.entries(tree(immutableRoot)).find(
@@ -2967,7 +2973,7 @@ describe('C-a capture and existing deletion ownership', () => {
     restoreWorkspaceDeletionMutationAdmission({ coreDb, dataRoot: f.dataRoot });
     const store = new FsStore({ dataRoot: f.dataRoot });
     const input = { ...f.input(), source: { ...f.source, coreDb, store } };
-    expect(readBlockers({ coreDb, store, workspaceId }).length).toBeGreaterThan(0);
+    expect((await readBlockers({ coreDb, store, workspaceId })).length).toBeGreaterThan(0);
     // Native disposal is not a new logical owner and cannot discard the unfinished deletion fence.
     expect(
       getControlStoreWorkerClient().isWorkspaceMutationClosed(coreDb.dataRoot, workspaceId)
@@ -3543,7 +3549,7 @@ describe('C-b original-byte acquisition protection', () => {
     };
     await withVerifiedWorkspaceSnapshotSource(input, async (bundle) => {
       // Online Snapshot Policy makes an independent verified stream inert after acquisition.
-      const attempt = getControlStoreWorkerClient().tryFreezeWorkspace(
+      const attempt = await getControlStoreWorkerClient().tryFreezeWorkspace(
         f.dataRoot,
         workspaceId,
         () => []
@@ -3561,7 +3567,7 @@ describe('C-b original-byte acquisition protection', () => {
     // The real gate must exclude retention while original bytes still require the local pool.
     expect(duringAcquisition).toBe('busy');
 
-    const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
       f.dataRoot,
       workspaceId,
       () => []
@@ -3609,7 +3615,7 @@ describe('C-b original-byte acquisition protection', () => {
     // A valid owner-created generation is damaged only to prove failure releases admission.
     writeFileSync(join(captured.bundleRoot, 'manifest.json'), '{');
     await expect(withVerifiedWorkspaceSnapshotSource(input, consume)).rejects.toThrow();
-    const afterFailure = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const afterFailure = await getControlStoreWorkerClient().tryFreezeWorkspace(
       f.dataRoot,
       workspaceId,
       () => []
@@ -3728,7 +3734,7 @@ describe('C-a independent sealed generations', () => {
       );
       databaseHandles.push(db);
       expect(inspectCapture(db, workspaceId, input.backupId)).toBeNull();
-      expect(readBlockers({ ...source, workspaceId })).toEqual([]);
+      expect(await readBlockers({ ...source, workspaceId })).toEqual([]);
       const captured = await createWorkspaceBackup(input);
       expect(captured.disposition).toBe('sealed');
       expect(captured.manifest.backupId).toBe(input.backupId);
@@ -3788,9 +3794,9 @@ describe('C-a independent sealed generations', () => {
     restoreWorkspaceRecoveryAdmission(f.coreDb);
     expect(client.enterWorkspaceMutation(f.dataRoot, workspaceId)).toBeNull();
     // Ordinary reads preserve quarantine; only the exact selected census omits its own pin.
-    expect(readBlockers({ ...f, workspaceId })).toEqual([unavailable]);
+    expect(await readBlockers({ ...f, workspaceId })).toEqual([unavailable]);
     expect(
-      readWorkspaceRecoveryBlockers({ ...f, workspaceId }, { captureId: input.backupId })
+      await readWorkspaceRecoveryBlockers({ ...f, workspaceId }, { captureId: input.backupId })
     ).toEqual([]);
     expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
       true
@@ -3826,7 +3832,7 @@ describe('C-a independent sealed generations', () => {
       status: 'completed',
       completedAt: new Date().toISOString(),
     });
-    expect(readBlockers({ ...f, workspaceId })).toEqual([]);
+    expect(await readBlockers({ ...f, workspaceId })).toEqual([]);
     const client = getControlStoreWorkerClient();
     const target = `workspace:${workspaceDbPath(f.dataRoot, workspaceId)}`;
     const prepareEntered = Promise.withResolvers<void>();
@@ -4005,7 +4011,7 @@ describe('C-a independent sealed generations', () => {
         }),
       ]);
       expect(acknowledged).toBe(false);
-      expect(readBlockers({ ...f, workspaceId })).toEqual([]);
+      expect(await readBlockers({ ...f, workspaceId })).toEqual([]);
       expect(terminal!.entries.map((entry) => entry.kind)).toEqual(['item', 'event']);
       const expectedBodies = terminal!.entries.map((entry) => {
         expect(entry.content.reference.representation).toBe('inline');
@@ -5001,10 +5007,10 @@ describe('C-a independent sealed generations', () => {
     expect(siblingRegistry).toMatchObject({ status: 'active', ownerUserId: f.ownerId });
     const siblingDatabase = workspaceDbPath(f.dataRoot, sibling.id);
     await getControlStoreWorkerClient().close(`workspace:${siblingDatabase}`);
-    expect(readBlockers({ ...f, workspaceId })).toEqual([]);
+    expect(await readBlockers({ ...f, workspaceId })).toEqual([]);
     writeFileSync(siblingDatabase, 'Deliberately unreadable sibling authority');
     const before = tree(join(f.dataRoot, 'workspaces', sibling.id));
-    expect(readBlockers({ ...f, workspaceId })).toEqual([]);
+    expect(await readBlockers({ ...f, workspaceId })).toEqual([]);
     const capture = await createWorkspaceBackup(f.input());
     expect(capture.disposition).toBe('sealed');
     expect(tree(join(f.dataRoot, 'workspaces', sibling.id))).toEqual(before);
@@ -5486,7 +5492,7 @@ describe('C-a independent sealed generations', () => {
     } finally {
       db.sqlite.close();
     }
-    expect(readBlockers({ ...f, workspaceId })).toEqual(
+    expect(await readBlockers({ ...f, workspaceId })).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ kind: 'snapshot', reference: { backupId: input.backupId } }),
       ])
@@ -5589,7 +5595,9 @@ describe('C-a independent sealed generations', () => {
         } else {
           // Manual ownership requires explicit recovery; retry is not permission to synthesize its finish.
           await expect(createWorkspaceBackup(reopenedInput)).rejects.toThrow();
-          expect(readBlockers({ coreDb: reopenedCore, store: reopenedStore, workspaceId })).toEqual(
+          expect(
+            await readBlockers({ coreDb: reopenedCore, store: reopenedStore, workspaceId })
+          ).toEqual(
             expect.arrayContaining([
               expect.objectContaining({
                 kind: 'snapshot',

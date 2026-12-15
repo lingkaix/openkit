@@ -442,7 +442,7 @@ describe('borrowed lifecycle capture freeze', () => {
     const f = await fixture();
     const coreDb = openCoreDb(f.dataRoot);
     await openAdmittedTestNanoHost(coreDb);
-    const owner = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const owner = await getControlStoreWorkerClient().tryFreezeWorkspace(
       coreDb.dataRoot,
       workspaceId,
       () => []
@@ -539,17 +539,17 @@ describe('borrowed lifecycle capture freeze', () => {
     const f = await fixture();
     const coreDb = openCoreDb(f.dataRoot);
     await openAdmittedTestNanoHost(coreDb);
-    const owner = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const owner = await getControlStoreWorkerClient().tryFreezeWorkspace(
       coreDb.dataRoot,
       workspaceId,
       () => []
     );
-    const foreignGate = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const foreignGate = await getControlStoreWorkerClient().tryFreezeWorkspace(
       join(f.dataRoot, 'foreign-native-scope'),
       workspaceId,
       () => []
     );
-    const foreignWorkspace = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const foreignWorkspace = await getControlStoreWorkerClient().tryFreezeWorkspace(
       coreDb.dataRoot,
       allocateEntityId('ws'),
       () => []
@@ -616,7 +616,7 @@ describe('borrowed lifecycle capture freeze', () => {
         ).toBe(true);
       }
       owner.release();
-      const next = getControlStoreWorkerClient().tryFreezeWorkspace(
+      const next = await getControlStoreWorkerClient().tryFreezeWorkspace(
         coreDb.dataRoot,
         workspaceId,
         () => []

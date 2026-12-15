@@ -1151,7 +1151,7 @@ describe('Worker environment App composition', () => {
               }
             )
           );
-        const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+        const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
           dataRoot,
           privateWorkspace.id,
           () => []

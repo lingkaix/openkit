@@ -1,11 +1,8 @@
-import { timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
-import { markSchedulerExecutionAttemptClosing } from '../runtime/execution-attempt-records.js';
-import { resolveNanoHostAttemptTokenBinding } from '../runtime/nanohost-attempt-records.js';
+
 import {
   getWorkerControlAcceptedFinalStatus,
-  resolveWorkerControlFinalStatusTokenBinding,
   writeWorkerControlAcceptedRecord,
 } from '../runtime/worker-control-records.js';
 import {
@@ -16,7 +13,7 @@ import {
   assertControlProductWriter,
   ControlProductPreconditionError,
 } from './control-product-writer.js';
-import type { CoreDb } from './db.js';
+
 import {
   type NanoHostWorkerCoordinates,
   type NanoHostWorkerFinalDecision,
@@ -148,67 +145,15 @@ function refuseBinding(
   );
 }
 
-/** Commits both original fingerprints, both retained receipts and attempt close as one native FULL tuple. */
-export function applyControlWorkerFinalStatus(
-  ...args:
-    | [db: CoreDb, input: ControlWorkerFinalStatusInput, content?: ArrayBuffer | undefined]
-    | [
-        admitted: {
-          readonly sqlite: Database.Database;
-          readonly original: NanoHostWorkerCoordinates;
-          readonly input: ControlWorkerFinalStatusCommand;
-          readonly decision: NanoHostWorkerFinalDecision | null;
-        },
-      ]
-): ControlWorkerFinalStatusResult {
-  if (args.length === 1) {
-    const { sqlite, original, input, decision } = args[0];
-    return applyAdmittedNanoHostWorkerFinalStatus(sqlite, original, input, decision);
-  }
-  const [db, input, content] = args;
-  assertControlProductWriter(db.sqlite);
-  if (!content) throw new ControlProductPreconditionError();
-  const payload = ControlWorkerFinalStatusPayloadSchema.parse(
-    JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(content))
-  );
-  const hash = db.sqlite
-    .prepare(
-      'SELECT worker_control_token_hash AS tokenHash, terminal_cause AS terminalCause FROM scheduler_execution_attempts WHERE binding_ref = ?'
-    )
-    .get(input.sandboxBindingRef) as
-    | { tokenHash: string | null; terminalCause: string | null }
-    | undefined;
-  if (
-    !hash?.tokenHash ||
-    !/^[0-9a-f]{64}$/.test(hash.tokenHash) ||
-    !timingSafeEqual(Buffer.from(input.tokenHash), Buffer.from(hash.tokenHash))
-  )
-    refuseBinding('binding-not-found');
-  const binding = { lineage: input.lineage, sandboxBindingRef: input.sandboxBindingRef };
-  const resolution = resolveWorkerControlFinalStatusTokenBinding(db, binding);
-  if (resolution.status === 'rejected') refuseBinding(resolution.reason);
-  const result = settleNanoHostWorkerFinalRecords(
-    db.sqlite,
-    input.lineage,
-    hash.terminalCause === 'observation_limit_reached'
-      ? { ...payload, requireContinuous: true }
-      : payload,
-    resolution
-  );
-  if (!resolution.replayOnly) {
-    const live = resolveNanoHostAttemptTokenBinding(db, binding);
-    if (live.status === 'accepted')
-      markSchedulerExecutionAttemptClosing(db, {
-        attemptId: live.attempt.attemptId,
-        cause: 'worker-final-status',
-      });
-    else if (
-      live.reason !== 'attempt-not-live' ||
-      resolveWorkerControlFinalStatusTokenBinding(db, binding).status !== 'accepted'
-    )
-      refuseBinding(live.reason);
-  }
-  return result;
+/** Settles the original Native tuple against the deciding Core acknowledgement. */
+export function applyControlWorkerFinalStatus(admitted: {
+  readonly sqlite: Database.Database;
+  readonly original: NanoHostWorkerCoordinates;
+  readonly input: ControlWorkerFinalStatusCommand;
+  readonly decision: NanoHostWorkerFinalDecision | null;
+}): ControlWorkerFinalStatusResult {
+  const { sqlite, original, input, decision } = admitted;
+  return applyAdmittedNanoHostWorkerFinalStatus(sqlite, original, input, decision);
 }
 
 /** Settles both exact original final fingerprints and records on the admitted Native writer.

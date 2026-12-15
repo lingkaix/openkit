@@ -399,7 +399,11 @@ describe('C-a composed snapshot App API', () => {
     let reopenedCore: ReturnType<typeof createTestCoreDb> | undefined;
     try {
       const view = createAppWithLocalIdentity(defaultOptions);
-      frozen = getControlStoreWorkerClient().tryFreezeWorkspace(f.dataRoot, workspaceId, () => []);
+      frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
+        f.dataRoot,
+        workspaceId,
+        () => []
+      );
       expect(frozen.status).toBe('frozen');
       if (frozen.status !== 'frozen') throw new Error('Expected the original fixture freeze.');
       const beforeThreads = f.store.listThreads(workspaceId);
@@ -1878,7 +1882,7 @@ describe('C-a composed snapshot App API', () => {
           expect(admitted).not.toBeNull();
           release = admitted!;
         } else if (blocker === 'current freeze') {
-          const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+          const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
             f.dataRoot,
             workspaceId,
             () => []

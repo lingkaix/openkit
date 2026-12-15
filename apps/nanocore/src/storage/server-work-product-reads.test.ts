@@ -89,6 +89,9 @@ it('projects only the acknowledged Server-work file and releases the owned reade
     } finally {
       closeTestCoreDb(core);
     }
+    // Retired: openServerWorkProductReadHandle(dataRoot) with no worker resolved
+    // { state: 'unavailable', owner: 'server-work', reason: 'disabled' }.
+    // readServerWorkProducts requires the worker, so that branch has no caller.
     await expect(readServerWorkProducts(dataRoot, worker)).resolves.toEqual(recoveryRequired);
     expect(existsSync(destination)).toBe(false);
 
@@ -126,6 +129,10 @@ it('projects only the acknowledged Server-work file and releases the owned reade
     });
     expect((await store.getServerThread(id)).name).toBe('Admitted Server-work Thread');
     await worker.closeServerOwner(dataRoot, 'server-work');
+    await expect(result.value.read('server-work.thread', [dataRoot, id])).rejects.toMatchObject({
+      code: 'operation_storage_unavailable',
+      status: 503,
+    });
     await expect(readServerWorkProducts(dataRoot, worker)).resolves.toEqual(recoveryRequired);
   } finally {
     await shutdownControlStoreWorkerClient();

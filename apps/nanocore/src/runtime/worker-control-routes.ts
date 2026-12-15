@@ -16,10 +16,7 @@ import type { CoreDb } from '../storage/db.js';
 import { OBSERVATION_POSITION_CONFLICT } from '../storage/work-observation-collection.js';
 import { createCredentialHelperHandler } from './credential-helper-exchange.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempt-records.js';
-import {
-  type NanoHostExecutionAttemptRecord,
-  requireNanoHostExecutionAttempt,
-} from './nanohost-attempt-records.js';
+import { requireNanoHostExecutionAttempt } from './nanohost-attempt-records.js';
 import {
   type WorkerControlGateway,
   WorkerControlGatewayError,
@@ -465,68 +462,64 @@ function observeControlRequest(
   sequence: number | null,
   arrivedAt: string
 ): (status: number, code?: string) => void {
-  let lease: NanoHostExecutionAttemptRecord | undefined;
-  try {
-    lease =
-      coreDb && lineage
-        ? listSchedulerExecutionAttemptsForTurn(coreDb, lineage)
-            .map((attempt) => requireNanoHostExecutionAttempt(coreDb, attempt.attemptId))
-            .find(
-              (candidate) =>
-                candidate.launchId === lineage.launchId &&
-                candidate.inputRef === lineage.packageSnapshotId
-            )
-        : undefined;
-    lease = lease && coreDb ? requireNanoHostExecutionAttempt(coreDb, lease.attemptId) : undefined;
-  } catch {
-    // Diagnostic lookup cannot change acceptance or substitute for the gateway's authority check.
-  }
-  const workerDeadline = lease
-    ? lease.lastAcceptedHeartbeatAt
-      ? lease.heartbeatDeadline
-      : lease.startupDeadline
-    : null;
-  const deadline =
-    lease && lease.deadline !== null && workerDeadline
-      ? lease.deadline < workerDeadline
-        ? lease.deadline
-        : workerDeadline
-      : null;
+  // Start the observation before acceptance. Diagnostics must not hold up the route.
+  const observed = (async () => {
+    if (!coreDb || !lineage) return undefined;
+    const attempt = listSchedulerExecutionAttemptsForTurn(coreDb, lineage).find(
+      (candidate) =>
+        candidate.launchId === lineage.launchId && candidate.inputRef === lineage.packageSnapshotId
+    );
+    return attempt ? requireNanoHostExecutionAttempt(coreDb, attempt.attemptId) : undefined;
+  })().catch(() => undefined);
   return (status, code) => {
-    try {
-      console.error(
-        JSON.stringify({
-          event: 'worker.control.request',
-          operation,
-          sequence,
-          turnId: lease && lease.turnId.length <= 160 ? lease.turnId : null,
-          launchId: lease && lease.launchId.length <= 160 ? lease.launchId : null,
-          attemptId: lease?.attemptId ?? null,
-          attemptPhase: lease?.phase ?? null,
-          lastAcceptedHeartbeatAt: lease?.lastAcceptedHeartbeatAt ?? null,
-          lastWorkerSequence: lease?.lastWorkerSequence ?? null,
-          deadlineAt: deadline,
-          arrivedAt,
-          ...(operation === 'final_status' && status === 200
-            ? { acknowledgedAt: new Date().toISOString() }
-            : {}),
-          deadlineDeltaMs: deadline ? Date.parse(arrivedAt) - Date.parse(deadline) : null,
-          deadlineKind:
-            lease && deadline
-              ? deadline === lease.deadline
-                ? 'attempt'
-                : lease.lastAcceptedHeartbeatAt
-                  ? 'heartbeat'
-                  : 'startup'
-              : null,
-          code: code ?? null,
-          outcome: status < 400 && code !== 'observation_limit_reached' ? 'accepted' : 'refused',
-          status,
-        })
-      );
-    } catch {
-      /* Diagnostic sink failure has no execution authority. */
-    }
+    const acknowledgedAt =
+      operation === 'final_status' && status === 200 ? new Date().toISOString() : null;
+    void observed.then((lease) => {
+      const workerDeadline = lease
+        ? lease.lastAcceptedHeartbeatAt
+          ? lease.heartbeatDeadline
+          : lease.startupDeadline
+        : null;
+      const deadline =
+        lease && lease.deadline !== null && workerDeadline
+          ? lease.deadline < workerDeadline
+            ? lease.deadline
+            : workerDeadline
+          : null;
+
+      try {
+        console.error(
+          JSON.stringify({
+            event: 'worker.control.request',
+            operation,
+            sequence,
+            turnId: lease && lease.turnId.length <= 160 ? lease.turnId : null,
+            launchId: lease && lease.launchId.length <= 160 ? lease.launchId : null,
+            attemptId: lease?.attemptId ?? null,
+            attemptPhase: lease?.phase ?? null,
+            lastAcceptedHeartbeatAt: lease?.lastAcceptedHeartbeatAt ?? null,
+            lastWorkerSequence: lease?.lastWorkerSequence ?? null,
+            deadlineAt: deadline,
+            arrivedAt,
+            ...(acknowledgedAt ? { acknowledgedAt } : {}),
+            deadlineDeltaMs: deadline ? Date.parse(arrivedAt) - Date.parse(deadline) : null,
+            deadlineKind:
+              lease && deadline
+                ? deadline === lease.deadline
+                  ? 'attempt'
+                  : lease.lastAcceptedHeartbeatAt
+                    ? 'heartbeat'
+                    : 'startup'
+                : null,
+            code: code ?? null,
+            outcome: status < 400 && code !== 'observation_limit_reached' ? 'accepted' : 'refused',
+            status,
+          })
+        );
+      } catch {
+        /* Diagnostic sink failure has no execution authority. */
+      }
+    });
   };
 }
 

@@ -2902,7 +2902,7 @@ describe('trusted entry currentness through real operation admission', () => {
           ])
         ).toBe('handler-entered');
         expect(
-          getControlStoreWorkerClient().tryFreezeWorkspace(
+          await getControlStoreWorkerClient().tryFreezeWorkspace(
             f.command.dataRoot,
             f.command.workspaceId,
             () => []
@@ -2933,7 +2933,7 @@ describe('trusted entry currentness through real operation admission', () => {
         }).totalItems
       ).toBe(loss === 'current' ? 1 : 0);
       // The real gate can freeze only after authorization and native ACK admissions have released.
-      const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+      const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
         f.command.dataRoot,
         f.command.workspaceId,
         () => []
@@ -2987,7 +2987,7 @@ describe('trusted entry currentness through real operation admission', () => {
           schemaRevision: 1,
         }).totalItems
       ).toBe(0);
-      const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+      const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
         f.command.dataRoot,
         f.command.workspaceId,
         () => []

@@ -3,9 +3,11 @@ import type Database from 'better-sqlite3';
 import {
   createNanoHostHarnessRuntime,
   dispatchNanoHostHarnessOperation,
+  harnessSlotRequest,
   openNanoHostHarnessHandle,
   prepareNanoHostHarnessOperation,
   queueNanoHostHarnessOperation,
+  readNanoHostHarnessSlot,
   settleNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness-records.js';
 import {
@@ -51,7 +53,7 @@ export const harnessWrites = {
       claim,
     }: {
       dataRoot: string;
-      queued: Parameters<typeof prepareNanoHostHarnessOperation>[1];
+      queued: Parameters<typeof prepareNanoHostHarnessOperation>[0];
       claim: Claim;
     }
   ) {
@@ -60,9 +62,16 @@ export const harnessWrites = {
     try {
       const owner = { sqlite };
       joinSandboxParticipantInTransaction(sqlite, claim);
+      const request = harnessSlotRequest(queued);
       queueNanoHostHarnessOperation(
         coreDb,
-        { ...queued, prepared: prepareNanoHostHarnessOperation(coreDb, queued, owner) },
+        {
+          ...queued,
+          prepared: prepareNanoHostHarnessOperation(
+            { ...queued, body: request.body },
+            readNanoHostHarnessSlot(coreDb, owner, request)
+          ),
+        },
         owner,
         testNanoHostParticipantOwner
       );

@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
 import {
-  currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
@@ -63,16 +62,6 @@ function pending(f: Session) {
 }
 function deliver(f: Session, input: Delivery) {
   return settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, input);
-}
-async function settlement(f: Session) {
-  const owner = currentAdmittedTestNanoHostOwner(f.core) ?? f.storage.owner;
-  const settled = await owner.readSnapshot('nanohost.image-settlement', {
-    requestId: objectId,
-  });
-  if (settled.state !== 'ready') {
-    throw new Error(`NanoHost image settlement read is ${settled.state}`);
-  }
-  return settled.value;
 }
 function coreProjectionStage(field: string): string {
   if (
@@ -339,7 +328,7 @@ it.each(stepFaults)(
     else {
       const attempt = await observe(deliver(f, input));
       expect.soft(attempt.ok).toBe(false);
-      expect.soft(await settlement(f)).toBeNull();
+      expect.soft(await f.receipt()).toBeNull();
     }
     pending(f);
   }
@@ -353,7 +342,7 @@ it('[B-5] Native cannot fall back to caller metadata with no committed outbox', 
   ).toBe(1);
   const attempt = await observe(deliver(f, input));
   expect.soft(attempt.ok).toBe(false);
-  expect(await settlement(f)).toBeNull();
+  expect(await f.receipt()).toBeNull();
   expect(outbox(f)).toBeUndefined();
   expect(f.object(objectId)?.want).not.toBe('forget');
   expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
@@ -363,7 +352,7 @@ it.each([false, true])(
   '[B-5] writer restart consumes the exact Native receipt once; failed build=$0',
   async (failed) => {
     const { f } = await interrupt(true, failed);
-    const read = () => settlement(f);
+    const read = () => f.receipt();
     const original = await read();
     expect(original).not.toBeNull();
     const client = getControlStoreWorkerClient();

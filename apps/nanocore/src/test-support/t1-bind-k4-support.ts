@@ -22,7 +22,6 @@ import { ProviderRegistry } from '../providers/registry.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { executeGoalOperation } from '../runtime/goal-owner.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { applyControlAdmission } from '../storage/control-store-admission.js';
@@ -40,6 +39,8 @@ import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
 import { readWorkspaceTasks } from '../storage/workspace-task-native.js';
 import {
   openAdmittedTestNanoHost,
+  readAdmittedBackendSession,
+  readAdmittedNanoHostNamed,
   readAdmittedTestNanoHost,
   readStoppedTestNanoHost,
 } from './admitted-nanohost.js';
@@ -367,13 +368,15 @@ export async function verifyC4PostBootWarmReuse(root: string, saved: SavedT1Bind
   };
   // P1 fences placement at boot. Reconnect the surviving Host and report its nonempty inventory before D4.
   const { value: storage } = await openAdmittedTestNanoHost(coreDb);
-  const { member, target } = readAdmittedTestNanoHost(coreDb, (sqlite) => {
-    const session = getWorkerBackendSession({ sqlite }, saved.attemptId);
-    return {
-      member: readT1CrashMember(sqlite, saved.attemptId),
-      target: session && getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId),
-    };
-  });
+  const session = await readAdmittedBackendSession(coreDb, saved.attemptId);
+  const target = session
+    ? await readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', {
+        targetId: session.runtimeTargetId,
+      })
+    : null;
+  const member = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+    readT1CrashMember(sqlite, saved.attemptId)
+  );
   if (!target?.physicalEpoch || !member.storageRef) throw new Error('Missing C4 Host inventory.');
   const allocated = await transitionAdmittedNanoHostRuntimeTarget(storage, {
     kind: 'allocate',

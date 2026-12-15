@@ -766,7 +766,7 @@ describe('scheduler records', () => {
         workspaceInputIds: [],
       });
       const attemptId = testEntityId('attempt', 'lease_cleanup_barrier');
-      const prepared = submitTestNanoHostWorkerLease(
+      const prepared = await submitTestNanoHostWorkerLease(
         coreDb,
         entry,
         `lease-binding:${attemptId}`,
@@ -1570,14 +1570,14 @@ async function admittedSchedulerCase() {
     env: {},
     nanoHostRecovery: { owner: { state: 'ready', value: owner } },
   });
-  const submit = (fixtureKey: string, packageSnapshotId = 'pkg_demo') => {
+  const submit = async (fixtureKey: string, packageSnapshotId = 'pkg_demo') => {
     const suffix = fixtureKey.replace('lease_', '');
     const admission = createSchedulerRecordAdmission(coreDb, suffix);
     const attemptId = testEntityId('attempt', fixtureKey);
     const sandboxBindingRef = `lease-binding:${attemptId}`;
     const launchId = testEntityId('launch', `session_${suffix}`);
     const tokenHash = 'a'.repeat(64);
-    const original = submitTestNanoHostWorkerLease(
+    const original = await submitTestNanoHostWorkerLease(
       coreDb,
       admission,
       sandboxBindingRef,
@@ -1617,7 +1617,7 @@ async function admittedSchedulerCase() {
       postHeartbeat,
       async heartbeat(sequence: number, observedAt: string) {
         const ack = await postHeartbeat(sequence, observedAt);
-        return { ack, attempt: read() };
+        return { ack, attempt: await read() };
       },
       resolve(now: string, altered: { sandboxBindingRef?: string; threadId?: string } = {}) {
         const input = {
@@ -1661,7 +1661,7 @@ async function admittedSchedulerCase() {
 
 describe('admitted NanoHost scheduler replacements', () => {
   it('R01 accepts lease heartbeats and advances heartbeat deadlines', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_heartbeat');
+    const f = await (await admittedSchedulerCase()).submit('lease_heartbeat');
     const { attempt } = await f.heartbeat(4, schedulerHeartbeatOne);
     expect(attempt).toMatchObject({
       attemptId: testEntityId('attempt', 'lease_heartbeat'),
@@ -1672,7 +1672,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   });
 
   it('R02 treats a repeated heartbeat sequence as an idempotent retry', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_heartbeat_retry');
+    const f = await (await admittedSchedulerCase()).submit('lease_heartbeat_retry');
     const first = await f.heartbeat(4, schedulerHeartbeatOne);
     const retry = await f.heartbeat(4, schedulerHeartbeatTwo);
     expect(retry.ack.duplicate).toBe(true);
@@ -1680,7 +1680,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   });
 
   it('R03 treats a concurrent same-sequence heartbeat winner as an idempotent retry', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_heartbeat_concurrent_retry');
+    const f = await (await admittedSchedulerCase()).submit('lease_heartbeat_concurrent_retry');
     // The contender is pending while the competing observation is acknowledged.
     const { promise, resolve } = Promise.withResolvers<void>();
     const retry = promise.then(() => f.postHeartbeat(4, '2026-07-05T00:00:11.000Z'));
@@ -1688,7 +1688,7 @@ describe('admitted NanoHost scheduler replacements', () => {
     expect(winner.duplicate).toBe(false);
     resolve();
     await expect(retry).resolves.toMatchObject({ duplicate: true });
-    expect(f.read()).toMatchObject({
+    expect(await f.read()).toMatchObject({
       lastAcceptedHeartbeatAt: schedulerHeartbeatOne,
       heartbeatDeadline: '2026-07-05T00:00:40.000Z',
       lastWorkerSequence: 4,
@@ -1696,7 +1696,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   });
 
   it('R04 classifies a concurrent newer heartbeat winner as a stale sequence', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_heartbeat_concurrent_newer');
+    const f = await (await admittedSchedulerCase()).submit('lease_heartbeat_concurrent_newer');
     const { promise, resolve } = Promise.withResolvers<void>();
     const stale = promise.then(() => f.postHeartbeat(4, '2026-07-05T00:00:11.000Z'));
     await expect(f.postHeartbeat(5, schedulerHeartbeatOne)).resolves.toMatchObject({
@@ -1704,16 +1704,16 @@ describe('admitted NanoHost scheduler replacements', () => {
     });
     resolve();
     await expect(stale).rejects.toMatchObject(staleAdmittedHeartbeat);
-    expect(f.read().lastWorkerSequence).toBe(5);
+    expect((await f.read()).lastWorkerSequence).toBe(5);
   });
 
   it('R05 rejects heartbeat sequences older than the last accepted sequence', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_heartbeat_stale_sequence');
+    const f = await (await admittedSchedulerCase()).submit('lease_heartbeat_stale_sequence');
     const { attempt: accepted } = await f.heartbeat(4, schedulerHeartbeatOne);
     await expect(f.heartbeat(3, schedulerHeartbeatTwo)).rejects.toMatchObject(
       staleAdmittedHeartbeat
     );
-    expect(f.read()).toMatchObject({
+    expect(await f.read()).toMatchObject({
       heartbeatDeadline: accepted.heartbeatDeadline,
       lastAcceptedHeartbeatAt: accepted.lastAcceptedHeartbeatAt,
       lastWorkerSequence: accepted.lastWorkerSequence,
@@ -1721,7 +1721,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   });
 
   it('R06 advances a lease only for a newer heartbeat sequence', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_heartbeat_newer_sequence');
+    const f = await (await admittedSchedulerCase()).submit('lease_heartbeat_newer_sequence');
     await f.heartbeat(4, schedulerHeartbeatOne);
     expect((await f.heartbeat(5, schedulerHeartbeatTwo)).attempt).toMatchObject({
       heartbeatDeadline: '2026-07-05T00:00:50.000Z',
@@ -1731,7 +1731,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   });
 
   it('R07 does not revive a lease that starts releasing before the heartbeat update', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_heartbeat_race');
+    const f = await (await admittedSchedulerCase()).submit('lease_heartbeat_race');
     f.close('worker-final-status');
     await expect(f.heartbeat(4, schedulerHeartbeatOne)).rejects.toMatchObject({
       domain: { code: 'worker_control_lease_not_live' },
@@ -1761,7 +1761,7 @@ describe('admitted NanoHost scheduler replacements', () => {
 
   it('R09 holds exclusion for active NanoHost observations that are missing their durable backend anchor', async () => {
     const fixture = await admittedSchedulerCase();
-    const f = fixture.submit('lease_missing_anchor_active');
+    const f = await fixture.submit('lease_missing_anchor_active');
     await f.heartbeat(1, schedulerHeartbeatOne);
     removeTestNativeWorkerAnchor(fixture.coreDb, f.attemptId);
     await expect(fixture.release(f.close('turn-failed'))).resolves.toMatchObject({
@@ -1772,7 +1772,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   });
 
   it('R10 classifies NanoHost startup timeout before any accepted process', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_startup_timeout');
+    const f = await (await admittedSchedulerCase()).submit('lease_startup_timeout');
     expect(f.resolve(schedulerPastStartup)).toEqual({
       status: 'rejected',
       reason: 'attempt-not-live',
@@ -1781,7 +1781,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   });
 
   it('R11 retains the native fence when an anchored startup times out', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_anchored_startup_timeout');
+    const f = await (await admittedSchedulerCase()).submit('lease_anchored_startup_timeout');
     expect(f.resolve(schedulerPastStartup)).toEqual({
       status: 'rejected',
       reason: 'attempt-not-live',
@@ -1790,7 +1790,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   });
 
   it('R12 does not fail startup deadlines after the first heartbeat is accepted', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_started');
+    const f = await (await admittedSchedulerCase()).submit('lease_started');
     await f.heartbeat(1, schedulerHeartbeatOne);
     for (let sequence = 2; sequence <= 78; sequence += 1) {
       await f.heartbeat(
@@ -1803,7 +1803,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   });
 
   it('R13 revokes a closing attempt without dropping exclusion', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_releasing');
+    const f = await (await admittedSchedulerCase()).submit('lease_releasing');
     f.close('worker-final-status');
     expect(f.core().phase).toBe('closing');
     expect(f.resolve('2026-07-05T00:00:11.000Z')).toEqual({
@@ -1843,7 +1843,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   });
 
   it('R15 resolves live route credentials through the exact durable attempt', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_binding');
+    const f = await (await admittedSchedulerCase()).submit('lease_binding');
     expect(f.resolve(schedulerHeartbeatOne)).toMatchObject({ status: 'accepted' });
     expect(f.core()).toMatchObject({
       phase: 'open',
@@ -1875,7 +1875,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   });
 
   it('R17 rejects a lease token binding after its startup deadline', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_binding_startup_timeout');
+    const f = await (await admittedSchedulerCase()).submit('lease_binding_startup_timeout');
     expect(f.resolve(schedulerPastStartup)).toEqual({
       status: 'rejected',
       reason: 'attempt-not-live',
@@ -1883,7 +1883,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   });
 
   it('R18 rejects a started lease token binding after its heartbeat deadline', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_binding_heartbeat_timeout');
+    const f = await (await admittedSchedulerCase()).submit('lease_binding_heartbeat_timeout');
     await f.heartbeat(1, schedulerHeartbeatOne);
     expect(f.resolve('2026-07-05T00:00:41.000Z')).toEqual({
       status: 'rejected',
@@ -1892,7 +1892,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   });
 
   it('R19 rejects missing, mismatched, and non-live lease token bindings', async () => {
-    const f = (await admittedSchedulerCase()).submit('lease_binding_rejected');
+    const f = await (await admittedSchedulerCase()).submit('lease_binding_rejected');
     expect(
       f.resolve(schedulerHeartbeatOne, { sandboxBindingRef: 'lease-binding:missing' })
     ).toEqual({ status: 'rejected', reason: 'binding-not-found' });

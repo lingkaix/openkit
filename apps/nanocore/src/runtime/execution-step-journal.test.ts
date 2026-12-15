@@ -442,7 +442,7 @@ describe('persisted execution journal contracts', () => {
         inputRef: schedulerFixtureInput(workspaceId, turnId, 'Complete the original final.'),
         requestedAgentId: 'agent_worker',
       });
-      const attempt = submitTestNanoHostWorkerLease(
+      const attempt = await submitTestNanoHostWorkerLease(
         f.db,
         entry,
         sandboxBindingRef,
@@ -765,7 +765,7 @@ describe('persisted execution journal contracts', () => {
       requestedAgentId: pkg.agent.agentId,
       inputRef: schedulerFixtureInput(workspaceId, turnId, 'Original canary input.'),
     });
-    const attempt = submitTestNanoHostWorkerLease(
+    const attempt = await submitTestNanoHostWorkerLease(
       f.db,
       admission,
       'canary-original-sandbox',
@@ -991,7 +991,7 @@ describe('persisted execution journal contracts', () => {
       requestedAgentId: pkg.agent.agentId,
     });
     const bindingRef = 'terminal-release-binding';
-    const attempt = submitTestNanoHostWorkerLease(
+    const attempt = await submitTestNanoHostWorkerLease(
       f.db,
       entry,
       bindingRef,
@@ -1611,7 +1611,7 @@ describe('persisted execution journal contracts', () => {
         triggerActor,
         requestedAgentId: 'agent_worker',
       });
-      const attempt = submitTestNanoHostWorkerLease(
+      const attempt = await submitTestNanoHostWorkerLease(
         f.db,
         entry,
         'recovery-original-binding',
@@ -2773,7 +2773,7 @@ describe('persisted execution journal contracts', () => {
     });
     const sandboxBindingRef = 'idle-sandbox-binding';
     const packageSnapshotId = 'idle-original-package';
-    const attempt = submitTestNanoHostWorkerLease(f.db, entry, sandboxBindingRef, {
+    const attempt = await submitTestNanoHostWorkerLease(f.db, entry, sandboxBindingRef, {
       launchId,
       packageSnapshotId,
       workerControlTokenHash: 'a'.repeat(64),

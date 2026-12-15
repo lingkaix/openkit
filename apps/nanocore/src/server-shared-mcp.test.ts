@@ -308,7 +308,12 @@ async function fixture() {
     const registration = workerControlGateway.registerSession(pkg, {
       sandboxBindingRef: bindingRef,
     });
-    const attempt = submitTestNanoHostWorkerLease(coreDb, admission, bindingRef, registration);
+    const attempt = await submitTestNanoHostWorkerLease(
+      coreDb,
+      admission,
+      bindingRef,
+      registration
+    );
     admitTestWorkerTurn(store, turn, pkg.scope.launchId, {
       attemptId: attempt.attemptId,
       environmentPackageSnapshotId: pkg.snapshotId,

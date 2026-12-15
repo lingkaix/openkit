@@ -7,6 +7,7 @@ import { listWorkspaceCapabilityCalls } from './capability/usage-ledger.js';
 import { createRuntimeConfigManager, type RuntimeConfigManager } from './config/runtime-config.js';
 import { openAssistantTimeline } from './internal-agents/assistant-timeline.js';
 import type { KnowledgeManagerAgentRun } from './internal-agents/knowledge-manager-agent.js';
+import { readMemoryUser } from './knowledge/memory-lifecycle.js';
 import { KnowledgeNotebook } from './knowledge/notebook.js';
 import {
   listUserKnowledgeSources,
@@ -151,6 +152,8 @@ async function fixture() {
     coreDb,
     actor,
     userDb,
+    dataRoot,
+    userId,
     notebook,
     baseRevision,
     workspace,
@@ -208,16 +211,17 @@ it('routes private Memory ask and tell to the User KM and retains exact delivere
   expect(f.notebook().publishedRevision()).toBe(
     (told as { notebookRevision: string }).notebookRevision
   );
+  const toldUser = await readMemoryUser(f.dataRoot, f.userId);
   const sources = listUserKnowledgeSources({
     coreDb: f.coreDb,
-    userDb: f.userDb,
+    userDb: toldUser,
     actor: f.actor,
   });
   expect(sources).toHaveLength(1);
   expect(
     (
       await readUserKnowledgeSource(
-        { coreDb: f.coreDb, userDb: f.userDb, actor: f.actor },
+        { coreDb: f.coreDb, userDb: await readMemoryUser(f.dataRoot, f.userId), actor: f.actor },
         sources[0]!.id
       )
     )?.content
@@ -238,7 +242,7 @@ it('refuses a shared caller before User recall or tell and keeps human Review un
   const published = f.notebook().publishedRevision();
   const sourcesBefore = listUserKnowledgeSources({
     coreDb: f.coreDb,
-    userDb: f.userDb,
+    userDb: await readMemoryUser(f.dataRoot, f.userId),
     actor: f.actor,
   });
   const context = { ...f.context, queryContext: { threadId: shared.id } };
@@ -259,9 +263,13 @@ it('refuses a shared caller before User recall or tell and keeps human Review un
   ).rejects.toMatchObject({ code: 'memory_access_denied' });
   expect(f.ask).not.toHaveBeenCalled();
   expect(f.notebook().publishedRevision()).toBe(published);
-  expect(listUserKnowledgeSources({ coreDb: f.coreDb, userDb: f.userDb, actor: f.actor })).toEqual(
-    sourcesBefore
-  );
+  expect(
+    listUserKnowledgeSources({
+      coreDb: f.coreDb,
+      userDb: await readMemoryUser(f.dataRoot, f.userId),
+      actor: f.actor,
+    })
+  ).toEqual(sourcesBefore);
   await expect(
     f.invoke(
       'memory.proposal.decide',

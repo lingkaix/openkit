@@ -30,7 +30,6 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { commandRequestExpiresAt, type FsStore } from '../lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { readWorkspaceStorageCleanupCensus } from '../runtime/worker-storage-binding-records.js';
 import {
   createWorkspaceDeletionClosure,
   listWorkspaceDeletionHoldRecordIds,
@@ -116,6 +115,7 @@ interface LifecycleOwner {
         admission: WorkspaceBackupCreateInput['admission'];
         release: { version: string; buildId: string };
         offlineMove?: {
+          lock: import('../bootstrap/lock.js').DataRootLock;
           rootLockId: string;
           assertCurrent(): void;
           readVolumeRefs(): Promise<string[]>;
@@ -477,7 +477,8 @@ export async function commitWorkspaceLifecycle(
       },
       workspaceRestore,
       undefined,
-      lifecycleReceiptAction
+      lifecycleReceiptAction,
+      offlineMove?.lock
     );
     await client.write(
       database,
@@ -757,7 +758,10 @@ async function finishArchive(
     const runtime = await readWorkspaceRuntimeCensus(owner, false);
     if (runtime.incarnations.length || runtime.liveSandboxes.length || runtime.volumes.length)
       return fact;
-    if (!owner.store || readBlockers({ ...owner, store: owner.store, operation: 'capture' }).length)
+    if (
+      !owner.store ||
+      (await readBlockers({ ...owner, store: owner.store, operation: 'capture' })).length
+    )
       return fact;
     await getControlStoreWorkerClient().checkpointWorkspaceForArchive(
       coreDb.dataRoot,
@@ -912,14 +916,16 @@ function unprovedWorkspaceDeletionStorage(): never {
 }
 
 /** Reads the admitted NanoHost ledger for live W8. Missing evidence refuses deletion. */
-function readLiveWorkspaceDeletionVolumes(
+async function readLiveWorkspaceDeletionVolumes(
   client: ReturnType<typeof getControlStoreWorkerClient>,
   dataRoot: string,
   workspaceId: string
-): string[] {
+): Promise<string[]> {
   try {
-    const evidence = client.readAdmittedNanoHost(dataRoot, (sqlite) =>
-      readWorkspaceStorageCleanupCensus({ sqlite }, workspaceId)
+    const evidence = await client.readNanoHostSnapshot(
+      dataRoot,
+      'nanohost.workspace-deletion-volumes',
+      [workspaceId]
     );
     if (evidence.state === 'ready' && evidence.value !== undefined) return evidence.value;
   } catch {
@@ -1049,9 +1055,6 @@ export async function deleteArchived(
   assertSameVolumes(await readVolumes());
   const deleted = await commitWorkspaceLifecycle(owner, freeze, 'W8', fact, {
     ...(actor ? { actor } : {}),
-    ...(!deletion.offlineMove
-      ? { currentAuthority: () => assertSameVolumes(readLiveVolumes()) }
-      : {}),
     receipt: {
       command: 'workspace.lifecycle-delete',
       requestId,
