@@ -2496,6 +2496,13 @@ fn terminal_rejected_create_stop_requires_epoch_replacement() {
 /// nor a stale origin on a successor may invoke the provider.
 #[test]
 fn acked_q_is_retired_and_a_late_copy_never_reaches_the_provider() {
+    fn available_storage(volumes: &Path) -> Vec<u8> {
+        let state = test_store(volumes).inspect("storage-one", 1);
+        assert_eq!(state["state"], "available");
+        // Compare the persisted association. Host free space can change during the exchange.
+        std::fs::read(fixture_metadata_file(volumes)).unwrap()
+    }
+
     witness(|| {
         Box::pin(async {
             let root = WitnessRoot::new("retired");
@@ -2521,8 +2528,7 @@ fn acked_q_is_retired_and_a_late_copy_never_reaches_the_provider() {
                     if revision == 1 && settled(s, INCARNATION).is_some() {
                         revision = 2;
                     } else if revision == 2 && s.body["appliedRevision"] == 2 && !receipt.exists() {
-                        let state = test_store(&volumes).inspect("storage-one", 1);
-                        before_late.set(state).unwrap();
+                        before_late.set(available_storage(&volumes)).unwrap();
                         revision = 3;
                     }
                     let mut entry = object.clone();
@@ -2545,8 +2551,7 @@ fn acked_q_is_retired_and_a_late_copy_never_reaches_the_provider() {
             assert_eq!(blocked["cause"], "receipt_request_id_conflict");
             assert_eq!(blocked["detail"]["requestId"], q);
             // T01 rejects before worker admission. Check storage on disk.
-            let after_late = test_store(&run.join("volumes")).inspect("storage-one", 1);
-            assert_eq!(after_late["state"], "available");
+            let after_late = available_storage(&run.join("volumes"));
             assert_eq!(before_late.get(), Some(&after_late));
             let identity: Value = serde_json::from_slice(
                 &std::fs::read(receipts.join(".store-identity.json")).unwrap(),
