@@ -948,6 +948,7 @@ function decideDesiredObjectTransitionCore(
       }
 
       // Exposed withdrawal (`contactLevel >= 1`): advance `want -> 'absent'`, bump revision, keep duties OPEN.
+      // B-F5: withdrawing from `run` always requires an independent release proof (never reuses prior success).
       const nextRevision =
         existing.want === 'run' ? state.currentRevision + 1 : state.currentRevision;
       const nextObject: DesiredObjectRecordState = {
@@ -955,6 +956,7 @@ function decideDesiredObjectTransitionCore(
         want: 'absent',
         desiredRevision: existing.want === 'run' ? nextRevision : existing.desiredRevision,
         obligations: mergedObligations,
+        releaseProved: existing.want === 'run' ? false : existing.releaseProved,
         updatedAt: event.observedAt,
       };
       return {
@@ -1046,14 +1048,13 @@ function decideDesiredObjectTransitionCore(
         resultDigest: event.resultDigest,
         completedAt: event.observedAt,
       };
-      // B-2 (R8): Exposed object in withdrawn/cleanup/failed/unknown context requires valid release proof
-      // before advancing to `forget`. Normal non-withdrawn success completion proves completion (T:149).
+      // B-2 / B-F5 (R8): Exposed object in withdrawn/cleanup/failed/unknown context requires an independent
+      // release proof before advancing to `forget`. Normal non-withdrawn (`want === 'run'`) success completion
+      // forgets only if the object was never withdrawn before completion.
       const hasOpenDuty =
         existing.obligations.some((o) => o.open) || existing.allocationState === 'open';
       const normalSuccessCompleted =
-        existing.want === 'run' &&
-        existing.stepOutcome.state === 'succeeded' &&
-        existing.releaseProved !== false;
+        existing.want === 'run' && existing.stepOutcome.state === 'succeeded';
       const releaseSatisfied =
         existing.contactLevel === 0 || existing.releaseProved === true || normalSuccessCompleted;
       const canForget = !hasOpenDuty && releaseSatisfied;
@@ -1939,9 +1940,9 @@ function decideDesiredObjectTransitionCore(
               obligations: nextObligations,
               lastStatus: status,
               ...observedCoords,
-              // B-2 scope note (T:149): normal non-withdrawn build/acquire success proves completion;
-              // withdrawn image stays unproved until release proof.
-              releaseProved: normalNonWithdrawn,
+              // B-F5: normal success is NEVER a durable release proof; if withdrawn before completion,
+              // an independent release proof is required.
+              releaseProved: false,
               settledAt: event.observedAt,
               forgottenAt: null,
               updatedAt: event.observedAt,
@@ -1976,7 +1977,7 @@ function decideDesiredObjectTransitionCore(
             obligations: nextObligations,
             lastStatus: status,
             ...observedCoords,
-            releaseProved: normalNonWithdrawn,
+            releaseProved: false,
             settledAt: event.observedAt,
             forgottenAt: null,
             updatedAt: event.observedAt,
@@ -2078,7 +2079,7 @@ function decideDesiredObjectTransitionCore(
           obligations: nextObligations,
           lastStatus: status,
           ...observedCoords,
-          releaseProved: normalNonWithdrawn,
+          releaseProved: false,
           settledAt: event.observedAt,
           forgottenAt: null,
           updatedAt: event.observedAt,
