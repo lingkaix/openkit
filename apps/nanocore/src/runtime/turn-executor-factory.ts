@@ -1458,19 +1458,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   }
 
   /** Captures the original materialization placement for the Native attachment post. */
-  private storageAttachmentAdmission(
+  private async storageAttachmentAdmission(
     identity: WorkerGovernanceBackendSessionIdentity,
     attemptId: string,
     physicalEpoch: string,
     authorizeContributor: AdmittedWorkerStorageAttachment['authorizeContributor']
-  ): AdmittedWorkerStorageAttachment | undefined {
+  ): Promise<AdmittedWorkerStorageAttachment | undefined> {
     if (!this.nanoHostOwner) return undefined;
     const owner = this.nanoHostOwner;
     const write = this.writeStorageAttachment;
     if (owner.state !== 'ready' || !write) return this.unavailableNanoHostRuntime();
-    const target = this.readNanoHost((reader) =>
-      getNanoHostRuntimeTarget(reader, requireNanoHostRuntimeTargetId(identity))
-    );
+    const observed = await owner.value.readSnapshot('nanohost.runtime-target', {
+      targetId: requireNanoHostRuntimeTargetId(identity),
+    });
+    if (observed.state !== 'ready') return this.unavailableNanoHostRuntime();
+    const target = observed.value;
     if (
       !target?.ready ||
       target.deploymentId !== identity.deploymentId ||
@@ -1484,7 +1486,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       reservation: { incarnationId, sandboxId: incarnationId },
       target,
       write,
-      read: owner.value.read,
+      readSnapshot: owner.value.readSnapshot,
       authorizeContributor,
       expectedAttempt: {
         expectedAttemptBackendId: this.id,
@@ -6605,7 +6607,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           ...contributorSelection,
           layout: sharedSandbox.workerStorageBinding.layout,
         },
-        this.storageAttachmentAdmission(
+        await this.storageAttachmentAdmission(
           identity,
           attemptId,
           originPhysicalEpoch,
@@ -6732,7 +6734,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       let attachment: AdmittedWorkerStorageAttachment | undefined;
       let submittedAllocationSpec: ReturnType<typeof buildTurnSandboxObjectSpec> | undefined;
       try {
-        attachment = this.storageAttachmentAdmission(
+        attachment = await this.storageAttachmentAdmission(
           identity,
           attemptId,
           originPhysicalEpoch,
@@ -10185,7 +10187,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       | string
       | {
           readonly journal: ExecutionJournalIntent;
-          readonly attachment: () => AdmittedWorkerStorageAttachment | undefined;
+          readonly attachment: () => Promise<AdmittedWorkerStorageAttachment | undefined>;
           readonly createBinding?: {
             readonly sandboxBindingRef: string;
             readonly sandboxIntegrationBindingRef: string;
@@ -10604,7 +10606,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           currentPhysicalEpoch === originPhysicalEpoch &&
           outcome.data.kind === 'created' &&
           current.phase === 'open'
-            ? preparedCreate.attachment()
+            ? await preparedCreate.attachment()
             : undefined;
         consumption ??= settleCreateReceipt({
           coreDb: this.coreDb,

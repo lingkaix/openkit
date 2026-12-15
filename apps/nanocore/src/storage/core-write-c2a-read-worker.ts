@@ -18,6 +18,10 @@ import {
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import { listWorkerControlRejectedEvidenceForWorkspace } from '../runtime/worker-control-rejected-evidence.js';
+import {
+  getWorkerStorageBinding,
+  WorkerStorageBindingError,
+} from '../runtime/worker-storage-binding-records.js';
 import { readCommunicationDisclosure } from './communication-disclosure-native.js';
 import { readChannelInboundProof } from './communication-inbound-native.js';
 import {
@@ -111,6 +115,20 @@ const ownerQueries = {
     page: Parameters<typeof pageAttentionForRecipientInDb>[2]
   ) => pageAttentionForRecipientInDb(sqlite, userId, page, () => true),
   'nanohost.available': (_db: Database.Database) => true,
+  'nanohost.attachment-evidence': (sqlite: Database.Database, storageRef: string) => {
+    try {
+      return {
+        kind: 'binding',
+        binding: getWorkerStorageBinding({ sqlite }, { storageRef }),
+      } as const;
+    } catch (error) {
+      if (error instanceof WorkerStorageBindingError)
+        return { kind: 'refused', code: error.code, message: error.message } as const;
+      if (error instanceof TypeError && error.message === 'Unsupported retained record format.')
+        return { kind: 'unsupported' } as const;
+      throw error;
+    }
+  },
   'nanohost.transport-identity': (
     sqlite: Database.Database,
     identityId: string,
