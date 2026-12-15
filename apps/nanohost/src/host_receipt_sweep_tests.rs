@@ -163,7 +163,11 @@ fn pending() -> IssueResult<()> {
     }
 }
 
-async fn exercise(cmd: Command, key: &ReceiptKey, injection: Option<(usize, Fault)>) -> Vec<Call> {
+async fn exercise(
+    cmd: Command,
+    key: &ReceiptKey,
+    faults: &[(usize, Fault)],
+) -> Vec<Call> {
     let dir = root("receipt-sweep");
     let files = dir.0.join("receipts");
     let (_host, mut s) = session(&dir.0);
@@ -181,6 +185,8 @@ async fn exercise(cmd: Command, key: &ReceiptKey, injection: Option<(usize, Faul
     }
     let other = super::stop();
     assert_eq!(receipt_answers(&store, &other), ("absent", "absent"));
+    let identity = files.join(".store-identity.json");
+    let initial_identity = fs::read(&identity).unwrap();
     let reader = store.snapshot();
     let exposed = Arc::new(AtomicBool::new(false));
     let changed = Arc::new(OnceLock::new());
@@ -189,13 +195,14 @@ async fn exercise(cmd: Command, key: &ReceiptKey, injection: Option<(usize, Faul
         let key = key.clone();
         let exposed = exposed.clone();
         let changed = changed.clone();
+        let plan = faults.to_vec();
         arm_receipt_fs_sweep(&files, move |call| {
             if !uncertain(&reader, &key) {
                 exposed.store(true, SeqCst);
             }
-            match injection {
-                Some((seq, fault)) if seq == call.seq => inject(call, fault, &changed),
-                _ => Action::Proceed,
+            match plan.iter().find(|(seq, _)| *seq == call.seq) {
+                Some((_, fault)) => inject(call, *fault, &changed),
+                None => Action::Proceed,
             }
         })
     };
@@ -258,7 +265,7 @@ async fn exercise(cmd: Command, key: &ReceiptKey, injection: Option<(usize, Faul
     let mut calls = handle.calls();
     assert_eq!(handle.call_count(), calls.len());
     assert!(!calls.is_empty(), "{cmd:?} made no disk calls");
-    assert_eq!(handle.fault_hits(), usize::from(injection.is_some()));
+    assert_eq!(handle.fault_hits(), faults.len());
     assert!(!exposed.load(SeqCst), "{cmd:?} exposed a definite answer during I/O");
     for call in &mut calls {
         call.path = call.path.strip_prefix(&files).unwrap().to_owned();
@@ -266,15 +273,21 @@ async fn exercise(cmd: Command, key: &ReceiptKey, injection: Option<(usize, Faul
     let result = result.map(|r| r.into_kind());
     let answers = receipt_answers(&store, key);
     let path = files.join(format!("{}.json", request(key)));
-    if let Some((seq, fault)) = injection {
+    if let Some(&(seq, fault)) = faults.last() {
         let call = &calls[seq - 1];
-        let context = format!("{cmd:?} {key:?} {fault:?} {call:?}");
+        let context = format!("{cmd:?} {key:?} {faults:?} {call:?}");
         assert_eq!(callbacks, 0, "{context}");
         assert!(!matches!(result, Some(DispositionKind::ProvedOutcome { .. })), "{context}");
         assert!(uncertain(&reader, key), "{context}: {answers:?}");
         assert_eq!(answers, ("unknown", "unknown"), "{context}");
-        if identity_step(&calls, seq) {
-            assert!(uncertain(&reader, &other), "{context}: other key still definite");
+        if identity_step(&calls, seq) && !uncertain(&reader, &other) {
+            // SUP-HOST-R3-IDENTITY-1215: only a successful recheck in the
+            // same command can preserve the unrelated key's earlier answer.
+            assert_eq!(fault, Fault::Eio, "{context}");
+            assert!(rechecked(&calls[seq..]), "{context}: no identity recheck");
+            assert!(!files.join(".store-identity.tmp").try_exists().unwrap(), "{context}");
+            assert_eq!(fs::read(identity).unwrap(), initial_identity, "{context}");
+            assert_eq!(receipt_answers(&store, &other), ("absent", "absent"), "{context}");
         }
         let retry = no_issue(&ctx, &store, key.clone()).await;
         assert!(!matches!(retry.kind(), DispositionKind::ProvedOutcome { .. }), "{context}");
@@ -326,6 +339,12 @@ fn identity_step(calls: &[Call], seq: usize) -> bool {
             && calls[seq - 2].path.ends_with(".store-identity.json"))
 }
 
+fn rechecked(after_fault: &[Call]) -> bool {
+    matches!(after_fault, [stat, read]
+        if stat.op == Op::IsMissing && stat.path.ends_with(".store-identity.tmp")
+        && read.op == Op::ReadFile && read.path.ends_with(".store-identity.json"))
+}
+
 fn mutations(call: &Call) -> &'static [Fault] {
     match call.op {
         Op::IsMissing if call.path.extension().is_some_and(|ext| ext == "tmp") => &[Fault::Staging],
@@ -340,23 +359,36 @@ async fn sweep(cmd: Command) {
         return;
     }
     for (role, key) in [("Create", original()), ("Stop", t18_stop_key())] {
-        let trace = exercise(cmd, &key, None).await;
+        let trace = exercise(cmd, &key, &[]).await;
         let mut changes = 0;
+        let mut rechecks = 0;
         for call in &trace {
             let cases = mutations(call);
             for fault in std::iter::once(Fault::Eio).chain(cases.iter().copied()) {
-                let observed = exercise(cmd, &key, Some((call.seq, fault))).await;
+                let first = (call.seq, fault);
+                let observed = exercise(cmd, &key, &[first]).await;
                 assert_eq!(
                     observed[..call.seq], trace[..call.seq],
                     "{cmd:?} {role} {fault:?} did not reach the same disk call"
                 );
+                // Only a failed operation starts an error path. A changed
+                // first record can still be followed by the normal second read.
+                if fault == Fault::Eio {
+                    for extra in &observed[call.seq..] {
+                        assert!(identity_step(&observed, extra.seq), "unexpected I/O: {extra:?}");
+                        let plan = [first, (extra.seq, Fault::Eio)];
+                        let retry = exercise(cmd, &key, &plan).await;
+                        assert_eq!(retry[..extra.seq], observed[..extra.seq]);
+                        rechecks += 1;
+                    }
+                }
             }
             changes += cases.len();
         }
         let calls = trace.len();
-        let passes = 1 + calls + changes;
+        let passes = 1 + calls + changes + rechecks;
         eprintln!(
-            "U3 case=receipt_sweep command={cmd:?} role={role} calls={calls} mutations={changes} passes={passes}"
+            "U3 case=receipt_sweep command={cmd:?} role={role} calls={calls} mutations={changes} rechecks={rechecks} passes={passes}"
         );
     }
 }
