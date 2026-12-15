@@ -751,7 +751,7 @@ export interface CoreJournalDesiredBridge {
     sqlite: Database.Database,
     rawInput: ControlNanoHostDesiredObjectsInput,
     obligationHooks: HostDesiredSyncObligationHooks,
-    observedAt?: string
+    observedAt: string
   ) => ControlNanoHostDesiredObjectsResult;
   readonly readDesiredObject: (
     sqlite: Database.Database,

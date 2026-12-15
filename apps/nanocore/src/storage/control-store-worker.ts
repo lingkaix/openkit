@@ -925,18 +925,7 @@ interface OwnedDatabase {
       readonly untrackedObjects: readonly HostObjectStatus[];
     }
   >;
-  /** Authoritative per-target Host Sync cursor in Core write worker memory (K6 / A10+A11). */
-  readonly hostSyncCursorByTarget: Map<
-    string,
-    {
-      readonly epoch: string;
-      readonly generation: number;
-      readonly seq: number;
-      readonly digest: string;
-      readonly replyJson: string;
-    }
-  >;
-  /** Root-scoped active Ready connection per target, synchronized from this root's publication barrier (K5b). */
+
   readonly activeConnectionByTarget: Map<string, string>;
   readonly connectionSlots: Map<
     string,
@@ -4892,10 +4881,7 @@ const transactionHandlers: {
   'worker-storage-binding': refuseSplitMutation,
   'core-journal'(owner, _sqlite, request) {
     if (!request.v101) throw new ControlProductPreconditionError();
-    const desiredBridge = createCoreJournalDesiredBridge(
-      request.v101.expectedTenure,
-      owner.hostSyncCursorByTarget
-    );
+    const desiredBridge = createCoreJournalDesiredBridge(request.v101.expectedTenure);
     // Native owns the durable Ready tuple. Only the worker's live slot can add the physical ID.
     const journalPeers = (native?: Database.Database) => ({
       verifyNativeHandoffReceipt: createCoreJournalHandoffHooks(openCurrentPeerRead, native)
@@ -6659,7 +6645,8 @@ function flush(owner: OwnedDatabase): void {
             'The mutation must use its operation-table receipt address.'
           );
         }
-        // A-1: a Sync older than the durable last Sync coordinate is refused before any receipt lookup.
+        // A-R2: only the durable coordinate can order Sync calls, including after restart.
+        let equalSync = false;
         if (
           request.operation === 'core-journal' &&
           request.input.kind === 'host-desired-objects' &&
@@ -6667,8 +6654,11 @@ function flush(owner: OwnedDatabase): void {
         ) {
           const { targetId, inventory } = request.input.mutation;
           const last = readNanoHostLastSync(sqlite, targetId);
-          // A-F2: a later no-write heartbeat only advances the live cursor. It cannot
-          // displace an exact durable reply or change an address conflict into a refusal.
+          equalSync =
+            !!last &&
+            last.epoch === inventory.session.physicalEpoch &&
+            last.generation === inventory.session.connectionGeneration &&
+            last.seq === inventory.seq;
           if (
             last &&
             last.generation !== null &&
@@ -6780,7 +6770,12 @@ function flush(owner: OwnedDatabase): void {
             return buildReplyNotRetainedOkReply(request);
           }
         }
-        // A-1: the exact receipt answers first; live tenure and connection checks gate only a new effect.
+        if (equalSync)
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_sync_rejected',
+            'The committed Sync has no retained receipt.'
+          );
+        // A-1: the exact receipt answers first; live tenure checks gate only a new effect.
         enforceHostTenureInTxHelper(
           owner,
           sqlite,
@@ -6915,7 +6910,7 @@ function flush(owner: OwnedDatabase): void {
     let commitSucceeded = false;
     const checkpointBlocked = txResult.reason === 'checkpoint-pressure';
 
-    // A-1: only a newly decided Sync updates the census and cursor; a receipt replay never does.
+    // A-R2: the volatile census is diagnostic only. Receipt replay cannot publish it.
     if (
       (txResult.reason === 'committed' || txResult.reason === 'no-write-verified') &&
       txResult.value &&
@@ -6933,11 +6928,9 @@ function flush(owner: OwnedDatabase): void {
         readonly kind?: unknown;
         readonly lastSync?: StoredHostDesiredSyncCoordinates;
         readonly untrackedObjects?: readonly HostObjectStatus[];
-        readonly exactCursorReplay?: boolean;
       };
       if (
         parsedSync.kind === 'apply-sync' &&
-        !parsedSync.exactCursorReplay &&
         parsedSync.lastSync &&
         Array.isArray(parsedSync.untrackedObjects)
       ) {
@@ -6955,29 +6948,6 @@ function flush(owner: OwnedDatabase): void {
             lastSync: nextCoords,
             untrackedObjects: parsedSync.untrackedObjects,
           });
-        }
-        if (
-          nextCoords.epoch !== null &&
-          nextCoords.generation !== null &&
-          nextCoords.seq !== null &&
-          nextCoords.digest !== null
-        ) {
-          const existingCursor = owner.hostSyncCursorByTarget.get(syncTargetId);
-          const cursorAdvances =
-            !existingCursor ||
-            nextCoords.epoch !== existingCursor.epoch ||
-            nextCoords.generation > existingCursor.generation ||
-            (nextCoords.generation === existingCursor.generation &&
-              nextCoords.seq >= existingCursor.seq);
-          if (cursorAdvances) {
-            owner.hostSyncCursorByTarget.set(syncTargetId, {
-              epoch: nextCoords.epoch,
-              generation: nextCoords.generation,
-              seq: nextCoords.seq,
-              digest: nextCoords.digest,
-              replyJson: txResult.value.result,
-            });
-          }
         }
       }
     }
@@ -8360,7 +8330,7 @@ async function openDatabase(request: OpenRequest): Promise<void> {
         barrierEpoch: request.barrierContext?.barrier.crossPortOrder.barrierEpoch ?? 0,
         completedCommandIds: new Set(),
         hostCensusByTarget: new Map(),
-        hostSyncCursorByTarget: new Map(),
+
         activeConnectionByTarget: new Map(),
         connectionSlots: new Map(),
         closing: false,

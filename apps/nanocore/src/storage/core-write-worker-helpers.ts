@@ -1559,14 +1559,12 @@ export function isCoreCommittedImageHandoffValid(
     const desired = readNanoHostDesiredObject(coreSqlite, targetId, settlement.requestId);
     if (desired?.kind !== 'image' || !desired.settlementMeta) return false;
     const meta = desired.settlementMeta;
-    const pending = meta.pendingNativeHandoff;
-    if (!pending || typeof pending !== 'object' || Array.isArray(pending)) return false;
-    const handoff = pending as Record<string, unknown>;
     if (
-      handoff.handoffKind !== 'image-prepared' ||
-      handoff.originalKey !== outbox.originalKey ||
-      handoff.resultDigest !== outbox.resultDigest ||
-      handoff.acquisitionDecisionDigest !== outbox.projection.acquisitionDecisionDigest ||
+      meta.operation !== settlement.operation ||
+      meta.authoredArtifactId !== settlement.authoredArtifactId ||
+      meta.authoredArtifactVersion !== settlement.authoredArtifactVersion ||
+      meta.authoredContentDigest !== settlement.authoredContentDigest ||
+      meta.inputDigest !== settlement.inputDigest ||
       !isDeepStrictEqual(
         meta.originalExecutionRef ?? null,
         outbox.projection.originalExecutionRef ?? null

@@ -382,17 +382,7 @@ export function verifyFreshNativeIdleResident(params: {
 
 /** Builds the frozen worker-only desired-object and obligation bridge for Core journal handlers. */
 export function createCoreJournalDesiredBridge(
-  pinnedReady: HostTenureBinding | null,
-  workerSyncCursorByTarget: ReadonlyMap<
-    string,
-    {
-      readonly epoch: string;
-      readonly generation: number;
-      readonly seq: number;
-      readonly digest: string;
-      readonly replyJson: string;
-    }
-  >
+  pinnedReady: HostTenureBinding | null
 ): CoreJournalDesiredBridge {
   return Object.freeze<CoreJournalDesiredBridge>({
     applyDesiredObjectsMutation: (sqlite, rawInput, obligationHooks, observedAt) =>
@@ -401,10 +391,7 @@ export function createCoreJournalDesiredBridge(
         rawInput,
         obligationHooks,
         pinnedReady,
-        observedAt,
-        rawInput.kind === 'apply-sync'
-          ? (workerSyncCursorByTarget.get(rawInput.targetId) ?? null)
-          : null
+        observedAt
       ),
     readDesiredObject: readNanoHostDesiredObject,
     reconcileOutbox: reconcileNativeHandoffOutboxInTx,

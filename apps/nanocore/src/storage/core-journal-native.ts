@@ -5064,7 +5064,7 @@ export function applyControlCoreJournal(
           hooks,
           nanoHost
         ),
-        context?.observedAt
+        context?.observedAt ?? new Date().toISOString()
       )
     );
   }
