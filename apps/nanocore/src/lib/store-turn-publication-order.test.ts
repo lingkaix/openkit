@@ -1190,9 +1190,11 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
   );
   let settled = false;
   let progressAtSettlement: number[] | undefined;
+  let inputBytesAtSettlement: number | undefined;
   void original.then(() => {
     settled = true;
     progressAtSettlement = [...state.progressCopyBytes!.values()];
+    inputBytesAtSettlement = state.entry.inputBytesFor(database);
   });
   const exitSnapshots: Array<{ inputBytes: number; settled: boolean }> = [];
   let observationErrors = 0;
@@ -1229,10 +1231,12 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
     expect(exitSnapshots).toHaveLength(1);
     expect(exitSnapshots[0]!.settled).toBe(false);
     expect(exitSnapshots[0]!.inputBytes).toBeGreaterThan(0); // Actual request backing survived until real exit processing.
-    // Snapshot at original settlement, independently of termination and R6 OPEN backing.
+    // Snapshot at original settlement, independently of termination and R6 OPEN backing:
+    // the lost request's input backing and progress copies are already released.
+    expect(inputBytesAtSettlement).toBe(0);
     expect(progressAtSettlement?.every((bytes) => bytes === 0)).toBe(true);
+    expect(state.entry.inputBytesFor(database)).toBe(0);
     expect([...state.progressCopyBytes!.values()].every((bytes) => bytes === 0)).toBe(true);
-    await vi.waitFor(() => expect(state.entry.inputBytesFor(database)).toBe(0));
     // W8 permits a fresh submission after replacement, never replay of the lost command.
     expect(transport.postedItemIds.filter((id) => id === item.id)).toHaveLength(1);
     const dependent = message(f.turn, 'New submission after writer replacement');
