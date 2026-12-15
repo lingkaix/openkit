@@ -707,6 +707,13 @@ it('D20 B02 A9 invalid success cannot finish the image waiter before a corrected
   const f = await openRejectedSyncSession();
   const a = await acquire(f);
   await a.send();
+  const sibling = '2'.repeat(64);
+  await f.exchange.upsertDesiredObject(targetId, {
+    id: sibling,
+    kind: 'image',
+    want: 'run',
+    spec: { operation: 'acquire', imageReference: imageDigest },
+  });
   expect(a.steps()).toMatchObject([{ state: 'intent' }]);
   const caller = new AbortController();
   const waiter = observe(
@@ -719,18 +726,28 @@ it('D20 B02 A9 invalid success cannot finish the image waiter before a corrected
   );
   try {
     const sent = await f.sync(1, 0);
-    await f.rejectSync(2, sent.revision, success({}));
-    expect(a.steps()).toMatchObject([{ state: 'intent' }]);
-    expect(f.object(objectId)).toMatchObject({
-      want: 'run',
-      lastStatus: null,
-      lastObservedSeq: null,
+    // A malformed image success is a per-object contradictory final. The Sync commits.
+    const accepted = await f.sync(2, sent.revision, success({}), {
+      ...success({ digest: imageDigest }),
+      id: sibling,
     });
-    expect(await Promise.race([waiter, delay(1000, 'waiting')])).toBe('waiting');
+    expect(accepted).toHaveProperty('objects');
+    expect(f.object(objectId)).toMatchObject({
+      want: 'absent',
+      lastStatus: { phase: 'failed' },
+    });
+    expect(f.object(sibling)?.want).toBe('forget');
+    expect(await Promise.race([waiter, delay(1000, 'waiting')])).not.toMatchObject({
+      ok: true,
+      value: { digest: imageDigest },
+    });
     const before = f.renewals();
-    await f.sync(3, sent.revision, success({ digest: imageDigest }));
+    await f.sync(3, accepted.revision, success({ digest: imageDigest }));
     expect(f.renewals()).toBe(before + 1);
-    expect(await within(waiter)).toMatchObject({ ok: true, value: { digest: imageDigest } });
+    expect(f.object(objectId)).toMatchObject({
+      want: 'absent',
+      lastStatus: { phase: 'failed' },
+    });
   } finally {
     caller.abort();
     await waiter;
