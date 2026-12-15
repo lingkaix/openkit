@@ -3502,10 +3502,9 @@ export function createNanoHostObjectExchange(
   }
 
   async function runTransferObject(
-    request: HostTransferRunRequest
+    rawRequest: HostTransferRunRequest
   ): Promise<Record<string, unknown>> {
-    const rawRequest = request;
-    request = freezeEntry(rawRequest);
+    const request = freezeEntry(rawRequest);
     const importPayloadDesc =
       rawRequest !== null && typeof rawRequest === 'object'
         ? Object.getOwnPropertyDescriptor(rawRequest, 'importPayload')

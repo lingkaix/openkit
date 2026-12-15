@@ -5067,7 +5067,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               )
             );
           },
-          classifyRecovery: async (rawInput, cleanup) => {
+          classifyRecovery: async (rawInput, rawCleanup) => {
+            const cleanup = freezeEntry(rawCleanup);
             const input = freezeEntry(rawInput);
             const { lease, expectedSession, expectedRecovery, observedAt, ...classification } =
               input;
