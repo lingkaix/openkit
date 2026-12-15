@@ -29,6 +29,7 @@ import type { Actor } from '../auth/identity.js';
 import { validatePolicyDocument } from '../policy/statements.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
+  coreIdleDeleteOutcome,
   hasCoreIdleCleanupConsumption,
   isIdleDeleteReceiptFor,
   isSandboxReleaseRefusalFenced,
@@ -4254,7 +4255,15 @@ export function reserveCoreIdleCleanupInDb(
       if (coveredReceipt && coversAttachedStorage) {
         const written = writeExecutionJournalIntent(db, intent, input.processWitness);
         if (expectedKind === 'release') {
-          settleIdleDelete(db, intent, coveredReceipt);
+          const { state, fingerprint } = coreIdleDeleteOutcome(coveredReceipt);
+          settleCoreIdleDeleteReceipt(
+            db,
+            { ...intent, control: { ...intent.control, outputRefs: [] } },
+            state,
+            fingerprint,
+            executionJournalProcessWitness(),
+            coveredReceipt
+          );
         }
         return encodeExecutionJournalValue(written);
       }
@@ -4909,22 +4918,6 @@ export function readCoreIdleDeleteScope(db: CoreDb, requestId: string): string |
   return readCoreIdleDeleteOccurrence(db, requestId)?.workspaceId ?? null;
 }
 
-function settleIdleDelete(
-  db: CoreDb,
-  intent: ExecutionJournalIntent,
-  receipt: ControlCoreIdleDeleteResult['receipt']
-): void {
-  const { requestId: _requestId, ...outcome } = receipt.result;
-  settleCoreIdleDeleteReceipt(
-    db,
-    { ...intent, control: { ...intent.control, outputRefs: [] } },
-    'failureCode' in outcome ? 'failed' : 'completed',
-    commandInputHash(outcome),
-    executionJournalProcessWitness(),
-    receipt
-  );
-}
-
 /** Consumes a normalized result received on the protected port with its held Native peer. */
 export function applyCoreIdleDeleteResult(
   db: CoreDb,
@@ -4963,7 +4956,15 @@ export function applyCoreIdleDeleteResult(
   if (input.resultOnly)
     throw new CoreJournalRefusal('Core idle Delete has no retained authenticated receipt.');
   const intent = readRetainedExecutionJournalIntent(db, occurrence.original.ref);
-  settleIdleDelete(db, intent, receipt);
+  const { state, fingerprint } = coreIdleDeleteOutcome(receipt);
+  settleCoreIdleDeleteReceipt(
+    db,
+    { ...intent, control: { ...intent.control, outputRefs: [] } },
+    state,
+    fingerprint,
+    executionJournalProcessWitness(),
+    receipt
+  );
   return 'consumed';
 }
 

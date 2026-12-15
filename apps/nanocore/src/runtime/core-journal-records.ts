@@ -342,6 +342,16 @@ function idleCleanupConsumptionFingerprint(
   });
 }
 
+/** The request ID addresses the step and is not part of its result fingerprint. */
+export function coreIdleDeleteOutcome(receipt: CoreIdleDeleteReceipt) {
+  const { requestId, ...body } = receipt.result;
+  return {
+    requestId,
+    state: 'failureCode' in body ? ('failed' as const) : ('completed' as const),
+    fingerprint: commandInputHash(body),
+  };
+}
+
 /** Reads the linked receipt by exact original step and verifies the outcome and observer. */
 export function readCoreIdleDeleteReceipt(
   db: CoreDb,
@@ -359,8 +369,7 @@ export function readCoreIdleDeleteReceipt(
   const consumed = readExecutionJournalInvocation(db, linked.inspection.ref);
   const { idleDeleteReceipt: receipt, ...carriage } = consumed.carriage;
   if (!receipt || !isIdleDeleteReceiptFor(original, receipt)) return null;
-  const { requestId, ...body } = receipt.result;
-  const fingerprint = commandInputHash(body);
+  const { requestId, fingerprint } = coreIdleDeleteOutcome(receipt);
   return isDeepStrictEqual(carriage, original.carriage) &&
     consumed.control.operationId === requestId &&
     consumed.control.invocationId === `${original.control.invocationId}:consume` &&
