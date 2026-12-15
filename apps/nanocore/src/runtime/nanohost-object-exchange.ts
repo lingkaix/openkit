@@ -1946,30 +1946,17 @@ export function createNanoHostObjectExchange(
       };
       notifyWaiters(completed.record.targetId, completed.record);
       if (completed.objects) {
-        // DB20 / DB20b / UB13: Only apply the completed handoff's own projection change to the
-        // Sync reply; never emit a late-admitted sibling Run that apply-sync did not durably mark
-        // contacted, and keep finalRevision coherent when an uncontacted sibling was omitted.
+        // DB20 / DB20b / DB20c / UB13: A Sync reply must always serve one coherent committed
+        // (revision, objects) snapshot. Only adopt the post-pump snapshot when it introduces no
+        // uncontacted late-admitted sibling; otherwise keep the apply-sync snapshot intact so
+        // revision and objects never mix across snapshots and the next Sync serves the new revision.
         const emittedIds = new Set(finalObjects.map((entry) => entry.id));
         const hasOmittedSibling = completed.objects.some(
           (entry) => entry.id !== completed.record.objectId && !emittedIds.has(entry.id)
         );
-        const updatedObject = completed.objects.find(
-          (entry) => entry.id === completed.record.objectId
-        );
-        if (updatedObject) {
-          const existingIndex = finalObjects.findIndex(
-            (entry) => entry.id === completed.record.objectId
-          );
-          if (existingIndex >= 0) {
-            finalObjects = finalObjects.map((entry, index) =>
-              index === existingIndex ? updatedObject : entry
-            );
-          }
-        } else {
-          finalObjects = finalObjects.filter((entry) => entry.id !== completed.record.objectId);
-        }
         if (!hasOmittedSibling) {
           finalRevision = completed.revision;
+          finalObjects = [...completed.objects];
         }
       } else {
         finalRevision = completed.revision;
