@@ -243,6 +243,24 @@ it('A-10 advance-want Absent after a local Forget is refused', async () => {
   expect(f.object(objectId)?.want).toBe('forget');
 });
 
+it('A-10 upsert Absent after a local Forget is refused with zero writes', async () => {
+  const f = await owner();
+  await f.send(acquireInput);
+  await f.advance();
+  expect(f.object(objectId)?.want).toBe('forget');
+  await expectRefusal(f, {
+    kind: 'upsert',
+    targetId,
+    object: {
+      id: objectId,
+      kind: 'image',
+      want: 'absent',
+      spec: { operation: 'acquire', imageReference: imageDigest },
+    },
+  });
+  expect(f.object(objectId)?.want).toBe('forget');
+});
+
 it('A-14 withdraw-core-sandbox-allocation refuses an orphan allocation step', async () => {
   const f = await owner();
   const spec = await prepareAttempt(f, 'queue-orphan');

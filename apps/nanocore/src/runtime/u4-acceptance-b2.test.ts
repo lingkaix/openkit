@@ -744,6 +744,14 @@ it('D20 B02 A9 invalid success cannot finish the image waiter before a corrected
       lastStatus: { phase: 'failed' },
     });
     expect(f.object(sibling)?.want).toBe('forget');
+    // A failed acquisition terminal step is failed with its root closing; only a success closes it.
+    expect(
+      f.core.sqlite
+        .prepare(
+          "SELECT phase, state FROM control_execution_steps JOIN control_executions ON id=execution_id WHERE json_extract(invocation_json, '$.carriage.operation') = 'image.acquire'"
+        )
+        .all()
+    ).toEqual([{ phase: 'closing', state: 'failed' }]);
     // The durable contradictory final settles the waiter with the exact failed outcome, not a
     // success, another error or a hung waiter.
     const outcome = await within(waiter);
@@ -757,6 +765,14 @@ it('D20 B02 A9 invalid success cannot finish the image waiter before a corrected
     expect(f.object(objectId)).toMatchObject({
       want: 'absent',
       lastStatus: { phase: 'failed' },
+    });
+    expect(await within(waiter)).toMatchObject({
+      ok: false,
+      error: {
+        status: 500,
+        code: 'effect_failed',
+        message: expect.stringContaining('contradictory_final'),
+      },
     });
   } finally {
     caller.abort();

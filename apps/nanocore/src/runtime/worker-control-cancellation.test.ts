@@ -19,13 +19,15 @@ import {
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import { resolveAdmittedNanoHostFinalBinding } from '../storage/nanohost-worker-binding.js';
+import { projectWorkerBinding } from '../storage/nanohost-worker-binding.js';
 import { loadWorkspaceFileRecords } from '../storage/workspace-file-records.js';
 import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedBackendSession,
+  readAdmittedNanoHostNamed,
+  readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore } from '../test-support/demo-store.js';
@@ -47,19 +49,14 @@ import {
   schedulerExecutionCorrelation,
 } from './execution-attempt-records.js';
 
-import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import { runSchedulerRestartRecovery } from './scheduler-restart-recovery.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
-import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import {
   hashWorkerRouteToken,
   WorkerControlGatewayError,
   type WorkerControlLineage,
 } from './worker-control-gateway.js';
-import {
-  canonicalStopReasonForAcceptedWorkerFinalStatus,
-  getWorkerControlAcceptedFinalStatus,
-} from './worker-control-records.js';
+import { canonicalStopReasonForAcceptedWorkerFinalStatus } from './worker-control-records.js';
 import { registerWorkerControlRoutes } from './worker-control-routes.js';
 
 const ATTEMPT_ID = testEntityId('attempt', 'attempt_cancellation');
@@ -201,10 +198,10 @@ async function createFixture() {
     },
     /** Reports readiness from the chosen physical Epoch after the control connection restarts. */
     async reconnectFreshTarget(physicalEpoch = 'hepoch_019af584-0001-7abc-8123-456789abcdef') {
-      const { runtimeTargetId } = launchedBackend(this as Fixture);
-      const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        getNanoHostRuntimeTarget({ sqlite }, runtimeTargetId)
-      );
+      const { runtimeTargetId } = await launchedBackend(this as Fixture);
+      const target = await readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', {
+        targetId: runtimeTargetId,
+      });
       if (!target) throw new Error('Fixture RuntimeTarget is absent.');
       const configured = {
         targetId: target.targetId,
@@ -244,7 +241,7 @@ async function createFixture() {
         admissions: coreDb.sqlite
           .prepare('SELECT * FROM scheduler_admission_entries ORDER BY rowid')
           .all(),
-        ...readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+        ...readTestEvidence(coreDb, (sqlite) => ({
           records: sqlite.prepare('SELECT * FROM worker_control_records ORDER BY rowid').all(),
           sequences: sqlite
             .prepare('SELECT * FROM worker_control_sequence_fingerprints ORDER BY rowid')
@@ -261,7 +258,7 @@ async function createFixture() {
           cleanupHandles: currentWorkspaceDb.sqlite
             .prepare('SELECT * FROM backend_workspace_handles ORDER BY rowid')
             .all(),
-          backends: readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          backends: readTestEvidence(coreDb, (sqlite) =>
             sqlite.prepare('SELECT * FROM worker_backend_sessions ORDER BY rowid').all()
           ),
           attempt: requireSchedulerExecutionAttempt(coreDb, ATTEMPT_ID),
@@ -279,10 +276,8 @@ async function createFixture() {
 type Fixture = Awaited<ReturnType<typeof createFixture>>;
 
 /** Reads the exact launched physical placement seeded with the submitted route lease. */
-function launchedBackend(fixture: Fixture) {
-  const backend = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-    getWorkerBackendSession({ sqlite }, ATTEMPT_ID)
-  );
+async function launchedBackend(fixture: Fixture) {
+  const backend = await readAdmittedBackendSession(fixture.coreDb, ATTEMPT_ID);
   if (!backend) throw new Error('Fixture backend session is absent.');
   return backend;
 }
@@ -332,9 +327,9 @@ function bootRecovery(fixture: Fixture, ports: ReturnType<typeof recoveryPorts>)
   const atContact: string[] = [];
   const physical = vi.fn<typeof runtime.cleanupClaimedBackendSession>(
     async (identity, carriage) => {
-      atContact.push(launchedBackend(fixture).state);
+      atContact.push((await launchedBackend(fixture)).state);
       const lease = readRetainedNanoHostSubmission(fixture.coreDb, ATTEMPT_ID)!.lease;
-      const { session, proof } = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+      const { session, proof } = readTestEvidence(fixture.coreDb, (sqlite) =>
         readNanoHostRecoveryLease(sqlite, lease)
       );
       const occurrence = proof.cleanupOccurrence;
@@ -386,21 +381,25 @@ async function maintenanceFailures(fixture: Fixture, input: RunNanoHostAttemptRe
 }
 
 /** Reads a receipt through the original lease and current admitted target. */
-function physicalCleanupReceipt(fixture: Fixture) {
+async function physicalCleanupReceipt(fixture: Fixture) {
   const lease = readRetainedNanoHostSubmission(fixture.coreDb, ATTEMPT_ID)?.lease;
   if (!lease) throw new Error('Fixture original lease is absent.');
-  return readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => {
-    const session = getWorkerBackendSession({ sqlite }, ATTEMPT_ID)!;
-    const target = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId)!;
-    return readNanoHostPhysicalCleanupReceipt(sqlite, lease, target);
+  const session = await readAdmittedBackendSession(fixture.coreDb, ATTEMPT_ID);
+  if (!session) throw new Error('Fixture backend session is absent.');
+  const target = await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.runtime-target', {
+    targetId: session.runtimeTargetId,
   });
+  if (!target) throw new Error('Fixture RuntimeTarget is absent.');
+  return readTestEvidence(fixture.coreDb, (sqlite) =>
+    readNanoHostPhysicalCleanupReceipt(sqlite, lease, target)
+  );
 }
 
 /** Proves the original identity settled once and both passes preserve the same receipt. */
 async function _expectFirstCleanup(
   fixture: Fixture,
   boot: ReturnType<typeof bootRecovery>,
-  backend: ReturnType<typeof launchedBackend>
+  backend: Awaited<ReturnType<typeof launchedBackend>>
 ) {
   const first = await maintenanceFailures(fixture, boot.input);
   expect(boot.cleanup).toHaveBeenCalledExactlyOnceWith(
@@ -425,7 +424,7 @@ async function _expectFirstCleanup(
     expect.objectContaining({ target })
   );
   expect(boot.atContact).toEqual(['cleanup-pending']);
-  const receipt = physicalCleanupReceipt(fixture);
+  const receipt = await physicalCleanupReceipt(fixture);
   expect(receipt).toMatchObject({
     cleanup: {
       connectionGeneration: target.connectionGeneration,
@@ -440,7 +439,7 @@ async function _expectFirstCleanup(
   expect(first).toEqual(['Backend effect is unavailable in this in-process test.']);
   expect(await maintenanceFailures(fixture, boot.input)).toEqual(first);
   expect(boot.physical).toHaveBeenCalledTimes(1);
-  expect(physicalCleanupReceipt(fixture)).toEqual(receipt);
+  expect(await physicalCleanupReceipt(fixture)).toEqual(receipt);
 }
 
 /** Composes the real HTTP parsers and bearer selection with the current durable gateway. */
@@ -457,7 +456,7 @@ function workerControlHttp(fixture: Fixture) {
 /** Observes every pre-existing bound without introducing a cancellation grace deadline. */
 function nativeDeadlines(fixture: Fixture) {
   const attempt = requireSchedulerExecutionAttempt(fixture.coreDb, ATTEMPT_ID);
-  const proof = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+  const proof = readTestEvidence(fixture.coreDb, (sqlite) =>
     NanoHostWorkerRecoveryState.parse(
       JSON.parse(
         sqlite
@@ -503,23 +502,18 @@ function finalInput(fixture: Fixture, status: 'cancelled' | 'interrupted' = 'can
   };
 }
 
-/** Requires refusal with no mutation in either durable control state or serving state. */
-function expectRefusal(fixture: Fixture, operation: () => unknown) {
-  const before = fixture.durableState();
-  const product = fixture.productState();
-  const snapshot = fixture.gateway.getSessionSnapshot(fixture.lineage.packageSnapshotId);
-  expect(operation).toThrow(WorkerControlGatewayError);
-  expect(fixture.durableState()).toEqual(before);
-  expect(fixture.productState()).toEqual(product);
-  expect(fixture.gateway.getSessionSnapshot(fixture.lineage.packageSnapshotId)).toEqual(snapshot);
-}
-
 /** Requires an asynchronous refusal with no mutation in either durable or serving state. */
-async function expectAsyncRefusal(fixture: Fixture, operation: () => Promise<unknown>) {
+async function expectAsyncRefusal(
+  fixture: Fixture,
+  operation: () => Promise<unknown>,
+  error?: unknown
+) {
+  await fixture.gateway.waitForRestore();
   const before = fixture.durableState();
   const product = fixture.productState();
   const snapshot = fixture.gateway.getSessionSnapshot(fixture.lineage.packageSnapshotId);
-  await expect(operation()).rejects.toThrow();
+  if (error === undefined) await expect(operation()).rejects.toThrow();
+  else await expect(operation()).rejects.toThrow(error);
   expect(fixture.durableState()).toEqual(before);
   expect(fixture.productState()).toEqual(product);
   expect(fixture.gateway.getSessionSnapshot(fixture.lineage.packageSnapshotId)).toEqual(snapshot);
@@ -532,8 +526,10 @@ async function expectOrdinaryEffectsRefused(fixture: Fixture) {
     ['inference', INFERENCE_TOKEN],
     ['capability', CAPABILITY_TOKEN],
   ] as const) {
-    expectRefusal(fixture, () =>
-      fixture.gateway.authenticatePackageToken(`Bearer ${token}`, { tokenFamily })
+    await expectAsyncRefusal(
+      fixture,
+      () => fixture.gateway.authenticatePackageToken(`Bearer ${token}`, { tokenFamily }),
+      WorkerControlGatewayError
     );
   }
   await expectAsyncRefusal(fixture, async () =>
@@ -546,12 +542,12 @@ async function expectOrdinaryEffectsRefused(fixture: Fixture) {
 }
 
 /** Verifies one immutable final row and the matching canonical terminal event. */
-function expectOneFinal(
+async function expectOneFinal(
   fixture: Fixture,
   status: 'cancelled' | 'interrupted',
   diagnostics?: Readonly<Record<string, string>>
 ) {
-  const rows = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+  const rows = readTestEvidence(fixture.coreDb, (sqlite) =>
     sqlite.prepare("SELECT * FROM worker_control_records WHERE operation = 'final_status'").all()
   );
   expect(rows).toHaveLength(1);
@@ -573,12 +569,12 @@ function expectOneFinal(
     status,
     stopReason: 'aborted',
   });
-  const accepted = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-    getWorkerControlAcceptedFinalStatus({ sqlite }, fixture.lineage)
-  );
+  const accepted = await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.worker-final', [
+    fixture.lineage,
+  ]);
   expect(accepted).toMatchObject({ status, stopReason: 'aborted', acceptedAt: fixture.now });
   expect(canonicalStopReasonForAcceptedWorkerFinalStatus(accepted!)).toBe('aborted');
-  const events = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+  const events = readTestEvidence(fixture.coreDb, (sqlite) =>
     sqlite
       .prepare("SELECT record_json FROM worker_control_records WHERE operation = 'event_append'")
       .all()
@@ -609,20 +605,20 @@ describe('Core cancellation-only final admission', () => {
         });
         await expectOrdinaryEffectsRefused(fixture);
         expect(
-          readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-            resolveAdmittedNanoHostFinalBinding(fixture.coreDb, sqlite, {
+          await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.core-final-token', [
+            projectWorkerBinding({
               lineage: fixture.lineage,
               sandboxBindingRef: BINDING,
               token: CONTROL_TOKEN,
               tokenFamily: 'worker-control',
-            })
-          )
+            }),
+          ])
         ).toMatchObject({ status: 'accepted' });
         expect(await fixture.gateway.recordFinalStatus(finalInput(fixture, status))).toMatchObject({
           accepted: true,
           nextExpectedSequence: 9,
         });
-        expectOneFinal(fixture, status);
+        await expectOneFinal(fixture, status);
         expect(fixture.productState()).toEqual(product);
         const accepted = fixture.durableState();
         expect(await fixture.gateway.recordFinalStatus(finalInput(fixture, status))).toMatchObject({
@@ -664,7 +660,7 @@ describe('Core cancellation-only final admission', () => {
       expect(await fixture.gateway.recordFinalStatus(finalInput(fixture))).toMatchObject({
         accepted: true,
       });
-      expectOneFinal(fixture, 'cancelled');
+      await expectOneFinal(fixture, 'cancelled');
     } finally {
       fixture.dispose();
     }
@@ -683,7 +679,7 @@ describe('Core cancellation-only final admission', () => {
         expect(await fixture.gateway.recordFinalStatus(finalInput(fixture))).toMatchObject({
           accepted: true,
         });
-        expectOneFinal(fixture, 'cancelled');
+        await expectOneFinal(fixture, 'cancelled');
         expect(requireSchedulerExecutionAttempt(fixture.coreDb, ATTEMPT_ID).deadline).toBe(
           (before.attempts[0] as { deadline: string }).deadline
         );
@@ -728,7 +724,7 @@ describe('Core cancellation-only final admission', () => {
         accepted: true,
       });
       expect(fixture.durableState()).toEqual(closed);
-      expectOneFinal(fixture, 'cancelled');
+      await expectOneFinal(fixture, 'cancelled');
       await expectOrdinaryEffectsRefused(fixture);
       await expectAsyncRefusal(fixture, () =>
         fixture.gateway.recordFinalStatus({ ...finalInput(fixture), stopReason: 'error' })
@@ -760,7 +756,7 @@ describe('Core cancellation-only final admission', () => {
         expect(await fixture.gateway.recordFinalStatus(finalInput(fixture))).toMatchObject({
           accepted: true,
         });
-        expectOneFinal(fixture, 'cancelled');
+        await expectOneFinal(fixture, 'cancelled');
       } finally {
         fixture.dispose();
       }
@@ -780,7 +776,7 @@ describe('Core cancellation-only final admission', () => {
       expect(await fixture.gateway.recordFinalStatus(finalInput(fixture))).toMatchObject({
         accepted: true,
       });
-      expectOneFinal(fixture, 'cancelled');
+      await expectOneFinal(fixture, 'cancelled');
     } finally {
       fixture.dispose();
     }
@@ -837,7 +833,7 @@ describe('Core cancellation-only final admission', () => {
       expect(await fixture.gateway.recordFinalStatus(finalInput(fixture))).toMatchObject({
         accepted: true,
       });
-      expectOneFinal(fixture, 'cancelled');
+      await expectOneFinal(fixture, 'cancelled');
     } finally {
       fixture.dispose();
     }
@@ -847,6 +843,7 @@ describe('Core cancellation-only final admission', () => {
     const fixture = await createFixture();
     try {
       fixture.close();
+      await fixture.gateway.waitForRestore();
       fixture.gateway.registerSession(fixture.environmentPackage, {
         sandboxBindingRef: 'lease-binding:wrong-attempt',
         workerControlToken: CONTROL_TOKEN,
@@ -865,6 +862,7 @@ describe('Core cancellation-only final admission', () => {
     const fixture = await createFixture();
     try {
       fixture.close();
+      await fixture.gateway.waitForRestore();
       expect(fixture.gateway.unregisterSession(fixture.lineage.packageSnapshotId)).toBe(true);
       await expectAsyncRefusal(fixture, () =>
         fixture.gateway.recordFinalStatus(finalInput(fixture))
@@ -982,7 +980,7 @@ describe('Core cancellation-only final admission', () => {
         accepted: true,
       });
       expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        readTestEvidence(fixture.coreDb, (sqlite) =>
           sqlite
             .prepare("SELECT * FROM worker_control_records WHERE operation = 'final_status'")
             .all()
@@ -1030,11 +1028,9 @@ describe('Core cancellation-only final admission', () => {
         nextExpectedSequence: 9,
         schemaVersion: 2,
       });
-      expectOneFinal(fixture, 'interrupted', diagnostics);
+      await expectOneFinal(fixture, 'interrupted', diagnostics);
       expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-          getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
-        )
+        await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.worker-final', [lineage])
       ).toMatchObject({
         diagnostics,
       });
@@ -1078,7 +1074,7 @@ describe('Core cancellation-only final admission', () => {
       const closedProduct = fixture.productState();
       expect((await post('final-status', envelope)).status).toBe(200);
       expect(fixture.durableState()).toEqual(closed);
-      expectOneFinal(fixture, 'interrupted', diagnostics);
+      await expectOneFinal(fixture, 'interrupted', diagnostics);
       const sealedAppend = await post('events/append', {
         lineage,
         record: ordinaryEvent(lineage, 9),

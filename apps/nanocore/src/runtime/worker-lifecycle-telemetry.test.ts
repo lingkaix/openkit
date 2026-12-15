@@ -317,7 +317,7 @@ async function createFixture() {
         sessionCompatibilityKey: 'fixture-compatibility',
         now,
       });
-      const settled = vi.fn();
+      const settled = vi.fn(async (): Promise<void> => undefined);
       const outcome = executor
         .startTurn(store, turn.id, REQUEST_CANARY, {
           attemptId: attempt.attemptId,

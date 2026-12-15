@@ -25,9 +25,10 @@ import {
   createRuntimeConfigManager,
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
-import { createWorkerContextPackageAuthorityReader } from '../context/worker-context-authorities.js';
-import { readWorkerContextPackageTrace } from '../context/worker-context-package.js';
-import { projectThreadTaskInputs } from '../context/worker-context-projection.js';
+import {
+  projectThreadTaskInputs,
+  readCurrentWorkerContextTrace,
+} from '../context/worker-context-projection.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { listExportableAgentEnvironmentPackageSnapshots } from '../runtime/aep-snapshot-ledger.js';
 import {
@@ -52,7 +53,7 @@ import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
-import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { readTestEvidence } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -512,7 +513,7 @@ describe('SimulatedTurnExecutor', () => {
       expect(originalRuntime.isTurnExecutionActive(turn.id)).toBe(false);
       expect(store.getTurnById(turn.id).status).toBe('completed');
       expect(release).toHaveBeenCalledOnce();
-      const session = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      const session = readTestEvidence(coreDb, (sqlite) =>
         listWorkerBackendSessions({ sqlite })
       ).find((row) => row.turnId === turn.id)!;
       expect(session.state).toBe('cleaned');
@@ -598,7 +599,7 @@ describe('SimulatedTurnExecutor', () => {
       expect(response.status, JSON.stringify(turn)).toBe(202);
       expect(closeouts).toHaveBeenCalledOnce();
       await closeouts.mock.results[0]!.value.closeout;
-      const anchors = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      const anchors = readTestEvidence(coreDb, (sqlite) =>
         listWorkerBackendSessions({ sqlite })
       ).filter((record) => record.turnId === turn.id);
       expect(anchors).toHaveLength(1);
@@ -675,9 +676,9 @@ describe('SimulatedTurnExecutor', () => {
           workspaceRoots: [],
         })
       ).rejects.toThrow('execution attempt SessionCompatibilityKey');
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) => listWorkerBackendSessions({ sqlite }))
-      ).toEqual([]);
+      expect(readTestEvidence(coreDb, (sqlite) => listWorkerBackendSessions({ sqlite }))).toEqual(
+        []
+      );
       const workspaceDb = openWorkspaceDb(
         coreDb.dataRoot,
         'ws_00000000-0000-7000-8000-000000000001'
@@ -1000,7 +1001,7 @@ describe('SimulatedTurnExecutor', () => {
         expect.soft(successorSnapshot?.snapshotId).not.toBe(predecessorSnapshot?.snapshotId);
 
         // Backend sessions are retained by the admitted NanoHost journal, not Core.
-        const predecessorBackends = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        const predecessorBackends = readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(`SELECT state FROM worker_backend_sessions WHERE launch_id = ?`)
             .all(predecessorId)
@@ -1012,7 +1013,7 @@ describe('SimulatedTurnExecutor', () => {
             JSON.stringify(predecessorBackends)
           )
           .toBe(true);
-        const liveCurrentBindings = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        const liveCurrentBindings = readTestEvidence(coreDb, (sqlite) =>
           sqlite
             .prepare(
               `SELECT launch_id AS launchId, state
@@ -1763,12 +1764,10 @@ describe('SimulatedTurnExecutor', () => {
       });
       const replayDb = openWorkspaceDb(coreDb.dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
       try {
-        const trace = readWorkerContextPackageTrace({
-          authorities: createWorkerContextPackageAuthorityReader({
-            coreDb,
-            store,
-            workspaceDb: replayDb,
-          }),
+        const trace = await readCurrentWorkerContextTrace({
+          coreDb,
+          store,
+          workspaceDb: replayDb,
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
           turnId: workerTurn.id,
@@ -2712,7 +2711,7 @@ describe('SimulatedTurnExecutor', () => {
           )
           .toEqual([]);
         expect
-          .soft(readAdmittedTestNanoHost(coreDb, (sqlite) => listWorkerBackendSessions({ sqlite })))
+          .soft(readTestEvidence(coreDb, (sqlite) => listWorkerBackendSessions({ sqlite })))
           .toEqual([]);
         expect
           .soft(
@@ -2926,7 +2925,7 @@ describe('SimulatedTurnExecutor', () => {
       const sourceDb = openWorkspaceDb(coreDb.dataRoot, workspaceId);
       try {
         // The independent source projection remains available outside the bounded dashboard.
-        const taskInputs = projectThreadTaskInputs({
+        const taskInputs = await projectThreadTaskInputs({
           coreDb,
           store,
           workspaceDb: sourceDb,

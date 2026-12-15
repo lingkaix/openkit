@@ -121,7 +121,7 @@ it('replays the original committed abandonment while the next Host generation is
     const { grant } = lease;
     const physicalAt = new Date(Date.parse(attempt.createdAt) + 3_000).toISOString();
     const fenceRef = `worker-backend:${attempt.attemptId}:${physicalAt}`;
-    const [materialize, terminal, release] = prepareWorkerTurnJournalIntents(
+    const [materialize, terminal, release] = await prepareWorkerTurnJournalIntents(
       workspace,
       pkg,
       attempt,
@@ -449,7 +449,7 @@ it('S4P W3 — refuses cold attempt-abandonment Workspace open without a phantom
     const { grant } = lease;
     const physicalAt = new Date(Date.parse(attempt.createdAt) + 3_000).toISOString();
     const fenceRef = `worker-backend:${attempt.attemptId}:${physicalAt}`;
-    const [materialize, terminal, release] = prepareWorkerTurnJournalIntents(
+    const [materialize, terminal, release] = await prepareWorkerTurnJournalIntents(
       workspace,
       pkg,
       attempt,
