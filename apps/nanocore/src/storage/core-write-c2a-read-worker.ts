@@ -156,6 +156,7 @@ import {
   readParticipantRunReservation,
   releasedPreT1Bind,
 } from './sandbox-turn-admission-reads.js';
+import { serverWorkProductQueries } from './server-thread-records.js';
 import { readServerCallUsageIds } from './server-work-call.js';
 import { inspectServerWorkContainmentEvidence } from './server-work-evidence.js';
 import {
@@ -181,6 +182,7 @@ function requireIdleEvidence<Value>(
 }
 
 const ownerQueries = {
+  ...serverWorkProductQueries,
   'nanohost.rejected-evidence': (sqlite: Database.Database, workspaceId: string) =>
     listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, workspaceId),
   'nanohost.steer-evidence': (sqlite: Database.Database, workspaceId: string, threadId: string) =>

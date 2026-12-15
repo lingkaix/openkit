@@ -1,21 +1,14 @@
 import { realpathSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import type Database from 'better-sqlite3';
 import { assertScopeAdmitted } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
 import type { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { freezeEntry } from './core-write-command.js';
-import type { ServerOwnerDescriptor } from './core-write-types.js';
-import {
-  openServerOwnerReadConnection,
-  openUserReadDb,
-  readWorkspaceLifecycleAtRoot,
-  type UserDb,
-} from './db.js';
-import { ensureUserLayout, serverStoragePath, userDbPath } from './fs-layout.js';
+import { openUserReadDb, readWorkspaceLifecycleAtRoot, type UserDb } from './db.js';
+import { ensureUserLayout, userDbPath } from './fs-layout.js';
 import { reserveMainScopeReadAcquisition } from './main-read-handles.js';
-import { hasPendingUserMigrations, ServerOwnerAdmissionError } from './migrate.js';
+import { hasPendingUserMigrations } from './migrate.js';
 
 type ControlStoreClient = ReturnType<typeof getControlStoreWorkerClient>;
 
@@ -44,40 +37,6 @@ export function isWorkspaceMutationGateClosed(
   if (exclusion !== 'ordinary') return false;
   const current = readWorkspaceLifecycleAtRoot(dataRoot, workspaceId);
   return current !== undefined && current.state !== 'active';
-}
-
-/** Owns each serving reader through the exact acknowledged writer generation. */
-export async function openServerOwnerReadDb(
-  client: ControlStoreClient,
-  dataRoot: string,
-  owner: ServerOwnerDescriptor['owner']
-): Promise<Database.Database> {
-  const database = `server-owner:${serverStoragePath(dataRoot, owner)}`;
-  const opening = client.openings.get(database);
-  if (
-    !opening?.acknowledged ||
-    !opening.identity ||
-    !opening.command.dataRoot ||
-    opening.command.serverOwner?.owner !== owner
-  )
-    throw new ServerOwnerAdmissionError('recovery-required');
-  const assertCurrent = (identity: string) => {
-    if (
-      client.stopping ||
-      opening.retirement ||
-      client.entry.isOpeningHostFailed(opening) ||
-      client.openings.get(database) !== opening ||
-      opening.identity !== identity
-    )
-      throw new ServerOwnerAdmissionError('recovery-required');
-  };
-  assertCurrent(opening.identity);
-  const release = reserveMainScopeReadAcquisition(opening.path);
-  try {
-    return await openServerOwnerReadConnection(opening.command.dataRoot, owner, assertCurrent);
-  } finally {
-    release();
-  }
 }
 
 /**
