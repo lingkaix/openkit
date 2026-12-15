@@ -191,7 +191,7 @@ class RecordingTurnExecutor implements TurnExecutor {
         deadline: attempt.deadline!,
       })
     );
-    context.onSubmissionSettled?.();
+    await context.onSubmissionSettled?.();
   }
 
   /** Publishes terminal product state while retaining execution until the fixture's closeout gate. */

@@ -212,7 +212,7 @@ class CompletingTurnExecutor extends SimulatedTurnExecutor {
       coreDb,
       await this.submit({ ...schedulerExecutionCorrelation(attempt), deadline: attempt.deadline! })
     );
-    context.onSubmissionSettled?.();
+    await context.onSubmissionSettled?.();
   }
 
   /** Settles this explicit model's six barriers after its held product/closeout work; it owns no physical resident. */
