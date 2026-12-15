@@ -1276,3 +1276,318 @@ pub(super) fn consume_fail_ack_dir_sync_once() -> bool {
 pub(super) fn consume_stop_writer_after_admit_once() -> bool {
     consume_fault_slot(fault_slot(&STOP_WRITER_AFTER_ADMIT_ONCE_SLOT))
 }
+
+// === 19. R2-4 session observation, fault, diagnostic, and pre-send points ===
+
+struct AtomicCounterGate {
+    count: AtomicUsize,
+    sync_lock: Mutex<usize>,
+    sync_cv: Condvar,
+    async_notify: Notify,
+}
+
+impl AtomicCounterGate {
+    fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            sync_lock: Mutex::new(0),
+            sync_cv: Condvar::new(),
+            async_notify: Notify::new(),
+        }
+    }
+
+    fn increment(&self) {
+        let next = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = next;
+        self.sync_cv.notify_all();
+        drop(guard);
+        self.async_notify.notify_waiters();
+    }
+
+    fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    fn reset(&self) {
+        self.count.store(0, Ordering::SeqCst);
+        let mut guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = 0;
+    }
+
+    fn wait_blocking(&self, min_count: usize, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.count.load(Ordering::SeqCst) < min_count {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (next, res) = self
+                .sync_cv
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if res.timed_out() && self.count.load(Ordering::SeqCst) < min_count {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn wait_async(&self, min_count: usize) {
+        loop {
+            let notified = self.async_notify.notified();
+            if self.count.load(Ordering::SeqCst) >= min_count {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+static H2_DRIVER_EXIT_GATE: OnceLock<AtomicCounterGate> = OnceLock::new();
+
+fn h2_driver_exit_gate() -> &'static AtomicCounterGate {
+    H2_DRIVER_EXIT_GATE.get_or_init(AtomicCounterGate::new)
+}
+
+/// Records H2 driver exit immediately after `connection.await` (and after latch trip in R2-4).
+pub(crate) fn record_h2_driver_exit() {
+    h2_driver_exit_gate().increment();
+}
+
+pub(crate) fn h2_driver_exit_count() -> usize {
+    h2_driver_exit_gate().count()
+}
+
+pub(crate) fn reset_h2_driver_exit_count() {
+    h2_driver_exit_gate().reset();
+}
+
+pub(crate) fn wait_h2_driver_exit_blocking(min_count: usize, timeout: Duration) -> bool {
+    h2_driver_exit_gate().wait_blocking(min_count, timeout)
+}
+
+pub(crate) async fn wait_h2_driver_exit(min_count: usize) {
+    h2_driver_exit_gate().wait_async(min_count).await;
+}
+
+/// Ordered session connection/disconnection transitions observed at `HostControl::step`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionTransitionEvent {
+    Connected(u64),
+    Disconnected(u64),
+}
+
+static SESSION_TRANSITIONS: OnceLock<Mutex<Vec<SessionTransitionEvent>>> = OnceLock::new();
+
+pub(crate) fn record_session_transition_connected(generation: u64) {
+    SESSION_TRANSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(SessionTransitionEvent::Connected(generation));
+}
+
+pub(crate) fn record_session_transition_disconnected(generation: u64) {
+    SESSION_TRANSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(SessionTransitionEvent::Disconnected(generation));
+}
+
+pub(crate) fn observed_session_transitions() -> Vec<SessionTransitionEvent> {
+    SESSION_TRANSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(crate) fn clear_session_transitions() {
+    SESSION_TRANSITIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Readiness-commit proof-bearing enable attempt counter, one-shot release fault, and return counter.
+static READINESS_ENABLE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+static FAIL_READINESS_WRITER_RELEASE_ONCE_SLOT: OnceLock<Mutex<Option<Arc<OneShotFaultInner>>>> =
+    OnceLock::new();
+static READINESS_COMMIT_RETURN_GATE: OnceLock<AtomicCounterGate> = OnceLock::new();
+
+fn readiness_commit_return_gate() -> &'static AtomicCounterGate {
+    READINESS_COMMIT_RETURN_GATE.get_or_init(AtomicCounterGate::new)
+}
+
+pub(crate) type ReadinessFaultGuard = ReceiptFaultGuard;
+pub(crate) type ReadinessFaultHandle = ReceiptFaultHandle;
+
+pub(crate) fn record_readiness_enable_attempt() {
+    READINESS_ENABLE_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn readiness_enable_attempt_count() -> usize {
+    READINESS_ENABLE_ATTEMPTS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_readiness_enable_attempt_count() {
+    READINESS_ENABLE_ATTEMPTS.store(0, Ordering::SeqCst);
+}
+
+/// Arms a one-shot error right before `persistent_volumes.release_writer(&proof)` in `commit-readiness`.
+pub(crate) fn arm_fail_readiness_writer_release_once() -> (ReadinessFaultGuard, ReadinessFaultHandle)
+{
+    arm_fault_slot(fault_slot(&FAIL_READINESS_WRITER_RELEASE_ONCE_SLOT))
+}
+
+pub(crate) fn consume_fail_readiness_writer_release_once() -> bool {
+    consume_fault_slot(fault_slot(&FAIL_READINESS_WRITER_RELEASE_ONCE_SLOT))
+}
+
+/// RAII drop guard placed at entry of the `commit-readiness` closure so every return path
+/// (success, error, panic, or dropped receiver) increments `readiness_commit_return_count`.
+pub(crate) struct ReadinessCommitReturnGuard;
+
+impl ReadinessCommitReturnGuard {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+impl Drop for ReadinessCommitReturnGuard {
+    fn drop(&mut self) {
+        readiness_commit_return_gate().increment();
+    }
+}
+
+pub(crate) fn readiness_commit_return_count() -> usize {
+    readiness_commit_return_gate().count()
+}
+
+pub(crate) fn reset_readiness_commit_return_count() {
+    readiness_commit_return_gate().reset();
+}
+
+pub(crate) fn wait_readiness_commit_return_blocking(min_count: usize, timeout: Duration) -> bool {
+    readiness_commit_return_gate().wait_blocking(min_count, timeout)
+}
+
+pub(crate) async fn wait_readiness_commit_return(min_count: usize) {
+    readiness_commit_return_gate().wait_async(min_count).await;
+}
+
+/// Actual T24 queued-deadline expiry observation emitted inside `HostKernel::expire_queued_deadlines`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct T24ExpiryObservation {
+    pub object_id: String,
+    pub deadline_ms: u64,
+    pub now_ms: u64,
+}
+
+static T24_EXPIRIES: OnceLock<Mutex<Vec<T24ExpiryObservation>>> = OnceLock::new();
+
+pub(super) fn record_t24_expiry(object_id: String, deadline_ms: u64, now_ms: u64) {
+    T24_EXPIRIES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(T24ExpiryObservation {
+            object_id,
+            deadline_ms,
+            now_ms,
+        });
+}
+
+pub(crate) fn observed_t24_expiries() -> Vec<T24ExpiryObservation> {
+    T24_EXPIRIES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(crate) fn clear_t24_expiries() {
+    T24_EXPIRIES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Diagnostic queue observations and test-only bounded capacity override (R2-4 C3).
+pub(crate) const DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY: usize = 64;
+static DIAGNOSTIC_QUEUE_CAPACITY_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+static DIAGNOSTIC_DROPPED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DIAGNOSTIC_WRITER_ENTRY_GATE: OnceLock<AtomicCounterGate> = OnceLock::new();
+
+fn diagnostic_writer_entry_gate() -> &'static AtomicCounterGate {
+    DIAGNOSTIC_WRITER_ENTRY_GATE.get_or_init(AtomicCounterGate::new)
+}
+
+pub(crate) fn diagnostic_queue_capacity() -> usize {
+    let custom = DIAGNOSTIC_QUEUE_CAPACITY_OVERRIDE.load(Ordering::SeqCst);
+    if custom > 0 {
+        custom
+    } else {
+        DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY
+    }
+}
+
+/// Overrides the bounded diagnostic queue capacity for an isolated child test (must be called
+/// before the diagnostic queue initializes).
+pub(crate) fn set_diagnostic_queue_capacity_for_test(capacity: usize) {
+    DIAGNOSTIC_QUEUE_CAPACITY_OVERRIDE.store(capacity.max(1), Ordering::SeqCst);
+}
+
+pub(crate) fn record_diagnostic_dropped() {
+    DIAGNOSTIC_DROPPED_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn diagnostic_dropped_count() -> usize {
+    DIAGNOSTIC_DROPPED_COUNT.load(Ordering::SeqCst)
+}
+
+pub(crate) fn record_diagnostic_writer_entry() {
+    diagnostic_writer_entry_gate().increment();
+}
+
+pub(crate) fn diagnostic_writer_entry_count() -> usize {
+    diagnostic_writer_entry_gate().count()
+}
+
+pub(crate) fn wait_diagnostic_writer_entry_blocking(min_count: usize, timeout: Duration) -> bool {
+    diagnostic_writer_entry_gate().wait_blocking(min_count, timeout)
+}
+
+pub(crate) fn reset_diagnostic_observations() {
+    DIAGNOSTIC_DROPPED_COUNT.store(0, Ordering::SeqCst);
+    diagnostic_writer_entry_gate().reset();
+}
+
+/// Async pause point immediately before `sender.clone().ready()` in `fetch_object_build_input`
+/// (R2-4 C2).
+static BUILD_INPUT_BEFORE_SEND_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static BUILD_INPUT_BEFORE_SEND_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_build_input_before_send() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&BUILD_INPUT_BEFORE_SEND_SLOT))
+}
+
+pub(crate) async fn hit_build_input_before_send_async() {
+    BUILD_INPUT_BEFORE_SEND_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&BUILD_INPUT_BEFORE_SEND_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn build_input_before_send_hits() -> usize {
+    BUILD_INPUT_BEFORE_SEND_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_build_input_before_send_hits() {
+    BUILD_INPUT_BEFORE_SEND_HITS.store(0, Ordering::SeqCst);
+}

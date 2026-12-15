@@ -1510,6 +1510,8 @@ impl HostControl {
                 receipt_store_id,
             } => {
                 self.active_generation = Some(connection_generation);
+                #[cfg(test)]
+                super::test_points::record_session_transition_connected(connection_generation);
                 let lookup = ControlKernelLookup(&self.driver_index);
                 let kernel_actions = self.kernel.decide_with_index(
                     KernelEvent::SessionConnected {
@@ -1523,7 +1525,13 @@ impl HostControl {
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }
             ControlEvent::SessionDisconnected => {
-                self.active_generation = None;
+                let prev_generation = self.active_generation.take();
+                #[cfg(test)]
+                if let Some(prev) = prev_generation {
+                    super::test_points::record_session_transition_disconnected(prev);
+                }
+                #[cfg(not(test))]
+                let _ = prev_generation;
                 self.readiness_ready = false;
                 let lookup = ControlKernelLookup(&self.driver_index);
                 let kernel_actions = self.kernel.decide_with_index(

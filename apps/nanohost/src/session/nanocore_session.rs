@@ -1218,6 +1218,8 @@ impl OuterSessionFailure {
         drop(crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
             "session.reconnect_diag",
             move || {
+                #[cfg(test)]
+                crate::exec_core::test_points::record_diagnostic_writer_entry();
                 let _ = writeln!(std::io::stderr().lock(), "{line}");
             },
         ));
@@ -1920,6 +1922,10 @@ where
         "nanocore-h2-driver",
         async move {
             let result = connection.await;
+            #[cfg(test)]
+            crate::exec_core::test_points::record_h2_driver_exit();
+            #[cfg(test)]
+            crate::exec_core::test_points::record_diagnostic_writer_entry();
             let _ = writeln!(
                 std::io::stderr().lock(),
                 "{}",
@@ -1969,6 +1975,8 @@ where
                 } else {
                     "unknown"
                 };
+                #[cfg(test)]
+                crate::exec_core::test_points::record_diagnostic_writer_entry();
                 let _ = writeln!(std::io::stderr().lock(), "nanohost physical connection ended: source=driver_task outcome={outcome} initiator=local reason=none io=none");
             }
             let generation = admitted_generation.load(Ordering::Acquire);
@@ -1992,6 +2000,8 @@ where
             } else {
                 "unknown"
             };
+            #[cfg(test)]
+            crate::exec_core::test_points::record_diagnostic_writer_entry();
             let _ = writeln!(
                 std::io::stderr().lock(),
                 "nanohost physical connection ended: source=driver_task outcome={outcome} initiator=local reason=none io=none"
@@ -2523,6 +2533,8 @@ async fn fetch_object_build_input(
         .header("content-type", "application/json")
         .body(())
         .map_err(|_| "image.build input request invalid")?;
+    #[cfg(test)]
+    crate::exec_core::test_points::hit_build_input_before_send_async().await;
     let mut ready = sender
         .clone()
         .ready()

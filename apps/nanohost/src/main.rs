@@ -1978,6 +1978,9 @@ async fn run_sessions(
                 let commit_rx = crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
                     "commit-readiness",
                     move || {
+                        #[cfg(test)]
+                        let _commit_return_guard =
+                            exec_core::test_points::ReadinessCommitReturnGuard::new();
                         if let Err(fault) = liveness_probe.check_watched_tasks() {
                             return Err((
                                 attach_member_failure(readiness_member_failure(), fault),
@@ -2022,7 +2025,17 @@ async fn run_sessions(
                                             Some(proof),
                                         ));
                                     }
-                                    if let Err(reason) = persistent_volumes.release_writer(&proof) {
+                                    #[cfg(test)]
+                                    exec_core::test_points::record_readiness_enable_attempt();
+                                    #[cfg(test)]
+                                    let release_result = if exec_core::test_points::consume_fail_readiness_writer_release_once() {
+                                        Err("injected readiness writer release failure")
+                                    } else {
+                                        persistent_volumes.release_writer(&proof)
+                                    };
+                                    #[cfg(not(test))]
+                                    let release_result = persistent_volumes.release_writer(&proof);
+                                    if let Err(reason) = release_result {
                                         return Err((
                                             OuterSessionFailure::terminal(
                                                 OuterSessionStage::Readiness,

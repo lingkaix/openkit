@@ -1322,7 +1322,7 @@ impl HostKernel {
     /// Expires any `Queued` object (`want == Run`, `start_allowed`) whose admission deadline has
     /// elapsed (`T24`, U2 / H8: invoked ONLY on `KernelEvent::Tick`).
     fn expire_queued_deadlines(&mut self, now_ms: u64) -> usize {
-        let expired_ids: Vec<String> = self
+        let expired: Vec<(String, u64)> = self
             .objects
             .iter()
             .filter_map(|(id, obj)| match obj.phase {
@@ -1330,12 +1330,14 @@ impl HostKernel {
                     start_allowed: true,
                     deadline_ms,
                     ..
-                } if obj.want == HostObjectWant::Run && now_ms >= deadline_ms => Some(id.clone()),
+                } if obj.want == HostObjectWant::Run && now_ms >= deadline_ms => {
+                    Some((id.clone(), deadline_ms))
+                }
                 _ => None,
             })
             .collect();
-        let count = expired_ids.len();
-        for id in expired_ids {
+        let count = expired.len();
+        for (id, deadline_ms) in expired {
             let exec_id = self.allocate_exec_id(&id);
             if let Some(obj) = self.objects.get_mut(&id) {
                 obj.phase = ObjectPhaseState::Failed {
@@ -1345,6 +1347,10 @@ impl HostKernel {
                     detail: Some(serde_json::json!({ "neverStarted": true })),
                 };
                 self.dirty = true;
+                #[cfg(test)]
+                super::test_points::record_t24_expiry(id.clone(), deadline_ms, now_ms);
+                #[cfg(not(test))]
+                let _ = deadline_ms;
             }
         }
         count

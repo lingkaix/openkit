@@ -9,6 +9,12 @@ use serde_json::Value;
 use super::{Binding, CLI_LIMIT, Failure, InspectionServer, InspectionState, Sources};
 
 impl InspectionState {
+    /// Returns the currently observable connection generation via `snapshot().ok()` (not raw binding).
+    #[allow(dead_code)]
+    pub(crate) fn observed_generation(&self) -> Option<u64> {
+        self.snapshot().ok().map(|(_, binding)| binding.generation)
+    }
+
     pub(crate) fn admit(&self, identity: &str, deployment: &str, generation: u64) {
         if let Ok(mut current) = self.current.lock() {
             Self::advance(&mut current);
