@@ -37,6 +37,7 @@ import { readAuthorizedWorkspaceNotebookPages } from './retrieval-knowledge-adap
 import { listGoalsForThread, readGoalAttentionScope } from './runtime/goal-owner.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './storage/db.js';
+import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
 import { readThreadReadReceiptByteSize } from './storage/thread-read-membership-native.js';
 import { readThreadReadReceipt } from './storage/thread-read-receipts.js';
 import { readBoundedThreadDashboard } from './thread-dashboard.js';
@@ -566,7 +567,8 @@ export async function readConversationNavigation({
     store.getWorkspace(workspaceId);
     const position = decodeConversationNavigationCursor(cursor, workspaceId);
     if (coreDb) {
-      userDb = await getControlStoreWorkerClient().openInitializedUserReadDb(
+      userDb = await openInitializedUserReadDb(
+        getControlStoreWorkerClient(),
         coreDb.dataRoot,
         actor.userId
       );

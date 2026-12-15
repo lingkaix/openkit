@@ -16,6 +16,7 @@ import {
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { readWorkspaceLifecycleAtRoot } from '../storage/db.js';
 import { matchesOccurrence, type RecurringOccurrence } from '../storage/recurring-records.js';
+import { enterWorkspaceMutationGate } from '../storage/server-owner-bindings.js';
 
 import { readOccupiedWorker } from './nanohost-attempt-records.js';
 import { startProductTurn } from './product-turn-start.js';
@@ -74,7 +75,8 @@ export function startRecurringScheduleService(
     const candidates = await input.schedules.collectScanCandidates(now(), input.onError);
     for (const occurrence of candidates) {
       if (stopped || input.agentWorkPaused?.()) return;
-      const release = getControlStoreWorkerClient().enterWorkspaceMutation(
+      const release = enterWorkspaceMutationGate(
+        getControlStoreWorkerClient(),
         db.dataRoot,
         occurrence.workspaceId
       );

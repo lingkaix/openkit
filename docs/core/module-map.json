@@ -214,6 +214,7 @@
         "apps/nanocore/src/storage/nanohost-desired-objects-codecs.ts",
         "apps/nanocore/src/storage/nanohost-desired-objects-native.ts",
         "apps/nanocore/src/storage/nanohost-desired-objects-schema.ts",
+        "apps/nanocore/src/storage/server-owner-bindings.ts",
         "apps/nanocore/src/storage/schema/audit-events.ts",
         "apps/nanocore/src/storage/schema/index.ts",
         "apps/nanocore/src/storage/schema/server-settings.ts",
@@ -252,6 +253,16 @@
           "id": "P03",
           "path": "apps/nanocore/src/storage/control-store-worker-client.ts",
           "exports": ["DatabasePort", "getControlStoreWorkerClient", "CoreWriteCallOptions"]
+        },
+        {
+          "id": "P106",
+          "path": "apps/nanocore/src/storage/server-owner-bindings.ts",
+          "exports": [
+            "enterWorkspaceMutationGate",
+            "isWorkspaceMutationGateClosed",
+            "openInitializedUserReadDb",
+            "openServerOwnerReadDb"
+          ]
         },
         {
           "id": "P21",
@@ -366,6 +377,7 @@
             "bindCoreSqlite",
             "bindWorkspaceSqlite",
             "borrowWorkspaceReadDb",
+            "openServerOwnerReadConnection",
             "borrowAdmittedWorkspaceReadDb",
             "tryBorrowWorkspaceGenerationSqliteOnMain"
           ]
@@ -717,6 +729,7 @@
           "path": "apps/nanocore/src/auth/operation-authorizer.ts",
           "exports": [
             "isWorkspaceOperationAuthorized",
+            "isCurrentDeploymentAdministrator",
             "canPublishScheduledEvent",
             "currentSchedulerAdmissionWorkspaceAuthority"
           ]
@@ -1919,6 +1932,7 @@
         "apps/nanocore/src/operation-invocation.ts",
         "apps/nanocore/src/operation-json-routes.ts",
         "apps/nanocore/src/operation-resolvers.ts",
+        "apps/nanocore/src/worker-mcp-routes.ts",
         "apps/nanocore/src/quick-chat-agent.ts",
         "apps/nanocore/src/remote-mcp-audit.ts",
         "apps/nanocore/src/remote-mcp-input-contract.ts",
@@ -1965,6 +1979,11 @@
           "id": "P98",
           "path": "apps/nanocore/src/bootstrap/readiness.ts",
           "exports": ["assertScopeAdmitted"]
+        },
+        {
+          "id": "P107",
+          "path": "apps/nanocore/src/config/mode.ts",
+          "exports": ["BootConfigError"]
         }
       ]
     }
@@ -2349,10 +2368,12 @@
       "to": "Entry",
       "importers": [
         "apps/nanocore/src/storage/control-store-cold-vault-close.ts",
-        "apps/nanocore/src/storage/core-write-entry.ts"
+        "apps/nanocore/src/storage/core-write-entry.ts",
+        "apps/nanocore/src/storage/server-owner-bindings.ts"
       ],
       "targets": [
         "apps/nanocore/src/bootstrap/readiness.ts",
+        "apps/nanocore/src/config/mode.ts",
         "apps/nanocore/src/operation-error.ts"
       ]
     },
@@ -2434,15 +2455,21 @@
       "to": "Database",
       "importers": [
         "apps/nanocore/src/app.ts",
+        "apps/nanocore/src/app-dashboard.ts",
         "apps/nanocore/src/audit-events.ts",
         "apps/nanocore/src/config/runtime-config.ts",
+        "apps/nanocore/src/mode-entry-routes.ts",
         "apps/nanocore/src/operation-composition.ts",
-        "apps/nanocore/src/operation-error.ts"
+        "apps/nanocore/src/operation-error.ts",
+        "apps/nanocore/src/operation-json-routes.ts",
+        "apps/nanocore/src/operation-resolvers.ts",
+        "apps/nanocore/src/worker-mcp-routes.ts"
       ],
       "targets": [
         "apps/nanocore/src/storage/control-store-config.ts",
         "apps/nanocore/src/storage/core-write-ports.ts",
-        "apps/nanocore/src/storage/core-write-types.ts"
+        "apps/nanocore/src/storage/core-write-types.ts",
+        "apps/nanocore/src/storage/server-owner-bindings.ts"
       ]
     },
     {

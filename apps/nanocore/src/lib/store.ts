@@ -84,6 +84,7 @@ import {
   knowledgeProposalDocumentDigest,
   knowledgeProposalId,
 } from '../storage/knowledge-proposal-codecs.js';
+import { enterWorkspaceMutationGate } from '../storage/server-owner-bindings.js';
 import {
   displayProjectionFieldsEqual,
   stopReasonMatchesSealedStatus,
@@ -3154,7 +3155,12 @@ export class FsStore {
     exclusion: 'ordinary' | 'capture' = 'ordinary'
   ): () => void {
     const release = this.dataRoot
-      ? getControlStoreWorkerClient().enterWorkspaceMutation(this.dataRoot, workspaceId, exclusion)
+      ? enterWorkspaceMutationGate(
+          getControlStoreWorkerClient(),
+          this.dataRoot,
+          workspaceId,
+          exclusion
+        )
       : undefined;
     if (release === null)
       throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409, {

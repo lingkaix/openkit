@@ -6,6 +6,7 @@ import { uuidv5 } from '../generative-kernel/uuid.js';
 import { type FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, UserDb } from '../storage/db.js';
+import { openInitializedUserReadDb } from '../storage/server-owner-bindings.js';
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import { admitControlMaintenance } from './knowledge-agent-maintenance.js';
 import { scanDailyKnowledgeMaintenance } from './knowledge-maintenance-schedule.js';
@@ -79,7 +80,8 @@ export async function scanUserMemoryMaintenance(input: {
         if (!actor || !isCanonicalUserOperationAuthorized(coreDb, actor, 'knowledge.write'))
           throw new Error('Current User maintenance authority is unavailable.');
         await ensureUserQuickChatWorkspace({ coreDb, store, userId });
-        userDb = await getControlStoreWorkerClient().openInitializedUserReadDb(
+        userDb = await openInitializedUserReadDb(
+          getControlStoreWorkerClient(),
           coreDb.dataRoot,
           userId
         );

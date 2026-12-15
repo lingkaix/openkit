@@ -23,6 +23,7 @@ import {
 } from './runtime/goal-owner.js';
 import { IdempotencyKeyConflictError } from './runtime/idempotent-command.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
+import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
 
 /** Supplies exact Goal identity facts and only the bindings declared by the selected operation. */
 export function coordinatorOperationBindings(
@@ -59,7 +60,11 @@ export function resolveCoordinatorWorkspaceCandidates(
     !coreDb ||
     !store ||
     !repositoryWorkspaceDb ||
-    getControlStoreWorkerClient().isWorkspaceMutationClosed(coreDb.dataRoot, entry.workspaceId) ||
+    isWorkspaceMutationGateClosed(
+      getControlStoreWorkerClient(),
+      coreDb.dataRoot,
+      entry.workspaceId
+    ) ||
     !authorizeWorkspace(coreDb, entry.actor, entry.workspaceId, definition)
   )
     return null;

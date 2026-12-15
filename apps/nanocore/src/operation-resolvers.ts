@@ -56,6 +56,10 @@ import {
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from './storage/db.js';
+import {
+  enterWorkspaceMutationGate,
+  isWorkspaceMutationGateClosed,
+} from './storage/server-owner-bindings.js';
 import { readTurnOperationLineage } from './turn-operation-implementations.js';
 import {
   ensureUserQuickChatWorkspace,
@@ -641,7 +645,13 @@ export async function admitOperation(
     const lifecycle = readWorkspaceLifecycle(coreDb.sqlite, mutationWorkspaceId);
     if (lifecycle && lifecycle.state !== 'active')
       throw frozenWorkspace(mutationWorkspaceId, false);
-    if (getControlStoreWorkerClient().isWorkspaceMutationClosed(mutationRoot, mutationWorkspaceId))
+    if (
+      isWorkspaceMutationGateClosed(
+        getControlStoreWorkerClient(),
+        mutationRoot,
+        mutationWorkspaceId
+      )
+    )
       throw frozenWorkspace(
         mutationWorkspaceId,
         definition.mutating &&
@@ -649,8 +659,11 @@ export async function admitOperation(
       );
     if (definition.mutating) {
       release =
-        getControlStoreWorkerClient().enterWorkspaceMutation(mutationRoot, mutationWorkspaceId) ??
-        undefined;
+        enterWorkspaceMutationGate(
+          getControlStoreWorkerClient(),
+          mutationRoot,
+          mutationWorkspaceId
+        ) ?? undefined;
       if (!release)
         throw frozenWorkspace(
           mutationWorkspaceId,

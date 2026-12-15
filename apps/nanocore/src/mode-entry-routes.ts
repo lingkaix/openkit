@@ -216,6 +216,7 @@ import {
 } from './storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
+import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
 import { readTaskNativeExecution } from './storage/task-execution-census.js';
 
 import {
@@ -2828,7 +2829,10 @@ export async function recoverWorkspaceAssistantTurns(
   const dataRoot = store.getDataRoot();
   // The census stays outside every Workspace boundary: an untrustworthy list stops Boot.
   for (const workspaceId of store.listAdmittedWorkspaceIds()) {
-    if (dataRoot && getControlStoreWorkerClient().isWorkspaceMutationClosed(dataRoot, workspaceId))
+    if (
+      dataRoot &&
+      isWorkspaceMutationGateClosed(getControlStoreWorkerClient(), dataRoot, workspaceId)
+    )
       continue;
     await withinBootWorkspaceBoundary(
       { dataRoot, workspaceId, stage: 'assistant-turn-recovery' },

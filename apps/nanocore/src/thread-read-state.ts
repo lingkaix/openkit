@@ -7,6 +7,7 @@ import { OperationError } from './operation-error.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { type CoreDb, openUserReadDb } from './storage/db.js';
 import { userDbPath } from './storage/fs-layout.js';
+import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
 import { advanceThreadReadReceipt, readThreadReadReceipt } from './storage/thread-read-receipts.js';
 
 /** Current source identity and authenticated receipt owner; no caller-selected User is accepted by the API. */
@@ -70,7 +71,8 @@ export async function readThreadReadState(owner: ThreadReadOwner & { itemIds: re
   owner.store.getThread(owner.workspaceId, owner.threadId);
   const selected = [...new Set(owner.itemIds)];
   await selectedMessageItemIds(owner, selected, false);
-  const db = await getControlStoreWorkerClient().openInitializedUserReadDb(
+  const db = await openInitializedUserReadDb(
+    getControlStoreWorkerClient(),
     owner.coreDb.dataRoot,
     owner.userId
   );
@@ -144,7 +146,8 @@ export async function markThreadRead(
         400
       );
   };
-  const db = await getControlStoreWorkerClient().openInitializedUserReadDb(
+  const db = await openInitializedUserReadDb(
+    getControlStoreWorkerClient(),
     owner.coreDb.dataRoot,
     owner.userId
   );

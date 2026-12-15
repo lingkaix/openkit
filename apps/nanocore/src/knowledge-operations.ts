@@ -119,6 +119,7 @@ import {
   knowledgeProposalDocumentDigest,
   knowledgeProposalId,
 } from './storage/knowledge-proposal-codecs.js';
+import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
 
 /** Projects known Knowledge command, record and decoder refusals; arbitrary exceptions escape. */
 const knowledgeNotebookListCursorSchema = z.tuple([
@@ -596,7 +597,11 @@ export function createKnowledgeOperationImplementations(
     'knowledge.schema.apply': async (input, context) => {
       if (
         coreDb &&
-        getControlStoreWorkerClient().isWorkspaceMutationClosed(coreDb.dataRoot, input.workspaceId)
+        isWorkspaceMutationGateClosed(
+          getControlStoreWorkerClient(),
+          coreDb.dataRoot,
+          input.workspaceId
+        )
       )
         throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409, {
           details: {

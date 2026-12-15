@@ -48,6 +48,7 @@ import {
 import { parseOperationInput } from './operation-resolvers.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
+import { enterWorkspaceMutationGate } from './storage/server-owner-bindings.js';
 
 /** Operation framing selects JSON or conversation file bodies; native invocation owns complete parsing and admission. */
 export function registerOperationJsonRoutes(
@@ -364,7 +365,8 @@ export function registerRetainedOperationRoutes(input: {
           await next();
           return;
         }
-        const release = getControlStoreWorkerClient().enterWorkspaceMutation(
+        const release = enterWorkspaceMutationGate(
+          getControlStoreWorkerClient(),
           input.coreDb.dataRoot,
           workspaceId
         );

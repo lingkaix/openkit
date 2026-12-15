@@ -200,6 +200,7 @@ import {
   type WorkspaceDb,
 } from './storage/db.js';
 import { workspaceDbPath } from './storage/fs-layout.js';
+import { enterWorkspaceMutationGate } from './storage/server-owner-bindings.js';
 import { SECURITY_CANARY_AUDIT_FACT } from './storage/standalone-audit-codecs.js';
 import { readAdmittedObservationCutoff } from './storage/work-observations.js';
 import { isCurrentServerMcpMaterial } from './vault/server-mcp-authority.js';
@@ -399,7 +400,8 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
           listMembers: true,
         },
         async () => {
-          const releaseMutation = getControlStoreWorkerClient().enterWorkspaceMutation(
+          const releaseMutation = enterWorkspaceMutationGate(
+            getControlStoreWorkerClient(),
             coreDb.dataRoot,
             environmentPackage.scope.workspaceId
           );
@@ -713,7 +715,8 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                     ctx.mcpReq.id,
                     AbortSignal.any([ctx.mcpReq.signal, context.req.raw.signal])
                   );
-                  const releaseMutation = getControlStoreWorkerClient().enterWorkspaceMutation(
+                  const releaseMutation = enterWorkspaceMutationGate(
+                    getControlStoreWorkerClient(),
                     input.coreDb!.dataRoot,
                     environmentPackage.scope.workspaceId
                   );
@@ -1177,7 +1180,8 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                 ctx.mcpReq.id,
                 AbortSignal.any([ctx.mcpReq.signal, context.req.raw.signal])
               );
-              const releaseMutation = getControlStoreWorkerClient().enterWorkspaceMutation(
+              const releaseMutation = enterWorkspaceMutationGate(
+                getControlStoreWorkerClient(),
                 input.coreDb!.dataRoot,
                 environmentPackage.scope.workspaceId
               );
@@ -1359,7 +1363,8 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
               );
               try {
                 const call = async () => {
-                  const releaseMutation = getControlStoreWorkerClient().enterWorkspaceMutation(
+                  const releaseMutation = enterWorkspaceMutationGate(
+                    getControlStoreWorkerClient(),
                     input.coreDb!.dataRoot,
                     environmentPackage.scope.workspaceId
                   );

@@ -75,6 +75,7 @@ import {
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { userDbPath } from './storage/fs-layout.js';
 import { retrieveUserMemory } from './storage/index-rebuild.js';
+import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
 
 /** First explicit save retains its default KB before Notebook publication; existing or lost notebooks are never initialized again. */
 function createFreshMemory(writer: MemoryWriter, input: OperationInput<'memory.create'>) {
@@ -249,7 +250,8 @@ export function createMemoryOperationImplementations(
     } catch (error) {
       return memoryFailure(error);
     }
-    const userDb = await getControlStoreWorkerClient().openInitializedUserReadDb(
+    const userDb = await openInitializedUserReadDb(
+      getControlStoreWorkerClient(),
       coreDb.dataRoot,
       actor.userId
     );

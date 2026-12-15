@@ -1,4 +1,7 @@
 import type { NanoHostTransportTokenRecord } from '../auth/nanohost-transport-token-store.js';
+import type { isCurrentDeploymentAdministrator } from '../auth/operation-authorizer.js';
+import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
+import type { readExecutionJournalRoot } from '../runtime/execution-journal.js';
 import type {
   NanoHostHarnessContinuityInspection,
   NanoHostParticipantOwner,
@@ -14,6 +17,13 @@ import type { AcceptedWorkerFinalStatus } from '../runtime/worker-control-final-
 import type { WorkerImageSettlement } from '../runtime/worker-image-settlements.js';
 import type { WorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import type { VerifiedWorkspaceCapture } from '../runtime/workspace-reconciliation-read.js';
+import type { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
+import type {
+  admitNanoHostWorkerFinalInDb,
+  inspectCoreNanoHostRecoveryRelease,
+  inspectCoreNanoHostTerminalRelease,
+  readContainmentEvidenceHandoff,
+} from './core-journal-native.js';
 import type {
   AbsoluteMonotonicDeadline,
   CoreWriteOriginalKey,
@@ -305,6 +315,70 @@ export interface CoreWriteReadQueryMap {
   readonly 'core.release-refusal-fenced': {
     readonly params: { readonly executionId: string };
     readonly result: boolean;
+  };
+  readonly 'core.is-deployment-administrator': {
+    readonly params: {
+      readonly actor: Parameters<typeof isCurrentDeploymentAdministrator>[1];
+      readonly nowIso?: string | undefined;
+    };
+    readonly result: boolean;
+  };
+  readonly 'core.nanohost-terminal-release-context': {
+    readonly params: {
+      readonly attemptId: string;
+      readonly mode?: 'recovery' | 'unused-preparation' | 'ready-binding' | undefined;
+      readonly nativePath: string;
+    };
+    readonly result: {
+      readonly attempt: SchedulerExecutionAttemptRecord;
+      readonly recoveryRoot?: ReturnType<typeof readExecutionJournalRoot> | undefined;
+      readonly target: NanoHostRuntimeTargetRecord | null;
+      readonly selection?:
+        | ReturnType<typeof requireSchedulerExecutionAttemptAdmissionContext>['workerStorageChoice']
+        | undefined;
+    };
+  };
+  readonly 'core.nanohost-terminal-release-inspect': {
+    readonly params:
+      | {
+          readonly mode: 'terminal';
+          readonly input: Parameters<typeof inspectCoreNanoHostTerminalRelease>[1];
+        }
+      | {
+          readonly mode: 'recovery';
+          readonly input: Parameters<typeof inspectCoreNanoHostRecoveryRelease>[1];
+          readonly nativePath: string;
+          readonly workspaceId: string;
+          readonly workspaceIdentity: string;
+        }
+      | {
+          readonly mode: 'attempt';
+          readonly attemptId: string;
+        };
+    readonly result:
+      | { readonly settled: boolean }
+      | { readonly phase: string; readonly fenceRef: string | null };
+  };
+  readonly 'core.worker-control-final-inspect': {
+    readonly params: {
+      readonly input: Parameters<typeof admitNanoHostWorkerFinalInDb>[1];
+      readonly nativePath: string;
+    };
+    readonly result:
+      | {
+          readonly kind: 'inspected';
+          readonly value: ReturnType<typeof admitNanoHostWorkerFinalInDb>;
+        }
+      | {
+          readonly kind: 'refusal';
+          readonly code: string;
+          readonly message: string;
+          readonly status: number;
+        };
+  };
+  readonly 'core.containment-evidence-handoff': {
+    readonly params: { readonly evidenceId: string };
+    readonly result: ReturnType<typeof readContainmentEvidenceHandoff>;
   };
 }
 

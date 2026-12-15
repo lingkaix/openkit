@@ -8,17 +8,18 @@ import type { getControlStoreWorkerClient } from './control-store-worker-client.
 import type { StorageResult } from './core-write-ports.js';
 import { serverStoragePath } from './db.js';
 import { ServerOwnerAdmissionError } from './migrate.js';
+import { openServerOwnerReadDb } from './server-owner-bindings.js';
 import { serverWorkUnavailable } from './server-work-command.js';
 import type { NativeProductScope } from './workspace-file-records.js';
 
 /** Takes one query-only product reader from the acknowledged Server-work worker generation. */
 export async function openServerWorkProductReadHandle(
   dataRoot: string,
-  worker?: Pick<ReturnType<typeof getControlStoreWorkerClient>, 'openServerOwnerReadDb'>
+  worker?: ReturnType<typeof getControlStoreWorkerClient>
 ): Promise<StorageResult<'server-work', ControlStoreProductReadHandle>> {
   if (!worker) return { state: 'unavailable', owner: 'server-work', reason: 'disabled' };
   try {
-    const sqlite = await worker.openServerOwnerReadDb(dataRoot, 'server-work');
+    const sqlite = await openServerOwnerReadDb(worker, dataRoot, 'server-work');
     try {
       const reader = bindServerWorkProductReadHandle(
         serverStoragePath(dataRoot, 'server-work'),

@@ -18,6 +18,7 @@ import { OperationError } from '../operation-error.js';
 import { resolveTarget } from '../operation-resolvers.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { isWorkspaceMutationGateClosed } from '../storage/server-owner-bindings.js';
 import { AgentEnvironmentSnapshotReadError } from './aep-snapshot-ledger.js';
 import { IdempotencyKeyConflictError } from './idempotent-command.js';
 import { TurnStartValidationError } from './orchestrator.js';
@@ -77,7 +78,8 @@ export function createRecoveryOperationImplementations(
         if (
           context.kind !== 'public' ||
           !authorizeWorkspace(coreDb, context.actor, input.workspaceId, definition) ||
-          getControlStoreWorkerClient().isWorkspaceMutationClosed(
+          isWorkspaceMutationGateClosed(
+            getControlStoreWorkerClient(),
             coreDb.dataRoot,
             input.workspaceId
           )

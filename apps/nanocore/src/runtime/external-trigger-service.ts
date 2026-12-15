@@ -11,6 +11,7 @@ import {
 } from '../scheduler-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { matchesOccurrence } from '../storage/recurring-records.js';
+import { enterWorkspaceMutationGate } from '../storage/server-owner-bindings.js';
 
 import { TurnStartValidationError } from './orchestrator.js';
 import {
@@ -59,7 +60,7 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
   const coreDb = input.schedules.coreDb;
   const client = getControlStoreWorkerClient();
   const owner = { dataRoot: realpathSync(coreDb.dataRoot), workspaceId: input.source.workspaceId };
-  const release = client.enterWorkspaceMutation(coreDb.dataRoot, input.source.workspaceId);
+  const release = enterWorkspaceMutationGate(client, coreDb.dataRoot, input.source.workspaceId);
   if (!release) throw deniedPoll();
   try {
     const eventKey = z.string().min(1).max(1024).safeParse(input.eventKey);

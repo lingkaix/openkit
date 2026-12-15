@@ -38,6 +38,7 @@ import {
   getControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { isWorkspaceMutationGateClosed } from '../storage/server-owner-bindings.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempt-records.js';
 import { TurnStartValidationError } from './orchestrator.js';
 import { ControlPendingCommandInputSchema } from './pending-request-codecs.js';
@@ -659,7 +660,10 @@ export async function recoverPendingRequestsAtBoot(
     // A retained deletion or recovery fence belongs to its original lifecycle continuation.
     // Ordinary Pending settlement must not write through it or prevent the App from listening.
     // The rooted boot Store names the native scope; optional services never decide it.
-    if (dataRoot && getControlStoreWorkerClient().isWorkspaceMutationClosed(dataRoot, workspaceId))
+    if (
+      dataRoot &&
+      isWorkspaceMutationGateClosed(getControlStoreWorkerClient(), dataRoot, workspaceId)
+    )
       continue;
     await withinBootWorkspaceBoundary(
       { dataRoot, workspaceId, stage: 'pending-request-recovery' },

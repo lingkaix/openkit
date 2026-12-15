@@ -20,6 +20,7 @@ import { IdempotencyKeyConflictError } from '../../runtime/idempotent-command.js
 import type { FileStorageAdmission } from '../artifacts/file-admission.js';
 import { getControlStoreWorkerClient } from '../control-store-worker-client.js';
 import type { WorkspaceDb } from '../db.js';
+import { isWorkspaceMutationGateClosed } from '../server-owner-bindings.js';
 import {
   createKnowledgePackageStaging,
   KNOWLEDGE_PACKAGE_MEDIA_TYPE,
@@ -82,7 +83,8 @@ export function registerKnowledgePackageRoutes(
               workspaceId,
               definition
             ) ||
-            getControlStoreWorkerClient().isWorkspaceMutationClosed(
+            isWorkspaceMutationGateClosed(
+              getControlStoreWorkerClient(),
               dependencies.coreDb!.dataRoot,
               workspaceId
             )
