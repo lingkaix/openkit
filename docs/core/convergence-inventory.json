@@ -1209,9 +1209,9 @@
         {
           "kind": "wire-validator",
           "symbol": "fn is_physical_epoch",
-          "path": "apps/nanohost/src/nanocore_session.rs",
-          "lineStart": 1413,
-          "lineEnd": 1413
+          "path": "apps/nanohost/src/contract/shared_values.rs",
+          "lineStart": 104,
+          "lineEnd": 104
         },
         {
           "kind": "wire-schema",
@@ -1240,9 +1240,9 @@
         {
           "kind": "wire-enum",
           "symbol": "pub enum OuterSessionOperation",
-          "path": "apps/nanohost/src/nanocore_session.rs",
-          "lineStart": 1191,
-          "lineEnd": 1191
+          "path": "apps/nanohost/src/session/nanocore_session.rs",
+          "lineStart": 1060,
+          "lineEnd": 1060
         }
       ],
       "tests": [
@@ -1438,24 +1438,24 @@
         {
           "kind": "retained-type",
           "symbol": "struct ReceiptRecord",
-          "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 66,
-          "lineEnd": 66
+          "path": "apps/nanohost/src/exec_core/receipt_store.rs",
+          "lineStart": 791,
+          "lineEnd": 791
         },
         {
           "kind": "retained-type",
           "symbol": "enum CreateOutcome",
-          "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 43,
-          "lineEnd": 43
+          "path": "apps/nanohost/src/exec_core/receipt_store.rs",
+          "lineStart": 766,
+          "lineEnd": 766
         }
       ],
       "tests": [
         {
           "name": "admission_survives_restart_without_reexecution_or_retaining_input",
-          "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 847,
-          "lineEnd": 847
+          "path": "apps/nanohost/src/exec_core/receipt_store/unit_tests.rs",
+          "lineStart": 210,
+          "lineEnd": 210
         },
         {
           "name": "definite_create_failures_settle_with_verified_storage_evidence",
@@ -1489,9 +1489,9 @@
       "tests": [
         {
           "name": "compact_settlement_of_large_escaped_outcome_replays_exact_digest_then_retires",
-          "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 844,
-          "lineEnd": 844
+          "path": "apps/nanohost/src/exec_core/receipt_store/unit_tests.rs",
+          "lineStart": 246,
+          "lineEnd": 246
         },
         {
           "name": "consumes a dropped Create result by its original Q on a successor connection",
@@ -1703,9 +1703,9 @@
       "places": [
         {
           "label": "Rust physical witness derivation",
-          "path": "apps/nanohost/src/epoch_coordinator.rs",
-          "lineStart": 537,
-          "lineEnd": 537
+          "path": "apps/nanohost/src/epoch_runtime/epoch_coordinator.rs",
+          "lineStart": 365,
+          "lineEnd": 372
         }
       ]
     },
