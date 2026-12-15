@@ -1,7 +1,6 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import Database from 'better-sqlite3';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { prepareNanoHostOwner } from '../app.js';
 import {
@@ -14,7 +13,6 @@ import {
   activateWorkerStorageAttachment,
   admitWorkerStorageContributor,
   createAndReserveWorkerStorageAttachment,
-  getWorkerStorageBinding,
   reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-bindings.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
@@ -35,6 +33,28 @@ import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
 import { ensureWorkspaceLayout, readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
+
+type ServingOwner = Extract<
+  Awaited<ReturnType<typeof prepareNanoHostOwner>>,
+  { state: 'ready' }
+>['value']['owner'];
+
+async function readAdmittedStorageBinding(owner: ServingOwner, storageRef: string) {
+  const result = await owner.readSnapshot('nanohost.storage-binding-by-ref', { storageRef });
+  if (result.state !== 'ready') throw new Error('Serving fixture binding is unavailable.');
+  if (result.value === null) throw new Error('Serving fixture binding is absent.');
+  return result.value;
+}
+
+async function readAdmittedSandboxServing(owner: ServingOwner, sandboxBindingRef: string) {
+  const result = await owner.readSnapshot('nanohost.sandbox-runtime-serving', {
+    sandboxBindingRef,
+  });
+  if (result.state !== 'ready' || result.value === null) {
+    throw new Error('Serving fixture sandbox is unavailable.');
+  }
+  return result.value;
+}
 
 async function setupAttachment() {
   const root = mkdtempSync(join(tmpdir(), 'openkit-serving-storage-attachment-'));
@@ -98,14 +118,6 @@ async function setupAttachment() {
       receiptStoreId: 'b'.repeat(64),
     })
   ).resolves.toMatchObject({ state: 'ready' });
-  const read = new Database(serverStoragePath(root, 'nanohost'), {
-    fileMustExist: true,
-    readonly: true,
-  });
-  read.pragma('query_only = ON');
-  onTestFinished(() => {
-    if (read.open) read.close();
-  });
   const observed = await storage.value.owner.readRuntimeTarget(placement.targetId);
   if (observed.state !== 'ready' || !observed.value) {
     throw new Error('Serving fixture target is unavailable.');
@@ -184,7 +196,6 @@ async function setupAttachment() {
     core,
     attemptId,
     ownerUserId,
-    read,
     storage,
     reserved,
     admitted,
@@ -206,7 +217,7 @@ it.each(['audience', 'membership', 'attempt', 'target', 'revision'] as const)(
       core,
       attemptId,
       ownerUserId,
-      read,
+      storage,
       reserved,
       admitted,
       target,
@@ -217,21 +228,18 @@ it.each(['audience', 'membership', 'attempt', 'target', 'revision'] as const)(
     const pause = arm((s) =>
       s.pauseWorkerAt('before-dequeue', { databaseKey, operation: 'nanohost-owner' })
     );
-    const rows = () => ({
-      volume: read
-        .prepare('SELECT * FROM worker_storage_bindings WHERE storage_ref=?')
-        .get(reserved.storageRef) as Record<string, unknown>,
-      sandbox: read
-        .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id=?')
-        .get(allocation.sandboxRuntimeId),
+    const owner = storage.value.owner;
+    const rows = async () => ({
+      volume: await readAdmittedStorageBinding(owner, reserved.storageRef),
+      sandbox: await readAdmittedSandboxServing(owner, allocation.sandboxBindingRef),
     });
-    const original = rows();
+    const original = await rows();
     expect(original.volume).toMatchObject({ revision: reserved.revision });
     expect(original.sandbox).toBeDefined();
     const work = observe(activateWorkerStorageAttachment(core, activation, admitted));
     try {
       await within(pause.reached);
-      expect(rows()).toEqual(original);
+      expect(await rows()).toEqual(original);
       switch (fact) {
         case 'audience':
           expect(
@@ -294,7 +302,7 @@ it.each(['audience', 'membership', 'attempt', 'target', 'revision'] as const)(
           ? { code: 'authorization_denied' }
           : { code: 'precondition', commit: 'not-committed' },
     });
-    expect(rows()).toEqual(
+    expect(await rows()).toEqual(
       fact === 'revision'
         ? { ...original, volume: { ...original.volume, revision: reserved.revision + 1 } }
         : original
@@ -305,7 +313,6 @@ it.each(['audience', 'membership', 'attempt', 'target', 'revision'] as const)(
 it('posts ordinary attachments to the admitted Native CAS under current storage authority', async () => {
   const {
     core,
-    read,
     storage,
     reserved,
     admitted,
@@ -323,7 +330,9 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
       target: { ...target, connectionGeneration: 2 },
     })
   ).rejects.toThrow();
-  expect(getWorkerStorageBinding({ sqlite: read }, reserved)).toEqual(reserved);
+  expect(await readAdmittedStorageBinding(storage.value.owner, reserved.storageRef)).toEqual(
+    reserved
+  );
   await expect(
     activateWorkerStorageAttachment(core, activation, {
       ...admitted,
@@ -333,7 +342,9 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
       },
     })
   ).rejects.toThrow();
-  expect(getWorkerStorageBinding({ sqlite: read }, reserved)).toEqual(reserved);
+  expect(await readAdmittedStorageBinding(storage.value.owner, reserved.storageRef)).toEqual(
+    reserved
+  );
   const attached = await activateWorkerStorageAttachment(core, activation, admitted);
   expect(attached).toMatchObject({
     state: 'attached',
@@ -341,13 +352,10 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
   });
   // S1: a verified Ready publishes the saved idle deadline.
   expect(
-    read
-      .prepare(`SELECT lifecycle_state, idle_expires_at FROM sandbox_runtime_records
-    WHERE sandbox_binding_ref = ?`)
-      .get(allocation.sandboxBindingRef)
-  ).toEqual({
-    lifecycle_state: 'open',
-    idle_expires_at: expect.any(String),
+    await readAdmittedSandboxServing(storage.value.owner, allocation.sandboxBindingRef)
+  ).toMatchObject({
+    lifecycleState: 'open',
+    idleExpiresAt: expect.any(String),
   });
   const siblingThreadId = testEntityId('th', 'serving-sibling');
   const shared = await admitWorkerStorageContributor(
@@ -365,11 +373,13 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     [threadId, siblingThreadId].sort()
   );
   // Setup: the stop owner has closed the empty Sandbox's ingress. The storage mutation below applies exact cleanup proof.
-  const sandboxRow = read
-    .prepare(
-      'SELECT sandbox_runtime_id AS sandboxRuntimeId FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
-    )
-    .get(allocation.sandboxBindingRef) as { readonly sandboxRuntimeId: string } | undefined;
+  const listed = await storage.value.owner.readSnapshot('nanohost.sandbox-runtime-records', {
+    targetId: target.targetId,
+  });
+  if (listed.state !== 'ready') throw new Error('Serving fixture sandbox is unavailable.');
+  const sandboxRow = listed.value.find(
+    (row) => row.sandboxBindingRef === allocation.sandboxBindingRef
+  );
   if (!sandboxRow) throw new Error('Fixture attachment did not admit its Sandbox.');
   await storage.value.owner.harnessLifecycle({
     kind: 'sandbox.fence',
@@ -422,17 +432,12 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     },
     admitted
   );
-  expect(
-    read
-      .prepare(`SELECT lifecycle_state, drain_state, stop_deadline_at FROM sandbox_runtime_records
-    WHERE sandbox_binding_ref = ?`)
-      .get('fixture-sandbox-2')
-  ).toEqual({
-    lifecycle_state: 'closing',
-    drain_state: 'draining',
-    stop_deadline_at: expect.any(String),
+  expect(await readAdmittedSandboxServing(storage.value.owner, 'fixture-sandbox-2')).toMatchObject({
+    lifecycleState: 'closing',
+    drainState: 'draining',
+    stopDeadlineAt: expect.any(String),
   });
-  expect(getWorkerStorageBinding({ sqlite: read }, second)).toMatchObject({
+  expect(await readAdmittedStorageBinding(storage.value.owner, second.storageRef)).toMatchObject({
     state: 'attached',
     attachmentGeneration: 2,
     currentSandboxBindingRef: 'fixture-sandbox-2',
