@@ -19,7 +19,6 @@ import {
   HostTransferObjectSpecSchema,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
-import { OperationError } from '../operation-error.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type {
   CoreWriteClassifiedOutcome,
@@ -3818,10 +3817,10 @@ export function createNanoHostObjectExchange(
       } catch (error) {
         // Wait helper never withdraws the want on abort or wait failure; withdrawal is explicit (R4).
         if (combinedController?.signal.aborted && !externalSignal?.aborted) {
-          throw new OperationError(
+          throw new NanoHostObjectExchangeError(
+            409,
             'recovery_required',
-            'NanoHost original effect allowance ended; outcome requires inspection.',
-            409
+            'NanoHost original effect allowance ended; outcome requires inspection.'
           );
         }
         if (effectiveSignal?.aborted) {

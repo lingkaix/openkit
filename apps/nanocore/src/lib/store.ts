@@ -56,11 +56,7 @@ import {
 } from '../storage/workspace-agent-bootstrap-codec.js';
 import { resolvePersonalWorkspaceIdInDb } from '../storage/workspace-owner-records.js';
 import { hintTaskRetirement } from '../storage/workspace-task-native.js';
-import {
-  assertItemDeltaSequence,
-  dealiasPlainTurnInput,
-  ItemDeltaProtocolError,
-} from './item-delta-validation.js';
+import { assertItemDeltaSequence, ItemDeltaProtocolError } from './item-delta-validation.js';
 import { StoreRecordNotFoundError } from './store-errors.js';
 
 export { StoreRecordNotFoundError } from './store-errors.js';
@@ -71,6 +67,7 @@ import {
   readWorkspaceNotebookSelection,
   type WorkspaceNotebookSelection,
 } from '../knowledge/notebook-workspace-selection.js';
+import { dealiasPlainTurnInput } from '../storage/control-store-input.js';
 import { prepareWorkspaceKnowledgeProposal } from '../storage/control-store-knowledge.js';
 import {
   type ControlKnowledgeHead,

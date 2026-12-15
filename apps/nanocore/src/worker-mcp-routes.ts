@@ -4187,6 +4187,16 @@ function normalizeWorkerMcpRouteError(error: unknown): WorkerControlGatewayError
     return new OperationError(classified.code, classified.message, classified.status, {
       cause: error,
     });
+  if (
+    error instanceof Error &&
+    error.name === 'NanoHostObjectExchangeError' &&
+    'code' in error &&
+    error.code === 'recovery_required' &&
+    'status' in error &&
+    typeof error.status === 'number'
+  ) {
+    return new OperationError('recovery_required', error.message, error.status, { cause: error });
+  }
   return new WorkerControlGatewayError('mcp-call-failed', 'MCP tool call failed.', 503);
 }
 
