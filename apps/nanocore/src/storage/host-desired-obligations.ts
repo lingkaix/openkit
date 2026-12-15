@@ -45,6 +45,7 @@ import {
 } from './core-journal-codecs.js';
 import type { DesiredStepTransition } from './core-write-ports.js';
 import type {
+  DesiredAllocationTransition,
   DesiredAuthoritativeReadyContext,
   DesiredBoundObligation,
 } from './desired-object-decide.js';
@@ -399,11 +400,9 @@ export interface DesiredObligationJournal {
 }
 
 /** Prepared settlements of one open Sandbox allocation, by its closing state. */
-export interface DesiredAllocationJournal {
-  readonly closedCancelled: DesiredJournalWrite;
-  readonly closedFailed: DesiredJournalWrite;
-  readonly released: DesiredJournalWrite;
-}
+export type DesiredAllocationJournal = Readonly<
+  Record<DesiredAllocationTransition['nextState'], DesiredJournalWrite>
+>;
 
 /** The one fact-resolver query (B-R5): admission, withdrawal and reload all ask it. */
 export interface DesiredFactQuery {
@@ -448,8 +447,8 @@ function settleWrite(
   db: CoreDb,
   ref: ExecutionStepRef,
   expectedExecutionRevision: number,
-  state: 'cancelled' | 'unknown' | 'failed',
-  terminalCause: 'cancelled' | 'unknown' | 'aborted',
+  state: 'cancelled' | 'unknown' | 'failed' | 'completed',
+  terminalCause: 'cancelled' | 'unknown' | 'aborted' | null,
   writer: 'journal' | 'inspection',
   observedAt: string
 ): DesiredJournalWrite {
@@ -465,7 +464,7 @@ function settleWrite(
       span: {
         ...retained.span,
         endTimeUnixNano: maxBigInt(nanosAt(observedAt), retained.span.startTimeUnixNano),
-        status: { code: state === 'cancelled' ? 'UNSET' : 'ERROR' },
+        status: { code: state === 'completed' ? 'OK' : state === 'cancelled' ? 'UNSET' : 'ERROR' },
       },
       nextPhase: 'closed',
       terminalCause,
@@ -817,8 +816,17 @@ function resolveSandboxFacts(
     allocationOpen = root.phase !== 'closed' && step.state === 'intent';
     if (allocationOpen) {
       requireOpenAttempt('open allocation');
+      const failed = settleWrite(
+        db,
+        ref,
+        root.revision,
+        'failed',
+        'aborted',
+        'journal',
+        query.observedAt
+      );
       allocationJournal = {
-        closedCancelled: settleWrite(
+        'closed-cancelled': settleWrite(
           db,
           ref,
           root.revision,
@@ -827,24 +835,17 @@ function resolveSandboxFacts(
           'journal',
           query.observedAt
         ),
-        closedFailed: settleWrite(
+        'settled-ready': settleWrite(
           db,
           ref,
           root.revision,
-          'failed',
-          'aborted',
+          'completed',
+          null,
           'journal',
           query.observedAt
         ),
-        released: settleWrite(
-          db,
-          ref,
-          root.revision,
-          'failed',
-          'aborted',
-          'journal',
-          query.observedAt
-        ),
+        'closed-failed': failed,
+        released: failed,
       };
     } else if (query.mode === 'admit' && object.want === 'run') {
       throw factRefusal(

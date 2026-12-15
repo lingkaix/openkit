@@ -12,7 +12,7 @@ import type {
   HostTransferObjectSpec,
 } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import {
@@ -589,6 +589,17 @@ function loadTargetDecisionState(input: {
       historicalObjectIds,
       pendingOutbox,
       authoritativeReady,
+      blobDigestsReferencedElsewhere: orm
+        .all<{ digest: string }>(
+          sql`SELECT DISTINCT json_extract(spec_json, '$.dockerfileDigest') AS digest
+              FROM host_desired_objects
+              WHERE target_id <> ${targetId}
+                AND forgotten_at IS NULL
+                AND kind = 'image'
+                AND json_extract(spec_json, '$.operation') = 'build'`
+        )
+        .map((row) => row.digest)
+        .filter((digest): digest is string => typeof digest === 'string'),
     },
     prep: { facts, reports: new Map(), receipts: new Map() },
   };
@@ -705,6 +716,14 @@ function assertOutboxRowsAgree(
             proj.originalExecutionRef.stepId !== meta.originalExecutionRef.stepId))
       ) {
         throw fault('projection disagrees with the desired prepared-image metadata.');
+      }
+      if (
+        lastStatus !== null &&
+        lastStatus.phase === 'absent' &&
+        lastStatus.proof.kind === 'never_started'
+      ) {
+        // A handoff starts from a Host result, so never_started can never follow it.
+        throw fault('hands off a Host result of an object whose stored status is never_started.');
       }
       const failure = ob.resultDigest === 'failure:effect_failed';
       const statusAgrees =
@@ -959,17 +978,9 @@ function planJournalWrites(
     }
   }
   for (const op of decision.journalAllocationOps) {
-    const nextState = op.transition.nextState;
-    if (nextState === 'settled-ready') continue;
     const journal = factsOf(op.incarnationId).allocationJournal;
     if (journal === null) throw missing(`the Sandbox allocation ${op.transition.createRequestId}`);
-    writes.push(
-      nextState === 'closed-cancelled'
-        ? journal.closedCancelled
-        : nextState === 'closed-failed'
-          ? journal.closedFailed
-          : journal.released
-    );
+    writes.push(journal[op.transition.nextState]);
   }
   for (const op of decision.outboxOps) {
     if (op.kind !== 'complete') continue;
