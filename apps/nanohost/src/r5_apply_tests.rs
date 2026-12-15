@@ -32,13 +32,13 @@ impl EpochCoordinator {
     }
 }
 
-fn prepare(label: &str) -> (FixtureRoot, SessionControlLoop, AttemptGrant) {
+fn prepare(label: &str) -> (FixtureRoot, EpochCoordinator, SessionControlLoop, AttemptGrant) {
     let root = FixtureRoot(std::env::temp_dir().join(format!("r5-{label}-{}", std::process::id())));
     std::fs::create_dir(&root.0).unwrap();
     let (host, _) = EpochCoordinator::collection_fixture_for(&root.0, NAME);
     let mut owner = open_session(&root.0, &root.0.join("receipts"), &host);
     let (create, _) = admit(&mut owner, sandbox(ID, Run));
-    (root, owner, create)
+    (root, host, owner, create)
 }
 
 fn ready(owner: &mut SessionControlLoop, key: AttemptKey) {
@@ -64,7 +64,7 @@ fn evidence() -> PublicationProposal {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r5_wrong_transfer_exec_cannot_change_later_collection() {
-    let (_root, mut owner, create) = prepare("transfer-owner");
+    let (_root, _host, mut owner, create) = prepare("transfer-owner");
     ready(&mut owner, create.key.clone());
     let mut object = transfer("import", ID);
     object.spec = json!({"operation":"import","incarnationId":ID,"sandboxId":ID,
@@ -84,7 +84,7 @@ async fn r5_wrong_transfer_exec_cannot_change_later_collection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r5_wrong_native_pending_cannot_republish_sandbox_or_release_stop() {
-    let (_root, mut owner, create) = prepare("stop-native");
+    let (_root, _host, mut owner, create) = prepare("stop-native");
     ready(&mut owner, create.key);
     let (stop, loans) = admit(&mut owner, sandbox(ID, Absent));
     assert_eq!(stop.sandbox_facts.unwrap().native_id.as_deref(), Some("native-id"));
@@ -108,7 +108,7 @@ async fn r5_wrong_native_pending_cannot_republish_sandbox_or_release_stop() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r5_incomplete_ready_leaves_create_recoverable() {
-    let (_root, mut owner, create) = prepare("atomic");
+    let (_root, _host, mut owner, create) = prepare("atomic");
     let publish_bridge = |owner: &mut SessionControlLoop| {
         owner.control.publish(create.key.clone(), PublicationProposal::AdoptStandingService {
             sandbox_id: ID.into(),

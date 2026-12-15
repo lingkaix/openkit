@@ -5590,14 +5590,17 @@ mod tests {
         assert!(!session.contains("pending_result"));
         assert!(!session.contains("submit_effect_result("));
 
-        let reconnect = run
-            .find("OuterSessionDisposition::Reconnect")
-            .expect("silent reconnect disposition");
-        let terminal = run
-            .find("OuterSessionDisposition::Terminal")
-            .expect("terminal disposition");
-        assert!(reconnect < terminal);
-        assert!(!run[reconnect..terminal].contains("eprintln!"));
+        // Check the reconnect arm itself, not the order of unrelated
+        // disposition checks in the readiness and cleanup paths.
+        let reconnect = session
+            .split_once("OuterSessionDisposition::Reconnect => {")
+            .expect("reconnect disposition")
+            .1
+            .split_once("OuterSessionDisposition::Terminal => {")
+            .expect("terminal disposition")
+            .0;
+        assert!(reconnect.contains("failure.emit_reconnect_diagnostic_off_loop()"));
+        assert!(!reconnect.contains("eprintln!"));
         let main = production
             .split_once("let result = runtime.block_on(run());")
             .expect("saved Tokio runtime result")

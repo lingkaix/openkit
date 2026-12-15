@@ -474,10 +474,10 @@ async fn lost_stop_reply_keeps_monitor_owned_or_aborted() {
     assert!(retained || aborted, "cancelled reply lost the only handle to a live monitor");
 }
 
-// H-P2 / D7. A valid late proof must be preserved until the joined exit.
-// The worker reports no additional conclusion after its response was lost.
+// R2-5 rule 6: acceptance of late evidence cannot turn an unknown
+// joined exit into a successful stop. Only the joined result can prove it.
 #[tokio::test]
-async fn accepted_late_proof_reaches_join() {
+async fn accepted_late_evidence_cannot_rewrite_unknown_stop_at_join() {
     let (_root, _host, mut s) = setup("proof");
     resident(&mut s, "native-a".into());
     let grant = stop(&mut s);
@@ -504,5 +504,8 @@ async fn accepted_late_proof_reaches_join() {
     assert!(matches!(notice.outcome(), ExecutorOutcome::Unknown { .. }));
     assert!(s.handle_attempt_exit(notice, None, None).is_ok());
     let obj = status(&mut s, ID);
-    assert_eq!(obj["proof"]["kind"], "exact_stop", "owner silently dropped accepted proof: {obj}");
+    assert_eq!(obj["phase"], "unknown");
+    assert_eq!(obj["what"], "reply lost");
+    assert_eq!(obj["inspection"], "required");
+    assert!(obj.get("proof").is_none(), "unexpected stop proof: {obj}");
 }
