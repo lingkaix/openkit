@@ -428,6 +428,7 @@ mod image {
     struct Load {
         root: FixtureRoot,
         runtime: SessionControlLoop,
+        _host: EpochCoordinator,
         grant: DispatchedAttempt,
         peer: UnixListener,
         kernel: Scenario,
@@ -483,6 +484,7 @@ sys.exit(1)
             Self {
                 root,
                 runtime,
+                _host: host,
                 grant,
                 kernel,
                 request,
