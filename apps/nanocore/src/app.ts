@@ -1587,6 +1587,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
         coreDb: options.coreDb,
         ...(options.shutdownSignal ? { shutdown: options.shutdownSignal } : {}),
         imageObjects: {
+          waitForReady: (signal) => imageExchange.waitForSessionReady(signal),
           read: (objectId) => imageExchange.readImageObjectStatus(objectId),
           describe(operation, image) {
             return buildTurnImageObjectInput(
