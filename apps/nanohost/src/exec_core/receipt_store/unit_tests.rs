@@ -472,7 +472,7 @@ fn rr_s1_commit_path_g_duplicate_stop_joins_pending_original_and_replays_its_pro
     });
     input["requestId"] = json!(create_request_id(&input).unwrap());
     let mut object = json!({
-        "id": input["sandboxId"],
+        "id": input["incarnationId"],
         "kind": "sandbox",
         "want": "run",
         "spec": {
@@ -679,4 +679,75 @@ fn shared_receipt_store_exposes_identity_readiness_and_unmaterialized_create_che
         &req_id, EPOCH_1, "lease-9", sandbox_id, sandbox_id, "vol-9", 1
     ));
     assert!(store.confirm_live_creates(&[]).unwrap().is_empty());
+}
+
+#[test]
+fn r2_01_current_create_stays_pending_across_reopen() {
+    check_unsettled_retirement(false, EPOCH_1);
+}
+
+#[test]
+fn r2_01_prior_create_stays_pending_across_reopen() {
+    check_unsettled_retirement(false, EPOCH_2);
+}
+
+#[test]
+fn r2_01_current_stop_stays_pending_across_reopen() {
+    check_unsettled_retirement(true, EPOCH_1);
+}
+
+#[test]
+fn r2_01_prior_stop_stays_pending_across_reopen() {
+    check_unsettled_retirement(true, EPOCH_2);
+}
+
+fn check_unsettled_retirement(stop: bool, epoch: &str) {
+    let fixture = Fixture::new();
+    let command = Fixture::command();
+    let id = command["incarnationId"].as_str().unwrap();
+    let mut first = fixture.open(EPOCH_1).unwrap();
+    let (q, key) = if stop {
+        let q = "ab".repeat(32);
+        let admission = first
+            .admit_stop(
+                &q,
+                EPOCH_1,
+                id,
+                id,
+                "storage-one",
+                &format!("sha256:{}", "b".repeat(64)),
+                1,
+            )
+            .unwrap();
+        assert!(matches!(admission, StopAdmission::First));
+        let key = ReceiptStore::stop_key(q.clone(), id.into(), id.into());
+        (q, key)
+    } else {
+        let q = create_request_id(&command).unwrap();
+        assert!(matches!(
+            first.admit(&q, EPOCH_1, &command).unwrap(),
+            CreateAdmission::First
+        ));
+        let key = ReceiptStore::create_key(
+            q.clone(),
+            command["leaseId"].as_str().unwrap().into(),
+            command["sandboxId"].as_str().unwrap().into(),
+            id.into(),
+            command["storage"]["storageRef"].as_str().unwrap().into(),
+            command["storage"]["attachmentGeneration"].as_u64().unwrap(),
+        );
+        (q, key)
+    };
+    let path = first.record_path(&q);
+    let original = fs::read(&path).unwrap();
+    drop(first);
+
+    let mut store = fixture.open(epoch).unwrap();
+    assert_eq!(store.lookup(&q).0, "admitted");
+    let ack = store.ack_verified(&key, EPOCH_1);
+    drop(store);
+    let reopened = fixture.open(epoch).unwrap();
+    assert!(ack.is_err(), "retirement accepted an unsettled receipt");
+    assert_eq!(reopened.lookup(&q).0, "admitted");
+    assert_eq!(fs::read(path).unwrap(), original);
 }
