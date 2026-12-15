@@ -1080,12 +1080,16 @@ async function settleFakedBackoff<T>(start: () => T | Promise<T>): Promise<T> {
         settled = true;
       });
     let seen = 0;
+    let remainingMs = 20_000;
     const deadline = performance.now() + 8_000;
     while (!settled && performance.now() < deadline) {
       await new Promise<void>((resolve) => setImmediate(resolve));
       while (!settled && seen < timers.mock.calls.length) {
         const delay = timers.mock.calls[seen++]?.[1];
-        if (delay === 1_000 || delay === 2_000 || delay === 4_000) vi.advanceTimersByTime(delay);
+        if (delay !== 1_000 && delay !== 2_000 && delay !== 4_000) continue;
+        if (delay > remainingMs) throw new Error('Gateway backoff exceeded 20 s of virtual time.');
+        remainingMs -= delay;
+        vi.advanceTimersByTime(delay);
       }
     }
     if (!settled) throw new Error('Gateway backoff did not settle under fake timers.');

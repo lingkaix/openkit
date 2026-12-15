@@ -48,6 +48,7 @@ const transport = vi.hoisted(() => ({
   postedItemIds: [] as string[],
   postedItemRpcIds: new Map<number, string>(),
   beforeExit: undefined as undefined | ((worker: NativeWorker) => void),
+  afterRef: undefined as undefined | (() => void),
   hold: undefined as
     | {
         operation: string;
@@ -58,6 +59,9 @@ const transport = vi.hoisted(() => ({
       }
     | undefined,
 }));
+type ItemIdentity = Pick<Item, 'id' | 'turnId'>;
+type ObservedItemInput = { item?: ItemIdentity; stagedItem?: ItemIdentity };
+
 // Hold only a real post-COMMIT transport reply. Native preparation, SQL and replies stay unchanged.
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
@@ -68,16 +72,22 @@ vi.mock('node:worker_threads', async (load) => {
         super(filename, options);
         transport.workers.push(this);
       }
+      override ref(): void {
+        super.ref();
+        transport.afterRef?.();
+      }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
         const request = controlWorkerRequest(args[0]) as {
           id?: number;
           operation?: string;
-          input?: { item?: { id?: string } };
+          input?: ObservedItemInput;
         };
-        if (request?.operation === 'item' && request.input?.item?.id) {
-          transport.postedItemIds.push(request.input.item.id);
-          if (request.id !== undefined)
-            transport.postedItemRpcIds.set(request.id, request.input.item.id);
+        if (request?.operation === 'item') {
+          const id = (request.input?.item ?? request.input?.stagedItem)?.id;
+          if (id) {
+            transport.postedItemIds.push(id);
+            if (request.id !== undefined) transport.postedItemRpcIds.set(request.id, id);
+          }
         }
         super.postMessage(...args);
       }
@@ -757,7 +767,7 @@ for (const pressure of [
       const result = Reflect.apply(originalPublication, client, args);
       // Reservation and tail installation are synchronous before first preparation await.
       try {
-        const preview = args[5];
+        const preview: ObservedItemInput | undefined = args[5];
         const owned = args[2] as unknown;
         const caller =
           Array.isArray(owned) && owned[2] === RETAINED_PROGRESS_PUBLICATION
@@ -765,7 +775,7 @@ for (const pressure of [
             : undefined;
         const selected = preview
           ? database === `workspace:${workspaceDbPath(f.root, f.workspace.id)}`
-            ? preview.item
+            ? (preview.item ?? preview.stagedItem)
             : undefined
           : caller;
         if (
@@ -791,6 +801,22 @@ for (const pressure of [
         sample();
       })
     );
+    // enqueue precedes outstanding.set; ref runs synchronously after it and before
+    // waiting for readiness or posting. Outer publication credits use the other increment path.
+    transport.afterRef = sample;
+    restore.push(() => {
+      transport.afterRef = undefined;
+    });
+    let peakUnpostedCount = 0;
+    const increment = state.entry.incrementOutstanding;
+    const outstanding = vi.spyOn(state.entry, 'incrementOutstanding').mockImplementation((db) => {
+      increment(db);
+      observedDatabases.add(db);
+      sample();
+      // This reservation precedes preparation and cannot yet have a Worker post.
+      peakUnpostedCount = Math.max(peakUnpostedCount, state.entry.outstandingCount(db));
+    });
+    restore.push(() => outstanding.mockRestore());
     const adjust = state.entry.adjustBacking;
     const reservation = vi
       .spyOn(state.entry, 'adjustBacking')
@@ -980,6 +1006,8 @@ for (const pressure of [
     expect(peakAggregateBytes).toBeLessThanOrEqual(64 * 1024 * 1024);
     expect([...progressCopyBytes.values()].every((bytes) => bytes === 0)).toBe(true);
     expect(peakBytes).toBeLessThanOrEqual(64 * 1024 * 1024);
+    expect(peakUnpostedCount).toBeGreaterThan(0);
+    expect(peakCount).toBeGreaterThanOrEqual(peakUnpostedCount);
     expect(peakCount).toBeLessThanOrEqual(1024);
     expect(peakTurn).toBeLessThanOrEqual(8);
     const expected = f.store.getTurnById(f.turn.id).items;
@@ -1051,7 +1079,7 @@ it('does not wait for progress queued behind its own durable predecessor under c
     const held = new Promise(resolve => { entered = resolve; });
     Worker.prototype.postMessage = function (...args) {
       const request = args[0]?.command;
-      if (request?.operation === 'item' && request.input.item.id === p0.id) selected = args[0].id;
+      if (request?.operation === 'item' && (request.input.item ?? request.input.stagedItem).id === p0.id) selected = args[0].id;
       return Reflect.apply(originalPost, this, args);
     };
     Worker.prototype.emit = function (event, ...args) {
@@ -1161,8 +1189,10 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
     f.store.refreshDisplayProjectionItem(item, RETAINED_PROGRESS_PUBLICATION)
   );
   let settled = false;
+  let progressAtSettlement: number[] | undefined;
   void original.then(() => {
     settled = true;
+    progressAtSettlement = [...state.progressCopyBytes!.values()];
   });
   const exitSnapshots: Array<{ inputBytes: number; settled: boolean }> = [];
   let observationErrors = 0;
@@ -1199,9 +1229,10 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
     expect(exitSnapshots).toHaveLength(1);
     expect(exitSnapshots[0]!.settled).toBe(false);
     expect(exitSnapshots[0]!.inputBytes).toBeGreaterThan(0); // Actual request backing survived until real exit processing.
-    // R6 immediately reserves the replacement OPEN; its own input must drain too.
-    await vi.waitFor(() => expect(state.entry.inputBytesFor(database)).toBe(0));
+    // Snapshot at original settlement, independently of termination and R6 OPEN backing.
+    expect(progressAtSettlement?.every((bytes) => bytes === 0)).toBe(true);
     expect([...state.progressCopyBytes!.values()].every((bytes) => bytes === 0)).toBe(true);
+    await vi.waitFor(() => expect(state.entry.inputBytesFor(database)).toBe(0));
     // W8 permits a fresh submission after replacement, never replay of the lost command.
     expect(transport.postedItemIds.filter((id) => id === item.id)).toHaveLength(1);
     const dependent = message(f.turn, 'New submission after writer replacement');

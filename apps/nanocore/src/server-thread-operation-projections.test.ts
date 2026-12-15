@@ -314,7 +314,7 @@ it('rolls back Server maintenance history when its native receipt insert fails',
 });
 
 it('publishes the public event cache and notification only after outer FULL COMMIT', async () => {
-  commitBoundary.gate = new SharedArrayBuffer(16);
+  commitBoundary.gate = new SharedArrayBuffer(5 * Int32Array.BYTES_PER_ELEMENT);
   commitBoundary.point = 'before';
   const gate = new Int32Array(commitBoundary.gate);
   const f = await productFixture();
@@ -640,7 +640,7 @@ it.each([
   async (boundary) => {
     const held = boundary === 'before' || boundary === 'after';
     if (held) {
-      commitBoundary.gate = new SharedArrayBuffer(16);
+      commitBoundary.gate = new SharedArrayBuffer(5 * Int32Array.BYTES_PER_ELEMENT);
       commitBoundary.point = boundary;
     }
     const f = await productFixture();

@@ -330,12 +330,16 @@ async function settleFakedBackoff<T>(start: () => T | Promise<T>): Promise<T> {
         settled = true;
       });
     let seen = 0;
+    let remainingMs = 20_000;
     const deadline = performance.now() + 8_000;
     while (!settled && performance.now() < deadline) {
       await new Promise<void>((resolve) => setImmediate(resolve));
       while (!settled && seen < timers.mock.calls.length) {
         const delay = timers.mock.calls[seen++]?.[1];
-        if (delay === 1_000 || delay === 2_000 || delay === 4_000) vi.advanceTimersByTime(delay);
+        if (delay !== 1_000 && delay !== 2_000 && delay !== 4_000) continue;
+        if (delay > remainingMs) throw new Error('Gateway backoff exceeded 20 s of virtual time.');
+        remainingMs -= delay;
+        vi.advanceTimersByTime(delay);
       }
     }
     if (!settled) throw new Error('Gateway backoff did not settle under fake timers.');
@@ -650,6 +654,60 @@ it('admits a new inference request only after the replacement binding is current
   expect(body).toContain('hello world');
   expect(body).toContain('data: [DONE]');
   expect(body).not.toContain('worker_inference_stream_failed');
+  expect(f.onRawOutputStop).not.toHaveBeenCalled();
+});
+
+it('rechecks the inference binding after the first streamed chunk before delivering the next', async () => {
+  const switching = vi.fn(unavailableBinding);
+  let resolve: WorkerControlTokenBindingResolver = () => ({ status: 'accepted' });
+  const f = await fixture(true, undefined, true, 'complete', {
+    resolveTokenBinding: (input) => resolve(input),
+  });
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  const chunk = (content: string) =>
+    new TextEncoder().encode(
+      `data: {"choices":[{"index":0,"delta":{"content":"${content}"},"finish_reason":null}]}\n\n`
+    );
+  f.dispatch.mockImplementation(async (_provider, _request, context: LLMGatewayDispatchContext) => {
+    await context.transport!.finalRequestAdmission!({
+      payload: { messages: [{ role: 'user', content: 'hello' }] },
+      contextWindowTokens: 400_000,
+      outputReserveTokens: 4_096,
+    });
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        source = controller;
+        source.enqueue(chunk('before-switch'));
+      },
+    });
+  });
+  const response = await f.post(true, 'chat/completions');
+  expect(response.status).toBe(200);
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  const first = await reader.read();
+  expect(decoder.decode(first.value)).toContain('before-switch');
+  expect(switching).not.toHaveBeenCalled();
+
+  resolve = switching;
+  source.enqueue(chunk('after-switch'));
+  source.close();
+  let tail = '';
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    tail += decoder.decode(next.value);
+  }
+  expect(switching).toHaveBeenCalled();
+  expect(f.dispatch).toHaveBeenCalledTimes(1);
+  expect(tail).not.toContain('after-switch');
+  expect(tail).toContain('"code":"worker_observation_storage_unavailable"');
+  expect(tail).toContain('"stopReason":"error"');
+  expect(tail).toContain('data: [DONE]');
+  expect(f.ledgerCalls()[0]).toMatchObject({
+    status: 'failed',
+    errorCode: 'worker_observation_storage_unavailable',
+  });
   expect(f.onRawOutputStop).not.toHaveBeenCalled();
 });
 
