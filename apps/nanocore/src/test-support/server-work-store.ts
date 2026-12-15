@@ -11,11 +11,11 @@ import { FsStore, type FsStoreOptions } from '../lib/store.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
 import { coreDbPath } from '../storage/fs-layout.js';
-import { openServerWorkProductReadHandle } from '../storage/server-work-product-reads.js';
+import { readServerWorkProducts } from '../storage/server-work-product-reads.js';
 import { serverWorkStorageDescriptor } from '../storage/server-work-schema.js';
 import { createTestGatewayConfig } from './agent-environment.js';
 import { createDemoStore } from './demo-store.js';
-import { createTestCoreDb, retainTestServerWorkReader } from './store.js';
+import { createTestCoreDb } from './store.js';
 
 type FixtureRuntimeConfig = Omit<
   Parameters<typeof createInMemoryRuntimeConfigSnapshot>[0],
@@ -62,11 +62,11 @@ async function admitTestServerWork(
   else if (policy.state !== 'active') throw new Error('Server-work fixture Policy is unavailable.');
   const binding = await prepareServerWorkOwner(coreDb, () => runtimeConfigManager.current());
   if (binding.state !== 'ready') throw new Error(`Server-work binding: ${binding.reason}`);
-  const reader = await openServerWorkProductReadHandle(dataRoot, writer);
-  if (reader.state !== 'ready') throw new Error(`Server-work reader: ${reader.reason}`);
+  const products = await readServerWorkProducts(dataRoot, writer);
+  if (products.state !== 'ready') throw new Error(`Server-work products: ${products.reason}`);
   return {
     binding: binding.value,
-    reader: reader.value,
+    products: products.value,
     runtimeConfigManager,
     coreOpen,
   };
@@ -78,36 +78,30 @@ export async function openTestServerWork(
   config: FixtureRuntimeConfig | RuntimeConfigManager = {}
 ) {
   const native = await admitTestServerWork(coreDb, config);
-  try {
-    const store = new FsStore({
-      dataRoot: coreDb.dataRoot,
-      serverWorkReader: native.reader,
-      serverWork: native.binding,
-    });
-    return { ...native, store };
-  } catch (error) {
-    native.reader.close();
-    throw error;
-  }
+  const store = new FsStore({
+    dataRoot: coreDb.dataRoot,
+    serverWorkProducts: native.products,
+    serverWork: native.binding,
+  });
+  return { ...native, store };
 }
 
-/** Supplies native Server work to a Store fixture and releases its private reader at test completion. */
+/** Supplies native Server work to a Store fixture. Named reads carry no Main handle to close. */
 export async function testServerWorkOptions(
   core: CoreDb | string,
   config: FixtureRuntimeConfig | RuntimeConfigManager = {}
-): Promise<Required<Pick<FsStoreOptions, 'dataRoot' | 'serverWorkReader' | 'serverWork'>>> {
+): Promise<Required<Pick<FsStoreOptions, 'dataRoot' | 'serverWorkProducts' | 'serverWork'>>> {
   const coreDb = typeof core === 'string' ? createTestCoreDb(core) : core;
   if (typeof core === 'string')
     onTestFinished(() => {
       if (coreDb.sqlite.open) coreDb.sqlite.close();
     });
-  const { binding, reader } = await admitTestServerWork(
+  const { binding, products } = await admitTestServerWork(
     coreDb,
     'current' in config ? config : { gatewayConfig: createTestGatewayConfig(), ...config },
     true
   );
-  onTestFinished(retainTestServerWorkReader(reader));
-  return { dataRoot: coreDb.dataRoot, serverWorkReader: reader, serverWork: binding };
+  return { dataRoot: coreDb.dataRoot, serverWorkProducts: products, serverWork: binding };
 }
 
 /** Creates an empty Store for fixtures which exercise the admitted Server product owner. */
