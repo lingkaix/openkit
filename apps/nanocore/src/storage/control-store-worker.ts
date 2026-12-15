@@ -4411,6 +4411,15 @@ const transactionHandlers: {
   },
   pending(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
+    if (request.requireWorkspaceArchiving) {
+      const core = openCurrentPeerRead(coreDbPath(owner.scopeDb.dataRoot));
+      try {
+        if (readWorkspaceLifecycle(core.sqlite, owner.scopeDb.workspaceId)?.state !== 'archiving')
+          throw new ControlProductPreconditionError();
+      } finally {
+        core.close();
+      }
+    }
     const result =
       'plan' in request.input
         ? applyControlPendingPlan(
@@ -4598,6 +4607,15 @@ const transactionHandlers: {
   goal(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'workspace' || !request.preparedGoal)
       throw new ControlProductPreconditionError();
+    if (request.requireWorkspaceArchiving) {
+      const core = openCurrentPeerRead(coreDbPath(owner.scopeDb.dataRoot));
+      try {
+        if (readWorkspaceLifecycle(core.sqlite, owner.scopeDb.workspaceId)?.state !== 'archiving')
+          throw new ControlProductPreconditionError();
+      } finally {
+        core.close();
+      }
+    }
     const result = applyControlGoalCommand(
       owner.scopeDb,
       request.input,
@@ -7155,6 +7173,18 @@ function maintainDatabase(
           v101.auditWritten = false;
           sendMaintainReply(failure(request.id, !decided.won ? 'precondition' : 'busy'));
           return;
+        }
+        if (request.requireWorkspaceArchiving) {
+          if (owner.scopeDb?.scope !== 'workspace') throw new PreconditionError();
+          const core = openCurrentPeerRead(coreDbPath(owner.scopeDb.dataRoot));
+          try {
+            if (
+              readWorkspaceLifecycle(core.sqlite, owner.scopeDb.workspaceId)?.state !== 'archiving'
+            )
+              throw new PreconditionError();
+          } finally {
+            core.close();
+          }
         }
         if (request.truncate) {
           if (owner.scopeDb?.scope !== 'workspace') throw new PreconditionError();

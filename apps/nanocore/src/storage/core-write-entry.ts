@@ -137,7 +137,7 @@ import type {
   CoreWriteOperationOutcome,
   CoreWriteSqlOutcome,
 } from './core-write-types.js';
-import { resolveDataRootPath, serverStoragePath } from './fs-layout.js';
+import { coreDbPath, resolveDataRootPath, serverStoragePath } from './fs-layout.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
 import type { StorageResult } from './storage-owner.js';
 import { takeVaultUserHomes } from './vault-home-readers.js';
@@ -367,7 +367,11 @@ interface CoreWriteEntryDeps<
   ) => AgentEnvironmentSnapshotPreparationError;
   readonly createItemDeltaProtocolError: (isNotServerWork: boolean) => Error;
   readonly isFileAdmissionError: (error: unknown) => boolean;
-  readonly readPhysicalDatabaseIdentity: (path: string) => { readonly identity: string };
+  readonly readPhysicalDatabaseIdentity: (path: string) => {
+    readonly identity: string;
+    readonly path: string;
+    readonly file: { isFile(): boolean; readonly nlink: number | bigint };
+  };
   readonly nanoHostStoreDescriptor: ServerOwnerDescriptor;
   readonly serverOwnerUnavailable: (
     owner: 'nanohost',
@@ -542,6 +546,12 @@ export interface CoreWriteEntry<
     databaseKey: string,
     openingGeneration: OpeningGeneration
   ): Promise<void>;
+  readCoreSnapshotAtRoot<QueryName extends CoreWriteReadQueryName>(
+    dataRoot: string,
+    queryName: QueryName,
+    params: Readonly<CoreWriteReadQueryMap[QueryName]['params']>,
+    timeoutMs?: number
+  ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>>;
   shutdownHosts(input: {
     readonly drainMainReaders: (paths: readonly string[]) => Promise<void>;
     readonly closeWorkspaceReaders: () => void;
@@ -4068,6 +4078,54 @@ export function createCoreWriteEntry<
     pauseForDataRootBackup,
     drainAndUnregisterOpeningReads: (databaseKey, openingGeneration) =>
       readWorkerClient.drainAndUnregisterOpening(databaseKey, openingGeneration),
+    readCoreSnapshotAtRoot: async (dataRoot, queryName, params, timeoutMs = 10_000) => {
+      const corePath = coreDbPath(dataRoot);
+      const coreKey = `core:${corePath}`;
+      const existing = deps.openings.get(coreKey);
+      if (existing?.acknowledged) {
+        return reader.readSnapshot({
+          commandClass: 'read',
+          databaseKey: coreKey,
+          expectedOpeningGeneration: existing.openingGeneration,
+          queryName,
+          params,
+          deadline: deadlineFromTimeoutMs(timeoutMs),
+        });
+      }
+      const physical = deps.readPhysicalDatabaseIdentity(corePath);
+      if (!physical.file.isFile() || physical.file.nlink !== 1 || physical.path !== corePath) {
+        return {
+          state: 'unavailable',
+          kind: 'recovery-required',
+          reason: 'Core database file is missing or replaced.',
+        };
+      }
+      const openingGeneration = 1 as OpeningGeneration;
+      const transientKey = `cold-read:${coreKey}:${physical.identity}`;
+      try {
+        return await readWorkerClient.readSnapshot(
+          {
+            databaseKey: transientKey,
+            path: physical.path,
+            identity: physical.identity,
+            openingGeneration,
+            dataRoot,
+          },
+          {
+            commandClass: 'read',
+            databaseKey: transientKey,
+            expectedOpeningGeneration: openingGeneration,
+            queryName,
+            params,
+            deadline: deadlineFromTimeoutMs(timeoutMs),
+          }
+        );
+      } finally {
+        await readWorkerClient
+          .drainAndUnregisterOpening(transientKey, openingGeneration)
+          .catch(() => undefined);
+      }
+    },
     shutdownHosts,
   };
 }

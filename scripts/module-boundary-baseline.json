@@ -1736,7 +1736,6 @@
       "apps/nanocore/src/storage/canonical-write-capacity.ts|writeFileAtomic": 1,
       "apps/nanocore/src/storage/command-request-records.ts|getCommandRequestRecordFromDb": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
-      "apps/nanocore/src/storage/db.ts|bindCoreSqlite": 1,
       "apps/nanocore/src/storage/fs-layout.ts|coreDbPath": 1,
       "apps/nanocore/src/storage/immutable-content-read.ts|readImmutableContentBytes": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|readNativeProductPages": 1
@@ -4396,9 +4395,6 @@
       "apps/nanocore/src/lib/item-delta-validation.ts|ItemDeltaProtocolError": 1,
       "apps/nanocore/src/notifications/attention-error.ts|AttentionError": 1,
       "apps/nanocore/src/operation-error.ts|restoreControlCapabilityFailure": 1,
-      "apps/nanocore/src/runtime/core-journal-records.ts|isSandboxReleaseRefusalFenced": 1,
-      "apps/nanocore/src/runtime/core-journal-records.ts|listSandboxReleaseRefusalOrders": 1,
-      "apps/nanocore/src/runtime/core-journal-records.ts|readSandboxReleaseRefusalOrder": 1,
       "apps/nanocore/src/runtime/core-journal-records.ts|sandboxReleaseRefusalExecutionId": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts|SchedulerExecutionAttemptRecord": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts|requireSchedulerExecutionAttempt": 1,
@@ -4609,10 +4605,7 @@
       "apps/nanocore/src/storage/workspace-takeover-codecs.ts|ControlWorkspaceTakeover": 1,
       "apps/nanocore/src/workspace-materials.ts|ControlMaterialCommandInput": 1,
       "apps/nanocore/src/workspace-materials.ts|ControlMaterialCommandResult": 1,
-      "apps/nanocore/src/workspace-materials.ts|prepareControlMaterialTransfer": 1,
-      "apps/nanocore/src/workspace-sharing.ts|getWorkspaceInvitation": 1,
-      "apps/nanocore/src/workspace-sharing.ts|getWorkspaceRegistryLifecycleFact": 1,
-      "apps/nanocore/src/workspace-sharing.ts|listRegisteredWorkspaceIds": 1
+      "apps/nanocore/src/workspace-materials.ts|prepareControlMaterialTransfer": 1
     },
     "apps/nanocore/src/storage/control-store-worker-protocol.ts": {
       "apps/nanocore/src/artifact-review-codecs.ts|ControlReviewCommandInput": 1,
@@ -5759,7 +5752,6 @@
       "apps/nanocore/src/storage/data-root-backup.ts|inventoryRegularFiles": 1,
       "apps/nanocore/src/storage/data-root-backup.ts|verifyDataRootBackupManifest": 1,
       "apps/nanocore/src/storage/db.ts|assertCurrentServerOwnerConnection": 1,
-      "apps/nanocore/src/storage/db.ts|bindCoreSqlite": 1,
       "apps/nanocore/src/storage/db.ts|inspectServerOwnerFile": 1,
       "apps/nanocore/src/storage/db.ts|openExistingCoreDbWithIntegrityCheck": 1,
       "apps/nanocore/src/storage/db.ts|openServerOwnerReadConnection": 1,
@@ -5970,7 +5962,6 @@
     },
     "apps/nanocore/src/storage/workspace-reactivation-native.ts": {
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
-      "apps/nanocore/src/storage/db.ts|bindCoreSqlite": 1,
       "apps/nanocore/src/storage/db.ts|openWorkspaceReadDb": 1,
       "apps/nanocore/src/storage/fs-layout.ts|coreDbPath": 1
     },
@@ -6353,7 +6344,6 @@
       "apps/nanocore/src/auth/canonical-user-records.ts|isCanonicalUserActive": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|currentWorkspaceAuthority": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
-      "apps/nanocore/src/storage/db.ts|bindCoreSqlite": 1,
       "apps/nanocore/src/storage/fs-layout.ts|coreDbPath": 1,
       "apps/nanocore/src/storage/schema/index.ts|VaultUseOwnerScope": 1,
       "apps/nanocore/src/storage/schema/index.ts|VaultUseResolvingPath": 1,
@@ -8843,7 +8833,6 @@
       "apps/nanocore/src/storage/workspace-stage-review-codecs.ts": 1,
       "apps/nanocore/src/storage/workspace-takeover-codecs.ts": 1,
       "apps/nanocore/src/workspace-materials.ts": 1,
-      "apps/nanocore/src/workspace-sharing.ts": 1,
       "packages/storage/src/index.ts": 1
     },
     "apps/nanocore/src/storage/control-store-worker-protocol.ts": {
