@@ -28,7 +28,10 @@ fn root(name: &str) -> FixtureRoot {
     FixtureRoot(path)
 }
 
-fn create_case(name: &str, matching_layout: bool) -> (FixtureRoot, SessionControlLoop, HostDesiredObject) {
+fn create_case(
+    name: &str,
+    matching_layout: bool,
+) -> (FixtureRoot, EpochCoordinator, SessionControlLoop, HostDesiredObject) {
     let dir = root(name);
     let (host, _) = EpochCoordinator::collection_fixture(&dir.0);
     let mut session = open_session(&dir.0, &dir.0.join("receipts"), &host);
@@ -45,7 +48,7 @@ fn create_case(name: &str, matching_layout: bool) -> (FixtureRoot, SessionContro
     input["requestId"] = json!(crate::exec_core::create_request_id(&input).unwrap());
     let object = serde_json::from_value(sandbox_object(input, host.physical_epoch())).unwrap();
     session.sandbox_deps.fixture_storage_layout = Some(layout);
-    (dir, session, object)
+    (dir, host, session, object)
 }
 
 fn launch(session: &mut SessionControlLoop, object: HostDesiredObject) -> crate::boundary_tests::create_receipt_witness_tests::DispatchedAttempt {
@@ -59,7 +62,7 @@ fn launch(session: &mut SessionControlLoop, object: HostDesiredObject) -> crate:
 
 #[tokio::test]
 async fn create_refuses_wrong_storage_target_before_admission() {
-    let (dir, mut session, mut object) = create_case("target", true);
+    let (dir, _host, mut session, mut object) = create_case("target", true);
     // The hashed input still names volume-new. The kernel would lock a different volume.
     object.spec["storage"]["storageRef"] = json!("other-volume");
     let q = object.spec["createRequestId"].as_str().unwrap().to_owned();
@@ -78,7 +81,7 @@ async fn create_refuses_wrong_storage_target_before_admission() {
 
 #[tokio::test]
 async fn uncertain_seed_cleanup_fences_epoch() {
-    let (dir, mut session, object) = create_case("seed", true);
+    let (dir, _host, mut session, object) = create_case("seed", true);
     // Private path with no listening daemon. Both seed create and cleanup return errors.
     let socket = dir.0.join("closed.sock");
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
@@ -102,7 +105,7 @@ async fn withdrawal_during_pre_dispatch_readback_still_settles_create() {
     if run_in_child() {
         return;
     }
-    let (dir, mut session, mut object) = create_case("readback", false);
+    let (dir, _host, mut session, mut object) = create_case("readback", false);
     let q = object.spec["createRequestId"].as_str().unwrap().to_owned();
     let receipt = dir.0.join(format!("receipts/{q}.json"));
     let (_guard, pause) = crate::exec_core::test_points::arm_after_layout_refusal();
@@ -362,7 +365,7 @@ async fn provider_policy_refusal_keeps_no_material() {
 async fn stop_receives_native_id_when_withdrawal_wins_publication() {
     use crate::exec_core::PublicationProposal;
     use crate::workers::ControlPublicationMsg;
-    let (dir, mut session, object) = create_case("late", true);
+    let (dir, _host, mut session, object) = create_case("late", true);
     let name = crate::contract::sandbox_name(ID).unwrap();
     crate::durable_store::tests::stored_association(
         &session.sandbox_deps.persistent_volumes, "volume-new", &name, 1,
@@ -400,7 +403,7 @@ fn settled_stop_readback_does_not_queue_behind_attempt_work() {
     use crate::exec_core::{GuardedReceiptSettlement, ReceiptKey};
     tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1)
         .build().unwrap().block_on(async {
-            let (_dir, mut session, object) = create_case("replay", true);
+            let (_dir, _host, mut session, object) = create_case("replay", true);
             let key = ReceiptKey::Stop {
                 delete_request_id: object.spec["deleteRequestId"].as_str().unwrap().into(),
                 sandbox_id: ID.into(), incarnation_id: ID.into(),
@@ -502,7 +505,7 @@ async fn withdrawal_wipes_a_secret_while_registration_is_queued() {
 #[tokio::test]
 async fn r1_h05_reused_target_has_current_epoch_facts() {
     use crate::boundary_tests::host_u3_cases_a_tests::{frame, join, send, status};
-    let (_dir, mut s, current) = create_case("stale-target", false);
+    let (_dir, _host, mut s, current) = create_case("stale-target", false);
     let mut prior = current.clone();
     prior.spec["originPhysicalEpoch"] = json!("hepoch_019af583-ffff-7abc-8123-456789abcdef");
 
