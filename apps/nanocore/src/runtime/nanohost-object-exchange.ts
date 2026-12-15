@@ -1382,10 +1382,14 @@ export function createNanoHostObjectExchange(
 
   async function upsertDesiredObject(
     targetId: string,
-    object: HostDesiredObject,
-    settlementMeta: Record<string, unknown> | null = null,
-    blob?: { readonly digest: string; readonly byteLength: number; readonly contentBase64: string },
-    originEpochId?: string | null,
+    rawObject: HostDesiredObject,
+    rawSettlementMeta: Record<string, unknown> | null = null,
+    rawBlob?: {
+      readonly digest: string;
+      readonly byteLength: number;
+      readonly contentBase64: string;
+    },
+    rawOriginEpochId?: string | null,
     writeOptions?: {
       readonly readiness?: NanoHostExchangeReadiness | null | undefined;
       readonly readinessFrozen?: boolean | undefined;
@@ -1393,6 +1397,12 @@ export function createNanoHostObjectExchange(
       readonly signal?: AbortSignal | undefined;
     }
   ): Promise<number> {
+    // K1 (R2): freeze all caller-supplied plain data before any descriptor read or validation.
+    const object = freezePlainEntryValue(rawObject);
+    const settlementMeta = freezePlainEntryValue(rawSettlementMeta);
+    const blob = rawBlob !== undefined ? freezePlainEntryValue(rawBlob) : undefined;
+    const originEpochId =
+      rawOriginEpochId !== undefined ? freezePlainEntryValue(rawOriginEpochId) : undefined;
     const entry = writeOptions?.readinessFrozen
       ? null
       : freezeExchangeEntry({ explicitTargetId: targetId, signal: writeOptions?.signal });
@@ -1467,10 +1477,11 @@ export function createNanoHostObjectExchange(
         'Host desired-object advance to run requires an authenticated live connection.'
       );
     }
-    let normalizedPatch: Record<string, unknown> | null | undefined = settlementMetaPatch;
-    if (settlementMetaPatch && typeof settlementMetaPatch === 'object') {
+    let normalizedPatch: Record<string, unknown> | null | undefined =
+      settlementMetaPatch !== undefined ? freezePlainEntryValue(settlementMetaPatch) : undefined;
+    if (normalizedPatch && typeof normalizedPatch === 'object') {
       const cleaned: Record<string, unknown> = {};
-      for (const [key, value] of Object.entries(settlementMetaPatch)) {
+      for (const [key, value] of Object.entries(normalizedPatch)) {
         if (value === undefined) continue;
         cleaned[key] = value;
       }

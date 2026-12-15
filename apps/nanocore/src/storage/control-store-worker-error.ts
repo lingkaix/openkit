@@ -24,13 +24,11 @@ export class ControlStoreWorkerError extends Error {
     super('Control database writer operation failed.', options);
     this.name = 'ControlStoreWorkerError';
     const cause = options?.cause;
-    if (
-      cause !== null &&
-      typeof cause === 'object' &&
-      'code' in cause &&
-      typeof (cause as { code?: unknown }).code === 'string'
-    ) {
-      this.causeCode = (cause as { code: string }).code;
+    if (cause !== null && typeof cause === 'object') {
+      const desc = Object.getOwnPropertyDescriptor(cause, 'code');
+      if (desc && !('get' in desc) && !('set' in desc) && typeof desc.value === 'string') {
+        this.causeCode = desc.value;
+      }
     }
   }
 }
