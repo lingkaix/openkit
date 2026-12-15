@@ -147,8 +147,6 @@ export interface DesiredObjectDecisionState {
   readonly currentRevision: number;
   readonly existing: DesiredObjectRecordState | null;
   readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
-  /** B-1: Real authoritative Ready physical Epoch when tenure was already verified at worker scope (no synthetic Ready). */
-  readonly authoritativeEpoch?: string | null | undefined;
 }
 
 /**
@@ -275,7 +273,7 @@ interface DesiredHandoffStart {
   readonly originalKey: string;
   readonly resultDigest: string;
   readonly acquisitionDecisionDigest?: string | undefined;
-  readonly projection?: Readonly<Record<string, unknown>> | undefined;
+  readonly projection: Readonly<Record<string, unknown>>;
 }
 
 /** Outbox handoff completion decided by `complete-handoff` for same-tx persistence (B-1 / B-5). */
@@ -310,13 +308,13 @@ type DesiredDecideRefusalCode =
 /** Complete deterministic output of one call to `decideDesiredObjectTransition` (B-P1..B-P5). */
 export interface DesiredObjectDecideOutput {
   readonly disposition: 'mutated' | 'no-change' | 'refused';
-  readonly persistenceOp?: 'none' | 'insert' | 'update' | undefined;
+  readonly persistenceOp: 'none' | 'insert' | 'update';
   readonly nextRevision: number;
   readonly nextObject: DesiredObjectRecordState | null;
   readonly stepTransitions: readonly DesiredStepTransition[];
   readonly allocationTransitions: readonly DesiredAllocationTransition[];
   readonly handoffsToStart: readonly DesiredHandoffStart[];
-  readonly handoffsToComplete?: readonly DesiredHandoffCompletion[] | undefined;
+  readonly handoffsToComplete: readonly DesiredHandoffCompletion[];
   readonly waiterAnswers: readonly DesiredWaiterAnswer[];
   readonly refusalRecord: DesiredRefusalRecord | null;
   readonly refusalError?:
@@ -326,6 +324,13 @@ export interface DesiredObjectDecideOutput {
       }
     | undefined;
 }
+
+type RawDesiredObjectDecideOutput = Omit<
+  DesiredObjectDecideOutput,
+  'persistenceOp' | 'handoffsToStart' | 'handoffsToComplete'
+> & {
+  readonly handoffsToStart: readonly Omit<DesiredHandoffStart, 'projection'>[];
+};
 
 const VALID_SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/;
 
@@ -366,11 +371,13 @@ function refusedOutput(
 ): DesiredObjectDecideOutput {
   return {
     disposition: 'refused',
+    persistenceOp: 'none',
     nextRevision: state.currentRevision,
     nextObject: state.existing,
     stepTransitions: [],
     allocationTransitions: [],
     handoffsToStart: [],
+    handoffsToComplete: [],
     waiterAnswers: [],
     refusalRecord: null,
     refusalError: { code, reason },
@@ -380,11 +387,13 @@ function refusedOutput(
 function noChangeOutput(state: DesiredObjectDecisionState): DesiredObjectDecideOutput {
   return {
     disposition: 'no-change',
+    persistenceOp: 'none',
     nextRevision: state.currentRevision,
     nextObject: state.existing,
     stepTransitions: [],
     allocationTransitions: [],
     handoffsToStart: [],
+    handoffsToComplete: [],
     waiterAnswers: [],
     refusalRecord: null,
   };
@@ -530,18 +539,15 @@ function computeSettlementMeta(
 function finalizeDecisionOutput(
   state: DesiredObjectDecisionState,
   event: DesiredObjectDecideEvent,
-  raw: DesiredObjectDecideOutput
+  raw: RawDesiredObjectDecideOutput
 ): DesiredObjectDecideOutput {
   if (raw.disposition !== 'mutated' || raw.nextObject === null) {
-    return raw;
-  }
-  const trackMeta =
-    state.existing?.settlementMeta !== undefined ||
-    (event.kind === 'admit' && event.initialSettlementMeta !== undefined) ||
-    ((event.kind === 'withdraw' || event.kind === 'record-staged-transfer') &&
-      event.settlementMetaPatch !== undefined);
-  if (!trackMeta) {
-    return raw;
+    return {
+      ...raw,
+      persistenceOp: 'none',
+      handoffsToStart: [],
+      handoffsToComplete: [],
+    };
   }
   const baseMeta =
     event.kind === 'admit' ? event.initialSettlementMeta : state.existing?.settlementMeta;
@@ -610,13 +616,15 @@ function finalizeDecisionOutput(
       projection,
     };
   });
+  const canonicalHandoffId =
+    event.kind === 'complete-handoff'
+      ? `${state.targetId}:${state.objectId}:${event.handoffKind}`
+      : '';
   const handoffsToComplete: DesiredHandoffCompletion[] =
-    event.kind === 'complete-handoff' &&
-    event.receiverDecision === 'committed' &&
-    typeof event.handoffId === 'string'
+    event.kind === 'complete-handoff' && event.receiverDecision === 'committed'
       ? [
           {
-            handoffId: event.handoffId,
+            handoffId: event.handoffId ?? canonicalHandoffId,
             handoffKind: event.handoffKind,
             originalKey: event.handoffOriginalKey,
             resultDigest: event.resultDigest,
@@ -649,7 +657,7 @@ export function decideDesiredObjectTransition(
 function decideDesiredObjectTransitionCore(
   state: DesiredObjectDecisionState,
   event: DesiredObjectDecideEvent
-): DesiredObjectDecideOutput {
+): RawDesiredObjectDecideOutput {
   switch (event.kind) {
     case 'admit': {
       if (state.existing !== null) {
@@ -664,69 +672,39 @@ function decideDesiredObjectTransitionCore(
       }
       const initialWant = event.initialWant ?? 'run';
       if (initialWant === 'run') {
-        if (state.authoritativeReady !== null || event.pinnedReady !== null) {
-          if (!state.authoritativeReady || !event.pinnedReady) {
-            return refusedOutput(
-              state,
-              'missing_authoritative_epoch',
-              'Admitting a desired object requires an authoritative Ready physical Epoch.'
-            );
-          }
-          if (
-            event.pinnedReady.targetId !== state.targetId ||
-            state.authoritativeReady.targetId !== state.targetId ||
-            event.pinnedReady.connectionId !== state.authoritativeReady.connectionId ||
-            event.pinnedReady.connectionGeneration !==
-              state.authoritativeReady.connectionGeneration ||
-            event.pinnedReady.deploymentId !== state.authoritativeReady.deploymentId ||
-            event.pinnedReady.identityId !== state.authoritativeReady.identityId ||
-            event.pinnedReady.receiptStoreId !== state.authoritativeReady.receiptStoreId
-          ) {
-            return refusedOutput(
-              state,
-              'connection_mismatch',
-              'Pinned Ready context does not match the current authoritative Ready session.'
-            );
-          }
-          if (event.pinnedReady.physicalEpoch !== state.authoritativeReady.physicalEpoch) {
-            return refusedOutput(
-              state,
-              'epoch_mismatch',
-              `Pinned physicalEpoch ${event.pinnedReady.physicalEpoch} disagrees with authoritative Epoch ${state.authoritativeReady.physicalEpoch}.`
-            );
-          }
-        } else if (state.authoritativeEpoch !== undefined) {
-          if (state.authoritativeEpoch === null) {
-            return refusedOutput(
-              state,
-              'missing_authoritative_epoch',
-              'Admitting a desired object requires an authoritative Ready physical Epoch.'
-            );
-          }
-          if (
-            event.originEpochId !== undefined &&
-            event.originEpochId !== null &&
-            event.originEpochId !== state.authoritativeEpoch
-          ) {
-            return refusedOutput(
-              state,
-              'epoch_mismatch',
-              `Origin physicalEpoch ${event.originEpochId} disagrees with authoritative Epoch ${state.authoritativeEpoch}.`
-            );
-          }
-        } else if (event.originEpochId === undefined) {
+        if (!state.authoritativeReady || !event.pinnedReady) {
           return refusedOutput(
             state,
             'missing_authoritative_epoch',
-            'Admitting a desired object requires an authoritative Ready physical Epoch.'
+            'Admitting a desired object requires both authoritative Ready facts and a pinned Ready session.'
+          );
+        }
+        if (
+          event.pinnedReady.targetId !== state.targetId ||
+          state.authoritativeReady.targetId !== state.targetId ||
+          event.pinnedReady.connectionId !== state.authoritativeReady.connectionId ||
+          event.pinnedReady.connectionGeneration !==
+            state.authoritativeReady.connectionGeneration ||
+          event.pinnedReady.deploymentId !== state.authoritativeReady.deploymentId ||
+          event.pinnedReady.identityId !== state.authoritativeReady.identityId ||
+          event.pinnedReady.receiptStoreId !== state.authoritativeReady.receiptStoreId
+        ) {
+          return refusedOutput(
+            state,
+            'connection_mismatch',
+            'Pinned Ready context does not match the current authoritative Ready session.'
+          );
+        }
+        if (event.pinnedReady.physicalEpoch !== state.authoritativeReady.physicalEpoch) {
+          return refusedOutput(
+            state,
+            'epoch_mismatch',
+            `Pinned physicalEpoch ${event.pinnedReady.physicalEpoch} disagrees with authoritative Epoch ${state.authoritativeReady.physicalEpoch}.`
           );
         }
       }
       const resolvedOriginEpoch =
-        event.originEpochId ??
-        state.authoritativeReady?.physicalEpoch ??
-        state.authoritativeEpoch ??
-        '';
+        event.originEpochId ?? state.authoritativeReady?.physicalEpoch ?? '';
       if (state.kind === 'sandbox') {
         if (!event.incarnationId || !event.createRequestId) {
           return refusedOutput(
@@ -735,13 +713,11 @@ function decideDesiredObjectTransitionCore(
             'Sandbox admission requires incarnationId and createRequestId.'
           );
         }
-        const effectiveEpoch =
-          state.authoritativeReady?.physicalEpoch ?? state.authoritativeEpoch ?? null;
         if (
           initialWant === 'run' &&
           typeof event.spec.originPhysicalEpoch === 'string' &&
-          effectiveEpoch !== null &&
-          event.spec.originPhysicalEpoch !== effectiveEpoch
+          state.authoritativeReady &&
+          event.spec.originPhysicalEpoch !== state.authoritativeReady.physicalEpoch
         ) {
           return refusedOutput(
             state,
@@ -987,6 +963,14 @@ function decideDesiredObjectTransitionCore(
           state,
           'handoff_mismatch',
           'Completed handoff identity does not match completion event.'
+        );
+      }
+      const canonicalHandoffId = `${state.targetId}:${state.objectId}:${event.handoffKind}`;
+      if (event.handoffId !== undefined && event.handoffId !== canonicalHandoffId) {
+        return refusedOutput(
+          state,
+          'handoff_mismatch',
+          `Completion handoffId ${event.handoffId} does not match expected ${canonicalHandoffId}.`
         );
       }
       if (

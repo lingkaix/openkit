@@ -196,8 +196,7 @@ export interface CoreHostJournalWriters {
     sqlite: CoreDb['sqlite'],
     workspaceId: string
   ) => { readonly state: string } | null | undefined;
-  readonly readAuthoritativeTargetEpoch?: (targetId: string) => string | null | undefined;
-  readonly readAuthoritativeReadyFacts?: HostDesiredSyncObligationHooks['readAuthoritativeReadyFacts'];
+  readonly readAuthoritativeReadyFacts: HostDesiredSyncObligationHooks['readAuthoritativeReadyFacts'];
   readonly verifyNativeHandoffReceipt?: HostDesiredSyncObligationHooks['verifyNativeHandoffReceipt'];
 }
 
@@ -538,6 +537,7 @@ export function withdrawCancelledImageDesiredObject(
       advanceRequestId: `withdraw-image:${ref.execution.executionId}:${ref.stepId}`,
     },
     obligationHooks,
+    null,
     new Date().toISOString()
   );
 }
@@ -955,20 +955,9 @@ export function createCoreHostObligationHooks(
         hooks
       );
     },
-    ...(writers.readAuthoritativeTargetEpoch
-      ? {
-          readAuthoritativeTargetEpoch(targetId: string) {
-            return writers.readAuthoritativeTargetEpoch!(targetId);
-          },
-        }
-      : {}),
-    ...(writers.readAuthoritativeReadyFacts
-      ? {
-          readAuthoritativeReadyFacts(targetId: string) {
-            return writers.readAuthoritativeReadyFacts!(targetId);
-          },
-        }
-      : {}),
+    readAuthoritativeReadyFacts(targetId: string) {
+      return writers.readAuthoritativeReadyFacts(targetId);
+    },
     ...(writers.verifyNativeHandoffReceipt
       ? {
           verifyNativeHandoffReceipt(
@@ -1498,6 +1487,7 @@ export function withdrawCoreOnlySandboxAllocationInDb(
       advanceRequestId: `withdraw-allocation:${input.createRequestId}`,
     },
     obligationHooks,
+    null,
     input.observedAt
   );
   return {
