@@ -11,6 +11,12 @@ import {
   imageDigest,
   objectId,
 } from '../test-support/core-write-witness-image.fixture.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import {
+  createTestServerThread,
+  createTestServerWorkStore,
+} from '../test-support/server-work-store.js';
+import { commandInputHash } from './control-store-input.js';
 import { host, physicalEpoch, targetId } from './core-write-witness-host.fixture.js';
 
 let writer: Worker;
@@ -22,7 +28,10 @@ beforeAll(async () => {
   (async()=>{
     const load=name=>import(new URL(name,workerData.base).href);
     const store=await load('nanohost-desired-objects-native.ts');
-    const {openCoreDb}=await load('db.ts');
+    const {openCoreDb,readWorkspaceLifecycle}=await load('db.ts');
+    const {applyControlCoreJournal}=await load('core-journal-native.ts');
+    const {applyCoreImageResultInDb}=await load('core-journal-obligations.ts');
+    const {writeExecutionJournalIntent,executionJournalProcessWitness}=await load('../runtime/execution-journal.ts');
     const {createCoreHostObligationHooks}=await load('host-desired-obligations.ts');
     let cursor=null;
     parentPort.on('message', ({root,input,pin,current,options})=>{
@@ -33,9 +42,26 @@ beforeAll(async () => {
       try {
         const hooks=createCoreHostObligationHooks(core,{
           readAuthoritativeReadyFacts:()=>current,
+          readWorkspaceLifecycle,
+          writeAllocationStep:writeExecutionJournalIntent,
+          settleImageResult:(db,input,decision)=>applyCoreImageResultInDb(db,input,
+            {readTarget:()=>({state:'ready',value:current})}, {skipNanoHostPeerCheck:true},decision),
           verifyNativeHandoffReceipt:()=>{calls.native++;return options.native===true},
         });
         const value=db.transaction(()=>{
+          // Use the production image-intent writer. The test bridge supplies the
+          // current six arguments to the B owner, not the pending half-A port.
+          if(input.kind==='image-intent'){
+            const bridge={buildObligationHooks:()=>hooks,
+              applyDesiredObjectsMutation:(sqlite,mutation,owner,at)=>
+                store.applyNanoHostDesiredObjectsMutation(sqlite,mutation,owner,pin,at,cursor)};
+            return JSON.parse(applyControlCoreJournal(core,input,bridge,{},undefined,
+              {readTarget:()=>({state:'ready',value:current})}));
+          }
+          if(input.kind==='seed-allocation'){
+            writeExecutionJournalIntent(core,input.intent,executionJournalProcessWitness());
+            return null;
+          }
           if(input.kind==='pump')return store.reconcileNativeHandoffOutboxInTx(db,input,hooks);
           return store.applyNanoHostDesiredObjectsMutation(db,input,hooks,pin,new Date().toISOString(),cursor);
         }).immediate();
@@ -149,6 +175,34 @@ export async function owner() {
       { native }
     );
   return { ...f, request, send, advance, inventory, sync, pump, current };
+}
+
+export async function admitImageIntent(f: Awaited<ReturnType<typeof owner>>) {
+  const actor = { kind: 'user' as const, id: ensureLocalUser(f.core) };
+  const store = await createTestServerWorkStore(f.core);
+  const thread = await createTestServerThread(store, f.core, 'W1', 'conversation');
+  const turn = await store.createServerTurn(thread.id, 'Original image', actor);
+  const { identityId, deploymentId, connectionGeneration } = f.current;
+  const settlementMeta = {
+    ...identity,
+    operation: 'image.acquire',
+    inputDigest: commandInputHash({ kind: 'reference', pullPolicy: 'never', ref: imageDigest }),
+  };
+  await f.send({
+    kind: 'image-intent',
+    actor,
+    workId: turn.id,
+    objectId,
+    imageReference: imageDigest,
+    target: { targetId, identityId, deploymentId, connectionGeneration, physicalEpoch },
+    settlementMeta,
+  });
+  const meta = f.object(objectId)?.settlementMeta;
+  expect(meta).toMatchObject({
+    ...settlementMeta,
+    originalExecutionRef: { executionId: expect.any(String), stepId: expect.any(String) },
+  });
+  return meta!;
 }
 
 export const acquireInput = {
