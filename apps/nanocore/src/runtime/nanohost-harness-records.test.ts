@@ -28,7 +28,10 @@ import {
   seedAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
+import {
+  prepareTestNanoHostHarnessOperation,
+  recordTestExecutionAttempt,
+} from '../test-support/execution-attempt.js';
 import {
   acknowledgeTestExternalWorkspaceConsumer,
   dispatchNanoHostHarnessOperation as dispatchFixtureHarnessOperation,
@@ -62,6 +65,7 @@ import {
   listNanoHostMeasuredHarnessIdentities,
   markNanoHostHarnessOperationUnknown,
   openNanoHostHarnessHandle,
+  type PrepareNanoHostHarnessOperationInput,
   prepareNanoHostHarnessOperation,
   readConsumedNanoHostHarnessResult,
   readNanoHostHarnessCloseReceiver,
@@ -73,6 +77,8 @@ import {
 import {
   removeNanoHostSandboxRuntimeByBinding as decideRemoveByBinding,
   removeNanoHostSandboxRuntimeForHarness as decideRemoveForHarness,
+  harnessSlotRequest,
+  readNanoHostHarnessSlot,
   requireNanoHostLoginRemoval,
 } from './nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
@@ -96,9 +102,13 @@ async function expectHarnessPreparationRefusal(
   reason: string
 ) {
   expect(() =>
-    readAdmittedTestNanoHostRefusing(coreDb, (sqlite) =>
-      prepareNanoHostHarnessOperation(coreDb, input, { sqlite })
-    )
+    readAdmittedTestNanoHostRefusing(coreDb, (sqlite) => {
+      const request = harnessSlotRequest(input);
+      return prepareNanoHostHarnessOperation(
+        { ...input, body: request.body },
+        readNanoHostHarnessSlot(coreDb, { sqlite }, request)
+      );
+    })
   ).toThrow(reason);
   await expect(queueNanoHostHarnessOperation(coreDb, input)).rejects.toMatchObject({
     code: 'operation_storage_unavailable',
@@ -783,7 +793,9 @@ describe('private NanoHost Harness records', () => {
           operation: 'session.inspect' as const,
           timestamp: now,
         };
-        const { operationId, sequence } = prepareNanoHostHarnessOperation(core, inspection).command;
+        const { operationId, sequence } = (
+          await prepareTestNanoHostHarnessOperation(core, inspection)
+        ).command;
         expect(await queueNanoHostHarnessOperation(core, inspection)).toBe(sequence);
         const expiry = new Date(Date.parse(now) + 300_000).toISOString();
         const expire = async (expectedSequence: number) =>
@@ -961,7 +973,7 @@ describe('private NanoHost Harness records', () => {
         operation: 'session.open' as const,
         timestamp: now,
       };
-      const prepared = prepareNanoHostHarnessOperation(coreDb, {
+      const prepared = await prepareTestNanoHostHarnessOperation(coreDb, {
         ...input,
         loopbackCredential: () => credentials.shift()!.toString('base64url'),
       });
@@ -2339,8 +2351,8 @@ describe('private NanoHost Harness records', () => {
           harnessInstanceId: 'harness-1',
           operation: 'turn.start',
           timestamp: now,
-        } satisfies Parameters<typeof prepareNanoHostHarnessOperation>[1];
-        const prepared = prepareNanoHostHarnessOperation(coreDb, {
+        } satisfies PrepareNanoHostHarnessOperationInput;
+        const prepared = await prepareTestNanoHostHarnessOperation(coreDb, {
           ...operationInput,
           routeToken: () => tokens.shift()!,
         });
@@ -3666,7 +3678,7 @@ describe('private NanoHost Harness records', () => {
         threadId: testEntityId('th', 'thread-1'),
         workspaceId: testEntityId('ws', 'workspace-1'),
       };
-      const preparedOpen = prepareNanoHostHarnessOperation(coreDb, {
+      const preparedOpen = await prepareTestNanoHostHarnessOperation(coreDb, {
         body: sessionOpenBody,
         harnessInstanceId: 'harness-1',
         operation: 'session.open',
@@ -3769,8 +3781,8 @@ describe('private NanoHost Harness records', () => {
         harnessInstanceId: 'harness-1',
         operation: 'session.open',
         timestamp: now,
-      } satisfies Parameters<typeof prepareNanoHostHarnessOperation>[1];
-      const prepared = prepareNanoHostHarnessOperation(coreDb, {
+      } satisfies PrepareNanoHostHarnessOperationInput;
+      const prepared = await prepareTestNanoHostHarnessOperation(coreDb, {
         ...operationInput,
         loopbackCredential: () => draws.shift() ?? 'unexpected',
       });

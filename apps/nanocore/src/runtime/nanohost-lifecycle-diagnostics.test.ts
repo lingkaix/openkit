@@ -27,6 +27,7 @@ import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import {
   acknowledgeTestExternalWorkspaceConsumer,
+  prepareTestNanoHostHarnessOperation,
   queueTestPreparedHarnessOperation,
   recordTestExecutionAttempt,
 } from '../test-support/execution-attempt.js';
@@ -40,9 +41,10 @@ import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
-import {
-  type NanoHostHarnessCommand,
-  prepareNanoHostHarnessOperation,
+import type {
+  NanoHostHarnessCommand,
+  PreparedNanoHostHarnessOperation,
+  PrepareNanoHostHarnessOperationInput,
 } from './nanohost-harness.js';
 import {
   createNanoHostSessionDispatch,
@@ -192,15 +194,10 @@ describe('Harness delivery localization through real Core and shim owners', () =
         readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
           sqlite.prepare(`SELECT ${columns} FROM harness_instance_records`).get()
         );
-      const preparedOperations = new Map<
-        string,
-        ReturnType<typeof prepareNanoHostHarnessOperation>
-      >();
+      const preparedOperations = new Map<string, PreparedNanoHostHarnessOperation>();
       // Core transport owns the queued identity; the outside admission owner retains its wire body.
-      const queueOperation = async (
-        input: Parameters<typeof prepareNanoHostHarnessOperation>[1]
-      ) => {
-        const prepared = prepareNanoHostHarnessOperation(coreDb, input);
+      const queueOperation = async (input: PrepareNanoHostHarnessOperationInput) => {
+        const prepared = await prepareTestNanoHostHarnessOperation(coreDb, input);
         await queueTestPreparedHarnessOperation(coreDb, { ...input, prepared }, harnessLifecycle);
         preparedOperations.set(prepared.command.operationId, prepared);
         return prepared.command;
