@@ -328,3 +328,55 @@ async fn acquire_no_stop() {
 async fn collect_no_stop() {
     effect(Effect::Collect, false).await;
 }
+
+// The handoff is after the observation takes its one-second budget, before
+// the runtime derives the context that will guard this particular callback.
+async fn metadata_handoff(delay: Duration) {
+    if run_in_child() {
+        return;
+    }
+    const JOB: &str = "docker-metadata";
+    let dir = root("cap");
+    let (_host, mut s, _peer, _gate) = metadata_session(&dir.0, None).await;
+    let (_cap_guard, cap) = points::arm_metadata_cap_handoff();
+    let (_wait_guard, waiter) = points::arm_metadata_waiter();
+    send(&mut s, 2, vec![sandbox(ID, Absent)]).await;
+    timeout(LIMIT, cap.wait_arrived())
+        .await
+        .expect("Stop did not reach metadata handoff");
+    assert_eq!(points::blocking_label_callback_entered_count(JOB), 0);
+    std::thread::sleep(delay);
+    cap.release();
+
+    // An expired job may be rejected before queueing. If queued, keep the
+    // waiter from winning by cancellation while the worker decides permission.
+    let exit = timeout(LIMIT, async {
+        tokio::select! {
+            exit = fixture::next_exit(&mut s) => exit,
+            () = waiter.wait_arrived() => {
+                points::wait_blocking_label_worker_returned(JOB, 1).await;
+                waiter.release();
+                fixture::next_exit(&mut s).await
+            }
+        }
+    })
+    .await
+    .expect("Stop did not join after metadata handoff");
+    assert_eq!(exit.key().object_id, ID);
+    let entries = points::blocking_label_callback_entered_count(JOB);
+    if delay.is_zero() {
+        assert!(entries > 0, "in-budget metadata never ran");
+    } else {
+        assert_eq!(entries, 0, "handoff renewed the original one-second metadata cap");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_23_cap_not_rebased() {
+    metadata_handoff(Duration::from_millis(1150)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_before_cap_runs() {
+    metadata_handoff(Duration::ZERO).await;
+}
