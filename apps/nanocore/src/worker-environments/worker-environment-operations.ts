@@ -37,7 +37,6 @@ import {
 import type { NanoHostEnvironmentRead } from '../runtime/native-environment.js';
 import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import {
-  getWorkerStorageBinding,
   markWorkerStoragePurgePending,
   settleWorkerStoragePurge,
   type WorkerStorageBinding,
@@ -49,10 +48,7 @@ import {
 import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { CoreDb } from '../storage/db.js';
-import {
-  requireNanoHostObservation,
-  requireNanoHostSnapshot,
-} from '../storage/nanohost-observation.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 
 /** Current user and target Workspace supplied to one in-process environment operation. */
 export interface WorkerEnvironmentOperationContext {
@@ -80,28 +76,6 @@ export class WorkerEnvironmentOperationError extends Error {
     super(message);
     this.name = 'WorkerEnvironmentOperationError';
   }
-}
-
-/** Returns a product refusal only after the admitted Native read finishes successfully. */
-export function observeWorkerEnvironment<Value>(
-  coreDb: Pick<CoreDb, 'dataRoot'>,
-  query: (sqlite: CoreDb['sqlite']) => Value,
-  read?: Parameters<typeof requireNanoHostObservation>[2]
-): Value {
-  const result = requireNanoHostObservation(
-    coreDb,
-    (sqlite) => {
-      try {
-        return { kind: 'value', value: query(sqlite) } as const;
-      } catch (error) {
-        if (!(error instanceof WorkerEnvironmentOperationError)) throw error;
-        return { kind: 'refusal', error } as const;
-      }
-    },
-    read
-  );
-  if (result.kind === 'refusal') throw result.error;
-  return result.value;
 }
 
 /** In-process Worker environment operations shared by public routes and private administration. */
@@ -310,16 +284,21 @@ export function createWorkerEnvironmentOperations(
   const inflightCommands =
     dependencies.inflightCommands ?? new WeakMap<FsStore, Map<string, InflightIdempotentCommand>>();
   const activePurges = new Set<string>();
-  const observe = <Value>(query: (sqlite: CoreDb['sqlite']) => Value) =>
-    observeWorkerEnvironment(dependencies.coreDb, query, dependencies.readNanoHost);
-  const readBinding = (
-    workspaceId: string,
+  const readBinding = async (
+    context: WorkerEnvironmentOperationContext,
     storageRef: string,
-    authorizeContributor: (contributor: WorkerStorageContributor) => boolean
-  ) =>
-    observe((sqlite) =>
-      requireAuthorizedBinding({ sqlite }, workspaceId, storageRef, authorizeContributor)
+    mutating: boolean
+  ) => {
+    requireOperationAuthority(dependencies.coreDb, context, mutating);
+    const binding = await requireNanoHostSnapshot(
+      dependencies.coreDb,
+      'nanohost.storage-binding-by-ref',
+      { storageRef },
+      dependencies.readNanoHost
     );
+    requireOperationAuthority(dependencies.coreDb, context, mutating);
+    return binding;
+  };
   return {
     async list(context, input) {
       requireOperationAuthority(dependencies.coreDb, context, false);
@@ -391,21 +370,20 @@ export function createWorkerEnvironmentOperations(
     async status(context, input) {
       const storageRef = input.storageRef;
       // The Host observation yields; current authority and the complete source audience must still hold.
-      const readCurrentBinding = () => {
-        requireOperationAuthority(dependencies.coreDb, context, false);
-        return readBinding(
+      const readCurrentBinding = async () =>
+        requireAuthorizedBinding(
+          await readBinding(context, storageRef, false),
           context.workspaceId,
-          storageRef,
           contributorAuthorizer(dependencies.store, context)
         );
-      };
-      const binding = readCurrentBinding();
+      const binding = await readCurrentBinding();
       const storage = await dependencies.runtimeEffects.inspectStorage({
-        authorize: () => {
+        authorize: async () => {
           try {
-            const current = readCurrentBinding();
+            const current = await readCurrentBinding();
             return (
               current.storageRef === binding.storageRef &&
+              current.revision === binding.revision &&
               current.attachmentGeneration === binding.attachmentGeneration &&
               current.scopeDigest === binding.scopeDigest &&
               current.layoutDigest === binding.layoutDigest
@@ -417,7 +395,11 @@ export function createWorkerEnvironmentOperations(
         binding,
         commandRequestId: readRequestId('status', context, binding),
       });
-      readCurrentBinding();
+      if ((await readCurrentBinding()).revision !== binding.revision)
+        throw new WorkerEnvironmentOperationError(
+          'revision_conflict',
+          'Worker environment changed during inspection.'
+        );
       return GetWorkerEnvironmentStatusResponseSchema.parse({
         environment: projectBinding(binding),
         storage: {
@@ -452,23 +434,18 @@ export function createWorkerEnvironmentOperations(
             );
           activePurges.add(storageRef);
           try {
-            const readCurrent = (sqlite?: CoreDb['sqlite']) => {
-              requireOperationAuthority(dependencies.coreDb, context, true);
-              const authorizeContributor = contributorAuthorizer(dependencies.store, context);
+            const readCurrent = async () => {
               try {
-                return sqlite
-                  ? requireAuthorizedBinding(
-                      { sqlite },
-                      context.workspaceId,
-                      storageRef,
-                      authorizeContributor
-                    )
-                  : readBinding(context.workspaceId, storageRef, authorizeContributor);
+                return requireAuthorizedBinding(
+                  await readBinding(context, storageRef, true),
+                  context.workspaceId,
+                  contributorAuthorizer(dependencies.store, context)
+                );
               } catch (error) {
                 throw purgeDecisionError(error);
               }
             };
-            const binding = readCurrent();
+            const binding = await readCurrent();
             if (binding.revision !== input.expectedRevision) throw purgeRevisionConflict();
             // A retained or unknown outcome must be representable before any purge I/O.
             try {
@@ -487,10 +464,10 @@ export function createWorkerEnvironmentOperations(
             const pending = inspectOnly
               ? binding
               : await markPending({
-                  authorizePurge: () => {
+                  authorizePurge: async () => {
                     if (refusal) return false;
                     try {
-                      readCurrent();
+                      await readCurrent();
                       return true;
                     } catch (error) {
                       if (
@@ -512,11 +489,11 @@ export function createWorkerEnvironmentOperations(
                 }).catch((error: unknown) => {
                   throw refusal ?? purgeWriteError(error);
                 });
-            const authorize = (sqlite?: CoreDb['sqlite']): boolean => {
+            const authorize = async (): Promise<boolean> => {
               // A refusal at delivery stays decisive even if authority returns before the reply.
               if (refusal) return false;
               try {
-                const current = readCurrent(sqlite);
+                const current = await readCurrent();
                 if (
                   current.state !== 'purge-pending' ||
                   current.revision !== pending.revision ||
@@ -544,11 +521,11 @@ export function createWorkerEnvironmentOperations(
                 return false;
               }
             };
-            if (!authorize()) throw refusal;
+            if (!(await authorize())) throw refusal;
             let outcome: 'purged' | 'retained' | 'unknown';
             try {
               const effect = {
-                authorize: () => authorize(),
+                authorize,
                 binding: pending,
                 commandRequestId: input.requestId,
               };
@@ -569,7 +546,7 @@ export function createWorkerEnvironmentOperations(
             } catch {
               outcome = 'unknown';
             }
-            if (!authorize()) throw refusal;
+            if (!(await authorize())) throw refusal;
             const deleteDeadlineMs = pending.deleteDeadlineAt
               ? Date.parse(pending.deleteDeadlineAt)
               : Number.NaN;
@@ -637,7 +614,7 @@ export function createWorkerEnvironmentOperations(
         },
         inflightCommands,
         input,
-        replay: (record) => {
+        replay: async (record) => {
           if (record.response.kind !== 'worker_environment') {
             throw new WorkerEnvironmentOperationError(
               'unavailable',
@@ -645,7 +622,7 @@ export function createWorkerEnvironmentOperations(
             );
           }
           const storageRef = record.response.id;
-          const binding = observe((sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef }));
+          const binding = await readBinding(context, storageRef, true);
           if (!binding || binding.workspaceId !== context.workspaceId) {
             throw new WorkerEnvironmentOperationError(
               'unavailable',
@@ -695,9 +672,7 @@ export function createWorkerEnvironmentOperations(
       });
       requireOperationAuthority(dependencies.coreDb, context, true);
       if (response.environment !== null) {
-        const current = observe((sqlite) =>
-          getWorkerStorageBinding({ sqlite }, { storageRef: response.storageRef })
-        );
+        const current = await readBinding(context, response.storageRef, true);
         if (
           !current ||
           current.workspaceId !== context.workspaceId ||
@@ -869,12 +844,10 @@ function contributorAuthorizer(
 
 /** Reads one binding only after complete current audience admission. */
 function requireAuthorizedBinding(
-  owner: Pick<CoreDb, 'sqlite'>,
+  binding: WorkerStorageBinding | null,
   workspaceId: string,
-  storageRef: string,
   authorizeContributor: (contributor: WorkerStorageContributor) => boolean
 ): WorkerStorageBinding {
-  const binding = getWorkerStorageBinding(owner, { storageRef });
   if (
     !binding ||
     binding.workspaceId !== workspaceId ||
