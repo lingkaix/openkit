@@ -41,7 +41,7 @@ import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -105,21 +105,13 @@ import {
 } from './execution-attempts.js';
 import type { SchedulerRetirementSelection } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
-import { observeResidentWorker } from './nanohost-attempt-records.js';
 import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
-import {
-  inspectNanoHostHarnessContinuity,
-  NANO_HOST_HARNESS_RESULT_BUDGET_MS,
-  readNanoHostThreadHandleLaunch,
-} from './nanohost-harness-records.js';
+import { NANO_HOST_HARNESS_RESULT_BUDGET_MS } from './nanohost-harness-records.js';
 import type { HostStorageRunRequest } from './nanohost-object-exchange.js';
-import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
 import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
-import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import { WorkerControlGatewayError } from './worker-control-gateway.js';
 import { WorkerGovernanceCapacityUnavailableError } from './worker-governance-backend.js';
-import { getWorkerStorageBinding } from './worker-storage-binding-records.js';
 import { markWorkerStorageAttachmentUnknown } from './worker-storage-bindings.js';
 import { listWorkspaceReconciliationRecords } from './workspace-reconciliation-read.js';
 
@@ -514,10 +506,10 @@ async function createWarmSwitchFixture(
     async admit(name: string, resources: Resources, otherThread = false, reuseLaunchId?: string) {
       return (await prepareAdmission(name, resources, otherThread, reuseLaunchId)).run();
     },
-    incarnationOf(attemptId: string) {
-      const backend = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        getWorkerBackendSession({ sqlite }, attemptId)
-      );
+    async incarnationOf(attemptId: string) {
+      const backend = await requireNanoHostSnapshot(coreDb, 'nanohost.backend-session', {
+        attemptId,
+      });
       if (!backend) throw new Error(`Custody fixture has no backend session for ${attemptId}.`);
       return nanoHostIncarnationIdFromBackendSessionId(backend.backendSessionId);
     },
@@ -584,7 +576,7 @@ describe('Astra custody mounted-file regressions', () => {
     });
     try {
       const a = await f.admit('a', { ...A, mounted: 'a' });
-      const incarnation = f.incarnationOf(a.attempt.attemptId);
+      const incarnation = await f.incarnationOf(a.attempt.attemptId);
       await a.complete();
       const receiptA = listVaultInjectionReceipts(f.coreDb).find(
         (receipt) =>
@@ -594,7 +586,7 @@ describe('Astra custody mounted-file regressions', () => {
       );
       expect(receiptA?.exposureEndedAt).toBeNull();
       const b = await f.admit('b', { ...B, mounted: 'b' });
-      expect(f.incarnationOf(b.attempt.attemptId)).not.toBe(incarnation);
+      expect(await f.incarnationOf(b.attempt.attemptId)).not.toBe(incarnation);
       expect(f.effects('sandbox.delete').map((effect) => effect.input.incarnationId)).toEqual([
         incarnation,
       ]);
@@ -626,7 +618,7 @@ describe('Astra custody mounted-file regressions', () => {
       });
       try {
         const a = await f.admit('a', { ...A, mounted: 'a' });
-        const original = f.incarnationOf(a.attempt.attemptId);
+        const original = await f.incarnationOf(a.attempt.attemptId);
         await a.complete();
         expect(getVaultGrant(f.coreDb, f.mounted.get('a')!.grantId)).toMatchObject({
           status: 'active',
@@ -653,7 +645,7 @@ describe('Astra custody mounted-file regressions', () => {
           if (narrowing === 'agent')
             expect(b.entry.requestedAgentId).not.toBe(a.entry.requestedAgentId);
           expect(deletesAtOpen).toEqual([original]);
-          expect(f.incarnationOf(b.attempt.attemptId)).not.toBe(original);
+          expect(await f.incarnationOf(b.attempt.attemptId)).not.toBe(original);
           expect(f.effects('sandbox.delete').map((effect) => effect.input.incarnationId)).toEqual([
             original,
           ]);
@@ -678,17 +670,18 @@ async function observeNextEpoch(
     storageRequest: HostStorageRunRequest
   ) => unknown = stockReleasedWriterInspection
 ) {
-  const { attachment, binding } = readAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-    const attachment = getWorkerBackendSession({ sqlite }, creatorAttemptId)?.originalPlacement
-      ?.attachment;
-    if (attachment?.kind !== 'attached') throw new Error('Original Create lacks its writer pin.');
-    const binding = getWorkerStorageBinding({ sqlite }, attachment);
-    if (!binding) throw new Error('Original Create lacks its retained writer.');
-    return { attachment, binding };
+  const session = await requireNanoHostSnapshot(f.coreDb, 'nanohost.backend-session', {
+    attemptId: creatorAttemptId,
   });
-  const original = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-    getNanoHostRuntimeTarget({ sqlite }, 'target_local')
-  )!;
+  const attachment = session?.originalPlacement?.attachment;
+  if (attachment?.kind !== 'attached') throw new Error('Original Create lacks its writer pin.');
+  const binding = await requireNanoHostSnapshot(f.coreDb, 'nanohost.storage-binding-by-ref', {
+    storageRef: attachment.storageRef,
+  });
+  if (!binding) throw new Error('Original Create lacks its retained writer.');
+  const original = (await requireNanoHostSnapshot(f.coreDb, 'nanohost.runtime-target', {
+    targetId: 'target_local',
+  }))!;
   await transitionTestNativeRuntimeTarget(f.coreDb, {
     kind: 'close',
     targetId: original.targetId,
@@ -751,7 +744,7 @@ describe('Astra custody original retirement regressions', () => {
     const f = await createWarmSwitchFixture('astra-login-revocation');
     try {
       const a = await f.admit('a', A);
-      const incarnation = f.incarnationOf(a.attempt.attemptId);
+      const incarnation = await f.incarnationOf(a.attempt.attemptId);
       const grantId = f.helperGrantId;
       const plan = await createVaultInjectionPlan(f.coreDb, {
         planId: 'astra-original-login-injection',
@@ -778,12 +771,14 @@ describe('Astra custody original retirement regressions', () => {
       // The delivery is modeled; the retained receipt still names the real original attempt.
       recordTestExposedAttempt(f.coreDb, receipt.receiptId, a.attempt.attemptId);
       const b = await f.admit('b', { ...B, helper: undefined });
-      expect(f.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
+      expect(await f.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
       await b.complete();
       expect(f.participant(a.launchId)?.state).toBe('disposed');
       expect(
-        readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-          readNanoHostThreadHandleLaunch({ sqlite }, a.entry)
+        (
+          await requireNanoHostSnapshot(f.coreDb, 'nanohost.thread-handle', [
+            { workspaceId: a.entry.workspaceId, threadId: a.entry.threadId },
+          ])
         )?.launchId
       ).toBe(b.launchId);
       await revokeVaultGrant(f.coreDb, { grantId });
@@ -814,8 +809,10 @@ describe('Astra custody original retirement regressions', () => {
     try {
       const a = await f.admit('a', A);
       await a.complete();
-      const incarnation = f.incarnationOf(a.attempt.attemptId);
-      const resident = observeResidentWorker(f.coreDb, a.entry);
+      const incarnation = await f.incarnationOf(a.attempt.attemptId);
+      const resident = await requireNanoHostSnapshot(f.coreDb, 'nanohost.resident-worker', [
+        { workspaceId: a.entry.workspaceId, threadId: a.entry.threadId },
+      ]);
       expect(resident).toMatchObject({ id: a.launchId, turnId: a.entry.turnId });
       const storageRef = resident!.retainedStorage!.storageRef;
       const read = () =>
@@ -860,8 +857,10 @@ describe('Astra custody original retirement regressions', () => {
     try {
       const a = await f.admit('a', A);
       await a.complete();
-      const incarnation = f.incarnationOf(a.attempt.attemptId);
-      const resident = observeResidentWorker(f.coreDb, a.entry);
+      const incarnation = await f.incarnationOf(a.attempt.attemptId);
+      const resident = await requireNanoHostSnapshot(f.coreDb, 'nanohost.resident-worker', [
+        { workspaceId: a.entry.workspaceId, threadId: a.entry.threadId },
+      ]);
       expect(resident).toMatchObject({ id: a.launchId, turnId: a.entry.turnId });
       const storageRef = resident!.retainedStorage!.storageRef;
       const read = () =>
@@ -895,7 +894,7 @@ describe('Astra custody original retirement regressions', () => {
         // retirement through a new Turn, without adopting or repeating the failed attempt.
         expect(f.store.getTurnById(incoming.entry.turnId).status).toBe('failed');
         const admitted = await f.admit('next-retry', B, true);
-        expect(f.incarnationOf(admitted.attempt.attemptId)).not.toBe(incarnation);
+        expect(await f.incarnationOf(admitted.attempt.attemptId)).not.toBe(incarnation);
         expect(observation.inspections).toEqual([
           observation.originalWriter,
           observation.originalWriter,
@@ -925,14 +924,14 @@ describe('Astra custody original retirement regressions', () => {
       try {
         const a = await f.admit('a', A);
         await a.complete();
-        const resident = observeResidentWorker(f.coreDb, a.entry);
+        const resident = await requireNanoHostSnapshot(f.coreDb, 'nanohost.resident-worker', [
+          { workspaceId: a.entry.workspaceId, threadId: a.entry.threadId },
+        ]);
         expect(resident).toMatchObject({ id: a.launchId, turnId: a.entry.turnId });
         const storageRef = resident!.retainedStorage!.storageRef;
         const readStorage = () =>
-          readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-            getWorkerStorageBinding({ sqlite }, { storageRef })
-          )!;
-        const original = readStorage();
+          requireNanoHostSnapshot(f.coreDb, 'nanohost.storage-binding-by-ref', { storageRef });
+        const original = (await readStorage())!;
         const removedTarget = original.targets.find(({ target }) => target === '/sandbox')!;
         expect(removedTarget).toMatchObject({ active: true, initialized: true });
         const changedImage = `sha256:${'b'.repeat(64)}`;
@@ -1002,14 +1001,14 @@ describe('Astra custody original retirement regressions', () => {
             image.mockRestore();
           }
         })();
-        const retained = readStorage();
+        const retained = (await readStorage())!;
         expect(retained.currentSandboxBindingRef).toBe(changed.attempt.bindingRef);
         expect(retained.attachmentGeneration).toBe(original.attachmentGeneration + 1);
         expect(retained.targets).toContainEqual({ ...removedTarget, active: false });
         expect(retained.targets).toContainEqual(
           expect.objectContaining({ target: '/data', active: true })
         );
-        const incarnation = f.incarnationOf(changed.attempt.attemptId);
+        const incarnation = await f.incarnationOf(changed.attempt.attemptId);
         const observation = await observeNextEpoch(
           f,
           changed.attempt.attemptId,
@@ -1038,16 +1037,16 @@ describe('Astra custody original retirement regressions', () => {
             );
             if (result.status === 'rejected') throw result.reason;
             const admitted = result.value;
-            expect(f.incarnationOf(admitted.attempt.attemptId)).not.toBe(incarnation);
+            expect(await f.incarnationOf(admitted.attempt.attemptId)).not.toBe(incarnation);
             expect(f.effects('sandbox.create')).toHaveLength(createsBefore + 1);
-            expect(readStorage()).toMatchObject({ targets: retained.targets, state: 'idle' });
+            expect(await readStorage()).toMatchObject({ targets: retained.targets, state: 'idle' });
             await admitted.complete();
             expect(f.store.getTurnById(incoming.entry.turnId).status).toBe('completed');
           } else {
             expect(result.status).toBe('rejected');
             expect(f.store.getTurnById(incoming.entry.turnId).status).toBe('pending');
             expect(f.effects('sandbox.create')).toHaveLength(createsBefore);
-            expect(readStorage()).toEqual(retained);
+            expect(await readStorage()).toEqual(retained);
           }
         } finally {
           observation.restore();
@@ -1067,7 +1066,7 @@ describe('Astra custody original retirement regressions', () => {
       try {
         const original = await f.admit('a', A);
         await original.complete();
-        const incarnation = f.incarnationOf(original.attempt.attemptId);
+        const incarnation = await f.incarnationOf(original.attempt.attemptId);
         type Inspection = [
           Parameters<typeof stockReleasedWriterInspection>[0],
           Parameters<typeof stockReleasedWriterInspection>[1],
@@ -1259,7 +1258,7 @@ describe('Astra custody original retirement regressions', () => {
                 );
                 expect(reported.status, reported.body).toBe(200);
                 const next = await admission;
-                expect(f.incarnationOf(next.attempt.attemptId)).not.toBe(incarnation);
+                expect(await f.incarnationOf(next.attempt.attemptId)).not.toBe(incarnation);
                 await next.complete();
                 expect(f.store.getTurnById(incoming.entry.turnId).status).toBe('completed');
               } else {
@@ -1324,7 +1323,9 @@ describe('Astra custody original retirement regressions', () => {
       await a.complete();
       // B is credential-free and opens a new Session, so member handoff reuses A's Sandbox.
       const b = await f.admit('b', A_NEXT);
-      expect(f.incarnationOf(b.attempt.attemptId)).toBe(f.incarnationOf(a.attempt.attemptId));
+      expect(await f.incarnationOf(b.attempt.attemptId)).toBe(
+        await f.incarnationOf(a.attempt.attemptId)
+      );
       await b.complete();
       const attempt = requireSchedulerExecutionAttempt(f.coreDb, b.attempt.attemptId);
       const creator = requireSchedulerExecutionAttempt(f.coreDb, a.attempt.attemptId);
@@ -1345,12 +1346,15 @@ describe('Astra custody original retirement regressions', () => {
               'observe',
             ]);
       expect(proof?.subject.anchor.attemptId, 'B has no Create of its own').toBe(creator.attemptId);
+      const member = await requireNanoHostSnapshot(f.coreDb, 'nanohost.backend-session', {
+        attemptId: attempt.attemptId,
+      });
       expect(
-        readAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-          const native = { sqlite };
-          const member = getWorkerBackendSession(native, attempt.attemptId)!;
-          return readOriginalWorkerRetirementMemberClaim(native, member);
-        })?.participantId
+        member
+          ? readTestEvidence(f.coreDb, (sqlite) =>
+              readOriginalWorkerRetirementMemberClaim({ sqlite }, member)
+            )?.participantId
+          : undefined
       ).toBe(f.participant(b.launchId)?.participant_id);
       const db = openAdmittedWorkspaceReadDb(f.coreDb.dataRoot, b.entry.workspaceId);
       try {
@@ -1374,11 +1378,11 @@ describe('Astra custody original retirement regressions', () => {
     const f = await createWarmSwitchFixture('astra-original-creator');
     try {
       const a = await f.admit('a', A);
-      const incarnation = f.incarnationOf(a.attempt.attemptId);
+      const incarnation = await f.incarnationOf(a.attempt.attemptId);
       await a.complete();
       // B is credential-free and opens a new Session, so member handoff reuses A's Sandbox.
       const b = await f.admit('b', A_NEXT);
-      expect(f.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
+      expect(await f.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
       await b.complete();
       const observation = await observeNextEpoch(f, a.attempt.attemptId);
       try {
@@ -1388,7 +1392,7 @@ describe('Astra custody original retirement regressions', () => {
           'writer inspection uses the creator placement after warm reuse'
         ).toEqual([observation.originalWriter]);
         expect(f.effects('sandbox.delete')).toEqual([]);
-        expect(f.incarnationOf(admitted.attempt.attemptId)).not.toBe(incarnation);
+        expect(await f.incarnationOf(admitted.attempt.attemptId)).not.toBe(incarnation);
       } finally {
         observation.restore();
       }
@@ -1411,7 +1415,7 @@ describe('custody warm participant switch witnesses', () => {
       let captureObservation: ReturnType<typeof vi.spyOn> | undefined;
       try {
         const a = await fixture.admit('a', A);
-        const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+        const incarnation = await fixture.incarnationOf(a.attempt.attemptId);
         await a.complete();
         const runTransferObject =
           fixture.native.sessionDispatch.objectExchange.runTransferObject.bind(
@@ -1498,7 +1502,7 @@ describe('custody warm participant switch witnesses', () => {
       });
     try {
       const a = await fixture.admit('a', A);
-      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      const incarnation = await fixture.incarnationOf(a.attempt.attemptId);
       await a.complete();
 
       const incompatible = await fixture.admit('c', { ...C, helper: true }).then(
@@ -1518,7 +1522,7 @@ describe('custody warm participant switch witnesses', () => {
 
       const continued = await fixture.admit('continued', A, false, a.launchId);
       expect(continued.launchId).toBe(a.launchId);
-      expect(fixture.incarnationOf(continued.attempt.attemptId)).toBe(incarnation);
+      expect(await fixture.incarnationOf(continued.attempt.attemptId)).toBe(incarnation);
       expect(serve(fixture, continued.authorization).pkg?.scope.launchId).toBe(a.launchId);
       await continued.complete();
     } finally {
@@ -1533,20 +1537,20 @@ describe('custody warm participant switch witnesses', () => {
     const lifecycle = owner.harnessTurnLifecycle;
     try {
       const a = await fixture.admit('a', A);
-      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      const incarnation = await fixture.incarnationOf(a.attempt.attemptId);
       await a.complete();
-      const { binding, session } = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => ({
-        binding: inspectNanoHostHarnessContinuity(
-          fixture.coreDb,
-          {
-            workspaceId: a.entry.workspaceId,
-            threadId: a.entry.threadId,
-            launchId: a.launchId,
-          },
-          { sqlite }
-        )!,
-        session: getWorkerBackendSession({ sqlite }, a.attempt.attemptId)!,
-      }));
+      const binding = await requireNanoHostSnapshot(fixture.coreDb, 'nanohost.core-continuity', [
+        {
+          workspaceId: a.entry.workspaceId,
+          threadId: a.entry.threadId,
+          launchId: a.launchId,
+        },
+        false,
+      ]);
+      const session = await requireNanoHostSnapshot(fixture.coreDb, 'nanohost.backend-session', {
+        attemptId: a.attempt.attemptId,
+      });
+      if (!binding || !session) throw new Error('Custody fixture has no harness continuity.');
       await expect(
         lifecycle.claimIdleCaptureDrain({
           memberHandoff: true,
@@ -1567,7 +1571,7 @@ describe('custody warm participant switch witnesses', () => {
       expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('accepting');
 
       const b = await fixture.admit('b', B);
-      expect(fixture.incarnationOf(b.attempt.attemptId)).not.toBe(incarnation);
+      expect(await fixture.incarnationOf(b.attempt.attemptId)).not.toBe(incarnation);
       await b.complete();
       expect(fixture.store.getTurnById(b.entry.turnId).status).toBe('completed');
     } finally {
@@ -1592,7 +1596,7 @@ describe('custody warm participant switch witnesses', () => {
     });
     try {
       const a = await fixture.admit('a', A);
-      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      const incarnation = await fixture.incarnationOf(a.attempt.attemptId);
       await a.complete();
       // B is credential-free and opens a new Session, so the member seal runs on A's Sandbox.
       const successor = await fixture.admit('b', A_NEXT).then(
@@ -1646,7 +1650,7 @@ describe('custody warm participant switch witnesses', () => {
       });
       try {
         const a = await fixture.admit('a', A);
-        const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+        const incarnation = await fixture.incarnationOf(a.attempt.attemptId);
         await a.complete();
         // B is credential-free and opens a new Session, so the member seal runs on A's Sandbox.
         const successor = await fixture.admit('b', A_NEXT).then(
@@ -1712,7 +1716,9 @@ describe('custody warm participant switch witnesses', () => {
         const b = await f.admit('b', A_NEXT);
         expect(rejectedChargedPredecessor).toBe(true);
         expect(b.attempt.bindingRef).toBe(a.attempt.bindingRef);
-        expect(f.incarnationOf(b.attempt.attemptId)).toBe(f.incarnationOf(a.attempt.attemptId));
+        expect(await f.incarnationOf(b.attempt.attemptId)).toBe(
+          await f.incarnationOf(a.attempt.attemptId)
+        );
         expect(countHarnessHandles(f.coreDb)).toBe(1);
         expect(readSandboxParticipantObservation(f.coreDb).rows).toEqual(
           expect.arrayContaining([
@@ -1757,7 +1763,7 @@ describe('custody warm participant switch witnesses', () => {
         });
       try {
         const a = await fixture.admit('a', A);
-        const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+        const incarnation = await fixture.incarnationOf(a.attempt.attemptId);
         await a.complete();
         const incompatible = await fixture.admit('c', C).then(
           (value) => ({ value }),
@@ -1784,7 +1790,7 @@ describe('custody warm participant switch witnesses', () => {
     const fixture = await createWarmSwitchFixture('w1');
     try {
       const a = await fixture.admit('a', A);
-      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      const incarnation = await fixture.incarnationOf(a.attempt.attemptId);
       await a.complete();
       mainCaptureGate.mockClear();
       const { counts, value: b } = await traceMainIo(() => fixture.admit('b', B));
@@ -1792,7 +1798,7 @@ describe('custody warm participant switch witnesses', () => {
       // S5-L3A-F4: A's member close gate reads Workspace SQLite in the storage worker, not on Main.
       expect(mainCaptureGate).not.toHaveBeenCalled();
 
-      const bIncarnation = fixture.incarnationOf(b.attempt.attemptId);
+      const bIncarnation = await fixture.incarnationOf(b.attempt.attemptId);
       expect(bIncarnation).not.toBe(incarnation);
       expect(fixture.effects('sandbox.create')).toHaveLength(2);
       expect(fixture.effects('sandbox.delete').map((effect) => effect.input.incarnationId)).toEqual(
@@ -1829,11 +1835,11 @@ describe('custody warm participant switch witnesses', () => {
     const fixture = await createWarmSwitchFixture('w2');
     try {
       const a = await fixture.admit('a', A_HELPER);
-      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      const incarnation = await fixture.incarnationOf(a.attempt.attemptId);
       await a.complete();
       const b = await fixture.admit('b', B);
 
-      expect(fixture.incarnationOf(b.attempt.attemptId)).not.toBe(incarnation);
+      expect(await fixture.incarnationOf(b.attempt.attemptId)).not.toBe(incarnation);
       expect(fixture.effects('sandbox.create')).toHaveLength(2);
       expect(fixture.effects('sandbox.delete').map((effect) => effect.input.incarnationId)).toEqual(
         [incarnation]
@@ -1857,13 +1863,13 @@ describe('custody warm participant switch witnesses', () => {
     const fixture = await createWarmSwitchFixture('w3');
     try {
       const a = await fixture.admit('a', A);
-      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      const incarnation = await fixture.incarnationOf(a.attempt.attemptId);
       const aRow = fixture.participant(a.launchId);
       await a.complete();
       mainCaptureGate.mockClear();
       const b = await fixture.admit('b', B);
 
-      const bIncarnation = fixture.incarnationOf(b.attempt.attemptId);
+      const bIncarnation = await fixture.incarnationOf(b.attempt.attemptId);
       expect(bIncarnation).not.toBe(incarnation);
       expect(fixture.effects('sandbox.delete').map((effect) => effect.input.incarnationId)).toEqual(
         [incarnation]
@@ -1885,7 +1891,7 @@ describe('custody warm participant switch witnesses', () => {
       expect(fixture.effects('sandbox.delete').map((effect) => effect.input.incarnationId)).toEqual(
         [incarnation, bIncarnation]
       );
-      expect(fixture.incarnationOf(c.attempt.attemptId)).not.toBe(bIncarnation);
+      expect(await fixture.incarnationOf(c.attempt.attemptId)).not.toBe(bIncarnation);
       // S5-L3A-F4: the member close and Sandbox cleanup gates run in the storage worker, not on Main.
       expect(mainCaptureGate).not.toHaveBeenCalled();
       expect(fixture.participant(c.launchId)).toMatchObject({
@@ -1910,7 +1916,7 @@ describe('custody warm participant switch witnesses', () => {
     const fixture = await createWarmSwitchFixture('w5a');
     try {
       const a = await fixture.admit('a', A);
-      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      const incarnation = await fixture.incarnationOf(a.attempt.attemptId);
       await a.complete();
       fixture.native.peerFaults.closeRefusal = 'conflict';
 
@@ -1980,7 +1986,7 @@ describe('custody warm participant switch witnesses', () => {
     let peer: { mockRestore(): void } | undefined;
     try {
       const a = await fixture.admit('a', A);
-      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      const incarnation = await fixture.incarnationOf(a.attempt.attemptId);
       await a.complete();
       const runtime = fixture.native.runtime;
       const accept = runtime.acceptNanoHostHarnessCommand.bind(runtime);
