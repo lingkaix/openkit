@@ -783,6 +783,8 @@ export function createCoreWriteEntry<
 
   const readWorkerClient = new CoreWriteC1ReadWorkerClient((worker, message) => {
     postRaw(worker, message);
+    if (message.kind === 'read-snapshot' && snapshotOwner(message.request.queryName) === 'core')
+      testSeamsController.notifyCoreSnapshot(message.request.queryName);
   });
 
   const adjustBacking = (

@@ -546,6 +546,7 @@ interface ArmedReattachFault {
  */
 export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
   private readonly ackListeners = new Set<(ack: CommandFinalAck) => void>();
+  readonly #snapshotListeners = new Set<(read: { readonly queryName: string }) => void>();
   private readonly pauseWaiters = new Map<string, PromiseWithResolvers<WorkerPauseObservation>>();
   private readonly pauseGates = new Map<string, Int32Array<SharedArrayBuffer>>();
   private readonly killWaiters = new Map<string, PromiseWithResolvers<PostCommitKillObservation>>();
@@ -671,6 +672,31 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
         this.workerDispatch.sendPauseDisarm?.(armId);
       },
     };
+  }
+
+  awaitWorkerExit(hostIncarnation: string): Promise<void> {
+    return this.reconciler.awaitWorkerExit(hostIncarnation);
+  }
+  isHostIsolated(hostIndex: number): boolean {
+    return this.reconciler.isHostIsolated(hostIndex);
+  }
+  observeCoreSnapshot(listener: (read: { readonly queryName: string }) => void): () => void {
+    this.#snapshotListeners.add(listener);
+    return () => {
+      this.#snapshotListeners.delete(listener);
+    };
+  }
+  /** Only the verb crosses the observation boundary, after a successful physical post. */
+  notifyCoreSnapshot(queryName: CoreWriteReadQueryName): void {
+    if (!this.#snapshotListeners.size) return;
+    const observation = Object.freeze({ queryName });
+    for (const listener of [...this.#snapshotListeners]) {
+      try {
+        listener(observation);
+      } catch {
+        // A posted request must keep its physical flight even if an observer throws.
+      }
+    }
   }
 
   observeAck(listener: (ack: CommandFinalAck) => void): () => void {
@@ -862,6 +888,7 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
     this.pauseGates.clear();
     for (const lock of [...this.activeSqliteLocks]) lock.release();
     this.ackListeners.clear();
+    this.#snapshotListeners.clear();
     this.pauseWaiters.clear();
     this.killWaiters.clear();
     this.dropReplyWaiters.clear();
@@ -887,7 +914,9 @@ export class CoreWriteC1ReadWorkerClient {
   >();
   private readonly registered = new Map<string, OpeningGeneration>();
 
-  constructor(private readonly postToWorker: (worker: Worker, message: unknown) => void) {}
+  constructor(
+    private readonly postToWorker: (worker: Worker, message: CoreWriteReadWorkerRequest) => void
+  ) {}
 
   private ensureWorker(): Worker {
     if (this.stopping) throw new Error('Bounded read worker is stopping.');
