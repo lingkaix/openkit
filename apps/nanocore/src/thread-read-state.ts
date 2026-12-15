@@ -1,14 +1,12 @@
-import { existsSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { setImmediate as yieldMain } from 'node:timers/promises';
 import type { Item } from '@openkit/protocol';
 import { type FsStore, StoreRecordNotFoundError } from './lib/store.js';
 import { OperationError } from './operation-error.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import { type CoreDb, openUserReadDb } from './storage/db.js';
-import { userDbPath } from './storage/fs-layout.js';
-import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
-import { advanceThreadReadReceipt, readThreadReadReceipt } from './storage/thread-read-receipts.js';
+import type { CoreDb } from './storage/db.js';
+import { initializeUserStorage } from './storage/server-owner-bindings.js';
+import { advanceThreadReadReceipt } from './storage/thread-read-receipts.js';
 
 /** Current source identity and authenticated receipt owner; no caller-selected User is accepted by the API. */
 interface ThreadReadOwner {
@@ -71,22 +69,11 @@ export async function readThreadReadState(owner: ThreadReadOwner & { itemIds: re
   owner.store.getThread(owner.workspaceId, owner.threadId);
   const selected = [...new Set(owner.itemIds)];
   await selectedMessageItemIds(owner, selected, false);
-  const db = await openInitializedUserReadDb(
-    getControlStoreWorkerClient(),
-    owner.coreDb.dataRoot,
-    owner.userId
-  );
-  try {
-    await owner.recheckAdmission?.();
-    const currentEligible = await selectedMessageItemIds(owner, selected, false);
-    const state = projectReadState(
-      currentEligible,
-      readThreadReadReceipt(db, owner.workspaceId, owner.threadId, currentEligible)
-    );
-    return { scope: 'window' as const, ...state };
-  } finally {
-    db.sqlite.close();
-  }
+  const recorded = await readThreadReceiptMembership(owner, selected);
+  await owner.recheckAdmission?.();
+  owner.store.getThread(owner.workspaceId, owner.threadId);
+  const currentEligible = await selectedMessageItemIds(owner, selected, false);
+  return { scope: 'window' as const, ...projectReadState(currentEligible, recorded) };
 }
 
 /** Rechecks selected canonical sources; reads filter ineligible Items, display writes refuse them. */
@@ -146,30 +133,29 @@ export async function markThreadRead(
         400
       );
   };
-  const db = await openInitializedUserReadDb(
-    getControlStoreWorkerClient(),
-    owner.coreDb.dataRoot,
-    owner.userId
-  );
-  try {
-    await revalidate();
-    // The native acknowledgement covers only this bounded selection; empty selections publish no rows.
-    await advanceThreadReadReceipt(db, owner.workspaceId, owner.threadId, selected, revalidate);
-    return explicit
-      ? { scope: 'window' as const, acknowledgedItemIds: selected }
-      : { scope: 'thread' as const, acknowledgedCount: selected.length };
-  } finally {
-    db.sqlite.close();
-  }
+  const scope = { dataRoot: owner.coreDb.dataRoot, userId: owner.userId };
+  await initializeUserStorage(getControlStoreWorkerClient(), scope.dataRoot, scope.userId);
+  await revalidate();
+  await advanceThreadReadReceipt(scope, owner.workspaceId, owner.threadId, selected, revalidate);
+  return explicit
+    ? { scope: 'window' as const, acknowledgedItemIds: selected }
+    : { scope: 'thread' as const, acknowledgedCount: selected.length };
 }
 
 /** Reads only the authenticated User's retained membership; eligibility is resolved by the timeline's source snapshot. */
-export function readThreadReceiptMembership(owner: Omit<ThreadReadOwner, 'store'>): string[] {
-  if (!existsSync(userDbPath(owner.coreDb.dataRoot, owner.userId))) return [];
-  const db = openUserReadDb(owner.coreDb.dataRoot, owner.userId);
-  try {
-    return readThreadReadReceipt(db, owner.workspaceId, owner.threadId);
-  } finally {
-    db.sqlite.close();
-  }
+export async function readThreadReceiptMembership(
+  owner: Omit<ThreadReadOwner, 'store'>,
+  selected?: readonly string[]
+): Promise<string[]> {
+  const result = await getControlStoreWorkerClient().readUserSnapshot(
+    owner.coreDb.dataRoot,
+    owner.userId,
+    'user.thread-membership',
+    selected === undefined
+      ? [owner.workspaceId, owner.threadId]
+      : [owner.workspaceId, owner.threadId, selected]
+  );
+  if (result.state === 'ready') return result.value;
+  if (result.reason === 'missing') return [];
+  throw new OperationError('operation_storage_unavailable', 'User receipts are unavailable.', 503);
 }

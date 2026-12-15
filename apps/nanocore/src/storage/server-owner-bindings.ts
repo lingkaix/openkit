@@ -39,6 +39,26 @@ export function isWorkspaceMutationGateClosed(
   return current !== undefined && current.state !== 'active';
 }
 
+/** Only mutation paths can provision a missing User. Never retry an uncertain original OPEN. */
+export async function initializeUserStorage(
+  client: ControlStoreClient,
+  dataRoot: string,
+  userId: string
+): Promise<void> {
+  const result = await client.readUserSnapshot(dataRoot, userId, 'user.readiness', []);
+  if (result.state === 'ready' && result.value) return;
+  if (result.state === 'unavailable' && result.reason === 'unsupported')
+    throw new BootConfigError(
+      'migration_unsupported_user',
+      'Unsupported user native Drizzle ledger identity.'
+    );
+  if (result.state !== 'unavailable' || result.reason !== 'missing')
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  ensureUserLayout(dataRoot, userId);
+  const path = userDbPath(dataRoot, userId);
+  await client.open({ database: `user:${path}`, path, create: true, initialize: 'user' });
+}
+
 /**
  * Native ownership precedes cold reads; acknowledged current reads need no healthy writer.
  * Existing-only callers return synchronously for a missing scope and never create it.

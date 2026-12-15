@@ -9,7 +9,7 @@ export { readThreadReadReceipt } from './thread-read-membership-native.js';
  * Inserts exact displayed identities under the User database's existing native FIFO and FULL ACK.
  * Reads of an empty selection do not create a row or return history. Admission is rechecked on
  * Main after opening; neither its callback nor a SQL statement crosses the message boundary.
- * @param userDb Caller-owned User scope, kept open until acknowledgement.
+ * @param userDb Authenticated User coordinates for the existing opening.
  * @param workspaceId Original Workspace identity.
  * @param threadId Original Thread identity.
  * @param itemIds Already eligible completed message identities.
@@ -17,7 +17,7 @@ export { readThreadReadReceipt } from './thread-read-membership-native.js';
  * @returns Nothing; the FULL acknowledgement is the commit proof.
  */
 export async function advanceThreadReadReceipt(
-  userDb: UserDb,
+  userDb: Pick<UserDb, 'dataRoot' | 'userId'>,
   workspaceId: string,
   threadId: string,
   itemIds: readonly string[],

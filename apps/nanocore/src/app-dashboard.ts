@@ -36,10 +36,7 @@ import { QUICK_CHAT_AGENT_ID } from './quick-chat-agent.js';
 import { readAuthorizedWorkspaceNotebookPages } from './retrieval-knowledge-adapter.js';
 import { listGoalsForThread, readGoalAttentionScope } from './runtime/goal-owner.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import type { CoreDb, UserDb, WorkspaceDb } from './storage/db.js';
-import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
-import { readThreadReadReceiptByteSize } from './storage/thread-read-membership-native.js';
-import { readThreadReadReceipt } from './storage/thread-read-receipts.js';
+import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { readBoundedThreadDashboard } from './thread-dashboard.js';
 import { receiptMessageItemIds } from './thread-read-state.js';
 
@@ -561,20 +558,12 @@ export async function readConversationNavigation({
   recheckAdmission?: (() => Promise<void>) | undefined;
 }): Promise<ConversationNavigationResponse> {
   let workspaceDb: WorkspaceDb | undefined;
-  let userDb: UserDb | undefined;
+
   try {
     let deadline = performance.now() + 8;
     store.getWorkspace(workspaceId);
     const position = decodeConversationNavigationCursor(cursor, workspaceId);
-    if (coreDb) {
-      userDb = await openInitializedUserReadDb(
-        getControlStoreWorkerClient(),
-        coreDb.dataRoot,
-        actor.userId
-      );
-      await recheckAdmission?.();
-      store.getWorkspace(workspaceId);
-    }
+
     const agents = runtimeConfigManager.current().agentManifests;
     workspaceDb = coreDb ? repositoryWorkspaceDb(workspaceId) : undefined;
     let currentAdministratorEligible =
@@ -589,9 +578,9 @@ export async function readConversationNavigation({
     let approvalAllowed = authorized('approval.respond');
     let turnAllowed = authorized('turn.run');
     // Every contribution has released its SQL cut before this boundary. Authority is fresh after each release.
-    const checkpoint = async () => {
-      if (performance.now() < deadline) return;
-      await yieldMain();
+    const checkpoint = async (force = false) => {
+      if (!force && performance.now() < deadline) return;
+      if (!force) await yieldMain();
       await recheckAdmission?.();
       store.getWorkspace(workspaceId);
       currentAdministratorEligible =
@@ -734,26 +723,40 @@ export async function readConversationNavigation({
         more = true;
         break;
       }
-      // Preflight and decode share a synchronous User cut; source proof owns its nested Workspace cut.
-      const proveUnread = (): number | null => {
-        const receiptBytes = userDb
-          ? readThreadReadReceiptByteSize(userDb, workspaceId, thread.id)
-          : 0;
-        if (receiptBytes > 65_536) return null;
-        const messages = store.readThreadNavigationMessages(
-          workspaceId,
-          thread.id,
-          65_536 - receiptBytes
+      // Membership and byte preflight share the same verified User snapshot.
+      const receipt = coreDb
+        ? await getControlStoreWorkerClient().readUserSnapshot(
+            coreDb.dataRoot,
+            actor.userId,
+            'user.thread-window',
+            [workspaceId, thread.id, 65_536]
+          )
+        : undefined;
+      if (receipt?.state === 'unavailable' && receipt.reason !== 'missing')
+        throw new OperationError(
+          'operation_storage_unavailable',
+          'User receipts are unavailable.',
+          503
         );
-        if (messages === null) return null;
-        const readIds = new Set(
-          userDb ? readThreadReadReceipt(userDb, workspaceId, thread.id) : []
-        );
-        return receiptMessageItemIds(messages, actor.userId).filter((id) => !readIds.has(id))
-          .length;
-      };
-      const unreadCount = userDb ? userDb.sqlite.transaction(proveUnread)() : proveUnread();
-      items.push({ ...row, thread, unreadCount });
+      if (coreDb) await checkpoint(true);
+      const current = store.getThread(workspaceId, thread.id);
+      if (
+        current.status !== 'active' ||
+        !isThreadVisible(store, current, actor.userId, currentAdministratorEligible)
+      )
+        throw new Error('Navigation audience changed during the receipt read.');
+      const { bytes, items: membership } =
+        receipt?.state === 'ready' ? receipt.value : { bytes: 0, items: [] };
+      const messages =
+        membership === null
+          ? null
+          : store.readThreadNavigationMessages(workspaceId, current.id, 65_536 - bytes);
+      const readIds = new Set(membership);
+      const unreadCount =
+        messages === null
+          ? null
+          : receiptMessageItemIds(messages, actor.userId).filter((id) => !readIds.has(id)).length;
+      items.push({ ...row, thread: current, unreadCount });
     }
     await checkpoint();
     // A last release must not publish an audience that became private or unavailable while proof ran.
@@ -787,6 +790,5 @@ export async function readConversationNavigation({
     throw new ConversationNavigationReadError(publishedErrorMessage(error));
   } finally {
     workspaceDb?.sqlite.close();
-    userDb?.sqlite.close();
   }
 }
