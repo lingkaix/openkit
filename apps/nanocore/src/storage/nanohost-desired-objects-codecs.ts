@@ -12,7 +12,9 @@ import {
   type HostObjectStatus,
   HostObjectStatusSchema,
   HostObjectWantSchema,
+  type HostSandboxObjectSpec,
   HostSandboxObjectSpecSchema,
+  type HostTransferObjectSpec,
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import type {
@@ -801,17 +803,240 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Strict boundary parser for raw desired-object commands (B-R1). Any failure refuses. */
-export function parseRawDesiredObjectsCommand(raw: unknown): ControlNanoHostDesiredObjectsInput {
+/**
+ * B-R1: Refuses an explicit `undefined` anywhere in a raw input. An omitted optional key is a
+ * legal wire form; a present key whose value is `undefined` is not.
+ */
+function assertNoExplicitUndefined(value: unknown, path: string, what: string): void {
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      if (value[index] === undefined) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Invalid ${what}: explicit undefined at ${path}[${index}].`,
+          400
+        );
+      }
+      assertNoExplicitUndefined(value[index], `${path}[${index}]`, what);
+    }
+    return;
+  }
+  if (!isPlainRecord(value)) return;
+  for (const [key, entry] of Object.entries(value)) {
+    if (entry === undefined) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Invalid ${what}: explicit undefined at ${path}.${key}.`,
+        400
+      );
+    }
+    assertNoExplicitUndefined(entry, `${path}.${key}`, what);
+  }
+}
+
+function refuseCommand(message: string): never {
+  throw new NanoHostDesiredObjectsRefusal(
+    'nanohost_object_protocol_fault',
+    `Invalid desired-object command: ${message}.`,
+    400
+  );
+}
+
+/** Closed parsed desired-object command (B-R1): every field present, no `undefined`, no raw patch. */
+export type ParsedDesiredObjectsCommand =
+  | {
+      readonly kind: 'upsert';
+      readonly targetId: string;
+      readonly object: HostDesiredObject;
+      readonly originEpochId: string | null;
+      readonly callerMeta: StoredSettlementMeta;
+      readonly blob: z.infer<typeof ControlHostObjectBlobSchema> | null;
+    }
+  | {
+      readonly kind: 'admit-sandbox-allocation';
+      readonly targetId: string;
+      readonly object: Extract<HostDesiredObject, { readonly kind: 'sandbox' }>;
+      readonly callerMeta: StoredSettlementMeta;
+    }
+  | {
+      readonly kind: 'withdraw';
+      readonly targetId: string;
+      readonly objectId: string;
+      readonly advanceRequestId: string;
+      readonly withdrawPatch: ParsedSandboxWithdrawPatch | null;
+    }
+  | {
+      readonly kind: 'stage-transfer';
+      readonly targetId: string;
+      readonly objectId: string;
+      readonly advanceRequestId: string;
+      readonly stagePatch: ParsedTransferStagePatch | null;
+    }
+  | {
+      readonly kind: 'apply-sync';
+      readonly targetId: string;
+      readonly inventory: z.output<typeof HostObjectInventorySchema>;
+      readonly observer: z.output<typeof ControlHostSyncObserverSchema> | null;
+    }
+  | {
+      readonly kind: 'withdraw-core-sandbox-allocation';
+      readonly targetId: string;
+      readonly createRequestId: string;
+    };
+
+const TransferStagePatchRawSchema = z
+  .object({
+    stagedExport: StagedExportRawSchema.optional(),
+    stagedCollect: StagedCollectRawSchema.optional(),
+  })
+  .strict();
+
+/**
+ * B-R1: The one strict boundary parser for raw desired-object commands. The patch and the caller
+ * metadata are parsed here, before any row is read, so the verdict never depends on stored state.
+ */
+export function parseRawDesiredObjectsCommand(raw: unknown): ParsedDesiredObjectsCommand {
+  assertNoExplicitUndefined(raw, 'command', 'desired-object command');
   const parsed = ControlNanoHostDesiredObjectsInputSchema.safeParse(raw);
   if (!parsed.success) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Invalid desired-object command: ${parsed.error.issues[0]?.message ?? 'schema validation failed'}.`,
-      400
+    refuseCommand(parsed.error.issues[0]?.message ?? 'schema validation failed');
+  }
+  const input = parsed.data;
+  switch (input.kind) {
+    case 'upsert': {
+      const rawMeta = input.settlementMeta === undefined ? null : input.settlementMeta;
+      return {
+        kind: 'upsert',
+        targetId: input.targetId,
+        object: input.object,
+        originEpochId: input.originEpochId === undefined ? null : input.originEpochId,
+        callerMeta: parseSettlementMetaForObject(input.object, rawMeta, 'caller'),
+        blob: input.blob === undefined ? null : input.blob,
+      };
+    }
+    case 'admit-sandbox-allocation': {
+      const object = {
+        id: input.spec.incarnationId,
+        kind: 'sandbox' as const,
+        want: 'run' as const,
+        spec: input.spec,
+      };
+      return {
+        kind: 'admit-sandbox-allocation',
+        targetId: input.targetId,
+        object,
+        callerMeta: parseSettlementMetaForObject(object, null, 'caller'),
+      };
+    }
+    case 'advance-want': {
+      const rawPatch = input.settlementMetaPatch === undefined ? null : input.settlementMetaPatch;
+      if (input.want === 'absent') {
+        return {
+          kind: 'withdraw',
+          targetId: input.targetId,
+          objectId: input.objectId,
+          advanceRequestId: input.advanceRequestId,
+          withdrawPatch: parseWithdrawPatchShape(rawPatch),
+        };
+      }
+      return {
+        kind: 'stage-transfer',
+        targetId: input.targetId,
+        objectId: input.objectId,
+        advanceRequestId: input.advanceRequestId,
+        stagePatch: parseStagePatchShape(rawPatch),
+      };
+    }
+    case 'apply-sync':
+      return {
+        kind: 'apply-sync',
+        targetId: input.targetId,
+        inventory: input.inventory,
+        observer: input.observer === undefined ? null : input.observer,
+      };
+    case 'withdraw-core-sandbox-allocation':
+      return {
+        kind: 'withdraw-core-sandbox-allocation',
+        targetId: input.targetId,
+        createRequestId: input.createRequestId,
+      };
+  }
+}
+
+function parseWithdrawPatchShape(
+  rawPatch: Record<string, unknown> | null
+): ParsedSandboxWithdrawPatch | null {
+  if (rawPatch === null) return null;
+  const parsed = SandboxWithdrawPatchRawSchema.safeParse(rawPatch);
+  if (!parsed.success) {
+    refuseCommand(
+      `withdrawal settlementMetaPatch is invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}`
     );
   }
-  return parsed.data;
+  const data = parsed.data;
+  if (
+    data.stopMode === undefined &&
+    data.idleDeleteReceiptRequired === undefined &&
+    data.bridgeCloseObligationRegistered === undefined &&
+    data.deleteObligationRegistered === undefined
+  ) {
+    refuseCommand('withdrawal settlementMetaPatch names no field');
+  }
+  return {
+    stopMode: data.stopMode === undefined ? null : data.stopMode,
+    idleDeleteReceiptRequired:
+      data.idleDeleteReceiptRequired === undefined ? null : data.idleDeleteReceiptRequired,
+    bridgeCloseObligationRegistered:
+      data.bridgeCloseObligationRegistered === undefined
+        ? null
+        : data.bridgeCloseObligationRegistered,
+    deleteObligationRegistered:
+      data.deleteObligationRegistered === undefined ? null : data.deleteObligationRegistered,
+  };
+}
+
+function parseStagePatchShape(
+  rawPatch: Record<string, unknown> | null
+): ParsedTransferStagePatch | null {
+  if (rawPatch === null) return null;
+  const parsed = TransferStagePatchRawSchema.safeParse(rawPatch);
+  if (!parsed.success) {
+    refuseCommand(
+      `stage-transfer settlementMetaPatch is invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}`
+    );
+  }
+  const { stagedExport, stagedCollect } = parsed.data;
+  if ((stagedExport === undefined) === (stagedCollect === undefined)) {
+    refuseCommand(
+      'stage-transfer settlementMetaPatch must name exactly one of stagedExport, stagedCollect'
+    );
+  }
+  if (stagedExport !== undefined) {
+    return { kind: 'export', stagedExport: closeStagedExport(stagedExport) };
+  }
+  return { kind: 'collect', stagedCollect: closeStagedCollect(stagedCollect!) };
+}
+
+function closeStagedExport(raw: z.output<typeof StagedExportRawSchema>): StoredStagedExportMeta {
+  return {
+    stagingPath: raw.stagingPath,
+    byteLength: raw.byteLength,
+    sha256: raw.sha256,
+    relativePath: raw.relativePath === undefined ? null : raw.relativePath,
+    slot: raw.slot === undefined ? null : raw.slot,
+  };
+}
+
+function closeStagedCollect(raw: z.output<typeof StagedCollectRawSchema>): StoredStagedCollectMeta {
+  return {
+    stagingPath: raw.stagingPath,
+    byteLength: raw.byteLength,
+    sha256: raw.sha256,
+    head: raw.head === undefined ? null : raw.head,
+    previousHead: raw.previousHead === undefined ? null : raw.previousHead,
+    acceptedBase: raw.acceptedBase === undefined ? null : raw.acceptedBase,
+    unstable: raw.unstable === undefined ? null : raw.unstable,
+  };
 }
 
 /** Strict boundary parser for outbox reconciliation commands (B-R1). */
@@ -820,6 +1045,7 @@ export function parseReconcileOutboxCommand(raw: unknown): {
   readonly objectId: string;
   readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
 } {
+  assertNoExplicitUndefined(raw, 'command', 'outbox reconcile command');
   const parsed = ReconcileOutboxInputSchema.safeParse(raw);
   if (!parsed.success) {
     throw new NanoHostDesiredObjectsRefusal(
@@ -834,6 +1060,12 @@ export function parseReconcileOutboxCommand(raw: unknown): {
 /** Strict boundary parser for the 7-field authoritative Ready pin (A-3 / B-R1). */
 export function parseAuthoritativeReadyPin(raw: unknown): ParsedAuthoritativeReadyPin | null {
   if (raw === null) return null;
+  if (isPlainRecord(raw) && Object.values(raw).some((value) => value === undefined)) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      'Authoritative Ready context carries an explicit undefined field.'
+    );
+  }
   const parsed = AuthoritativeReadyPinSchema.safeParse(raw);
   if (!parsed.success) {
     throw new NanoHostDesiredObjectsRefusal(
@@ -985,71 +1217,131 @@ function validateExactStopProofAgainstSandboxSpec(
   };
 }
 
-function parseClosedSettlementMetaObject(
-  kind: 'image' | 'sandbox' | 'storage' | 'transfer',
-  spec: Readonly<Record<string, unknown>>,
+function metaRefusal(
+  source: 'stored' | 'caller',
+  message: string,
+  code:
+    | 'nanohost_object_protocol_fault'
+    | 'nanohost_object_spec_conflict' = 'nanohost_object_protocol_fault'
+): NanoHostDesiredObjectsRefusal {
+  return new NanoHostDesiredObjectsRefusal(code, message, source === 'caller' ? 400 : 409);
+}
+
+function sentFromRaw(data: {
+  readonly runSentRevision?: number | null | undefined;
+  readonly absentSentRevision?: number | null | undefined;
+  readonly forgetSentRevision?: number | null | undefined;
+  readonly refusedEvidence?: readonly StoredRefusedEvidenceEntry[] | undefined;
+}): StoredSentRevisionsCommon {
+  return {
+    runSentRevision: data.runSentRevision === undefined ? null : data.runSentRevision,
+    absentSentRevision: data.absentSentRevision === undefined ? null : data.absentSentRevision,
+    forgetSentRevision: data.forgetSentRevision === undefined ? null : data.forgetSentRevision,
+    refusedEvidence: data.refusedEvidence === undefined ? [] : data.refusedEvidence,
+  };
+}
+
+/**
+ * B-R1: The one closed per-kind `settlement_meta_json` decoder. It takes the already parsed
+ * desired object, so the Sandbox spec is parsed once, by the object parser that produced it.
+ * Stored metadata must carry every field (SQL NULL is not a legal form); caller metadata may omit
+ * optional wire keys but never carries an explicit `undefined` or a reserved protocol field.
+ */
+function parseSettlementMetaForObject(
+  object: HostDesiredObject,
   rawObj: Record<string, unknown> | null,
-  objectId: string,
   source: 'stored' | 'caller'
 ): StoredSettlementMeta {
-  const statusCode: 400 | 409 = source === 'caller' ? 400 : 409;
-  const refusalCode =
+  const objectId = object.id;
+  if (source === 'stored' && rawObj === null) {
+    throw metaRefusal(
+      source,
+      `Retained desired object ${objectId} settlement_meta_json is SQL NULL; every kind carries its sent revision stamps.`
+    );
+  }
+  const obj: Record<string, unknown> = rawObj === null ? {} : rawObj;
+  for (const [key, value] of Object.entries(obj)) {
+    if (value === undefined) {
+      throw metaRefusal(
+        source,
+        `Settlement metadata for ${objectId} has an explicit undefined ${key}.`
+      );
+    }
+    if (source === 'caller' && PROTOCOL_ONLY_META_KEYS.has(key)) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_spec_conflict',
+        `Caller cannot supply reserved settlement metadata field ${key}.`,
+        409
+      );
+    }
+  }
+  const conflictCode =
     source === 'caller' ? 'nanohost_object_spec_conflict' : 'nanohost_object_protocol_fault';
-  if (source === 'caller' && rawObj !== null) {
-    for (const key of Object.keys(rawObj)) {
-      if (rawObj[key] !== undefined && PROTOCOL_ONLY_META_KEYS.has(key)) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_spec_conflict',
-          `Caller cannot supply reserved settlement metadata field ${key}.`,
-          409
+
+  if (object.kind === 'image') {
+    const specOp = object.spec.operation;
+    const hasAnyPreparedKey = PREPARED_IMAGE_DETECTION_KEYS.some((k) => Object.hasOwn(obj, k));
+    if (specOp === 'build' || hasAnyPreparedKey) {
+      if (specOp === 'inspect') {
+        throw metaRefusal(
+          source,
+          `Image ${objectId} with spec operation inspect cannot carry prepared-image metadata.`
         );
       }
-    }
-  }
-  const obj: Record<string, unknown> = {};
-  if (rawObj !== null) {
-    for (const [k, v] of Object.entries(rawObj)) {
-      if (v !== undefined) obj[k] = v;
-    }
-  }
-
-  if (kind === 'image') {
-    const specOp = spec.operation;
-    const isBuildSpec = specOp === 'build';
-    const hasAnyPreparedKey = PREPARED_IMAGE_DETECTION_KEYS.some((k) => Object.hasOwn(obj, k));
-    if (isBuildSpec || hasAnyPreparedKey) {
-      const parsed =
-        source === 'stored'
-          ? StoredImagePreparedMetaSchema.safeParse(obj)
-          : ImagePreparedMetaRawSchema.safeParse(obj);
+      const expectedOp = specOp === 'build' ? 'image.build' : 'image.acquire';
+      if (source === 'stored') {
+        const parsed = StoredImagePreparedMetaSchema.safeParse(obj);
+        if (!parsed.success) {
+          throw metaRefusal(
+            source,
+            `Prepared image ${objectId} settlement metadata is incomplete or invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`
+          );
+        }
+        const data = parsed.data;
+        if (data.operation !== expectedOp) {
+          throw metaRefusal(
+            source,
+            `Prepared image ${objectId} metadata operation ${data.operation} disagrees with spec operation ${specOp}.`
+          );
+        }
+        if (data.operation === 'image.build' && data.originalExecutionRef !== null) {
+          throw metaRefusal(
+            source,
+            `Image build ${objectId} has no Core execution step and cannot bind originalExecutionRef.`
+          );
+        }
+        return {
+          metaKind: 'image-prepared',
+          operation: data.operation,
+          authoredArtifactId: data.authoredArtifactId,
+          authoredArtifactVersion: 1,
+          authoredContentDigest: data.authoredContentDigest,
+          inputDigest: data.inputDigest,
+          originalExecutionRef: data.originalExecutionRef,
+          requiresNativeImageHandoff: data.requiresNativeImageHandoff,
+          ...sentFromRaw(data),
+        };
+      }
+      const parsed = ImagePreparedMetaRawSchema.safeParse(obj);
       if (!parsed.success) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          `Prepared image ${objectId} settlement metadata is incomplete or invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`,
-          statusCode
+        throw metaRefusal(
+          source,
+          `Prepared image ${objectId} settlement metadata is incomplete or invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`
         );
       }
       const data = parsed.data;
-      const expectedOp = isBuildSpec ? 'image.build' : 'image.acquire';
-      if (specOp !== 'build' && specOp !== 'acquire') {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          `Image ${objectId} with spec operation ${String(specOp)} cannot carry prepared-image metadata.`,
-          statusCode
-        );
-      }
       if (data.operation !== expectedOp) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          `Prepared image ${objectId} metadata operation ${data.operation} disagrees with spec operation ${String(specOp)}.`,
-          statusCode
+        throw metaRefusal(
+          source,
+          `Prepared image ${objectId} metadata operation ${data.operation} disagrees with spec operation ${specOp}.`
         );
       }
-      if (data.operation === 'image.build' && data.originalExecutionRef) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          `Image build ${objectId} has no Core execution step and cannot bind originalExecutionRef.`,
-          statusCode
+      const originalExecutionRef =
+        data.originalExecutionRef === undefined ? null : data.originalExecutionRef;
+      if (data.operation === 'image.build' && originalExecutionRef !== null) {
+        throw metaRefusal(
+          source,
+          `Image build ${objectId} has no Core execution step and cannot bind originalExecutionRef.`
         );
       }
       return {
@@ -1059,286 +1351,178 @@ function parseClosedSettlementMetaObject(
         authoredArtifactVersion: 1,
         authoredContentDigest: data.authoredContentDigest,
         inputDigest: data.inputDigest,
-        originalExecutionRef:
-          data.originalExecutionRef !== undefined && data.originalExecutionRef !== null
-            ? data.originalExecutionRef
-            : null,
+        originalExecutionRef,
         requiresNativeImageHandoff: data.requiresNativeImageHandoff === true,
-        runSentRevision:
-          data.runSentRevision !== undefined && data.runSentRevision !== null
-            ? data.runSentRevision
-            : null,
-        absentSentRevision:
-          data.absentSentRevision !== undefined && data.absentSentRevision !== null
-            ? data.absentSentRevision
-            : null,
-        forgetSentRevision:
-          data.forgetSentRevision !== undefined && data.forgetSentRevision !== null
-            ? data.forgetSentRevision
-            : null,
-        refusedEvidence: data.refusedEvidence !== undefined ? data.refusedEvidence : [],
+        ...sentFromRaw(data),
       };
     }
     const parsed =
-      source === 'stored' && rawObj !== null
+      source === 'stored'
         ? StoredImageUnpreparedMetaSchema.safeParse(obj)
         : ImageUnpreparedMetaRawSchema.safeParse(obj);
     if (!parsed.success) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Unprepared image ${objectId} settlement metadata contains invalid or alien fields: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`,
-        statusCode
+      throw metaRefusal(
+        source,
+        `Unprepared image ${objectId} settlement metadata contains invalid or alien fields: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`
       );
     }
-    const data = parsed.data;
-    return {
-      metaKind: 'image-unprepared',
-      runSentRevision:
-        data.runSentRevision !== undefined && data.runSentRevision !== null
-          ? data.runSentRevision
-          : null,
-      absentSentRevision:
-        data.absentSentRevision !== undefined && data.absentSentRevision !== null
-          ? data.absentSentRevision
-          : null,
-      forgetSentRevision:
-        data.forgetSentRevision !== undefined && data.forgetSentRevision !== null
-          ? data.forgetSentRevision
-          : null,
-      refusedEvidence: data.refusedEvidence !== undefined ? data.refusedEvidence : [],
-    };
+    return { metaKind: 'image-unprepared', ...sentFromRaw(parsed.data) };
   }
 
-  if (kind === 'sandbox') {
-    const parsedSpec = HostSandboxObjectSpecSchema.safeParse(spec);
-    if (!parsedSpec.success) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Sandbox ${objectId} spec failed schema validation.`,
-        statusCode
-      );
-    }
+  if (object.kind === 'sandbox') {
+    const spec = object.spec;
     const parsed =
-      source === 'stored' && rawObj !== null
+      source === 'stored'
         ? StoredSandboxMetaSchema.safeParse(obj)
         : SandboxMetaRawSchema.safeParse(obj);
     if (!parsed.success) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Sandbox ${objectId} settlement metadata is invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`,
-        statusCode
+      throw metaRefusal(
+        source,
+        `Sandbox ${objectId} settlement metadata is invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`
       );
     }
     const data = parsed.data;
-    if (
-      data.attemptId !== undefined &&
-      data.attemptId !== null &&
-      data.attemptId !== parsedSpec.data.attemptId
-    ) {
-      throw new NanoHostDesiredObjectsRefusal(
-        refusalCode,
-        `Sandbox ${objectId} metadata attemptId disagrees with spec.attemptId.`
+    const attemptId = data.attemptId === undefined ? null : data.attemptId;
+    const createRequestId = data.createRequestId === undefined ? null : data.createRequestId;
+    if (attemptId !== null && attemptId !== spec.attemptId) {
+      throw metaRefusal(
+        source,
+        `Sandbox ${objectId} metadata attemptId disagrees with spec.attemptId.`,
+        conflictCode
       );
     }
-    if (
-      data.createRequestId !== undefined &&
-      data.createRequestId !== null &&
-      data.createRequestId !== parsedSpec.data.createRequestId
-    ) {
-      throw new NanoHostDesiredObjectsRefusal(
-        refusalCode,
-        `Sandbox ${objectId} metadata createRequestId disagrees with spec.createRequestId.`
+    if (createRequestId !== null && createRequestId !== spec.createRequestId) {
+      throw metaRefusal(
+        source,
+        `Sandbox ${objectId} metadata createRequestId disagrees with spec.createRequestId.`,
+        conflictCode
       );
     }
-    const retainedExactStopProof =
-      data.retainedExactStopProof !== undefined && data.retainedExactStopProof !== null
-        ? validateExactStopProofAgainstSandboxSpec(
-            data.retainedExactStopProof,
-            parsedSpec.data,
-            objectId
-          )
-        : null;
+    const rawProof = data.retainedExactStopProof === undefined ? null : data.retainedExactStopProof;
     return {
       metaKind: 'sandbox',
       originalExecutionRef:
-        data.originalExecutionRef !== undefined && data.originalExecutionRef !== null
-          ? data.originalExecutionRef
-          : null,
-      attemptId: data.attemptId !== undefined && data.attemptId !== null ? data.attemptId : null,
-      createRequestId:
-        data.createRequestId !== undefined && data.createRequestId !== null
-          ? data.createRequestId
-          : null,
-      stopMode: data.stopMode !== undefined && data.stopMode !== null ? data.stopMode : null,
+        data.originalExecutionRef === undefined ? null : data.originalExecutionRef,
+      attemptId,
+      createRequestId,
+      stopMode: data.stopMode === undefined ? null : data.stopMode,
       idleDeleteReceiptRequired: data.idleDeleteReceiptRequired === true,
       bridgeCloseObligationRegistered: data.bridgeCloseObligationRegistered === true,
       deleteObligationRegistered: data.deleteObligationRegistered === true,
-      retainedExactStopProof,
-      runSentRevision:
-        data.runSentRevision !== undefined && data.runSentRevision !== null
-          ? data.runSentRevision
-          : null,
-      absentSentRevision:
-        data.absentSentRevision !== undefined && data.absentSentRevision !== null
-          ? data.absentSentRevision
-          : null,
-      forgetSentRevision:
-        data.forgetSentRevision !== undefined && data.forgetSentRevision !== null
-          ? data.forgetSentRevision
-          : null,
-      refusedEvidence: data.refusedEvidence !== undefined ? data.refusedEvidence : [],
+      retainedExactStopProof:
+        rawProof === null
+          ? null
+          : validateExactStopProofAgainstSandboxSpec(rawProof, spec, objectId),
+      ...sentFromRaw(data),
     };
   }
 
-  if (kind === 'storage') {
+  if (object.kind === 'storage') {
     const parsed =
-      source === 'stored' && rawObj !== null
+      source === 'stored'
         ? StoredStorageMetaSchema.safeParse(obj)
         : StorageMetaRawSchema.safeParse(obj);
     if (!parsed.success) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Storage ${objectId} settlement metadata is invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`,
-        statusCode
+      throw metaRefusal(
+        source,
+        `Storage ${objectId} settlement metadata is invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`
       );
     }
     const data = parsed.data;
     return {
       metaKind: 'storage',
       retirementInspection: data.retirementInspection === true,
-      writerHold:
-        data.writerHold !== undefined && data.writerHold !== null ? data.writerHold : null,
-      runSentRevision:
-        data.runSentRevision !== undefined && data.runSentRevision !== null
-          ? data.runSentRevision
-          : null,
-      absentSentRevision:
-        data.absentSentRevision !== undefined && data.absentSentRevision !== null
-          ? data.absentSentRevision
-          : null,
-      forgetSentRevision:
-        data.forgetSentRevision !== undefined && data.forgetSentRevision !== null
-          ? data.forgetSentRevision
-          : null,
-      refusedEvidence: data.refusedEvidence !== undefined ? data.refusedEvidence : [],
+      writerHold: data.writerHold === undefined ? null : data.writerHold,
+      ...sentFromRaw(data),
     };
   }
 
-  // transfer
+  const spec = object.spec;
   const parsed =
-    source === 'stored' && rawObj !== null
+    source === 'stored'
       ? StoredTransferMetaSchema.safeParse(obj)
       : TransferMetaRawSchema.safeParse(obj);
   if (!parsed.success) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Transfer ${objectId} settlement metadata is invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`,
-      statusCode
+    throw metaRefusal(
+      source,
+      `Transfer ${objectId} settlement metadata is invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`
     );
   }
   const data = parsed.data;
-  const specOp = spec.operation;
-  let stagedExport: StoredStagedExportMeta | null = null;
-  if (data.stagedExport !== undefined && data.stagedExport !== null) {
-    if (specOp !== 'export') {
-      throw new NanoHostDesiredObjectsRefusal(
-        refusalCode,
-        `Transfer ${objectId} operation ${String(specOp)} cannot carry stagedExport metadata.`
-      );
-    }
-    if (
-      data.stagedExport.relativePath !== undefined &&
-      data.stagedExport.relativePath !== null &&
-      data.stagedExport.relativePath !== spec.relativePath
-    ) {
-      throw new NanoHostDesiredObjectsRefusal(
-        refusalCode,
-        `Transfer ${objectId} stagedExport relativePath disagrees with spec.`
-      );
-    }
-    if (
-      data.stagedExport.slot !== undefined &&
-      data.stagedExport.slot !== null &&
-      data.stagedExport.slot !== spec.slot
-    ) {
-      throw new NanoHostDesiredObjectsRefusal(
-        refusalCode,
-        `Transfer ${objectId} stagedExport slot disagrees with spec.`
-      );
-    }
-    stagedExport = {
-      stagingPath: data.stagedExport.stagingPath,
-      byteLength: data.stagedExport.byteLength,
-      sha256: data.stagedExport.sha256,
-      relativePath:
-        data.stagedExport.relativePath !== undefined && data.stagedExport.relativePath !== null
-          ? data.stagedExport.relativePath
-          : null,
-      slot:
-        data.stagedExport.slot !== undefined && data.stagedExport.slot !== null
-          ? data.stagedExport.slot
-          : null,
-    };
-  }
-  let stagedCollect: StoredStagedCollectMeta | null = null;
-  if (data.stagedCollect !== undefined && data.stagedCollect !== null) {
-    if (specOp !== 'collect' || spec.mode !== 'capture') {
-      throw new NanoHostDesiredObjectsRefusal(
-        refusalCode,
-        `Transfer ${objectId} operation ${String(specOp)} cannot carry stagedCollect metadata.`
-      );
-    }
-    stagedCollect = {
-      stagingPath: data.stagedCollect.stagingPath,
-      byteLength: data.stagedCollect.byteLength,
-      sha256: data.stagedCollect.sha256,
-      head:
-        data.stagedCollect.head !== undefined && data.stagedCollect.head !== null
-          ? data.stagedCollect.head
-          : null,
-      previousHead:
-        data.stagedCollect.previousHead !== undefined && data.stagedCollect.previousHead !== null
-          ? data.stagedCollect.previousHead
-          : null,
-      acceptedBase:
-        data.stagedCollect.acceptedBase !== undefined && data.stagedCollect.acceptedBase !== null
-          ? data.stagedCollect.acceptedBase
-          : null,
-      unstable:
-        data.stagedCollect.unstable !== undefined && data.stagedCollect.unstable !== null
-          ? data.stagedCollect.unstable
-          : null,
-    };
+  const stagedExport =
+    data.stagedExport === undefined || data.stagedExport === null
+      ? null
+      : closeStagedExport(data.stagedExport);
+  const stagedCollect =
+    data.stagedCollect === undefined || data.stagedCollect === null
+      ? null
+      : closeStagedCollect(data.stagedCollect);
+  const stageError = transferStageConflict(spec, stagedExport, stagedCollect);
+  if (stageError !== null) {
+    throw metaRefusal(source, `Transfer ${objectId} ${stageError}`, conflictCode);
   }
   return {
     metaKind: 'transfer',
     stagedExport,
     stagedCollect,
-    runSentRevision:
-      data.runSentRevision !== undefined && data.runSentRevision !== null
-        ? data.runSentRevision
-        : null,
-    absentSentRevision:
-      data.absentSentRevision !== undefined && data.absentSentRevision !== null
-        ? data.absentSentRevision
-        : null,
-    forgetSentRevision:
-      data.forgetSentRevision !== undefined && data.forgetSentRevision !== null
-        ? data.forgetSentRevision
-        : null,
-    refusedEvidence: data.refusedEvidence !== undefined ? data.refusedEvidence : [],
+    ...sentFromRaw(data),
   };
 }
 
-/** Strictly parses `host_desired_objects.settlement_meta_json` into the closed per-kind union (B-R1). */
-export function parseStoredSettlementMetaJson(
+/**
+ * The one check that staged transfer metadata fits the transfer spec. Returns the reason for a
+ * conflict, or `null` when the staging is legal for this spec.
+ */
+export function transferStageConflict(
+  spec: HostTransferObjectSpec,
+  stagedExport: StoredStagedExportMeta | null,
+  stagedCollect: StoredStagedCollectMeta | null
+): string | null {
+  if (stagedExport !== null) {
+    if (spec.operation !== 'export') {
+      return `operation ${spec.operation} cannot carry stagedExport metadata.`;
+    }
+    if (stagedExport.relativePath !== null && stagedExport.relativePath !== spec.relativePath) {
+      return 'stagedExport relativePath disagrees with spec.';
+    }
+    if (stagedExport.slot !== null && stagedExport.slot !== spec.slot) {
+      return 'stagedExport slot disagrees with spec.';
+    }
+  }
+  if (stagedCollect !== null) {
+    if (spec.operation !== 'collect' || spec.mode !== 'capture') {
+      return `operation ${spec.operation} cannot carry stagedCollect metadata.`;
+    }
+  }
+  return null;
+}
+
+/** Parses a raw `(kind, spec)` pair once into the typed desired object (raw source, B-R1). */
+function parseRawObjectForMeta(
   kind: 'image' | 'sandbox' | 'storage' | 'transfer',
   spec: Readonly<Record<string, unknown>>,
-  rawJson: string | null,
-  objectId: string
+  objectId: string,
+  source: 'stored' | 'caller'
+): HostDesiredObject {
+  const parsed = HostDesiredObjectSchema.safeParse({ id: objectId, kind, want: 'run', spec });
+  if (!parsed.success) {
+    throw metaRefusal(
+      source,
+      `Desired object ${objectId} (${kind}) spec failed schema validation: ${parsed.error.issues[0]?.message ?? 'invalid spec'}.`
+    );
+  }
+  return parsed.data;
+}
+
+function decodeSettlementMetaJson(
+  object: HostDesiredObject,
+  rawJson: string | null
 ): StoredSettlementMeta {
-  if (rawJson === null) {
-    return parseClosedSettlementMetaObject(kind, spec, null, objectId, 'stored');
+  if (typeof rawJson !== 'string') {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Retained desired object ${object.id} settlement_meta_json is missing; every kind carries its sent revision stamps.`
+    );
   }
   let parsed: unknown;
   try {
@@ -1346,130 +1530,59 @@ export function parseStoredSettlementMetaJson(
   } catch {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained desired object ${objectId} settlement_meta_json is not valid JSON.`
+      `Retained desired object ${object.id} settlement_meta_json is not valid JSON.`
     );
   }
   if (!isPlainRecord(parsed)) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained desired object ${objectId} settlement_meta_json must be a JSON object.`
+      `Retained desired object ${object.id} settlement_meta_json must be a JSON object.`
     );
   }
-  return parseClosedSettlementMetaObject(kind, spec, parsed, objectId, 'stored');
+  return parseSettlementMetaForObject(object, parsed, 'stored');
 }
 
-/** Strictly parses caller-supplied `upsert.settlementMeta` into the closed per-kind union (B-R1). */
+/** Strictly parses raw `host_desired_objects.settlement_meta_json` for a raw spec (B-R1). */
+export function parseStoredSettlementMetaJson(
+  kind: 'image' | 'sandbox' | 'storage' | 'transfer',
+  spec: Readonly<Record<string, unknown>>,
+  rawJson: string | null,
+  objectId: string
+): StoredSettlementMeta {
+  return decodeSettlementMetaJson(parseRawObjectForMeta(kind, spec, objectId, 'stored'), rawJson);
+}
+
+/** Strictly parses raw caller `upsert.settlementMeta` for a raw spec (B-R1). */
 export function parseCallerSettlementMeta(
   kind: 'image' | 'sandbox' | 'storage' | 'transfer',
   spec: Readonly<Record<string, unknown>>,
   rawMeta: Record<string, unknown> | null,
   objectId: string
 ): StoredSettlementMeta {
-  return parseClosedSettlementMetaObject(kind, spec, rawMeta, objectId, 'caller');
-}
-
-/** Strictly parses caller-supplied `advance-want` metadata patch per kind and target want (B-R1). */
-export function parseCallerSandboxWithdrawPatch(
-  kind: 'image' | 'sandbox' | 'storage' | 'transfer',
-  rawPatch: Record<string, unknown> | null,
-  objectId: string
-): ParsedSandboxWithdrawPatch | null {
-  if (rawPatch === null) return null;
-  const cleaned: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(rawPatch)) {
-    if (v !== undefined) cleaned[k] = v;
-  }
-  if (Object.keys(cleaned).length === 0) return null;
-  if (kind !== 'sandbox') {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_spec_conflict',
-      `Non-sandbox object ${objectId} (${kind}) cannot accept withdrawal settlementMetaPatch.`
-    );
-  }
-  const parsed = SandboxWithdrawPatchRawSchema.safeParse(cleaned);
-  if (!parsed.success) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_spec_conflict',
-      `Sandbox ${objectId} withdrawal patch is invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`
-    );
-  }
-  return {
-    stopMode: parsed.data.stopMode !== undefined ? parsed.data.stopMode : null,
-    idleDeleteReceiptRequired:
-      parsed.data.idleDeleteReceiptRequired !== undefined
-        ? parsed.data.idleDeleteReceiptRequired
-        : null,
-    bridgeCloseObligationRegistered:
-      parsed.data.bridgeCloseObligationRegistered !== undefined
-        ? parsed.data.bridgeCloseObligationRegistered
-        : null,
-    deleteObligationRegistered:
-      parsed.data.deleteObligationRegistered !== undefined
-        ? parsed.data.deleteObligationRegistered
-        : null,
-  };
-}
-
-/** Strictly parses caller-supplied `advance-want('run')` transfer staging patch (B-R1). */
-export function parseCallerTransferStagePatch(
-  kind: 'image' | 'sandbox' | 'storage' | 'transfer',
-  spec: Readonly<Record<string, unknown>>,
-  rawPatch: Record<string, unknown> | null,
-  objectId: string
-): ParsedTransferStagePatch | null {
-  if (rawPatch === null) return null;
-  const cleaned: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(rawPatch)) {
-    if (v !== undefined) cleaned[k] = v;
-  }
-  if (Object.keys(cleaned).length === 0) return null;
-  if (kind !== 'transfer') {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_spec_conflict',
-      `Non-transfer object ${objectId} (${kind}) cannot accept stage-transfer metadata patch.`
-    );
-  }
-  const meta = parseClosedSettlementMetaObject('transfer', spec, cleaned, objectId, 'caller');
-  if (meta.metaKind !== 'transfer') {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_spec_conflict',
-      `Transfer ${objectId} stage-transfer patch failed validation.`
-    );
-  }
-  if (meta.stagedExport !== null && meta.stagedCollect !== null) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_spec_conflict',
-      `Transfer ${objectId} stage-transfer patch cannot set both stagedExport and stagedCollect.`
-    );
-  }
-  if (meta.stagedExport !== null) {
-    return { kind: 'export', stagedExport: meta.stagedExport };
-  }
-  if (meta.stagedCollect !== null) {
-    return { kind: 'collect', stagedCollect: meta.stagedCollect };
-  }
-  return null;
+  return parseSettlementMetaForObject(
+    parseRawObjectForMeta(kind, spec, objectId, 'caller'),
+    rawMeta,
+    'caller'
+  );
 }
 
 /**
- * Complete stored-row serializer for `host_desired_objects.settlement_meta_json` (FORMAT-02, 0 optional keys).
- * Returns `null` only when an unprepared/sandbox/storage/transfer row has all empty initial fields.
+ * Complete stored-row serializer for `host_desired_objects.settlement_meta_json` (FORMAT-02).
+ * Every kind writes every closed field, including the three sent stamps; SQL NULL is never written.
  */
 export function serializeStoredSettlementMetaForDb(
   meta: StoredSettlementMeta
-): Record<string, unknown> | null {
+): Record<string, unknown> {
   const sentCommon = {
     runSentRevision: meta.runSentRevision,
     absentSentRevision: meta.absentSentRevision,
     forgetSentRevision: meta.forgetSentRevision,
-    refusedEvidence: [...meta.refusedEvidence],
+    refusedEvidence: meta.refusedEvidence.map((entry) => ({
+      seq: entry.seq,
+      epoch: entry.epoch,
+      reason: entry.reason,
+    })),
   };
-  const hasAnySentOrRefused =
-    meta.runSentRevision !== null ||
-    meta.absentSentRevision !== null ||
-    meta.forgetSentRevision !== null ||
-    meta.refusedEvidence.length > 0;
-
   if (meta.metaKind === 'image-prepared') {
     return {
       operation: meta.operation,
@@ -1489,22 +1602,9 @@ export function serializeStoredSettlementMetaForDb(
     };
   }
   if (meta.metaKind === 'image-unprepared') {
-    return hasAnySentOrRefused ? sentCommon : null;
+    return sentCommon;
   }
   if (meta.metaKind === 'sandbox') {
-    if (
-      !hasAnySentOrRefused &&
-      meta.originalExecutionRef === null &&
-      meta.attemptId === null &&
-      meta.createRequestId === null &&
-      meta.stopMode === null &&
-      !meta.idleDeleteReceiptRequired &&
-      !meta.bridgeCloseObligationRegistered &&
-      !meta.deleteObligationRegistered &&
-      meta.retainedExactStopProof === null
-    ) {
-      return null;
-    }
     return {
       originalExecutionRef:
         meta.originalExecutionRef !== null
@@ -1535,18 +1635,11 @@ export function serializeStoredSettlementMetaForDb(
     };
   }
   if (meta.metaKind === 'storage') {
-    if (!hasAnySentOrRefused && !meta.retirementInspection && meta.writerHold === null) {
-      return null;
-    }
     return {
       retirementInspection: meta.retirementInspection,
       writerHold: meta.writerHold,
       ...sentCommon,
     };
-  }
-  // transfer
-  if (!hasAnySentOrRefused && meta.stagedExport === null && meta.stagedCollect === null) {
-    return null;
   }
   return {
     stagedExport:
@@ -1663,49 +1756,98 @@ export function serializeStoredSettlementMeta(
 export function parseStoredDesiredObjectRow(
   row: typeof hostDesiredObjects.$inferSelect
 ): ParsedStoredDesiredObjectRow {
-  if (row.schemaVersion !== 1) {
-    throw new NanoHostDesiredObjectsRefusal(
+  const fault = (detail: string): NanoHostDesiredObjectsRefusal =>
+    new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained desired object ${row.objectId} has unsupported FORMAT-02 schema_version ${String(row.schemaVersion)}.`
+      `Retained desired object ${String(row.objectId)} ${detail}`
     );
+  if (row.schemaVersion !== 1) {
+    throw fault(`has unsupported FORMAT-02 schema_version ${String(row.schemaVersion)}.`);
+  }
+  if (
+    typeof row.targetId !== 'string' ||
+    row.targetId.length === 0 ||
+    typeof row.objectId !== 'string' ||
+    row.objectId.length === 0
+  ) {
+    throw fault('has an empty or non-text target_id or object_id.');
   }
   if (row.everContacted !== 0 && row.everContacted !== 1 && row.everContacted !== 2) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Retained desired object ${row.objectId} ever_contacted (${String(row.everContacted)}) is outside {0, 1, 2}.`
-    );
+    throw fault(`ever_contacted (${String(row.everContacted)}) is outside {0, 1, 2}.`);
   }
   if (
     typeof row.desiredRevision !== 'number' ||
     !Number.isSafeInteger(row.desiredRevision) ||
     row.desiredRevision < 1
   ) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Retained desired object ${row.objectId} has invalid desired_revision (${String(row.desiredRevision)}).`
-    );
+    throw fault(`has invalid desired_revision (${String(row.desiredRevision)}).`);
+  }
+  for (const [column, value] of [
+    ['created_at', row.createdAt],
+    ['updated_at', row.updatedAt],
+  ] as const) {
+    if (typeof value !== 'string' || value.length === 0) {
+      throw fault(`has an empty or non-text ${column}.`);
+    }
+  }
+  for (const [column, value] of [
+    ['settled_at', row.settledAt],
+    ['forgotten_at', row.forgottenAt],
+  ] as const) {
+    if (value !== null && (typeof value !== 'string' || value.length === 0)) {
+      throw fault(`has an invalid ${column}.`);
+    }
+  }
+  if (row.forgottenAt !== null && row.want !== 'forget') {
+    throw fault(`is closed (forgotten_at) with want ${String(row.want)}.`);
+  }
+  if (
+    row.originEpochId !== null &&
+    (typeof row.originEpochId !== 'string' || !isEntityId('hepoch', row.originEpochId))
+  ) {
+    throw fault('has an invalid origin_epoch_id.');
+  }
+  const observedEpoch: unknown = row.lastObservedEpoch;
+  const observedSeq: unknown = row.lastObservedSeq;
+  const observedAttempt: unknown = row.lastObservedAttempt;
+  if ((observedEpoch === null) !== (observedSeq === null)) {
+    throw fault('has a partial last_observed_{epoch,seq} coordinate.');
+  }
+  if (
+    observedEpoch !== null &&
+    (typeof observedEpoch !== 'string' || !isEntityId('hepoch', observedEpoch))
+  ) {
+    throw fault('has an invalid last_observed_epoch.');
+  }
+  if (
+    observedSeq !== null &&
+    (typeof observedSeq !== 'number' || !Number.isSafeInteger(observedSeq) || observedSeq < 1)
+  ) {
+    throw fault('has an invalid last_observed_seq.');
+  }
+  if (
+    observedAttempt !== null &&
+    (typeof observedAttempt !== 'number' ||
+      !Number.isSafeInteger(observedAttempt) ||
+      observedAttempt < 0 ||
+      observedEpoch === null)
+  ) {
+    throw fault('has an invalid last_observed_attempt.');
+  }
+  if (typeof row.specJson !== 'string') {
+    throw fault('spec_json is missing.');
   }
   let rawSpec: unknown;
   try {
     rawSpec = JSON.parse(row.specJson);
   } catch {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Retained desired object ${row.objectId} spec_json is not valid JSON.`
-    );
+    throw fault('spec_json is not valid JSON.');
   }
   if (!isPlainRecord(rawSpec)) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Retained desired object ${row.objectId} spec_json must be a JSON object.`
-    );
+    throw fault('spec_json must be a JSON object.');
   }
-  const actualSpecDigest = sha256CanonicalJson(rawSpec);
-  if (actualSpecDigest !== row.specDigest) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Retained desired object ${row.objectId} spec_json disagrees with its immutable spec_digest.`
-    );
+  if (sha256CanonicalJson(rawSpec) !== row.specDigest) {
+    throw fault('spec_json disagrees with its immutable spec_digest.');
   }
   const parsedObject = HostDesiredObjectSchema.safeParse({
     id: row.objectId,
@@ -1714,71 +1856,76 @@ export function parseStoredDesiredObjectRow(
     spec: rawSpec,
   });
   if (!parsedObject.success) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Retained desired object ${row.objectId} (${row.kind}) spec_json failed schema validation: ${parsedObject.error.issues[0]?.message ?? 'invalid spec'}.`
+    throw fault(
+      `(${String(row.kind)}) spec_json failed schema validation: ${parsedObject.error.issues[0]?.message ?? 'invalid spec'}.`
     );
   }
-  if (parsedObject.data.kind === 'sandbox') {
-    const s = parsedObject.data.spec;
-    if (s.incarnationId !== row.objectId || s.sandboxId !== s.incarnationId) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Retained Sandbox desired object ${row.objectId} spec identity disagrees with object_id.`
+  const object = parsedObject.data;
+  if (object.kind === 'sandbox') {
+    const s = object.spec;
+    if (
+      !isEntityId('sbxi', row.objectId) ||
+      s.incarnationId !== row.objectId ||
+      s.sandboxId !== row.objectId ||
+      s.backendSessionId !== row.objectId
+    ) {
+      throw fault(
+        'Sandbox spec identity (incarnationId, sandboxId, backendSessionId) disagrees with its sbxi object_id.'
       );
     }
     if (!isEntityId('hepoch', s.originPhysicalEpoch)) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Retained Sandbox desired object ${row.objectId} has invalid originPhysicalEpoch.`
-      );
+      throw fault('has an invalid Sandbox originPhysicalEpoch.');
     }
     if (row.originEpochId !== s.originPhysicalEpoch) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Retained Sandbox desired object ${row.objectId} origin_epoch_id disagrees with spec.originPhysicalEpoch.`
-      );
+      throw fault('origin_epoch_id disagrees with spec.originPhysicalEpoch.');
     }
   }
   let lastStatus: HostObjectStatus | null = null;
   if (row.lastStatusJson !== null) {
+    if (typeof row.lastStatusJson !== 'string') {
+      throw fault('last_status_json is not text.');
+    }
     let rawStatus: unknown;
     try {
       rawStatus = JSON.parse(row.lastStatusJson);
     } catch {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Retained desired object ${row.objectId} last_status_json is not valid JSON.`
-      );
+      throw fault('last_status_json is not valid JSON.');
     }
     const parsedStatus = HostObjectStatusSchema.safeParse(rawStatus);
     if (!parsedStatus.success) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Retained desired object ${row.objectId} last_status_json failed schema validation.`
-      );
+      throw fault('last_status_json failed schema validation.');
     }
     if (parsedStatus.data.id !== row.objectId || parsedStatus.data.kind !== row.kind) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Retained desired object ${row.objectId} last_status_json disagrees with object id or kind.`
-      );
+      throw fault('last_status_json disagrees with object id or kind.');
     }
     lastStatus = parsedStatus.data;
   }
-  const meta = parseStoredSettlementMetaJson(
-    row.kind,
-    rawSpec,
-    row.settlementMetaJson,
-    row.objectId
-  );
+  const meta = decodeSettlementMetaJson(object, row.settlementMetaJson);
   const contactLevel: 0 | 1 | 2 = row.everContacted;
-  const serializedMeta = serializeStoredSettlementMeta(meta);
+  // Cross-field FORMAT-02 invariants: the stamps, the exposure level and the status agree.
+  if (
+    (row.want === 'run' &&
+      (meta.absentSentRevision !== null || meta.forgetSentRevision !== null)) ||
+    (row.want === 'absent' && meta.forgetSentRevision !== null)
+  ) {
+    throw fault(`want ${row.want} carries a sent stamp for a later want.`);
+  }
+  if (lastStatus !== null && contactLevel !== 2) {
+    throw fault('carries last_status_json without Host contact (ever_contacted 2).');
+  }
+  if (
+    lastStatus !== null &&
+    lastStatus.phase === 'absent' &&
+    (row.want === 'run' ||
+      (lastStatus.proof.kind === 'never_started' && meta.absentSentRevision === null))
+  ) {
+    throw fault('carries an absence proof that its want and Absent send stamps cannot support.');
+  }
   const record: StoredNanoHostDesiredObject = {
     targetId: row.targetId,
     objectId: row.objectId,
-    kind: row.kind,
-    want: row.want,
+    kind: object.kind,
+    want: object.want,
     spec: rawSpec,
     specDigest: row.specDigest,
     desiredRevision: row.desiredRevision,
@@ -1786,7 +1933,7 @@ export function parseStoredDesiredObjectRow(
     contactLevel,
     hostReported: contactLevel === 2,
     originEpochId: row.originEpochId,
-    settlementMeta: serializedMeta,
+    settlementMeta: serializeStoredSettlementMeta(meta),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     lastObservedEpoch: row.lastObservedEpoch,
@@ -1796,7 +1943,7 @@ export function parseStoredDesiredObjectRow(
     settledAt: row.settledAt,
     forgottenAt: row.forgottenAt,
   };
-  return { record, meta, object: parsedObject.data };
+  return { record, meta, object };
 }
 
 /** Strictly decodes one `host_native_handoff_outbox` row (B-R1). Any corruption refuses. */
@@ -1814,6 +1961,26 @@ export function parseStoredOutboxRow(
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
       `Retained handoff outbox row ${row.handoffId} disagrees with canonical id ${expectedId}.`
+    );
+  }
+  if (row.state !== 'pending' && row.state !== 'completed') {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Retained handoff outbox row ${row.handoffId} has unknown state ${String(row.state)}.`
+    );
+  }
+  if (
+    typeof row.createdAt !== 'string' ||
+    row.createdAt.length === 0 ||
+    typeof row.originalKey !== 'string' ||
+    row.originalKey.length === 0 ||
+    typeof row.resultDigest !== 'string' ||
+    row.resultDigest.length === 0 ||
+    typeof row.projectionJson !== 'string'
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Retained handoff outbox row ${row.handoffId} has an empty or non-text key, digest, projection or created_at.`
     );
   }
   if (
@@ -1851,7 +2018,11 @@ export function parseStoredOutboxRow(
       );
     }
     const d = parsed.data;
-    if (d.requestId !== row.objectId || d.resultDigest !== row.resultDigest) {
+    if (
+      d.requestId !== row.objectId ||
+      d.resultDigest !== row.resultDigest ||
+      row.originalKey !== row.objectId
+    ) {
       throw new NanoHostDesiredObjectsRefusal(
         'nanohost_object_protocol_fault',
         `Retained image-prepared outbox row ${row.handoffId} projection disagrees with row keys.`
@@ -1892,6 +2063,17 @@ export function parseStoredOutboxRow(
         `Retained sandbox-runtime outbox row ${row.handoffId} projection_json is invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`
       );
     }
+    if (
+      row.originalKey !== parsed.data.deleteRequestId ||
+      parsed.data.receiptResult.requestId !== parsed.data.deleteRequestId ||
+      row.resultDigest !== sha256CanonicalJson(parsed.data.receiptResult) ||
+      parsed.data.receiptResult.incarnationId !== row.objectId
+    ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Retained sandbox-runtime outbox row ${row.handoffId} key or digest disagrees with its projection.`
+      );
+    }
     projection = {
       handoffKind: 'sandbox-runtime',
       deleteRequestId: parsed.data.deleteRequestId,
@@ -1904,6 +2086,15 @@ export function parseStoredOutboxRow(
       throw new NanoHostDesiredObjectsRefusal(
         'nanohost_object_protocol_fault',
         `Retained storage-binding outbox row ${row.handoffId} projection_json is invalid: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}.`
+      );
+    }
+    if (
+      parsed.data.originalKey !== row.originalKey ||
+      parsed.data.resultDigest !== row.resultDigest
+    ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Retained storage-binding outbox row ${row.handoffId} key or digest disagrees with its projection.`
       );
     }
     projection = {
@@ -2025,9 +2216,8 @@ export function doesRetainedExactStopCoverSandboxRequest(
     }
   }
   if (!proof) return false;
-  const parsedSpec = HostSandboxObjectSpecSchema.safeParse(record.spec);
-  if (!parsedSpec.success) return false;
-  const spec = parsedSpec.data;
+  // The record comes from the strict row decoder, which already parsed this Sandbox spec once.
+  const spec = record.spec as HostSandboxObjectSpec;
   if (
     proof.incarnationId !== record.objectId ||
     proof.incarnationId !== request.incarnationId ||
