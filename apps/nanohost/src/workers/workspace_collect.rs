@@ -148,7 +148,7 @@ pub trait CollectChecksFetcher: Send + Sync {
 #[derive(Clone)]
 pub struct H2CollectChecksFetcher {
     pub authority: String,
-    pub sender: crate::epoch_runtime::SessionSender,
+    pub sender: crate::session::SessionSender,
 }
 
 impl CollectChecksFetcher for H2CollectChecksFetcher {
@@ -187,7 +187,7 @@ pub trait CollectCandidateUploader: Send + Sync {
 #[derive(Clone)]
 pub struct H2CollectCandidateUploader {
     pub authority: String,
-    pub sender: crate::epoch_runtime::SessionSender,
+    pub sender: crate::session::SessionSender,
 }
 
 impl CollectCandidateUploader for H2CollectCandidateUploader {
@@ -230,7 +230,7 @@ impl TransferCollectWorkerDeps {
         docker_socket: PathBuf,
         persistent_volumes: PersistentVolumeStore,
         collection_scan_root: PathBuf,
-        h2_endpoint: Option<(&str, &crate::epoch_runtime::SessionSender)>,
+        h2_endpoint: Option<(&str, &crate::session::SessionSender)>,
     ) -> Self {
         let sandbox_client = Arc::new(super::file_transfer::OpenShellTransferClient {
             client,

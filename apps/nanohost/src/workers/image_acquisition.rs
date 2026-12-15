@@ -2289,7 +2289,7 @@ pub trait BuildInputFetcher: Send + Sync {
 #[derive(Clone)]
 pub struct H2BuildInputFetcher {
     pub authority: String,
-    pub sender: crate::epoch_runtime::SessionSender,
+    pub sender: crate::session::SessionSender,
 }
 
 impl BuildInputFetcher for H2BuildInputFetcher {
@@ -2334,7 +2334,7 @@ impl ImageWorkerDeps {
         persistent_volumes: PersistentVolumeStore,
         epoch_root: PathBuf,
         run_root: PathBuf,
-        h2_endpoint: Option<(&str, &crate::epoch_runtime::SessionSender)>,
+        h2_endpoint: Option<(&str, &crate::session::SessionSender)>,
     ) -> Self {
         let build_input_fetcher = h2_endpoint.map(|(auth, tx)| {
             Arc::new(H2BuildInputFetcher {

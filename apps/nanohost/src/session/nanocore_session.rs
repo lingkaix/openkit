@@ -23,10 +23,10 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::epoch_runtime::{MemberFailureSignal, SessionSender};
-use crate::exec_core::{ExecCtx, ExecDeadline};
+use crate::epoch_runtime::MemberFailureSignal;
+use crate::exec_core::{EpochCancelToken, ExecCtx, ExecDeadline};
 #[cfg(test)]
-use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
+use crate::exec_core::{OwnerBudget, SystemClock};
 
 tokio::task_local! {
     static MEMBER_FAILURE_WATCH: MemberFailureSignal;
@@ -1403,37 +1403,56 @@ pub struct SessionLiveness {
 struct SessionLivenessInner {
     closed: Arc<AtomicBool>,
     observation_active: Option<Arc<AtomicBool>>,
+    epoch_cancel: EpochCancelToken,
     failure_tx: tokio::sync::watch::Sender<Option<OuterSessionFailure>>,
 }
 
 impl SessionLiveness {
     fn new(observation_active: Option<Arc<AtomicBool>>) -> Self {
+        let epoch_cancel = MEMBER_FAILURE_WATCH
+            .try_with(MemberFailureSignal::epoch_cancel_token)
+            .unwrap_or_else(|_| EpochCancelToken::new());
         let (failure_tx, _) = tokio::sync::watch::channel(None);
         Self {
             inner: Arc::new(SessionLivenessInner {
                 closed: Arc::new(AtomicBool::new(false)),
                 observation_active,
+                epoch_cancel,
                 failure_tx,
             }),
         }
     }
 
+    fn sync_epoch_cancel_if_invalidated(&self) -> bool {
+        if self.inner.epoch_cancel.is_invalidated() {
+            self.trip(member_failure_terminal(None));
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
-        self.inner.closed.load(Ordering::SeqCst)
+        self.inner.closed.load(Ordering::SeqCst) || self.sync_epoch_cancel_if_invalidated()
     }
 
     pub fn closed_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.inner.closed)
     }
 
-    /// Monotonically trips the latch lock-free: clears observation availability, marks closed,
-    /// and wakes all `wait_closed()` observers (R2-4 P1 / C1).
+    fn epoch_cancel(&self) -> EpochCancelToken {
+        self.inner.epoch_cancel.clone()
+    }
+
+    /// Monotonically trips the level-triggered latch lock-free: clears observation availability,
+    /// marks closed, stores the end failure unconditionally via `send_replace` (so an end before
+    /// any subscriber is never lost), and wakes all `wait_closed()` observers (R2-4 P1 / C1).
     pub fn trip(&self, failure: OuterSessionFailure) {
         if let Some(active) = &self.inner.observation_active {
             active.store(false, Ordering::Release);
         }
         if !self.inner.closed.swap(true, Ordering::SeqCst) {
-            let _ = self.inner.failure_tx.send(Some(failure));
+            self.inner.failure_tx.send_replace(Some(failure));
         }
     }
 
@@ -1458,18 +1477,34 @@ impl SessionLiveness {
         )
     }
 
+    /// Level-triggered wait: registers the watch subscriber BEFORE reading current state so an
+    /// end before or concurrent with subscription is never lost (R2-4 P1).
     pub async fn wait_closed(&self, generation: u64) -> OuterSessionFailure {
         let mut rx = self.inner.failure_tx.subscribe();
-        let _ = rx.wait_for(|value| value.is_some()).await;
-        rx.borrow().clone().unwrap_or_else(|| {
-            OuterSessionFailure::reconnect(
-                OuterSessionStage::Connect,
-                OuterSessionOperation::None,
-                None,
-                "outer-session physical connection closed",
-                Some(generation),
-            )
-        })
+        if let Some(failure) = self.closed_failure(generation) {
+            return failure;
+        }
+        if let Some(failure) = rx.borrow_and_update().clone() {
+            return failure;
+        }
+        tokio::select! {
+            biased;
+            () = self.inner.epoch_cancel.wait_invalidated() => {
+                self.sync_epoch_cancel_if_invalidated();
+                self.closed_failure(generation).unwrap_or_else(|| member_failure_terminal(Some(generation)))
+            }
+            res = rx.wait_for(|value| value.is_some()) => {
+                res.ok().and_then(|value| value.clone()).unwrap_or_else(|| {
+                    OuterSessionFailure::reconnect(
+                        OuterSessionStage::Connect,
+                        OuterSessionOperation::None,
+                        None,
+                        "outer-session physical connection closed",
+                        Some(generation),
+                    )
+                })
+            }
+        }
     }
 }
 
@@ -1556,6 +1591,128 @@ impl Drop for EstablishedOuterSession {
     }
 }
 
+/// Generation-bound outer H2 request sender gated by the session's monotonic liveness latch
+/// and Epoch member-failure cancel token (R2-4 P3 / C2).
+///
+/// Constructible ONLY by `EstablishedOuterSession::admit_connected_session` (private constructor
+/// `SessionSender::new` + private fields); raw `h2::client::SendRequest` never leaves
+/// `session::nanocore_session`.
+#[derive(Clone)]
+pub struct SessionSender {
+    sender: h2::client::SendRequest<Bytes>,
+    closed: Arc<AtomicBool>,
+    epoch_cancel: EpochCancelToken,
+}
+
+impl SessionSender {
+    /// Private constructor — callable ONLY inside `session::nanocore_session::admit_connected_session`.
+    fn new(
+        sender: h2::client::SendRequest<Bytes>,
+        closed: Arc<AtomicBool>,
+        epoch_cancel: EpochCancelToken,
+    ) -> Self {
+        Self {
+            sender,
+            closed,
+            epoch_cancel,
+        }
+    }
+
+    /// Returns `true` once the owning session generation's liveness latch has tripped OR the
+    /// owning Epoch's member-failure token has invalidated.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.epoch_cancel.is_invalidated()
+    }
+
+    /// Admits one outer H2 request ONLY while the owning session generation is live (R2-4 C2).
+    /// Re-checks liveness after H2 stream capacity becomes ready and before headers are sent;
+    /// raw `h2::client::SendRequest` never escapes `session::nanocore_session`.
+    async fn send_request_if_live(
+        &self,
+        request: Request<()>,
+        end_of_stream: bool,
+    ) -> Result<(h2::client::ResponseFuture, h2::SendStream<Bytes>), &'static str> {
+        if self.is_closed() {
+            return Err("outer session closed");
+        }
+        let mut ready = self
+            .sender
+            .clone()
+            .ready()
+            .await
+            .map_err(|_| "outer session connection closed")?;
+        if self.is_closed() {
+            return Err("outer session closed");
+        }
+        ready
+            .send_request(request, end_of_stream)
+            .map_err(|_| "outer session send failed")
+    }
+    /// Binds `route_projection` ONLY while this session sender's monotonic liveness latch is open
+    /// (R2-4 P3 / C2). Raw `h2::client::SendRequest` never leaves `session::nanocore_session`.
+    pub fn bind_route(
+        &self,
+        generation: u64,
+        authority: &str,
+        route_projection: &OuterRouteProjection,
+    ) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let sender = self.clone();
+        route_projection.bind_transport(
+            generation,
+            authority,
+            Arc::clone(&self.closed),
+            self.epoch_cancel.clone(),
+            move |request, end_of_stream| {
+                let sender = sender.clone();
+                async move { sender.send_request_if_live(request, end_of_stream).await }
+            },
+        )
+    }
+}
+
+impl EstablishedOuterSession {
+    /// Single sealed admission gate (R2-4 P3 / C1 / C2): reads the level-triggered latch and
+    /// `member_failure` as live, emits `ControlEvent::SessionConnected`, mints `SessionSender`
+    /// via its private constructor keeping raw `h2::client::SendRequest` private to
+    /// `session::nanocore_session`, and returns `(SessionSender, connect_actions)`.
+    pub fn admit_connected_session(
+        &self,
+        control: &mut crate::exec_core::HostControl,
+        member_failure: &MemberFailureSignal,
+        physical_epoch: String,
+        receipt_store_id: String,
+        now: std::time::Instant,
+    ) -> Result<(SessionSender, Vec<crate::exec_core::ControlAction>), OuterSessionFailure> {
+        if member_failure.is_failed() {
+            let failure = member_failure_terminal(Some(self.generation));
+            self.liveness.trip(failure.clone());
+            return Err(failure);
+        }
+        if let Some(failure) = self.liveness.closed_failure(self.generation) {
+            return Err(failure.with_reconnect_after(Some(self.generation)));
+        }
+        #[cfg(test)]
+        crate::exec_core::test_points::record_session_connected_generation(self.generation);
+        let connect_actions = control.step(
+            crate::exec_core::ControlEvent::SessionConnected {
+                physical_epoch,
+                connection_generation: self.generation,
+                receipt_store_id,
+            },
+            now,
+        );
+        let sender = SessionSender::new(
+            self.sender.clone(),
+            self.liveness.closed_flag(),
+            self.liveness.epoch_cancel(),
+        );
+        Ok((sender, connect_actions))
+    }
+}
+
 impl EstablishedOuterSession {
     /// Returns `true` once this session generation has ended for any cause.
     pub fn is_closed(&self) -> bool {
@@ -1568,20 +1725,9 @@ impl EstablishedOuterSession {
     }
 
     /// Trips the session liveness latch for any non-H2 end cause (HTTP 503, reconnect, failure,
-    /// local close) so no new request is admitted on this generation (R2-4 C1).
+    /// member exit, local close) so no new request is admitted on this generation (R2-4 C1).
     pub fn trip_closed(&self, failure: OuterSessionFailure) {
         self.liveness.trip(failure);
-    }
-
-    /// Returns a latch-gated `SessionSender` ONLY while this session is live (R2-4 P3 / C2).
-    pub fn live_session_sender(&self) -> Result<SessionSender, OuterSessionFailure> {
-        if let Some(failure) = self.liveness.closed_failure(self.generation) {
-            return Err(failure);
-        }
-        Ok(SessionSender::from_session_parts(
-            self.sender.clone(),
-            self.liveness.closed_flag(),
-        ))
     }
 
     /// Awaits closure on the lock-free monotonic `SessionLiveness` watch (R2-4 P1 / P3).
@@ -2547,24 +2693,16 @@ async fn exchange_objects_inner(
                 "object exchange request invalid",
             )
         })?;
-    let mut ready = sender.ready_for_request().await.map_err(|_| {
-        OuterSessionFailure::reconnect(
-            OuterSessionStage::Poll,
-            OuterSessionOperation::None,
-            None,
-            "object exchange connection closed",
-            None,
-        )
-    })?;
-    let (response, mut request_body) = ready.send_request(request, false).map_err(|_| {
-        OuterSessionFailure::reconnect(
-            OuterSessionStage::Poll,
-            OuterSessionOperation::None,
-            None,
-            "object exchange send failed",
-            None,
-        )
-    })?;
+    let (response, mut request_body) =
+        sender.send_request_if_live(request, false).await.map_err(|_| {
+            OuterSessionFailure::reconnect(
+                OuterSessionStage::Poll,
+                OuterSessionOperation::None,
+                None,
+                "object exchange connection closed",
+                None,
+            )
+        })?;
     OuterRouteProjection::send_h2_bytes(&mut request_body, Bytes::from(body_text), true)
         .await
         .map_err(|_| {
@@ -2706,13 +2844,10 @@ async fn fetch_object_build_input(
         .map_err(|_| "image.build input request invalid")?;
     #[cfg(test)]
     crate::exec_core::test_points::hit_build_input_before_send_async().await;
-    let mut ready = sender
-        .ready_for_request()
+    let (response, mut request_body) = sender
+        .send_request_if_live(request, false)
         .await
         .map_err(|_| "image.build input connection closed")?;
-    let (response, mut request_body) = ready
-        .send_request(request, false)
-        .map_err(|_| "image.build input request send failed")?;
     request_body
         .send_data(Bytes::from(body), true)
         .map_err(|_| "image.build input request body send failed")?;
@@ -2842,13 +2977,10 @@ async fn fetch_transfer_import_bytes_inner(
         .header("content-type", "application/json")
         .body(())
         .map_err(|_| "transfer.import request invalid")?;
-    let mut ready = sender
-        .ready_for_request()
+    let (response, mut request_body) = sender
+        .send_request_if_live(request, false)
         .await
         .map_err(|_| "transfer.import connection closed")?;
-    let (response, mut request_body) = ready
-        .send_request(request, false)
-        .map_err(|_| "transfer.import request send failed")?;
     request_body
         .send_data(Bytes::from(body), true)
         .map_err(|_| "transfer.import request body send failed")?;
@@ -3174,13 +3306,10 @@ async fn upload_transfer_export_bytes(
         .header(BYTE_LENGTH_HEADER, result.byte_length().to_string())
         .body(())
         .map_err(|_| "transfer.export request invalid")?;
-    let mut ready = sender
-        .ready_for_request()
+    let (response, mut request_body) = sender
+        .send_request_if_live(request, false)
         .await
         .map_err(|_| "transfer.export connection closed")?;
-    let (response, mut request_body) = ready
-        .send_request(request, false)
-        .map_err(|_| "transfer.export request send failed")?;
     let mut offset = 0_u64;
     let mut buffer = [0_u8; FILE_DATA_APPLICATION_CHUNK_BYTES];
     while offset < result.byte_length() {
@@ -3253,13 +3382,10 @@ async fn fetch_transfer_collect_checks(
         .header("content-type", "application/json")
         .body(())
         .map_err(|_| "transfer.collect checks request invalid")?;
-    let mut ready = sender
-        .ready_for_request()
+    let (response, mut request_body) = sender
+        .send_request_if_live(request, false)
         .await
         .map_err(|_| "transfer.collect checks connection closed")?;
-    let (response, mut request_body) = ready
-        .send_request(request, false)
-        .map_err(|_| "transfer.collect checks send failed")?;
     request_body
         .send_data(Bytes::from(body), true)
         .map_err(|_| "transfer.collect checks body send failed")?;
@@ -3351,13 +3477,10 @@ async fn upload_transfer_collect_candidate_inner(
         let request = builder
             .body(())
             .map_err(|_| "transfer.collect candidate request invalid")?;
-        let mut ready = sender
-            .ready_for_request()
+        let (response, mut request_body) = sender
+            .send_request_if_live(request, false)
             .await
             .map_err(|_| "transfer.collect candidate connection closed")?;
-        let (response, mut request_body) = ready
-            .send_request(request, false)
-            .map_err(|_| "transfer.collect candidate send failed")?;
         let length = result.body_len();
         let mut offset = 0_u64;
         tokio::pin!(response);
@@ -4440,6 +4563,25 @@ mod tests {
 
     const TEST_IMPORT_INCARNATION: &str = "sbxi_018f1234-5678-7abc-8123-456789abcdef";
 
+    fn bind_projection_for_test(
+        projection: &OuterRouteProjection,
+        generation: u64,
+        authority: &str,
+        sender: h2::client::SendRequest<Bytes>,
+    ) {
+        let wrapped = SessionSender::for_test(sender);
+        projection.bind_transport(
+            generation,
+            authority,
+            Arc::new(AtomicBool::new(false)),
+            EpochCancelToken::new(),
+            move |request, end_of_stream| {
+                let wrapped = wrapped.clone();
+                async move { wrapped.send_request_if_live(request, end_of_stream).await }
+            },
+        );
+    }
+
     /// Provider metadata framing must not become credential bytes or implicit native authority.
     #[tokio::test]
     async fn provider_import_prefix_preserves_sealed_material_and_rejects_unknown_authority() {
@@ -5310,7 +5452,7 @@ mod tests {
                 .await
                 .expect("outer client");
             let outer_driver = tokio::spawn(outer_connection);
-            projection.bind(1, "http://core.test", SessionSender::for_test(outer_sender));
+            bind_projection_for_test(&projection, 1, "http://core.test", outer_sender);
             let (nested_client_io, nested_server_io) = tokio::io::duplex(1024 * 1024);
             let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
             let nested_server = tokio::spawn(async move {
@@ -5405,7 +5547,7 @@ mod tests {
             });
             let (outer_sender, outer_connection) = h2::client::handshake(outer_client_io).await.unwrap();
             let outer_driver = tokio::spawn(outer_connection);
-            projection.bind(1, "http://core.test", SessionSender::for_test(outer_sender));
+            bind_projection_for_test(&projection, 1, "http://core.test", outer_sender);
             let mut clients = Vec::new();
             let mut tasks = Vec::new();
             let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -5511,7 +5653,7 @@ mod tests {
             let (outer_sender, outer_connection) = h2::client::handshake(outer_client_io)
                 .await.unwrap();
             let outer_driver = tokio::spawn(outer_connection);
-            projection.bind(1, "http://core.test", SessionSender::for_test(outer_sender));
+            bind_projection_for_test(&projection, 1, "http://core.test", outer_sender);
             let (client_io, server_io) = tokio::io::duplex(64 * 1024);
             let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
             let nested_server = tokio::spawn(async move {
@@ -5614,11 +5756,7 @@ mod tests {
             .await
             .expect("outer client handshake");
         tokio::spawn(outer_connection);
-        projection.bind(
-            1,
-            "http://predecessor.test",
-            SessionSender::for_test(outer_sender.clone()),
-        );
+        bind_projection_for_test(&projection, 1, "http://predecessor.test", outer_sender.clone());
 
         let (nested_client_io, nested_server_io) = tokio::io::duplex(4096);
         let projection_for_route = projection.clone();
@@ -5662,11 +5800,7 @@ mod tests {
             .expect("nested body send");
         outer_seen_rx.await.expect("outer route acceptance");
 
-        projection.bind(
-            2,
-            "http://successor.test",
-            SessionSender::for_test(outer_sender),
-        );
+        bind_projection_for_test(&projection, 2, "http://successor.test", outer_sender);
 
         let route_result =
             tokio::time::timeout(std::time::Duration::from_millis(100), nested_server)

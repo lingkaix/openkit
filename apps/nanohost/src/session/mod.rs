@@ -9,7 +9,7 @@ mod fixtures;
 
 pub(crate) use nanocore_session::{
     EstablishedOuterSession, OuterSessionDisposition, OuterSessionFailure, OuterSessionOperation,
-    OuterSessionStage, RawImportEntry, TlsTrustMaterial, VerifiedSessionTransport,
+    OuterSessionStage, RawImportEntry, SessionSender, TlsTrustMaterial, VerifiedSessionTransport,
     scope_member_failure,
 };
 #[cfg(test)]

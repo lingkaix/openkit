@@ -12,7 +12,20 @@ use crate::exec_core::CredentialSelectionContext;
 
 use super::{
     CredentialPresentationOutcome, EstablishedOuterSession, OuterSessionFailure, RawImportEntry,
+    SessionSender,
 };
+
+impl SessionSender {
+    /// Wraps a raw test H2 sender in an open `SessionSender` for unit/boundary fixtures.
+    #[allow(dead_code)]
+    pub(crate) fn for_test(sender: h2::client::SendRequest<Bytes>) -> Self {
+        Self::new(
+            sender,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            crate::exec_core::EpochCancelToken::new(),
+        )
+    }
+}
 
 impl EstablishedOuterSession {
     pub(crate) async fn run_outer_session_fixture<IO, R, D, F>(
@@ -57,7 +70,7 @@ impl EstablishedOuterSession {
     ) -> Result<(RawImportEntry, Option<serde_json::Value>), &'static str> {
         super::fetch_transfer_import_bytes(
             authority,
-            &crate::epoch_runtime::SessionSender::for_test(sender.clone()),
+            &super::SessionSender::for_test(sender.clone()),
             object_id,
             staging_root,
             seal_on_complete,
@@ -72,7 +85,7 @@ impl EstablishedOuterSession {
     ) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
         super::exchange_objects_inner(
             authority,
-            &crate::epoch_runtime::SessionSender::for_test(sender.clone()),
+            &super::SessionSender::for_test(sender.clone()),
             inventory,
         )
         .await

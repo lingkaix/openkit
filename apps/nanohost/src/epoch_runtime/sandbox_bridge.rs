@@ -35,7 +35,7 @@ use crate::contract::{
 use crate::exec_core::{FileStage, VerifiedFile};
 use super::fault::{WatchedTask, record_task_abort};
 #[cfg(test)]
-use super::route_projection::{OuterRouteProjection, SessionSender};
+use super::route_projection::OuterRouteProjection;
 
 pub const FORWARD_FRAME_CHANNEL_CAPACITY: usize = 4;
 const PRODUCED_FACT_CAPACITY_BYTES: usize = 8 * 1024 * 1024;
@@ -1141,10 +1141,23 @@ mod tests {
                 });
                 let (outer_sender, outer_connection) = h2::client::handshake(outer_client_io).await.unwrap();
                 let outer_driver = tokio::spawn(outer_connection);
-                projection.bind(
+                projection.bind_transport(
                     1,
                     "http://core.test",
-                    super::SessionSender::for_test(outer_sender),
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    crate::exec_core::EpochCancelToken::new(),
+                    move |request, end_of_stream| {
+                        let outer_sender = outer_sender.clone();
+                        async move {
+                            let mut ready = outer_sender
+                                .ready()
+                                .await
+                                .map_err(|_| "outer session connection closed")?;
+                            ready
+                                .send_request(request, end_of_stream)
+                                .map_err(|_| "outer session send failed")
+                        }
+                    },
                 );
 
                 // Reuse the stock-frame adapter and in-memory H2 facilities from the admission regression below.

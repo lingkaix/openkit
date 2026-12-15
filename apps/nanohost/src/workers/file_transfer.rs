@@ -134,7 +134,7 @@ pub trait TransferImportFetcher: Send + Sync {
 #[derive(Clone)]
 pub struct H2TransferImportFetcher {
     pub authority: String,
-    pub sender: crate::epoch_runtime::SessionSender,
+    pub sender: crate::session::SessionSender,
 }
 
 impl TransferImportFetcher for H2TransferImportFetcher {
@@ -178,7 +178,7 @@ pub trait TransferExportUploader: Send + Sync {
 #[derive(Clone)]
 pub struct H2TransferExportUploader {
     pub authority: String,
-    pub sender: crate::epoch_runtime::SessionSender,
+    pub sender: crate::session::SessionSender,
 }
 
 impl TransferExportUploader for H2TransferExportUploader {
@@ -494,7 +494,7 @@ impl TransferImportWorkerDeps {
         owner_bridge: super::sandbox_worker::OwnerControlBridge,
         file_staging_root: PathBuf,
         vault: StandingResourceVault,
-        h2_endpoint: Option<(&str, &crate::epoch_runtime::SessionSender)>,
+        h2_endpoint: Option<(&str, &crate::session::SessionSender)>,
     ) -> Self {
         let sandbox_client = Arc::new(OpenShellTransferClient {
             client,
@@ -532,7 +532,7 @@ impl TransferExportWorkerDeps {
         physical_epoch: String,
         docker_socket: PathBuf,
         file_staging_root: PathBuf,
-        h2_endpoint: Option<(&str, &crate::epoch_runtime::SessionSender)>,
+        h2_endpoint: Option<(&str, &crate::session::SessionSender)>,
     ) -> Self {
         let sandbox_client = Arc::new(OpenShellTransferClient {
             client,

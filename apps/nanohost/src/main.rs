@@ -746,7 +746,7 @@ impl SessionControlLoop {
         &mut self,
         actions: Vec<ControlAction>,
         authority: Option<&str>,
-        sender: Option<&epoch_runtime::SessionSender>,
+        sender: Option<&session::SessionSender>,
     ) -> Result<bool, OuterSessionFailure> {
         let mut should_exchange = false;
         let mut queue = std::collections::VecDeque::from(actions);
@@ -1213,7 +1213,7 @@ impl SessionControlLoop {
         &mut self,
         msg: workers::ControlPublicationMsg,
         authority: Option<&str>,
-        sender: Option<&epoch_runtime::SessionSender>,
+        sender: Option<&session::SessionSender>,
     ) -> Result<bool, OuterSessionFailure> {
         self.drain_receipt_index_updates();
         let actions =
@@ -1225,7 +1225,7 @@ impl SessionControlLoop {
         &mut self,
         notice: AttemptExitNotice,
         authority: Option<&str>,
-        sender: Option<&epoch_runtime::SessionSender>,
+        sender: Option<&session::SessionSender>,
     ) -> Result<bool, OuterSessionFailure> {
         self.drain_receipt_index_updates();
         let actions = self
@@ -1237,7 +1237,7 @@ impl SessionControlLoop {
     fn handle_tick(
         &mut self,
         authority: Option<&str>,
-        sender: Option<&epoch_runtime::SessionSender>,
+        sender: Option<&session::SessionSender>,
     ) -> Result<bool, OuterSessionFailure> {
         self.reap_finished_cleanup_tasks();
         self.drain_receipt_index_updates();
@@ -1371,7 +1371,7 @@ impl SessionControlLoop {
         &mut self,
         member_failure: &MemberFailureSignal,
         established: &session::EstablishedOuterSession,
-        connected: Option<(&str, &epoch_runtime::SessionSender)>,
+        connected: Option<(&str, &session::SessionSender)>,
         rx: &mut tokio::sync::oneshot::Receiver<T>,
     ) -> Result<(T, bool), DriveInterrupt> {
         let authority = connected.map(|(auth, _)| auth);
@@ -1380,7 +1380,15 @@ impl SessionControlLoop {
         loop {
             tokio::select! {
                 biased;
-                () = member_failure.cancelled() => return Err(DriveInterrupt::MemberFailed),
+                () = member_failure.cancelled() => {
+                    established.trip_closed(OuterSessionFailure::terminal(
+                        OuterSessionStage::Poll,
+                        OuterSessionOperation::None,
+                        None,
+                        "nanohost epoch member failed",
+                    ));
+                    return Err(DriveInterrupt::MemberFailed);
+                }
                 closed = established.wait_closed() => {
                     return Err(DriveInterrupt::ConnectionClosed(closed));
                 }
@@ -1418,7 +1426,7 @@ impl SessionControlLoop {
 fn drain_object_events(
     session_loop: &mut SessionControlLoop,
     authority: Option<&str>,
-    sender: Option<&epoch_runtime::SessionSender>,
+    sender: Option<&session::SessionSender>,
 ) -> Result<bool, OuterSessionFailure> {
     let mut should_exchange = false;
     while let Ok(msg) = session_loop.owner_rx.try_recv() {
@@ -1434,16 +1442,18 @@ fn drain_object_events(
     Ok(should_exchange)
 }
 
-/// Sealed session admission boundary (R2-4 P3 / C2): `admit_connected_session` is the SOLE
-/// constructor of `ConnectedSession` and the SOLE emitter of `ControlEvent::SessionConnected`.
+/// Sealed session admission handle (R2-4 P3 / C1 / C2): `SessionControlLoop::admit_connected_session`
+/// is the SOLE constructor of `ConnectedSession`, delegating `ControlEvent::SessionConnected` and
+/// private `SessionSender::new` construction to `EstablishedOuterSession::admit_connected_session`.
 mod connected_session {
-    use crate::epoch_runtime::{OuterRouteProjection, SessionSender};
-    use crate::exec_core::{Clock, ControlEvent};
-    use crate::session::{EstablishedOuterSession, OuterSessionFailure};
+    use crate::epoch_runtime::{MemberFailureSignal, OuterRouteProjection};
+    use crate::exec_core::Clock;
+    use crate::session::{
+        EstablishedOuterSession, OuterSessionFailure, OuterSessionOperation, OuterSessionStage,
+        SessionSender,
+    };
     use crate::{SessionControlLoop, drain_object_events};
 
-    /// Capability proving an outer session passed pre-connect drain, checked its liveness latch,
-    /// and emitted `ControlEvent::SessionConnected`. Sole accessor for `.sender()` and `.bind_route()`.
     pub(super) struct ConnectedSession<'a> {
         established: &'a EstablishedOuterSession,
         sender: SessionSender,
@@ -1476,17 +1486,20 @@ mod connected_session {
             if self.established.is_closed() {
                 return false;
             }
-            route_projection.bind(self.generation(), self.authority, self.sender.clone())
+            self.sender
+                .bind_route(self.generation(), self.authority, route_projection)
         }
     }
 
     impl SessionControlLoop {
-        /// Runs pre-connect drain and tick with `(None, None)` sender, verifies `!is_closed()`,
-        /// mints `SessionSender`, emits `ControlEvent::SessionConnected`, and returns
-        /// `(ConnectedSession, exchange_due)`.
+        /// Runs pre-connect drain and tick with `(None, None)` sender, verifies member/session
+        /// liveness, delegates to `EstablishedOuterSession::admit_connected_session` (the SOLE
+        /// `ControlEvent::SessionConnected` emitter and `SessionSender` constructor), and applies
+        /// connect actions (R2-4 P3 / C1 / C2).
         pub(super) fn admit_connected_session<'a>(
             &mut self,
             established: &'a EstablishedOuterSession,
+            member_failure: &MemberFailureSignal,
             authority: &'a str,
             physical_epoch: String,
             receipt_store_id: String,
@@ -1499,30 +1512,37 @@ mod connected_session {
             let _ = self
                 .handle_tick(None, None)
                 .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
-            let sender = established
-                .live_session_sender()
-                .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
-            #[cfg(test)]
-            crate::exec_core::test_points::record_session_connected_generation(generation);
-            let connect_actions = self.control.step(
-                ControlEvent::SessionConnected {
-                    physical_epoch,
-                    connection_generation: generation,
-                    receipt_store_id,
-                },
+            if member_failure.is_failed() {
+                let failure = OuterSessionFailure::terminal(
+                    OuterSessionStage::Connect,
+                    OuterSessionOperation::None,
+                    None,
+                    "nanohost epoch member failed",
+                )
+                .with_reconnect_after(Some(generation));
+                established.trip_closed(failure.clone());
+                return Err(failure);
+            }
+            let (sender, connect_actions) = established.admit_connected_session(
+                &mut self.control,
+                member_failure,
+                physical_epoch,
+                receipt_store_id,
                 self.clock.now(),
-            );
+            )?;
+            let connected = ConnectedSession {
+                established,
+                sender,
+                authority,
+            };
             let exchange_due = self
-                .apply_control_actions(connect_actions, Some(authority), Some(&sender))
-                .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
-            Ok((
-                ConnectedSession {
-                    established,
-                    sender,
-                    authority,
-                },
-                exchange_due,
-            ))
+                .apply_control_actions(connect_actions, Some(authority), Some(connected.sender()))
+                .map_err(|failure| {
+                    let failure = failure.with_reconnect_after(Some(generation));
+                    connected.trip_closed(failure.clone());
+                    failure
+                })?;
+            Ok((connected, exchange_due))
         }
     }
 }
@@ -1643,6 +1663,9 @@ mod local_work {
                     .with_reconnect_after(Some(generation)))
                 }
                 Err(DriveInterrupt::MemberFailed) => {
+                    established.trip_closed(
+                        readiness_member_failure().with_reconnect_after(Some(generation)),
+                    );
                     #[cfg(test)]
                     crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
                     let fault = coordinator.wait().await;
@@ -1684,9 +1707,12 @@ mod local_work {
                         ));
                     }
                     Err(None) => {
+                        established.trip_closed(
+                            readiness_member_failure().with_reconnect_after(Some(generation)),
+                        );
                         #[cfg(test)]
-                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
-                    let fault = coordinator.wait().await;
+                        crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                        let fault = coordinator.wait().await;
                         return Err(attach_member_failure(
                             readiness_member_failure().with_reconnect_after(Some(generation)),
                             fault,
@@ -1837,6 +1863,9 @@ mod local_work {
                     }
                 }
                 Err(DriveInterrupt::MemberFailed) => {
+                    established.trip_closed(
+                        readiness_member_failure().with_reconnect_after(Some(generation)),
+                    );
                     #[cfg(test)]
                     crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
                     let fault = coordinator.wait().await;
@@ -2027,21 +2056,18 @@ async fn run_object_exchange(
     {
         Ok(pair) => pair,
         Err(DriveInterrupt::MemberFailed) => {
+            let member_failure_end = OuterSessionFailure::terminal(
+                OuterSessionStage::Poll,
+                OuterSessionOperation::None,
+                None,
+                "nanohost epoch member failed",
+            );
+            connected.trip_closed(member_failure_end.clone());
             #[cfg(test)]
             crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
             let fault = coordinator.wait().await;
             session_loop.close_epoch_off_loop("nanohost epoch member failed");
-            let failure = attach_member_failure(
-                OuterSessionFailure::terminal(
-                    OuterSessionStage::Poll,
-                    OuterSessionOperation::None,
-                    None,
-                    "nanohost epoch member failed",
-                ),
-                fault,
-            );
-            connected.trip_closed(failure.clone());
-            return Err(failure);
+            return Err(attach_member_failure(member_failure_end, fault));
         }
         Err(DriveInterrupt::ConnectionClosed(closed)) => {
             let failure = closed.with_reconnect_after(Some(generation));
@@ -2631,6 +2657,7 @@ async fn run_sessions(
                 // and mints `ConnectedSession` (sole accessor for `.sender()` and `.bind_route()`).
                 let (connected, mut exchange_due) = match session_loop.admit_connected_session(
                     &established,
+                    &member_failure,
                     authority,
                     physical_epoch.clone(),
                     receipt_store_id.clone(),
@@ -2638,6 +2665,13 @@ async fn run_sessions(
                     Ok(pair) => pair,
                     Err(err) => {
                         established.trip_closed(err.clone());
+                        if member_failure.is_failed() {
+                            #[cfg(test)]
+                            crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                            let fault = coordinator.wait().await;
+                            session_loop.close_epoch_off_loop("nanohost epoch member failed");
+                            return Err(attach_member_failure(err, fault));
+                        }
                         return Err(err);
                     }
                 };
@@ -2696,21 +2730,18 @@ async fn run_sessions(
                     tokio::select! {
                         biased;
                         () = member_failure.cancelled() => {
-                            #[cfg(test)]
-                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
-                    let fault = coordinator.wait().await;
-                            session_loop.close_epoch_off_loop("nanohost epoch member failed");
-                            let failure = attach_member_failure(
-                                OuterSessionFailure::terminal(
-                                    OuterSessionStage::Poll,
-                                    OuterSessionOperation::None,
-                                    None,
-                                    "nanohost epoch member failed",
-                                ),
-                                fault,
+                            let member_failure_end = OuterSessionFailure::terminal(
+                                OuterSessionStage::Poll,
+                                OuterSessionOperation::None,
+                                None,
+                                "nanohost epoch member failed",
                             );
-                            connected.trip_closed(failure.clone());
-                            return Err(failure);
+                            connected.trip_closed(member_failure_end.clone());
+                            #[cfg(test)]
+                            crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                            let fault = coordinator.wait().await;
+                            session_loop.close_epoch_off_loop("nanohost epoch member failed");
+                            return Err(attach_member_failure(member_failure_end, fault));
                         }
                         closed = connected.established().wait_closed() => {
                             return Err(closed);

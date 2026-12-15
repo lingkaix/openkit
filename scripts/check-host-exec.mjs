@@ -502,12 +502,13 @@ function check(file, source, graph, allows = approvals) {
       'spawn_sandbox_create is restricted to Sandbox StartObject dispatch'
     );
   }
-  // R2-4 static rules: lock-free H2 driver, ConnectedSession gate, SessionSender, bounded diagnostics,
-  // and local-writer-only join boundary.
+  // R2-4 static rules: lock-free level-triggered SessionLiveness, sealed ConnectedSession /
+  // SessionSender admission in session::nanocore_session (raw h2::client::SendRequest never leaves
+  // session), bounded diagnostics, and local-writer-only join boundary.
   reject(
     'SC3',
-    /\b(?:close_watch_abort|close_rx_mut|await_io_result)\b/g,
-    'legacy close_watch / close_rx / optional-close await is forbidden; use SessionLiveness'
+    /\b(?:close_watch_abort|close_rx_mut|await_io_result|live_session_sender|ready_for_request|from_session_parts|from_admitted_session)\b/g,
+    'legacy close_watch / close_rx / optional-close await / raw SendRequest escape is forbidden'
   );
   for (const m of text.matchAll(/\bspawn_epoch_standing_task\s*\(/g)) {
     const paren = m.index + m[0].length - 1;
@@ -521,41 +522,65 @@ function check(file, source, graph, allows = approvals) {
     if (/"(?:session\.reconnect_diag|inspection\.clear)"/.test(raw))
       flag('MG4', m.index, 'diagnostic writes and inspection drops must never use EPOCH_BLOCKING_TX');
   }
-  if (!['session/nanocore_session.rs', 'epoch_runtime/route_projection.rs'].includes(file)) {
-    reject(
-      'SC3',
-      /\bSessionSender\s*::\s*from_session_parts\b/g,
-      'SessionSender::from_session_parts is restricted to session::nanocore_session'
-    );
-  }
-  if (
-    [
-      'workers/image_acquisition.rs',
-      'workers/file_transfer.rs',
-      'workers/workspace_collect.rs',
-      'main.rs',
-    ].includes(file)
-  ) {
+  if (file !== 'session/nanocore_session.rs') {
     reject(
       'SC3',
       /\bh2\s*::\s*client\s*::\s*SendRequest\b/g,
-      'worker byte paths and session loop must use SessionSender, never raw h2::client::SendRequest'
+      'raw h2::client::SendRequest must never leave session/nanocore_session.rs'
     );
-  }
-  if (file === 'epoch_runtime/route_projection.rs') {
-    let outsideSessionSender = text;
-    for (const m of text.matchAll(/\b(?:pub\s+struct|impl)\s+SessionSender\b[^{};]*\{/g)) {
-      const open = m.index + m[0].length - 1;
-      const close = closing(text, open);
-      outsideSessionSender =
-        outsideSessionSender.slice(0, open) +
-        ' '.repeat(close - open + 1) +
-        outsideSessionSender.slice(close + 1);
+    if (file !== 'epoch_runtime/route_projection.rs') {
+      reject(
+        'SC3',
+        /\.\s*bind_transport\s*\(/g,
+        'OuterRouteProjection::bind_transport is restricted to SessionSender::bind_route'
+      );
     }
-    for (const m of outsideSessionSender.matchAll(/\bh2\s*::\s*client\s*::\s*SendRequest\b/g))
-      flag('SC3', m.index, 'OuterRouteProjection must use SessionSender, never raw h2::client::SendRequest');
+    if (file !== 'main.rs') {
+      reject(
+        'SC3',
+        /\bConnectedSession\s*\{/g,
+        'ConnectedSession construction is restricted to main.rs::connected_session'
+      );
+    }
   }
   if (file === 'session/nanocore_session.rs') {
+    reject(
+      'SC3',
+      /\bfailure_tx\s*\.\s*send\s*\(/g,
+      'SessionLiveness::trip must use failure_tx.send_replace(...) so an end before subscription is never lost'
+    );
+    let outsideAdmit = text;
+    for (const m of text.matchAll(/\bpub\s+fn\s+admit_connected_session\b[^{};]*\{/g)) {
+      const open = m.index + m[0].length - 1;
+      const close = closing(text, open);
+      outsideAdmit =
+        outsideAdmit.slice(0, open) +
+        ' '.repeat(close - open + 1) +
+        outsideAdmit.slice(close + 1);
+    }
+    for (const m of outsideAdmit.matchAll(
+      /\bSessionSender\s*::\s*new\b|\bConnectedSession\s*\{|\bControlEvent\s*::\s*SessionConnected\b/g
+    ))
+      flag(
+        'SC3',
+        m.index,
+        'SessionSender construction, ConnectedSession construction, and SessionConnected emission are restricted to admit_connected_session'
+      );
+    let outsideBindRoute = text;
+    for (const m of text.matchAll(/\bpub\s+fn\s+bind_route\b[^{};]*\{/g)) {
+      const open = m.index + m[0].length - 1;
+      const close = closing(text, open);
+      outsideBindRoute =
+        outsideBindRoute.slice(0, open) +
+        ' '.repeat(close - open + 1) +
+        outsideBindRoute.slice(close + 1);
+    }
+    for (const m of outsideBindRoute.matchAll(/\.\s*bind_transport\s*\(/g))
+      flag(
+        'SC3',
+        m.index,
+        'OuterRouteProjection::bind_transport is restricted to ConnectedSession::bind_route'
+      );
     for (const m of text.matchAll(/\bspawn_epoch_standing_task\s*\(/g)) {
       const paren = m.index + m[0].length - 1;
       const end = closing(text, paren);
@@ -588,6 +613,11 @@ function check(file, source, graph, allows = approvals) {
     }
   }
   if (file === 'main.rs') {
+    reject(
+      'SC3',
+      /\bControlEvent\s*::\s*SessionConnected\b/g,
+      'ControlEvent::SessionConnected may only be emitted by EstablishedOuterSession::admit_connected_session'
+    );
     let outsideConnected = text;
     for (const m of text.matchAll(/\bmod\s+connected_session\s*\{/g)) {
       const open = m.index + m[0].length - 1;
@@ -597,13 +627,11 @@ function check(file, source, graph, allows = approvals) {
         ' '.repeat(close - open + 1) +
         outsideConnected.slice(close + 1);
     }
-    for (const m of outsideConnected.matchAll(
-      /\bConnectedSession\s*\{|\bControlEvent\s*::\s*SessionConnected\b/g
-    ))
+    for (const m of outsideConnected.matchAll(/\bConnectedSession\s*\{/g))
       flag(
         'SC3',
         m.index,
-        'ConnectedSession construction and SessionConnected emission are restricted to admit_connected_session'
+        'ConnectedSession construction is restricted to admit_connected_session'
       );
     for (const m of text.matchAll(/\basync\s+fn\s+run_sessions\b[^{};]*\{/g)) {
       const open = m.index + m[0].length - 1;
@@ -634,12 +662,6 @@ function check(file, source, graph, allows = approvals) {
           );
       }
     }
-  } else {
-    reject(
-      'SC3',
-      /\bConnectedSession\s*\{/g,
-      'ConnectedSession construction is restricted to admit_connected_session'
-    );
   }
   if (file === 'exec_core/attempt_runtime.rs') {
     reject('SC3', /\b(?:abort_on_epoch|is_release)\b/g, 'legacy lane/epoch permission bypass');
@@ -1045,13 +1067,37 @@ const samples = [
     'SC3',
     'main.rs',
     'fn f() { let ev = ControlEvent::SessionConnected { physical_epoch, connection_generation: 1, receipt_store_id }; }',
-    'mod connected_session { fn f() { let ev = ControlEvent::SessionConnected { physical_epoch, connection_generation: 1, receipt_store_id }; } }',
+    'fn f() { let _ = established.admit_connected_session(&mut control, &mf, authority, pe, rs, now); }',
+  ],
+  [
+    'SC3',
+    'session/nanocore_session.rs',
+    'fn bypass() { let _ = SessionSender::new(s, flag, cancel); }',
+    'pub fn admit_connected_session() { let _ = SessionSender::new(s, flag, cancel); }',
+  ],
+  [
+    'SC3',
+    'session/nanocore_session.rs',
+    'fn trip(&self, f: OuterSessionFailure) { let _ = self.inner.failure_tx.send(Some(f)); }',
+    'fn trip(&self, f: OuterSessionFailure) { self.inner.failure_tx.send_replace(Some(f)); }',
+  ],
+  [
+    'SC3',
+    'main.rs',
+    'fn bypass(r: &OuterRouteProjection) { let _ = r.bind_transport(1, "http://a", flag, cancel, f); }',
+    'fn ok(c: &ConnectedSession, r: &OuterRouteProjection) { let _ = c.bind_route(r); }',
   ],
   [
     'SC3',
     'main.rs',
     'fn f() { if let Ok(_) = established.close_rx_mut().try_recv() {} }',
     'fn f() { if established.is_closed() {} }',
+  ],
+  [
+    'SC3',
+    'main.rs',
+    'fn f() { let _ = established.live_session_sender(); }',
+    'fn f() { let _ = established.is_closed(); }',
   ],
   [
     'SC3',
@@ -1075,18 +1121,24 @@ const samples = [
     'SC3',
     'workers/image_acquisition.rs',
     'struct Fetcher { sender: h2::client::SendRequest<Bytes> }',
-    'struct Fetcher { sender: crate::epoch_runtime::SessionSender }',
+    'struct Fetcher { sender: crate::session::SessionSender }',
+  ],
+  [
+    'SC3',
+    'workers/image_acquisition.rs',
+    'async fn bypass(s: &SessionSender) { let _ = s.ready_for_request().await; }',
+    'async fn ok(s: &SessionSender) { let _ = s.is_closed(); }',
   ],
   [
     'SC3',
     'epoch_runtime/route_projection.rs',
-    'pub struct SessionSender { sender: h2::client::SendRequest<Bytes> } struct Target { sender: h2::client::SendRequest<Bytes> }',
-    'pub struct SessionSender { sender: h2::client::SendRequest<Bytes> } struct Target { sender: SessionSender }',
+    'struct Target { sender: h2::client::SendRequest<Bytes> }',
+    'struct Target { closed: Arc<AtomicBool> }',
   ],
   [
     'SC3',
     'workers/file_transfer.rs',
-    'fn bypass(s: h2::client::SendRequest<Bytes>) { let _ = SessionSender::from_session_parts(s, flag); }',
+    'fn bypass(r: &OuterRouteProjection) { let _ = r.bind_transport(1, "http://a", flag, cancel, f); }',
     'fn ok(s: &SessionSender) { let _ = s.is_closed(); }',
   ],
 ];
