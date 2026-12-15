@@ -1757,6 +1757,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     owner: WorkspaceFrozenAdmission,
     origin: WorkspaceRecoveryFreezeOrigin
   ): boolean {
+    origin = freezeEntry(origin);
     if (!this.ownsWorkspaceFreeze(dataRoot, workspaceId, owner)) return false;
     const retained =
       this.#workspaceMutations(dataRoot).gates.get(workspaceId)!.captureClosed!.origin;
@@ -1817,8 +1818,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     if (!this.ownsWorkspaceFreeze(dataRoot, workspaceId, owner)) return false;
     const bindings =
       this.#workspaceMutations(dataRoot).gates.get(workspaceId)!.captureClosed!.recovery;
+    const facts = freezeEntry(binding);
     const installed = bindings?.get(binding);
-    return installed !== undefined && isDeepStrictEqual(freezeEntry(binding), installed);
+    return installed !== undefined && isDeepStrictEqual(facts, installed);
   }
 
   /** Counts ordinary admission or existing settlement; pure in-memory scope gate (advisory lifecycle read lives in server-owner-bindings.ts). */
@@ -6887,15 +6889,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
    * The original target hold excludes a Native opening until that raw connection has closed.
    */
   async pinWorkspaceCapture(
-    recovery: ControlRecoveryNativeCall,
+    original: ControlRecoveryNativeCall,
     input: ControlRecoveryCapturePinInput,
     claim: object,
     options?: CoreWriteCallOptions
   ): Promise<'native' | 'capture-worker'> {
     options = freezeCallOptions(options);
     input = freezeEntry(input);
-    const original = recovery;
-    recovery = snapshotRecovery(recovery);
+    const recovery = snapshotRecovery(original);
     this.#entry.assertAdmitted(options);
     // Preserve the admitted open shape, including the prototypes of its nested owner fields.
     const command = freezeEntry(recovery.binding.command);
