@@ -19,8 +19,11 @@ import {
 
 // Intercept delivery on Main, not execution on the writer. A worker-side pause after COMMIT
 // would also prevent the co-located Core handler from checking tenure (D1-W5).
+type RuntimeTargetAck = 'runtime-target' | 'runtime-target-close';
 const delivery = vi.hoisted(() => ({
-  hold: undefined as undefined | { operation: string; reached(): void; deliver?: () => void },
+  hold: undefined as
+    | undefined
+    | { operation: string; resultKind: RuntimeTargetAck; reached(): void; deliver?: () => void },
 }));
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
@@ -42,7 +45,7 @@ vi.mock('node:worker_threads', async (load) => {
           payload.operation === held.operation &&
           (held.operation === 'core-journal' ||
             ('result' in payload &&
-              (payload.result as { kind?: string })?.kind === 'runtime-target'))
+              (payload.result as { kind?: string })?.kind === held.resultKind))
         ) {
           held.deliver = () => super.emit(event, ...args);
           held.reached();
@@ -57,10 +60,11 @@ vi.mock('node:worker_threads', async (load) => {
 async function duringNativeAck<T>(
   start: () => Promise<T>,
   check: () => Promise<void>,
-  operation = 'nanohost-owner'
+  operation = 'nanohost-owner',
+  resultKind: RuntimeTargetAck = 'runtime-target'
 ) {
   const gate = Promise.withResolvers<void>();
-  const hold: NonNullable<typeof delivery.hold> = { operation, reached: gate.resolve };
+  const hold: NonNullable<typeof delivery.hold> = { operation, resultKind, reached: gate.resolve };
   delivery.hold = hold;
   const outcome = observe(start());
   try {
@@ -298,14 +302,19 @@ for (const entry of ['session-close', 'close-disconnected'] as const) {
       const [start, other] = first === 'close' ? [close, allocate] : [allocate, close];
       let waiting: ReturnType<typeof observe<void>> | undefined;
       try {
-        const completed = await duringNativeAck(start, async () => {
-          expect(f.target()).toMatchObject({
-            connectionGeneration: first === 'close' ? 1 : 2,
-            ready: false,
-          });
-          waiting = observe(other());
-          expect.soft(await Promise.race([waiting, delay(100, 'waiting')])).toBe('waiting');
-        });
+        const completed = await duringNativeAck(
+          start,
+          async () => {
+            expect(f.target()).toMatchObject({
+              connectionGeneration: first === 'close' ? 1 : 2,
+              ready: false,
+            });
+            waiting = observe(other());
+            expect.soft(await Promise.race([waiting, delay(100, 'waiting')])).toBe('waiting');
+          },
+          'nanohost-owner',
+          first === 'close' ? 'runtime-target-close' : 'runtime-target'
+        );
         if (!completed.ok) throw completed.error;
         const otherResult = await waiting;
         if (!otherResult?.ok) throw otherResult?.error ?? new Error('Missing second close path');
