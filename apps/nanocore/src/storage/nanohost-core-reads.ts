@@ -76,6 +76,7 @@ import {
 } from './nanohost-epoch-invalidation-native.js';
 import { prepareNanoHostRuntimeTargetTransition } from './nanohost-epoch-transition-prep.js';
 import { readNanoHostTerminalPhysicalCleanup } from './nanohost-recovery-native.js';
+import { RuntimeTargetRefusal } from './runtime-target-codecs.js';
 import { WorkerFinalStatusRefusal } from './worker-control-final-status-codecs.js';
 
 /** Verified physical opening descriptor bound to a bounded off-Main snapshot reader (W6). */
@@ -429,14 +430,21 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
         case 'nanohost.prepare-runtime-target-transition': {
           const params =
             request.params as CoreWriteReadQueryMap['nanohost.prepare-runtime-target-transition']['params'];
-          const transition = prepareNanoHostRuntimeTargetTransition(
-            sqlite,
-            params.input,
-            params.occurrenceKey ?? ''
-          );
-          return valueResult(transition) as AsyncReadResult<
-            CoreWriteReadQueryMap[QueryName]['result']
-          >;
+          try {
+            const transition = prepareNanoHostRuntimeTargetTransition(
+              sqlite,
+              params.input,
+              params.occurrenceKey ?? ''
+            );
+            return valueResult(transition) as AsyncReadResult<
+              CoreWriteReadQueryMap[QueryName]['result']
+            >;
+          } catch (error) {
+            if (error instanceof RuntimeTargetRefusal) {
+              return { state: 'failed-verification', reason: error.message };
+            }
+            throw error;
+          }
         }
 
         case 'nanohost.inspect-runtime-target-transition': {
