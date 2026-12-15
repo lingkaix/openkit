@@ -116,7 +116,9 @@ export async function cleanupNanoHostPreparation(
   attempt: SchedulerExecutionAttemptRecord,
   selectOperation: (
     identity: WorkerGovernanceBackendSessionIdentity
-  ) => NanoHostCleanupOccurrence['firstOperation'],
+  ) =>
+    | NanoHostCleanupOccurrence['firstOperation']
+    | Promise<NanoHostCleanupOccurrence['firstOperation']>,
   dispatch: BootNanoHostCleanupOwners['cleanupClaimedBackendSession'],
   now: () => string,
   finish = false,
@@ -324,7 +326,7 @@ export async function cleanupNanoHostPreparation(
           initial.session,
           creator.value,
           initial.target,
-          selectOperation(identity)
+          await selectOperation(identity)
         )
       : initial.proof?.occurrence;
   if (canClaim) {

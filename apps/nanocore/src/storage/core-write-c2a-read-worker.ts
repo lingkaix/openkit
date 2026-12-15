@@ -38,6 +38,7 @@ import {
   readExecutionJournalRoot,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from '../runtime/execution-journal.js';
+import { readConsumedIdleDelete } from '../runtime/execution-reconciler.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
 import { readHarnessLoginBinding } from '../runtime/harness-login-authority.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
@@ -63,6 +64,7 @@ import {
   hasRc2SandboxParticipantClaim,
   hasStoppedParticipantRun,
   inspectNanoHostHarnessContinuity,
+  type NanoHostHarnessContinuityInspection,
   readConsumedNanoHostHarnessResult,
   readIdleSandboxHarnesses,
   readNanoHostHarnessCloseReceiver,
@@ -255,6 +257,86 @@ function residentLaunches(sqlite: Database.Database, sandboxBindingRef: string) 
     .flat();
 }
 const localOwnerQueries = {
+  'nanohost.durable-sandbox': (
+    sqlite: Database.Database,
+    packageSnapshotId: string,
+    incarnation: string
+  ) => {
+    const owner = { sqlite };
+    return {
+      anchor: getWorkerBackendSessionByPackage(owner, packageSnapshotId),
+      durableSandbox: owner.sqlite
+        .prepare(
+          `SELECT s.sandbox_binding_ref AS sandboxBindingRef,
+                s.sandbox_runtime_id AS sandboxRuntimeId,
+                s.sandbox_compatibility_key AS sandboxCompatibilityKey,
+                s.runtime_target_id AS runtimeTargetId,
+                t.deployment_id AS deploymentId,
+                s.lifecycle_state AS lifecycleState,
+                s.health_state AS healthState,
+                s.drain_state AS drainState,
+                s.cleanup_state AS cleanupState,
+                s.origin_physical_epoch AS originPhysicalEpoch,
+                s.updated_at AS updatedAt
+         FROM sandbox_runtime_records s
+         LEFT JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
+         WHERE s.sandbox_runtime_id = ?`
+        )
+        .get(incarnation) as
+        | {
+            readonly cleanupState: string;
+            readonly deploymentId: string | null;
+            readonly drainState: string;
+            readonly healthState: string;
+            readonly lifecycleState: string;
+            readonly originPhysicalEpoch: string;
+            readonly runtimeTargetId: string;
+            readonly sandboxBindingRef: string;
+            readonly sandboxCompatibilityKey: string;
+            readonly sandboxRuntimeId: string;
+            readonly updatedAt: string;
+          }
+        | undefined,
+    };
+  },
+  'nanohost.ready-handles': (sqlite: Database.Database, bindingRef: string) =>
+    drizzle(sqlite).all(sql`
+      SELECT b.launch_id AS launchId,
+        b.harness_handle_id AS harnessHandleId,
+        h.harness_instance_id AS harnessInstanceId, h.harness_binding_ref AS harnessBindingRef,
+        h.harness_compatibility_key AS harnessCompatibilityKey, b.native_handle_digest AS nativeHandleDigest
+      FROM harness_handles b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+      JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
+      WHERE s.sandbox_binding_ref = ${bindingRef} AND b.native_handle_state = 'ready'`) as Array<
+      Omit<NanoHostHarnessContinuityInspection, 'reusable'>
+    >,
+  'nanohost.close-sandbox': (sqlite: Database.Database, bindingRef: string) =>
+    sqlite
+      .prepare(
+        `SELECT sandbox_runtime_id AS id, drain_state AS drainState FROM sandbox_runtime_records WHERE sandbox_binding_ref=?`
+      )
+      .get(bindingRef) as { id: string; drainState: string } | undefined,
+  'nanohost.disposed-unused': (sqlite: Database.Database, binding: string, attemptId: string) =>
+    residentLaunches(sqlite, binding).length === 0 &&
+    !!sqlite
+      .prepare("SELECT 1 FROM sandbox_participants WHERE attempt_id=? AND state='disposed' LIMIT 1")
+      .get(attemptId),
+  'nanohost.failed-reservations': (
+    sqlite: Database.Database,
+    workspaceId: string,
+    launchId: string,
+    threadId: string,
+    deploymentId: string,
+    runtimeTargetId: string
+  ) =>
+    listWorkerStorageBindings({ sqlite }, { authorizeContributor: () => true, workspaceId }).filter(
+      (binding) =>
+        (binding.state === 'attached' || binding.state === 'unknown') &&
+        binding.reservationLaunchId === launchId &&
+        binding.currentThreadId === threadId &&
+        binding.deploymentId === deploymentId &&
+        binding.runtimeTargetId === runtimeTargetId
+    ),
   'nanohost.resident-launches': residentLaunches,
   'nanohost.run-reservation': readParticipantRunReservation,
   'nanohost.run-admission': readSandboxTurnAdmission,
@@ -955,6 +1037,40 @@ function submittedAttempt({ core, sqlite }: NativeCorePair, attemptId: string) {
   return readNanoHostRecoveryLease(sqlite, original.lease).attempt;
 }
 const pairedQueries = {
+  'nanohost.core-idle-delete': (
+    { core, sqlite }: NativeCorePair,
+    anchor: WorkerBackendSessionRecord
+  ) => {
+    const current = getWorkerBackendSession({ sqlite }, anchor.attemptId);
+    if (
+      !current ||
+      current.backendSessionId !== anchor.backendSessionId ||
+      current.packageSnapshotId !== anchor.packageSnapshotId ||
+      current.workspaceId !== anchor.workspaceId ||
+      current.threadId !== anchor.threadId ||
+      current.launchId !== anchor.launchId ||
+      current.sandboxBindingRef !== anchor.sandboxBindingRef ||
+      current.originPhysicalEpoch !== anchor.originPhysicalEpoch ||
+      current.runtimeTargetId !== anchor.runtimeTargetId ||
+      current.deploymentId !== anchor.deploymentId
+    )
+      return null;
+    const creator = readNanoHostCreatorForSession({ sqlite }, current);
+    return creator && readConsumedIdleDelete(core, current, creator);
+  },
+  'nanohost.core-untouched': (
+    { core, sqlite }: NativeCorePair,
+    expected: ReturnType<typeof requireSchedulerExecutionAttempt>
+  ) =>
+    isDeepStrictEqual(expected, requireSchedulerExecutionAttempt(core, expected.attemptId)) &&
+    !sqlite
+      .prepare('SELECT 1 FROM harness_residency WHERE occupied_attempt_id = ?')
+      .get(expected.attemptId) &&
+    !sqlite
+      .prepare(
+        'SELECT 1 FROM worker_backend_sessions WHERE attempt_id = ? AND (worker_route_binding_json IS NOT NULL OR worker_recovery_json IS NOT NULL)'
+      )
+      .get(expected.attemptId),
   'nanohost.core-steer': (
     pair: NativeCorePair,
     target: {
@@ -1189,6 +1305,9 @@ const pairedQueries = {
       anchors,
       placement,
       target,
+      retainedLaunches: cleanupTarget
+        ? residentLaunches(sqlite, cleanupTarget.sandboxBindingRef)
+        : null,
       claimed: input.checkClaim && hasCleanupClaim(pair, attemptId),
       liveStorage:
         placement?.attachment.kind === 'attached'
