@@ -1209,3 +1209,118 @@ pub(super) fn consume_fail_settlement_dir_sync_once() -> bool {
 pub(super) fn consume_stop_writer_after_admit_once() -> bool {
     consume_fault_slot(fault_slot(&STOP_WRITER_AFTER_ADMIT_ONCE_SLOT))
 }
+
+// --- Scoped identity-read fault point (R2-2 S-2 round 2) ---
+
+struct IdentityReadFaultInner {
+    target_identity: std::path::PathBuf,
+    fail_from: usize,
+    attempts: AtomicUsize,
+    failures: AtomicUsize,
+    active: AtomicBool,
+}
+
+/// Read-only observer for an armed scoped `.store-identity.json` read fault.
+#[derive(Clone)]
+pub(crate) struct IdentityReadFaultHandle {
+    inner: Arc<IdentityReadFaultInner>,
+}
+
+impl IdentityReadFaultHandle {
+    /// Returns the number of identity read attempts observed for the armed store root.
+    pub(crate) fn hits(&self) -> usize {
+        self.inner.attempts.load(Ordering::SeqCst)
+    }
+
+    /// Returns how many identity reads were failed by this arm.
+    pub(crate) fn failures(&self) -> usize {
+        self.inner.failures.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` once at least one identity read was failed by this arm.
+    pub(crate) fn triggered(&self) -> bool {
+        self.failures() > 0
+    }
+}
+
+/// RAII guard that disarms a scoped identity-read fault on drop.
+pub(crate) struct IdentityReadFaultGuard {
+    slot: &'static Mutex<Option<Arc<IdentityReadFaultInner>>>,
+    inner: Arc<IdentityReadFaultInner>,
+}
+
+impl Drop for IdentityReadFaultGuard {
+    fn drop(&mut self) {
+        self.inner.active.store(false, Ordering::SeqCst);
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.inner))
+        {
+            *guard = None;
+        }
+    }
+}
+
+static FAIL_IDENTITY_READ_FROM_SLOT: OnceLock<Mutex<Option<Arc<IdentityReadFaultInner>>>> =
+    OnceLock::new();
+
+fn identity_fault_slot() -> &'static Mutex<Option<Arc<IdentityReadFaultInner>>> {
+    FAIL_IDENTITY_READ_FROM_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Arms an identity-read observer/fault scoped strictly to `root` (`.store-identity.json` inside
+/// `root`, or `root` itself if it already ends with `.store-identity.json`).
+///
+/// `nth == 0` is a clean control that counts reads without failing; `nth >= 1` returns an I/O
+/// error from the `nth`-th identity read onward until the guard is dropped.
+pub(crate) fn arm_fail_identity_read_from(
+    root: &std::path::Path,
+    nth: usize,
+) -> (IdentityReadFaultGuard, IdentityReadFaultHandle) {
+    let target_identity = if root.ends_with(".store-identity.json") {
+        root.to_path_buf()
+    } else {
+        root.join(".store-identity.json")
+    };
+    let inner = Arc::new(IdentityReadFaultInner {
+        target_identity,
+        fail_from: nth,
+        attempts: AtomicUsize::new(0),
+        failures: AtomicUsize::new(0),
+        active: AtomicBool::new(true),
+    });
+    let slot = identity_fault_slot();
+    {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.take() {
+            prev.active.store(false, Ordering::SeqCst);
+        }
+        *guard = Some(Arc::clone(&inner));
+    }
+    let handle = IdentityReadFaultHandle {
+        inner: Arc::clone(&inner),
+    };
+    let guard = IdentityReadFaultGuard { slot, inner };
+    (guard, handle)
+}
+
+pub(super) fn consume_fail_identity_read_for(path: &std::path::Path) -> bool {
+    let entry = identity_fault_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(inner) = entry else {
+        return false;
+    };
+    if !inner.active.load(Ordering::SeqCst) || inner.target_identity != path {
+        return false;
+    }
+    let attempt = inner.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+    if inner.fail_from > 0 && attempt >= inner.fail_from {
+        inner.failures.fetch_add(1, Ordering::SeqCst);
+        true
+    } else {
+        false
+    }
+}

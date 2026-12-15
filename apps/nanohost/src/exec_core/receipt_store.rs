@@ -1976,6 +1976,10 @@ fn check_mode(file: &File, mode: u32, directory: bool) -> io::Result<()> {
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path, max: Option<usize>) -> io::Result<T> {
+    #[cfg(test)]
+    if path.ends_with(IDENTITY) && super::test_points::consume_fail_identity_read_for(path) {
+        return Err(io::Error::other("injected identity read failure"));
+    }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
