@@ -653,7 +653,9 @@ function checkAuthority(path, node, report) {
       const body = node.arguments[1];
       if (body && /enforceHostTenureInTxHelper|applyRequest/.test(body.getText())) {
         const calls = new Map();
+        let firstLiveCursor;
         walk(body, (n) => {
+          if (ts.isIdentifier(n) && n.text === 'hostSyncCursorByTarget') firstLiveCursor ??= n.pos;
           if (ts.isCallExpression(n)) {
             const name = memberName(n.expression);
             if (!calls.has(name)) calls.set(name, n.pos);
@@ -663,6 +665,7 @@ function checkAuthority(path, node, report) {
         if (
           !(
             calls.get('readNanoHostLastSync') < lookup &&
+            (firstLiveCursor === undefined || lookup < firstLiveCursor) &&
             lookup < calls.get('enforceHostTenureInTxHelper') &&
             lookup < calls.get('applyRequest')
           )

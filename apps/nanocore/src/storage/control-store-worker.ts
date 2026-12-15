@@ -6643,18 +6643,16 @@ function flush(owner: OwnedDatabase): void {
         ) {
           const { targetId, inventory } = request.input.mutation;
           const last = readNanoHostLastSync(sqlite, targetId);
-          const cursor = owner.hostSyncCursorByTarget.get(targetId);
+          // A-F2: a later no-write heartbeat only advances the live cursor. It cannot
+          // displace an exact durable reply or change an address conflict into a refusal.
           if (
-            [last, cursor].some(
-              (coordinate) =>
-                coordinate != null &&
-                coordinate.generation !== null &&
-                (inventory.session.connectionGeneration < coordinate.generation ||
-                  (coordinate.epoch === inventory.session.physicalEpoch &&
-                    inventory.session.connectionGeneration === coordinate.generation &&
-                    coordinate.seq !== null &&
-                    inventory.seq < coordinate.seq))
-            )
+            last &&
+            last.generation !== null &&
+            (inventory.session.connectionGeneration < last.generation ||
+              (last.epoch === inventory.session.physicalEpoch &&
+                inventory.session.connectionGeneration === last.generation &&
+                last.seq !== null &&
+                inventory.seq < last.seq))
           ) {
             throw new NanoHostDesiredObjectsRefusal(
               'nanohost_object_sync_rejected',
