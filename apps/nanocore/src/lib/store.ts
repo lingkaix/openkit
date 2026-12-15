@@ -57,7 +57,10 @@ import {
   type WorkspaceAgentBootstrap,
   WorkspaceAgentBootstrapSchema,
 } from '../storage/workspace-agent-bootstrap-codec.js';
-import { resolvePersonalWorkspaceIdInDb } from '../storage/workspace-owner-records.js';
+import { quickChatWorkspaceIdForUser } from '../storage/workspace-owner-records.js';
+
+export { quickChatWorkspaceIdForUser };
+
 import { hintTaskRetirement } from '../storage/workspace-task-native.js';
 import { assertItemDeltaSequence, ItemDeltaProtocolError } from './item-delta-validation.js';
 import { StoreRecordNotFoundError } from './store-errors.js';
@@ -831,24 +834,6 @@ function isCommandRequestExpired(record: CommandRequestRecord, referenceTime: st
     record.expiresAt !== null &&
     new Date(record.expiresAt).getTime() <= new Date(referenceTime).getTime()
   );
-}
-
-/**
- * Resolves the current owner-only personal Workspace, retaining the original derivation for an absent binding.
- *
- * @param userId Canonical user id.
- * @param dataRoot Actual Core owner, when present; in-memory callers retain the initial derivation.
- * @returns Current bound personal Workspace id, or its original identity when no binding exists.
- */
-export function quickChatWorkspaceIdForUser(userId: string, dataRoot?: string | null): string {
-  const initialId = deriveEntityId('ws', ['quick_chat', userId]);
-  if (!dataRoot) return initialId;
-  const core = openCoreReadDb(dataRoot);
-  try {
-    return resolvePersonalWorkspaceIdInDb(core, userId);
-  } finally {
-    core.sqlite.close();
-  }
 }
 
 /**

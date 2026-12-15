@@ -15,13 +15,15 @@ import {
 } from './channels/discord-owner.js';
 import type { createDiscordRestTransport } from './channels/discord-rest.js';
 import type { CoreMode } from './config/mode.js';
-import { prepareMemoryForgetEvidence } from './knowledge/memory-forget.js';
 import type { FsStore } from './lib/store.js';
 import type { AttentionDelivery, AttentionNotifications } from './notifications/attention.js';
 import { AttentionError } from './notifications/attention-error.js';
 import { type FamilyImplementations, publicOperationActor } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
-import { projectApprovalEffect } from './runtime/pending-request-disclosure.js';
+import {
+  prepareApprovalEvidence,
+  projectApprovalEffect,
+} from './runtime/pending-request-disclosure.js';
 import { requireUsableRecord } from './runtime/pending-request-flow.js';
 import {
   listThreadPendingRequests,
@@ -122,7 +124,7 @@ function createChannelAuthority(input: ChannelServiceInputs) {
       if (!record) return { status: 'unavailable', code: 'request_unavailable' };
       if (record.requesterKind === 'automation') return { status: 'app-only' };
       if (record.kind === 'approval') {
-        const memoryUser = await prepareMemoryForgetEvidence(record, coreDb.dataRoot, query.actor);
+        const memoryUser = await prepareApprovalEvidence(record, coreDb, query.actor);
         record = currentRequest(query.actor, source);
         if (!record || record.kind !== 'approval')
           return { status: 'unavailable', code: 'request_unavailable' };

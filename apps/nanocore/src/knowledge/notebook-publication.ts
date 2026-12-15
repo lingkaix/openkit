@@ -33,7 +33,7 @@ import {
   readProposalDecisionRows,
 } from '../storage/user-memory-records.js';
 import { changedPagesRequireCredentialReview } from './credential-review.js';
-import { readMemorySnapshot } from './memory-lifecycle.js';
+import { readMemorySnapshot } from './memory-maintenance.js';
 import type { KnowledgeNotebook, NotebookCommitMetadata } from './notebook.js';
 import {
   type NotebookEmbedAdmission,

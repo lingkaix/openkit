@@ -5,7 +5,7 @@ import { type ActorRef, responsibleUserIdForActor } from '@openkit/protocol';
 import { HTTPException } from 'hono/http-exception';
 import { asApiError } from '../api-errors.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
-import { type FsStore, hasStorageReceiptByKey, quickChatWorkspaceIdForUser } from '../lib/store.js';
+import type { FsStore } from '../lib/store.js';
 import type {
   AssistantOperationInvocationContext,
   OperationInvocationContext,
@@ -22,8 +22,10 @@ import {
   findSchedulerAdmissionForWorkerLineage,
   type SchedulerExecutionLineage,
 } from '../scheduler-records.js';
+import { hasStorageReceiptByKey } from '../storage/command-request-records.js';
 import type { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
+import { quickChatWorkspaceIdForUser } from '../storage/workspace-owner-records.js';
 import { readWorkspaceDeletionRequest } from '../workspace-deletion-request.js';
 import {
   getWorkspaceInvitation,

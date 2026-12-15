@@ -20,7 +20,6 @@ import {
   holdBootWorkspaceFailure,
   withinBootWorkspaceBoundary,
 } from '../bootstrap/boot-workspace-walk.js';
-import { prepareMemoryForgetEvidence } from '../knowledge/memory-forget.js';
 import type { FsStore } from '../lib/store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
@@ -43,7 +42,7 @@ import type { MemoryUser } from '../storage/user-memory-records.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempt-records.js';
 import { TurnStartValidationError } from './orchestrator.js';
 import { ControlPendingCommandInputSchema } from './pending-request-codecs.js';
-import { projectApprovalEffect } from './pending-request-disclosure.js';
+import { prepareApprovalEvidence, projectApprovalEffect } from './pending-request-disclosure.js';
 import { PendingRequestCommandError } from './pending-request-error.js';
 import type { ControlPendingCommandInput } from './pending-requests.js';
 import {
@@ -1272,7 +1271,7 @@ export async function resolveCommandIntentApproval(input: {
     input.coreDb
   ) {
     assertResponsibleActor(input.store, current, input.actor.userId, input.coreDb, input.actor);
-    memoryUser = await prepareMemoryForgetEvidence(current, input.coreDb.dataRoot, input.actor);
+    memoryUser = await prepareApprovalEvidence(current, input.coreDb, input.actor);
     const refreshed = requireUsableRecord(
       input.store,
       input.sqlite,

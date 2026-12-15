@@ -30,13 +30,13 @@ import {
   type MemoryWriter,
   memoryPageFacts,
   readMemoryPage,
-  readMemorySnapshot,
   readMemoryUser,
   saveMemoryPage,
 } from './knowledge/memory-lifecycle.js';
 import {
   assertMemoryPagesNotSuppressed,
   MemoryPageUnavailableError,
+  readMemorySnapshot,
 } from './knowledge/memory-maintenance.js';
 import { KnowledgeNotebook, NotebookError } from './knowledge/notebook.js';
 import { initializeNotebookNative } from './knowledge/notebook-initialization.js';

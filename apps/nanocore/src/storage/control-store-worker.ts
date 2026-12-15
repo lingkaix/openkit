@@ -123,8 +123,8 @@ import {
 import { readConsumedIdleDelete } from '../runtime/execution-reconciler.js';
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
 import { GoalCommandError } from '../runtime/goal-error.js';
+import { advanceGoalRevision } from '../runtime/goal-native.js';
 import {
-  advanceGoalRevision,
   applyControlGoalCommand,
   type PreparedControlGoalCommand,
   prepareControlGoalCommand,

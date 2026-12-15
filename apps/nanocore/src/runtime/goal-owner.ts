@@ -92,7 +92,14 @@ import {
   ControlGoalInputSchema,
 } from './goal-codecs.js';
 import { GoalCommandError } from './goal-error.js';
-import { advanceGoalForThread, now, readGoalState } from './goal-native.js';
+import {
+  advanceGoalForThread,
+  advanceGoalRevision,
+  now,
+  readGoalState,
+  readRecord,
+  saveGoal,
+} from './goal-native.js';
 import {
   StoredGoalCardTaskV1Schema,
   StoredGoalCardV1Schema,
@@ -185,19 +192,6 @@ export function goalActor(goal: GoalRecord): Actor {
 export function goalPlanDigest(bytes: string): string {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 }
-/** Reads a validated record without using any historical Goal store. */
-function readRecord<T>(
-  db: Pick<WorkspaceDb, 'sqlite'>,
-  table: string,
-  key: string,
-  id: string,
-  schema: z.ZodType<T>
-): T | null {
-  const row = db.sqlite
-    .prepare(`SELECT schema_version AS schemaVersion,payload_json FROM ${table} WHERE ${key} = ?`)
-    .get(id) as { schemaVersion: unknown; payload_json: string } | undefined;
-  return row ? readRetainedV1(row, () => schema.parse(JSON.parse(row.payload_json))) : null;
-}
 /**
  * Stopping ends use immediately. Terminal disposition waits for retirement proof.
  * @param goal Current Goal from the Workspace owner.
@@ -269,25 +263,6 @@ export function checkGoalCommandIntent(
       );
   } else if (request.governedIntent?.operation !== 'goal.completion.accept')
     throw new GoalCommandError('approval_conflict', 'The captured Goal operation is unavailable.');
-}
-/** Writes only the already validated owning record. */
-function saveGoal(db: Pick<WorkspaceDb, 'sqlite'>, goal: GoalRecord): void {
-  const previous = readRecord(db, 'goals', 'goal_id', goal.goalId, StoredGoalV1Schema);
-  db.sqlite
-    .prepare(
-      'INSERT INTO goals (goal_id,thread_id,payload_json,schema_version) VALUES (?, ?, ?, ?) ON CONFLICT(goal_id) DO UPDATE SET payload_json=excluded.payload_json,schema_version=excluded.schema_version'
-    )
-    .run(
-      goal.goalId,
-      goal.threadId,
-      JSON.stringify(StoredGoalV1Schema.parse({ ...previous, ...goal })),
-      writeRetainedV1({}).schemaVersion
-    );
-}
-/** Advances the existing two-field marker in the caller's fact transaction. */
-export function advanceGoalRevision(db: Pick<WorkspaceDb, 'sqlite'>, goalId: string): void {
-  const goal = readRecord(db, 'goals', 'goal_id', goalId, StoredGoalV1Schema);
-  if (goal) saveGoal(db, { ...goal, changeRevision: goal.changeRevision + 1, updatedAt: now() });
 }
 /** Lists only the new owner records addressing an ordinary Coordinator Thread. */
 export function listGoalsForThread(db: WorkspaceDb, threadId: string): GoalRecord[] {

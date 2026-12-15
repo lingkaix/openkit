@@ -30,7 +30,7 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { prepareWorkspaceKnowledgeSelection } from '../storage/control-store-knowledge.js';
 import { readPriorSourceAdmission, readSourceEvidence } from '../storage/user-memory-records.js';
 import { deriveManagedSourceAccess } from './managed-source-access.js';
-import { readMemorySnapshot } from './memory-lifecycle.js';
+import { readMemorySnapshot } from './memory-maintenance.js';
 import { KnowledgeNotebook, NotebookError } from './notebook.js';
 import { initializeNotebookNative } from './notebook-initialization.js';
 import type { NotebookPublicationOwner } from './notebook-publication.js';

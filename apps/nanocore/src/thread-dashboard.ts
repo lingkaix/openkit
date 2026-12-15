@@ -6,10 +6,13 @@ import { isWorkspaceOperationAuthorized } from './auth/operation-authorizer.js';
 import { isArtifactVisible } from './auth/thread-visibility.js';
 import { boundedJsonText } from './bounded-read-text.js';
 import { resolveDefaultAgentId } from './config/runtime-config.js';
-import { prepareMemoryForgetEvidence } from './knowledge/memory-forget.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from './runtime/aep-snapshot-ledger.js';
 import { readGoalAttentionScope } from './runtime/goal-owner.js';
-import { projectApprovalEffect } from './runtime/pending-request-disclosure.js';
+import {
+  needsApprovalEvidence,
+  prepareApprovalEvidence,
+  projectApprovalEffect,
+} from './runtime/pending-request-disclosure.js';
 import type { PendingRequestRecord } from './runtime/pending-requests.js';
 import { readPendingRequest } from './runtime/pending-requests.js';
 import { readLatestThreadRuntimeObservation } from './runtime/runtime-evidence.js';
@@ -26,11 +29,7 @@ export async function readBoundedThreadDashboard(input: Parameters<typeof readTh
   const pending: PendingRequestRecord[] = [];
   const view = projectThreadDashboard(input, null, pending);
   if (!input.coreDb || !pending.length) return view;
-  const memoryUser = await prepareMemoryForgetEvidence(
-    pending[0]!,
-    input.coreDb.dataRoot,
-    input.actor
-  );
+  const memoryUser = await prepareApprovalEvidence(pending[0]!, input.coreDb, input.actor);
   return projectThreadDashboard(input, memoryUser);
 }
 
@@ -247,13 +246,7 @@ function projectThreadDashboard(
         .map((request) => {
           if (!workspaceDb || request.state === 'inspect-only') return request;
           const record = readPendingRequest(workspaceDb.sqlite, request.requestId);
-          if (
-            record?.governedIntent?.operation === 'memory.forget' &&
-            record.responsibleUserId === actor.userId &&
-            Array.isArray(record.governedIntent.sourceFingerprints) &&
-            record.governedIntent.sourceFingerprints.length
-          )
-            pending?.push(record);
+          if (record && needsApprovalEvidence(record, actor)) pending?.push(record);
           return record?.kind === 'approval'
             ? {
                 ...request,
