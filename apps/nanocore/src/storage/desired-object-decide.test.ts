@@ -792,11 +792,29 @@ describe('apply-sync', () => {
     );
     expect(written(unknown).want).toBe('absent');
     expect(written(unknown).stepOutcome).toMatchObject({ state: 'unknown' });
-    const refused = decide(
-      inspectionState,
+    const sibling = row({
+      objectId: imageId,
+      kind: 'image',
+      meta: { ...imageMeta(), runSentRevision: 17 },
+      spec: imageSpec,
+      contactLevel: 1,
+      obligations: [duty('image-acquire', imageId)],
+    });
+    const paired = { ...inspectionState, activeObjects: [inspection, sibling] };
+    const failedInspection = decide(
+      paired,
       syncOf(
-        inspectionState,
-        [{ id: storageId, kind: 'storage', phase: 'succeeded', attempt: 1, result: {} }],
+        paired,
+        [
+          {
+            id: imageId,
+            kind: 'image',
+            phase: 'succeeded',
+            attempt: 1,
+            result: { digest: imageDigest },
+          },
+          { id: storageId, kind: 'storage', phase: 'succeeded', attempt: 1, result: {} },
+        ],
         0,
         1,
         {
@@ -813,8 +831,29 @@ describe('apply-sync', () => {
         }
       )
     );
-    expect(refused.disposition).toBe('refused');
-    expect(refused.objectOps).toEqual([]);
+    expect(failedInspection.disposition).toBe('mutated');
+    expect(failedInspection.refusalError).toBeNull();
+    if (failedInspection.reply?.kind !== 'apply-sync') throw new Error('expected apply-sync reply');
+    expect(failedInspection.reply.perObjectRefusals).toEqual([
+      expect.objectContaining({
+        objectId: storageId,
+        disposition: 'contradictory-final',
+        reason: 'inspection payload is not a stored result',
+      }),
+    ]);
+    const locked = recordOf(failedInspection, storageId, inspection);
+    expect(locked.want).toBe('absent');
+    expect(locked.stepOutcome).toMatchObject({
+      state: 'failed',
+      owner: 'core',
+      failedCheck: 'storage.inspect',
+    });
+    const proceeded = recordOf(failedInspection, imageId, sibling);
+    expect(proceeded.want).toBe('forget');
+    expect(proceeded.stepOutcome).toMatchObject({ state: 'succeeded', imageDigest });
+    expect(failedInspection.objectOps.map((op) => op.record.objectId).sort()).toEqual(
+      [imageId, storageId].sort()
+    );
   });
 });
 
