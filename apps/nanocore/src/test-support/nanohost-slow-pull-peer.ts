@@ -22,7 +22,6 @@ import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environ
 import { openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { openAdmittedTestNanoHost } from './admitted-nanohost.js';
 import { ensureLocalUser } from './local-user.js';
 import { TEST_WORKER_RELEASE_IDENTITY as releaseIdentity } from './release-identity.js';
@@ -36,7 +35,7 @@ const coreDb = openCoreDb(root);
 applyMigrations(coreDb);
 const actor = { kind: 'user' as const, id: ensureLocalUser(coreDb) };
 const nativeStorage = await openAdmittedTestNanoHost(coreDb);
-const { readTarget } = createNanoHostCoreReads(nativeStorage.value.owner);
+const readTarget = (targetId: string) => nativeStorage.value.owner.readRuntimeTarget(targetId);
 const identityId = 'nanohost-a';
 const { deploymentId } = readDataRootLayoutMarker(root);
 const now = new Date();
@@ -158,9 +157,9 @@ const preparation = effects
     },
   })
   .then(
-    (image) => {
+    async (image) => {
       results++;
-      const target = readTarget(identityId);
+      const target = await readTarget(identityId);
       assert.equal(target.state, 'ready');
       readyAtResult = target.value?.ready;
       elapsedMs = performance.now() - started;
@@ -178,7 +177,7 @@ const stop = manifest
   .then(async () => {
     gated = performance.now();
     const sibling = 'sbxi_00000000-0000-7000-8000-000000000001';
-    const target = readTarget(identityId);
+    const target = await readTarget(identityId);
     const originPhysicalEpoch =
       target.state === 'ready' && target.value?.physicalEpoch ? target.value.physicalEpoch : '';
     const proof = await dispatch.objectExchange.stopSandboxObject({

@@ -13,21 +13,19 @@ import type { CoreDb } from '../storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
 
 export { setTestNanoHostSandboxSlots } from './sandbox-volume-records.js';
-/** Reads the original Epoch through the admitted NanoHost fixture owner. */
-export function readTestNanoHostSandboxOriginEpoch(
+/** Reads the original Epoch through the admitted NanoHost snapshot. */
+export async function readTestNanoHostSandboxOriginEpoch(
   storage: AdmittedNanoHostTransportStorage,
   sandboxRuntimeId: string
-): unknown {
-  const result = storage.owner.read((sqlite) =>
-    sqlite
-      .prepare(
-        'SELECT origin_physical_epoch FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
-      )
-      .pluck()
-      .get(sandboxRuntimeId)
-  );
-  if (result.state !== 'ready') throw new Error('Test NanoHost reader unavailable.');
-  return result.value;
+): Promise<unknown> {
+  const target = await storage.owner.readSnapshot('nanohost.runtime-target', {});
+  if (target.state !== 'ready' || !target.value)
+    throw new Error('Test NanoHost reader unavailable.');
+  const rows = await storage.owner.readSnapshot('nanohost.sandbox-runtime-records', {
+    targetId: target.value.targetId,
+  });
+  if (rows.state !== 'ready') throw new Error('Test NanoHost reader unavailable.');
+  return rows.value?.find((row) => row.incarnationId === sandboxRuntimeId)?.physicalEpoch;
 }
 
 /** Stages the Online Host projection of an admitted nonempty same-Epoch census. */

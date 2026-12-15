@@ -18,6 +18,7 @@ import {
   type NanoHostExchangeReadiness,
   type NanoHostObjectExchange,
 } from '../runtime/nanohost-object-exchange.js';
+import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import type { NanoHostSessionEffectRequest } from '../runtime/nanohost-session-dispatch.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
@@ -296,14 +297,20 @@ export function createRealBackedModeledNanoHostExchange(
     if (pin) epochPinned = true;
   };
 
+  let cachedLiveTarget: NanoHostRuntimeTargetRecord | null | undefined;
+
+  const refreshLiveTarget = async () => {
+    const read = storage?.owner.readRuntimeTarget;
+    if (!read) {
+      cachedLiveTarget = undefined;
+      return;
+    }
+    const result = await read(activeTargetId);
+    cachedLiveTarget = result.state === 'ready' ? result.value : undefined;
+  };
+
   const currentReadiness = (): NanoHostExchangeReadiness => {
-    const liveTarget =
-      shared && storage
-        ? (() => {
-            const read = storage.owner.readRuntimeTarget?.(activeTargetId);
-            return read?.state === 'ready' ? read.value : undefined;
-          })()
-        : undefined;
+    const liveTarget = shared && storage ? cachedLiveTarget : undefined;
     return {
       targetId: activeTargetId,
       identityId: activeIdentityId,
@@ -316,11 +323,11 @@ export function createRealBackedModeledNanoHostExchange(
     };
   };
 
-  const syncSharedBarrierConnection = () => {
+  const syncSharedBarrierConnection = async () => {
     // A real H2 session registers its own Ready. The modeled host must not replace it.
     if (!shared || !storage || shared.readConnectionId) return;
-    const read = storage.owner.readRuntimeTarget?.(activeTargetId);
-    const liveTarget = read?.state === 'ready' ? read.value : undefined;
+    await refreshLiveTarget();
+    const liveTarget = cachedLiveTarget ?? undefined;
     if (!liveTarget?.ready || !liveTarget.physicalEpoch) return;
     const barrier = storage.v2?.publicationBarrier ?? storage.publicationBarrier;
     const binding = {
@@ -371,7 +378,7 @@ export function createRealBackedModeledNanoHostExchange(
     }
     const readyStorage = await storageInit;
     if (shared) {
-      syncSharedBarrierConnection();
+      await syncSharedBarrierConnection();
     }
     if (!shared && targetId && allocatedTargets.size === 0) {
       activeTargetId = targetId;

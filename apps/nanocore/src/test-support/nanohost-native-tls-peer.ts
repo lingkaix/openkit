@@ -21,7 +21,6 @@ import {
 import { openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { openAdmittedTestNanoHost } from './admitted-nanohost.js';
 
 const root = process.argv[2];
@@ -101,7 +100,7 @@ const { deploymentId } = readDataRootLayoutMarker(root);
 const nanoHostConfig = { identityId, deploymentId };
 const now = new Date();
 const nativeStorage = await openAdmittedTestNanoHost(coreDb);
-const { readTarget } = createNanoHostCoreReads(nativeStorage.value.owner);
+const readTarget = (targetId: string) => nativeStorage.value.owner.readRuntimeTarget(targetId);
 const token = await enrollNanoHostTransportIdentity(nativeStorage.value, {
   deploymentId,
   expiresAt: new Date(now.getTime() + 60_000).toISOString(),
@@ -124,7 +123,7 @@ app.use('*', async (context, next) => {
 });
 app.use('/api/nanohost/transport/session/readiness', async (context, next) => {
   await next();
-  const observed = readTarget(identityId);
+  const observed = await readTarget(identityId);
   assert.equal(observed.state, 'ready');
   const target = observed.value;
   assert(target);
@@ -171,9 +170,10 @@ process.stdout.write(
 // An explicit post-attempt query observes absence without a guessed wait or retained secrets.
 createInterface({ input: process.stdin }).on('line', (line) => {
   assert.equal(line, 'observe');
-  const observed = readTarget(identityId);
-  assert.equal(observed.state, 'ready');
-  process.stdout.write(
-    `${JSON.stringify({ requestCount, tokenPresentationCount, targetExists: observed.value !== null })}\n`
-  );
+  void readTarget(identityId).then((observed) => {
+    assert.equal(observed.state, 'ready');
+    process.stdout.write(
+      `${JSON.stringify({ requestCount, tokenPresentationCount, targetExists: observed.value !== null })}\n`
+    );
+  });
 });

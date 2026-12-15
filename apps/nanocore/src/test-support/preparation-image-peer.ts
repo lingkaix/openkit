@@ -11,22 +11,19 @@ import {
   createNanoHostObjectExchange,
   type NanoHostExchangeReadiness,
 } from '../runtime/nanohost-object-exchange.js';
+import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import type {
   NanoHostSessionDispatch,
   NanoHostSessionEffectRequest,
 } from '../runtime/nanohost-session-dispatch.js';
 import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
-import {
-  insertWorkerImageSettlementInTransaction,
-  readWorkerImageSettlement,
-} from '../runtime/worker-image-settlements-records.js';
+import { insertWorkerImageSettlementInTransaction } from '../runtime/worker-image-settlements-records.js';
 import type { CoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
   currentAdmittedTestNanoHostStorage,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
 import { readNextSharedSyncSeq } from './modeled-nanohost-exchange.js';
 import { testNanoHostReadiness } from './nanohost-readiness.js';
@@ -144,11 +141,31 @@ export function preparationImagePeer(
     if (!value) throw new Error('Missing admitted image fixture storage.');
     return value;
   };
-  function ready(): NanoHostExchangeReadiness {
-    const current = storage().owner.readRuntimeTarget(targetId);
-    if (current.state !== 'ready' || !current.value?.physicalEpoch)
+  let cachedTarget: NanoHostRuntimeTargetRecord | undefined;
+  async function refreshTarget() {
+    const current = await storage().owner.readRuntimeTarget?.(targetId);
+    if (!current || current.state !== 'ready' || !current.value?.physicalEpoch) {
       throw new Error('Missing fixture target.');
-    const { identityId, deploymentId, physicalEpoch, connectionGeneration } = current.value;
+    }
+    cachedTarget = current.value;
+    return current.value;
+  }
+  function withFreshTarget<T extends object>(exchange: T): T {
+    return new Proxy(exchange, {
+      get(target, property, receiver) {
+        const value = Reflect.get(target, property, receiver);
+        if (typeof value !== 'function' || property === 'registerStatusConsumer') {
+          return typeof value === 'function' ? value.bind(target) : value;
+        }
+        return (...args: unknown[]) =>
+          refreshTarget().then(() => Reflect.apply(value, target, args));
+      },
+    });
+  }
+  function ready(): NanoHostExchangeReadiness {
+    const current = cachedTarget;
+    if (!current?.physicalEpoch) throw new Error('Missing fixture target.');
+    const { identityId, deploymentId, physicalEpoch, connectionGeneration } = current;
     return {
       targetId,
       identityId,
@@ -160,6 +177,7 @@ export function preparationImagePeer(
     };
   }
   async function syncInventory() {
+    await refreshTarget();
     const { connectionGeneration, physicalEpoch, receiptStoreId } = ready();
     // The Turn and preparation peers model a single Host. Preserve the running
     // Sandbox and transfers. Image observations come only from this peer.
@@ -215,10 +233,13 @@ export function preparationImagePeer(
       };
     },
     async readSettledPreparedImage(id) {
-      const settled = readAdmittedTestNanoHost(core, (sqlite) =>
-        readWorkerImageSettlement({ sqlite }, id)
-      );
-      return settled?.outcome.kind === 'success' ? { digest: settled.outcome.imageDigest } : null;
+      const settled = await storage().owner.readSnapshot('nanohost.image-settlement', {
+        requestId: id,
+      });
+      if (settled.state !== 'ready') throw new Error(`NanoHost fixture read: ${settled.reason}`);
+      return settled.value?.outcome.kind === 'success'
+        ? { digest: settled.value.outcome.imageDigest }
+        : null;
     },
     async settlePreparedImage({ objectId, meta, outcome }) {
       mutateAdmittedTestNanoHost(core, (sqlite) =>
@@ -289,7 +310,7 @@ export function preparationImagePeer(
     },
   };
   return {
-    objectExchange: bound,
+    objectExchange: withFreshTarget(bound),
     syncInventory,
     async route() {
       throw new Error('Unexpected semantic route.');
