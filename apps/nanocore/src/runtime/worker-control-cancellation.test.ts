@@ -102,7 +102,7 @@ async function createFixture() {
   );
   const environmentPackage = AgentEnvironmentPackageSchema.parse(
     await resolveAgentEnvironmentPackage({
-      captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
+      captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
       agentSetup: createTestAgentSetup(),
       launchId: testEntityId('launch', 'as_cancellation'),
       backend: { kind: 'openshell' },

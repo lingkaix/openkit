@@ -202,7 +202,7 @@ it('uses native Goal knowledge ask and tell with fixed shared lineage and separa
         }),
       })
     );
-    expect(store.listServerThreads()).toEqual([]);
+    expect(await store.listServerThreads()).toEqual([]);
   } finally {
     terminalObserver.mockRestore();
     db.sqlite.close();

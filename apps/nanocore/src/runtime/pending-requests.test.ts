@@ -1883,7 +1883,7 @@ describe('pending requests', () => {
         ).toHaveLength(0);
         const original = store.getTurnById(decision.publicationTurnId!);
         expect(original.items[0]!.createdAt).not.toBe(original.startedAt);
-        expect(store.getTurnCaptureCoverage(original.id)).toEqual({
+        expect(await store.getTurnCaptureCoverage(original.id)).toEqual({
           scope: 'server',
           value: 'off',
         });
@@ -1910,7 +1910,7 @@ describe('pending requests', () => {
           expect(snapshot()).toEqual(before);
           expect(reopened.getTurnById(original.id)).toEqual(original);
           expect(reopened.getTurnById(publication.id)).toEqual(publication);
-          expect(reopened.getTurnCaptureCoverage(original.id)).toEqual({
+          expect(await reopened.getTurnCaptureCoverage(original.id)).toEqual({
             scope: 'server',
             value: 'off',
           });

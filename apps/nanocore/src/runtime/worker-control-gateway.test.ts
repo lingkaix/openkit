@@ -106,7 +106,7 @@ async function createWorkerControlFixture(
     pi: '1.5.2',
   }[adapter];
   const environmentPackage = await resolveAgentEnvironmentPackage({
-    captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
+    captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
     agentSetup,
     launchId: testEntityId('launch', `as_control_${suffix}`),
     triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
