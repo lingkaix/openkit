@@ -39,7 +39,6 @@ import {
   workerObservationSourceRelativePath,
   workerSessionInputPaths,
 } from '@openkit/worker-protocol';
-
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { ArtifactAuthorityError } from '../artifact-authority.js';
@@ -62,7 +61,6 @@ import {
   type SchedulerWorkerStorageChoice,
 } from '../scheduler-records.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-
 import {
   openControlStoreProductReadHandle,
   readProduct,
@@ -161,6 +159,7 @@ import {
   readSandboxReleaseRefusalFence,
 } from './core-journal-records.js';
 import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
+import { harnessSlotRequest } from './nanohost-harness-records.js';
 import {
   planNanoHostSessionAsyncHelper,
   readTurnNanoHostRuntimeTarget,
@@ -269,8 +268,7 @@ import {
   prepareNanoHostHarnessOperation,
   queueNanoHostHarnessOperation,
   readConsumedNanoHostHarnessResult,
-  readNanoHostIdleCloseAuthority,
-  readNanoHostPreBindCensus,
+  type readNanoHostIdleCloseAuthority,
   readWarmClosingParticipant,
   removeNanoHostSandboxRuntimeByBinding,
   restoreNanoHostSandboxAdmissionIfSafe,
@@ -599,7 +597,10 @@ export interface ConfiguredWorkerLifecycleRuntime {
   readonly acceptNanoHostHarnessCommand: (
     command: NanoHostHarnessCommand,
     signal?: AbortSignal,
-    setLaunchCheck?: (check: (adoptionContradicted?: boolean) => void, workspaceId?: string) => void
+    setLaunchCheck?: (
+      check: (adoptionContradicted?: boolean) => void | Promise<void>,
+      workspaceId?: string
+    ) => void
   ) => Promise<NanoHostHarnessCommand | null>;
   /** Advances one exact live producer after its durable Harness result settles. */
   readonly acceptNanoHostHarnessResult: (
@@ -1002,8 +1003,8 @@ interface PendingNanoHostHarnessOperation {
   };
   readonly preBind?: {
     readonly prepared: PreparedNanoHostHarnessOperation;
-    readonly workspaceId: string;
-    readonly assertCurrent: () => void;
+
+    readonly assertCurrent: () => Promise<unknown>;
     carried: boolean;
     contradicted: boolean;
   };
@@ -1408,8 +1409,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   }
 
   private readIdleCloseAuthority(input: Parameters<typeof readNanoHostIdleCloseAuthority>[1]) {
-    if (!this.nanoHostOwner) return readNanoHostIdleCloseAuthority(this.coreDb, input);
-    return this.readNanoHost((owner) => readNanoHostIdleCloseAuthority(this.coreDb, input, owner));
+    return this.snapshot('nanohost.core-idle-close', [input]);
   }
 
   private snapshot<Name extends NanoHostSnapshotQuery>(
@@ -1425,8 +1425,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return this.snapshot('nanohost.worker-final', [lineage]);
   }
 
-  private prepareHarnessOperation(input: Parameters<typeof prepareNanoHostHarnessOperation>[1]) {
-    return this.readNanoHost((owner) => prepareNanoHostHarnessOperation(this.coreDb, input, owner));
+  private async prepareHarnessOperation(
+    input: Parameters<typeof prepareNanoHostHarnessOperation>[0]
+  ) {
+    const request = harnessSlotRequest(input);
+    const slot = await this.snapshot('nanohost.core-harness-slot', [request]);
+    return prepareNanoHostHarnessOperation({ ...request, timestamp: input.timestamp }, slot);
   }
 
   private readSubmittedAttempt(attemptId: string) {
@@ -1522,7 +1526,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public async acceptHarnessCommand(
     command: NanoHostHarnessCommand,
     signal?: AbortSignal,
-    setLaunchCheck?: (check: (adoptionContradicted?: boolean) => void, workspaceId?: string) => void
+    setLaunchCheck?: (
+      check: (adoptionContradicted?: boolean) => void | Promise<void>,
+      workspaceId?: string
+    ) => void
   ): Promise<NanoHostHarnessCommand | null> {
     const bindingId = command.body.harnessHandleId;
     const session = [...this.sessions.values()].find(
@@ -1552,22 +1559,20 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
     if (pending.preBind) {
       const preBind = pending.preBind;
-      const { prepared, assertCurrent, workspaceId } = preBind;
+      const { prepared, assertCurrent } = preBind;
       if (!isDeepStrictEqual(prepared.command, command))
         throw new Error('NanoHost pre-bind inspection conflicts with its original command.');
       pending.operationId = command.operationId;
       if (setLaunchCheck) {
-        setLaunchCheck((adoptionContradicted) => {
-          assertCurrent();
+        setLaunchCheck(async (adoptionContradicted) => {
+          await assertCurrent();
           // A failed native write after this handoff may have reached the original member.
           preBind.carried = true;
           preBind.contradicted ||= adoptionContradicted === true;
-        }, workspaceId);
+        });
       } else {
         try {
-          if (this.readWithWorkspaceMembership)
-            await this.readWithWorkspaceMembership(workspaceId, assertCurrent);
-          else assertCurrent();
+          await assertCurrent();
         } catch (error) {
           this.failHarnessDelivery(command, error);
           return null;
@@ -1596,6 +1601,20 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           ]))
         )
           throw new Error('NanoHost member close no longer matches the sealed original.');
+        const { currentReceipt, dispatched } = await this.snapshot(
+          'nanohost.core-dispatched-close',
+          [
+            {
+              harnessInstanceId: command.harnessInstanceId,
+              harnessBindingRef: session.harnessBindingRef,
+              launchId: session.environmentPackage.scope.launchId,
+              harnessHandleId: session.harnessHandleId,
+            },
+            command.operationId,
+            command.sequence,
+          ]
+        );
+        signal?.throwIfAborted();
         // B09 eligibility can lapse after the Native member seal; a lapse drains A.
         if (idleClose.memberHandoff && idleClose.successorAttemptId) {
           assertCurrentSchedulerRetirementSelection(this.coreDb, {
@@ -1606,24 +1625,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         }
         if (idleClose.memberHandoff && pending.closeDeparture?.expectedReferenceId)
           throw new Error('NanoHost credential exposure requires physical retirement (M7).');
-        const currentReceipt = this.readIdleCloseAuthority({
-          harnessInstanceId: command.harnessInstanceId,
-          harnessBindingRef: session.harnessBindingRef,
-          launchId: session.environmentPackage.scope.launchId,
-          harnessHandleId: session.harnessHandleId,
-        });
-        const dispatched = this.readNanoHost(({ sqlite }) =>
-          sqlite
-            .prepare(`SELECT schema_version AS schemaVersion FROM harness_instance_records
-            WHERE harness_instance_id = ? AND harness_binding_ref = ? AND operation = 'session.close'
-              AND operation_state = 'dispatched' AND operation_id = ? AND operation_sequence = ?`)
-            .get(
-              command.harnessInstanceId,
-              session.harnessBindingRef,
-              command.operationId,
-              command.sequence
-            )
-        );
+
         if (
           !dispatched ||
           !isDeepStrictEqual(currentReceipt, idleClose.authority) ||
@@ -1636,7 +1638,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           throw new Error(
             'NanoHost idle close Core binding or original cleanup allowance is unavailable.'
           );
-        readRetainedV1(dispatched, () => dispatched);
       };
       // The Native member seal checked B09 eligibility; the storage worker reruns the capture gate.
       await this.verifyCaptureAtGate({
@@ -4886,54 +4887,57 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               await this.withHarnessOperationSlot(inspection.harnessInstanceId, async () => {
                 const admittedUnixMs = Date.now();
                 const deadlineMonotonicMs = performance.now() + NANO_HOST_HARNESS_RESULT_BUDGET_MS;
-                const assertCurrent = () => {
-                  const current = this.readNanoHost((owner) =>
-                    readNanoHostPreBindCensus(owner, { sandboxBindingRef: bindingRef })
-                  );
-                  const queued = findSchedulerAdmissionForTurn(
-                    this.coreDb,
-                    environmentPackage.scope
-                  );
-                  const preparing = listSchedulerExecutionAttemptsForTurn(
-                    this.coreDb,
-                    environmentPackage.scope
-                  ).find(
-                    (attempt) =>
-                      attempt.queueEntryId === incoming.queueEntryId && attempt.phase === 'open'
-                  );
-                  if (
-                    !current ||
-                    !isDeepStrictEqual(current.sandbox, sandbox) ||
-                    !isDeepStrictEqual(current.binding, binding) ||
-                    current.target?.connectionGeneration !== target.connectionGeneration ||
-                    current.target?.physicalEpoch !== target.physicalEpoch ||
-                    !current.target?.ready ||
-                    !isDeepStrictEqual(
-                      current.rows.map(
-                        ({ operationState: _, nextSequence: _sequence, ...row }) => row
-                      ),
-                      rows.map(({ operationState: _, nextSequence: _sequence, ...row }) => row)
-                    ) ||
-                    Date.now() >= admittedUnixMs + NANO_HOST_HARNESS_RESULT_BUDGET_MS ||
-                    performance.now() >= deadlineMonotonicMs ||
-                    queued?.queueEntryId !== incoming.queueEntryId ||
-                    !preparing ||
-                    preparing.disposition !== 'not_accepted' ||
-                    preparing.operationId !== null ||
-                    preparing.deadline !== null ||
-                    !currentScheduledTurnWorkspaceAuthority(
+                const assertCurrent = async () => {
+                  const current = await this.snapshot('nanohost.prebind-census', [
+                    { sandboxBindingRef: bindingRef },
+                  ]);
+                  const check = () => {
+                    const queued = findSchedulerAdmissionForTurn(
                       this.coreDb,
-                      environmentPackage.scope,
-                      'runtime.launch',
-                      true
+                      environmentPackage.scope
+                    );
+                    const preparing = listSchedulerExecutionAttemptsForTurn(
+                      this.coreDb,
+                      environmentPackage.scope
+                    ).find(
+                      (attempt) =>
+                        attempt.queueEntryId === incoming.queueEntryId && attempt.phase === 'open'
+                    );
+                    if (
+                      !current ||
+                      !isDeepStrictEqual(current.sandbox, sandbox) ||
+                      !isDeepStrictEqual(current.binding, binding) ||
+                      current.target?.connectionGeneration !== target.connectionGeneration ||
+                      current.target?.physicalEpoch !== target.physicalEpoch ||
+                      !current.target?.ready ||
+                      !isDeepStrictEqual(
+                        current.rows.map(
+                          ({ operationState: _, nextSequence: _sequence, ...row }) => row
+                        ),
+                        rows.map(({ operationState: _, nextSequence: _sequence, ...row }) => row)
+                      ) ||
+                      Date.now() >= admittedUnixMs + NANO_HOST_HARNESS_RESULT_BUDGET_MS ||
+                      performance.now() >= deadlineMonotonicMs ||
+                      queued?.queueEntryId !== incoming.queueEntryId ||
+                      !preparing ||
+                      preparing.disposition !== 'not_accepted' ||
+                      preparing.operationId !== null ||
+                      preparing.deadline !== null ||
+                      !currentScheduledTurnWorkspaceAuthority(
+                        this.coreDb,
+                        environmentPackage.scope,
+                        'runtime.launch',
+                        true
+                      )
                     )
-                  )
-                    throw new NanoHostCleanupFencePendingError();
-                  return current;
+                      throw new NanoHostCleanupFencePendingError();
+                    return current;
+                  };
+                  return this.readWithWorkspaceMembership
+                    ? await this.readWithWorkspaceMembership(workspaceId, check)
+                    : check();
                 };
-                const current = this.readWithWorkspaceMembership
-                  ? await this.readWithWorkspaceMembership(workspaceId, assertCurrent)
-                  : assertCurrent();
+                const current = await assertCurrent();
                 const body = {
                   launchId: inspection.launchId,
                   harnessHandleId: inspection.harnessHandleId,
@@ -4950,12 +4954,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                     })),
                   },
                 };
-                const prepared = this.prepareHarnessOperation({
+                const prepared = await this.prepareHarnessOperation({
                   body,
                   harnessInstanceId: inspection.harnessInstanceId,
                   operation: 'session.inspect',
                   timestamp: new Date().toISOString(),
                 });
+                await assertCurrent();
                 const result = Promise.withResolvers<Readonly<Record<string, unknown>>>();
                 void result.promise.catch(() => {});
                 const pending: PendingNanoHostHarnessOperation = {
@@ -4970,7 +4975,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                   deadlineMonotonicMs,
                   preBind: {
                     prepared,
-                    workspaceId,
+
                     assertCurrent,
                     carried: false,
                     contradicted: false,
@@ -8612,7 +8617,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       };
       // This native-owner read rejects an occupied or unconsumed cell before Item admission.
       try {
-        this.prepareHarnessOperation({
+        await this.prepareHarnessOperation({
           harnessInstanceId: session.harnessInstanceId,
           operation: 'turn.steer',
           body,
@@ -11499,12 +11504,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     try {
       if (idleCloseDrain) {
         if (
-          !this.readIdleCloseAuthority({
+          !(await this.readIdleCloseAuthority({
             harnessInstanceId: inspection.harnessInstanceId,
             harnessBindingRef: inspection.harnessBindingRef,
             launchId: inspection.launchId,
             harnessHandleId: inspection.harnessHandleId,
-          })
+          }))
         )
           throw new Error(
             'NanoHost durable idle close has no positive idle Core binding authority.'
@@ -11693,7 +11698,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         launchId: session.environmentPackage.scope.launchId,
         harnessHandleId: session.harnessHandleId,
       };
-      const consumerReceipt = this.readIdleCloseAuthority(identity);
+      const consumerReceipt = await this.readIdleCloseAuthority(identity);
+      if (
+        session.pendingHarnessOperation ||
+        this.harnessHandleCloseOwners.get(session.harnessHandleId) !== closeOwner ||
+        !isDeepStrictEqual(
+          attempt,
+          requireSchedulerExecutionAttempt(this.coreDb, session.attemptId)
+        )
+      )
+        throw new Error('NanoHost idle close producer changed during inspection.');
       if (consumerReceipt === null)
         throw new Error('NanoHost durable idle close has no positive idle Core binding authority.');
       pending.coreIdleClose = {
@@ -11717,23 +11731,25 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           }
         );
         return await this.withHarnessOperationSlot(session.harnessInstanceId, async () => {
+          const prepared = await this.prepareHarnessOperation({
+            body,
+            harnessInstanceId: session.harnessInstanceId,
+            operation,
+            timestamp: new Date().toISOString(),
+          });
+          const authority = await this.readIdleCloseAuthority(identity);
           if (drain) await this.requireIdleSandboxCloseDrain(session, drain);
           if (
             session.pendingHarnessOperation !== pending ||
             Date.now() < admittedUnixMs ||
             Date.now() >= deadlineUnixMs ||
             performance.now() >= pending.deadlineMonotonicMs ||
-            !isDeepStrictEqual(this.readIdleCloseAuthority(identity), consumerReceipt)
+            !isDeepStrictEqual(authority, consumerReceipt)
           )
             throw new Error(
               'NanoHost idle Core binding or cleanup allowance changed before queue.'
             );
-          const prepared = this.prepareHarnessOperation({
-            body,
-            harnessInstanceId: session.harnessInstanceId,
-            operation,
-            timestamp: new Date().toISOString(),
-          });
+
           pending.coreIdleClose!.prepared = prepared;
           pending.sequence = await queueNanoHostHarnessOperation(
             this.coreDb,
@@ -11828,12 +11844,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           performance.now() >= pending.deadlineMonotonicMs
         )
           throw new Error('NanoHost original Harness allowance ended before queue admission.');
-        const prepared = this.prepareHarnessOperation({
+        const prepared = await this.prepareHarnessOperation({
           body,
           harnessInstanceId: session.harnessInstanceId,
           operation,
           timestamp: new Date().toISOString(),
         });
+        if (
+          session.pendingHarnessOperation !== pending ||
+          Date.now() < admittedUnixMs ||
+          Date.now() >= pending.deadlineUnixMs ||
+          performance.now() >= pending.deadlineMonotonicMs
+        )
+          throw new Error('NanoHost original Harness allowance ended during slot inspection.');
         pending.journal!.prepared = prepared;
         const command = prepared.command;
         const child = await beginWorkerTurnJournalStep(

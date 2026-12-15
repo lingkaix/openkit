@@ -65,6 +65,8 @@ import {
   readConsumedNanoHostHarnessResult,
   readIdleSandboxHarnesses,
   readNanoHostHarnessCloseReceiver,
+  readNanoHostHarnessSlot,
+  readNanoHostIdleCloseAuthority,
   readNanoHostPreBindCensus,
   readNanoHostReadyBindingCleanup,
   readNanoHostThreadHandleLaunch,
@@ -886,6 +888,29 @@ function hasCleanupClaim({ core, sqlite }: NativeCorePair, attemptId: string) {
 }
 
 const pairedQueries = {
+  'nanohost.core-harness-slot': (
+    { core, sqlite }: NativeCorePair,
+    input: Parameters<typeof readNanoHostHarnessSlot>[2]
+  ) => readNanoHostHarnessSlot(core, { sqlite }, input),
+  'nanohost.core-idle-close': (
+    { core, sqlite }: NativeCorePair,
+    input: Parameters<typeof readNanoHostIdleCloseAuthority>[1]
+  ) => readNanoHostIdleCloseAuthority(core, input, { sqlite }),
+  'nanohost.core-dispatched-close': (
+    { core, sqlite }: NativeCorePair,
+    input: Parameters<typeof readNanoHostIdleCloseAuthority>[1],
+    operationId: string,
+    sequence: number
+  ) => {
+    const currentReceipt = readNanoHostIdleCloseAuthority(core, input, { sqlite });
+    const dispatched = sqlite
+      .prepare(`SELECT schema_version AS schemaVersion FROM harness_instance_records
+            WHERE harness_instance_id = ? AND harness_binding_ref = ? AND operation = 'session.close'
+              AND operation_state = 'dispatched' AND operation_id = ? AND operation_sequence = ?`)
+      .get(input.harnessInstanceId, input.harnessBindingRef, operationId, sequence);
+    if (dispatched) readRetainedV1(dispatched, () => dispatched);
+    return { currentReceipt, dispatched: !!dispatched };
+  },
   'nanohost.core-cleanup-claimed': hasCleanupClaim,
   'nanohost.core-fixed-effect': (
     pair: NativeCorePair,
@@ -984,7 +1009,7 @@ const pairedQueries = {
   'nanohost.core-close-receiver': (
     { core, sqlite }: NativeCorePair,
     input: Parameters<typeof readNanoHostHarnessCloseReceiver>[1]
-  ) => readNanoHostHarnessCloseReceiver(core, input, { sqlite }),
+  ) => readNanoHostHarnessCloseReceiver({ sqlite }, input),
   'nanohost.core-freeze-obstructions': (
     { core, sqlite }: NativeCorePair,
     workspaceId: string,
