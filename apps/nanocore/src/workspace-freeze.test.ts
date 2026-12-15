@@ -50,7 +50,7 @@ function stagedBinding(sourceDataRoot: string): ControlRecoveryNativeBinding {
 
 /** R2947 freeze admission and brief 13j require synchronous refusal, not draining live work. */
 describe('Workspace freeze admission', () => {
-  it('rejoins only the exact capture exclusion and preserves quarantine after release', () => {
+  it('rejoins only the exact capture exclusion and preserves quarantine after release', async () => {
     const client = getControlStoreWorkerClient();
     const root = nativeScopeRoot();
     const origin = { captureId: 'selected-capture' };
@@ -64,12 +64,17 @@ describe('Workspace freeze admission', () => {
     client.restoreWorkspaceRecoveryClosed(root, workspaceId, origin);
     // Local Hot Capture retains the selected capture, not authority from any closed gate.
     expect(
-      client.tryResumeWorkspaceRecovery(root, workspaceId, { captureId: 'other-capture' }, inspect)
+      await client.tryResumeWorkspaceRecovery(
+        root,
+        workspaceId,
+        { captureId: 'other-capture' },
+        inspect
+      )
     ).toEqual({
       status: 'busy',
     });
     expect(
-      client.tryResumeWorkspaceRecovery(
+      await client.tryResumeWorkspaceRecovery(
         root,
         workspaceId,
         { admissionId: 'selected-capture', revision: 1, candidateRef: '/candidate' },
@@ -78,30 +83,32 @@ describe('Workspace freeze admission', () => {
     ).toEqual({ status: 'busy' });
     expect(inspect).not.toHaveBeenCalled();
     expect(
-      client.tryResumeWorkspaceRecovery(root, workspaceId, origin, () => [turnBlocker])
+      await client.tryResumeWorkspaceRecovery(root, workspaceId, origin, () => [turnBlocker])
     ).toEqual({
       status: 'blocked',
       blockers: [turnBlocker],
     });
-    const resumed = client.tryResumeWorkspaceRecovery(root, workspaceId, origin, inspect);
+    const resumed = await client.tryResumeWorkspaceRecovery(root, workspaceId, origin, inspect);
     if (resumed.status !== 'frozen') throw new Error('Expected the selected capture owner.');
     const sibling = client.enterWorkspaceMutation(root, siblingId);
     expect(sibling).toBeTypeOf('function');
     sibling!();
     resumed.release();
     expect(client.enterWorkspaceMutation(root, workspaceId)).toBeNull();
-    const retry = client.tryResumeWorkspaceRecovery(root, workspaceId, origin, inspect);
+    const retry = await client.tryResumeWorkspaceRecovery(root, workspaceId, origin, inspect);
     if (retry.status !== 'frozen') throw new Error('Expected an exact capture retry.');
     resumed.release();
     expect(client.ownsWorkspaceFreeze(root, workspaceId, retry)).toBe(true);
     retry.release();
     client.restoreWorkspaceMutationsClosed(root, workspaceId);
-    expect(client.tryResumeWorkspaceRecovery(root, workspaceId, origin, inspect)).toEqual({
+    expect(await client.tryResumeWorkspaceRecovery(root, workspaceId, origin, inspect)).toEqual({
       status: 'busy',
     });
     const ownerlessRoot = nativeScopeRoot();
     client.restoreWorkspaceMutationsClosed(ownerlessRoot, workspaceId, 'capture');
-    expect(client.tryResumeWorkspaceRecovery(ownerlessRoot, workspaceId, origin, inspect)).toEqual({
+    expect(
+      await client.tryResumeWorkspaceRecovery(ownerlessRoot, workspaceId, origin, inspect)
+    ).toEqual({
       status: 'busy',
     });
   });
@@ -123,12 +130,14 @@ describe('Workspace freeze admission', () => {
     client.reopenWorkspaceMutations(root, workspaceId);
   });
 
-  it('refuses an admitted mutation immediately without checking blockers or fencing later work', () => {
+  it('refuses an admitted mutation immediately without checking blockers or fencing later work', async () => {
     const client = getControlStoreWorkerClient();
     const root = nativeScopeRoot();
     const releaseMutation = client.enterWorkspaceMutation(root, workspaceId);
     const readBlockers = vi.fn(() => []);
-    expect(client.tryFreezeWorkspace(root, workspaceId, readBlockers)).toEqual({ status: 'busy' });
+    expect(await client.tryFreezeWorkspace(root, workspaceId, readBlockers)).toEqual({
+      status: 'busy',
+    });
     expect(readBlockers).not.toHaveBeenCalled();
     expect(client.isWorkspaceMutationClosed(root, workspaceId)).toBe(false);
     const releaseNext = client.enterWorkspaceMutation(root, workspaceId);
@@ -137,10 +146,10 @@ describe('Workspace freeze admission', () => {
     releaseMutation!();
   });
 
-  it('fences racing publishers before authoritative inspection and keeps siblings open until release', () => {
+  it('fences racing publishers before authoritative inspection and keeps siblings open until release', async () => {
     const client = getControlStoreWorkerClient();
     const root = nativeScopeRoot();
-    const frozen = client.tryFreezeWorkspace(root, workspaceId, () => {
+    const frozen = await client.tryFreezeWorkspace(root, workspaceId, () => {
       expect(client.enterWorkspaceMutation(root, workspaceId)).toBeNull();
       expect(
         client.enterWorkspaceLatePublisher(root, workspaceId, 'worker-turn-closeout')
@@ -152,7 +161,9 @@ describe('Workspace freeze admission', () => {
     });
     expect(frozen.status).toBe('frozen');
     const readAgain = vi.fn(() => []);
-    expect(client.tryFreezeWorkspace(root, workspaceId, readAgain)).toEqual({ status: 'busy' });
+    expect(await client.tryFreezeWorkspace(root, workspaceId, readAgain)).toEqual({
+      status: 'busy',
+    });
     expect(readAgain).not.toHaveBeenCalled();
     expect(client.enterWorkspaceMutation(root, workspaceId)).toBeNull();
     if (frozen.status !== 'frozen') throw new Error('Expected an admitted freeze.');
@@ -167,11 +178,11 @@ describe('Workspace freeze admission', () => {
     releaseNext!();
   });
 
-  it('returns every authoritative blocker and reopens a refused freeze', () => {
+  it('returns every authoritative blocker and reopens a refused freeze', async () => {
     const client = getControlStoreWorkerClient();
     const root = nativeScopeRoot();
     const blockers = [turnBlocker, unavailable];
-    expect(client.tryFreezeWorkspace(root, workspaceId, () => blockers)).toEqual({
+    expect(await client.tryFreezeWorkspace(root, workspaceId, () => blockers)).toEqual({
       status: 'blocked',
       blockers,
     });
@@ -181,11 +192,11 @@ describe('Workspace freeze admission', () => {
     releaseMutation!();
   });
 
-  it('fails closed on unreadable blocker facts without exposing the exception or retaining the fence', () => {
+  it('fails closed on unreadable blocker facts without exposing the exception or retaining the fence', async () => {
     const client = getControlStoreWorkerClient();
     const root = nativeScopeRoot();
     expect(
-      client.tryFreezeWorkspace(root, workspaceId, () => {
+      await client.tryFreezeWorkspace(root, workspaceId, () => {
         throw new Error('Private inspection data must not enter the refusal.');
       })
     ).toEqual({ status: 'blocked', blockers: [unavailable] });
@@ -194,7 +205,7 @@ describe('Workspace freeze admission', () => {
     releaseMutation!();
   });
 
-  it('rejoins only exact boot recovery provenance without reopening the quarantined target', () => {
+  it('rejoins only exact boot recovery provenance without reopening the quarantined target', async () => {
     const client = getControlStoreWorkerClient();
     const root = nativeScopeRoot();
     const origin = { admissionId: 'owned-recovery', revision: 1, candidateRef: '/owned/candidate' };
@@ -206,14 +217,19 @@ describe('Workspace freeze admission', () => {
       ).toBeNull();
       return [];
     });
-    expect(client.tryFreezeWorkspace(root, workspaceId, inspect)).toEqual({ status: 'busy' });
+    expect(await client.tryFreezeWorkspace(root, workspaceId, inspect)).toEqual({ status: 'busy' });
     expect(
-      client.tryResumeWorkspaceRecovery(root, workspaceId, { ...origin, revision: 2 }, inspect)
+      await client.tryResumeWorkspaceRecovery(
+        root,
+        workspaceId,
+        { ...origin, revision: 2 },
+        inspect
+      )
     ).toEqual({
       status: 'busy',
     });
     expect(
-      client.tryResumeWorkspaceRecovery(
+      await client.tryResumeWorkspaceRecovery(
         root,
         workspaceId,
         { ...origin, candidateRef: '/other/candidate' },
@@ -221,7 +237,7 @@ describe('Workspace freeze admission', () => {
       )
     ).toEqual({ status: 'busy' });
     expect(
-      client.tryResumeWorkspaceRecovery(
+      await client.tryResumeWorkspaceRecovery(
         root,
         workspaceId,
         { ...origin, admissionId: 'other-recovery' },
@@ -230,18 +246,23 @@ describe('Workspace freeze admission', () => {
     ).toEqual({ status: 'busy' });
     expect(inspect).not.toHaveBeenCalled();
     expect(
-      client.tryResumeWorkspaceRecovery(root, workspaceId, origin, () => [turnBlocker])
+      await client.tryResumeWorkspaceRecovery(root, workspaceId, origin, () => [turnBlocker])
     ).toEqual({
       status: 'blocked',
       blockers: [turnBlocker],
     });
     expect(client.enterWorkspaceMutation(root, workspaceId)).toBeNull();
-    const resumed = client.tryResumeWorkspaceRecovery(root, workspaceId, { ...origin }, inspect);
+    const resumed = await client.tryResumeWorkspaceRecovery(
+      root,
+      workspaceId,
+      { ...origin },
+      inspect
+    );
     if (resumed.status !== 'frozen') throw new Error('Expected the exact recovery owner.');
     const candidate = stagedBinding(root);
     client.bindWorkspaceRecovery(root, workspaceId, resumed, { candidate });
     expect(client.isWorkspaceRecoveryBinding(root, workspaceId, resumed, candidate)).toBe(true);
-    expect(client.tryResumeWorkspaceRecovery(root, workspaceId, origin, inspect)).toEqual({
+    expect(await client.tryResumeWorkspaceRecovery(root, workspaceId, origin, inspect)).toEqual({
       status: 'busy',
     });
     const sibling = client.enterWorkspaceMutation(root, siblingId);
@@ -250,7 +271,7 @@ describe('Workspace freeze admission', () => {
     resumed.release();
     expect(client.isWorkspaceRecoveryBinding(root, workspaceId, resumed, candidate)).toBe(false);
     expect(client.enterWorkspaceMutation(root, workspaceId)).toBeNull();
-    const replacement = client.tryResumeWorkspaceRecovery(root, workspaceId, origin, inspect);
+    const replacement = await client.tryResumeWorkspaceRecovery(root, workspaceId, origin, inspect);
     if (replacement.status !== 'frozen') throw new Error('Expected an explicit exact-owner retry.');
     resumed.release();
     expect(client.ownsWorkspaceFreeze(root, workspaceId, replacement)).toBe(true);
@@ -258,33 +279,33 @@ describe('Workspace freeze admission', () => {
     expect(client.isWorkspaceMutationClosed(root, workspaceId, 'capture')).toBe(true);
   });
 
-  it('does not turn ownerless or independently closed admission into recovery authority', () => {
+  it('does not turn ownerless or independently closed admission into recovery authority', async () => {
     const client = getControlStoreWorkerClient();
     const root = nativeScopeRoot();
     const origin = { admissionId: 'owned-recovery', revision: 1, candidateRef: '/owned/candidate' };
     const inspect = vi.fn(() => []);
     client.restoreWorkspaceMutationsClosed(root, workspaceId, 'capture');
-    expect(client.tryResumeWorkspaceRecovery(root, workspaceId, origin, inspect)).toEqual({
+    expect(await client.tryResumeWorkspaceRecovery(root, workspaceId, origin, inspect)).toEqual({
       status: 'busy',
     });
     const independentRoot = nativeScopeRoot();
     client.restoreWorkspaceRecoveryClosed(independentRoot, workspaceId, origin);
     client.restoreWorkspaceMutationsClosed(independentRoot, workspaceId);
     expect(
-      client.tryResumeWorkspaceRecovery(independentRoot, workspaceId, origin, inspect)
+      await client.tryResumeWorkspaceRecovery(independentRoot, workspaceId, origin, inspect)
     ).toEqual({ status: 'busy' });
     expect(inspect).not.toHaveBeenCalled();
     expect(client.enterWorkspaceMutation(root, workspaceId)).toBeNull();
     expect(client.enterWorkspaceMutation(independentRoot, workspaceId)).toBeNull();
   });
 
-  it('limits recovery bindings to the exact live gate, Workspace and current binding objects', () => {
+  it('limits recovery bindings to the exact live gate, Workspace and current binding objects', async () => {
     const client = getControlStoreWorkerClient();
     const root = nativeScopeRoot();
     const otherRoot = nativeScopeRoot();
-    const frozen = client.tryFreezeWorkspace(root, workspaceId, () => []);
-    const sibling = client.tryFreezeWorkspace(root, siblingId, () => []);
-    const other = client.tryFreezeWorkspace(otherRoot, workspaceId, () => []);
+    const frozen = await client.tryFreezeWorkspace(root, workspaceId, () => []);
+    const sibling = await client.tryFreezeWorkspace(root, siblingId, () => []);
+    const other = await client.tryFreezeWorkspace(otherRoot, workspaceId, () => []);
     if (frozen.status !== 'frozen' || sibling.status !== 'frozen' || other.status !== 'frozen')
       throw new Error('Expected independent admitted freezes.');
     const canonical = stagedBinding(root);
@@ -315,7 +336,7 @@ describe('Workspace freeze admission', () => {
   it('never lets an old freeze release restore permission or clear another owner closure', async () => {
     const client = getControlStoreWorkerClient();
     const root = nativeScopeRoot();
-    const frozen = client.tryFreezeWorkspace(root, workspaceId, () => []);
+    const frozen = await client.tryFreezeWorkspace(root, workspaceId, () => []);
     if (frozen.status !== 'frozen') throw new Error('Expected an admitted freeze.');
     const candidate = stagedBinding(root);
     client.bindWorkspaceRecovery(root, workspaceId, frozen, { candidate });
@@ -325,7 +346,7 @@ describe('Workspace freeze admission', () => {
     frozen.release();
     expect(client.isWorkspaceMutationClosed(root, workspaceId, 'capture')).toBe(true);
     client.reopenWorkspaceMutations(root, workspaceId, 'capture');
-    const replacement = client.tryFreezeWorkspace(root, workspaceId, () => []);
+    const replacement = await client.tryFreezeWorkspace(root, workspaceId, () => []);
     if (replacement.status !== 'frozen') throw new Error('Expected a fresh admitted freeze.');
     frozen.release();
     expect(client.ownsWorkspaceFreeze(root, workspaceId, replacement)).toBe(true);
@@ -536,11 +557,11 @@ describe('ORACLE S7 preparation cut and unknown exclusion', () => {
     ).toBeNull();
     expect(client.enterWorkspaceLatePublisher(root, workspaceId, 'mcp-workspace-data')).toBeNull();
     expect(
-      client.tryResumeWorkspaceRecovery(root, workspaceId, { captureId: 'guessed' }, inspect)
+      await client.tryResumeWorkspaceRecovery(root, workspaceId, { captureId: 'guessed' }, inspect)
     ).toEqual({
       status: 'busy',
     });
-    expect(client.tryFreezeWorkspace(root, workspaceId, inspect)).toEqual({ status: 'busy' });
+    expect(await client.tryFreezeWorkspace(root, workspaceId, inspect)).toEqual({ status: 'busy' });
     const sibling = client.enterWorkspaceMutation(root, siblingId);
     expect(sibling).toBeTypeOf('function');
     sibling?.();
@@ -617,12 +638,16 @@ describe('ORACLE S7 preparation cut and unknown exclusion', () => {
     expect(threadB.name).toBe('Ordinary write on B during A drain');
 
     // Race a second synchronous freeze against A while capture is draining A.
-    expect(client.tryFreezeWorkspace(root, workspaceA.id, () => [])).toEqual({ status: 'busy' });
+    expect(await client.tryFreezeWorkspace(root, workspaceA.id, () => [])).toEqual({
+      status: 'busy',
+    });
 
     // Release A's admitted write; capture enters prepare, then finishes and owns the freeze.
     releaseAdmittedWriteA!();
     await prepareEntered.promise;
-    expect(client.tryFreezeWorkspace(root, workspaceA.id, () => [])).toEqual({ status: 'busy' });
+    expect(await client.tryFreezeWorkspace(root, workspaceA.id, () => [])).toEqual({
+      status: 'busy',
+    });
     prepareContinue.resolve();
     const firstFreeze = await drainingCapture;
     expect(firstFreeze.status).toBe('frozen');
@@ -633,17 +658,22 @@ describe('ORACLE S7 preparation cut and unknown exclusion', () => {
     client.restoreWorkspaceRecoveryClosed(root, workspaceA.id, originV1);
     firstFreeze.release();
     expect(
-      client.tryResumeWorkspaceRecovery(root, workspaceA.id, { ...originV1, revision: 2 }, () => [])
+      await client.tryResumeWorkspaceRecovery(
+        root,
+        workspaceA.id,
+        { ...originV1, revision: 2 },
+        () => []
+      )
     ).toEqual({ status: 'busy' });
     expect(
-      client.tryResumeWorkspaceRecovery(
+      await client.tryResumeWorkspaceRecovery(
         root,
         workspaceA.id,
         { admissionId: 'wsbak_losing_origin', revision: 1, candidateRef: '/cand/v1' },
         () => []
       )
     ).toEqual({ status: 'busy' });
-    const resumedWinner = client.tryResumeWorkspaceRecovery(
+    const resumedWinner = await client.tryResumeWorkspaceRecovery(
       root,
       workspaceA.id,
       originV1,
@@ -694,7 +724,9 @@ describe('ORACLE S7 preparation cut and unknown exclusion', () => {
     expect(unknownStop).toEqual({ status: 'blocked', blockers: [unavailable] });
     firstFreeze.release();
     expect(client.isWorkspaceMutationClosed(root, workspaceA.id)).toBe(true);
-    expect(client.tryFreezeWorkspace(root, workspaceA.id, () => [])).toEqual({ status: 'busy' });
+    expect(await client.tryFreezeWorkspace(root, workspaceA.id, () => [])).toEqual({
+      status: 'busy',
+    });
     expect(client.enterWorkspaceMutation(root, workspaceA.id)).toBeNull();
 
     // Simulate Core restart: fresh scope state rebuilds durable exclusions and quiescence before admission.
