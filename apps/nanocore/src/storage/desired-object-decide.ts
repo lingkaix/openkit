@@ -345,7 +345,7 @@ type DesiredWireRefusalCode =
 type DesiredDecideReply =
   | ControlNanoHostDesiredObjectsResult
   | {
-      readonly kind: 'complete-handoff';
+      readonly kind: 'handoff-reconciled';
       readonly revision: number;
       readonly record: StoredNanoHostDesiredObject;
     };
@@ -390,28 +390,28 @@ function attemptOfStatus(status: HostObjectStatus): number | null {
   return 'attempt' in status && typeof status.attempt === 'number' ? status.attempt : null;
 }
 
-function toStoredRecord(rec: DesiredObjectRecordState): StoredNanoHostDesiredObject {
+function toStoredRecord(existing: DesiredObjectRecordState): StoredNanoHostDesiredObject {
   return {
-    targetId: rec.targetId,
-    objectId: rec.objectId,
-    kind: rec.kind,
-    want: rec.want,
-    spec: { ...rec.spec },
-    specDigest: rec.specDigest,
-    desiredRevision: rec.desiredRevision,
-    everContacted: rec.contactLevel >= 1,
-    contactLevel: rec.contactLevel,
-    hostReported: rec.contactLevel === 2,
-    originEpochId: rec.originEpochId,
-    settlementMeta: serializeStoredSettlementMeta(rec.meta),
-    createdAt: rec.createdAt,
-    updatedAt: rec.updatedAt,
-    lastObservedEpoch: rec.lastObservedEpoch,
-    lastObservedSeq: rec.lastObservedSeq,
-    lastObservedAttempt: rec.lastObservedAttempt,
-    lastStatus: rec.lastStatus,
-    settledAt: rec.settledAt,
-    forgottenAt: rec.forgottenAt,
+    targetId: existing.targetId,
+    objectId: existing.objectId,
+    kind: existing.kind,
+    want: existing.want,
+    spec: { ...existing.spec },
+    specDigest: existing.specDigest,
+    desiredRevision: existing.desiredRevision,
+    everContacted: existing.contactLevel >= 1,
+    contactLevel: existing.contactLevel,
+    hostReported: existing.contactLevel === 2,
+    originEpochId: existing.originEpochId,
+    settlementMeta: serializeStoredSettlementMeta(existing.meta),
+    createdAt: existing.createdAt,
+    updatedAt: existing.updatedAt,
+    lastObservedEpoch: existing.lastObservedEpoch,
+    lastObservedSeq: existing.lastObservedSeq,
+    lastObservedAttempt: existing.lastObservedAttempt,
+    lastStatus: existing.lastStatus,
+    settledAt: existing.settledAt,
+    forgottenAt: existing.forgottenAt,
   };
 }
 
@@ -3025,7 +3025,7 @@ function decideCompleteHandoff(
     journalStepOps: [],
     journalAllocationOps: [],
     reply: {
-      kind: 'complete-handoff',
+      kind: 'handoff-reconciled',
       revision: nextRevision,
       record: toStoredRecord(nextRecord),
     },

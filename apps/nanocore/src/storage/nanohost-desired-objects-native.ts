@@ -2153,7 +2153,7 @@ function reconcileNativeHandoffOutboxInner(
     },
     obligationHooks
   );
-  if (reply === null || reply.kind !== 'complete-handoff') {
+  if (reply === null || reply.kind !== 'handoff-reconciled') {
     return null;
   }
   return { revision: reply.revision, record: reply.record };
