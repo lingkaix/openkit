@@ -71,7 +71,10 @@ beforeAll(async () => {
             return null;
           }
           if(input.kind==='pump')return store.reconcileNativeHandoffOutboxInTx(db,input,hooks);
-          return store.applyNanoHostDesiredObjectsMutation(db,input,hooks,pin,new Date().toISOString(),cursor);
+          const evidence=options.truncateReply
+            ? {...cursor,replyJson:JSON.stringify({kind:'apply-sync',revision:JSON.parse(cursor.replyJson).revision})}
+            : options.resetCursor?null:cursor;
+          return store.applyNanoHostDesiredObjectsMutation(db,input,hooks,pin,new Date().toISOString(),evidence);
         }).immediate();
         if(value?.kind==='apply-sync')cursor={...value.lastSync,replyJson:JSON.stringify(value)};
         parentPort.postMessage({ok:true,value,calls});
@@ -116,15 +119,24 @@ export async function owner() {
     reset = true;
   async function request(
     input: object,
-    options: { native?: boolean; stalePin?: boolean; noImageWriter?: boolean } = {}
+    options: {
+      native?: boolean;
+      stalePin?: boolean;
+      noImageWriter?: boolean;
+      truncateReply?: boolean;
+      resetCursor?: boolean;
+      missingConnectionId?: boolean;
+    } = {}
   ): Promise<Result> {
     const reply = once(writer, 'message');
+    const connectionId = options.missingConnectionId ? undefined : pin.connectionId;
     writer.postMessage({
       root: f.core.dataRoot,
       input,
-      current,
+      current: { ...current, connectionId },
       pin: {
         ...pin,
+        connectionId,
         physicalEpoch: current.physicalEpoch,
         connectionGeneration: current.connectionGeneration,
         receiptStoreId: options.stalePin ? 'b'.repeat(64) : pin.receiptStoreId,
