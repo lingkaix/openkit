@@ -708,11 +708,12 @@ function judgeAbsenceProof(
     if (existing.contactLevel >= 2) {
       return { valid: false, reason: `never_started refused after Host already reported ${id}.` };
     }
-    const absentSent = existing.meta.absentSentRevision;
-    if (absentSent === null || absentSent < existing.desiredRevision) {
+    // checkDesiredObjectStatus already required the Absent stamp for never_started.
+    const absentSent = existing.meta.absentSentRevision!;
+    if (absentSent < existing.desiredRevision) {
       return {
         valid: false,
-        reason: `never_started refused because Absent for ${id} was never sent.`,
+        reason: `never_started refused because Absent revision ${existing.desiredRevision} for ${id} was never sent.`,
       };
     }
     if (report.appliedRevision < absentSent) {
