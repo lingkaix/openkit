@@ -936,9 +936,10 @@ interface OwnedDatabase {
     }
   >;
   /** Root-scoped active Ready connection per target, synchronized from this root's publication barrier (K5b). */
-  readonly activeConnectionByTarget: Map<
+  readonly activeConnectionByTarget: Map<string, string>;
+  readonly connectionSlots: Map<
     string,
-    HostTenureBinding & { state: 'active' | 'closed' }
+    { state: 'active' | 'closed'; readonly issuedBinding: HostTenureBinding }
   >;
   closing: boolean;
   immediate: ReturnType<typeof setImmediate> | null;
@@ -4899,9 +4900,10 @@ const transactionHandlers: {
       verifyNativeHandoffReceipt: createCoreJournalHandoffHooks(openCurrentPeerRead, native)
         .verifyNativeHandoffReceipt,
       readAuthoritativeReadyFacts(dataRoot: string, targetId: string): HostTenureBinding | null {
-        const slot = owner.activeConnectionByTarget.get(targetId);
-        if (!slot || slot.state !== 'active' || revokedConnectionIds.has(slot.connectionId))
-          return null;
+        const connectionId = owner.activeConnectionByTarget.get(targetId);
+        const slot = connectionId ? owner.connectionSlots.get(connectionId) : undefined;
+        if (!slot || slot.state !== 'active') return null;
+        const issued = slot.issuedBinding;
         const read = (sqlite: Database.Database) =>
           readCurrentHostReadyFactsFromNative(sqlite, targetId);
         const path = serverStoragePath(dataRoot, 'nanohost');
@@ -4915,7 +4917,13 @@ const transactionHandlers: {
           !facts?.ready ||
           !facts.physicalEpoch ||
           !facts.receiptStoreId ||
-          facts.targetId !== targetId
+          facts.targetId !== targetId ||
+          issued.targetId !== targetId ||
+          issued.physicalEpoch !== facts.physicalEpoch ||
+          issued.connectionGeneration !== facts.connectionGeneration ||
+          issued.receiptStoreId !== facts.receiptStoreId ||
+          issued.identityId !== facts.identityId ||
+          issued.deploymentId !== facts.deploymentId
         )
           return null;
         return {
@@ -4925,7 +4933,7 @@ const transactionHandlers: {
           physicalEpoch: facts.physicalEpoch,
           receiptStoreId: facts.receiptStoreId,
           connectionGeneration: facts.connectionGeneration,
-          connectionId: slot.connectionId,
+          connectionId: issued.connectionId,
         };
       },
     });
@@ -6744,10 +6752,14 @@ function flush(owner: OwnedDatabase): void {
           }
         }
         // A-1: the exact receipt answers first; live tenure and connection checks gate only a new effect.
-        enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead, {
-          activeByTarget: owner.activeConnectionByTarget,
-          revokedIds: revokedConnectionIds,
-        });
+        enforceHostTenureInTxHelper(
+          owner,
+          sqlite,
+          request,
+          databases,
+          withCurrentPeerRead,
+          owner.connectionSlots
+        );
         if (request.operation === 'nanohost-owner') {
           const { mutation } = request;
           const close =
@@ -8321,6 +8333,7 @@ async function openDatabase(request: OpenRequest): Promise<void> {
         hostCensusByTarget: new Map(),
         hostSyncCursorByTarget: new Map(),
         activeConnectionByTarget: new Map(),
+        connectionSlots: new Map(),
         closing: false,
         immediate: null,
         poisoned: false,
@@ -8428,18 +8441,24 @@ function receive(value: unknown, privateResultPort = false): void {
       for (const db of databases.values()) {
         const ownerRoot = db.scopeDb?.dataRoot ?? db.serverOwnerDataRoot;
         if (ownerRoot !== undefined && resolve(ownerRoot) === value.dataRoot) {
-          db.activeConnectionByTarget.set(value.binding.targetId, {
-            ...value.binding,
-            state: 'active',
-          });
+          const binding = value.binding;
+          const issued = db.connectionSlots.get(binding.connectionId);
+          if (issued) {
+            if (!isDeepStrictEqual(issued.issuedBinding, binding)) issued.state = 'closed';
+            continue;
+          }
+          const previousId = db.activeConnectionByTarget.get(binding.targetId);
+          const previous = previousId ? db.connectionSlots.get(previousId) : undefined;
+          if (previous) previous.state = 'closed';
+          db.connectionSlots.set(binding.connectionId, { state: 'active', issuedBinding: binding });
+          db.activeConnectionByTarget.set(binding.targetId, binding.connectionId);
         }
       }
     } else if (value.action === 'revoke' && value.connectionId) {
       revokedConnectionIds.add(value.connectionId);
       for (const db of databases.values()) {
-        for (const slot of db.activeConnectionByTarget.values()) {
-          if (slot.connectionId === value.connectionId) slot.state = 'closed';
-        }
+        const slot = db.connectionSlots.get(value.connectionId);
+        if (slot) slot.state = 'closed';
       }
     }
     return;

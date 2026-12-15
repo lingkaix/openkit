@@ -138,9 +138,10 @@ export function createTargetPublicationBarrier(
   const activeByTarget = new Map<string, ActivePublicationEntry>();
   const lastPublishedGenerationByTarget = new Map<string, number>();
   /** A-3: a slot is never deleted; a missing or closed slot refuses every live check. */
-  const activeConnectionByTarget = new Map<
+  const activeConnectionByTarget = new Map<string, string>();
+  const connectionSlots = new Map<
     string,
-    { state: 'active' | 'closed'; readonly binding: HostTenureBinding }
+    { state: 'active' | 'closed'; readonly issuedBinding: HostTenureBinding }
   >();
   const activeConnectionObservers = new Set<(binding: HostTenureBinding) => void>();
   const revokedConnections = new Set<string>();
@@ -374,9 +375,8 @@ export function createTargetPublicationBarrier(
 
     revokeSessionSynchronously(binding, closeIdentity): void {
       revokedConnections.add(binding.connectionId);
-      for (const slot of activeConnectionByTarget.values()) {
-        if (slot.binding.connectionId === binding.connectionId) slot.state = 'closed';
-      }
+      const slot = connectionSlots.get(binding.connectionId);
+      if (slot) slot.state = 'closed';
       pendingCloseByOccurrence.set(closeIdentity.originalOccurrenceKey, closeIdentity);
       connectionRevoker?.(binding.connectionId);
       recordDiagnostic({
@@ -391,9 +391,13 @@ export function createTargetPublicationBarrier(
 
     isOriginalConnectionCurrent(expected): boolean {
       if (revokedConnections.has(expected.connectionId)) return false;
-      const slot = activeConnectionByTarget.get(expected.targetId);
-      if (slot?.state !== 'active') return false;
-      const current = slot.binding;
+      const slot = connectionSlots.get(expected.connectionId);
+      if (
+        slot?.state !== 'active' ||
+        activeConnectionByTarget.get(expected.targetId) !== expected.connectionId
+      )
+        return false;
+      const current = slot.issuedBinding;
       return (
         current.connectionId === expected.connectionId &&
         current.connectionGeneration === expected.connectionGeneration &&
@@ -405,29 +409,31 @@ export function createTargetPublicationBarrier(
     },
 
     invalidateReady(connectionId): void {
-      for (const slot of activeConnectionByTarget.values()) {
+      for (const slot of connectionSlots.values()) {
         if (
           slot.state !== 'active' ||
-          (connectionId !== undefined && slot.binding.connectionId !== connectionId)
+          (connectionId !== undefined && slot.issuedBinding.connectionId !== connectionId)
         )
           continue;
         slot.state = 'closed';
-        revokedConnections.add(slot.binding.connectionId);
-        connectionRevoker?.(slot.binding.connectionId);
+        revokedConnections.add(slot.issuedBinding.connectionId);
+        connectionRevoker?.(slot.issuedBinding.connectionId);
       }
     },
 
     registerActiveConnection(rawBinding): void {
       const binding = freezePlainEntryValue(rawBinding);
       if (revokedConnections.has(binding.connectionId)) return;
-      const previous = activeConnectionByTarget.get(binding.targetId);
-      if (previous?.state === 'active' && previous.binding.connectionId !== binding.connectionId) {
-        // A-3: replacing a connection revokes the decision cells of the old connection before the new one is published.
+      if (connectionSlots.has(binding.connectionId)) return;
+      const previousId = activeConnectionByTarget.get(binding.targetId);
+      const previous = previousId ? connectionSlots.get(previousId) : undefined;
+      if (previous?.state === 'active') {
         previous.state = 'closed';
-        revokedConnections.add(previous.binding.connectionId);
-        connectionRevoker?.(previous.binding.connectionId);
+        revokedConnections.add(previous.issuedBinding.connectionId);
+        connectionRevoker?.(previous.issuedBinding.connectionId);
       }
-      activeConnectionByTarget.set(binding.targetId, { state: 'active', binding });
+      connectionSlots.set(binding.connectionId, { state: 'active', issuedBinding: binding });
+      activeConnectionByTarget.set(binding.targetId, binding.connectionId);
       for (const observer of activeConnectionObservers) {
         observer(binding);
       }
@@ -439,8 +445,8 @@ export function createTargetPublicationBarrier(
 
     bindActiveConnectionObserver(observer): void {
       activeConnectionObservers.add(observer);
-      for (const slot of activeConnectionByTarget.values()) {
-        if (slot.state === 'active') observer(slot.binding);
+      for (const slot of connectionSlots.values()) {
+        if (slot.state === 'active') observer(slot.issuedBinding);
       }
     },
 
