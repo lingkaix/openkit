@@ -32,7 +32,9 @@ import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
   openAdmittedTestNanoHost,
+  readAdmittedBackendSession,
   readAdmittedTestNanoHost,
+  readTestEvidence,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import {
@@ -72,10 +74,7 @@ import {
   registerNanoHostSessionEffectRoutes,
   registerNanoHostSessionSemanticRoutes,
 } from './nanohost-session-dispatch.js';
-import {
-  getWorkerBackendSession,
-  readNanoHostCreatorForSession,
-} from './worker-backend-session-records.js';
+import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import {
   listWorkerBackendSessions,
   recordWorkerBackendSessionMaterializing,
@@ -385,10 +384,15 @@ async function createTransportWitnessFixture() {
     },
     sandboxBindingRef: 'lease-binding:s6_w9',
   });
-  const creator = readAdmittedTestNanoHost(coreDb, (sqlite) => {
-    const session = getWorkerBackendSession({ sqlite }, leaseId);
-    return session ? readNanoHostCreatorForSession({ sqlite }, session) : null;
-  });
+  // The original creator comes from the admitted named snapshots, not a callback reader.
+  const leaseSession = await readAdmittedBackendSession(coreDb, leaseId);
+  if (!leaseSession) throw new Error('Fixture backend session is absent.');
+  const creatorRead = await nativeStorage.value.owner.readSnapshot('nanohost.member-creator', [
+    leaseSession.backendSessionId,
+    leaseId,
+  ]);
+  if (creatorRead.state !== 'ready') throw new Error('Fixture creator snapshot is unavailable.');
+  const creator = creatorRead.value;
   if (!creator) throw new Error('Fixture Delete has no original Sandbox creator.');
   const deleteRequest = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
     incarnationId,
@@ -399,9 +403,7 @@ async function createTransportWitnessFixture() {
   const transition = async (
     toState: 'cleanup-pending' | 'cleanup-failed' | 'physical-cleaned' | 'cleaned'
   ) => {
-    const current = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      getWorkerBackendSession({ sqlite }, leaseId)
-    );
+    const current = await readAdmittedBackendSession(coreDb, leaseId);
     if (!current) throw new Error('Fixture backend session is absent.');
     await nativeStorage.value.owner.backendSession({
       kind: 'transition',
@@ -648,7 +650,7 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
     expect(delivered.status).toBe(204);
     const settled = (await pending) as Record<string, unknown>;
     expect(settled.proofKind).toBe('exact');
-    const targetAfter = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+    const targetAfter = readTestEvidence(fixture.coreDb, (sqlite) =>
       getNanoHostRuntimeTarget({ sqlite }, fixture.target.targetId)
     );
     expect(targetAfter?.physicalEpoch).toBe(HEPOCH_ONE);
