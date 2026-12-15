@@ -6886,11 +6886,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     options?: CoreWriteCallOptions
   ): Promise<'native' | 'capture-worker'> {
     options = freezeCallOptions(options);
-    input = freezePlainEntryValue(input);
+    input = freezeEntry(input);
     const original = recovery;
     recovery = snapshotRecovery(recovery);
     this.#entry.assertAdmitted(options);
-    const command = freezePlainEntryValue(recovery.binding.command);
+    // Preserve the admitted open shape, including the prototypes of its nested owner fields.
+    const command = freezeEntry(recovery.binding.command);
     if (command.migrateServerOwner)
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     const hold = this.#entry.activeDatabaseHold(command.database);
