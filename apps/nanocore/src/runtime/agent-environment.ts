@@ -2036,7 +2036,10 @@ function requireVaultBackend(input: { readonly vaultBackend?: () => VaultBackend
  */
 export function assertCredentialBackendMatchesReference(
   backend: VaultBackend,
-  reference: VaultReferenceRecord
+  reference: Pick<
+    VaultReferenceRecord,
+    'ownerScope' | 'referenceId' | 'currentVersion' | 'backendKind' | 'workspaceId' | 'userId'
+  >
 ): void {
   const state = backend.health().state;
   if (state === 'locked') {

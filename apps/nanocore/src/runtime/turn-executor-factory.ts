@@ -9,7 +9,6 @@ import {
   EMPTY_BUILD_CONTEXT_DIGEST,
   EMPTY_BUILD_CONTEXT_REF,
   validateAgentEnvironmentPackageForBackend,
-  WORKER_CREDENTIAL_FILE_REQUIREMENT,
   WorkerCredentialBindingsSchema,
   type WorkerCredentialFileBinding,
   WorkerCredentialProtectionSchema,
@@ -117,20 +116,15 @@ import { withLifecycleStageTelemetry } from '../telemetry.js';
 import type { VaultBackend } from '../vault/vault-backend.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
-import { getVaultInjectionPlan } from '../vault-injection-plans.js';
-import { getVaultInjectionReceipt } from '../vault-injection-receipts.js';
+
 import {
   type AgentEnvironmentPackageSnapshotReadRecord,
   findNamedAgentEnvironmentPackageSnapshotAsync,
-  requireAgentEnvironmentPackageSnapshot,
   requireAgentEnvironmentPackageSnapshotAsync,
   sessionCompatibilityKeyFromPackage,
 } from './aep-snapshot-ledger.js';
 import type { AgentEnvironmentPackagePreview } from './agent-environment.js';
-import {
-  assertCredentialBackendMatchesReference,
-  assertCurrentWorkerCredentialAuthority,
-} from './agent-environment.js';
+import { assertCredentialBackendMatchesReference } from './agent-environment.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 
 import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
@@ -8733,8 +8727,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     signal?: AbortSignal
   ): Promise<Record<string, string>> {
     signal?.throwIfAborted();
-    const row = await this.observations.readHandleEvidence(session);
-    signal?.throwIfAborted();
+    const initialSession = this.sessions.get(session.environmentPackage.snapshotId);
     try {
       const consumer = session.environmentPackage;
       if (
@@ -8742,184 +8735,61 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         workspaceDb.dataRoot !== this.coreDb.dataRoot
       )
         throw new Error('Credential evidence requires its admitted Workspace owner.');
-      const versions = JSON.parse(row?.versions ?? 'null') as Array<{
-        targetEnvVarName?: string;
-        targetPath?: string;
-        vaultReferenceId: string;
-        materialVersion: number;
-        grantId: string;
-        planId: string;
-        receiptId: string;
-      }>;
-      const declared = consumer.credentials.declarations
-        .flatMap((item) =>
-          item.visibility === 'runtime-env'
-            ? [item.targetEnvVarName]
-            : item.visibility === 'runtime-file'
-              ? [item.targetPath]
-              : []
-        )
-        .sort();
-      if (
-        !Array.isArray(versions) ||
-        !isDeepStrictEqual(
-          [...new Set(versions.map((item) => item.targetPath ?? item.targetEnvVarName))].sort(),
-          declared
-        ) ||
-        new Set(versions.map((item) => item.receiptId)).size !== versions.length
-      )
-        throw new WorkspaceCollectionError({
-          outcome: 'recovery_required',
-          cause: 'check_values_unavailable',
-        });
       const cached = session.runtimeCredentialValues;
-      // Restart cannot reconstruct already-exposed helper scalars from an empty static tuple.
-      // Existing produced receipts are evidence of incomplete comparison, never serving authority.
-      if (cached === null && row?.helperProduced)
-        throw new Error('Helper comparison evidence is unavailable.');
-      // Native evidence can wait behind withdrawal; reuse the original complete deciding read.
-      const verify = (item: (typeof versions)[number]) => {
-        const timestamp = new Date().toISOString();
-        const file = item.targetPath !== undefined;
-        const target = file ? item.targetPath : item.targetEnvVarName;
-        if (typeof target !== 'string' || (file && item.targetEnvVarName !== undefined))
-          throw new Error('Original credential target is unavailable.');
-        const generations = versions.filter(
-          (value) => (value.targetPath ?? value.targetEnvVarName) === target
-        );
-        const generation = generations.indexOf(item);
-        if (!file && generations.length !== 1)
-          throw new Error('Environment comparison lineage is contradictory.');
-        const comparisonKey =
-          generation === 0 ? target : credentialComparisonKey(target, item.receiptId);
+      const read = async () => {
+        signal?.throwIfAborted();
+        const cut = await this.observations.readCollectionAuthority(session);
+        signal?.throwIfAborted();
         if (
-          typeof item.vaultReferenceId !== 'string' ||
-          !item.vaultReferenceId ||
-          typeof item.grantId !== 'string' ||
-          !item.grantId ||
-          typeof item.planId !== 'string' ||
-          !item.planId ||
-          typeof item.receiptId !== 'string' ||
-          !item.receiptId ||
-          !Number.isSafeInteger(item.materialVersion) ||
-          item.materialVersion <= 0 ||
-          !this.collectionVaultBackend
+          this.sessions.get(consumer.snapshotId) !== initialSession ||
+          (initialSession && initialSession !== session) ||
+          session.runtimeCredentialValues !== cached ||
+          (cached === null && cut.helperProduced)
         )
-          throw new Error('Original Vault injection evidence is unavailable.');
-        const plan = getVaultInjectionPlan(this.coreDb, item.planId);
-        if (
-          !plan ||
-          plan.grantId !== item.grantId ||
-          plan.status !== 'active' ||
-          plan.injectionVisibility !== (file ? 'runtime-file' : 'runtime-env') ||
-          plan.targetEnvVarName !== (file ? null : target) ||
-          plan.targetPath !== (file ? target : null) ||
-          plan.capabilityId !== null ||
-          plan.backendCapabilityRequirement !==
-            (file ? JSON.stringify(WORKER_CREDENTIAL_FILE_REQUIREMENT) : 'runtime-env') ||
-          !plan.packageSnapshotId
-        )
-          throw new Error('Original Vault injection plan is unavailable.');
-        const original = requireAgentEnvironmentPackageSnapshot(
-          workspaceDb,
-          consumer.scope.workspaceId,
-          plan.packageSnapshotId
-        ).snapshot;
-        const declarations = original.credentials.declarations.filter(
-          (declaration) =>
-            (file
-              ? declaration.visibility === 'runtime-file' && declaration.targetPath === target
-              : declaration.visibility === 'runtime-env' &&
-                declaration.targetEnvVarName === target) &&
-            declaration.vaultGrantId === item.grantId
-        );
-        if (
-          declarations.length !== 1 ||
-          original.scope.workspaceId !== consumer.scope.workspaceId ||
-          original.scope.threadId !== consumer.scope.threadId ||
-          original.scope.launchId !== consumer.scope.launchId ||
-          original.agent.agentId !== consumer.agent.agentId
-        )
-          throw new Error('Original Vault injection package does not own this binding.');
-        const receipt = getVaultInjectionReceipt(this.coreDb, item.receiptId);
-        if (
-          !receipt ||
-          receipt.planId !== item.planId ||
-          receipt.grantId !== item.grantId ||
-          receipt.launchId !== consumer.scope.launchId ||
-          receipt.capabilityCallId !== null ||
-          receipt.revocationStatus !==
-            (file && generation < generations.length - 1 ? 'revoked' : 'active') ||
-          (receipt.expiresAt !== null && receipt.expiresAt <= timestamp)
-        )
-          throw new Error('Original successful Vault injection receipt is unavailable.');
-        if (file) {
-          const { replacesReceiptId, ...proof } = JSON.parse(receipt.backendSummary) as Record<
-            string,
-            unknown
-          >;
-          if (
-            replacesReceiptId !==
-            (generation === 0 ? undefined : generations[generation - 1]!.receiptId)
-          )
-            throw new Error('Credential replacement receipt chain is contradictory.');
-          requireExecutionCredentialReceipts(
-            [
-              workerCredentialFileBinding({
-                declarationId: declarations[0]!.id,
-                grantId: item.grantId,
-                planId: item.planId,
-                receiptId: item.receiptId,
-                vaultReferenceId: item.vaultReferenceId,
-                materialVersion: item.materialVersion,
-                targetPath: target,
-              }),
-            ],
-            [proof as WorkerCredentialReceipt]
-          );
+          throw new Error('Original credential comparison owner is unavailable.');
+        // A restart cannot reconstruct previously exposed helper scalars from static declarations.
+        for (const item of cut.evidence) {
+          if (!this.collectionVaultBackend)
+            throw new Error('Original Vault backend is unavailable.');
+          assertCredentialBackendMatchesReference(this.collectionVaultBackend(), item.reference);
+          if (item.file) {
+            if (!item.fileProof) throw new Error('Original file receipt is unavailable.');
+            requireExecutionCredentialReceipts(
+              [
+                workerCredentialFileBinding({
+                  declarationId: item.declarationId,
+                  grantId: item.grantId,
+                  planId: item.planId,
+                  receiptId: item.receiptId,
+                  vaultReferenceId: item.reference.referenceId,
+                  materialVersion: item.materialVersion,
+                  targetPath: item.target,
+                }),
+              ],
+              [item.fileProof]
+            );
+          }
         }
-        const { grant, reference } = assertCurrentWorkerCredentialAuthority(
-          this.coreDb,
-          consumer,
-          () => timestamp,
-          declarations[0]!
-        );
-        if (reference.referenceId !== item.vaultReferenceId || grant.ownerScope === 'user')
-          throw new Error('Original Vault reference does not match its grant.');
-        const originalGrants = original.vault.grants.filter((entry) => entry.id === item.grantId);
-        if (
-          originalGrants.length !== 1 ||
-          originalGrants[0]!.vaultRefId !== item.vaultReferenceId ||
-          originalGrants[0]!.scope !== grant.lifetime ||
-          (originalGrants[0]!.expiresAt ?? null) !== grant.expiresAt ||
-          (grant.lifetime === 'turn' && original.scope.turnId !== consumer.scope.turnId) ||
-          (receipt && receipt.expiresAt !== grant.expiresAt)
-        )
-          throw new Error('Original Vault lifetime does not authorize this consumer.');
+        return cut;
+      };
+      const original = await read();
+      const entries: Array<{ key: string; value: string }> = [];
+      for (const item of original.evidence) {
+        const { file, target, ownerScope, reference } = item;
+        const comparisonKey =
+          item.generation === 0 ? target : credentialComparisonKey(target, item.receiptId);
+        if (!this.collectionVaultBackend) throw new Error('Original Vault backend is unavailable.');
         const backend = this.collectionVaultBackend();
         assertCredentialBackendMatchesReference(backend, reference);
-        return {
-          file,
-          target,
-          comparisonKey,
-          grant,
-          reference,
-          backend,
-          ownerScope: grant.ownerScope as 'server' | 'workspace',
-        };
-      };
-      const entries: Array<{ key: string; value: string; referenceVersion: number }> = [];
-      for (const item of versions) {
-        const { file, target, comparisonKey, grant, reference, backend, ownerScope } = verify(item);
         const value =
           cached !== null
             ? cached[comparisonKey]
             : vaultSecretMaterialToString(
                 await createVaultUseAuditedBackend({
                   backend,
-                  db: grant.ownerScope === 'workspace' ? workspaceDb : this.coreDb,
+                  db: ownerScope === 'workspace' ? workspaceDb : this.coreDb,
                   ownerScope,
-                  ...(grant.ownerScope === 'workspace'
+                  ...(ownerScope === 'workspace'
                     ? { workspaceId: consumer.scope.workspaceId }
                     : { consumerWorkspaceId: consumer.scope.workspaceId }),
                   actor: consumer.scope.triggerActor,
@@ -8930,12 +8800,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                   resolvingPath: 'grant',
                   now: () => new Date().toISOString(),
                 }).resolve({
-                  referenceId: item.vaultReferenceId,
+                  referenceId: reference.referenceId,
                   version: item.materialVersion,
                 })
               );
-        if (cached === null && verify(item).reference.currentVersion !== reference.currentVersion)
-          throw new Error('Original Vault reference does not match its grant.');
+        // Check the whole original set after each audit, before using any subsequent version.
+        if (cached === null && !isDeepStrictEqual(await read(), original))
+          throw new Error('Original Vault comparison evidence changed.');
         if (
           typeof value !== 'string' ||
           value.length === 0 ||
@@ -8945,13 +8816,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               Buffer.byteLength(value) > NANO_HOST_RUNTIME_ENV_VALUE_MAX_BYTES))
         )
           throw new Error('Original credential comparison value is unavailable.');
-        entries.push({ key: comparisonKey, value, referenceVersion: reference.currentVersion });
-      }
-      if (cached === null) {
-        // A later awaited item cannot invalidate an earlier admission before the whole return.
-        for (const [index, item] of versions.entries())
-          if (verify(item).reference.currentVersion !== entries[index]!.referenceVersion)
-            throw new Error('Original Vault reference does not match its grant.');
+        entries.push({ key: comparisonKey, value });
       }
       return {
         ...Object.fromEntries(
@@ -8960,6 +8825,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         ...Object.fromEntries(entries.map(({ key, value }) => [key, value])),
       };
     } catch {
+      signal?.throwIfAborted();
       throw new WorkspaceCollectionError({
         outcome: 'recovery_required',
         cause: 'check_values_unavailable',

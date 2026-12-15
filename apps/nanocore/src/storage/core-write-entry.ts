@@ -948,6 +948,7 @@ export function createCoreWriteEntry<
     'nanohost.core-workspace-carriage': true,
     'nanohost.core-workspace-steer': true,
     'nanohost.core-workspace-revocation': true,
+    'nanohost.core-workspace-comparison': true,
     'nanohost.core-workspace-file-authority': true,
     'nanohost.core-workspace-file-effect': true,
     'nanohost.core-workspace-provider-authority': true,

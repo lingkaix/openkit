@@ -3,6 +3,10 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, parentPort } from 'node:worker_threads';
+import {
+  WORKER_CREDENTIAL_FILE_REQUIREMENT,
+  WorkerCredentialReceiptSchema,
+} from '@openkit/config-schema';
 import { readRetainedV1, ThreadSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { and, eq, inArray, sql } from 'drizzle-orm';
@@ -1568,7 +1572,7 @@ function carriageCredentials(core: CoreDb, consumer: CredentialConsumer) {
 
 const pairedQueries = {
   'nanohost.core-handle-evidence': (
-    { core, sqlite }: NativeCorePair,
+    { sqlite }: NativeCorePair,
     input: {
       harnessHandleId: string;
       harnessInstanceId: string;
@@ -1596,11 +1600,7 @@ const pairedQueries = {
         }
       | undefined;
     if (row) readRetainedV1(row, () => row);
-    if (!row) return undefined;
-    const helperProduced = !!drizzle(core.sqlite).get(sql`
-      SELECT 1 FROM vault_injection_receipts WHERE launch_id = ${input.launchId}
-      AND backend_summary LIKE 'credential-helper:%:get-produced' LIMIT 1`);
-    return { ...row, helperProduced };
+    return row;
   },
   'nanohost.core-idle-started': ({ core }: NativeCorePair, requestId: string) =>
     !!drizzle(core.sqlite).get(
@@ -2915,6 +2915,186 @@ const membershipQueries = {
       text,
       binding: { ...binding, resultAvailable: !!result, consumed },
     };
+  },
+  'nanohost.core-workspace-comparison': (
+    pair: WorkspaceEvidence,
+    workspaceId: string,
+    input: Parameters<(typeof pairedQueries)['nanohost.core-handle-evidence']>[1],
+    consumer: CredentialConsumer
+  ) => {
+    if (
+      input.workspaceId !== workspaceId ||
+      consumer.scope.workspaceId !== workspaceId ||
+      input.launchId !== consumer.scope.launchId ||
+      input.threadId !== consumer.scope.threadId
+    )
+      throw new Error('Credential comparison has no exact handle owner.');
+    const { core, workspaceDb } = pair;
+    const row = pairedQueries['nanohost.core-handle-evidence'](pair, input);
+    if (!row) throw new Error('Credential comparison has no original handle.');
+    const versions = JSON.parse(row.versions ?? 'null') as Array<{
+      targetEnvVarName?: string;
+      targetPath?: string;
+      vaultReferenceId: string;
+      materialVersion: number;
+      grantId: string;
+      planId: string;
+      receiptId: string;
+    }>;
+    const declared = consumer.credentials.declarations
+      .flatMap((item) =>
+        item.visibility === 'runtime-env'
+          ? [item.targetEnvVarName]
+          : item.visibility === 'runtime-file'
+            ? [item.targetPath]
+            : []
+      )
+      .sort();
+    if (
+      !Array.isArray(versions) ||
+      !isDeepStrictEqual(
+        [...new Set(versions.map((item) => item.targetPath ?? item.targetEnvVarName))].sort(),
+        declared
+      ) ||
+      new Set(versions.map((item) => item.receiptId)).size !== versions.length
+    )
+      throw new Error('Original credential comparison set is contradictory.');
+    const evidence = versions.map((item) => {
+      const timestamp = new Date().toISOString();
+      const file = item.targetPath !== undefined;
+      const target = file ? item.targetPath : item.targetEnvVarName;
+      if (typeof target !== 'string' || (file && item.targetEnvVarName !== undefined))
+        throw new Error('Original credential target is unavailable.');
+      const generations = versions.filter(
+        (value) => (value.targetPath ?? value.targetEnvVarName) === target
+      );
+      const generation = generations.indexOf(item);
+      if (!file && generations.length !== 1)
+        throw new Error('Environment comparison lineage is contradictory.');
+      if (
+        typeof item.vaultReferenceId !== 'string' ||
+        !item.vaultReferenceId ||
+        typeof item.grantId !== 'string' ||
+        !item.grantId ||
+        typeof item.planId !== 'string' ||
+        !item.planId ||
+        typeof item.receiptId !== 'string' ||
+        !item.receiptId ||
+        !Number.isSafeInteger(item.materialVersion) ||
+        item.materialVersion <= 0
+      )
+        throw new Error('Original Vault injection evidence is unavailable.');
+      const plan = getVaultInjectionPlan(core, item.planId);
+      if (
+        !plan ||
+        plan.grantId !== item.grantId ||
+        plan.status !== 'active' ||
+        plan.injectionVisibility !== (file ? 'runtime-file' : 'runtime-env') ||
+        plan.targetEnvVarName !== (file ? null : target) ||
+        plan.targetPath !== (file ? target : null) ||
+        plan.capabilityId !== null ||
+        plan.backendCapabilityRequirement !==
+          (file ? JSON.stringify(WORKER_CREDENTIAL_FILE_REQUIREMENT) : 'runtime-env') ||
+        !plan.packageSnapshotId
+      )
+        throw new Error('Original Vault injection plan is unavailable.');
+      const original = requireAgentEnvironmentPackageSnapshot(
+        workspaceDb,
+        consumer.scope.workspaceId,
+        plan.packageSnapshotId
+      ).snapshot;
+      const declarations = original.credentials.declarations.filter(
+        (declaration) =>
+          (file
+            ? declaration.visibility === 'runtime-file' && declaration.targetPath === target
+            : declaration.visibility === 'runtime-env' &&
+              declaration.targetEnvVarName === target) && declaration.vaultGrantId === item.grantId
+      );
+      if (
+        declarations.length !== 1 ||
+        original.scope.workspaceId !== consumer.scope.workspaceId ||
+        original.scope.threadId !== consumer.scope.threadId ||
+        original.scope.launchId !== consumer.scope.launchId ||
+        original.agent.agentId !== consumer.agent.agentId
+      )
+        throw new Error('Original Vault injection package does not own this binding.');
+      const receipt = getVaultInjectionReceipt(core, item.receiptId);
+      if (
+        !receipt ||
+        receipt.planId !== item.planId ||
+        receipt.grantId !== item.grantId ||
+        receipt.launchId !== consumer.scope.launchId ||
+        receipt.capabilityCallId !== null ||
+        receipt.revocationStatus !==
+          (file && generation < generations.length - 1 ? 'revoked' : 'active') ||
+        (receipt.expiresAt !== null && receipt.expiresAt <= timestamp)
+      )
+        throw new Error('Original successful Vault injection receipt is unavailable.');
+      let fileProof: ReturnType<typeof WorkerCredentialReceiptSchema.parse> | null = null;
+      if (file) {
+        const { replacesReceiptId, ...proof } = JSON.parse(receipt.backendSummary) as Record<
+          string,
+          unknown
+        >;
+        if (
+          replacesReceiptId !==
+          (generation === 0 ? undefined : generations[generation - 1]!.receiptId)
+        )
+          throw new Error('Credential replacement receipt chain is contradictory.');
+        fileProof = WorkerCredentialReceiptSchema.parse(proof);
+      }
+      const { grant, reference } = assertCurrentWorkerCredentialAuthority(
+        core,
+        consumer,
+        () => timestamp,
+        declarations[0]!
+      );
+      if (reference.referenceId !== item.vaultReferenceId || grant.ownerScope === 'user')
+        throw new Error('Original Vault reference does not match its grant.');
+      const originalGrants = original.vault.grants.filter((entry) => entry.id === item.grantId);
+      if (
+        originalGrants.length !== 1 ||
+        originalGrants[0]!.vaultRefId !== item.vaultReferenceId ||
+        originalGrants[0]!.scope !== grant.lifetime ||
+        (originalGrants[0]!.expiresAt ?? null) !== grant.expiresAt ||
+        (grant.lifetime === 'turn' && original.scope.turnId !== consumer.scope.turnId) ||
+        (receipt && receipt.expiresAt !== grant.expiresAt)
+      )
+        throw new Error('Original Vault lifetime does not authorize this consumer.');
+      const {
+        referenceId,
+        ownerScope,
+        workspaceId: referenceWorkspaceId,
+        userId,
+        backendKind,
+        currentVersion,
+      } = reference;
+      return {
+        reference: {
+          referenceId,
+          ownerScope,
+          workspaceId: referenceWorkspaceId,
+          userId,
+          backendKind,
+          currentVersion,
+        },
+        ownerScope: grant.ownerScope,
+        expiresAt: grant.expiresAt,
+        target,
+        file,
+        generation,
+        declarationId: declarations[0]!.id,
+        grantId: item.grantId,
+        planId: item.planId,
+        receiptId: item.receiptId,
+        materialVersion: item.materialVersion,
+        fileProof,
+      };
+    });
+    const helperProduced = !!drizzle(core.sqlite).get(sql`
+      SELECT 1 FROM vault_injection_receipts WHERE launch_id = ${input.launchId}
+      AND backend_summary LIKE 'credential-helper:%:get-produced' LIMIT 1`);
+    return { evidence, helperProduced };
   },
   'nanohost.core-workspace-file-authority': (
     { core }: WorkspaceEvidence,

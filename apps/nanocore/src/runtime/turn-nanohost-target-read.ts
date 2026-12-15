@@ -137,17 +137,36 @@ export class TurnNanoHostReads {
     if (!attempt) throw new Error('NanoHost effect lineage has no durable execution attempt.');
     return attempt;
   }
-  readHandleEvidence(session: TurnHarnessSubject) {
+  private handleIdentity(session: TurnHarnessSubject) {
     const { workspaceId, threadId, launchId } = session.environmentPackage.scope;
-    return this.snapshot('nanohost.core-handle-evidence', [
-      {
-        harnessHandleId: session.harnessHandleId,
-        harnessInstanceId: session.harnessInstanceId,
-        workspaceId,
-        threadId,
-        launchId,
-      },
+    return {
+      harnessHandleId: session.harnessHandleId,
+      harnessInstanceId: session.harnessInstanceId,
+      workspaceId,
+      threadId,
+      launchId,
+    };
+  }
+  readHandleEvidence(session: TurnHarnessSubject) {
+    return this.snapshot('nanohost.core-handle-evidence', [this.handleIdentity(session)]);
+  }
+  async readCollectionAuthority(session: TurnHarnessSubject) {
+    const handle = this.handleIdentity(session);
+    const consumer = structuredClone(turnCredentialConsumer(session.environmentPackage));
+    const result = await this.snapshot('nanohost.core-workspace-comparison', [
+      handle.workspaceId,
+      handle,
+      consumer,
     ]);
+    if (
+      !isDeepStrictEqual(handle, this.handleIdentity(session)) ||
+      !isDeepStrictEqual(consumer, turnCredentialConsumer(session.environmentPackage)) ||
+      result.evidence.some(
+        (item) => item.expiresAt !== null && !(Date.parse(item.expiresAt) > Date.now())
+      )
+    )
+      throw new Error('Credential comparison owner changed.');
+    return result;
   }
   inspectHarnessContinuity(input: InspectNanoHostHarnessContinuityInput, requireCurrent: boolean) {
     return this.snapshot('nanohost.core-continuity', [
