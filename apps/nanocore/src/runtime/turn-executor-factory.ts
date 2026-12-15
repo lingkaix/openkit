@@ -82,12 +82,7 @@ import {
   readOriginalWorkerRetirementCoverOnRoot,
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
-import {
-  deadlineFromTimeoutMs,
-  type NanoHostCaptureGateInput,
-  type OpeningGeneration,
-  type StorageResult,
-} from '../storage/core-write-ports.js';
+import type { NanoHostCaptureGateInput, StorageResult } from '../storage/core-write-ports.js';
 import {
   bindWorkspaceSqlite,
   borrowAdmittedWorkspaceReadDb,
@@ -4257,32 +4252,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (!this.sessionDispatch?.objectExchange)
         throw new Error('NanoHost object exchange is unavailable for cleanup recovery.');
       const client = getControlStoreWorkerClient();
-      const coreKey = `core:${this.coreDb.sqlite.name}`;
-      let opening = client.getOpeningRef(coreKey);
-      if (!opening) {
-        await client.open({
-          database: coreKey,
-          path: this.coreDb.sqlite.name,
-          create: false,
-          dataRoot: this.coreDb.dataRoot,
-          productOwner: { kind: 'server' },
-        });
-        opening = client.getOpeningRef(coreKey);
-      }
-      if (!opening) {
-        throw new Error('Core execution step read opening is unavailable for cleanup recovery.');
-      }
-      const stepRead = await client.reader.readSnapshot({
-        commandClass: 'read',
-        databaseKey: coreKey,
-        expectedOpeningGeneration: opening.openingGeneration as OpeningGeneration,
-        queryName: 'core.execution-step-raw',
-        params: {
+      const stepRead = await client.readCoreSnapshotAtRoot(
+        this.coreDb.dataRoot,
+        'core.execution-step-raw',
+        {
           executionId: candidate.ref.execution.executionId,
           stepId: candidate.ref.stepId,
         },
-        deadline: deadlineFromTimeoutMs(5_000),
-      });
+        5_000
+      );
       if (stepRead.state !== 'value' || stepRead.value === null) {
         throw new Error('Selected idle cleanup step is unavailable.');
       }

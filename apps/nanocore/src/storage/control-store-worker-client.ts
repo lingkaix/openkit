@@ -1245,6 +1245,7 @@ type ControlStorePort = Pick<
   | 'bindNanoHostOwner'
   | 'readNanoHostSnapshot'
   | 'readCoreSnapshotAtRoot'
+  | 'readWorkspaceSnapshotAtRoot'
   | 'nanoHostEpochKernel'
   | 'communicationKernel'
   | 'bindCommunicationOwner'
@@ -3433,6 +3434,45 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   }
 
   readonly readCoreSnapshotAtRoot = this.#entry.readCoreSnapshotAtRoot;
+
+  async readWorkspaceSnapshotAtRoot<
+    Name extends Extract<keyof CoreWriteReadQueryMap, `workspace.${string}`>,
+  >(
+    dataRoot: string,
+    workspaceId: string,
+    queryName: Name,
+    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+  ) {
+    params = freezeEntry(params);
+    const deadline = deadlineFromTimeoutMs(5_000);
+    const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+    const database = `workspace:${scope.path}`;
+    if (!this.#openings.get(database)?.acknowledged) {
+      await this.open(
+        {
+          database,
+          path: scope.path,
+          create: false,
+          initialize: 'workspace',
+          dataRoot,
+          productOwner: scope.owner,
+          contentMount: scope.contentMount,
+        },
+        undefined,
+        { deadline }
+      );
+    }
+    const opening = this.#openings.get(database);
+    if (!opening?.acknowledged) throw new ControlStoreWorkerError('not-open', 'not-committed');
+    return this.#entry.reader.readSnapshot({
+      commandClass: 'read',
+      databaseKey: database,
+      expectedOpeningGeneration: opening.openingGeneration,
+      queryName,
+      params,
+      deadline,
+    });
+  }
 
   async readNanoHostSnapshot<Name extends NanoHostSnapshotQuery>(
     dataRoot: string,
