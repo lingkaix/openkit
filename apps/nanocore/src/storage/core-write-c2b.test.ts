@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +10,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
+import { publishCoreJournal } from '../runtime/core-journal-owner.js';
 import { controlStoreFor } from './control-store.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import {
@@ -30,7 +32,13 @@ import {
   type HostTenureBinding,
 } from './core-write-tenure.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
-import { host, inventory, physicalEpoch, targetId } from './core-write-witness-host.fixture.js';
+import {
+  host,
+  inventory,
+  physicalEpoch,
+  receiptStoreId,
+  targetId,
+} from './core-write-witness-host.fixture.js';
 import {
   acquire,
   imageDigest,
@@ -49,12 +57,8 @@ import { openCoreDb, serverStoragePath } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { evaluateRetainedExactStopForIdleDelete } from './host-desired-obligations.js';
 import { applyMigrations, applyServerOwnerJournal } from './migrate.js';
-import {
-  NanoHostDesiredObjectsRefusal,
-  readNanoHostDesiredObject,
-  validateHostDesiredObjectAdmission,
-  validateHostObjectStatusForObject,
-} from './nanohost-desired-objects-native.js';
+import { NanoHostDesiredObjectsRefusal } from './nanohost-desired-objects-codecs.js';
+import { readNanoHostDesiredObject } from './nanohost-desired-objects-native.js';
 import { HOST_TENURE_PREDICATE_REGISTRY } from './nanohost-epoch-invalidation-native.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
@@ -503,61 +507,99 @@ describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, a
     coreDb.sqlite.close();
   });
 
-  it('enforces S4 shared admission/status validators and S5 exact_stop kind binding', () => {
-    // S4: short build ID refused at admission.
-    expect(() =>
-      validateHostDesiredObjectAdmission(
-        {
-          id: 'short',
-          kind: 'image',
-          want: 'run',
-          spec: { operation: 'build' } as never,
-        },
-        null
-      )
-    ).toThrow(NanoHostDesiredObjectsRefusal);
-
-    // S5: exact_stop on non-sandbox is a protocol-fault.
-    const imgRecord = {
-      targetId: 't1',
-      objectId: '1'.repeat(64),
-      kind: 'image' as const,
-      want: 'absent' as const,
-      spec: { operation: 'acquire' },
-      specDigest: TEST_DIGEST,
-      desiredRevision: 1,
-      everContacted: true,
-      contactLevel: 1 as const,
-      hostReported: false,
-      originEpochId: TEST_EPOCH,
-      settlementMeta: null,
-      createdAt: '2026-12-14T00:00:00.000Z',
-      updatedAt: '2026-12-14T00:00:00.000Z',
-      lastObservedEpoch: null,
-      lastObservedSeq: null,
-      lastObservedAttempt: null,
-      lastStatus: null,
-      settledAt: null,
-      forgottenAt: null,
-    };
-    const res = validateHostObjectStatusForObject(
-      imgRecord,
+  it('enforces S4 shared admission/status validators and S5 exact_stop kind binding', async () => {
+    const f = await host();
+    const { nativeStorage: _storage, ...expectedTenure } = f.readiness;
+    // Submit a complete build spec so only the request ID fails the Worker admission check.
+    const rejected = publishCoreJournal(
+      f.core,
       {
-        id: imgRecord.objectId,
-        kind: 'image',
-        phase: 'absent',
-        proof: {
-          kind: 'exact_stop',
-          incarnationId: 'sbxi_01950000-0000-7000-8000-0000000000a3',
-          sandboxId: 'sbxi_01950000-0000-7000-8000-0000000000a3',
-          originPhysicalEpoch: TEST_EPOCH,
-          observingPhysicalEpoch: TEST_EPOCH,
-          writerObservation: {},
+        kind: 'host-desired-objects',
+        mutation: {
+          kind: 'upsert',
+          targetId,
+          object: {
+            id: 'short',
+            kind: 'image',
+            want: 'run',
+            spec: {
+              operation: 'build',
+              contextRef: 'source',
+              contextDigest: imageDigest,
+              dockerfileDigest: imageDigest,
+              dockerfileByteLength: 13,
+              arguments: {},
+              argumentsDigest: imageDigest,
+              egress: [],
+              layerLimit: 4,
+              outputLimitBytes: 1048576,
+              timeLimitSeconds: 60,
+            },
+          },
         },
       },
-      { physicalEpoch: TEST_EPOCH, appliedRevision: 1 }
+      { expectedTenure }
     );
-    expect(res.disposition).toBe('non-proof');
+    await expect(rejected).rejects.toThrow(NanoHostDesiredObjectsRefusal);
+    await expect(rejected).rejects.toMatchObject({
+      code: 'nanohost_object_protocol_fault',
+      message: expect.stringMatching(/64-character/),
+    });
+    expect(f.object('short')).toBeNull();
+
+    await f.exchange.admitImageObject({
+      objectId,
+      operation: 'image.acquire',
+      spec: { operation: 'acquire', imageReference: imageDigest },
+    });
+    await f.exchange.exchange(f.connection, inventory(1));
+    await f.exchange.advanceDesiredWant(targetId, objectId, 'absent');
+    const withdrawn = f.object(objectId);
+    expect(withdrawn).toMatchObject({
+      kind: 'image',
+      want: 'absent',
+      contactLevel: 1,
+      lastStatus: null,
+    });
+    const sandboxId = 'sbxi_01950000-0000-7000-8000-0000000000a3';
+    await f.exchange.exchange(
+      f.connection,
+      Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          session: { physicalEpoch, connectionGeneration: 1, receiptStoreId },
+          seq: 2,
+          appliedRevision: withdrawn!.desiredRevision,
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: [
+            {
+              id: objectId,
+              kind: 'image',
+              phase: 'absent',
+              proof: {
+                kind: 'exact_stop',
+                incarnationId: sandboxId,
+                sandboxId,
+                originPhysicalEpoch: physicalEpoch,
+                observingPhysicalEpoch: physicalEpoch,
+                writerObservation: {},
+              },
+            },
+          ],
+        })
+      )
+    );
+    // A per-object non-proof is recorded separately, never as a status or discharge.
+    expect(f.object(objectId)).toMatchObject({
+      want: 'absent',
+      settledAt: null,
+      lastStatus: null,
+      settlementMeta: {
+        refusedEvidence: [
+          { seq: 2, reason: expect.stringMatching(/exact stop proof cannot discharge .*image/i) },
+        ],
+      },
+    });
   });
 
   it('evaluates S6 retained exact_stop evidence for late sandbox.delete without Host contact', () => {

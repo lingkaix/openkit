@@ -10,8 +10,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.js';
+import { ControlNanoHostDesiredObjectsInputSchema } from '../storage/nanohost-desired-objects-codecs.js';
 import {
-  ControlNanoHostDesiredObjectsInputSchema,
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
 } from '../storage/nanohost-desired-objects-native.js';
@@ -509,6 +509,31 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
     const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
       const targetId = 'host-u2-p99';
+      await transitionAdmittedNanoHostRuntimeTarget(admitted.value, {
+        kind: 'allocate',
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        observedAt: '2026-12-14T00:00:00.000Z',
+      });
+      await transitionAdmittedNanoHostRuntimeTarget(admitted.value, {
+        kind: 'ready',
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        slotCount: 2,
+        freshEmpty: true,
+        predecessorFenced: true,
+        ready: true,
+        hostSequence: 1,
+        liveSandboxes: [],
+        liveMounts: [],
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        observedAt: '2026-12-14T00:00:00.000Z',
+      });
+
       const conn = {};
       const readiness = {
         connectionId: randomUUID(),

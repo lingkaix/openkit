@@ -19,8 +19,8 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { ControlCoreJournalInputSchema } from '../storage/core-journal-codecs.js';
 import type { OpeningGeneration } from '../storage/core-write-lifecycle.js';
+import type { CoreWriteOriginalKey } from '../storage/core-write-original-key.js';
 import { isCoreWriteWireCommandEnvelope } from '../storage/core-write-ports.js';
-import { formatCoreWriteReceiptKey } from '../storage/core-write-receipts.js';
 import { getCoreWriteTestSeams } from '../storage/core-write-test-seams.js';
 import {
   host,
@@ -222,6 +222,11 @@ function opening(core: Fx['core']) {
   };
 }
 
+// Address exactly the persisted deciding receipt in the missing-history fixtures.
+function receiptKey({ kind, scope, key }: CoreWriteOriginalKey) {
+  return `core-write.receipt:${JSON.stringify([kind, scope, key])}`;
+}
+
 function simpleImage(id = objectId) {
   return {
     id,
@@ -349,7 +354,7 @@ it('DB06 B-P4 W8 Sync coordinates plus an unrelated digest cannot prove commit w
     expect(
       f.core.sqlite
         .prepare('DELETE FROM idempotency_requests WHERE request_key=?')
-        .run(formatCoreWriteReceiptKey(originalKey)).changes
+        .run(receiptKey(originalKey)).changes
     ).toBe(1);
     expect((await read(other)).kind).toBe('still-unknown');
   } finally {
@@ -833,7 +838,7 @@ it('DB22 B-P4 W8 the spec digest cannot prove a different upsert under missing r
     expect(
       f.core.sqlite
         .prepare('DELETE FROM idempotency_requests WHERE request_key=?')
-        .run(formatCoreWriteReceiptKey(originalKey)).changes
+        .run(receiptKey(originalKey)).changes
     ).toBe(1);
     expect((await read(aborted!.inputDigest)).kind).toBe('still-unknown');
   } finally {

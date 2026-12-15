@@ -6,10 +6,8 @@ import {
   receiptStoreId,
   targetId,
 } from './core-write-witness-host.fixture.js';
-import {
-  ControlNanoHostDesiredObjectsResultSchema,
-  readNanoHostDesiredSet,
-} from './nanohost-desired-objects-native.js';
+import { ControlNanoHostDesiredObjectsResultSchema } from './nanohost-desired-objects-codecs.js';
+import { readNanoHostDesiredSet } from './nanohost-desired-objects-native.js';
 
 it('increments the persisted Core revision in the transaction closing a forgotten Host object', async () => {
   const f = await host();

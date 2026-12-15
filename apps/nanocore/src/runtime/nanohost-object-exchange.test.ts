@@ -13,6 +13,8 @@ import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
   ControlNanoHostDesiredObjectsResultSchema,
   NanoHostDesiredObjectsRefusal,
+} from '../storage/nanohost-desired-objects-codecs.js';
+import {
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
   readNanoHostObjectBlob,
@@ -90,9 +92,10 @@ describe('nanohost desired objects store and exchange', () => {
       };
       const mutateHostDesiredObjects = async (
         db: typeof coreDb,
-        mutation: Parameters<typeof publishCoreJournal>[1] extends infer T
-          ? Extract<T, { kind: 'host-desired-objects' }>['mutation']
-          : never
+        mutation: Extract<
+          Parameters<typeof publishCoreJournal>[1],
+          { kind: 'host-desired-objects' }
+        >['mutation']
       ) => {
         const raw = await publishCoreJournal(
           db,
@@ -201,6 +204,7 @@ describe('nanohost desired objects store and exchange', () => {
       const settledImages: Array<{ objectId: string; digest?: string; failed?: boolean }> = [];
 
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: targetId,
         deploymentId,
@@ -256,8 +260,9 @@ describe('nanohost desired objects store and exchange', () => {
       const dockerfile = 'FROM scratch\n';
       const dockerfileBody = Buffer.from(dockerfile, 'utf8');
       const dockerfileDigest = `sha256:${createHash('sha256').update(dockerfileBody).digest('hex')}`;
+      const buildId = '1'.repeat(64);
       const runPromise = exchange.runImageObject({
-        objectId: 'build-1',
+        objectId: buildId,
         operation: 'image.build',
         dockerfileBody,
         spec: {
@@ -283,9 +288,9 @@ describe('nanohost desired objects store and exchange', () => {
       });
 
       // Allow upsert to commit before Host syncs.
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await expect.poll(() => exchange.readDesiredObject(targetId, buildId)?.want).toBe('run');
 
-      // Healthy Sync #1 picks up build-1 and renews H1 lease.
+      // Healthy Sync #1 picks up the build and renews H1 lease.
       const healthySync1 = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
@@ -306,7 +311,7 @@ describe('nanohost desired objects store and exchange', () => {
       );
       expect(leaseRenewals).toBe(1);
       expect(desired1.objects).toHaveLength(1);
-      expect(desired1.objects[0]?.id).toBe('build-1');
+      expect(desired1.objects[0]?.id).toBe(buildId);
 
       // Healthy Sync #2 reports Succeeded -> settles image and advances want to forget.
       const healthySync2 = HostObjectInventorySchema.parse({
@@ -321,7 +326,7 @@ describe('nanohost desired objects store and exchange', () => {
         health: { status: 'healthy', ownerReviewLagMs: 40 },
         objects: [
           {
-            id: 'build-1',
+            id: buildId,
             kind: 'image',
             phase: 'succeeded',
             attempt: 1,
@@ -336,12 +341,12 @@ describe('nanohost desired objects store and exchange', () => {
         )
       );
       expect(leaseRenewals).toBe(2);
-      expect(settledImages).toEqual([{ objectId: 'build-1', digest: TEST_DIGEST }]);
+      expect(settledImages).toEqual([{ objectId: buildId, digest: TEST_DIGEST }]);
       // Core explicitly sends want='forget' so Host deletes the retained terminal object.
       expect(desired2.objects).toHaveLength(1);
-      expect(desired2.objects[0]).toMatchObject({ id: 'build-1', want: 'forget' });
+      expect(desired2.objects[0]).toMatchObject({ id: buildId, want: 'forget' });
 
-      // Healthy Sync #3 confirms Host applied desired2.revision and dropped build-1 -> forgotten!
+      // Healthy Sync #3 confirms Host applied desired2.revision and dropped the build -> forgotten!
       const healthySync3 = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
@@ -363,7 +368,7 @@ describe('nanohost desired objects store and exchange', () => {
       expect(desired3.objects).toEqual([]);
       expect(desired3.revision).toBeGreaterThan(desired2.revision);
 
-      const stored = readNanoHostDesiredObject(coreDb.sqlite, targetId, 'build-1');
+      const stored = readNanoHostDesiredObject(coreDb.sqlite, targetId, buildId);
       expect(stored?.want).toBe('forget');
       expect(stored?.forgottenAt).not.toBeNull();
 
@@ -387,6 +392,7 @@ describe('nanohost desired objects store and exchange', () => {
       const createReceipts: string[] = [];
       const stopReceipts: string[] = [];
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: 'host-1',
         deploymentId,
@@ -444,7 +450,9 @@ describe('nanohost desired objects store and exchange', () => {
           },
         },
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await expect
+        .poll(() => exchange.readDesiredObject(targetId, incarnationId)?.want)
+        .toBe('run');
 
       const sync1 = await exchange.exchange(
         physicalConnection,
@@ -516,7 +524,9 @@ describe('nanohost desired objects store and exchange', () => {
         deleteRequestId: deleteReqId,
         originPhysicalEpoch: TEST_EPOCH,
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await expect
+        .poll(() => exchange.readDesiredObject(targetId, incarnationId)?.want)
+        .toBe('absent');
       const sync3 = await exchange.exchange(
         physicalConnection,
         new TextEncoder().encode(
@@ -573,6 +583,7 @@ describe('nanohost desired objects store and exchange', () => {
       const physicalConnection = {};
       const settledHolds: string[] = [];
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: 'host-1',
         deploymentId,
@@ -641,7 +652,7 @@ describe('nanohost desired objects store and exchange', () => {
           hostStoreId: TEST_STORE,
         },
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await expect.poll(() => exchange.readDesiredObject(targetId, purgeId)?.want).toBe('run');
 
       const sync1 = await exchange.exchange(
         physicalConnection,
@@ -721,6 +732,7 @@ describe('nanohost desired objects store and exchange', () => {
       const targetId = 'host-1';
       const physicalConnection = {};
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: 'host-1',
         deploymentId,
@@ -848,6 +860,7 @@ describe('nanohost desired objects store and exchange', () => {
     try {
       const targetId = 'host-1';
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: 'host-1',
         deploymentId,
@@ -915,6 +928,7 @@ describe('nanohost desired objects store and exchange', () => {
       const deleteReqId = 'b'.repeat(64);
 
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: 'host-1',
         deploymentId,
@@ -983,6 +997,7 @@ describe('nanohost desired objects store and exchange', () => {
       const targetId = 'host-1';
       const physicalConnection = {};
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: 'host-1',
         deploymentId,
@@ -1041,7 +1056,7 @@ describe('nanohost desired objects store and exchange', () => {
           providerBinding,
         },
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await expect.poll(() => exchange.readDesiredObject(targetId, objectId)?.want).toBe('run');
 
       // Verify zero secrets, digests, or providerBinding entered SQLite desired objects or blobs (R6).
       const row = coreDb.sqlite
@@ -1133,6 +1148,7 @@ describe('nanohost desired objects store and exchange', () => {
       const targetId = 'host-1';
       const physicalConnection = {};
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: 'host-1',
         deploymentId,
@@ -1223,7 +1239,7 @@ describe('nanohost desired objects store and exchange', () => {
           loopbackDigests: ['a'.repeat(64)],
         },
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await expect.poll(() => exchange.readDesiredObject(targetId, collectId)?.want).toBe('run');
 
       // Verify collectChecks never entered durable SQLite spec_json (R6).
       const collectRow = coreDb.sqlite
@@ -1359,6 +1375,7 @@ describe('nanohost desired objects store and exchange', () => {
       const targetId = 'host-1';
       const physicalConnection = {};
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: targetId,
         deploymentId,
@@ -1375,6 +1392,7 @@ describe('nanohost desired objects store and exchange', () => {
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
         readNativeStorage: () => storage,
+        readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
@@ -1397,8 +1415,9 @@ describe('nanohost desired objects store and exchange', () => {
 
       const dockerfileBody = Buffer.from('FROM scratch\n', 'utf8');
       const dockerfileDigest = `sha256:${createHash('sha256').update(dockerfileBody).digest('hex')}`;
+      const buildId = '2'.repeat(64);
       const runPromise = exchange.runImageObject({
-        objectId: 'build-forget-rev',
+        objectId: buildId,
         operation: 'image.build',
         dockerfileBody,
         spec: {
@@ -1422,7 +1441,7 @@ describe('nanohost desired objects store and exchange', () => {
           inputDigest: TEST_DIGEST,
         },
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await expect.poll(() => exchange.readDesiredObject(targetId, buildId)?.want).toBe('run');
 
       const sync1 = HostDesiredSetSchema.parse(
         await exchange.exchange(
@@ -1445,7 +1464,7 @@ describe('nanohost desired objects store and exchange', () => {
           )
         )
       );
-      expect(sync1.objects).toMatchObject([{ id: 'build-forget-rev', want: 'run' }]);
+      expect(sync1.objects).toMatchObject([{ id: buildId, want: 'run' }]);
       applyDesiredOnHostKernel(sync1);
 
       // Report terminal image build -> Core advances want to 'forget'.
@@ -1466,7 +1485,7 @@ describe('nanohost desired objects store and exchange', () => {
                 health: { status: 'healthy', ownerReviewLagMs: 10 },
                 objects: [
                   {
-                    id: 'build-forget-rev',
+                    id: buildId,
                     kind: 'image',
                     phase: 'succeeded',
                     attempt: 1,
@@ -1479,7 +1498,7 @@ describe('nanohost desired objects store and exchange', () => {
         )
       );
       expect(desiredForget.revision).toBeGreaterThan(sync1.revision);
-      expect(desiredForget.objects).toMatchObject([{ id: 'build-forget-rev', want: 'forget' }]);
+      expect(desiredForget.objects).toMatchObject([{ id: buildId, want: 'forget' }]);
       applyDesiredOnHostKernel(desiredForget);
 
       // Host applies desiredForget.revision and omits the forgotten object -> Core closes tombstone.
@@ -1549,6 +1568,7 @@ describe('nanohost desired objects store and exchange', () => {
       const physicalConnection = {};
       let leaseRenewals = 0;
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: targetId,
         deploymentId,
@@ -1705,6 +1725,7 @@ describe('nanohost desired objects store and exchange', () => {
     try {
       const targetId = 'host-1';
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: targetId,
         deploymentId,
@@ -1770,6 +1791,7 @@ describe('nanohost desired objects store and exchange', () => {
       const physicalConnection = {};
       let leaseRenewals = 0;
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: targetId,
         deploymentId,
@@ -1876,6 +1898,7 @@ describe('nanohost desired objects store and exchange', () => {
       const physicalConnection = {};
       let leaseRenewals = 0;
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: targetId,
         deploymentId,
@@ -1898,7 +1921,7 @@ describe('nanohost desired objects store and exchange', () => {
         createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
       });
 
-      const objectId = 'img-a9a';
+      const objectId = 'a'.repeat(64);
       await exchange.admitImageObject({
         objectId,
         operation: 'image.acquire',
@@ -1986,6 +2009,7 @@ describe('nanohost desired objects store and exchange', () => {
       const physicalConnection = {};
       let leaseRenewals = 0;
       const readiness = {
+        connectionId: randomUUID(),
         targetId,
         identityId: targetId,
         deploymentId,

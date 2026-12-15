@@ -3,16 +3,18 @@ import { isDeepStrictEqual } from 'node:util';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { HostObjectStatus } from '@openkit/worker-protocol';
 import { describe, expect, it } from 'vitest';
-import type { CoreWriteReceiptRecord } from './core-write-receipts.js';
+import type { CoreWriteReceiptLookupResult } from './core-write-receipts.js';
 import {
   type DesiredBoundObligation as Duty,
   decideDesiredObjectTransition,
   type DesiredObjectDecideEvent as Event,
-  type DesiredObjectKind as Kind,
   type DesiredObjectDecideOutput as Output,
   type DesiredObjectRecordState as Row,
   type DesiredObjectDecisionState as State,
 } from './desired-object-decide.js';
+
+type Kind = Row['kind'];
+type CoreWriteReceiptRecord = Extract<CoreWriteReceiptLookupResult, { status: 'match' }>['receipt'];
 
 // Internal decision test. Expectations come from desired-settle S1–S10 and
 // the object exchange contract. No production transition builds a starting row.

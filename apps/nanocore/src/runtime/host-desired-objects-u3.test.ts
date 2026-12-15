@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalJsonText, type ExecutionJournalIntent } from '@openkit/protocol';
+import { canonicalJsonText } from '@openkit/protocol';
 import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
@@ -13,8 +13,8 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import { openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { ControlNanoHostDesiredObjectsInputSchema } from '../storage/nanohost-desired-objects-codecs.js';
 import {
-  ControlNanoHostDesiredObjectsInputSchema,
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
 } from '../storage/nanohost-desired-objects-native.js';
@@ -50,6 +50,7 @@ import {
   writeExecutionJournalIntent,
   writeRetirementInspectionStep,
 } from './execution-journal.js';
+import type { ExecutionJournalIntent } from './execution-step-journal.js';
 import { workerEnvironmentEffectRequestId } from './nanohost-effect-identity.js';
 import { createNanoHostObjectExchange } from './nanohost-object-exchange.js';
 
@@ -207,8 +208,6 @@ async function writeOpenCoreIdleDeleteIntent(
       requestId: input.deleteRequestId,
       sequence: null,
       bindingRef: input.sandboxBindingRef,
-      sandboxId: input.incarnationId,
-      incarnationId: input.incarnationId,
     },
     control: {
       definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
