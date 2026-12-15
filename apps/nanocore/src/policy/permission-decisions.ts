@@ -34,6 +34,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import type { CoreDb, UserDb, WorkspaceDb } from '../storage/db.js';
 import type { PermissionDecisionResult } from '../storage/schema/index.js';
+import type { UserScope } from '../storage/user-memory-records.js';
 import {
   PermissionDecisionRetainedV1Schema,
   readAuditEventRowV1,
@@ -53,7 +54,7 @@ export interface RecordPermissionDecisionInput {
   /** Workspace-scope database handle when recording a workspace-owned decision. */
   workspaceDb?: WorkspaceDb;
   /** User database for an actual User-owned decision. */
-  userDb?: import('../storage/user-memory-records.js').UserScope;
+  userDb?: UserScope;
   /** Stable decision id. */
   decisionId: string;
   /** Owner scope for this decision. */
@@ -89,13 +90,13 @@ export interface RecordPermissionDecisionInput {
 }
 
 /** Input for recording one already-mapped product permission decision. */
-export interface RecordProductPermissionDecisionInput {
+export interface RecordProductPermissionDecisionInput<User extends UserScope = UserDb> {
   /** Server-scope database handle when recording a server-owned decision. */
   coreDb?: CoreDb;
   /** Workspace-scope database handle when recording a workspace-owned decision. */
   workspaceDb?: WorkspaceDb;
   /** User database for an actual User-owned decision. */
-  userDb?: UserDb;
+  userDb?: User;
   /** Stable decision id. */
   decisionId: string;
   /** Owner scope for this decision. */
@@ -363,11 +364,10 @@ export function recordPermissionDecision(input: RecordPermissionDecisionInput): 
   });
 }
 
-export type PermissionPublication = Omit<RecordProductPermissionDecisionInput, 'userDb'> & {
-  userDb?: import('../storage/user-memory-records.js').UserScope;
-};
 /** Publishes the immutable decision and linked Audit through its existing physical native owner. */
-export function recordProductPermissionDecision(input: PermissionPublication): Promise<void> {
+export function recordProductPermissionDecision(
+  input: RecordProductPermissionDecisionInput<UserScope>
+): Promise<void> {
   if (input.ownerScope === 'server') {
     if (!input.coreDb) throw new Error('Server-scoped permission decisions require coreDb.');
     return getControlStoreWorkerClient()
@@ -429,7 +429,7 @@ function projectKernelDecision(decision: PolicyDecision) {
 
 /** Normalizes descriptive JSON once; the existing native envelope validates the prepared decision. */
 export function prepareControlPermissionDecision(
-  input: PermissionPublication
+  input: RecordProductPermissionDecisionInput<UserScope>
 ): Extract<ControlCapabilityCommandInput, { kind: 'permission' }>['decision'] {
   const {
     workspaceDb: _db,
