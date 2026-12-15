@@ -1291,7 +1291,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): WorkerStorageAudienceSelection['authorizeContributors'] {
     const { scope } = environmentPackage;
     return async (contributors) => {
-      if (!contributors.length) return [];
+      if (!contributors.length) return { authorizedContributorRefs: [], proof: null };
       const config = this.readRuntimeConfig?.().workspaceConfigs.find(
         (entry) => entry.workspaceId === scope.workspaceId
       );
@@ -2744,7 +2744,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       storageRef: selection.storageRef,
     });
     if (!binding) throw new Error('Worker storage association was not found.');
-    const authorized = new Set(await selection.authorizeContributors(binding.contributors));
+    const { authorizedContributorRefs } = await selection.authorizeContributors(
+      binding.contributors
+    );
+    const authorized = new Set(authorizedContributorRefs);
     const checked = {
       ...selection,
       authorizeContributor: (item: WorkerStorageContributor) => authorized.has(item.contributorRef),

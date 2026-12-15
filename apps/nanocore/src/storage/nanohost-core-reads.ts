@@ -2,7 +2,8 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { responsibleUserIdForActor, ThreadSchema } from '@openkit/protocol';
+import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -14,16 +15,23 @@ import {
   listNanoHostTransportTokenRecords,
 } from '../auth/nanohost-transport-token-store.js';
 import {
+  currentScheduledTurnWorkspaceAuthority,
   currentSchedulerAdmissionWorkspaceAuthority,
   isCurrentDeploymentAdministrator,
+  readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
+import { canDiscloseThreadToAudience, isThreadVisible } from '../auth/thread-visibility.js';
 import {
   isSandboxReleaseRefusalFenced,
   listSandboxReleaseRefusalOrders,
   readSandboxReleaseRefusalOrder,
 } from '../runtime/core-journal-records.js';
-import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
+import {
+  listSchedulerExecutionAttemptsForTurn,
+  requireSchedulerExecutionAttempt,
+} from '../runtime/execution-attempt-records.js';
 import { readExecutionJournalRoot } from '../runtime/execution-journal.js';
+import { nanoHostStartupDeadline } from '../runtime/nanohost-attempt-clocks.js';
 import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import { isRc2SandboxIngressSealed } from '../runtime/nanohost-harness-records.js';
 import {
@@ -40,6 +48,7 @@ import { readWorkerImageSettlement } from '../runtime/worker-image-settlements.j
 import {
   getWorkerStorageBinding,
   listWorkerStorageBindings,
+  type WorkerStorageContributor,
 } from '../runtime/worker-storage-binding-records.js';
 import {
   type VerifiedWorkspaceCapture,
@@ -47,7 +56,7 @@ import {
 } from '../runtime/workspace-reconciliation-read.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { controlStoreDriverFailure } from './control-store-config.js';
-import { openControlStoreProductReadHandle } from './control-store-product-records.js';
+import { openControlStoreProductReadHandle, readProduct } from './control-store-product-records.js';
 import {
   admitNanoHostWorkerFinalInDb,
   inspectCoreNanoHostRecoveryRelease,
@@ -74,6 +83,7 @@ import type {
 import {
   bindCoreSqlite,
   bindWorkspaceSqlite,
+  type CoreDb,
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from './db.js';
@@ -97,6 +107,7 @@ import { prepareNanoHostRuntimeTargetTransition } from './nanohost-epoch-transit
 import { readNanoHostTerminalPhysicalCleanup } from './nanohost-recovery-native.js';
 import { RuntimeTargetRefusal } from './runtime-target-codecs.js';
 import { WorkerFinalStatusRefusal } from './worker-control-final-status-codecs.js';
+import { WorkspaceSystemRecordSchema } from './workspace-file-records.js';
 
 /** Verified physical opening descriptor bound to a bounded off-Main snapshot reader (W6). */
 export interface VerifiedReadOpening {
@@ -1319,6 +1330,128 @@ export function matchesNativeImageSettlementReceipt(
     return row.outcome.kind === 'failure';
   }
   return row.outcome.kind === 'success' && row.outcome.imageDigest === input.resultDigest;
+}
+
+/** Evaluate exactly the Thread and policy facts shared by storage selection and its commit. */
+export function readWorkerStorageAudience(
+  { core, workspaceDb }: { core: CoreDb; workspaceDb: WorkspaceDb },
+  workspaceId: string,
+  lineage: Parameters<typeof currentScheduledTurnWorkspaceAuthority>[1] & {
+    readonly launchId: string;
+    readonly packageSnapshotId: string;
+    readonly agentId: string;
+  },
+  policy: unknown,
+  contributors: readonly Pick<
+    WorkerStorageContributor,
+    'contributorRef' | 'threadId' | 'workspaceId'
+  >[]
+) {
+  const requester = responsibleUserIdForActor(lineage.triggerActor);
+  const authorizedContributorRefs: string[] = [];
+  const refused = { authorizedContributorRefs, proof: null };
+  if (
+    !requester ||
+    workspaceId !== lineage.workspaceId ||
+    !contributors.length ||
+    !currentScheduledTurnWorkspaceAuthority(core, lineage, 'runtime.launch', true)
+  )
+    return refused;
+  const attempts = listSchedulerExecutionAttemptsForTurn(core, lineage).filter(
+    (a) => a.phase !== 'closed'
+  );
+  const attempt = attempts.length === 1 ? attempts[0] : null;
+  if (
+    !attempt ||
+    attempt.phase !== 'open' ||
+    attempt.disposition === 'unknown' ||
+    (attempt.launchId !== null && attempt.launchId !== lineage.launchId) ||
+    (attempt.inputRef !== null && attempt.inputRef !== lineage.packageSnapshotId) ||
+    attempt.deadline !== null ||
+    (attempt.launchId !== null && nanoHostStartupDeadline(attempt) <= new Date().toISOString())
+  )
+    return refused;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const workspace = WorkspaceSystemRecordSchema.parse(
+    readProduct(workspaceDb.sqlite, owner, 'workspace', workspaceId)?.record
+  );
+  // Include ancestors consulted by visibility and disclosure, without mutable Turn content.
+  const threads = new Map<string, readonly (string | null)[]>();
+  const readThread = (threadId: string) => {
+    const result = ThreadSchema.safeParse(
+      readProduct(workspaceDb.sqlite, owner, 'thread', threadId)?.record
+    );
+    if (
+      !result.success ||
+      result.data.id !== threadId ||
+      result.data.owner.kind !== 'workspace' ||
+      result.data.owner.workspaceId !== workspaceId
+    )
+      return null;
+    const thread = result.data;
+    threads.set(threadId, [
+      thread.visibility,
+      thread.privateOwnerUserId ?? null,
+      thread.parentThreadId ?? null,
+    ]);
+    return thread;
+  };
+  let currentPolicy: ReturnType<typeof readCurrentWorkspacePolicy> | undefined;
+  const audienceOwner = {
+    getDataRoot: () => core.dataRoot,
+    personalWorkspaceCore: core,
+    getWorkspace: () => workspace,
+    getThread: (id: string, threadId: string) => {
+      const thread = id === workspaceId && readThread(threadId);
+      if (!thread) throw new Error('Worker storage Thread is unavailable.');
+      return thread;
+    },
+    getWorkspaceResourceAccess: (id: string) => {
+      if (id !== workspaceId || !policy)
+        throw new Error('Current Workspace Policy is unavailable.');
+      currentPolicy ??= readCurrentWorkspacePolicy({
+        coreDb: core,
+        workspaceId,
+        policy,
+      });
+      return currentPolicy;
+    },
+  };
+  const destination = readThread(lineage.threadId);
+  // Selection and attachment both stop at the first denial in the stored contributor order.
+  for (const contributor of contributors) {
+    if (contributor.workspaceId !== workspaceId) break;
+    const thread =
+      contributor.threadId === lineage.threadId ? destination : readThread(contributor.threadId);
+    if (
+      !thread ||
+      !isThreadVisible(audienceOwner, thread, requester, false, 'thread.read', {
+        kind: 'agent',
+        userId: requester,
+        agentId: lineage.agentId,
+        processId: lineage.launchId,
+      }) ||
+      !canDiscloseThreadToAudience(audienceOwner, thread, destination)
+    )
+      break;
+    authorizedContributorRefs.push(contributor.contributorRef);
+  }
+  if (!authorizedContributorRefs.length) return refused;
+  return {
+    authorizedContributorRefs,
+    proof: {
+      lineage,
+      policy,
+      attemptId: attempt.attemptId,
+      digest: policyDigest({
+        lineage,
+        workspaceKind: workspace.kind,
+        threads: [...threads],
+        policy,
+        contributors,
+      }),
+    },
+  };
 }
 
 /** Verifies Native SQLite holds committed stop evidence for THIS exact `sandbox-runtime` Delete occurrence (RB19 / R8 / C9 / BR10). */
