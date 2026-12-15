@@ -667,8 +667,143 @@ function check(input, mainModules = []) {
     );
   }
   checkWriterCalls(files, edges, reexports, fromMain, fromWorker, add);
+  checkWorkspaceLifecycleGate(files, add);
   decisionCalls(files, edges, reexports, add);
   return findings;
+}
+
+function isCallTo(node, name) {
+  return (
+    ts.isCallExpression(node) &&
+    ((ts.isIdentifier(node.expression) && node.expression.text === name) ||
+      (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === name))
+  );
+}
+function isDirectLifecycleGateStmt(stmt) {
+  return (
+    ts.isExpressionStatement(stmt) &&
+    isCallTo(stmt.expression, 'enforceWorkspaceLifecycleInTxHelper')
+  );
+}
+function isUnconditionalCheckpointGateStmt(stmt) {
+  return (
+    isDirectLifecycleGateStmt(stmt) ||
+    (ts.isTryStatement(stmt) &&
+      stmt.tryBlock.statements.length > 0 &&
+      isDirectLifecycleGateStmt(stmt.tryBlock.statements[0]))
+  );
+}
+function isCheckpointOpCondition(expr) {
+  if (
+    !ts.isBinaryExpression(expr) ||
+    expr.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken
+  )
+    return false;
+  const side = (a, b) =>
+    ts.isPropertyAccessExpression(a) && a.name.text === 'operation' && literal(b) === 'checkpoint';
+  return side(expr.left, expr.right) || side(expr.right, expr.left);
+}
+function containsCheckpointWrite(node) {
+  let found = false;
+  walk(node, (n) => {
+    if (
+      !found &&
+      (isCallTo(n, 'drainWorkspaceAgents') || isCallTo(n, 'checkpoint') || isCallTo(n, 'pragma'))
+    ) {
+      found = true;
+    }
+  });
+  return found;
+}
+// 01:59Z SUP-ANSWER subrule (d): exactly one production commitWithDecisionWord call
+// (control-store-worker.ts), with enforceWorkspaceLifecycleInTxHelper as the first statement
+// of its SQLite callback before any branch or write; checkpoint op runs the gate unconditionally
+// at entry before truncate/drainWorkspaceAgents/checkpoint writes.
+function checkWorkspaceLifecycleGate(files, add) {
+  const commitCalls = [];
+  let checkpointBlocks = 0;
+  for (const [path, text] of files) {
+    if (
+      path !== worker &&
+      !text.includes('commitWithDecisionWord') &&
+      !text.includes('drainWorkspaceAgents')
+    )
+      continue;
+    const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+    walk(source, (node) => {
+      if (isCallTo(node, 'commitWithDecisionWord')) {
+        commitCalls.push({ path, source, node });
+      }
+      if (path === worker && ts.isIfStatement(node) && isCheckpointOpCondition(node.expression)) {
+        checkpointBlocks++;
+        if (!ts.isBlock(node.thenStatement)) {
+          add(
+            'd',
+            worker,
+            line(source, node),
+            'checkpoint branch must be a block with unconditional lifecycle gate'
+          );
+          return;
+        }
+        const stmts = node.thenStatement.statements;
+        let gateIndex = -1;
+        let firstWriteIndex = -1;
+        for (let i = 0; i < stmts.length; i++) {
+          if (gateIndex === -1 && isUnconditionalCheckpointGateStmt(stmts[i])) gateIndex = i;
+          if (firstWriteIndex === -1 && containsCheckpointWrite(stmts[i])) firstWriteIndex = i;
+        }
+        if (gateIndex === -1 || (firstWriteIndex !== -1 && gateIndex > firstWriteIndex)) {
+          add(
+            'd',
+            worker,
+            line(source, node),
+            'checkpoint operation must call enforceWorkspaceLifecycleInTxHelper unconditionally before drainWorkspaceAgents/checkpoint writes'
+          );
+        }
+      }
+    });
+  }
+  if (commitCalls.length === 0) {
+    add('d', worker, 1, 'missing production commitWithDecisionWord call');
+  } else {
+    if (commitCalls.length > 1) {
+      for (const call of commitCalls) {
+        add(
+          'd',
+          call.path,
+          line(call.source, call.node),
+          `commitWithDecisionWord has ${commitCalls.length} production calls; expected exactly 1 in ${worker}`
+        );
+      }
+    }
+    for (const call of commitCalls) {
+      if (call.path !== worker) {
+        add(
+          'd',
+          call.path,
+          line(call.source, call.node),
+          `commitWithDecisionWord called outside ${worker}`
+        );
+        continue;
+      }
+      const cb = call.node.arguments[1];
+      const firstStmt =
+        cb && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) && ts.isBlock(cb.body)
+          ? cb.body.statements[0]
+          : undefined;
+      if (!firstStmt || !isDirectLifecycleGateStmt(firstStmt)) {
+        add(
+          'd',
+          call.path,
+          line(call.source, firstStmt ?? call.node),
+          'commitWithDecisionWord SQLite callback must call enforceWorkspaceLifecycleInTxHelper as its first statement before any branch or write'
+        );
+      }
+    }
+  }
+  if (files.has(worker) && checkpointBlocks === 0) {
+    add('d', worker, 1, 'missing checkpoint operation lifecycle gate block');
+  }
 }
 
 // All fixtures run through the production scanner. Each mutation must fail
@@ -704,7 +839,7 @@ function examples() {
     ],
     [
       worker,
-      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import './receipt-table-writes.js'; import '../runtime/mixed.js'; import '../runtime/step-reader.js'; import './sandbox-participant-native.js'; import '../workspace-materials.js';",
+      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import './receipt-table-writes.js'; import '../runtime/mixed.js'; import '../runtime/step-reader.js'; import './sandbox-participant-native.js'; import '../workspace-materials.js'; owner.writer.commitWithDecisionWord({}, (sqlite) => { enforceWorkspaceLifecycleInTxHelper(); }); if (request.operation === 'checkpoint') { try { enforceWorkspaceLifecycleInTxHelper(); } catch { return; } if (request.truncate) drainWorkspaceAgents(); owner.writer.checkpoint(); }",
     ],
     [
       receipt,
@@ -925,6 +1060,26 @@ function examples() {
       main,
       "db.exec('UPDATE nanohost_runtime_targets SET ready = 0');",
       "db.exec('SELECT ready FROM nanohost_runtime_targets');",
+    ],
+    [
+      'd',
+      worker,
+      'owner.writer.commitWithDecisionWord({}, (sqlite) => { enforceWorkspaceLifecycleInTxHelper(); });',
+      '// Only one production commitWithDecisionWord call',
+    ],
+    [
+      'd',
+      worker,
+      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import './receipt-table-writes.js'; import '../runtime/mixed.js'; import '../runtime/step-reader.js'; import './sandbox-participant-native.js'; import '../workspace-materials.js'; owner.writer.commitWithDecisionWord({}, (sqlite) => { if (isRefusalAudit) { apply(sqlite); return; } enforceWorkspaceLifecycleInTxHelper(); }); if (request.operation === 'checkpoint') { try { enforceWorkspaceLifecycleInTxHelper(); } catch { return; } owner.writer.checkpoint(); }",
+      '// Gate is first statement of commitWithDecisionWord callback',
+      true,
+    ],
+    [
+      'd',
+      worker,
+      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import './receipt-table-writes.js'; import '../runtime/mixed.js'; import '../runtime/step-reader.js'; import './sandbox-participant-native.js'; import '../workspace-materials.js'; owner.writer.commitWithDecisionWord({}, (sqlite) => { enforceWorkspaceLifecycleInTxHelper(); }); if (request.operation === 'checkpoint') { if (request.requireWorkspaceArchiving) enforceWorkspaceLifecycleInTxHelper(); if (request.truncate) drainWorkspaceAgents(); owner.writer.checkpoint(); }",
+      '// Checkpoint gate runs unconditionally before drainWorkspaceAgents/checkpoint',
+      true,
     ],
     [
       'e',
