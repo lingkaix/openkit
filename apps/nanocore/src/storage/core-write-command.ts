@@ -18,6 +18,7 @@ import {
 } from './core-write-tenure.js';
 import { type AbsoluteMonotonicDeadline, narrowDeadline } from './core-write-time.js';
 import type { ControlPhysicalForecastFiles, CoreWriteOperationName } from './core-write-types.js';
+import { currentScopeLifetime } from './main-read-handles.js';
 
 // Built-in unforgeable intrinsic prototype getters captured once at module load (A8, A18).
 const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
@@ -1105,7 +1106,6 @@ function isLiveRuntimeHandlePlainObject(value: Record<PropertyKey, unknown>): bo
     if (v !== null && (typeof v === 'object' || typeof v === 'function') && types.isProxy(v)) {
       throw new CoreWriteEntryError('accessor_or_proxy', 'Proxy values are refused at entry.');
     }
-    if (key === 'sqlite' && v !== null && typeof v === 'object') live = true;
     if (key === 'inFlightReads' && types.isSet(v)) live = true;
     if (key === 'buffer' && typeof v === 'object' && v !== null && types.isSharedArrayBuffer(v)) {
       live = true;
@@ -1227,7 +1227,7 @@ function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unkno
   }
 
   const record = value as Record<PropertyKey, unknown>;
-  if (isLiveRuntimeHandlePlainObject(record)) {
+  if (currentScopeLifetime(record) || isLiveRuntimeHandlePlainObject(record)) {
     return value;
   }
 
@@ -1264,12 +1264,8 @@ export function snapshotRecovery<F extends object, B extends object>(call: {
   readonly freeze: F;
   readonly binding: B;
 }): Readonly<{ freeze: F; binding: B }> {
-  if (
-    !call ||
-    typeof call !== 'object' ||
-    types.isProxy(call) ||
-    Reflect.ownKeys(call).length !== 2
-  )
+  const envelope = assertPlainOuterObject(call, 'Recovery call');
+  if (Reflect.ownKeys(envelope).length !== 2)
     throw new CoreWriteEntryError('forbidden_value', 'Invalid recovery envelope.');
   const freeze = Object.getOwnPropertyDescriptor(call, 'freeze')?.value;
   const binding = Object.getOwnPropertyDescriptor(call, 'binding')?.value;
