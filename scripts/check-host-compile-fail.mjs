@@ -14,6 +14,7 @@ const cwd = join(tmp, 'apps/nanohost');
 const worker = 'src/workers/host_caller.rs';
 const sibling = 'src/host_caller.rs';
 const sandbox = 'src/workers/sandbox_worker.rs';
+const image = 'src/workers/image_acquisition.rs';
 
 function check(caller, test, source, errors) {
   writeFileSync(join(cwd, caller), source);
@@ -52,13 +53,16 @@ function check(caller, test, source, errors) {
 
 function probe(file, test, caller) {
   let source = readFileSync(join(app, 'compile-fail', file), 'utf8');
-  if (caller === sandbox) {
-    // Check the receiver selected by dispatch even if its type is renamed.
+  if (caller === sandbox || caller === image) {
+    // Check the receiver and handle selected by dispatch even if their types change.
     const original = readFileSync(join(app, caller), 'utf8');
-    const entries = [
-      ...original.matchAll(/\bpub\s+async\s+fn\s+run_stop_attempt\s*\([^{};]*\)\s*->\s*\w+\s*\{/g),
-    ];
-    if (entries.length !== 1) throw new Error('expected one Sandbox Stop entry');
+    const entry = caller === sandbox ? 'run_stop_attempt' : 'run_image_acquire_attempt';
+    const signature = new RegExp(
+      String.raw`\bpub\s+async\s+fn\s+${entry}\s*\([^{};]*\)\s*->\s*\w+\s*\{`,
+      'g'
+    );
+    const entries = [...original.matchAll(signature)];
+    if (entries.length !== 1) throw new Error(`expected one ${entry} entry`);
     const start = entries[0].index + entries[0][0].length;
     source = `${original.slice(0, start)}\n${source}\n${original.slice(start)}`;
   }
@@ -80,7 +84,7 @@ function probe(file, test, caller) {
   check(caller, test, legal, new Map());
   check(caller, test, source, base ? new Map() : errors);
   console.log(
-    `${file} legal OK, ${base ? 'base accepted' : 'rejected'} ${errors.size} (${[...ids].join(', ')})`
+    `${file} (${caller}) legal OK, ${base ? 'base accepted' : 'rejected'} ${errors.size} (${[...ids].join(', ')})`
   );
 }
 
@@ -112,14 +116,23 @@ try {
     ['caller.rs', false, sibling],
     ['fixture.rs', true, sibling],
   ];
-  if (!base) cases.push(['worker.rs', false, worker], ['stop.rs', false, sandbox]);
+  if (!base) {
+    cases.push(
+      ['worker.rs', false, worker],
+      ['stop.rs', false, sandbox],
+      ['unwind-callback.rs', false, image],
+      ['unwind-callback.rs', false, sandbox],
+      ['stop-unwind.rs', false, sandbox]
+    );
+  }
   for (const [file, test, caller] of cases) {
     try {
       probe(file, test, caller);
     } catch (error) {
-      failures.push(new Error(file, { cause: error }));
+      failures.push(new Error(`${file} (${caller})`, { cause: error }));
     } finally {
-      writeFileSync(join(cwd, caller), caller === sandbox ? readFileSync(join(app, caller)) : '');
+      const original = caller === sandbox || caller === image ? readFileSync(join(app, caller)) : '';
+      writeFileSync(join(cwd, caller), original);
     }
   }
   if (failures.length) throw new AggregateError(failures, 'Host caller checks failed');
