@@ -113,6 +113,7 @@ import { PolicyInterception } from './policy/interception.js';
 import type { RegistryGatewayProviderResolver } from './providers/llm-config.js';
 import type { ProviderCredentialConfigured } from './providers/registry.js';
 import { QUICK_CHAT_AGENT_ID } from './quick-chat-agent.js';
+import { prepareAuthorizedMemoryUser } from './retrieval-knowledge-adapter.js';
 import { RetrievalServiceError } from './retrieval-service.js';
 import { listExportableAgentEnvironmentPackageSnapshots } from './runtime/aep-snapshot-ledger.js';
 import {
@@ -4828,6 +4829,20 @@ export function createConversationService({
             tools: fixedTools.tools,
           });
           assertAgentWorkNotPaused(runtimeConfig().openKitConfig.security?.pauseAgentWork);
+          const memoryUser = await prepareAuthorizedMemoryUser({
+            dataRoot: coreDb.dataRoot,
+            workspaceId,
+            access: {
+              store,
+              coreDb,
+              actor: { kind: 'user', id: actor.userId },
+              requestActor: actor,
+              outputThreadId: threadId,
+              outputTurnId: turn.id,
+            },
+          }).catch(() => null);
+          historyResources.assertCurrent();
+          assertAgentWorkNotPaused(runtimeConfig().openKitConfig.security?.pauseAgentWork);
           result = await runAssistantCommand({
             assembly,
             store,
@@ -4836,7 +4851,15 @@ export function createConversationService({
             actor,
             requestId: chatInput.requestId,
             readContextEvidence: (items) =>
-              readInternalContextEvidence({ store, coreDb, actor, workspaceId, threadId, items }),
+              readInternalContextEvidence({
+                store,
+                coreDb,
+                actor,
+                workspaceId,
+                threadId,
+                items,
+                memoryUser,
+              }),
             gateway: {
               assertExecutionAvailable: () =>
                 assertAgentWorkNotPaused(runtimeConfig().openKitConfig.security?.pauseAgentWork),
@@ -5853,6 +5876,19 @@ export function createConversationService({
             }),
         });
         assertAgentWorkNotPaused(runtimeConfig().openKitConfig.security?.pauseAgentWork);
+        const memoryUser = await prepareAuthorizedMemoryUser({
+          dataRoot: coreDb.dataRoot,
+          workspaceId: workspaceIdForOwner(turn.owner),
+          access: {
+            store,
+            coreDb,
+            actor: turn.triggerActor,
+            requestActor: outcomeActor,
+            outputThreadId: turn.threadId,
+            outputTurnId: turn.id,
+          },
+        }).catch(() => null);
+        assertAgentWorkNotPaused(runtimeConfig().openKitConfig.security?.pauseAgentWork);
         const run = new AbortController();
         const result = await withTurnModelCapture(
           {
@@ -5879,6 +5915,7 @@ export function createConversationService({
                 turn,
                 readEvidence: (items) =>
                   readInternalContextEvidence({
+                    memoryUser,
                     store,
                     coreDb,
                     actor: { kind: 'session', userId: actorId },

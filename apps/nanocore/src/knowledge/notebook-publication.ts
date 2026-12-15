@@ -26,8 +26,14 @@ import {
 } from '../runtime/idempotent-command.js';
 import { notebookWriteInfluence } from '../security/notebook-influence.js';
 import { prepareWorkspaceKnowledgeSelection } from '../storage/control-store-knowledge.js';
-import type { CoreDb, UserDb, WorkspaceDb } from '../storage/db.js';
+import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import {
+  type MemoryUser,
+  readNotebookAdmissionRows,
+  readProposalDecisionRows,
+} from '../storage/user-memory-records.js';
 import { changedPagesRequireCredentialReview } from './credential-review.js';
+import { readMemorySnapshot } from './memory-lifecycle.js';
 import type { KnowledgeNotebook, NotebookCommitMetadata } from './notebook.js';
 import {
   type NotebookEmbedAdmission,
@@ -140,7 +146,7 @@ export interface NotebookPublicationDependencies {
 /** Trusted database owner; no page metadata or request path selects this value. */
 export type NotebookPublicationOwner =
   | { readonly kind: 'workspace'; readonly workspaceDb: WorkspaceDb }
-  | { readonly kind: 'user'; readonly userDb: UserDb }
+  | { readonly kind: 'user'; readonly userDb: MemoryUser }
   | { readonly kind: 'server'; readonly coreDb: CoreDb };
 
 /** Retained nonaccepted decisions need both original Review and Audit; retries never repair either. */
@@ -148,30 +154,44 @@ export function assertNotebookProposalDecisionEvidence(
   owner: Exclude<NotebookPublicationOwner, { kind: 'workspace' }>,
   request: { readonly proposalId: string; readonly requestId: string },
   review?: Pick<KnowledgeProposalReviewRecord, 'actor'>
-): void {
-  const db = owner.kind === 'user' ? owner.userDb : owner.coreDb;
-  const rows = db.sqlite
-    .prepare(
-      'SELECT * FROM audit_events WHERE workspace_id IS NULL AND request_id = ? AND action = ? AND resource = ? LIMIT 2'
-    )
-    .all(
-      request.requestId,
-      'knowledge.proposal.decide',
-      `knowledge-proposal:${request.proposalId}`
-    );
-  if (!review && rows.length === 0) return;
-  if (!review || rows.length !== 1) throw new NotebookError('recovery_required');
+): void | Promise<void> {
+  if (owner.kind === 'user') {
+    return readMemorySnapshot(
+      owner.userDb.dataRoot,
+      owner.userDb.userId,
+      'user.memory-proposal-decisions',
+      [request.requestId, request.proposalId]
+    ).then((rows) => verifyDecisionRows(rows, review));
+  }
+  verifyDecisionRows(
+    readProposalDecisionRows(owner.coreDb.sqlite, request.requestId, request.proposalId).map(
+      decodeAudit
+    ),
+    review
+  );
+}
+
+function decodeAudit(row: unknown) {
   try {
-    const audit = readAuditEventRowV1(rows[0]);
-    if (
-      audit.category !== 'knowledge' ||
-      audit.outcome !== 'succeeded' ||
-      !isDeepStrictEqual(audit.actor, review.actor)
-    )
-      throw new NotebookError('recovery_required');
+    return readAuditEventRowV1(row);
   } catch {
     throw new NotebookError('recovery_required');
   }
+}
+
+function verifyDecisionRows(
+  rows: Pick<ReturnType<typeof readAuditEventRowV1>, 'category' | 'outcome' | 'actor'>[],
+  review?: Pick<KnowledgeProposalReviewRecord, 'actor'>
+): void {
+  if (!review && rows.length === 0) return;
+  if (!review || rows.length !== 1) throw new NotebookError('recovery_required');
+  const audit = rows[0]!;
+  if (
+    audit.category !== 'knowledge' ||
+    audit.outcome !== 'succeeded' ||
+    !isDeepStrictEqual(audit.actor, review.actor)
+  )
+    throw new NotebookError('recovery_required');
 }
 
 /** One common publisher; native adapters own current scope, source and policy admission. */
@@ -415,49 +435,36 @@ export function readWorkspaceNotebookAdmissions(
 ): KnowledgeNotebookAdmission[] {
   if (dependencies.workspaceDb.workspaceId !== request.workspaceId)
     throw new NotebookError('recovery_required');
-  return readNotebookAdmissions(
+  return decodeNotebookAdmissions(
     {
       ...dependencies,
       owner: { kind: 'workspace', workspaceDb: dependencies.workspaceDb },
     },
     request,
-    action
+    readNotebookAdmissionRows(
+      dependencies.workspaceDb.sqlite,
+      request.workspaceId,
+      request.requestId,
+      action
+    )
   );
 }
 
-/** Reads only one exact owner's existing admission/completion Audit rows. */
-function readNotebookAdmissions(
+/** Decodes only one exact owner's existing admission/completion Audit rows. */
+function decodeNotebookAdmissions(
   dependencies: Pick<
     ScopedNotebookPublicationDependencies,
     'owner' | 'producer' | 'command' | 'reviewedCandidate' | 'publicationAuthority'
   >,
   request: Pick<NotebookEdit, 'requestId'>,
-  action: string
+  rows: unknown[]
 ): KnowledgeNotebookAdmission[] {
   const ownerScope = notebookOwnerScope(dependencies.owner);
-  const db =
-    dependencies.owner.kind === 'workspace'
-      ? dependencies.owner.workspaceDb
-      : dependencies.owner.kind === 'user'
-        ? dependencies.owner.userDb
-        : dependencies.owner.coreDb;
-  const rows = db.sqlite
-    .prepare(
-      'SELECT * FROM audit_events WHERE workspace_id IS ? AND request_id = ? AND action = ? AND outcome = ?'
-    )
-    .all(
-      ownerScope.kind === 'workspace' ? ownerScope.workspaceId : null,
-      request.requestId,
-      action,
-      'succeeded'
-    ) as {
-    admission: string | null;
-  }[];
   return rows
     .map((row) => {
       try {
         const parsed = KnowledgeNotebookAdmissionSchema.parse(
-          readAuditEventRowV1(row).notebookAdmission
+          dependencies.owner.kind === 'user' ? row : decodeAudit(row).notebookAdmission
         );
         if (
           !isDeepStrictEqual(parsed.ownerScope, ownerScope) ||
@@ -766,6 +773,25 @@ async function publishAdmittedNotebook(
     };
   };
 
+  const admissions = async (action: string) => {
+    const owner = dependencies.owner;
+    const rows =
+      owner.kind === 'user'
+        ? await readMemorySnapshot(
+            owner.userDb.dataRoot,
+            owner.userDb.userId,
+            'user.memory-notebook-admissions',
+            [request.requestId, action]
+          )
+        : readNotebookAdmissionRows(
+            owner.kind === 'workspace' ? owner.workspaceDb.sqlite : owner.coreDb.sqlite,
+            owner.kind === 'workspace' ? owner.workspaceDb.workspaceId : null,
+            request.requestId,
+            action
+          );
+    return decodeNotebookAdmissions(dependencies, request, rows);
+  };
+
   const result = await runIdempotentCommand<NotebookPublication<KnowledgeOwnerScope>>({
     store: dependencies.store,
     ...(dependencies.owner.kind === 'workspace'
@@ -785,14 +811,13 @@ async function publishAdmittedNotebook(
     responseId: (result) => result.notebookRevision,
     replay: async (receipt) => {
       dependencies.revalidate();
-      const admitted = readNotebookAdmissions(
-        dependencies,
-        request,
-        'knowledge.notebook.admit'
-      ).find((event) => event.candidateRevision === receipt.response.id);
-      const completed = readNotebookAdmissions(dependencies, request, operation).find(
+      const admitted = (await admissions('knowledge.notebook.admit')).find(
         (event) => event.candidateRevision === receipt.response.id
       );
+      const completed = (await admissions(operation)).find(
+        (event) => event.candidateRevision === receipt.response.id
+      );
+      dependencies.revalidate();
       if (
         !admitted ||
         !isDeepStrictEqual(admitted, completed) ||
@@ -803,11 +828,9 @@ async function publishAdmittedNotebook(
       return project(receipt.response.id, admitted);
     },
     execute: async (receipt) => {
-      for (const prior of readNotebookAdmissions(
-        dependencies,
-        request,
-        'knowledge.notebook.admit'
-      )) {
+      const previousAdmissions = await admissions('knowledge.notebook.admit');
+      dependencies.revalidate();
+      for (const prior of previousAdmissions) {
         if (prior.inputDigest !== inputDigest) throw new IdempotencyKeyConflictError();
         await dependencies.notebook.preloadRevisionAsync(prior.candidateRevision, {
           sources: false,
@@ -1088,9 +1111,18 @@ async function publishAdmittedNotebook(
           dependencies.owner.kind === 'user'
             ? dependencies.owner.userDb
             : dependencies.owner.coreDb;
+        const prepared = prepareAuditEvent({ ...event, workspaceId: null });
+        if (db.scope === 'user' && action === operation) {
+          const { responseKind, ...record } = receipt;
+          return dependencies.store.commitScopedNotebookStage(db, {
+            kind: 'complete',
+            event: prepared,
+            receipt: { ...record, response: { kind: responseKind, id: candidateRevision } },
+          });
+        }
         await dependencies.store.commitScopedNotebookStage(
           db,
-          { kind: 'audit', event: prepareAuditEvent({ ...event, workspaceId: null }) },
+          { kind: 'audit', event: prepared },
           revalidate,
           revalidate ? revalidateInfluence : undefined
         );
@@ -1166,14 +1198,13 @@ async function publishAdmittedNotebook(
         beforePublish: revalidatePublication,
       });
       await audit(operation);
-      if (dependencies.owner.kind === 'workspace') throw new NotebookError('invalid_request');
-      const db =
-        dependencies.owner.kind === 'user' ? dependencies.owner.userDb : dependencies.owner.coreDb;
-      const { responseKind, ...originalReceipt } = receipt;
-      await dependencies.store.commitScopedNotebookStage(db, {
-        kind: 'receipt',
-        receipt: { ...originalReceipt, response: { kind: responseKind, id: candidateRevision } },
-      });
+      if (dependencies.owner.kind === 'server') {
+        const { responseKind, ...originalReceipt } = receipt;
+        await dependencies.store.commitScopedNotebookStage(dependencies.owner.coreDb, {
+          kind: 'receipt',
+          receipt: { ...originalReceipt, response: { kind: responseKind, id: candidateRevision } },
+        });
+      }
       return project(candidateRevision, evidence);
     },
   });

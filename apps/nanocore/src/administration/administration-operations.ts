@@ -754,6 +754,7 @@ export function createAdministrationOperationImplementations(input: Administrati
                       requireAdministratorOperation(input.coreDb!, actor, 'turn.run'),
                     readEvidence: (items) =>
                       readInternalContextEvidence({
+                        memoryUser: null,
                         store,
                         coreDb: input.coreDb!,
                         actor,

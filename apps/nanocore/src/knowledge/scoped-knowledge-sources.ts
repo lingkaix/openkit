@@ -11,8 +11,8 @@ import {
   runIdempotentCommand,
 } from '../runtime/idempotent-command.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import { openUserReadDb } from '../storage/db.js';
 import { userDbPath } from '../storage/fs-layout.js';
+import type { MemoryUser } from '../storage/user-memory-records.js';
 import { admitMemoryContext, type MemoryContext, type MemoryWriter } from './memory-lifecycle.js';
 import { readMemorySuppressions } from './memory-maintenance.js';
 import { NotebookError } from './notebook.js';
@@ -65,7 +65,7 @@ function owner(
   const database = lstatSync(userDbPath(input.coreDb.dataRoot, input.userDb.userId), {
     throwIfNoEntry: false,
   });
-  if (!input.userDb.sqlite.open || !database?.isFile() || database.isSymbolicLink()) unavailable();
+  if (!database?.isFile() || database.isSymbolicLink()) unavailable();
   assertCanonicalDirectory(join(input.coreDb.dataRoot, 'users', input.userDb.userId));
   return {
     dataRoot: input.coreDb.dataRoot,
@@ -156,6 +156,7 @@ export function admitUserMemorySources(
         input: {
           readonly coreDb: MemoryContext['coreDb'];
           readonly actor: NonNullable<MemoryContext['actor']>;
+          readonly memoryUser: MemoryUser | null;
           readonly captured: {
             readonly pageId: string;
             readonly content: string;
@@ -192,7 +193,7 @@ export function admitUserMemorySources(
       );
     const scope = resolveScopedNotebookOwner({ coreDb, actor, target: { kind: 'user' } });
     const userRoot = dirname(scope.notebookRoot);
-    let userDb: ReturnType<typeof openUserReadDb> | undefined;
+    const userDb = input.memoryUser;
     try {
       for (const path of [
         coreDb.dataRoot,
@@ -202,7 +203,8 @@ export function admitUserMemorySources(
       ])
         assertCanonicalDirectory(path);
       // Retained preview and approval reads never initialize, migrate or replace User storage.
-      userDb = openUserReadDb(coreDb.dataRoot, actor.userId);
+      if (!userDb || userDb.userId !== actor.userId || userDb.dataRoot !== coreDb.dataRoot)
+        throw new NotebookError('recovery_required');
       const admitted = admitUserMemorySources(
         { coreDb, actor, userDb },
         { [`${captured.pageId}.md`]: captured.content }
@@ -218,8 +220,6 @@ export function admitUserMemorySources(
         'The captured Memory Source versions are unavailable.',
         503
       );
-    } finally {
-      userDb?.sqlite.close();
     }
   }
   admitMemoryContext(input);
@@ -303,6 +303,7 @@ export async function registerUserKnowledgeSource(
             requestId: command.requestId,
             commandInput: { ownerScope: scope.ownerScope, ...command },
             captureChannel: OPERATION,
+            receipt,
             revalidatePublication: () => {
               owner(input, 'knowledge.write');
             },
@@ -323,11 +324,6 @@ export async function registerUserKnowledgeSource(
           Buffer.from(command.content)
         );
         const result = { ...pointer.source, ownerScope: scope.ownerScope };
-        const { responseKind, ...originalReceipt } = receipt;
-        await input.store.commitScopedNotebookStage(input.userDb, {
-          kind: 'receipt',
-          receipt: { ...originalReceipt, response: { kind: responseKind, id: pointer.source.id } },
-        });
         owner(input);
         return result;
       },

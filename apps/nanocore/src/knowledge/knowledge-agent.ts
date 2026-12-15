@@ -29,6 +29,7 @@ import {
   admitUserMemoryRetrieval,
   canReadServerKnowledge,
   knowledgeSourceAudienceReadable,
+  prepareAuthorizedMemoryUser,
   prepareAuthorizedWorkspaceNotebookRead,
   readAuthorizedServerNotebookPages,
   readAuthorizedUserMemoryPages,
@@ -183,7 +184,8 @@ export async function askKnowledgeAgent(
       outputTurnId: input.access.outputThreadId ? input.access.outputTurnId : turn.id,
     };
     const bound = { ...target, access };
-    // Initial Memory admission fixes these exact self handles and private Timeline; the model cannot replace them.
+    // Bind the current self projection and private Timeline after Thread and Turn admission.
+    if (memory) access.userDb = await prepareAuthorizedMemoryUser(bound);
     const memoryAccess = memory
       ? {
           ...access,
@@ -676,6 +678,7 @@ export async function askKnowledgeAgent(
       items,
       strategy: 'compaction',
       knowledgeProjection: 'selection',
+      memoryUser: memory ? (access.userDb ?? null) : null,
       serverKnowledgeActor: access.serverKnowledgeActor ?? access.requestActor,
       ...(access.outputThreadId
         ? {
@@ -728,7 +731,12 @@ export async function askKnowledgeAgent(
           },
         ],
         prepareEvidence: memory
-          ? undefined
+          ? async (_items, signal) => {
+              const userDb = await prepareAuthorizedMemoryUser(bound);
+              signal.throwIfAborted();
+              access.userDb = userDb;
+              if (memoryAccess) memoryAccess.userDb = userDb;
+            }
           : async (items, signal) => {
               const prepared = await prepareInternalContextEvidenceRead(
                 evidenceInput(items),

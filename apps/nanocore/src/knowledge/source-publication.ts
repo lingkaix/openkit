@@ -28,8 +28,9 @@ import { notebookWriteInfluence } from '../security/notebook-influence.js';
 import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { prepareWorkspaceKnowledgeSelection } from '../storage/control-store-knowledge.js';
-
+import { readPriorSourceAdmission, readSourceEvidence } from '../storage/user-memory-records.js';
 import { deriveManagedSourceAccess } from './managed-source-access.js';
+import { readMemorySnapshot } from './memory-lifecycle.js';
 import { KnowledgeNotebook, NotebookError } from './notebook.js';
 import { initializeNotebookNative } from './notebook-initialization.js';
 import type { NotebookPublicationOwner } from './notebook-publication.js';
@@ -98,18 +99,13 @@ export function readPublishedSourcePointers(
   database: NotebookPublicationOwner
 ): ReadonlyMap<string, SourcePointer> {
   validateDatabase({ owner, database });
-  const db =
-    database.kind === 'workspace'
-      ? database.workspaceDb
-      : database.kind === 'user'
-        ? database.userDb
-        : database.coreDb;
-  const workspaceId = owner.ownerScope.kind === 'workspace' ? owner.ownerScope.workspaceId : null;
-  const captures = db.sqlite
-    .prepare(
-      "SELECT resource FROM audit_events WHERE workspace_id IS ? AND action = 'knowledge.source.register'"
-    )
-    .all(workspaceId) as { resource: string | null }[];
+  const { captures, initialized } =
+    database.kind === 'user'
+      ? database.userDb.sourceEvidence
+      : readSourceEvidence(
+          database.kind === 'workspace' ? database.workspaceDb.sqlite : database.coreDb.sqlite,
+          database.kind === 'workspace' ? database.workspaceDb.workspaceId : null
+        );
   const selection =
     database.kind === 'workspace'
       ? readWorkspaceNotebookSelection({
@@ -123,15 +119,7 @@ export function readPublishedSourcePointers(
       : undefined;
   const root = sourceNotebookRoot(owner);
   if (!selection && !lstatSync(join(root, 'notebook.git'), { throwIfNoEntry: false })) {
-    if (
-      lstatSync(root, { throwIfNoEntry: false }) ||
-      captures.length ||
-      db.sqlite
-        .prepare(
-          "SELECT 1 FROM audit_events WHERE workspace_id IS ? AND action = 'knowledge.notebook.initialize' LIMIT 1"
-        )
-        .get(workspaceId)
-    )
+    if (lstatSync(root, { throwIfNoEntry: false }) || captures.length || initialized)
       throw new NotebookError('recovery_required');
     return new Map();
   }
@@ -161,20 +149,21 @@ export async function publishCapturedSource(
     const store = input.access.store;
     if (!store) throw new NotebookError('recovery_required');
     readPublishedSourcePointers(input.owner, input.database);
-    const database =
-      input.database.kind === 'workspace'
-        ? input.database.workspaceDb
-        : input.database.kind === 'user'
-          ? input.database.userDb
-          : input.database.coreDb;
-    const prior = database.sqlite
-      .prepare(
-        "SELECT notebook_admission_json FROM audit_events WHERE workspace_id IS ? AND request_id = ? AND action = 'knowledge.notebook.admit' AND resource LIKE 'knowledge-source:%' LIMIT 1"
-      )
-      .get(
-        input.owner.ownerScope.kind === 'workspace' ? input.owner.ownerScope.workspaceId : null,
-        input.requestId
-      ) as { notebook_admission_json: string | null } | undefined;
+    const database = input.database;
+    const prior =
+      database.kind === 'user'
+        ? await readMemorySnapshot(
+            database.userDb.dataRoot,
+            database.userDb.userId,
+            'user.memory-source-prior',
+            [input.requestId]
+          )
+        : readPriorSourceAdmission(
+            database.kind === 'workspace' ? database.workspaceDb.sqlite : database.coreDb.sqlite,
+            database.kind === 'workspace' ? database.workspaceDb.workspaceId : null,
+            input.requestId
+          );
+    if (database.kind === 'user') admit(true);
     // An admitted capture without its command completion is unknown, never a second capture or inferred success.
     if (prior) {
       const evidence = prior.notebook_admission_json
@@ -414,9 +403,19 @@ export async function publishCapturedSource(
         };
         if (input.database.kind === 'workspace') throw new NotebookError('invalid_request');
         const db = input.database.kind === 'user' ? input.database.userDb : input.database.coreDb;
+        const prepared = prepareAuditEvent({ ...event, workspaceId: null });
+        if (db.scope === 'user' && action === input.captureChannel) {
+          if (!input.receipt) throw new NotebookError('recovery_required');
+          const { responseKind, ...record } = input.receipt;
+          return store.commitScopedNotebookStage(db, {
+            kind: 'complete',
+            event: prepared,
+            receipt: { ...record, response: { kind: responseKind, id: source.id } },
+          });
+        }
         await store.commitScopedNotebookStage(
           db,
-          { kind: 'audit', event: prepareAuditEvent({ ...event, workspaceId: null }) },
+          { kind: 'audit', event: prepared },
           action === 'knowledge.notebook.admit'
             ? () => {
                 admit();
