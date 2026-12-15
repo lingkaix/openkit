@@ -673,6 +673,7 @@ describe('Lane C2a — W6 bounded off-Main snapshot reads, W5 Ready reader, and 
           input: { sandboxBindingRef: 'sbx_absent' },
           deadline: deadlineFromTimeoutMs(2_000),
         },
+        peers: [coreOpening],
       });
       expect(captureReply.kind).toBe('read-capture-gate-reply');
       if (captureReply.kind === 'read-capture-gate-reply') {

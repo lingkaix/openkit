@@ -12,6 +12,7 @@ import {
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
+import type { HostTenureBinding } from './core-write-tenure.js';
 import { openCoreDb, serverStoragePath } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
@@ -91,28 +92,19 @@ export async function host(start: 'ready' | 'unallocated' = 'ready') {
       : undefined;
   if (start === 'ready' && !admitted)
     throw new Error('Ready barrier requires the admitted RuntimeTarget.');
-  const connectionId = randomUUID();
-  if (admitted?.physicalEpoch && admitted.receiptStoreId) {
-    storage.publicationBarrier?.registerActiveConnection({
-      targetId: admitted.targetId,
-      identityId: admitted.identityId,
-      deploymentId: admitted.deploymentId,
-      physicalEpoch: admitted.physicalEpoch,
-      connectionGeneration: admitted.connectionGeneration,
-      receiptStoreId: admitted.receiptStoreId,
-      connectionId,
-    });
-  }
-  const readiness = {
+  const tenure: HostTenureBinding = {
     targetId: admitted?.targetId ?? scope.targetId,
     identityId: admitted?.identityId ?? scope.identityId,
     deploymentId: admitted?.deploymentId ?? scope.deploymentId,
     physicalEpoch: admitted?.physicalEpoch ?? session.physicalEpoch,
     receiptStoreId: admitted?.receiptStoreId ?? session.receiptStoreId,
     connectionGeneration: admitted?.connectionGeneration ?? session.connectionGeneration,
-    connectionId,
-    nativeStorage: storage,
+    connectionId: randomUUID(),
   };
+  if (admitted?.physicalEpoch && admitted.receiptStoreId) {
+    storage.publicationBarrier?.registerActiveConnection(tenure);
+  }
+  const readiness = { ...tenure, nativeStorage: storage };
   function exchangeFor(connection: object, readiness: NanoHostExchangeReadiness) {
     return createNanoHostObjectExchange({
       requireExchangeReadiness: (current) => {
@@ -140,6 +132,7 @@ export async function host(start: 'ready' | 'unallocated' = 'ready') {
     exchange: exchangeFor(connection, readiness),
     exchangeFor,
     readiness,
+    tenure,
     connection,
     renew,
     object,
