@@ -853,10 +853,12 @@ describe('complete-handoff', () => {
     expect(refused.outboxOps).toEqual([]);
   });
 
-  it('an unverified step does not complete only the desired side', () => {
+  it('an unverified image step refuses instead of completing one side', () => {
     const state = pendingImage();
     const unverified = decide(state, complete('verified', false));
-    expect(unverified.disposition).toBe('no-change');
+    expect(unverified.disposition).toBe('refused');
+    expect(unverified.refusalError?.code).toBe('handoff_mismatch');
+    expect(unverified.objectOps).toEqual([]);
     expect(unverified.outboxOps).toEqual([]);
     const mismatched = decide(state, {
       ...complete('verified'),
@@ -1967,7 +1969,7 @@ describe('contradictory finals stay locked', () => {
 });
 
 describe('handoff binding', () => {
-  it('refuses a handoff id that is not the pending row, before and after completion', () => {
+  it('refuses a wrong handoff id while the handoff is pending', () => {
     const state = pendingImage();
     const wrong = decide(state, {
       ...complete('verified'),
@@ -1977,6 +1979,11 @@ describe('handoff binding', () => {
     expect(wrong.refusalError?.code).toBe('handoff_mismatch');
     expect(wrong.objectOps).toEqual([]);
     expect(wrong.outboxOps).toEqual([]);
+    expect(wrong.stepTransitions).toEqual([]);
+    expect(wrong.revisionOp).toEqual({ kind: 'none' });
+  });
+
+  it('keeps an exact completed binding and refuses a conflicting one', () => {
     const done = decide(pendingImage([]), complete('verified'));
     const closed = {
       ...commit(pendingImage([]), done),
@@ -1986,13 +1993,25 @@ describe('handoff binding', () => {
     expect(replay.disposition).toBe('no-change');
     expect(replay.objectOps).toEqual([]);
     expect(replay.outboxOps).toEqual([]);
-    const after = decide(closed, {
+    const sameBinding = decide(closed, {
       ...complete('verified'),
       handoffId: `${pendingOutbox.handoffId}-other`,
     });
-    expect(after.disposition).toBe('refused');
-    expect(after.objectOps).toEqual([]);
-    expect(after.outboxOps).toEqual([]);
+    expect(sameBinding.disposition).toBe('no-change');
+    expect(sameBinding.objectOps).toEqual([]);
+    expect(sameBinding.outboxOps).toEqual([]);
+    for (const event of [
+      { ...complete('verified'), resultDigest: `sha256:${'b'.repeat(64)}` },
+      { ...complete('verified'), originalKey: 'other-key' },
+      { ...complete('verified'), handoffKind: 'sandbox-runtime' as const },
+    ]) {
+      const conflict = decide(closed, event);
+      expect(conflict.disposition).toBe('refused');
+      expect(conflict.refusalError?.code).toBe('handoff_mismatch');
+      expect(conflict.objectOps).toEqual([]);
+      expect(conflict.outboxOps).toEqual([]);
+      expect(conflict.stepTransitions).toEqual([]);
+    }
   });
 
   it('refuses the wrong original key and an omitted handoff id with no write', () => {
