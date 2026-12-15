@@ -388,7 +388,7 @@ import {
   retainOriginalNanoHostStopInWorkspace,
   verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
-import { createCoreJournalDesiredBridge } from './core-journal-obligations.js';
+import { createCoreJournalDesiredBridge, PARTICIPANT_OWNER } from './core-journal-obligations.js';
 import type { OriginalSlotMessage } from './core-write-command.js';
 import {
   type CommandFinalAck,
@@ -507,7 +507,7 @@ import {
   workspaceGenerationPath,
 } from './fs-layout.js';
 import { HarnessLifecycleRefusal } from './harness-lifecycle-codecs.js';
-import { applyControlHarnessLifecycle, PARTICIPANT_OWNER } from './harness-lifecycle-native.js';
+import { applyControlHarnessLifecycle } from './harness-lifecycle-native.js';
 import { pendingPlanStagePath, prepareRetainedProductJson } from './immutable-content.js';
 import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import {

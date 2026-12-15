@@ -20,6 +20,7 @@ import type {
   ExecutionStepRef,
 } from '../runtime/execution-step-journal.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
+import type { NanoHostParticipantOwner } from '../runtime/nanohost-harness-records.js';
 import { commandInputHash } from './control-store-input.js';
 import {
   type ControlCoreImageResult,
@@ -46,6 +47,19 @@ import {
   readNanoHostDesiredObject,
   reconcileNativeHandoffOutboxInTx,
 } from './nanohost-desired-objects-native.js';
+import {
+  bindIdleParticipantInTransaction,
+  closeSandboxParticipantInTransaction,
+  joinSandboxParticipantInTransaction,
+  settleP3UnknownOperationInTransaction,
+  settleParticipantRun,
+  withdrawOrContradictP3InspectionInTransaction,
+} from './sandbox-participant-native.js';
+import {
+  beginSandboxStopInTransaction,
+  completeSandboxStopAtomicInTransaction,
+} from './sandbox-stop-atomic.js';
+import { recordSandboxTurnAdmission, recordSandboxTurnSession } from './sandbox-turn-admission.js';
 
 export type { CoreJournalWorkerHooks };
 
@@ -454,3 +468,19 @@ export function createCoreJournalDesiredBridge(): CoreJournalDesiredBridge {
       ),
   });
 }
+
+/** Single worker-owned participant lifecycle callbacks passed to harness records. */
+export const PARTICIPANT_OWNER: NanoHostParticipantOwner = Object.freeze<NanoHostParticipantOwner>({
+  bindParticipant: bindIdleParticipantInTransaction,
+  settleParticipantRun,
+  joinParticipant: (sqlite, input) => joinSandboxParticipantInTransaction(sqlite, input),
+  closeParticipant: (sqlite, input) => closeSandboxParticipantInTransaction(sqlite, input),
+  withdrawP3Inspection: (sqlite, input) =>
+    withdrawOrContradictP3InspectionInTransaction(sqlite, input),
+  settleP3Operation: (sqlite, input) => settleP3UnknownOperationInTransaction(sqlite, input),
+  beginSandboxStop: (sqlite, input) => beginSandboxStopInTransaction(sqlite, input),
+  completeSandboxStop: (sqlite, input) => completeSandboxStopAtomicInTransaction(sqlite, input),
+  recordTurnAdmission: (sqlite, input, participantId, timestamp) =>
+    recordSandboxTurnAdmission(sqlite, input, participantId, timestamp),
+  recordTurnSession: (sqlite, input) => recordSandboxTurnSession(sqlite, input),
+});

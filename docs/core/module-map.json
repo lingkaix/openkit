@@ -1378,7 +1378,7 @@
         {
           "id": "P102",
           "path": "apps/nanocore/src/storage/core-journal-obligations.ts",
-          "exports": ["createCoreJournalDesiredBridge"]
+          "exports": ["createCoreJournalDesiredBridge", "PARTICIPANT_OWNER"]
         },
         {
           "id": "P103",
@@ -1388,7 +1388,7 @@
         {
           "id": "P104",
           "path": "apps/nanocore/src/storage/harness-lifecycle-native.ts",
-          "exports": ["applyControlHarnessLifecycle", "PARTICIPANT_OWNER"]
+          "exports": ["applyControlHarnessLifecycle"]
         }
       ]
     },
