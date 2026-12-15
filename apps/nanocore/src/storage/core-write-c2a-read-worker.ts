@@ -188,6 +188,14 @@ const ownerQueries = {
     page: Parameters<typeof pageAttentionForRecipientInDb>[2]
   ) => pageAttentionForRecipientInDb(sqlite, userId, page, () => true),
   'nanohost.available': (_db: Database.Database) => true,
+  'nanohost.deletion-volume': (sqlite: Database.Database, storageRef: string) => {
+    const binding = getWorkerStorageBinding({ sqlite }, { storageRef });
+    const target =
+      binding?.state === 'purge-pending'
+        ? getNanoHostRuntimeTarget({ sqlite }, binding.runtimeTargetId)
+        : null;
+    return { binding, target };
+  },
   'nanohost.checkpoint-effects': (
     sqlite: Database.Database,
     requests: readonly Parameters<ReadCheckpointNativeEvidence>[]

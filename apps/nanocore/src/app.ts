@@ -1488,14 +1488,10 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     return workerEnvironmentRuntimeEffects.settleDeletedWorkspaceVolume({
       workspaceId,
       storageRef,
-      readBinding: () => {
-        const result = owner.read((sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef }));
+      readEvidence: async () => {
+        const result = await owner.readSnapshot('nanohost.deletion-volume', [storageRef]);
         if (result.state !== 'ready') throw new Error('W8 Volume owner is unavailable.');
         return result.value;
-      },
-      readTarget: (runtimeTargetId) => {
-        const result = owner.readRuntimeTarget(runtimeTargetId);
-        return result.state === 'ready' ? result.value : null;
       },
       settle: (binding, outcome) =>
         owner.workerStorageBinding({

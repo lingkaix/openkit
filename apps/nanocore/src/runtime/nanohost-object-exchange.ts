@@ -349,7 +349,7 @@ export interface HostStorageAdmitRequest {
   readonly targetId?: string | undefined;
   readonly operation: 'storage.inspect' | 'storage.purge';
   readonly spec: HostStorageObjectSpec;
-  readonly beforeDelivery?: (() => undefined | (() => void)) | undefined;
+  readonly beforeDelivery?: (() => undefined | (() => void | Promise<void>)) | undefined;
   readonly retirementInspection?: RetirementInspectionIntent | undefined;
   readonly volumeTarget?: HostStorageVolumeTarget | undefined;
   readonly deliveryDeadlineUnixMs?: number | undefined;
@@ -3130,7 +3130,10 @@ export function createNanoHostObjectExchange(
           })
         : undefined;
     assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
-    if (typeof recheckAfter === 'function') recheckAfter();
+    if (typeof recheckAfter === 'function') {
+      const check = recheckAfter();
+      if (check) await check;
+    }
     assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
 
     // R3 / RB22: No Main-side pre-read short-circuit — every live Storage admission enters the
