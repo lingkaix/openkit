@@ -12,6 +12,15 @@ import {
 import { inventory, targetId } from './core-write-witness-host.fixture.js';
 
 const attempt = { id: objectId, kind: 'image', attempt: 1 };
+function handoff(f: Awaited<ReturnType<typeof open>>) {
+  return f.core.sqlite
+    .prepare(
+      'SELECT handoff_kind, state, completed_at FROM host_native_handoff_outbox WHERE object_id=?'
+    )
+    .get(objectId) as
+    | { handoff_kind: string; state: string; completed_at: string | null }
+    | undefined;
+}
 const reports = [
   { label: 'succeeded', status: success({ digest: imageDigest }) },
   ...['none', 'present', 'unknown'].map((residue) => ({
@@ -102,7 +111,8 @@ it.each(matrix)(
     expect(row.forgottenAt).toBeNull();
     if (status.phase === 'failed') {
       expect(f.receipt()?.outcome).toEqual({ kind: 'failure', failureCode: 'effect_failed' });
-      expect(row.settlementMeta?.completedNativeHandoff).toBeDefined();
+      expect(handoff(f)).toMatchObject({ state: 'completed', completed_at: expect.any(String) });
+      expect(row.settlementMeta).not.toHaveProperty('completedNativeHandoff');
     } else if (status.phase === 'succeeded') {
       expect(f.receipt()?.outcome).toEqual({ kind: 'success', imageDigest });
     } else {
@@ -112,7 +122,8 @@ it.each(matrix)(
       // The only normal build completion exception. The first reply still predates the pump.
       expect(reply.objects).toMatchObject([{ id: objectId, want: 'run' }]);
       expect(row.want).toBe('forget');
-      expect(row.settlementMeta?.pendingNativeHandoff).toBeUndefined();
+      expect(handoff(f)?.state).not.toBe('pending');
+      expect(row.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
       const sent = await f.sync(seq++, reply.revision, status);
       expect(sent.objects).toMatchObject([{ id: objectId, want: 'forget' }]);
       expect(f.object(objectId)?.forgottenAt).toBeNull();
@@ -206,9 +217,7 @@ it('[B-2] even a successful build cannot Forget while Native handoff is pending'
   await expect(f.sync(2, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
   expect(entered).toBe(true);
   expect(f.receipt()).toBeNull();
-  expect(f.object(objectId)).toMatchObject({
-    want: 'run',
-    forgottenAt: null,
-    settlementMeta: { pendingNativeHandoff: { handoffKind: 'image-prepared' } },
-  });
+  expect(f.object(objectId)).toMatchObject({ want: 'run', forgottenAt: null });
+  expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
+  expect(handoff(f)).toMatchObject({ handoff_kind: 'image-prepared', state: 'pending' });
 });
