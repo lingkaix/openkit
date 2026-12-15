@@ -41,7 +41,7 @@ import {
   hasNanoHostUnusedFailedStartAnchorProof,
 } from '../runtime/nanohost-attempt-recovery.js';
 import {
-  createNanoHostEffectRequest,
+  deriveNanoHostSandboxDeleteRequestId,
   nanoHostExactDeleteDigest,
   nanoHostIncarnationIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
@@ -787,15 +787,9 @@ function containmentDelete(
   const { attemptId, turnId, workspaceId, sandboxBindingRef } = member;
   const sandboxId = nanoHostIncarnationIdFromBackendSessionId(member.backendSessionId);
   // B carries the Delete in its own journal, keyed by the incarnation's creator.
-  const { requestId } = createNanoHostEffectRequest(
-    placement,
-    placement.attemptId,
-    'sandbox.delete',
-    {
-      attemptId: placement.attemptId,
-      sandboxId,
-    }
-  );
+  if (nanoHostIncarnationIdFromBackendSessionId(placement.backendSessionId) !== sandboxId)
+    throw new Error('Containment Delete does not name the original Sandbox incarnation.');
+  const requestId = deriveNanoHostSandboxDeleteRequestId(placement, placement.attemptId, sandboxId);
   const rows = workspace.sqlite
     .prepare(`SELECT e.id AS executionId, s.step_id AS stepId
             FROM control_executions e JOIN control_execution_steps s ON e.id=s.execution_id
