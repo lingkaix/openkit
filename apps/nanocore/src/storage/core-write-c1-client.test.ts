@@ -33,7 +33,7 @@ import { observeCoreWriteEntry } from './core-write-test-points.js';
 import { CoreWriteTestSeamNotBoundError, getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { deadlineFromTimeoutMs, nowMonotonicMs } from './core-write-time.js';
 import { host } from './core-write-witness-host.fixture.js';
-import { journal } from './core-write-witness-journal.fixture.js';
+import { arm, journal, watchDecision, within } from './core-write-witness-journal.fixture.js';
 
 const tempDirs: string[] = [];
 
@@ -411,7 +411,32 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
         receiptStoreId: live.receiptStoreId,
       })?.connectionId
     ).toBe(live.connectionId);
-    const first = await authority.closePhysicalConnection(physical);
+    const client = getControlStoreWorkerClient();
+    const { input, options } = f.admission('in-flight');
+    expect(options.expectedTenure).toEqual(live);
+    const paused = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('in-flight')));
+    const verify = watchDecision(f.database, 'core-journal');
+    const inFlight = client.coreJournalClassified(f.database, input, options);
+    let first: Awaited<ReturnType<typeof authority.closePhysicalConnection>>;
+    try {
+      const attempt = await within(paused.reached);
+      expect(attempt.decisionWord.state).toBe('OPEN');
+      const closing = authority.closePhysicalConnection(physical);
+      expect(barrier.isOriginalConnectionCurrent(live)).toBe(false);
+      expect(revoked(closeKey)).toHaveLength(1);
+      expect(barrier.isOriginalConnectionCurrent(unrelated)).toBe(true);
+      paused.release();
+      const { result } = await within(inFlight);
+      expect(result.ok).toBe(false);
+      expect(result.ack).toMatchObject({ decisionState: 'NOT_COMMITTED' });
+      expect(f.object('in-flight')).toBeNull();
+      await verify(attempt.commandId);
+      first = await closing;
+    } finally {
+      paused.release();
+      paused.disarm();
+      await inFlight;
+    }
     expect(first.originalOccurrenceKey).toBe(closeKey);
     expect(publications).toBe(1);
     expect(h.target()?.ready).toBe(false);
