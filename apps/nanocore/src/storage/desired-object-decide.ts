@@ -1893,12 +1893,10 @@ function decideApplySync(
 
       if (proof.kind === 'exact_stop') {
         if (existing.kind !== 'sandbox' || existing.meta.metaKind !== 'sandbox') {
-          return refusedOutput(
-            state,
-            'protocol_fault',
-            'nanohost_object_protocol_fault',
-            `Non-sandbox object ${existing.objectId} cannot report exact_stop proof.`
+          recordNonProof(
+            `exact stop proof cannot discharge ${existing.kind} object ${existing.objectId}.`
           );
+          continue;
         }
         const spec = existing.spec;
         if (
