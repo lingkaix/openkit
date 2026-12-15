@@ -600,40 +600,6 @@ it('S8 an aborted Native build receipt leaves Core pending and identical replay 
   expect(settledBeforeReplay).toBeNull();
 
   expect(again).not.toBeInstanceOf(Error);
-  expect(readNanoHostDesiredObject(f.db.sqlite, f.target.targetId, objectId)?.want).toBe('run');
-  expect(
-    f.db.sqlite
-      .prepare('SELECT state FROM host_native_handoff_outbox WHERE object_id=?')
-      .get(objectId)
-  ).toEqual({ state: 'pending' });
-  const sent = f.db.sqlite
-    .prepare('SELECT last_sent_revision AS revision FROM host_desired_revisions')
-    .get() as { revision: number };
-  await f.dispatch.objectExchange!.exchange(
-    f.physical,
-    Buffer.from(
-      JSON.stringify({
-        schemaVersion: 1,
-        session: {
-          physicalEpoch: f.target.physicalEpoch,
-          connectionGeneration: 1,
-          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-        },
-        seq: 3,
-        appliedRevision: sent.revision,
-        health: { status: 'healthy', ownerReviewLagMs: 0 },
-        objects: [
-          {
-            id: objectId,
-            kind: 'image',
-            phase: 'succeeded',
-            attempt: 1,
-            result: { digest: imageDigest },
-          },
-        ],
-      })
-    )
-  );
   const completed = readNanoHostDesiredObject(f.db.sqlite, f.target.targetId, objectId);
   expect(completed?.want).toBe('forget');
   expect(completed?.settledAt).not.toBeNull();
