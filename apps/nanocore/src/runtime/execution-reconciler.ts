@@ -21,6 +21,7 @@ import {
 } from './execution-journal.js';
 import {
   createNanoHostEffectRequest,
+  NANOHOST_SANDBOX_DELETE_OPERATION,
   type NanoHostCreatorSession,
   nanoHostIncarnationIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
@@ -59,10 +60,15 @@ export function readConsumedIdleDelete(
   session: WorkerBackendSessionRecord,
   creator: NanoHostCreatorSession
 ) {
-  const { requestId } = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
-    attemptId: creator.attemptId,
-    sandboxId: nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId),
-  });
+  const { requestId } = createNanoHostEffectRequest(
+    creator,
+    creator.attemptId,
+    NANOHOST_SANDBOX_DELETE_OPERATION,
+    {
+      attemptId: creator.attemptId,
+      sandboxId: nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId),
+    }
+  );
   const execution = {
     owner: { kind: 'server' as const },
     executionId: `idle-cleanup:${requestId}`,
@@ -82,7 +88,7 @@ export function readConsumedIdleDelete(
     original.state !== 'completed' ||
     original.control.kind !== 'release' ||
     original.control.attemptId !== session.attemptId ||
-    original.carriage.operation !== 'sandbox.delete' ||
+    original.carriage.operation !== NANOHOST_SANDBOX_DELETE_OPERATION ||
     original.carriage.requestId !== requestId ||
     original.control.operationId !== requestId ||
     original.control.target?.targetId !== session.runtimeTargetId ||
@@ -263,7 +269,7 @@ export function inspectIdleDisposition(
   let deleted: NonNullable<ReturnType<typeof readConsumedIdleDelete>> | undefined;
   let residentBinding: string | undefined;
   const creator = readIdleCreator(nanoHost, session);
-  for (const operation of ['bridge.close', 'sandbox.delete'] as const) {
+  for (const operation of ['bridge.close', NANOHOST_SANDBOX_DELETE_OPERATION] as const) {
     const request =
       operation === 'bridge.close'
         ? createNanoHostEffectRequest(session, session.attemptId, operation, {
@@ -295,7 +301,7 @@ export function inspectIdleDisposition(
     )
       throw new Error('Idle cleanup completion conflicts with its retained owner.');
     residentBinding = original.carriage.bindingRef;
-    if (operation === 'sandbox.delete')
+    if (operation === NANOHOST_SANDBOX_DELETE_OPERATION)
       deleted = readConsumedIdleDelete(db, session, creator) ?? undefined;
   }
   if (residentBinding !== undefined && deleted) {
@@ -333,7 +339,12 @@ export function selectIdleCleanup(
   const original = readExecutionJournalInvocation(db, candidate.ref);
   const operation = original.carriage.operation;
   const startsRefusal = operation === 'sandbox.release-refusal';
-  if (operation !== 'bridge.close' && operation !== 'sandbox.delete' && !startsRefusal) return;
+  if (
+    operation !== 'bridge.close' &&
+    operation !== NANOHOST_SANDBOX_DELETE_OPERATION &&
+    !startsRefusal
+  )
+    return;
   const originalSession = original.control.attemptId
     ? nanoHost.readBackendSession({ attemptId: original.control.attemptId })
     : null;
@@ -423,15 +434,20 @@ export function selectIdleCleanup(
   const creator = readIdleCreator(nanoHost, session);
   const consumed = hasCoreIdleCleanupConsumption(db, original);
   if (original.state === 'completed' && consumed) {
-    if (operation === 'sandbox.delete') {
+    if (operation === NANOHOST_SANDBOX_DELETE_OPERATION) {
       if (!readConsumedIdleDelete(db, session, creator))
         throw new NanoHostCleanupFencePendingError();
       return { ...selected, action: 'release' };
     }
-    const next = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
-      attemptId: creator.attemptId,
-      sandboxId: nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId),
-    });
+    const next = createNanoHostEffectRequest(
+      creator,
+      creator.attemptId,
+      NANOHOST_SANDBOX_DELETE_OPERATION,
+      {
+        attemptId: creator.attemptId,
+        sandboxId: nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId),
+      }
+    );
     if (
       !db.sqlite
         .prepare('SELECT 1 FROM control_executions WHERE id = ?')
