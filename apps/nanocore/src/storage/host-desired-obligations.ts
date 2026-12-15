@@ -461,15 +461,13 @@ function resolveCoreExecutionStepBinding(
 ): ResolvedCoreExecutionStepBinding {
   const rawRef = input.meta?.originalExecutionRef;
   if (rawRef === undefined || rawRef === null) {
-    // B-F9: A bound Core image.acquire intent cannot be readmitted without its originalExecutionRef.
-    if (input.kind === 'image.acquire') {
-      const durable = findDurableImageAcquireStepRef(db, input.objectId);
-      if (durable.kind !== 'none') {
-        return {
-          kind: 'invalid',
-          reason: `Core image.acquire execution step exists for requestId ${input.objectId}; admission cannot omit originalExecutionRef.`,
-        };
-      }
+    // B-R5: Unconditional durable lookup (never gated on input.kind === 'image.acquire').
+    const durable = findDurableImageAcquireStepRef(db, input.objectId);
+    if (durable.kind !== 'none') {
+      return {
+        kind: 'invalid',
+        reason: `Core image.acquire execution step exists for requestId ${input.objectId}; admission cannot omit originalExecutionRef or re-admit as ${input.kind}.`,
+      };
     }
     return { kind: 'none' };
   }
@@ -1590,7 +1588,12 @@ export function readCoreSandboxAllocationByCreateKey(
   const stepRow = drizzle(db.sqlite).get<{ step_id: string }>(
     sql`SELECT step_id FROM control_execution_steps WHERE execution_id = ${executionId} LIMIT 1`
   );
-  if (!stepRow) return null;
+  if (!stepRow) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Open Core Sandbox allocation root ${executionId} is missing its execution step.`
+    );
+  }
   const step = readExecutionJournalInvocation(db, {
     execution: { owner: { kind: 'server' }, executionId },
     stepId: stepRow.step_id,

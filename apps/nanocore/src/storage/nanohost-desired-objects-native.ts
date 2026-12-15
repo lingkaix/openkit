@@ -340,75 +340,12 @@ function parseStoredLastStatusJson(objectId: string, raw: string | null): HostOb
 
 function restorePersistedStepOutcome(
   existing: typeof hostDesiredObjects.$inferSelect,
-  meta: Record<string, unknown> | null,
   lastStatus: HostObjectStatus | null
 ): DesiredStepOutcome {
-  if (
-    meta !== null &&
-    Object.hasOwn(meta, 'decidedStepOutcome') &&
-    meta.decidedStepOutcome !== null
-  ) {
-    if (!isPlainRecord(meta.decidedStepOutcome)) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Retained desired object ${existing.objectId} has malformed decidedStepOutcome metadata.`
-      );
-    }
-    const raw = meta.decidedStepOutcome;
-    if (raw.state === 'open') return { state: 'open' };
-    if (
-      raw.state === 'succeeded' &&
-      typeof raw.settledAt === 'string' &&
-      (raw.imageDigest === null ||
-        raw.imageDigest === undefined ||
-        typeof raw.imageDigest === 'string')
-    ) {
-      return {
-        state: 'succeeded',
-        imageDigest: typeof raw.imageDigest === 'string' ? raw.imageDigest : null,
-        settledAt: raw.settledAt,
-      };
-    }
-    if (
-      raw.state === 'failed' &&
-      (raw.owner === 'host' || raw.owner === 'core') &&
-      typeof raw.reason === 'string' &&
-      typeof raw.settledAt === 'string' &&
-      (raw.failedCheck === null ||
-        raw.failedCheck === undefined ||
-        typeof raw.failedCheck === 'string')
-    ) {
-      return {
-        state: 'failed',
-        owner: raw.owner,
-        reason: raw.reason,
-        failedCheck: typeof raw.failedCheck === 'string' ? raw.failedCheck : null,
-        settledAt: raw.settledAt,
-      };
-    }
-    if (
-      raw.state === 'cancelled' &&
-      typeof raw.reason === 'string' &&
-      typeof raw.settledAt === 'string'
-    ) {
-      return { state: 'cancelled', reason: raw.reason, settledAt: raw.settledAt };
-    }
-    if (
-      raw.state === 'unknown' &&
-      typeof raw.reason === 'string' &&
-      typeof raw.settledAt === 'string'
-    ) {
-      return { state: 'unknown', reason: raw.reason, settledAt: raw.settledAt };
-    }
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Retained desired object ${existing.objectId} has incomplete or invalid decidedStepOutcome (${String(raw.state)}).`
-    );
-  }
   if (existing.settledAt === null) {
     return { state: 'open' };
   }
-  // Faithful fallback for pre-B-1 retained rows without `decidedStepOutcome`: derive from real `lastStatus`, never hardcode `succeeded`.
+  // Derive outcome from real `lastStatus` (never from mirrored `settlement_meta_json.decidedStepOutcome`).
   if (lastStatus?.phase === 'failed') {
     return {
       state: 'failed',
@@ -605,7 +542,7 @@ function loadDesiredObjectDecisionState(input: {
         }
       : { state: 'none' };
   const lastStatus = parseStoredLastStatusJson(existing.objectId, existing.lastStatusJson);
-  const stepOutcome = restorePersistedStepOutcome(existing, meta, lastStatus);
+  const stepOutcome = restorePersistedStepOutcome(existing, lastStatus);
   let retainedExactStopProof: Record<string, unknown> | null = null;
   if (
     meta !== null &&
@@ -620,19 +557,9 @@ function loadDesiredObjectDecisionState(input: {
     }
     retainedExactStopProof = meta.retainedExactStopProof;
   }
-  if (
-    meta !== null &&
-    Object.hasOwn(meta, 'releaseProved') &&
-    meta.releaseProved !== null &&
-    typeof meta.releaseProved !== 'boolean'
-  ) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Retained desired object ${existing.objectId} has malformed releaseProved metadata.`
-    );
-  }
-  // B-F7: A Forget timestamp NEVER implies releaseProved; only durable release evidence sets it.
-  const releaseProved = meta?.releaseProved === true || retainedExactStopProof !== null;
+  // Release proof is derived strictly from real lastStatus / validated exact_stop proof (never mirrored releaseProved).
+  const releaseProved =
+    (lastStatus !== null && lastStatus.phase === 'absent') || retainedExactStopProof !== null;
   let existingRefusals: Array<{
     readonly objectId: string;
     readonly seq: number;
@@ -678,16 +605,6 @@ function loadDesiredObjectDecisionState(input: {
     }
     forgetSentRevision = meta.forgetSentRevision;
   }
-  let lastSentRevision: number | null = null;
-  if (meta !== null && Object.hasOwn(meta, 'lastSentRevision') && meta.lastSentRevision !== null) {
-    if (typeof meta.lastSentRevision !== 'number' || !Number.isSafeInteger(meta.lastSentRevision)) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Retained desired object ${existing.objectId} has malformed lastSentRevision metadata.`
-      );
-    }
-    lastSentRevision = meta.lastSentRevision;
-  }
   const recordState: DesiredObjectRecordState = {
     targetId: existing.targetId,
     objectId: existing.objectId,
@@ -711,7 +628,6 @@ function loadDesiredObjectDecisionState(input: {
     lastObservedSeq: existing.lastObservedSeq,
     lastObservedAttempt: existing.lastObservedAttempt,
     forgetSentRevision,
-    lastSentRevision,
     settlementMeta: meta,
     refusalRecords: existingRefusals,
     createdAt: existing.createdAt,
@@ -845,9 +761,9 @@ function applyDesiredObjectDecisionInTx(
         desiredRevision: next.desiredRevision,
         everContacted: next.contactLevel,
         settlementMetaJson,
-        lastObservedEpoch: next.lastObservedEpoch ?? null,
-        lastObservedSeq: next.lastObservedSeq ?? null,
-        lastObservedAttempt: next.lastObservedAttempt ?? null,
+        lastObservedEpoch: next.lastObservedEpoch,
+        lastObservedSeq: next.lastObservedSeq,
+        lastObservedAttempt: next.lastObservedAttempt,
         lastStatusJson: next.lastStatus ? canonicalJsonText(next.lastStatus) : null,
         settledAt: next.settledAt,
         forgottenAt: next.forgottenAt,
@@ -1106,40 +1022,6 @@ function assertBoundedDesiredSnapshot(objects: readonly HostDesiredObject[]): vo
   }
 }
 
-/** Reads the durable active desired set for one target from `core.sqlite` in one atomic SQL query. */
-/** A-1: Selects ONLY the last accepted Host Sync coordinates from `host_desired_revisions` without decoding active objects. */
-export function readNanoHostLastSync(
-  sqlite: Database.Database,
-  targetId: string
-): StoredHostDesiredSyncCoordinates | null {
-  const orm = drizzle(sqlite);
-  const revRow = orm
-    .select({
-      lastSyncEpoch: hostDesiredRevisions.lastSyncEpoch,
-      lastSyncGeneration: hostDesiredRevisions.lastSyncGeneration,
-      lastSyncSeq: hostDesiredRevisions.lastSyncSeq,
-      lastSyncDigest: hostDesiredRevisions.lastSyncDigest,
-    })
-    .from(hostDesiredRevisions)
-    .where(eq(hostDesiredRevisions.targetId, targetId))
-    .get();
-  if (
-    !revRow ||
-    !revRow.lastSyncEpoch ||
-    revRow.lastSyncGeneration === null ||
-    revRow.lastSyncSeq === null ||
-    !revRow.lastSyncDigest
-  ) {
-    return null;
-  }
-  return {
-    epoch: revRow.lastSyncEpoch,
-    generation: revRow.lastSyncGeneration,
-    seq: revRow.lastSyncSeq,
-    digest: revRow.lastSyncDigest,
-  };
-}
-
 export function readNanoHostDesiredSet(
   sqlite: Database.Database,
   targetId: string
@@ -1188,182 +1070,6 @@ export function readNanoHostDesiredSet(
     records,
     lastSync,
   };
-}
-
-function isValidStoredDesiredObjectRecordShape(value: unknown, expectedTargetId: string): boolean {
-  if (!isPlainRecord(value)) return false;
-  return (
-    value.targetId === expectedTargetId &&
-    typeof value.objectId === 'string' &&
-    value.objectId.length > 0 &&
-    (value.kind === 'image' ||
-      value.kind === 'sandbox' ||
-      value.kind === 'storage' ||
-      value.kind === 'transfer') &&
-    (value.want === 'run' || value.want === 'absent' || value.want === 'forget') &&
-    isPlainRecord(value.spec) &&
-    typeof value.specDigest === 'string' &&
-    value.specDigest.length > 0 &&
-    typeof value.desiredRevision === 'number' &&
-    Number.isSafeInteger(value.desiredRevision) &&
-    value.desiredRevision >= 0 &&
-    (value.contactLevel === 0 || value.contactLevel === 1 || value.contactLevel === 2) &&
-    typeof value.everContacted === 'boolean' &&
-    typeof value.hostReported === 'boolean' &&
-    typeof value.createdAt === 'string' &&
-    value.createdAt.length > 0 &&
-    typeof value.updatedAt === 'string' &&
-    value.updatedAt.length > 0
-  );
-}
-
-/**
- * Validates that a persisted worker cursor `replyJson` carries a complete, structurally valid
- * `apply-sync` reply matching the cursor's coordinates (B-F1). A truncated or partial JSON payload
- * can never satisfy cursor replay.
- */
-function parseCompleteApplySyncCursorReply(
-  replyJson: string,
-  expectedTargetId: string,
-  cursor: DesiredWorkerSyncCursor
-): Extract<ControlNanoHostDesiredObjectsResult, { readonly kind: 'apply-sync' }> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(replyJson);
-  } catch {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_sync_rejected',
-      'Host Sync worker cursor replyJson is unreadable.'
-    );
-  }
-  if (
-    !isPlainRecord(parsed) ||
-    parsed.kind !== 'apply-sync' ||
-    typeof parsed.revision !== 'number' ||
-    !Number.isSafeInteger(parsed.revision) ||
-    parsed.revision < 0 ||
-    !Array.isArray(parsed.objects) ||
-    !Array.isArray(parsed.records) ||
-    !Array.isArray(parsed.observedUpdates) ||
-    !Array.isArray(parsed.untrackedObjects) ||
-    !Array.isArray(parsed.coreSettledObjectIds) ||
-    !isPlainRecord(parsed.lastSync)
-  ) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_sync_rejected',
-      'Host Sync worker cursor replyJson is incomplete or corrupt.'
-    );
-  }
-  const lastSync = parsed.lastSync;
-  if (
-    lastSync.epoch !== cursor.epoch ||
-    lastSync.generation !== cursor.generation ||
-    lastSync.seq !== cursor.seq ||
-    lastSync.digest !== cursor.digest
-  ) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_sync_rejected',
-      'Host Sync worker cursor replyJson lastSync coordinates disagree with the cursor.'
-    );
-  }
-  for (const obj of parsed.objects) {
-    if (!HostDesiredObjectSchema.safeParse(obj).success) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host Sync worker cursor replyJson contains an invalid desired object.'
-      );
-    }
-  }
-  for (const rec of parsed.records) {
-    if (!isValidStoredDesiredObjectRecordShape(rec, expectedTargetId)) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host Sync worker cursor replyJson contains an invalid stored object record.'
-      );
-    }
-  }
-  for (const update of parsed.observedUpdates) {
-    if (
-      !isPlainRecord(update) ||
-      !isValidStoredDesiredObjectRecordShape(update.record, expectedTargetId) ||
-      !HostObjectStatusSchema.safeParse(update.status).success ||
-      typeof update.wasSettled !== 'boolean'
-    ) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host Sync worker cursor replyJson contains an invalid observedUpdate entry.'
-      );
-    }
-  }
-  for (const untracked of parsed.untrackedObjects) {
-    if (!HostObjectStatusSchema.safeParse(untracked).success) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host Sync worker cursor replyJson contains an invalid untrackedObject entry.'
-      );
-    }
-  }
-  for (const id of parsed.coreSettledObjectIds) {
-    if (typeof id !== 'string' || id.length === 0) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host Sync worker cursor replyJson contains an invalid coreSettledObjectId.'
-      );
-    }
-  }
-  if (parsed.pendingNativeHandoffs !== undefined) {
-    if (!Array.isArray(parsed.pendingNativeHandoffs)) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host Sync worker cursor replyJson pendingNativeHandoffs is invalid.'
-      );
-    }
-    for (const h of parsed.pendingNativeHandoffs) {
-      if (
-        !isPlainRecord(h) ||
-        typeof h.objectId !== 'string' ||
-        h.objectId.length === 0 ||
-        (h.handoffKind !== 'image-prepared' &&
-          h.handoffKind !== 'sandbox-runtime' &&
-          h.handoffKind !== 'storage-binding') ||
-        typeof h.originalKey !== 'string' ||
-        h.originalKey.length === 0 ||
-        typeof h.resultDigest !== 'string' ||
-        h.resultDigest.length === 0
-      ) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_sync_rejected',
-          'Host Sync worker cursor replyJson contains an invalid pendingNativeHandoff entry.'
-        );
-      }
-    }
-  }
-  if (parsed.perObjectRefusals !== undefined) {
-    if (!Array.isArray(parsed.perObjectRefusals)) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host Sync worker cursor replyJson perObjectRefusals is invalid.'
-      );
-    }
-    for (const r of parsed.perObjectRefusals) {
-      if (
-        !isPlainRecord(r) ||
-        typeof r.objectId !== 'string' ||
-        r.objectId.length === 0 ||
-        typeof r.seq !== 'number' ||
-        !Number.isSafeInteger(r.seq) ||
-        (r.disposition !== 'non-proof' && r.disposition !== 'contradictory-final') ||
-        typeof r.reason !== 'string' ||
-        r.reason.length === 0
-      ) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_sync_rejected',
-          'Host Sync worker cursor replyJson contains an invalid perObjectRefusal entry.'
-        );
-      }
-    }
-  }
-  return parsed as Extract<ControlNanoHostDesiredObjectsResult, { readonly kind: 'apply-sync' }>;
 }
 
 function isCompleteAuthoritativeReadyContext(
@@ -1464,162 +1170,6 @@ function assertCompleteMatchingAuthoritativeReadyForSync(input: {
   return authoritativeReady;
 }
 
-function readDurableMaxSentRevision(orm: ReturnType<typeof drizzle>, targetId: string): number {
-  const rows = orm
-    .select({ settlementMetaJson: hostDesiredObjects.settlementMetaJson })
-    .from(hostDesiredObjects)
-    .where(eq(hostDesiredObjects.targetId, targetId))
-    .all();
-  let maxSent = 0;
-  for (const row of rows) {
-    const rev = readLastSentRevision(row.settlementMetaJson);
-    if (rev !== null && rev > maxSent) {
-      maxSent = rev;
-    }
-  }
-  return maxSent;
-}
-
-/**
- * Shared Sync envelope validator (S4/S9/B01) used by both read-worker preflight and in-tx `apply-sync`.
- * Verifies monotonic generation/seq, exact canonical digest on repeated seq, appliedRevision bound,
- * duplicate object IDs, active-object completeness, and observer receiptStoreId before any side effect.
- */
-function validateHostObjectSyncEnvelope(input: {
-  readonly currentRevision: number;
-  readonly cursorSentRevision: number | null;
-  readonly durableMaxSentRevision: number;
-  readonly lastSync: StoredHostDesiredSyncCoordinates | null;
-  readonly activeObjects: ReadonlyArray<{
-    readonly objectId: string;
-    readonly want: 'run' | 'absent' | 'forget';
-    readonly desiredRevision: number;
-    readonly settlementMetaJson: string | null;
-  }>;
-  readonly inventory: z.output<typeof HostObjectInventorySchema>;
-  /** Authenticated observer receiptStoreId; `null` = unauthenticated/absent. */
-  readonly observerReceiptStoreId: string | null;
-}): {
-  readonly syncDigest: string;
-  readonly reportedById: Map<string, HostObjectStatus>;
-} {
-  const {
-    currentRevision,
-    cursorSentRevision,
-    durableMaxSentRevision,
-    lastSync,
-    activeObjects,
-    inventory,
-    observerReceiptStoreId,
-  } = input;
-  const syncDigest = sha256CanonicalJson(inventory);
-  if (
-    lastSync &&
-    lastSync.generation !== null &&
-    inventory.session.connectionGeneration < lastSync.generation
-  ) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_sync_rejected',
-      'Host inventory carries a stale connection generation.'
-    );
-  }
-  if (
-    lastSync &&
-    lastSync.epoch === inventory.session.physicalEpoch &&
-    lastSync.generation === inventory.session.connectionGeneration &&
-    lastSync.seq !== null
-  ) {
-    if (inventory.seq < lastSync.seq) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host inventory sequence regressed within the current session.'
-      );
-    }
-    if (inventory.seq === lastSync.seq && lastSync.digest !== syncDigest) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host inventory repeated a sequence number with different content.'
-      );
-    }
-  }
-  if (inventory.appliedRevision > currentRevision) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      'Host inventory claims an applied desired revision newer than Core.'
-    );
-  }
-  if ((lastSync === null || lastSync.seq === null) && inventory.appliedRevision > 0) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      'Host inventory claims an applied desired revision before Core committed any Sync reply.'
-    );
-  }
-  if (cursorSentRevision !== null && inventory.appliedRevision > cursorSentRevision) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Host inventory claims appliedRevision ${inventory.appliedRevision} above Core's last sent revision ${cursorSentRevision}.`
-    );
-  }
-  if (inventory.appliedRevision > durableMaxSentRevision) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Host inventory claims appliedRevision ${inventory.appliedRevision} above Core's highest durably sent revision ${durableMaxSentRevision}.`
-    );
-  }
-  const reportedById = new Map<string, HostObjectStatus>();
-  for (const status of inventory.objects) {
-    if (reportedById.has(status.id)) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Host inventory reported duplicate status entries for object ${status.id}.`
-      );
-    }
-    reportedById.set(status.id, status);
-  }
-  for (const row of activeObjects) {
-    const lastSentRevision = readLastSentRevision(row.settlementMetaJson);
-    if (
-      row.desiredRevision <= inventory.appliedRevision &&
-      (lastSentRevision === null || lastSentRevision < row.desiredRevision)
-    ) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Host inventory claimed appliedRevision ${inventory.appliedRevision} covering unsent revision ${row.desiredRevision} of object ${row.objectId}.`
-      );
-    }
-    const forgetSentRevision = readForgetSentRevision(row.settlementMetaJson);
-    const forgetWasSent =
-      row.want === 'forget' &&
-      forgetSentRevision !== null &&
-      forgetSentRevision >= row.desiredRevision &&
-      forgetSentRevision <= inventory.appliedRevision;
-    if (
-      !forgetWasSent &&
-      row.desiredRevision <= inventory.appliedRevision &&
-      !reportedById.has(row.objectId)
-    ) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Host inventory claimed appliedRevision ${inventory.appliedRevision} but omitted desired object ${row.objectId}.`
-      );
-    }
-  }
-  if (
-    observerReceiptStoreId !== null &&
-    observerReceiptStoreId !== inventory.session.receiptStoreId
-  ) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      'Host inventory receiptStoreId conflicts with the authenticated observer.'
-    );
-  }
-  return { syncDigest, reportedById };
-}
-
-/**
- * Single S6 retained `exact_stop` coverage predicate (B16) used by Core idle-delete admission,
- * `stopSandboxObject`, `withdrawSandboxObject`, and `recoverSandboxObject`.
- */
 /** Reads one durable desired object record by exact primary key from `core.sqlite`, including forgotten history. */
 export function readNanoHostDesiredObject(
   sqlite: Database.Database,
@@ -1854,31 +1404,6 @@ const RESERVED_INTERNAL_SETTLEMENT_META_KEYS = [
   'lastSentRevision',
 ] as const;
 
-function readForgetSentRevision(settlementMetaJson: string | null): number | null {
-  if (!settlementMetaJson) return null;
-  try {
-    const parsed = JSON.parse(settlementMetaJson) as Record<string, unknown>;
-    return typeof parsed.forgetSentRevision === 'number' &&
-      Number.isInteger(parsed.forgetSentRevision)
-      ? parsed.forgetSentRevision
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function readLastSentRevision(settlementMetaJson: string | null): number | null {
-  if (!settlementMetaJson) return null;
-  try {
-    const parsed = JSON.parse(settlementMetaJson) as Record<string, unknown>;
-    return typeof parsed.lastSentRevision === 'number' && Number.isInteger(parsed.lastSentRevision)
-      ? parsed.lastSentRevision
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 const PREPARED_IMAGE_META_KEYS = [
   'operation',
   'authoredArtifactId',
@@ -2059,7 +1584,6 @@ function validateHostDesiredObjectAdmission(input: {
   readonly blob: z.infer<typeof ControlHostObjectBlobSchema> | null;
   readonly obligationHooks: HostDesiredSyncObligationHooks;
   readonly observedAt: string;
-  readonly requireAllocationAttempt: boolean;
 }): ValidatedDesiredAdmission {
   const { orm, targetId, object, originEpochId, blob, obligationHooks, observedAt } = input;
   let cleanedMeta = stripUndefinedEntries(input.settlementMeta);
@@ -2123,18 +1647,9 @@ function validateHostDesiredObjectAdmission(input: {
         receiptRequired: true,
       });
     }
-    const hasCallerOriginalRef =
-      cleanedMeta?.originalExecutionRef !== undefined && cleanedMeta?.originalExecutionRef !== null;
+    // B-R5: Unconditional sandbox allocation + scheduler attempt resolution replaces caller-gated checks.
     const hasAttempt =
       obligationHooks.hasSchedulerExecutionAttempt(parsedSandboxSpec.data.attemptId) === true;
-    if (input.requireAllocationAttempt || hasCallerOriginalRef) {
-      if (!hasAttempt) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          `Core Sandbox allocation ${parsedSandboxSpec.data.createRequestId} requires an existing scheduler execution attempt (${parsedSandboxSpec.data.attemptId}).`
-        );
-      }
-    }
     let sandboxAllocation: { readonly executionId: string; readonly stepId: string } | null = null;
     let admitAllocation = false;
     if (object.want === 'run' && hasAttempt) {
@@ -2159,7 +1674,7 @@ function validateHostDesiredObjectAdmission(input: {
       });
       admitAllocation = true;
       cleanedMeta = {
-        ...(cleanedMeta ?? {}),
+        ...(cleanedMeta !== null ? cleanedMeta : {}),
         originalExecutionRef: {
           executionId: sandboxAllocation.executionId,
           stepId: sandboxAllocation.stepId,
@@ -2167,24 +1682,6 @@ function validateHostDesiredObjectAdmission(input: {
         attemptId: parsedSandboxSpec.data.attemptId,
         createRequestId: parsedSandboxSpec.data.createRequestId,
       };
-    } else if (hasCallerOriginalRef) {
-      const resolved = obligationHooks.resolveExecutionStepBinding({
-        kind: 'sandbox.allocate',
-        targetId,
-        objectId: object.id,
-        meta: cleanedMeta,
-        requireOpen: false,
-        expectedCreateRequestId: parsedSandboxSpec.data.createRequestId,
-      });
-      if (resolved.kind !== 'bound') {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          resolved.kind === 'invalid'
-            ? resolved.reason
-            : `Sandbox desired object ${object.id} originalExecutionRef is invalid.`
-        );
-      }
-      admitAllocation = resolved.rootPhase !== 'closed' && resolved.stepState === 'intent';
     }
     const resolvedEpoch = parsedSandboxSpec.data.originPhysicalEpoch;
     return {
@@ -2784,347 +2281,13 @@ function buildContradictoryFailedStatus(
   });
 }
 
-interface PreparedSyncReportCheck {
-  readonly row: typeof hostDesiredObjects.$inferSelect;
-  readonly baseMeta: Record<string, unknown> | null;
-  readonly status: HostObjectStatus;
-  readonly requiresPreparedImageHandoff: boolean;
-  /** Core image settlement decision digest; `null` = not applicable. */
-  readonly acquisitionDecisionDigest: string | null;
-  readonly awaitsAttachedStorageDelete: boolean;
-  /** Sandbox idle-delete receipt digest; `null` = none. */
-  readonly sandboxStopHandoffDigest: string | null;
-  /** Sandbox idle-delete outbox projection; `null` = none. */
-  readonly sandboxStopHandoffProjection: Record<string, unknown> | null;
-  /** Sanitized storage.inspect result payload; `null` = not a storage.inspect report. */
-  readonly sanitizedStorageResult: Record<string, unknown> | null;
-  readonly epochReplacementFenceVerified: boolean;
-  readonly operatorFenceAttestationVerified: boolean;
-  /** Pre-adjudicated contradictory final fault; `null` = none. */
-  readonly contradictoryFinal: {
-    readonly reason: string;
-    readonly failedCheck: string;
-    readonly adjudicatedStatus: HostObjectStatus;
-  } | null;
-}
-
-/**
- * A9 whole-Sync consumer pre-validation running BEFORE ANY row write:
- * validates kind, exact_stop identity/epoch/writerObservation/receipt schema, image digest,
- * and storage.inspect result across all reported objects so any A9 violation fails the whole Sync 409.
- */
-function preValidateSyncReport(
-  row: typeof hostDesiredObjects.$inferSelect,
-  status: HostObjectStatus,
-  inventory: z.output<typeof HostObjectInventorySchema>,
-  observer: HostDesiredSyncObserver | null,
-  obligationHooks: HostDesiredSyncObligationHooks
-): PreparedSyncReportCheck {
-  if (row.kind !== status.kind) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Host inventory kind ${status.kind} disagrees with Core desired object ${status.id} (${row.kind}).`
-    );
-  }
-  const baseMeta = row.settlementMetaJson
-    ? (JSON.parse(row.settlementMetaJson) as Record<string, unknown>)
-    : null;
-  const spec = JSON.parse(row.specJson) as Record<string, unknown>;
-
-  let requiresPreparedImageHandoff = false;
-  let acquisitionDecisionDigest: string | null = null;
-  let awaitsAttachedStorageDelete = false;
-  let sandboxStopHandoffDigest: string | null = null;
-  let sandboxStopHandoffProjection: Record<string, unknown> | null = null;
-  let sanitizedStorageResult: Record<string, unknown> | null = null;
-  let epochReplacementFenceVerified = false;
-  let operatorFenceAttestationVerified = false;
-  let contradictoryFinal: PreparedSyncReportCheck['contradictoryFinal'] = null;
-
-  if (status.phase === 'absent' && status.proof.kind === 'epoch_replacement') {
-    epochReplacementFenceVerified =
-      observer !== null &&
-      obligationHooks.verifyPhysicalEpochReplacementFence({
-        deploymentId: observer.deploymentId,
-        targetId: row.targetId,
-        originPhysicalEpoch: status.proof.originPhysicalEpoch,
-        observingPhysicalEpoch: status.proof.observingPhysicalEpoch,
-        fenceRef: status.proof.fenceRef,
-      }) === true;
-  } else if (status.phase === 'absent' && status.proof.kind === 'operator_fence') {
-    operatorFenceAttestationVerified =
-      observer !== null &&
-      obligationHooks.verifyOperatorFenceAttestation({
-        deploymentId: observer.deploymentId,
-        targetId: row.targetId,
-        objectId: row.objectId,
-        attestationRef: status.proof.attestationRef,
-      }) === true;
-  }
-
-  if (row.kind === 'image') {
-    const isPrepared =
-      spec.operation === 'build' ||
-      baseMeta?.requiresNativeImageHandoff === true ||
-      (baseMeta !== null && obligationHooks.validatePreparedImageIdentity(baseMeta).ok === true);
-    requiresPreparedImageHandoff = isPrepared;
-    if (status.phase === 'succeeded') {
-      if (
-        typeof status.result.digest !== 'string' ||
-        !SHA256_DIGEST_RE.test(status.result.digest)
-      ) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          `Image desired object ${row.objectId} reported succeeded without a valid sha256 image digest.`
-        );
-      }
-      if (isPrepared && baseMeta) {
-        const preparedImage = obligationHooks.prepareImageResultSettlement({
-          objectId: row.objectId,
-          meta: baseMeta,
-          outcome: { kind: 'success', imageDigest: status.result.digest },
-          observer,
-        });
-        acquisitionDecisionDigest =
-          preparedImage !== null ? preparedImage.acquisitionDecisionDigest : null;
-      }
-    } else if (status.phase === 'failed') {
-      if (isPrepared && baseMeta) {
-        const preparedImage = obligationHooks.prepareImageResultSettlement({
-          objectId: row.objectId,
-          meta: baseMeta,
-          outcome: { kind: 'failure', failureCode: 'effect_failed' },
-          observer,
-        });
-        acquisitionDecisionDigest =
-          preparedImage !== null ? preparedImage.acquisitionDecisionDigest : null;
-      }
-    }
-  } else if (row.kind === 'sandbox') {
-    const deleteRequestId = typeof spec.deleteRequestId === 'string' ? spec.deleteRequestId : null;
-    const idleScope = {
-      targetId: row.targetId,
-      incarnationId: row.objectId,
-      sandboxBindingRef: typeof spec.sandboxBindingRef === 'string' ? spec.sandboxBindingRef : null,
-      attemptId: typeof spec.attemptId === 'string' ? spec.attemptId : null,
-    };
-    const hasOpenIdleDelete = Boolean(
-      deleteRequestId && obligationHooks.hasOpenIdleDeleteObligation(deleteRequestId, idleScope)
-    );
-    const idleDeleteRequired = baseMeta?.idleDeleteReceiptRequired === true || hasOpenIdleDelete;
-    if (status.phase === 'absent' && status.proof.kind === 'exact_stop') {
-      if (
-        status.proof.incarnationId !== row.objectId ||
-        status.proof.incarnationId !== spec.incarnationId ||
-        status.proof.sandboxId !== spec.sandboxId ||
-        status.proof.observingPhysicalEpoch !== inventory.session.physicalEpoch ||
-        status.proof.originPhysicalEpoch !== spec.originPhysicalEpoch ||
-        (row.originEpochId !== null && status.proof.originPhysicalEpoch !== row.originEpochId) ||
-        status.proof.originPhysicalEpoch !== inventory.session.physicalEpoch
-      ) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          `Host Sandbox exact_stop proof (${status.proof.incarnationId}) conflicts with original incarnation or authenticated readiness for ${row.objectId}.`
-        );
-      }
-      const hasWriterObservation = Object.keys(status.proof.writerObservation).length > 0;
-      if (
-        hasWriterObservation &&
-        !SandboxStoppedWriterObservationSchema.safeParse(status.proof.writerObservation).success
-      ) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          `Host Sandbox ${row.objectId} exact_stop proof carries an incomplete or invalid writerObservation.`
-        );
-      }
-      if (deleteRequestId === null || !HEX_REQUEST_ID_RE.test(deleteRequestId)) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          `Host Sandbox ${row.objectId} exact_stop requires a valid 64-hex deleteRequestId.`
-        );
-      }
-      const receiptResult = {
-        requestId: deleteRequestId,
-        state: 'deleted',
-        proofKind: 'exact',
-        sandboxId: status.proof.sandboxId,
-        incarnationId: status.proof.incarnationId,
-        originPhysicalEpoch: status.proof.originPhysicalEpoch,
-        observingPhysicalEpoch: status.proof.observingPhysicalEpoch,
-        ...(hasWriterObservation ? { writerObservation: status.proof.writerObservation } : {}),
-      };
-      if (idleDeleteRequired) {
-        const parsedReceipt = IdleDeleteExactStopResultSchema.safeParse(receiptResult);
-        if (!parsedReceipt.success) {
-          throw new NanoHostDesiredObjectsRefusal(
-            'nanohost_object_protocol_fault',
-            `Host Sandbox ${row.objectId} stop proof failed receipt schema validation.`
-          );
-        }
-        if (hasOpenIdleDelete) {
-          sandboxStopHandoffDigest = sha256CanonicalJson(receiptResult);
-          sandboxStopHandoffProjection = {
-            deleteRequestId,
-            receiptResult: parsedReceipt.data,
-            observer,
-          };
-        }
-      }
-      awaitsAttachedStorageDelete =
-        baseMeta?.deleteObligationRegistered === true &&
-        !hasOpenIdleDelete &&
-        !hasWriterObservation &&
-        isPlainRecord(spec.storage);
-    } else if (status.phase === 'failed') {
-      const detail = status.detail ?? {};
-      if (
-        detail.failureCode === 'effect_failed' &&
-        typeof detail.outcomeDigest === 'string' &&
-        detail.storageEvidence !== undefined &&
-        !isValidCreateStorageEvidence(detail.storageEvidence)
-      ) {
-        const reason = `NanoHost Create failure storage evidence for ${row.objectId} is invalid.`;
-        contradictoryFinal = {
-          reason,
-          failedCheck: 'sandbox.detail.storageEvidence',
-          adjudicatedStatus: buildContradictoryFailedStatus(status, reason),
-        };
-      }
-    }
-  } else if (row.kind === 'storage') {
-    if (status.phase === 'succeeded' && spec.operation === 'inspect') {
-      const sanitized = trySanitizeStorageInspectResult(status.result);
-      if (!sanitized.ok) {
-        throw new NanoHostDesiredObjectsRefusal('nanohost_object_protocol_fault', sanitized.reason);
-      }
-      sanitizedStorageResult = { ...sanitized.data };
-      const storageScope = {
-        targetId: row.targetId,
-        storageRef: typeof spec.storageRef === 'string' ? spec.storageRef : null,
-        attachmentGeneration:
-          typeof spec.attachmentGeneration === 'number' ? spec.attachmentGeneration : null,
-      };
-      const hasOpenRetirement =
-        obligationHooks.hasOpenRetirementInspectionObligation(row.objectId, storageScope) === true;
-      if (hasOpenRetirement) {
-        const prepared = obligationHooks.prepareRetirementInspectionSettlement({
-          requestId: row.objectId,
-          result: sanitized.data,
-          observer,
-        });
-        if (prepared && typeof prepared === 'object' && 'refused' in prepared) {
-          throw new NanoHostDesiredObjectsRefusal(
-            'nanohost_object_protocol_fault',
-            prepared.reason
-          );
-        }
-      }
-    }
-  } else if (row.kind === 'transfer') {
-    if (status.phase === 'succeeded') {
-      if (spec.operation === 'export' && status.result.state === 'exported') {
-        const staged = baseMeta?.stagedExport as
-          | {
-              readonly stagingPath?: string;
-              readonly byteLength?: number;
-              readonly sha256?: string;
-              readonly relativePath?: string;
-              readonly slot?: string;
-            }
-          | undefined;
-        const validExport =
-          Boolean(staged?.stagingPath) &&
-          typeof status.result.sha256 === 'string' &&
-          SHA256_DIGEST_RE.test(status.result.sha256) &&
-          staged?.byteLength === status.result.byteLength &&
-          staged?.sha256 === status.result.sha256 &&
-          staged?.relativePath === spec.relativePath &&
-          staged?.slot === spec.slot;
-        if (!validExport) {
-          const reason = `Transfer export ${row.objectId} claimed exported without matching staged digest.`;
-          contradictoryFinal = {
-            reason,
-            failedCheck: 'transfer.stagedExport',
-            adjudicatedStatus: buildContradictoryFailedStatus(status, reason),
-          };
-        }
-      } else if (spec.operation === 'collect' && status.result.outcome === 'candidate') {
-        const staged = baseMeta?.stagedCollect as
-          | {
-              readonly stagingPath?: string;
-              readonly byteLength?: number;
-              readonly sha256?: string;
-            }
-          | undefined;
-        const validCollect =
-          Boolean(staged?.stagingPath) &&
-          typeof status.result.sha256 === 'string' &&
-          SHA256_DIGEST_RE.test(status.result.sha256) &&
-          staged?.byteLength === status.result.byteLength &&
-          staged?.sha256 === status.result.sha256;
-        if (!validCollect) {
-          const reason = `Transfer collect ${row.objectId} claimed candidate without matching staged archive digest.`;
-          contradictoryFinal = {
-            reason,
-            failedCheck: 'transfer.stagedCollect',
-            adjudicatedStatus: buildContradictoryFailedStatus(status, reason),
-          };
-        }
-      }
-    }
-  }
-
-  return {
-    row,
-    baseMeta,
-    status,
-    requiresPreparedImageHandoff,
-    acquisitionDecisionDigest,
-    awaitsAttachedStorageDelete,
-    sandboxStopHandoffDigest,
-    sandboxStopHandoffProjection,
-    sanitizedStorageResult,
-    epochReplacementFenceVerified,
-    operatorFenceAttestationVerified,
-    contradictoryFinal,
-  };
-}
-
-type DesiredWorkerSyncCursor = {
-  readonly epoch: string;
-  readonly generation: number;
-  readonly seq: number;
-  readonly digest: string;
-  readonly replyJson: string;
-};
-
-function isValidDesiredWorkerSyncCursor(value: unknown): value is DesiredWorkerSyncCursor {
-  if (typeof value !== 'object' || value === null) return false;
-  const cursor = value as Record<string, unknown>;
-  return (
-    typeof cursor.epoch === 'string' &&
-    cursor.epoch.length > 0 &&
-    typeof cursor.generation === 'number' &&
-    Number.isInteger(cursor.generation) &&
-    cursor.generation >= 1 &&
-    typeof cursor.seq === 'number' &&
-    Number.isInteger(cursor.seq) &&
-    cursor.seq >= 1 &&
-    typeof cursor.digest === 'string' &&
-    cursor.digest.length > 0 &&
-    typeof cursor.replyJson === 'string' &&
-    cursor.replyJson.length > 0
-  );
-}
-
 /** Applies one atomic durable mutation to Core's desired-object set inside the `core.sqlite` writer transaction. */
 export function applyNanoHostDesiredObjectsMutation(
   sqlite: Database.Database,
   rawInput: ControlNanoHostDesiredObjectsInput,
   obligationHooks: HostDesiredSyncObligationHooks,
   pinnedReady: DesiredAuthoritativeReadyContext | null,
-  rawObservedAt: string | undefined,
-  workerSyncCursor: DesiredWorkerSyncCursor | null
+  observedAt: string
 ): ControlNanoHostDesiredObjectsResult {
   assertControlProductWriter(sqlite);
   return withExactRowRefusal(() =>
@@ -3133,8 +2296,7 @@ export function applyNanoHostDesiredObjectsMutation(
       rawInput,
       obligationHooks,
       pinnedReady,
-      rawObservedAt,
-      workerSyncCursor
+      observedAt
     )
   );
 }
@@ -3144,12 +2306,15 @@ function applyNanoHostDesiredObjectsMutationInner(
   rawInput: ControlNanoHostDesiredObjectsInput,
   obligationHooks: HostDesiredSyncObligationHooks,
   pinnedReady: DesiredAuthoritativeReadyContext | null,
-  rawObservedAt: string | undefined,
-  workerSyncCursor: DesiredWorkerSyncCursor | null
+  observedAt: string
 ): ControlNanoHostDesiredObjectsResult {
   const input = ControlNanoHostDesiredObjectsInputSchema.parse(rawInput);
-  const observedAt =
-    rawObservedAt && rawObservedAt.length > 0 ? rawObservedAt : new Date().toISOString();
+  if (typeof observedAt !== 'string' || observedAt.length === 0) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      'Desired-object mutation requires an explicit non-empty observedAt timestamp.'
+    );
+  }
   const orm = drizzle(sqlite);
 
   if (input.kind === 'admit-sandbox-allocation' || input.kind === 'upsert') {
@@ -3194,7 +2359,6 @@ function applyNanoHostDesiredObjectsMutationInner(
         blob: rawBlob,
         obligationHooks,
         observedAt,
-        requireAllocationAttempt: isAllocation,
       });
       if (
         existing.originEpochId !== null &&
@@ -3469,7 +2633,7 @@ function applyNanoHostDesiredObjectsMutationInner(
               originalKey: {
                 kind: 'host-desired-object',
                 scope: input.targetId,
-                key: input.advanceRequestId ?? input.objectId,
+                key: input.advanceRequestId,
               },
               inputDigest: existing.specDigest,
               reason: 'advance-want',
@@ -3504,7 +2668,7 @@ function applyNanoHostDesiredObjectsMutationInner(
               originalKey: {
                 kind: 'host-desired-object',
                 scope: input.targetId,
-                key: input.advanceRequestId ?? input.objectId,
+                key: input.advanceRequestId,
               },
               inputDigest: existing.specDigest,
               pinnedReady,
@@ -3539,541 +2703,14 @@ function applyNanoHostDesiredObjectsMutationInner(
     };
   }
 
-  // apply-sync: validate session, monotonic seq + canonical digest, appliedRevision, and completeness
-  // BEFORE creating or updating any row (S9 / X4 zero-write on rejected stale first Sync).
-  const existingRevRow = orm
-    .select()
-    .from(hostDesiredRevisions)
-    .where(eq(hostDesiredRevisions.targetId, input.targetId))
-    .get();
-  const currentRevision = existingRevRow?.revision ?? 0;
-  const { inventory } = input;
-  const activeRows = orm
-    .select()
-    .from(hostDesiredObjects)
-    .where(
-      and(eq(hostDesiredObjects.targetId, input.targetId), isNull(hostDesiredObjects.forgottenAt))
-    )
-    .all();
-  // FORMAT-02 (B15): Decode and verify every retained active row (including immutable spec_digest
-  // correspondence and tri-state ever_contacted) BEFORE any decision, emission, or exposure write.
-  for (const row of activeRows) {
-    decodeStoredRow(row);
-  }
-  // B-F8: Verify current authoritative Ready matches pinnedReady and inventory.session BEFORE
-  // any cursor replay, decision, emission, or exposure write.
-  const syncAuthoritativeReady = assertCompleteMatchingAuthoritativeReadyForSync({
-    targetId: input.targetId,
-    authoritativeReady: obligationHooks.readAuthoritativeReadyFacts(input.targetId),
+  // Step 0 delete-first: apply-sync multi-pass (cursor, preValidateSyncReport, sync-report, re-read, sync-emit, revCoordsChanged) deleted; rebuilt in B-R2/B-R3/B-R4.
+  return applySyncSingleDecideNotImplemented(
+    sqlite,
+    input,
+    obligationHooks,
     pinnedReady,
-    session: inventory.session,
-    observer: input.observer,
-  });
-  const activeById = new Map(activeRows.map((row) => [row.objectId, row]));
-  // B-F1 (K6 / R9): Enforce authoritative Sync cursor inside this single transaction.
-  // `workerSyncCursor` is closed (`DesiredWorkerSyncCursor | null`): undefined or partial is refused.
-  if (workerSyncCursor === undefined) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_sync_rejected',
-      'Host Sync requires an explicit worker Sync cursor (or null for the first Sync of a connection).'
-    );
-  }
-  if (workerSyncCursor !== null && !isValidDesiredWorkerSyncCursor(workerSyncCursor)) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_sync_rejected',
-      'Host Sync worker cursor is malformed or incomplete.'
-    );
-  }
-  const incomingSyncDigest = sha256CanonicalJson(inventory);
-  const sameSessionDurableLastSync =
-    existingRevRow !== undefined &&
-    existingRevRow.lastSyncEpoch === inventory.session.physicalEpoch &&
-    existingRevRow.lastSyncGeneration === inventory.session.connectionGeneration &&
-    existingRevRow.lastSyncSeq !== null;
-  if (
-    existingRevRow !== undefined &&
-    existingRevRow.lastSyncGeneration !== null &&
-    inventory.session.connectionGeneration < existingRevRow.lastSyncGeneration
-  ) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_sync_rejected',
-      'Host inventory carries a stale connection generation.'
-    );
-  }
-  if (sameSessionDurableLastSync) {
-    if (inventory.seq < existingRevRow.lastSyncSeq!) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host inventory sequence regressed within the current session.'
-      );
-    }
-    if (
-      inventory.seq === existingRevRow.lastSyncSeq &&
-      existingRevRow.lastSyncDigest !== incomingSyncDigest
-    ) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host inventory repeated a sequence number with different content.'
-      );
-    }
-  }
-  let cursorSentRevision: number | null = null;
-  if (workerSyncCursor === null) {
-    if (sameSessionDurableLastSync) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host Sync cursor was lost across worker restart; a new Ready session is required before continuing Sync.'
-      );
-    }
-  } else {
-    if (inventory.session.connectionGeneration < workerSyncCursor.generation) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host inventory carries a stale connection generation.'
-      );
-    }
-    if (
-      sameSessionDurableLastSync &&
-      (workerSyncCursor.epoch !== existingRevRow.lastSyncEpoch ||
-        workerSyncCursor.generation !== existingRevRow.lastSyncGeneration ||
-        workerSyncCursor.seq !== existingRevRow.lastSyncSeq ||
-        workerSyncCursor.digest !== existingRevRow.lastSyncDigest)
-    ) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_sync_rejected',
-        'Host Sync worker cursor does not match durable lastSync for this connection.'
-      );
-    }
-    if (
-      workerSyncCursor.epoch === inventory.session.physicalEpoch &&
-      workerSyncCursor.generation === inventory.session.connectionGeneration
-    ) {
-      const parsedCursorReply = parseCompleteApplySyncCursorReply(
-        workerSyncCursor.replyJson,
-        input.targetId,
-        workerSyncCursor
-      );
-      cursorSentRevision = parsedCursorReply.revision;
-      if (inventory.seq < workerSyncCursor.seq) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_sync_rejected',
-          'Host inventory sequence regressed behind accepted session cursor.'
-        );
-      }
-      if (inventory.seq === workerSyncCursor.seq) {
-        if (incomingSyncDigest !== workerSyncCursor.digest) {
-          throw new NanoHostDesiredObjectsRefusal(
-            'nanohost_object_sync_rejected',
-            'Host inventory repeated a sequence number with different content.'
-          );
-        }
-        return {
-          ...parsedCursorReply,
-          exactCursorReplay: true,
-        };
-      }
-    }
-  }
-  const durableMaxSentRevision = readDurableMaxSentRevision(orm, input.targetId);
-  const { syncDigest, reportedById } = validateHostObjectSyncEnvelope({
-    currentRevision,
-    cursorSentRevision,
-    durableMaxSentRevision,
-    lastSync: existingRevRow
-      ? {
-          epoch: existingRevRow.lastSyncEpoch,
-          generation: existingRevRow.lastSyncGeneration,
-          seq: existingRevRow.lastSyncSeq,
-          digest: existingRevRow.lastSyncDigest,
-        }
-      : null,
-    activeObjects: activeRows,
-    inventory,
-    observerReceiptStoreId: input.observer?.receiptStoreId ?? null,
-  });
-
-  const observer: HostDesiredSyncObserver | null = input.observer
-    ? {
-        targetId: input.targetId,
-        identityId: input.observer.identityId,
-        deploymentId: input.observer.deploymentId,
-        physicalEpoch: inventory.session.physicalEpoch,
-        connectionGeneration: inventory.session.connectionGeneration,
-        receiptStoreId: input.observer.receiptStoreId,
-      }
-    : null;
-
-  // A9 whole-Sync consumer pre-validation pass BEFORE ANY row write:
-  // Any invalid consumer report throws NanoHostDesiredObjectsRefusal (409) with zero writes.
-  const preparedReports: PreparedSyncReportCheck[] = [];
-  const untrackedObjects: HostObjectStatus[] = [];
-  for (const status of inventory.objects) {
-    const row = activeById.get(status.id);
-    if (!row) {
-      const historical = readNanoHostDesiredObject(sqlite, input.targetId, status.id);
-      if (!historical) {
-        untrackedObjects.push(status);
-      }
-      continue;
-    }
-    preparedReports.push(preValidateSyncReport(row, status, inventory, observer, obligationHooks));
-  }
-
-  // Build ONE unified sync-report batch against the shared pre-Sync `currentRevision`
-  // (reported active objects + omitted forget tombstones).
-  const syncOriginalKey: CoreWriteOriginalKey = {
-    kind: 'revision',
-    scope: input.targetId,
-    key: `sync:${inventory.session.physicalEpoch}:${inventory.session.connectionGeneration}:${inventory.seq}`,
-  };
-  const syncEntries: DesiredBatchEntry[] = [];
-  const reportedCheckById = new Map<string, PreparedSyncReportCheck>();
-  for (const check of preparedReports) {
-    reportedCheckById.set(check.row.objectId, check);
-    const state = loadDesiredObjectDecisionState({
-      orm,
-      targetId: input.targetId,
-      objectId: check.row.objectId,
-      kind: check.row.kind,
-      currentRevision,
-      existing: check.row,
-      authoritativeReady: null,
-      obligationHooks,
-    });
-    syncEntries.push({
-      state,
-      event: {
-        kind: 'sync-report',
-        originalKey: syncOriginalKey,
-        inputDigest: check.row.specDigest,
-        syncEpoch: inventory.session.physicalEpoch,
-        connectionGeneration: inventory.session.connectionGeneration,
-        syncSeq: inventory.seq,
-        appliedDesiredRevision: inventory.appliedRevision,
-        status: check.status,
-        requiresPreparedImageHandoff: check.requiresPreparedImageHandoff,
-        acquisitionDecisionDigest: check.acquisitionDecisionDigest,
-        awaitsAttachedStorageDelete: check.awaitsAttachedStorageDelete,
-        sandboxStopHandoffDigest: check.sandboxStopHandoffDigest,
-        sandboxStopHandoffProjection: check.sandboxStopHandoffProjection,
-        observer: observer ? { ...observer } : null,
-        sanitizedStorageResult: check.sanitizedStorageResult,
-        refusalEpoch: inventory.session.physicalEpoch,
-        epochReplacementFenceVerified: check.epochReplacementFenceVerified,
-        operatorFenceAttestationVerified: check.operatorFenceAttestationVerified,
-        contradictoryFinal: check.contradictoryFinal,
-        observedAt,
-      },
-    });
-  }
-  for (const row of activeRows) {
-    const forgetSentRevision = readForgetSentRevision(row.settlementMetaJson);
-    if (
-      row.want === 'forget' &&
-      forgetSentRevision !== null &&
-      forgetSentRevision >= row.desiredRevision &&
-      forgetSentRevision <= inventory.appliedRevision &&
-      !reportedById.has(row.objectId)
-    ) {
-      syncEntries.push({
-        state: loadDesiredObjectDecisionState({
-          orm,
-          targetId: input.targetId,
-          objectId: row.objectId,
-          kind: row.kind,
-          currentRevision,
-          existing: row,
-          authoritativeReady: null,
-          obligationHooks,
-        }),
-        event: {
-          kind: 'sync-report',
-          originalKey: syncOriginalKey,
-          inputDigest: row.specDigest,
-          syncEpoch: inventory.session.physicalEpoch,
-          connectionGeneration: inventory.session.connectionGeneration,
-          syncSeq: inventory.seq,
-          appliedDesiredRevision: inventory.appliedRevision,
-          status: null,
-          requiresPreparedImageHandoff: false,
-          acquisitionDecisionDigest: null,
-          awaitsAttachedStorageDelete: false,
-          sandboxStopHandoffDigest: null,
-          sandboxStopHandoffProjection: null,
-          observer: null,
-          sanitizedStorageResult: null,
-          refusalEpoch: inventory.session.physicalEpoch,
-          epochReplacementFenceVerified: false,
-          operatorFenceAttestationVerified: false,
-          contradictoryFinal: null,
-          observedAt,
-        },
-      });
-    }
-  }
-
-  const syncResults = commitDesiredObjectBatchInTx(orm, syncEntries, obligationHooks);
-  let nextRevision = currentRevision;
-  const coreSettledObjectIds: string[] = [];
-  const observedUpdates: Array<{
-    readonly record: StoredNanoHostDesiredObject;
-    readonly status: HostObjectStatus;
-    readonly wasSettled: boolean;
-  }> = [];
-  const pendingNativeHandoffs: Array<{
-    readonly objectId: string;
-    readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
-    readonly originalKey: string;
-    readonly resultDigest: string;
-    readonly acquisitionDecisionDigest?: string | undefined;
-  }> = [];
-  const perObjectRefusals: Array<{
-    readonly objectId: string;
-    readonly seq: number;
-    readonly disposition: 'non-proof' | 'contradictory-final';
-    readonly reason: string;
-  }> = [];
-  const closedRows: Array<{ readonly objectId: string; readonly specJson: string }> = [];
-  const updatedContactLevels = new Map<string, 0 | 1 | 2>();
-  const updatedWants = new Map<string, 'run' | 'absent' | 'forget'>();
-  const updatedDesiredRevisions = new Map<string, number>();
-  const updatedForgetSentRevisions = new Map<string, number | null>();
-  const updatedLastSentRevisions = new Map<string, number | null>();
-  let anyCoreWrite = false;
-
-  for (const item of syncResults) {
-    const { entry, decision, applied } = item;
-    if (decision.nextRevision > nextRevision) {
-      nextRevision = currentRevision + 1;
-    }
-    if (applied.mutated) anyCoreWrite = true;
-    if (applied.coreSettled) coreSettledObjectIds.push(entry.state.objectId);
-    for (const h of applied.startedHandoffs) {
-      pendingNativeHandoffs.push({
-        objectId: h.objectId,
-        handoffKind: h.handoffKind,
-        originalKey: h.originalKey,
-        resultDigest: h.resultDigest,
-        ...(h.acquisitionDecisionDigest !== null
-          ? { acquisitionDecisionDigest: h.acquisitionDecisionDigest }
-          : {}),
-      });
-    }
-    if (decision.refusalRecord) {
-      perObjectRefusals.push({
-        objectId: decision.refusalRecord.objectId,
-        seq: decision.refusalRecord.seq,
-        disposition: decision.refusalRecord.disposition,
-        reason: decision.refusalRecord.reason,
-      });
-    }
-    if (decision.nextObject) {
-      updatedContactLevels.set(entry.state.objectId, decision.nextObject.contactLevel);
-      updatedWants.set(entry.state.objectId, decision.nextObject.want);
-      updatedDesiredRevisions.set(entry.state.objectId, decision.nextObject.desiredRevision);
-      updatedForgetSentRevisions.set(
-        entry.state.objectId,
-        decision.nextObject.forgetSentRevision ?? null
-      );
-      updatedLastSentRevisions.set(
-        entry.state.objectId,
-        decision.nextObject.lastSentRevision ?? null
-      );
-      if (decision.nextObject.forgottenAt !== null && entry.state.existing?.forgottenAt === null) {
-        closedRows.push({
-          objectId: entry.state.objectId,
-          specJson: activeById.get(entry.state.objectId)!.specJson,
-        });
-      }
-    }
-    const check = reportedCheckById.get(entry.state.objectId);
-    if (check) {
-      const wasSettled = entry.state.existing?.settledAt !== null;
-      const isNonProof = decision.refusalRecord?.disposition === 'non-proof';
-      if (
-        !isNonProof &&
-        (applied.mutated ||
-          !wasSettled ||
-          applied.startedHandoffs.length > 0 ||
-          decision.refusalRecord?.disposition === 'contradictory-final')
-      ) {
-        const updatedRecord = readNanoHostDesiredObject(
-          sqlite,
-          input.targetId,
-          check.row.objectId
-        )!;
-        observedUpdates.push({
-          record: updatedRecord,
-          status: updatedRecord.lastStatus ?? check.status,
-          wasSettled,
-        });
-      }
-    }
-  }
-
-  if (closedRows.length > 0) {
-    pruneUnreferencedObjectBlobs(orm, closedRows);
-  }
-
-  // B-1 / B-2 / S1 / DB20: Record exposure (0 -> 1) and sent-Forget revision ONLY for objects
-  // actually listed in this Sync response, strictly through the single decide + apply driver.
-  const closedIds = new Set(closedRows.map((r) => r.objectId));
-  const emitEntries: DesiredBatchEntry[] = [];
-  for (const row of activeRows) {
-    if (closedIds.has(row.objectId)) continue;
-    const effectiveLevel =
-      updatedContactLevels.get(row.objectId) ?? normalizeContactLevel(row.everContacted);
-    const effectiveWant = updatedWants.get(row.objectId) ?? row.want;
-    const effectiveDesiredRevision =
-      updatedDesiredRevisions.get(row.objectId) ?? row.desiredRevision;
-    const effectiveForgetSentRevision = updatedForgetSentRevisions.has(row.objectId)
-      ? updatedForgetSentRevisions.get(row.objectId)!
-      : readForgetSentRevision(row.settlementMetaJson);
-    const effectiveLastSentRevision = updatedLastSentRevisions.has(row.objectId)
-      ? updatedLastSentRevisions.get(row.objectId)!
-      : readLastSentRevision(row.settlementMetaJson);
-    const needsForgetSent =
-      effectiveWant === 'forget' &&
-      (effectiveForgetSentRevision === null ||
-        effectiveForgetSentRevision < effectiveDesiredRevision);
-    const needsLastSent =
-      effectiveLastSentRevision === null || effectiveLastSentRevision < effectiveDesiredRevision;
-    if (effectiveLevel === 0 || needsForgetSent || needsLastSent) {
-      const freshRow = orm
-        .select()
-        .from(hostDesiredObjects)
-        .where(
-          and(
-            eq(hostDesiredObjects.targetId, input.targetId),
-            eq(hostDesiredObjects.objectId, row.objectId)
-          )
-        )
-        .get()!;
-      emitEntries.push({
-        state: loadDesiredObjectDecisionState({
-          orm,
-          targetId: input.targetId,
-          objectId: row.objectId,
-          kind: freshRow.kind,
-          currentRevision: nextRevision,
-          existing: freshRow,
-          authoritativeReady: syncAuthoritativeReady,
-          obligationHooks,
-        }),
-        event: {
-          kind: 'sync-emit',
-          syncEpoch: inventory.session.physicalEpoch,
-          syncSeq: inventory.seq,
-          sentRevision: nextRevision,
-          observedAt,
-        },
-      });
-    }
-  }
-  if (emitEntries.length > 0) {
-    const emitResults = commitDesiredObjectBatchInTx(orm, emitEntries, obligationHooks);
-    if (emitResults.some((r) => r.applied.mutated)) {
-      anyCoreWrite = true;
-    }
-  }
-
-  // S9 / DB02 + 01:46Z C2/T25: On a steady-state heartbeat where only `inventory.seq` or untracked
-  // census advanced (same session epoch + generation, zero object/settlement/exposure/tombstone/revision writes),
-  // write NOTHING to `host_desired_revisions` (and record no deciding receipt). Untracked Host census is
-  // held in the Core write worker's memory per accepted Sync (no Core table format change).
-  const sessionCoordsChanged =
-    !existingRevRow ||
-    existingRevRow.lastSyncEpoch !== inventory.session.physicalEpoch ||
-    existingRevRow.lastSyncGeneration !== inventory.session.connectionGeneration;
-  const revCoordsChanged =
-    sessionCoordsChanged || anyCoreWrite || nextRevision !== existingRevRow.revision;
-  if (revCoordsChanged) {
-    if (!existingRevRow) {
-      runExactChanges(
-        1,
-        `insert host_desired_revisions ${input.targetId}`,
-        orm.insert(hostDesiredRevisions).values({
-          targetId: input.targetId,
-          revision: nextRevision,
-          lastSyncEpoch: inventory.session.physicalEpoch,
-          lastSyncGeneration: inventory.session.connectionGeneration,
-          lastSyncSeq: inventory.seq,
-          lastSyncDigest: syncDigest,
-          updatedAt: observedAt,
-          schemaVersion: 1,
-        })
-      );
-    } else {
-      runExactChanges(
-        1,
-        `update host_desired_revisions ${input.targetId}`,
-        orm
-          .update(hostDesiredRevisions)
-          .set({
-            revision: nextRevision,
-            lastSyncEpoch: inventory.session.physicalEpoch,
-            lastSyncGeneration: inventory.session.connectionGeneration,
-            lastSyncSeq: inventory.seq,
-            lastSyncDigest: syncDigest,
-            updatedAt: observedAt,
-          })
-          .where(eq(hostDesiredRevisions.targetId, input.targetId))
-      );
-    }
-    anyCoreWrite = true;
-  }
-  void anyCoreWrite;
-
-  // R8 / SUP-W1-OUTBOX-SEAL-1214: Surface any remaining pending `host_native_handoff_outbox` rows
-  // for this target so a subsequent Sync always pumps pending handoffs once Native evidence arrives.
-  const emittedPendingKeys = new Set(
-    pendingNativeHandoffs.map((h) => `${h.objectId}\0${h.handoffKind}`)
+    observedAt
   );
-  const pendingOutboxRows = orm
-    .select()
-    .from(hostNativeHandoffOutbox)
-    .where(
-      and(
-        eq(hostNativeHandoffOutbox.targetId, input.targetId),
-        eq(hostNativeHandoffOutbox.state, 'pending')
-      )
-    )
-    .all();
-  for (const outboxRow of pendingOutboxRows) {
-    const key = `${outboxRow.objectId}\0${outboxRow.handoffKind}`;
-    if (emittedPendingKeys.has(key)) continue;
-    emittedPendingKeys.add(key);
-    const proj = JSON.parse(outboxRow.projectionJson) as Record<string, unknown>;
-    pendingNativeHandoffs.push({
-      objectId: outboxRow.objectId,
-      handoffKind: outboxRow.handoffKind,
-      originalKey: outboxRow.originalKey,
-      resultDigest: outboxRow.resultDigest,
-      ...(typeof proj.acquisitionDecisionDigest === 'string'
-        ? { acquisitionDecisionDigest: proj.acquisitionDecisionDigest }
-        : {}),
-    });
-  }
-
-  const projected = readNanoHostDesiredSet(sqlite, input.targetId);
-  assertBoundedDesiredSnapshot(projected.objects);
-  return {
-    kind: 'apply-sync',
-    revision: projected.revision,
-    objects: [...projected.objects],
-    records: [...projected.records],
-    observedUpdates,
-    untrackedObjects,
-    lastSync: {
-      epoch: inventory.session.physicalEpoch,
-      generation: inventory.session.connectionGeneration,
-      seq: inventory.seq,
-      digest: syncDigest,
-    },
-    coreSettledObjectIds,
-    ...(pendingNativeHandoffs.length > 0 ? { pendingNativeHandoffs } : {}),
-    ...(perObjectRefusals.length > 0 ? { perObjectRefusals } : {}),
-  };
 }
 
 /**
