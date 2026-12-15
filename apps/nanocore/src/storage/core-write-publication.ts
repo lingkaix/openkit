@@ -102,6 +102,9 @@ export interface TargetPublicationBarrier {
 
   /** Observes active Ready connection registrations so entry and host-0 worker verify connectionId. */
   bindActiveConnectionObserver?(observer: (binding: HostTenureBinding) => void): void;
+
+  /** Lists the root's currently registered Ready connections (read-only snapshot for worker reattach). */
+  listActiveConnections?(): readonly HostTenureBinding[];
 }
 
 let defaultRevokeConnectionCommands: ((connectionId: string) => number) | null = null;

@@ -423,6 +423,10 @@ export function createTargetPublicationBarrier(
       }
     },
 
+    listActiveConnections(): readonly HostTenureBinding[] {
+      return [...activeConnectionByTarget.values()];
+    },
+
     activeStage(targetId): TargetPublicationStage | null {
       return activeByTarget.get(targetId)?.stage ?? null;
     },
