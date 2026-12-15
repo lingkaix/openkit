@@ -205,6 +205,27 @@ export function readAdmittedNanoHostAggregate<Row>(
   }
 }
 
+/**
+ * Assertion-only read of NanoHost rows that have no named snapshot:
+ * harness operation and result bytes, a runtime target, and sandbox or volume rows.
+ * Opens a separate read-only handle, runs the read, and closes it.
+ * The result feeds expect() only. Do not pass it into product input or expectedRecovery.
+ */
+export function withNanoHostEvidence<Value>(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  read: (sqlite: Database.Database) => Value
+): Value {
+  const sqlite = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+    readonly: true,
+    fileMustExist: true,
+  });
+  try {
+    return read(sqlite);
+  } finally {
+    sqlite.close();
+  }
+}
+
 /** Changes fixture bytes while the test owns an admitted NanoHost opening and has paused its writers. */
 export async function mutateAdmittedTestNanoHost<Value>(
   coreDb: CoreDb,
