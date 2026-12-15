@@ -111,6 +111,7 @@ try {
   const cases = [
     ['caller.rs', false, sibling],
     ['fixture.rs', true, sibling],
+    ...(base ? [] : [['retirement.rs', true, sibling]]),
   ];
   if (!base) cases.push(['worker.rs', false, worker], ['stop.rs', false, sandbox]);
   for (const [file, test, caller] of cases) {

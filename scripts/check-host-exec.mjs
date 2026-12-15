@@ -460,6 +460,17 @@ function check(file, source, graph, allows = approvals) {
     return /^std::net::(?:Ip(?:v[46])?Addr|SocketAddr(?:V[46])?)(?:::|$)/.test(path);
   }
   const aliases = imports(text);
+  const retire =
+    /^(?:(?:enqueue_)?ack_verified\w*|unlink\w*|finish_retired_unlinks|commit_retire_on_disk)$/;
+  const receiptStore = file === 'exec_core/receipt_store.rs';
+  if (file === 'exec_core/kernel.rs') {
+    // Match the call in production code, then read its masked string argument.
+    for (const m of text.matchAll(/\bget\s*\(/g)) {
+      const start = m.index + m[0].length;
+      if (/^\s*(?:&\s*)?(?:r(#*))?"neverStarted"\1\s*,?\s*\)/.test(source.slice(start)))
+        flag('SC4', m.index, 'use SandboxLineage for never-started decisions');
+    }
+  }
   const staging = file === 'exec_core/staging.rs';
   const receipt = ['exec_core/receipt_store.rs', 'exec_core/guarded_mutation.rs'].includes(file);
   for (const m of expressions.matchAll(/\b(?:\w+\s*::\s*)*\w+/g)) {
@@ -472,6 +483,19 @@ function check(file, source, graph, allows = approvals) {
     const before = text.slice(Math.max(0, m.index - 70), m.index);
     const after = text.slice(m.index + m[0].length);
     const call = /^\s*(?:::\s*<[^;(){}]*>)?\s*\(/.test(after);
+    if (!receiptStore) {
+      if (retire.test(name)) flag('SC4', m.index, 'receipt retirement outside receipt_store.rs');
+      // Other stores also remove files. Check the target of remove_file.
+      if (name === 'remove_file' && call) {
+        const open = m.index + m[0].length + after.indexOf('(');
+        const end = closing(text, open);
+        if (
+          /receipt|record_path/i.test(text.slice(open, end)) ||
+          /"[^"\n]*\breceipts\b/.test(source.slice(open, end))
+        )
+          flag('SC4', m.index, 'receipt unlink outside receipt_store.rs');
+      }
+    }
     if (/\bfn\s*$/.test(before)) continue;
     if (
       (group === 'workers' || group === 'root') &&
@@ -701,6 +725,54 @@ const samples = [
     'workers/tool.rs',
     'fn f() { let put = Store::write_admitted_async; }',
     'fn f() { let read = Store::readback; }',
+  ],
+  [
+    'SC4',
+    'workers/tool.rs',
+    'fn f() { store.ack_verified(key, epoch); }',
+    '#[cfg(test)] fn fixture() { store.ack_verified(key, epoch); }',
+  ],
+  [
+    'SC4',
+    'exec_core/guarded_mutation.rs',
+    'fn f() { store.ack_verified_async(key, epoch); }',
+    'fn f() { store.enqueue_retire(permit); }',
+  ],
+  [
+    'SC4',
+    'workers/tool.rs',
+    'fn f() { let retire = SharedReceiptStore::enqueue_ack_verified; }',
+    'fn f() { let retire = SharedReceiptStore::enqueue_retire; }',
+  ],
+  [
+    'SC4',
+    'workers/tool.rs',
+    'use std::fs::remove_file as erase; fn f() { erase(store.record_path(q)); }',
+    'fn f() { std::fs::remove_file(staging_file); }',
+  ],
+  [
+    'SC4',
+    'workers/tool.rs',
+    'fn f() { fs::remove_file(root.join("receipts").join(q)); }',
+    'fn f() { fs::remove_file(root.join("scratch").join(q)); }',
+  ],
+  [
+    'SC4',
+    'workers/tool.rs',
+    'fn f() { libc::unlink(path); }',
+    'fn f() { store.lookup_receipt(q); }',
+  ],
+  [
+    'SC4',
+    'exec_core/kernel.rs',
+    'fn f() { detail.get("neverStarted"); }',
+    'fn f() { detail.get("phase"); json!({"neverStarted": true}); }',
+  ],
+  [
+    'SC4',
+    'exec_core/kernel.rs',
+    'fn f() { detail.get(r#"neverStarted"#); }',
+    'fn f() { /* detail.get("neverStarted") */ match lineage { _ => {} } }',
   ],
   [
     'SC6',
