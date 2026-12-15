@@ -17,7 +17,6 @@ import { createApp, createAppWithLocalIdentity } from '../test-support/app.js';
 import {
   controlWorkerReply,
   controlWorkerRequest,
-  expectOnlyReattachAndReads,
 } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -748,10 +747,12 @@ it.each(kinds.flatMap((kind) => ([1, 2] as const).map((stage) => ({ kind, stage 
     release();
     expect((await pending).status).toBeGreaterThanOrEqual(400);
     expect(f.retained()).toEqual(retained);
-    expectOnlyReattachAndReads(faults.posts, count);
+    // No post after the lost ACK: no reopen, read or mutation replay reaches a worker.
+    expect(faults.posts).toHaveLength(count);
     expect((await f.call()).status).toBe(201);
     expect(f.retained()).toEqual(retained);
-    expectOnlyReattachAndReads(faults.posts, count);
+    // No post after the lost ACK: no reopen, read or mutation replay reaches a worker.
+    expect(faults.posts).toHaveLength(count);
     await f.cold();
     expect((await f.call()).status).toBe(201);
     expect(f.retained()).toEqual(retained);
