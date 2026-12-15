@@ -657,6 +657,15 @@ export interface NanoHostObjectExchange {
     readonly revision: number;
     readonly objects: readonly HostDesiredObject[];
   }>;
+  /** Reads the latest bounded untracked Host census observation for one target (00:50Z SUP-ANSWER, T25; never enters desired set). */
+  readHostCensus(
+    targetId: string,
+    signal?: AbortSignal
+  ): Promise<{
+    readonly targetId: string;
+    readonly lastSync: StoredHostDesiredSyncCoordinates | null;
+    readonly untrackedObjects: readonly HostObjectStatus[];
+  }>;
   /** Awaits a matching status for an object ID, reading SQLite immediately and on each Sync. */
   waitForObjectStatus(
     targetId: string,
@@ -1290,6 +1299,7 @@ export function createNanoHostObjectExchange(
     readonly objects: readonly HostDesiredObject[];
     readonly records: readonly StoredNanoHostDesiredObject[];
     readonly lastSync: StoredHostDesiredSyncCoordinates | null;
+    readonly untrackedCensus: readonly HostObjectStatus[];
   }> {
     const v2 = deps.readNativeStorage()?.v2;
     if (!v2) {
@@ -1311,7 +1321,7 @@ export function createNanoHostObjectExchange(
       signal
     );
     if (observed.state === 'proved-absent') {
-      return { revision: 0, objects: [], records: [], lastSync: null };
+      return { revision: 0, objects: [], records: [], lastSync: null, untrackedCensus: [] };
     }
     if (observed.state === 'value') {
       return {
@@ -1319,6 +1329,7 @@ export function createNanoHostObjectExchange(
         objects: observed.value.objects,
         records: observed.value.records,
         lastSync: observed.value.lastSync,
+        untrackedCensus: observed.value.untrackedCensus,
       };
     }
     throw new NanoHostObjectExchangeError(
@@ -1326,6 +1337,22 @@ export function createNanoHostObjectExchange(
       'nanohost_object_storage_unavailable',
       `Core desired-set snapshot unavailable (${observed.state}).`
     );
+  }
+
+  async function readHostCensus(
+    targetId: string,
+    signal?: AbortSignal
+  ): Promise<{
+    readonly targetId: string;
+    readonly lastSync: StoredHostDesiredSyncCoordinates | null;
+    readonly untrackedObjects: readonly HostObjectStatus[];
+  }> {
+    const set = await readDesiredSet(targetId, signal);
+    return {
+      targetId,
+      lastSync: set.lastSync,
+      untrackedObjects: set.untrackedCensus,
+    };
   }
 
   function resolveTargetId(explicitTargetId?: string): string | null {
@@ -3773,6 +3800,7 @@ export function createNanoHostObjectExchange(
     advanceDesiredWant,
     readDesiredObject,
     readDesiredSet,
+    readHostCensus,
     waitForObjectStatus,
     notifySessionReady,
     waitForSessionReady,

@@ -433,7 +433,7 @@ function decodeStoredRow(row: typeof hostDesiredObjects.$inferSelect): StoredNan
       `Retained desired object ${row.objectId} spec_json disagrees with its immutable spec_digest.`
     );
   }
-  if (row.kind === 'sandbox' && parsedSpec.untrackedCensus !== true) {
+  if (row.kind === 'sandbox') {
     const parsedSandboxSpec = HostSandboxObjectSpecSchema.safeParse(parsedSpec);
     if (!parsedSandboxSpec.success) {
       throw new NanoHostDesiredObjectsRefusal(
@@ -526,6 +526,7 @@ export function readNanoHostDesiredSet(
   readonly objects: readonly HostDesiredObject[];
   readonly records: readonly StoredNanoHostDesiredObject[];
   readonly lastSync: StoredHostDesiredSyncCoordinates | null;
+  readonly untrackedCensus: readonly HostObjectStatus[];
 } {
   const orm = drizzle(sqlite);
   const rows = orm
@@ -535,6 +536,7 @@ export function readNanoHostDesiredSet(
       lastSyncGeneration: hostDesiredRevisions.lastSyncGeneration,
       lastSyncSeq: hostDesiredRevisions.lastSyncSeq,
       lastSyncDigest: hostDesiredRevisions.lastSyncDigest,
+      untrackedCensusJson: hostDesiredRevisions.untrackedCensusJson,
       object: hostDesiredObjects,
     })
     .from(hostDesiredRevisions)
@@ -557,6 +559,19 @@ export function readNanoHostDesiredSet(
         digest: first.lastSyncDigest,
       }
     : null;
+  let untrackedCensus: readonly HostObjectStatus[] = [];
+  if (first?.untrackedCensusJson) {
+    const parsedCensus = HostObjectStatusSchema.array().safeParse(
+      JSON.parse(first.untrackedCensusJson)
+    );
+    if (!parsedCensus.success) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Retained untracked Host census for ${targetId} failed schema validation.`
+      );
+    }
+    untrackedCensus = parsedCensus.data;
+  }
   const records = rows
     .flatMap((entry) => (entry.object ? [decodeStoredRow(entry.object)] : []))
     .sort((left, right) => compareCodeUnits(left.objectId, right.objectId));
@@ -565,6 +580,7 @@ export function readNanoHostDesiredSet(
     objects: records.map(toDesiredObject),
     records,
     lastSync,
+    untrackedCensus,
   };
 }
 
@@ -1250,6 +1266,7 @@ function ensureRevisionRow(
     lastSyncGeneration: null,
     lastSyncSeq: null,
     lastSyncDigest: null,
+    untrackedCensusJson: null,
     updatedAt: observedAt,
     schemaVersion: 1,
   };
@@ -2212,9 +2229,6 @@ function transitionDesiredObjectStatus(
 
   // Shared S2/S5/S7 `absent` + `never_started` guard for ALL kinds (sandbox, image, storage, transfer).
   if (status.phase === 'absent') {
-    if (meta?.untrackedCensus === true && row.want === 'absent') {
-      return { action: 'discharge' };
-    }
     if (status.proof.kind === 'exact_stop' && row.kind !== 'sandbox') {
       return {
         action: 'non-proof',
@@ -2857,7 +2871,7 @@ export function applyNanoHostDesiredObjectsMutation(
     newlyContradictoryAbsentIds.size > 0 ||
     newlyTerminalAbsentIds.size > 0 ||
     tombstonesToClose.length > 0;
-  let nextRevision = revisionBumped ? currentRevision + 1 : currentRevision;
+  const nextRevision = revisionBumped ? currentRevision + 1 : currentRevision;
 
   // Execute all prepared Core journal settlements atomically inside this same transaction (S3/S8).
   const coreSettledObjectIds: string[] = [];
@@ -2888,45 +2902,9 @@ export function applyNanoHostDesiredObjectsMutation(
     if (!row) {
       const historical = readNanoHostDesiredObject(sqlite, input.targetId, status.id);
       if (!historical) {
+        // 00:50Z SUP-ANSWER (C2/T25): Untracked Host census evidence NEVER enters host_desired_objects
+        // and carries no want; it is recorded strictly as bounded observation data on host_desired_revisions.
         untrackedObjects.push(status);
-        // Contract T25 (record_untracked_census / 00:34Z SUP-ANSWER): persist inspectable Core
-        // evidence for every untracked physical object reported in Host census instead of dropping it.
-        const untrackedSpec = { untrackedCensus: true } as const;
-        const untrackedSpecJson = canonicalJsonText(untrackedSpec);
-        const untrackedSpecDigest = sha256CanonicalJson(untrackedSpec);
-        const untrackedMeta = {
-          untrackedCensus: true,
-          reportedEpoch: inventory.session.physicalEpoch,
-          reportedSeq: inventory.seq,
-          reportedAt: observedAt,
-        } as const;
-        const untrackedRev = nextRevision === currentRevision ? nextRevision + 1 : nextRevision;
-        nextRevision = untrackedRev;
-        anyCoreWrite = true;
-        orm
-          .insert(hostDesiredObjects)
-          .values({
-            targetId: input.targetId,
-            objectId: status.id,
-            schemaVersion: 1,
-            kind: status.kind,
-            want: 'absent',
-            specJson: untrackedSpecJson,
-            specDigest: untrackedSpecDigest,
-            desiredRevision: untrackedRev,
-            everContacted: 2,
-            originEpochId: inventory.session.physicalEpoch,
-            settlementMetaJson: canonicalJsonText(untrackedMeta),
-            createdAt: observedAt,
-            updatedAt: observedAt,
-            lastObservedEpoch: inventory.session.physicalEpoch,
-            lastObservedSeq: inventory.seq,
-            lastObservedAttempt: 'attempt' in status ? (status.attempt ?? null) : null,
-            lastStatusJson: canonicalJsonText(status),
-            settledAt: null,
-            forgottenAt: null,
-          })
-          .run();
       }
       continue;
     }
@@ -3282,15 +3260,21 @@ export function applyNanoHostDesiredObjectsMutation(
     }
   }
 
-  // S9 / DB02: On a steady-state heartbeat where only `inventory.seq` advanced (same session
-  // epoch + generation, zero object/settlement/exposure/tombstone/revision writes), write NOTHING
-  // to `host_desired_revisions` (and record no deciding receipt).
+  // S9 / DB02 + 00:50Z C2/T25: On a steady-state heartbeat where only `inventory.seq` advanced
+  // (same session epoch + generation, zero object/settlement/exposure/tombstone/revision/census writes),
+  // write NOTHING to `host_desired_revisions` (and record no deciding receipt).
+  const nextUntrackedCensusJson =
+    untrackedObjects.length > 0 ? canonicalJsonText(untrackedObjects) : null;
+  const censusChanged = (existingRevRow?.untrackedCensusJson ?? null) !== nextUntrackedCensusJson;
   const sessionCoordsChanged =
     !existingRevRow ||
     existingRevRow.lastSyncEpoch !== inventory.session.physicalEpoch ||
     existingRevRow.lastSyncGeneration !== inventory.session.connectionGeneration;
   const revCoordsChanged =
-    sessionCoordsChanged || anyCoreWrite || nextRevision !== existingRevRow.revision;
+    sessionCoordsChanged ||
+    censusChanged ||
+    anyCoreWrite ||
+    nextRevision !== existingRevRow.revision;
   if (revCoordsChanged) {
     if (!existingRevRow) {
       orm
@@ -3302,6 +3286,7 @@ export function applyNanoHostDesiredObjectsMutation(
           lastSyncGeneration: inventory.session.connectionGeneration,
           lastSyncSeq: inventory.seq,
           lastSyncDigest: syncDigest,
+          untrackedCensusJson: nextUntrackedCensusJson,
           updatedAt: observedAt,
           schemaVersion: 1,
         })
@@ -3315,6 +3300,7 @@ export function applyNanoHostDesiredObjectsMutation(
           lastSyncGeneration: inventory.session.connectionGeneration,
           lastSyncSeq: inventory.seq,
           lastSyncDigest: syncDigest,
+          untrackedCensusJson: nextUntrackedCensusJson,
           updatedAt: observedAt,
         })
         .where(eq(hostDesiredRevisions.targetId, input.targetId))

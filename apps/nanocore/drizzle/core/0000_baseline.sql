@@ -82,6 +82,7 @@ CREATE TABLE `host_desired_revisions` (
 	`last_sync_generation` integer,
 	`last_sync_seq` integer,
 	`last_sync_digest` text,
+	`untracked_census_json` text CHECK (`untracked_census_json` IS NULL OR (json_valid(`untracked_census_json`) AND json_type(`untracked_census_json`) = 'array')),
 	`updated_at` text NOT NULL,
 	`schema_version` integer DEFAULT 1 NOT NULL CHECK (`schema_version` = 1)
 );
