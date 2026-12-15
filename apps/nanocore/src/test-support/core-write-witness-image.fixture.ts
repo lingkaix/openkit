@@ -5,21 +5,21 @@ import { settlePreparedNanoHostImage } from '../app.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
 import { readWorkerImageSettlement } from '../runtime/worker-image-settlements.js';
-import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
-import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
-import {
-  createTestServerThread,
-  createTestServerWorkStore,
-} from '../test-support/server-work-store.js';
-import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
   inventory,
   physicalEpoch,
   receiptStoreId,
   targetId,
-} from './core-write-witness-host.fixture.js';
-import { observeHostLeaseRenewals, transport } from './core-write-witness-transport.fixture.js';
+} from '../storage/core-write-witness-host.fixture.js';
+import {
+  observeHostLeaseRenewals,
+  transport,
+} from '../storage/core-write-witness-transport.fixture.js';
+import { readAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { ensureLocalUser } from './local-user.js';
+import { testNanoHostReadiness } from './nanohost-readiness.js';
+import { createTestServerThread, createTestServerWorkStore } from './server-work-store.js';
 
 export const objectId = '1'.repeat(64);
 export const imageDigest = `sha256:${'d'.repeat(64)}`;

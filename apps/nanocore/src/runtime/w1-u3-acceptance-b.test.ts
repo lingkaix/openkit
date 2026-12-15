@@ -118,7 +118,7 @@ import {
   objectId,
   openImageSession as open,
   success,
-} from '../storage/core-write-witness-image.fixture.js';
+} from '../test-support/core-write-witness-image.fixture.js';
 
 const sandbox = 'sbxi_01950000-0000-7000-8000-000000000303';
 function makeSandboxSpec(incarnationId: string, deleteRequestId: string): HostSandboxObjectSpec {
