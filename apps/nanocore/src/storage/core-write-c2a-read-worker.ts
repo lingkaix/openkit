@@ -71,6 +71,7 @@ import {
   readNanoHostEpochInvalidation,
 } from './nanohost-epoch-invalidation-native.js';
 import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
+import { readParticipantRunReservation } from './sandbox-turn-admission-reads.js';
 import { readServerCallUsageIds } from './server-work-call.js';
 import { inspectServerWorkContainmentEvidence } from './server-work-evidence.js';
 import {
@@ -135,6 +136,8 @@ const ownerQueries = {
     page: Parameters<typeof pageAttentionForRecipientInDb>[2]
   ) => pageAttentionForRecipientInDb(sqlite, userId, page, () => true),
   'nanohost.available': (_db: Database.Database) => true,
+  'nanohost.bind-reservation': (sqlite: Database.Database, attemptId: string) =>
+    readParticipantRunReservation(sqlite, attemptId)?.kind === 'bind',
   'nanohost.turn-effects': (sqlite: Database.Database, turnId: string) =>
     readTaskNativeExecution(sqlite, turnId, () => true),
   'nanohost.report-owner': (sqlite: Database.Database, launchId: string) =>
@@ -232,6 +235,8 @@ const ownerQueries = {
 
 type NativeCorePair = { core: CoreDb; sqlite: Database.Database };
 const pairedQueries = {
+  'nanohost.core-pre-effect': ({ core, sqlite }: NativeCorePair, attemptId: string) =>
+    hasNanoHostAttemptPreEffectProof(core, attemptId, { sqlite }),
   'nanohost.core-task-execution': (
     { core, sqlite }: NativeCorePair,
     scope: Parameters<typeof listSchedulerExecutionAttemptsForTurn>[1]

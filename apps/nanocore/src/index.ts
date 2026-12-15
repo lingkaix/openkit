@@ -663,11 +663,9 @@ const bootResult = await runBootPhases({
               })) === 'settled'
             );
           },
-          readNanoHostPreEffectEvidence: (read) => {
-            if (nanoHostStorage.state !== 'ready') return false;
-            const proof = nanoHostStorage.value.owner.read(read);
-            return proof.state === 'ready' && proof.value;
-          },
+          ...(nanoHostStorage.state === 'ready'
+            ? { readNanoHostSnapshot: nanoHostStorage.value.owner.readSnapshot }
+            : {}),
           executionBackend: requireBootValue(
             recoveryRuntime.turnExecutor.executionBackend,
             'Execution backend was not initialized.'
@@ -771,7 +769,7 @@ const bootResult = await runBootPhases({
               const targetId = runtimeConfigSnapshot?.openKitConfig.nanohost?.identityId;
               if (targetId && nanoHostStorage.state === 'ready') {
                 const { owner } = nanoHostStorage.value;
-                const target = owner.readRuntimeTarget(targetId);
+                const target = await owner.readRuntimeTarget(targetId);
                 if (target.state === 'ready' && target.value?.ready) {
                   await owner.harnessLifecycle({
                     kind: 'sandbox.expire-allocating',
