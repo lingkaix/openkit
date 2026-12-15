@@ -2726,10 +2726,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         operation: _operation,
         version: _version,
         id: _id,
+        openingGeneration: _openingGeneration,
         ...admitted
       } = command as ControlWorkerCommand & {
         readonly version?: unknown;
         readonly id?: unknown;
+        readonly openingGeneration?: unknown;
       };
       if (
         recovery[captureReadCall] !== true ||
@@ -2915,10 +2917,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           operation: _operation,
           version: _version,
           id: _id,
+          openingGeneration: _openingGeneration,
           ...input
         } = command as Extract<ControlWorkerCommand, { operation: 'open' }> & {
           readonly version?: unknown;
           readonly id?: unknown;
+          readonly openingGeneration?: unknown;
         };
         admitted = input;
       }
