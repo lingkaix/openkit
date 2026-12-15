@@ -131,6 +131,7 @@ import {
 } from '../runtime/goal-owner.js';
 import { StoredGoalCompletionCandidateV1Schema } from '../runtime/goal-retained-v1.js';
 import { IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
+import { hasNoWorkerPlacement } from '../runtime/nanohost-attempt-records.js';
 import { hasNanoHostAttemptPreEffectProof } from '../runtime/nanohost-attempt-recovery.js';
 import {
   acknowledgeNanoHostHarnessResult,
@@ -5533,13 +5534,27 @@ const transactionHandlers: {
       );
     } else {
       if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-      // A restart inspection is only a candidate. Recheck the physical evidence in the deciding turn.
+      // A restart or capacity inspection is only a candidate. Recheck the physical evidence in the deciding turn.
       if (
         input.kind === 'close-without-effects' &&
-        (input.cause === 'restart-before-effects' || input.cause === 'observation_limit_reached')
+        (input.cause === 'backend-busy' ||
+          input.cause === 'restart-before-effects' ||
+          input.cause === 'observation_limit_reached')
       ) {
         const core = owner.scopeDb;
         const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
+        const busy = input.cause === 'backend-busy';
+        if (
+          busy &&
+          attempt.backendId === 'nanohost' &&
+          attempt.phase !== 'closed' &&
+          (attempt.phase !== 'open' ||
+            attempt.disposition !== 'not_accepted' ||
+            attempt.operationId !== null ||
+            attempt.deadline !== null ||
+            attempt.terminalCause !== null)
+        )
+          throw new ExecutionAttemptRefusal('Capacity refusal no longer matches the open attempt.');
         if (attempt.backendId === 'nanohost' && attempt.phase === 'open') {
           const path = serverStoragePath(core.dataRoot, 'nanohost');
           const peer = databases.get(`server-owner:${path}`);
@@ -5551,12 +5566,14 @@ const transactionHandlers: {
             peer.poisoned ||
             !withCurrentPeerRead(path, peer.identity, (native) =>
               drizzle(native).transaction(() =>
-                hasNanoHostAttemptPreEffectProof(core, input.attemptId, { sqlite: native })
+                busy
+                  ? hasNoWorkerPlacement(native, input.attemptId)
+                  : hasNanoHostAttemptPreEffectProof(core, input.attemptId, { sqlite: native })
               )
             )
           )
             throw new ExecutionAttemptRefusal(
-              'Restart closure requires current Native no-effect proof.'
+              'Attempt closure requires current Native no-effect proof.'
             );
         }
       }

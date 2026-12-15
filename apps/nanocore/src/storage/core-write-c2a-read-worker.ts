@@ -36,7 +36,7 @@ import {
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import { readResidentWorker } from '../runtime/nanohost-attempt-records.js';
+import { hasNoWorkerPlacement, readResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import {
   hasNanoHostAttemptPreEffectProof,
   hasNanoHostUnusedFailedStartAnchorProof,
@@ -636,6 +636,12 @@ const pairedQueries = {
       native: readNanoHostRecoveryLease(sqlite, original.lease).attempt,
     };
   },
+  'nanohost.core-no-placement': (
+    { core, sqlite }: NativeCorePair,
+    original: ReturnType<typeof requireSchedulerExecutionAttempt>
+  ) =>
+    isDeepStrictEqual(requireSchedulerExecutionAttempt(core, original.attemptId), original) &&
+    hasNoWorkerPlacement(sqlite, original.attemptId),
   'nanohost.core-pre-effect': ({ core, sqlite }: NativeCorePair, attemptId: string) =>
     hasNanoHostAttemptPreEffectProof(core, attemptId, { sqlite }),
   'nanohost.core-task-execution': (

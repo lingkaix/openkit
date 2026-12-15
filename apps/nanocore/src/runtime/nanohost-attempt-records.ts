@@ -226,13 +226,11 @@ export function readOccupiedWorker(
 }
 
 /** No other run of this Turn can prove or disprove a capacity refusal. */
-export function hasNoWorkerPlacement(core: CoreDb, attemptId: string) {
-  return readAttemptEvidence(
-    core,
-    (sqlite) =>
-      !drizzle(sqlite).get(sql`SELECT 1 FROM worker_backend_sessions WHERE attempt_id=${attemptId}
- UNION ALL SELECT 1 FROM sandbox_participants WHERE attempt_id=${attemptId} LIMIT 1`)
-  );
+export function hasNoWorkerPlacement(sqlite: Database, attemptId: string) {
+  return !drizzle(
+    sqlite
+  ).get(sql`SELECT 1 FROM worker_backend_sessions WHERE attempt_id=${attemptId}
+ UNION ALL SELECT 1 FROM sandbox_participants WHERE attempt_id=${attemptId} LIMIT 1`);
 }
 
 /** Core-only frames cannot write Native liveness or publish a Native receipt. */
