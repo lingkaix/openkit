@@ -34,6 +34,7 @@ import {
   checkMemoryForgetIntent,
   prepareMemoryForget,
   prepareMemoryForgetCommand,
+  prepareMemoryForgetEvidence,
 } from './memory-forget.js';
 import { diffMemoryHistory, readMemoryHistory, restoreMemoryHistory } from './memory-history.js';
 import {
@@ -83,7 +84,7 @@ async function fixture(sourceBacked = false) {
   const workspaceDb = openWorkspaceDb(dataRoot, DEMO_WORKSPACE_ID);
   applyScopedMigrations(userDb);
   applyScopedMigrations(workspaceDb);
-  const writer = {
+  const setup = {
     coreDb,
     userDb,
     workspaceDb,
@@ -96,19 +97,20 @@ async function fixture(sourceBacked = false) {
     repositoryPath: join(dataRoot, 'users', userId, 'memory', 'notebook.git'),
   });
   const initialized = initializeScopedNotebook({
-    ...writer,
+    ...setup,
     target: { kind: 'user' },
     initialization: { requestId: randomUUID(), instructionReference: 'test:memory-forget' },
   });
-  writer.userDb = await readMemoryUser(dataRoot, userId);
+  const registered = { ...setup, userDb: await readMemoryUser(dataRoot, userId) };
   const source = sourceBacked
-    ? await registerUserKnowledgeSource(writer, {
+    ? await registerUserKnowledgeSource(registered, {
         requestId: randomUUID(),
         kind: 'document',
         title: 'Personal evidence',
         content: 'Independent retained Source bytes.\r\n',
       })
     : null;
+  const writer = { ...setup, userDb: await readMemoryUser(dataRoot, userId) };
   const references = source
     ? [`source:${source.id}`, `source:${source.id}@${source.contentDigest}`]
     : [];
@@ -156,8 +158,8 @@ async function fixture(sourceBacked = false) {
     store,
     inflightCommands: writer.inflightCommands,
     repositoryWorkspaceDb: openWorkspace,
-    checkCommandIntent: (sqlite, record, decidingActor) =>
-      checkMemoryForgetIntent(sqlite, record, decidingActor, coreDb, store, writer.userDb),
+    checkCommandIntent: (sqlite, record, decidingActor, memoryUser) =>
+      checkMemoryForgetIntent(sqlite, record, decidingActor, coreDb, store, memoryUser),
   });
   const decide = (
     pendingRequestId: string,
@@ -221,6 +223,7 @@ describe('Item-confirmed self Memory forget', () => {
       title: 'Other retained Source',
       content: 'Independent retained Source bytes.\r\n',
     });
+    f.writer.userDb = await readMemoryUser(f.writer.coreDb.dataRoot, f.writer.actor.userId);
     const sourceBase = f.notebook.publishedRevision();
     f.request.notebookRevision = sourceBase;
     const prepared = await prepareMemoryForget(f.writer, f.request);
@@ -436,6 +439,9 @@ describe('Item-confirmed self Memory forget', () => {
     f.userDb.sqlite.close();
     const database = userDbPath(f.writer.coreDb.dataRoot, f.writer.actor.userId);
     rmSync(database);
+    expect(
+      await prepareMemoryForgetEvidence(record, f.writer.coreDb.dataRoot, f.writer.actor)
+    ).toBeNull();
     expect(
       projectApprovalEffect({
         record,
