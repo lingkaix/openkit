@@ -1135,12 +1135,12 @@ async fn r2_07_settled_stop_uses_keyed_verification() {
     assert_eq!(keyed_verified, constructed, "settled Stop skipped verification");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn r2_05_provider_release_waits_for_standing_monitor_exit() {
-    if run_in_child() {
-        return;
-    }
-    let dir = root("monitor-release");
+async fn held_monitor() -> (
+    crate::epoch_runtime::OpenSandboxBridge,
+    crate::epoch_runtime::WorkerBootstrapMonitor,
+    tokio::task::AbortHandle,
+    std::sync::mpsc::Sender<()>,
+) {
     let bridge = crate::epoch_runtime::OpenSandboxBridge::new(
         tokio::spawn(std::future::pending()),
         String::new(),
@@ -1159,6 +1159,16 @@ async fn r2_05_provider_release_waits_for_standing_monitor_exit() {
     let monitor =
         crate::epoch_runtime::WorkerBootstrapMonitor::from_test_task(task, bridge.task_handle());
     timeout(LIMIT, ready).await.unwrap().unwrap();
+    (bridge, monitor, probe, end)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn r2_05_provider_release_waits_for_standing_monitor_exit() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("monitor-release");
+    let (_bridge, monitor, probe, end) = held_monitor().await;
     let (mut host, _) = EpochCoordinator::collection_fixture(&dir.0);
     host.fixture_invalidation_reports(&dir.0);
     let _calls = gateway_mode(&mut host, false, true).await;
@@ -1381,4 +1391,154 @@ async fn r2_05_pending_cleanup_reports_cancel_unjoined_after_grace() {
     assert_eq!(report["step"], "cancel_unjoined");
     s.handle_owner_msg(message, None, None).unwrap();
     assert_eq!(status(&mut s, ID)["phase"], "absent");
+}
+
+#[tokio::test]
+async fn r2_05_queued_publication_has_one_live_owner() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("publication-owner");
+    let (_host, mut s, _calls) = gateway_session(&dir.0, false, true).await;
+    points::clear_material_unit_observations();
+    start_import(&mut s, true, false).await;
+    timeout(LIMIT, async {
+        while s.owner_rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expected an owner publication");
+    let queued = points::observe_material_units()
+        .into_iter()
+        .find(|unit| {
+            unit.kind == points::MaterialUnitKind::QueuedPublication
+                && !unit.revoked
+                && !unit.read_denied
+                && !unit.scrubbed
+        })
+        .expect("live queued publication");
+    assert_eq!(s.owner_rx.len(), 1);
+    s.shutdown_and_drain("outer_session_terminal").await;
+    assert_eq!(
+        queued.live_worker_refs, 1,
+        "queued provider material still shared with worker handles"
+    );
+    let ended = points::observe_material_units()
+        .into_iter()
+        .find(|unit| unit.id == queued.id)
+        .unwrap();
+    assert!(ended.scrubbed && ended.read_denied);
+}
+
+#[tokio::test]
+async fn r2_05_shutdown_leaves_no_cleanup_completion_queued() {
+    let dir = root("end-during-release");
+    let (_host, mut s, _calls) = gateway_session(&dir.0, false, true).await;
+    seed_stop(&s.shared_receipts, ID);
+    start_import(&mut s, true, false).await;
+    join(&mut s).await;
+    assert_eq!(s.control.provider_material_count(ID), 1);
+    let view = s.control.provider_secret_views(ID).pop().unwrap();
+    assert!(view.byte_len().unwrap() > 0);
+    let observed = view.wipe_observer();
+    drop(view);
+    send(&mut s, 3, vec![sandbox(ID, Absent), import(Run, true)]).await;
+    assert_eq!(status(&mut s, ID)["phase"], "releasing");
+
+    // The current-thread runtime has not polled the cleanup task yet.
+    // Its completion must not enter the queue once shutdown starts.
+    s.shutdown_and_drain("outer_session_terminal").await;
+    assert!(observed.is_wiped() && s.cleanup_tasks.is_empty());
+    assert_eq!(s.owner_rx.len(), 0, "owner message left after cleanup joined");
+    assert!(s.owner_rx.is_closed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+async fn r2_05_shutdown_refuses_late_provider_publication() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("late-publication");
+    let (_bridge, monitor, probe, end) = held_monitor().await;
+    let (mut host, _) = EpochCoordinator::collection_fixture(&dir.0);
+    host.fixture_invalidation_reports(&dir.0);
+    let _calls = gateway_mode(&mut host, false, true).await;
+    let receipts = SharedReceiptStore::try_new(open(&dir.0, host.physical_epoch())).unwrap();
+    let mut s = fixture::session_with_store(&host, receipts);
+    seed_resident(&mut s, Some(monitor), false, None);
+
+    points::clear_material_unit_observations();
+    start_import(&mut s, true, false).await;
+    // Take the real proposal before the owner handles it. Forward it through
+    // the same session's provider publisher on its first poll during shutdown.
+    let message = timeout(LIMIT, s.owner_rx.recv()).await.unwrap().unwrap();
+    let crate::workers::ControlPublicationMsg::Publish { key, proposal, reply } = message else {
+        panic!("expected provider publication");
+    };
+    assert!(matches!(&proposal, crate::exec_core::PublicationProposal::NewProviderMaterial { .. }));
+    let publisher = crate::workers::TransferImportWorkerDeps::for_session(
+        s.worker_env.client.clone(),
+        s.worker_env.physical_epoch.clone(),
+        s.worker_env.docker_socket.clone(),
+        s.owner_bridge.clone(),
+        s.worker_env.file_staging_root.clone(),
+        s.sandbox_deps.vault.clone(),
+        None,
+    )
+    .provider_publisher
+    .unwrap();
+    let mut send = publisher.publish(key, proposal);
+    let id = points::observe_material_units()
+        .into_iter()
+        .find(|unit| unit.kind == points::MaterialUnitKind::QueuedPublication)
+        .expect("publication ready")
+        .id;
+    assert!(s.owner_rx.is_empty());
+
+    // Hold the monitor so shutdown stays pending across the send.
+    let sent = {
+        let mut drain = Box::pin(s.shutdown_and_drain("outer_session_terminal"));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(drain.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(!probe.is_finished());
+        let result = std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx))).await;
+        end.send(()).expect("monitor hold expired");
+        timeout(LIMIT, drain).await.expect("shutdown did not finish");
+        result
+    };
+    assert!(probe.is_finished() && s.cleanup_tasks.is_empty());
+    let observed = || {
+        points::observe_material_units()
+            .into_iter()
+            .find(|unit| unit.id == id)
+            .unwrap()
+    };
+    let unit = observed();
+    assert_eq!(
+        s.owner_rx.len(), 0,
+        "late publication queued after shutdown: wiped={}, refs={}",
+        unit.scrubbed, unit.live_worker_refs
+    );
+    assert!(s.owner_rx.is_closed());
+    let std::task::Poll::Ready(decision) = sent else {
+        panic!("late publication waiting for a reply after shutdown");
+    };
+    assert!(matches!(
+        &decision,
+        crate::exec_core::PublicationDecision::Revoked(
+            crate::exec_core::PublicationRefusal::EpochInvalidated
+        )
+    ));
+    let _ = reply.send(decision);
+    timeout(LIMIT, async {
+        while !observed().scrubbed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("sender did not wipe refused publication");
 }
