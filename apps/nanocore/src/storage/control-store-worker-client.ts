@@ -447,19 +447,9 @@ import {
   SecurityTriggerRefusal,
 } from './security-trigger-codecs.js';
 import type { ControlServerAdminTokenDefault } from './server-admin-token-default-codecs.js';
-import type { readServerCallUsageIds } from './server-work-call.js';
 import type { ServerWorkCommandBinding } from './server-work-command.js';
-import type {
-  inspectServerWorkContainmentEvidence,
-  publishContainmentEvidenceHandoff,
-} from './server-work-evidence.js';
-import type {
-  isServerWorkPublished,
-  readServerWorkIntent,
-  readServerWorkLocalReceipt,
-  readStagedServerWork,
-  StagedServerWork,
-} from './server-work-intents.js';
+import type { publishContainmentEvidenceHandoff } from './server-work-evidence.js';
+import type { StagedServerWork } from './server-work-intents.js';
 import type { ServerWorkIntent, ServerWorkReceipt } from './server-work-port.js';
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
 import {
@@ -895,15 +885,8 @@ export interface NanoHostOwnerBinding
   ): Promise<StorageResult<'nanohost', NanoHostTransportTokenRecord[]>>;
 }
 
-/** Server work composition supplies retained owner reads and its closed activation predicate. */
 interface ServerWorkOwnerReaders {
-  readonly inspectServerWorkContainmentEvidence: typeof inspectServerWorkContainmentEvidence;
   readonly publishContainmentEvidenceHandoff: typeof publishContainmentEvidenceHandoff;
-  readonly readServerWorkIntent: typeof readServerWorkIntent;
-  readonly readServerWorkLocalReceipt: typeof readServerWorkLocalReceipt;
-  readonly readServerCallUsageIds: typeof readServerCallUsageIds;
-  readonly readStagedServerWork: typeof readStagedServerWork;
-  readonly isServerWorkPublished: typeof isServerWorkPublished;
 }
 
 type RepairReplyValues = {
@@ -971,7 +954,6 @@ interface CommunicationOwnerDependencies {
     selection: Parameters<WithPairingAuthority>[0]
   ) => PairingAuthorityObservation;
   readonly createCommunicationDiscord: typeof import('./communication-discord.js').createCommunicationDiscord;
-  readonly readPendingPairingAuditInDb: typeof import('./communication-pairing-native.js').readPendingPairingAuditInDb;
   readonly relayNextPairingAudit: typeof import('./communication-pairing-relay.js').relayNextPairingAudit;
   readonly CommunicationWriterCommandSchema: typeof import('./communication-writer.js').CommunicationWriterCommandSchema;
   readonly CommunicationWriterReplySchema: typeof import('./communication-writer.js').CommunicationWriterReplySchema;
@@ -3435,6 +3417,48 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
 
   readonly readCoreSnapshotAtRoot = this.#entry.readCoreSnapshotAtRoot;
 
+  #ownerSnapshot<Owner extends 'server-work' | 'communication'>(
+    owner: Owner,
+    opening: Opening,
+    available: () => boolean
+  ) {
+    const databaseKey = opening.command.database;
+    const identity = opening.identity;
+    return async <Name extends Extract<keyof CoreWriteReadQueryMap, `${Owner}.${string}`>>(
+      queryName: Name,
+      params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+    ): Promise<StorageResult<Owner, CoreWriteReadQueryMap[Name]['result']>> => {
+      try {
+        params = freezeEntry(params);
+        if (
+          !identity ||
+          identity !== opening.identity ||
+          this.#openings.get(databaseKey) !== opening ||
+          !available() ||
+          opening.retirement ||
+          !opening.acknowledged
+        )
+          throw new ServerOwnerAdmissionError('recovery-required');
+        const snapshot = await this.#entry.reader.readSnapshot({
+          commandClass: 'read',
+          databaseKey,
+          expectedOpeningGeneration: opening.openingGeneration,
+          queryName,
+          params,
+          deadline: deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
+        });
+        if (snapshot.state === 'value') return { state: 'ready', value: snapshot.value };
+        return {
+          state: 'unavailable',
+          owner,
+          reason: snapshot.state === 'failed-verification' ? 'corrupt' : 'recovery-required',
+        };
+      } catch (error) {
+        return serverOwnerUnavailable(owner, error);
+      }
+    };
+  }
+
   async readWorkspaceSnapshotAtRoot<
     Name extends Extract<keyof CoreWriteReadQueryMap, `workspace.${string}`>,
   >(
@@ -5640,7 +5664,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   }): Promise<
     CommunicationResult<CommunicationOwnerBinding> | StorageUnavailable<'control-kernel'>
   > {
-    input = freezeEntry(input);
     const { coreDb, kernel, dependencies } = input;
     if (!kernel) return { state: 'unavailable', owner: 'control-kernel', reason: 'missing' };
     const kernelStatus = kernel.status();
@@ -5652,7 +5675,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const {
         observeAuthority,
         createCommunicationDiscord,
-        readPendingPairingAuditInDb,
         relayNextPairingAudit,
         CommunicationWriterCommandSchema,
         CommunicationWriterReplySchema,
@@ -5683,6 +5705,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         !this.#entry.isOpeningHostFailed(opening) &&
         !opening.retirement &&
         this.#openings.get(database) === opening;
+      const readSnapshot = this.#ownerSnapshot(owner, opening, available);
       const status = (): StorageStatus<'communication'> =>
         available() ? { state: 'ready', owner } : communicationHeld;
 
@@ -5872,7 +5895,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           do {
             const result = await relayNextPairingAudit(
               {
-                readPendingPairingAudit: async () => read(readPendingPairingAuditInDb),
+                readPendingPairingAudit: () =>
+                  readSnapshot('communication.pending-pairing-audit', []),
                 settlePairingAudit: (rawInput) => {
                   const input = freezeEntry(rawInput);
                   return settleReceipt('settle-pairing-audit', input);
@@ -6179,6 +6203,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           return serverOwnerUnavailable(owner, error);
         }
       };
+      const read = this.#ownerSnapshot(
+        owner,
+        opening,
+        () => !!readers && !this.#stopping && !this.#entry.isOpeningHostFailed(opening)
+      );
       const write = async <Kind extends ServerWorkOwnerMutation['kind']>(
         mutation: ServerWorkOwnerMutation & { kind: Kind },
         bodies?: readonly Uint8Array[]
@@ -6309,11 +6338,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               return (await write(mutation)).value;
             });
           },
-          readUsageIds: (rawReceipt) => {
-            const receipt = freezeEntry(rawReceipt);
-            const original = receipt;
-            return read((sqlite, readers) => readers.readServerCallUsageIds(sqlite, original));
-          },
+          readUsageIds: (receipt) => read('server-work.usage-ids', [receipt]),
           writeRouteLineage: (rawReceipt, rawRequest) => {
             const receipt = freezeEntry(rawReceipt);
             const { logicalModelId, entry, entryIndex } = freezeEntry(rawRequest);
@@ -6387,17 +6412,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               return (await write(mutation, content)).value;
             });
           },
-          readIntent: (requestId) =>
-            read((sqlite, readers) => readers.readServerWorkIntent(sqlite, requestId)),
-          readStaged: (requestId) =>
-            read((sqlite, readers) => readers.readStagedServerWork(sqlite, requestId)),
-          readLocalReceipt: (requestId) =>
-            read((sqlite, readers) => readers.readServerWorkLocalReceipt(sqlite, requestId)),
-          isPublished: (rawReceipt) => {
-            const receipt = freezeEntry(rawReceipt);
-            const original = receipt;
-            return read((sqlite, readers) => readers.isServerWorkPublished(sqlite, original));
-          },
+          readIntent: (requestId) => read('server-work.intent', [requestId]),
+          readStaged: (requestId) => read('server-work.staged', [requestId]),
+          readLocalReceipt: (requestId) => read('server-work.local-receipt', [requestId]),
+          isPublished: (receipt) => read('server-work.published', [receipt]),
           withProducer: (effect) =>
             result(async () => {
               assertCurrent();
@@ -6439,12 +6457,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                     throw error;
                   }
                 },
-                inspect: (rawRecord) => {
-                  const record = freezeEntry(rawRecord);
-                  return read((sqlite, readers) =>
-                    readers.inspectServerWorkContainmentEvidence(sqlite, record)
-                  );
-                },
+                inspect: (record) => read('server-work.containment', [record]),
               },
             });
           },

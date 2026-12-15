@@ -1,4 +1,5 @@
 import { isMainThread, parentPort } from 'node:worker_threads';
+import { readPendingPairingAuditInDb } from './communication-pairing-native.js';
 import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
 import { executeProductReadback } from './core-write-readback-worker.js';
@@ -9,11 +10,73 @@ import type {
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
 } from './core-write-reads.js';
+import { serverStoragePath } from './fs-layout.js';
 import {
   executeBoundedSnapshotRead,
   executeCaptureGateRead,
+  runInVerifiedShortSnapshot,
   type VerifiedReadOpening,
 } from './nanohost-core-reads.js';
+import { readServerCallUsageIds } from './server-work-call.js';
+import { inspectServerWorkContainmentEvidence } from './server-work-evidence.js';
+import {
+  isServerWorkPublished,
+  readServerWorkIntent,
+  readServerWorkLocalReceipt,
+  readStagedServerWork,
+} from './server-work-intents.js';
+
+/** Only this worker can associate an owner query with an executable reader. */
+const ownerQueries = {
+  'server-work.intent': readServerWorkIntent,
+  'server-work.staged': readStagedServerWork,
+  'server-work.local-receipt': readServerWorkLocalReceipt,
+  'server-work.usage-ids': readServerCallUsageIds,
+  'server-work.published': isServerWorkPublished,
+  'server-work.containment': inspectServerWorkContainmentEvidence,
+  'communication.pending-pairing-audit': readPendingPairingAuditInDb,
+} as const;
+
+type OwnerQueries = typeof ownerQueries;
+export type OwnerReadQueries = {
+  readonly [Name in keyof OwnerQueries]: {
+    readonly params: Parameters<OwnerQueries[Name]> extends [unknown, ...infer Args]
+      ? Readonly<Args>
+      : never;
+    readonly result: ReturnType<OwnerQueries[Name]>;
+  };
+};
+
+function executeSnapshot(
+  opening: VerifiedReadOpening,
+  request: BoundedSnapshotReadRequest,
+  readerGeneration: ReaderGeneration
+) {
+  if (!Object.hasOwn(ownerQueries, request.queryName))
+    return executeBoundedSnapshotRead(opening, request, readerGeneration);
+  const name = request.queryName as keyof OwnerQueries;
+  const owner = name.startsWith('communication.') ? 'communication' : 'server-work';
+  return runInVerifiedShortSnapshot<OwnerReadQueries[keyof OwnerQueries]['result']>(
+    opening,
+    request.expectedOpeningGeneration,
+    request.deadline,
+    (sqlite) => {
+      if (
+        !opening.dataRoot ||
+        opening.path !== serverStoragePath(opening.dataRoot, owner) ||
+        !Array.isArray(request.params)
+      )
+        return { state: 'failed-verification', reason: 'Invalid owner snapshot binding.' };
+      const read = ownerQueries[name];
+      return {
+        state: 'value',
+        openingGeneration: opening.openingGeneration,
+        readerGeneration,
+        value: Reflect.apply(read, undefined, [sqlite, ...request.params]),
+      };
+    }
+  );
+}
 
 /** Maximum concurrent in-flight bounded reads tracked by one read worker before returning `reader-pool-exhausted`. */
 export const CORE_WRITE_READ_WORKER_MAX_INFLIGHT = 64;
@@ -167,7 +230,7 @@ export function createCoreWriteReadWorkerState(
         activeReads += 1;
         const rg = allocateReaderGeneration();
         try {
-          const result = executeBoundedSnapshotRead(opening, message.request, rg);
+          const result = executeSnapshot(opening, message.request, rg);
           return {
             kind: 'read-snapshot-reply',
             id: message.id,

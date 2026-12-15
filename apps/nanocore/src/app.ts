@@ -292,7 +292,6 @@ import { registerServiceRoutes } from './service-routes.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { createCommunicationDiscord } from './storage/communication-discord.js';
 import { requireChannelStorage } from './storage/communication-inbound.js';
-import { readPendingPairingAuditInDb } from './storage/communication-pairing-native.js';
 import { relayNextPairingAudit } from './storage/communication-pairing-relay.js';
 import {
   CommunicationWriterCommandSchema,
@@ -317,7 +316,6 @@ import { deadlineFromTimeoutMs, resolveCoreWriteClientPort } from './storage/cor
 import {
   type CoreDb,
   openAdmittedWorkspaceReadDb,
-  openServerOwnerReadConnection,
   readDataRootDeploymentId,
   type WorkspaceDb,
 } from './storage/db.js';
@@ -342,21 +340,11 @@ import {
   resolveAdmittedNanoHostWorkerBinding,
 } from './storage/nanohost-worker-binding.js';
 import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
-import { readServerCallUsageIds } from './storage/server-work-call.js';
 import {
   type ServerWorkCommandBinding,
   serverWorkUnavailable,
 } from './storage/server-work-command.js';
-import {
-  inspectServerWorkContainmentEvidence,
-  publishContainmentEvidenceHandoff,
-} from './storage/server-work-evidence.js';
-import {
-  isServerWorkPublished,
-  readServerWorkIntent,
-  readServerWorkLocalReceipt,
-  readStagedServerWork,
-} from './storage/server-work-intents.js';
+import { publishContainmentEvidenceHandoff } from './storage/server-work-evidence.js';
 import type { StorageResult, StorageUnavailable } from './storage/storage-owner.js';
 import {
   readAdmittedObservationCutoff,
@@ -899,8 +887,7 @@ export async function prepareNanoHostOwner(
       readNanoHostEpochInvalidation,
       readPendingNanoHostEpochRetirement,
     },
-    gate,
-    openServerOwnerReadConnection
+    gate
   );
   if (owner.state !== 'ready') return owner;
   const dataRoot = resolve(coreDb.dataRoot);
@@ -924,8 +911,8 @@ export async function prepareNanoHostOwner(
     if (bound.state === 'ready') {
       const boundV2 = bound.value;
       v2 = boundV2;
-      bindNanoHostSnapshotReader(coreWritePort.reader, (requestedRoot) =>
-        resolve(requestedRoot) === dataRoot ? boundV2.nanoHostOpening : null
+      bindNanoHostSnapshotReader((requestedRoot) =>
+        resolve(requestedRoot) === dataRoot ? boundV2 : null
       );
     }
   }
@@ -1002,17 +989,8 @@ export async function prepareServerWorkOwner(
   const kernel = writer.serverWorkKernel(coreDb);
   const binding = await writer.bindServerWorkOwner(
     coreDb.dataRoot,
-    {
-      inspectServerWorkContainmentEvidence,
-      publishContainmentEvidenceHandoff,
-      readServerWorkIntent,
-      readServerWorkLocalReceipt,
-      readServerCallUsageIds,
-      readStagedServerWork,
-      isServerWorkPublished,
-    },
-    { inspectServerWork: kernel.inspectServerWork, containmentEvidenceHandoff: true },
-    openServerOwnerReadConnection
+    { publishContainmentEvidenceHandoff },
+    { inspectServerWork: kernel.inspectServerWork, containmentEvidenceHandoff: true }
   );
   if (binding.state === 'unavailable') return binding;
 
@@ -1059,42 +1037,38 @@ type PrepareCommunicationOwner = Omit<
 /** Supplies current App authority and destination codecs without making the shared worker client import its callers. */
 export function prepareCommunicationOwner(input: PrepareCommunicationOwner) {
   const { coreDb, mode, kernel } = input;
-  return getControlStoreWorkerClient().bindCommunicationOwner(
-    {
-      coreDb,
-      ...(kernel ? { kernel } : {}),
-      dependencies: {
-        observeAuthority: ({ userId, actor }) => {
-          if (
-            !isCanonicalUserActive(coreDb, userId) ||
-            (mode === 'local' && getLocalUserId(coreDb) !== userId) ||
-            (actor &&
-              (actor.userId !== userId ||
-                !isUsablePresentedCredential(coreDb, actor) ||
-                evaluateOwnedUserOperation(coreDb, actor, userId, 'api.call', true).effect !==
-                  'allow'))
-          )
-            throw new OperationError(
-              'channel_authority_unavailable',
-              'Current authority unavailable.',
-              403
-            );
-          const administratorAtEvent =
-            actor && isDeploymentAdminActor(actor)
-              ? evaluateProductAuthorization(coreDb, actor, { kind: 'server' }, 'api.call', true)
-                  .effect === 'allow'
-              : isCurrentServerPolicyAuthor(coreDb, userId);
-          return { userId, administratorAtEvent };
-        },
-        createCommunicationDiscord,
-        readPendingPairingAuditInDb,
-        relayNextPairingAudit,
-        CommunicationWriterCommandSchema,
-        CommunicationWriterReplySchema,
+  return getControlStoreWorkerClient().bindCommunicationOwner({
+    coreDb,
+    ...(kernel ? { kernel } : {}),
+    dependencies: {
+      observeAuthority: ({ userId, actor }) => {
+        if (
+          !isCanonicalUserActive(coreDb, userId) ||
+          (mode === 'local' && getLocalUserId(coreDb) !== userId) ||
+          (actor &&
+            (actor.userId !== userId ||
+              !isUsablePresentedCredential(coreDb, actor) ||
+              evaluateOwnedUserOperation(coreDb, actor, userId, 'api.call', true).effect !==
+                'allow'))
+        )
+          throw new OperationError(
+            'channel_authority_unavailable',
+            'Current authority unavailable.',
+            403
+          );
+        const administratorAtEvent =
+          actor && isDeploymentAdminActor(actor)
+            ? evaluateProductAuthorization(coreDb, actor, { kind: 'server' }, 'api.call', true)
+                .effect === 'allow'
+            : isCurrentServerPolicyAuthor(coreDb, userId);
+        return { userId, administratorAtEvent };
       },
+      createCommunicationDiscord,
+      relayNextPairingAudit,
+      CommunicationWriterCommandSchema,
+      CommunicationWriterReplySchema,
     },
-    openServerOwnerReadConnection
-  );
+  });
 }
 
 /**
