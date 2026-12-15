@@ -76,6 +76,8 @@ export async function prepareTurnFileSourceInputs(input: {
           currentSignal.throwIfAborted();
           const bytes = Buffer.alloc(Math.min(maximum, CHUNK_BYTES));
           const read = await first.handle.read(bytes, 0, bytes.length, offset);
+          await assertCurrent();
+          currentSignal.throwIfAborted();
           return bytes.subarray(0, read.bytesRead);
         },
         assertUnchanged: async (currentSignal) => {
@@ -175,6 +177,8 @@ export async function prepareTurnFileSourceInputs(input: {
             const read = await handle.read(bytes, 0, bytes.length, offset);
             if (!read.bytesRead) throw new Error('Turn original input ended before its bound.');
             offset += read.bytesRead;
+            await assertCurrent();
+            currentSignal.throwIfAborted();
             yield bytes.subarray(0, read.bytesRead);
           }
           await assertCurrent();
@@ -198,6 +202,7 @@ async function acquire(
 ) {
   signal.throwIfAborted();
   await assertCurrent();
+  signal.throwIfAborted();
   let parent = dirname(path);
   for (let level = 0; level < 7; level += 1) {
     assertCanonicalDirectory(parent);
