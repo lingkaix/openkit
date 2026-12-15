@@ -15,17 +15,17 @@
 
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import { realpath, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, types } from 'node:util';
 import { MessageChannel, type MessagePort, Worker } from 'node:worker_threads';
+import { WorkspaceIdSchema } from '@openkit/protocol';
 import { assertScopeAdmitted } from '../bootstrap/readiness.js';
 import type { OperationError } from '../operation-error.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import type { VerifiedWorkspaceCapture } from '../runtime/workspace-reconciliation-read.js';
 import { commandInputHash } from './control-store-input.js';
 import {
   ControlStoreWorkerError,
@@ -124,6 +124,7 @@ import type {
   CoreWriteReadQueryName,
   NanoHostSnapshotQuery,
   NanoHostSnapshotRead,
+  RetainedReadCut,
 } from './core-write-reads.js';
 import {
   CORE_HOST_PLACEMENT_RULE,
@@ -152,7 +153,13 @@ import type {
   CoreWriteOperationOutcome,
   CoreWriteSqlOutcome,
 } from './core-write-types.js';
-import { coreDbPath, resolveDataRootPath, serverStoragePath, userDbPath } from './fs-layout.js';
+import {
+  coreDbPath,
+  resolveDataRootPath,
+  serverStoragePath,
+  userDbPath,
+  workspaceGenerationPath,
+} from './fs-layout.js';
 import type { StorageResult } from './storage-owner.js';
 import { takeVaultUserHomes } from './vault-home-readers.js';
 import type {
@@ -955,7 +962,12 @@ export function createCoreWriteEntry<
     }
   };
 
+  const retainedPeerQueries = {
+    'nanohost.core-workspace-historical-package': true,
+    'nanohost.core-workspace-retiring-proof': true,
+  } as const;
   const workspacePeerQueries = {
+    ...retainedPeerQueries,
     'nanohost.core-workspace-unknown-image': true,
     'nanohost.core-workspace-provenance': true,
     'nanohost.core-workspace-carriage': true,
@@ -1035,18 +1047,6 @@ export function createCoreWriteEntry<
           readonly request: BoundedSnapshotReadRequest<CoreWriteReadQueryName>;
         }
       | {
-          readonly kind: 'capture-gate';
-          readonly trackDatabaseKey?: string | undefined;
-          readonly opening: {
-            readonly databaseKey: string;
-            readonly path: string;
-            readonly identity?: string | undefined;
-            readonly openingGeneration: OpeningGeneration;
-            readonly dataRoot?: string | undefined;
-          };
-          readonly request: CaptureGateReadRequest;
-        }
-      | {
           readonly kind: 'product-readback';
           readonly opening?:
             | {
@@ -1081,20 +1081,149 @@ export function createCoreWriteEntry<
     try {
       // Every peer shares this physical read flight. Resolve names only from the admitted root.
       const peers: CoreWriteEntryOpening[] = [];
-      if (input.kind === 'snapshot' && input.request.queryName.startsWith('nanohost.core-')) {
+      let cut: RetainedReadCut | undefined;
+      let cold:
+        | { key: string; binding: import('./nanohost-core-reads.js').VerifiedReadOpening }
+        | undefined;
+      if (input.kind === 'snapshot') {
+        const { queryName, params } = input.request;
         const root = input.opening.dataRoot;
-        const core = root && deps.openings.get('core:' + coreDbPath(root));
-        if (!core || !root) throw new ControlStoreWorkerError('unavailable', 'not-committed');
-        peers.push(core);
-        if (Object.hasOwn(workspacePeerQueries, input.request.queryName)) {
-          const { identity, openingGeneration } = core;
-          const params = input.request.params;
+        const retainedCapture = queryName.startsWith('core.retained-capture-');
+        const corePrimary = queryName === 'core.capture-gate' || retainedCapture;
+        const capture =
+          queryName === 'core.capture-gate' || queryName === 'nanohost.capture-gate'
+            ? (params as CoreWriteReadQueryMap['nanohost.capture-gate']['params'])
+            : queryName === 'nanohost.workspace-reconciliation' &&
+                'attemptId' in params &&
+                params.attemptId
+              ? { attemptId: params.attemptId }
+              : undefined;
+        let retainedId: string | undefined;
+        if (retainedCapture) {
           if (!Array.isArray(params) || typeof params[0] !== 'string')
             throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-          const { opening } = await workspaceReadOpening(root, params[0], options);
-          if (core.identity !== identity || core.openingGeneration !== openingGeneration)
+          retainedId = params[0];
+        }
+        if (capture) {
+          const discovery = await submitRead(
+            {
+              ...input,
+              request: {
+                ...input.request,
+                queryName: corePrimary ? 'core.capture-anchor-ids' : 'nanohost.capture-anchor-ids',
+                params: capture,
+              },
+            },
+            signal
+          );
+          if (discovery.state !== 'value') return discovery;
+          cut = { anchors: discovery.value };
+          retainedId = discovery.value[0]?.workspaceId;
+          if (discovery.value.some((anchor) => anchor.workspaceId !== retainedId))
+            return {
+              state: 'failed-verification',
+              reason: 'Capture anchors disagree on the Workspace.',
+            };
+        }
+        if (queryName.startsWith('nanohost.core-') || retainedId !== undefined) {
+          if (!root) throw new ControlStoreWorkerError('unavailable', 'not-committed');
+          const core = corePrimary ? undefined : deps.openings.get('core:' + coreDbPath(root));
+          if (!corePrimary && !core?.acknowledged)
             throw new ControlStoreWorkerError('unavailable', 'not-committed');
-          peers.push(opening);
+          if (core) peers.push(core);
+          const identity = core?.identity;
+          const openingGeneration = core?.openingGeneration;
+          if (Object.hasOwn(workspacePeerQueries, queryName)) {
+            if (!Array.isArray(params) || typeof params[0] !== 'string')
+              throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+            if (Object.hasOwn(retainedPeerQueries, queryName)) retainedId = params[0];
+            else peers.push((await workspaceReadOpening(root, params[0], options)).opening);
+          }
+          if (retainedId !== undefined) {
+            if (!WorkspaceIdSchema.safeParse(retainedId).success)
+              return {
+                state: 'failed-verification',
+                reason: 'Invalid retained Workspace identity.',
+              };
+            // Select the generation on the Worker. Never open or migrate a retiring
+            // Workspace to obtain a read peer. A transient registration is private to this flight.
+            const registry = await submitRead(
+              {
+                kind: 'snapshot',
+                ...(corePrimary && input.trackDatabaseKey
+                  ? { trackDatabaseKey: input.trackDatabaseKey }
+                  : {}),
+                opening: core
+                  ? {
+                      databaseKey: core.command.database,
+                      path: core.path,
+                      identity: core.identity,
+                      openingGeneration: core.openingGeneration,
+                      dataRoot: root,
+                    }
+                  : input.opening,
+                request: {
+                  commandClass: 'read',
+                  databaseKey: core?.command.database ?? input.opening.databaseKey,
+                  expectedOpeningGeneration:
+                    core?.openingGeneration ?? input.opening.openingGeneration,
+                  queryName: 'core.workspace-writer-registry',
+                  params: { workspaceId: retainedId },
+                  deadline,
+                },
+              },
+              signal
+            );
+            if (registry.state !== 'value') return registry;
+            const selected = registry.value;
+            const generation = selected ? selected.generation : 1;
+            if (generation === null || (selected && selected.workspaceId !== retainedId))
+              return {
+                state: 'unavailable',
+                kind: 'opening-mismatch',
+                reason: 'Workspace generation is unavailable.',
+              };
+            const workspace = {
+              workspaceId: retainedId,
+              generation,
+              revision: selected?.registryRevision ?? 0,
+              status: selected?.status,
+            };
+            cut = { ...cut, workspace };
+            const path = workspaceGenerationPath(
+              resolveDataRootPath(root, 'workspaces', retainedId),
+              retainedId,
+              generation
+            );
+            const key = 'workspace:' + path;
+            const existing = deps.openings.get(key);
+            if (existing) peers.push(existing);
+            else {
+              const file = await lstat(path, { bigint: true }).catch(() => undefined);
+              if (
+                !file?.isFile() ||
+                file.nlink !== 1n ||
+                (await realpath(path).catch(() => null)) !== path
+              )
+                return {
+                  state: 'unavailable',
+                  kind: 'not-open',
+                  reason: 'Retained Workspace database is unavailable.',
+                };
+              cold = {
+                key,
+                binding: {
+                  databaseKey: `cold-read:${key}:${++nextColdReadId}`,
+                  path,
+                  dataRoot: root,
+                  identity: `${file.dev}:${file.ino}`,
+                  openingGeneration: 1 as OpeningGeneration,
+                },
+              };
+            }
+          }
+          if (core && (core.identity !== identity || core.openingGeneration !== openingGeneration))
+            throw new ControlStoreWorkerError('unavailable', 'not-committed');
         }
       }
       const bindings = peers.map((peer) => {
@@ -1108,6 +1237,7 @@ export function createCoreWriteEntry<
         };
       });
       const keys = [trackKey, ...bindings.map((b) => b.databaseKey)];
+      if (cold) keys.push(cold.key);
       for (;;) {
         const blocked = keys.find((key) => hasConflictingBackupTicket([key]));
         if (!blocked) break;
@@ -1125,16 +1255,18 @@ export function createCoreWriteEntry<
         (input.kind === 'product-readback' ||
           (!hosts[owner.hostIndex]!.failed && !reconciler.isHostIsolated(owner.hostIndex)));
       const registeredSetCurrent = () =>
-        !!opening &&
-        !!input.opening &&
-        current(opening, input.opening) &&
+        (transient
+          ? !deps.openings.has(trackKey)
+          : !!opening && !!input.opening && current(opening, input.opening)) &&
+        (!cold || !deps.openings.has(cold.key)) &&
+        (!cut?.workspace ||
+          !deps.isWorkspaceGateClosed(input.opening!.dataRoot!, cut.workspace.workspaceId)) &&
         peers.every((peer, index) => current(peer, bindings[index]!));
       assertAdmitted(options);
       if (
-        !transient &&
-        (!registeredSetCurrent() ||
-          ((opening?.retirement || opening?.closing) && opening !== admittedUser) ||
-          peers.some((peer) => peer.retirement || peer.closing))
+        !registeredSetCurrent() ||
+        ((opening?.retirement || opening?.closing) && opening !== admittedUser) ||
+        peers.some((peer) => peer.retirement || peer.closing)
       )
         throw new ControlStoreWorkerError('unavailable', 'not-committed');
 
@@ -1146,9 +1278,19 @@ export function createCoreWriteEntry<
       if (!opening) transientInFlightReads.set(trackKey, reads);
       const flight = Promise.withResolvers<unknown>();
       reads.add(flight.promise);
+      if (cold) {
+        const flights = transientInFlightReads.get(cold.key) ?? new Set<Promise<unknown>>();
+        transientInFlightReads.set(cold.key, flights);
+        flights.add(flight.promise);
+      }
       for (const peer of peers) peer.inFlightReads.add(flight.promise);
       const release = () => {
         for (const peer of peers) peer.inFlightReads.delete(flight.promise);
+        if (cold) {
+          const flights = transientInFlightReads.get(cold.key);
+          flights?.delete(flight.promise);
+          if (!flights?.size) transientInFlightReads.delete(cold.key);
+        }
         reads.delete(flight.promise);
         if (!opening && !reads.size) transientInFlightReads.delete(trackKey);
         completeBackupDrain();
@@ -1157,22 +1299,26 @@ export function createCoreWriteEntry<
       const dispatch = async () => {
         try {
           const result = await (input.kind === 'snapshot'
-            ? readWorkerClient.readSnapshot(input.opening, input.request, signal, bindings)
-            : input.kind === 'capture-gate'
-              ? readWorkerClient.readCaptureGate(input.opening, input.request, signal)
-              : readWorkerClient.readProductReadback({
-                  opening: input.opening,
-                  databaseKey: input.databaseKey,
-                  originalKey: input.originalKey,
-                  inputDigest: input.inputDigest,
-                  frozenCommand: input.frozenCommand,
-                  expectedProductDigest: input.expectedProductDigest,
-                  writerRealEndObserved: input.writerRealEndObserved,
-                  attemptStartedAtMs: input.attemptStartedAtMs,
-                  deadline: input.deadline,
-                }));
+            ? readWorkerClient.readSnapshot(
+                input.opening,
+                input.request,
+                signal,
+                cold ? [...bindings, cold.binding] : bindings,
+                cut
+              )
+            : readWorkerClient.readProductReadback({
+                opening: input.opening,
+                databaseKey: input.databaseKey,
+                originalKey: input.originalKey,
+                inputDigest: input.inputDigest,
+                frozenCommand: input.frozenCommand,
+                expectedProductDigest: input.expectedProductDigest,
+                writerRealEndObserved: input.writerRealEndObserved,
+                attemptStartedAtMs: input.attemptStartedAtMs,
+                deadline: input.deadline,
+              }));
           // A result belongs to the exact registered opening set, not a successor on the same path.
-          if (input.kind !== 'product-readback' && !transient && !registeredSetCurrent())
+          if (input.kind !== 'product-readback' && !registeredSetCurrent())
             return {
               state: 'unavailable',
               kind: 'opening-mismatch',
@@ -1180,6 +1326,11 @@ export function createCoreWriteEntry<
             };
           return result;
         } finally {
+          if (cold)
+            await readWorkerClient.drainAndUnregisterOpening(
+              cold.binding.databaseKey,
+              cold.binding.openingGeneration
+            );
           if (transient)
             await readWorkerClient.drainAndUnregisterOpening(
               input.opening.databaseKey,
@@ -1216,21 +1367,6 @@ export function createCoreWriteEntry<
       signal?: AbortSignal,
       admittedUser?: TOpening
     ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>>;
-    (
-      input: {
-        readonly kind: 'capture-gate';
-        readonly trackDatabaseKey?: string | undefined;
-        readonly opening: {
-          readonly databaseKey: string;
-          readonly path: string;
-          readonly identity?: string | undefined;
-          readonly openingGeneration: OpeningGeneration;
-          readonly dataRoot?: string | undefined;
-        };
-        readonly request: CaptureGateReadRequest;
-      },
-      signal?: AbortSignal
-    ): Promise<AsyncReadResult<readonly VerifiedWorkspaceCapture[]>>;
     (input: {
       readonly kind: 'product-readback';
       readonly opening?:
@@ -1623,29 +1759,6 @@ export function createCoreWriteEntry<
       openingGeneration: opening.openingGeneration,
       dataRoot: opening.command.dataRoot,
     };
-    if (request.queryName === 'nanohost.capture-gate') {
-      if (opening.openingRequestId === undefined)
-        return {
-          state: 'unavailable',
-          kind: 'not-open',
-          reason: 'NanoHost opening is not ready.',
-        };
-      const result = await submitRead(
-        {
-          kind: 'capture-gate',
-          opening: binding,
-          request: {
-            commandClass: 'read',
-            databaseKey: request.databaseKey,
-            expectedOpeningGeneration: request.expectedOpeningGeneration,
-            input: request.params as CoreWriteReadQueryMap['nanohost.capture-gate']['params'],
-            deadline: request.deadline,
-          },
-        },
-        signal
-      );
-      return result as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
-    }
     return await submitRead({ kind: 'snapshot', opening: binding, request }, signal, admittedUser);
   };
   const reader: BoundedSnapshotReader = {

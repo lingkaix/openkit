@@ -92,6 +92,31 @@ export interface SandboxRuntimeSnapshotRow {
   readonly ingressSealed: boolean;
 }
 
+/** Original identity projection used only to select and recheck capture peers. */
+export type CaptureAnchorIds = readonly Pick<
+  WorkerBackendSessionRecord,
+  | 'attemptId'
+  | 'workspaceId'
+  | 'launchId'
+  | 'packageSnapshotId'
+  | 'backendSessionId'
+  | 'sandboxBindingRef'
+  | 'runtimeTargetId'
+  | 'originPhysicalEpoch'
+>[];
+
+export interface RetainedReadCut {
+  readonly anchors?: CaptureAnchorIds | undefined;
+  readonly workspace?:
+    | {
+        readonly workspaceId: string;
+        readonly generation: number;
+        readonly revision: number;
+        readonly status: string | undefined;
+      }
+    | undefined;
+}
+
 /**
  * Closed typed catalog of all off-Main NanoHost/Core bounded snapshot queries shared by C1, C2a, and C3 (A1, W6, `c3-plan.md:165`).
  * Zero `unknown` result types: every query name fixes both its params and concrete return shape.
@@ -204,6 +229,12 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
     readonly result: ReturnType<typeof readDurableOriginalCommitByRequestId>;
   };
   // 4. Capture gate (A4)
+  readonly 'nanohost.capture-anchor-ids': {
+    readonly params: { readonly attemptId: string } | { readonly sandboxBindingRef: string };
+    readonly result: CaptureAnchorIds;
+  };
+  readonly 'core.capture-anchor-ids': CoreWriteReadQueryMap['nanohost.capture-anchor-ids'];
+  readonly 'core.capture-gate': CoreWriteReadQueryMap['nanohost.capture-gate'];
   readonly 'nanohost.capture-gate': {
     readonly params: NanoHostCaptureGateInput;
     readonly result: readonly VerifiedWorkspaceCapture[];
@@ -395,6 +426,7 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
       readonly registryRevision: number;
       readonly status: 'active' | 'quarantined' | 'deleted';
       readonly lifecycle: string | undefined;
+      readonly generation: number | null;
     } | null;
   };
   readonly 'core.scheduler-attempt': {

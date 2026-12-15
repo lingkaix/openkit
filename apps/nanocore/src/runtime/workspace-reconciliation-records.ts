@@ -22,13 +22,12 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { WorkspaceReconciliationRecord } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { nanoHostIncarnationIdFromBackendSessionId, readRetainedV1 } from '@openkit/protocol';
-import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
+import { nanoHostIncarnationIdFromBackendSessionId } from '@openkit/protocol';
 import type { FsStore } from '../lib/store.js';
-import { readProduct } from '../storage/control-store-product-records.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
-import { readOriginalTurnRun } from '../storage/turn-launch-records.js';
 import { findNamedAgentEnvironmentPackageSnapshotAsync } from './aep-snapshot-ledger.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 
@@ -39,7 +38,6 @@ import {
 } from './workspace-reconciliation-read.js';
 import {
   readRawWorkspaceCapture,
-  readWorkspaceCollection,
   type WorkspaceCollectionIdentity,
   WorkspaceCollectionIdentitySchema,
 } from './workspace-snapshot-chain.js';
@@ -58,8 +56,20 @@ export function hasAbandonedWorkspaceCapture(
   anchor: Pick<WorkerBackendSessionRecord, 'attemptId' | 'workspaceId' | 'packageSnapshotId'>,
   boundary: 'turn-end' | 'release' | 'successor' | 'launch'
 ): boolean {
+  return abandonedCapture(
+    listWorkspaceReconciliationRecords(db, anchor.workspaceId),
+    anchor,
+    boundary
+  );
+}
+
+function abandonedCapture(
+  records: readonly WorkspaceReconciliationRecord[],
+  anchor: Pick<WorkerBackendSessionRecord, 'attemptId' | 'packageSnapshotId'>,
+  boundary: string
+) {
   const key = `${boundary}-${createHash('sha256').update(anchor.packageSnapshotId).digest('hex')}`;
-  return listWorkspaceReconciliationRecords(db, anchor.workspaceId).some(
+  return records.some(
     (record) =>
       record.id === `wrr_capture_${key}` &&
       record.stateBefore === 'requires-human' &&
@@ -119,14 +129,46 @@ export function listExportableWorkspaceReconciliationRecords(
   return [...listWorkspaceReconciliationRecords(workspaceDb, workspaceId)].reverse();
 }
 
+type CaptureScope = Pick<WorkspaceDb, 'workspaceId' | 'dataRoot'>;
+async function readCapture<
+  Name extends Extract<keyof CoreWriteReadQueryMap, `core.retained-capture-${string}`>,
+>(
+  db: CaptureScope,
+  name: Name,
+  params: CoreWriteReadQueryMap[Name]['params']
+): Promise<CoreWriteReadQueryMap[Name]['result']> {
+  const result = await getControlStoreWorkerClient().readCoreSnapshotAtRoot(
+    db.dataRoot,
+    name,
+    params
+  );
+  if (result.state !== 'value')
+    throw new Error('Original Workspace capture authority is unavailable.');
+  return result.value;
+}
+
+export async function readAbandonedWorkspaceCapture(
+  db: CaptureScope,
+  anchor: Pick<WorkerBackendSessionRecord, 'attemptId' | 'packageSnapshotId'>,
+  boundary: Parameters<typeof hasAbandonedWorkspaceCapture>[2]
+): Promise<boolean> {
+  const { records } = await readCapture(db, 'core.retained-capture-records', [
+    db.workspaceId,
+    workspaceCaptureCollectionIds(anchor.packageSnapshotId),
+  ]);
+  return abandonedCapture(records, anchor, boundary);
+}
+
 /** Derives original capture lineage from admitted records, never replacement attachment state. */
-function originalCaptureIdentity(
-  db: WorkspaceDb,
+async function originalCaptureIdentity(
+  db: CaptureScope,
   anchor: WorkerBackendSessionRecord,
   retained: AgentEnvironmentPackage
-): Omit<WorkspaceCollectionIdentity, 'collectionId' | 'attachmentGeneration'> & {
-  historicalGeneration: number | undefined;
-} {
+): Promise<
+  Omit<WorkspaceCollectionIdentity, 'collectionId' | 'attachmentGeneration'> & {
+    historicalGeneration: number | undefined;
+  }
+> {
   // Callers supply the exact snapshot and anchor from their validated owning readers.
   if (
     retained.snapshotId !== anchor.packageSnapshotId ||
@@ -137,24 +179,20 @@ function originalCaptureIdentity(
     retained.backend.preferred !== anchor.backendKind
   )
     throw new Error('Workspace capture original package or backend lineage conflicts.');
-  const owner = { kind: 'workspace' as const, workspaceId: db.workspaceId };
-  const { launch } = readOriginalTurnRun(
-    db.sqlite,
-    anchor.workspaceId,
+  const launch = await readCapture(db, 'core.retained-capture-attachment', [
+    db.workspaceId,
     anchor.threadId,
     anchor.turnId,
-    anchor.attemptId
-  );
-  const turn = readProduct(db.sqlite, owner, 'turn', anchor.turnId)?.record;
+    anchor.attemptId,
+  ]);
   const slot = (retained.extensions.openkit as { workerStorage?: { workSlotRef?: string } })
     .workerStorage?.workSlotRef;
   const original = launch.retainedStorage;
   if (
-    !turn ||
-    turn.threadId !== anchor.threadId ||
+    launch.threadId !== anchor.threadId ||
     launch.launchId !== anchor.launchId ||
     launch.packageSnapshotId !== anchor.packageSnapshotId ||
-    turn.agentId !== retained.agent.agentId ||
+    launch.agentId !== retained.agent.agentId ||
     !original ||
     original.workSlotRef !== slot
   )
@@ -177,7 +215,7 @@ function originalCaptureIdentity(
 /**
  * Normalizes exact original sources; false proves no pending source, not completed invocation.
  * @param coreDb Existing Core connection owning the exact backend anchor.
- * @param db Caller-admitted and migrated Workspace connection.
+ * @param db Original Workspace coordinates for the retained read-only peer.
  * @param anchor Original backend identity or Core identity projection; full owner proof is required only when capture is present.
  * @param environmentPackage Already verified original snapshot; absent callers defer its owning read until a source or preclaim exists.
  * @param store Optional current Store; absent callers read the same admitted native database.
@@ -188,7 +226,7 @@ function originalCaptureIdentity(
  */
 export async function hasPendingWorkspaceCapture(
   coreDb: CoreDb,
-  db: WorkspaceDb,
+  db: CaptureScope,
   anchor: (
     | WorkerBackendSessionRecord
     | Pick<WorkerBackendSessionRecord, 'attemptId' | 'workspaceId' | 'packageSnapshotId'>
@@ -214,8 +252,12 @@ export async function hasPendingWorkspaceCapture(
     (environmentPackage && environmentPackage.snapshotId !== anchor.packageSnapshotId)
   )
     throw new Error('Workspace capture recovery scope conflicts.');
-  const records = listWorkspaceReconciliationRecords(db, db.workspaceId);
-  let original: ReturnType<typeof originalCaptureIdentity> | undefined;
+  const collectionIds = workspaceCaptureCollectionIds(anchor.packageSnapshotId);
+  const { records, databasePath } = await readCapture(db, 'core.retained-capture-records', [
+    db.workspaceId,
+    collectionIds,
+  ]);
+  let original: Awaited<ReturnType<typeof originalCaptureIdentity>> | undefined;
   let fullOwner: WorkerBackendSessionRecord | undefined =
     'backendLineage' in anchor ? anchor : undefined;
   let blocked = false;
@@ -248,7 +290,7 @@ export async function hasPendingWorkspaceCapture(
     if (!original) {
       if (!environmentPackage) {
         const snapshot = await findNamedAgentEnvironmentPackageSnapshotAsync(
-          db,
+          { workspaceId: db.workspaceId, databasePath },
           anchor.workspaceId,
           owner.launchId,
           anchor.packageSnapshotId
@@ -260,24 +302,21 @@ export async function hasPendingWorkspaceCapture(
         }
         environmentPackage = snapshot.snapshot;
       }
-      original = originalCaptureIdentity(db, owner, environmentPackage);
+      original = await originalCaptureIdentity(db, owner, environmentPackage);
     }
     const { historicalGeneration, ...lineage } = original;
     const expected = { ...lineage, collectionId };
-    const retained = db.sqlite
-      .prepare(
-        'SELECT schema_version AS schemaVersion, identity_json AS identity FROM workspace_snapshot_collections WHERE workspace_id=? AND storage_ref=? AND work_slot=? AND collection_id=?'
-      )
-      .get(expected.workspaceId, expected.storageRef, expected.workSlot, collectionId) as
-      | { schemaVersion: unknown; identity: string }
-      | undefined;
+    const receipt = await readCapture(db, 'core.retained-capture-collection', [
+      expected.workspaceId,
+      expected.storageRef,
+      expected.workSlot,
+      collectionId,
+    ]);
     const recorded = prior
       ? WorkspaceCollectionIdentitySchema.parse(prior.backendHandleSummary.identity)
-      : retained
-        ? readRetainedV1(retained, () =>
-            WorkspaceCollectionIdentitySchema.parse(JSON.parse(retained.identity))
-          )
-        : undefined;
+      : receipt?.identity;
+    if (receipt && !isDeepStrictEqual(receipt.identity, recorded))
+      throw new Error('Workspace capture retained receipt identity conflicts.');
     let attachmentGeneration = recorded?.attachmentGeneration;
     if (recorded) {
       const { attachmentGeneration: _generation, ...coordinates } = recorded;
@@ -310,11 +349,12 @@ export async function hasPendingWorkspaceCapture(
     }
     const identity = WorkspaceCollectionIdentitySchema.parse({ ...expected, attachmentGeneration });
     const source = await readRawWorkspaceCapture(db.dataRoot, identity);
-    const receipt = readWorkspaceCollection(db, identity);
+    // Both owning readers verify candidate bytes against their SHA-256 and length.
+    // Compare their verified coordinates without transferring raw capture bodies to Main.
     if (
       source &&
       receipt &&
-      (!receipt.candidate?.equals(source.candidate) ||
+      (!receipt.hasCandidate ||
         ['head', 'previousHead', 'acceptedBase', 'unstable', 'sha256', 'byteLength'].some(
           (key) =>
             !isDeepStrictEqual(
@@ -350,9 +390,10 @@ export async function hasPendingWorkspaceCapture(
     );
     const digest = record.backendHandleSummary.candidateDigest;
     if (digest !== null) {
-      const bundle = listStoredWorkspaceEvidenceBundles(db, db.workspaceId).find(
-        (row) => row.id === `evb_capture_${collectionId}`
-      );
+      const bundle = await readCapture(db, 'core.retained-capture-bundle', [
+        db.workspaceId,
+        collectionId,
+      ]);
       if (
         !source ||
         digest !== source.result.sha256 ||

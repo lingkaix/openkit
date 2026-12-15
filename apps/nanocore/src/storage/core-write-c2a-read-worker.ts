@@ -27,6 +27,7 @@ import {
   registerWorkspaceMembershipReader,
   workspaceMemberReadColumns,
 } from '../auth/workspace-membership-context.js';
+import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import {
   getAttentionForRecipientInDb,
   pageAttentionForRecipientInDb,
@@ -179,6 +180,7 @@ import {
   readWorkspaceSnapshotCursor,
   requireWorkspaceBaselineInitialization,
   type WorkspaceCollectionIdentity,
+  WorkspaceCollectionIdentitySchema,
   type WorkspaceSnapshotCursor,
 } from '../runtime/workspace-snapshot-chain.js';
 import {
@@ -203,7 +205,11 @@ import {
   readPendingPairingAuditInDb,
 } from './communication-pairing-native.js';
 import { readWorkerCollectionLoss } from './control-store-input.js';
-import { readProduct, readThreadItemPosition } from './control-store-product-records.js';
+import {
+  openControlStoreProductReadHandle,
+  readProduct,
+  readThreadItemPosition,
+} from './control-store-product-records.js';
 import {
   listWorkspaceExecutionIdsByWorkId,
   readSandboxResidentByBindingRefs,
@@ -227,6 +233,7 @@ import type {
   CaptureGateReadRequest,
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
+  RetainedReadCut,
 } from './core-write-reads.js';
 import {
   bindCoreSqlite,
@@ -251,7 +258,6 @@ import { hasPendingUserMigrations } from './migrate.js';
 import {
   createNanoHostCoreReads,
   executeBoundedSnapshotRead,
-  executeCaptureGateRead,
   matchesNativeSandboxStopReceipt,
   runInVerifiedShortSnapshot,
   type VerifiedReadOpening,
@@ -309,6 +315,7 @@ import {
   readThreadReadReceipt,
   readThreadReadReceiptByteSize,
 } from './thread-read-membership-native.js';
+import { readOriginalTurnRun } from './turn-launch-records.js';
 import { userProductQueries } from './user-memory-records.js';
 import {
   readControlWorkObservations,
@@ -316,6 +323,7 @@ import {
 } from './work-observations.js';
 import {
   readQueuedSandboxTurn,
+  readThreadResumeProof,
   reconstructDurableHarnessSessionSelection,
 } from './work-turn-admission-read.js';
 import { readWorkerFinalEvidenceOrNull } from './worker-control-final-status-codecs.js';
@@ -3732,7 +3740,99 @@ function readLoginThread(db: WorkspaceDb, threadId: string) {
   if (!thread) throw new Error('NanoHost Login Thread is unavailable.');
   return thread.record;
 }
+const captureQueries = {
+  'core.retained-capture-records': (
+    db: WorkspaceDb,
+    workspaceId: string,
+    collectionIds: readonly string[]
+  ) => {
+    const records = listWorkspaceReconciliationRecords(db, workspaceId);
+    return {
+      databasePath: db.sqlite.name,
+      records: records.filter((row) => collectionIds.some((id) => row.id === `wrr_capture_${id}`)),
+    };
+  },
+  'core.retained-capture-attachment': (
+    db: WorkspaceDb,
+    workspaceId: string,
+    threadId: string,
+    turnId: string,
+    attemptId: string
+  ) => {
+    const { launch } = readOriginalTurnRun(db.sqlite, workspaceId, threadId, turnId, attemptId);
+    const turn = readProduct(db.sqlite, { kind: 'workspace', workspaceId }, 'turn', turnId)?.record;
+    return {
+      threadId: turn?.threadId,
+      agentId: turn?.agentId,
+      launchId: launch.launchId,
+      packageSnapshotId: launch.packageSnapshotId,
+      retainedStorage: launch.retainedStorage,
+    };
+  },
+  'core.retained-capture-collection': (
+    db: WorkspaceDb,
+    workspaceId: string,
+    storageRef: string,
+    workSlot: string,
+    collectionId: string
+  ) => {
+    const retained = db.sqlite
+      .prepare(
+        'SELECT schema_version AS schemaVersion, identity_json AS identity FROM workspace_snapshot_collections WHERE workspace_id=? AND storage_ref=? AND work_slot=? AND collection_id=?'
+      )
+      .get(workspaceId, storageRef, workSlot, collectionId) as
+      | { schemaVersion: unknown; identity: string }
+      | undefined;
+    if (!retained) return null;
+    const identity = readRetainedV1(retained, () =>
+      WorkspaceCollectionIdentitySchema.parse(JSON.parse(retained.identity))
+    );
+    if (
+      identity.workspaceId !== workspaceId ||
+      identity.storageRef !== storageRef ||
+      identity.workSlot !== workSlot ||
+      identity.collectionId !== collectionId
+    )
+      throw new Error('Workspace collection row conflicts with its identity.');
+    const receipt = readWorkspaceCollection(db, identity);
+    if (!receipt) throw new Error('Workspace collection disappeared during verification.');
+    return { identity, result: receipt.result, hasCandidate: receipt.candidate !== null };
+  },
+  'core.retained-capture-bundle': (db: WorkspaceDb, workspaceId: string, collectionId: string) =>
+    listStoredWorkspaceEvidenceBundles(db, workspaceId).find(
+      (row) => row.id === `evb_capture_${collectionId}`
+    ) ?? null,
+} as const;
+const retainedWorkspaceQueries = {
+  'nanohost.core-workspace-historical-package': (
+    { workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    _status: string | undefined
+  ) => ({ workspaceId, databasePath: workspaceDb.sqlite.name }),
+  'nanohost.core-workspace-retiring-proof': (
+    { workspaceDb, core }: WorkspaceEvidence,
+    workspaceId: string,
+    _status: string | undefined,
+    threadId: string,
+    attemptId: string,
+    attachmentGeneration: number | undefined
+  ) => {
+    const report = readThreadResumeProof(workspaceDb.sqlite, workspaceId, threadId);
+    const generation = report?.retainedStorage.attachmentGeneration;
+    const predecessor =
+      generation !== undefined &&
+      attachmentGeneration !== undefined &&
+      generation !== attachmentGeneration &&
+      readReleasedSandboxRefusalPredecessor(
+        core,
+        requireSchedulerExecutionAttempt(core, attemptId),
+        attemptId
+      ) !== null;
+    return { report, predecessor };
+  },
+} as const;
 const workspaceQueries = {
+  ...retainedWorkspaceQueries,
   'nanohost.core-workspace-close-replay': (
     { core, sqlite, workspaceDb }: WorkspaceEvidence,
     workspaceId: string,
@@ -4351,6 +4451,7 @@ const workspaceQueries = {
   },
 } as const;
 type OwnerQueries = typeof ownerQueries &
+  typeof captureQueries &
   typeof pairedQueries &
   typeof workspaceQueries &
   typeof userQueries;
@@ -4545,8 +4646,116 @@ function executeSnapshot(
   opening: VerifiedReadOpening,
   request: BoundedSnapshotReadRequest,
   readerGeneration: ReaderGeneration,
-  [corePeer, workspacePeer]: readonly (VerifiedReadOpening | undefined)[]
+  [corePeer, workspacePeer]: readonly (VerifiedReadOpening | undefined)[],
+  cut?: RetainedReadCut
 ) {
+  const selection = cut?.workspace;
+  if (selection) {
+    const root = opening.dataRoot;
+    const core = request.queryName.startsWith('core.') ? opening : corePeer;
+    const workspace = core === opening ? corePeer : workspacePeer;
+    const mismatch = () => ({
+      state: 'unavailable' as const,
+      kind: 'opening-mismatch' as const,
+      reason: 'Retained Workspace selection changed.',
+    });
+    if (
+      !root ||
+      !core ||
+      opening.openingGeneration !== request.expectedOpeningGeneration ||
+      core.path !== coreDbPath(root) ||
+      core.dataRoot !== root ||
+      !workspace ||
+      workspace.dataRoot !== root ||
+      workspace.path !==
+        workspaceGenerationPath(
+          join(root, 'workspaces', selection.workspaceId),
+          selection.workspaceId,
+          selection.generation
+        )
+    )
+      return mismatch();
+    return runInVerifiedShortSnapshot(
+      core,
+      core.openingGeneration,
+      request.deadline,
+      (coreSqlite) => {
+        const coreDb = bindCoreSqlite(coreSqlite, root);
+        const lifecycle = readWorkspaceLifecycle(coreSqlite, selection.workspaceId);
+        if (
+          (lifecycle ? lifecycle.generation : 1) !== selection.generation ||
+          (lifecycle?.revision ?? 0) !== selection.revision ||
+          cleanupWorkspaceStatus(coreDb, selection.workspaceId) !== selection.status
+        )
+          return mismatch();
+        return runInVerifiedShortSnapshot(
+          workspace,
+          workspace.openingGeneration,
+          request.deadline,
+          (sqlite) => {
+            const workspaceId = selection.workspaceId;
+            openControlStoreProductReadHandle(
+              workspace.path,
+              { kind: 'workspace', workspaceId },
+              sqlite
+            );
+            const workspaceDb = bindWorkspaceSqlite(sqlite, root, workspaceId);
+            if (cut.anchors)
+              return executeBoundedSnapshotRead(
+                opening,
+                request,
+                readerGeneration,
+                cut.anchors,
+                workspaceDb
+              );
+            if (Object.hasOwn(captureQueries, request.queryName)) {
+              const params = request.params;
+              if (!Array.isArray(params) || params[0] !== workspaceId || core !== opening)
+                return mismatch();
+              const query = captureQueries[request.queryName as keyof typeof captureQueries];
+              return {
+                state: 'value' as const,
+                openingGeneration: opening.openingGeneration,
+                readerGeneration,
+                value: Reflect.apply(query, undefined, [workspaceDb, ...params]),
+              };
+            }
+            const params = request.params;
+            if (
+              !Array.isArray(params) ||
+              params[0] !== workspaceId ||
+              params[1] !== selection.status ||
+              opening.path !== serverStoragePath(root, 'nanohost') ||
+              !Object.hasOwn(retainedWorkspaceQueries, request.queryName)
+            )
+              return mismatch();
+            const query =
+              retainedWorkspaceQueries[request.queryName as keyof typeof retainedWorkspaceQueries];
+            return runInVerifiedShortSnapshot(
+              opening,
+              request.expectedOpeningGeneration,
+              request.deadline,
+              (native) => ({
+                state: 'value' as const,
+                openingGeneration: opening.openingGeneration,
+                readerGeneration,
+                value: Reflect.apply(query, undefined, [
+                  { core: coreDb, sqlite: native, workspaceDb },
+                  ...params,
+                ]),
+              })
+            );
+          }
+        );
+      }
+    );
+  }
+  if (Object.hasOwn(retainedWorkspaceQueries, request.queryName))
+    return {
+      state: 'unavailable' as const,
+      kind: 'opening-mismatch' as const,
+      reason: 'Retained Workspace peer is missing.',
+    };
   if (Object.hasOwn(userQueries, request.queryName)) {
     const name = request.queryName as keyof typeof userQueries;
     const scope = request.userScope;
@@ -4971,11 +5180,14 @@ export type CoreWriteReadWorkerRequest =
       readonly id: number;
       readonly request: BoundedSnapshotReadRequest;
       readonly peers: readonly VerifiedReadOpening[];
+      readonly cut?: RetainedReadCut | undefined;
     }
   | {
       readonly kind: 'read-capture-gate';
       readonly id: number;
       readonly request: CaptureGateReadRequest;
+      readonly peers: readonly VerifiedReadOpening[];
+      readonly cut?: RetainedReadCut | undefined;
     }
   | {
       readonly kind: 'read-product-readback';
@@ -5102,7 +5314,7 @@ export function createCoreWriteReadWorkerState(
               ? peer
               : undefined;
           });
-          const result = executeSnapshot(opening, message.request, rg, peers);
+          const result = executeSnapshot(opening, message.request, rg, peers, message.cut);
           return {
             kind: 'read-snapshot-reply',
             id: message.id,
@@ -5113,41 +5325,22 @@ export function createCoreWriteReadWorkerState(
         }
       }
       case 'read-capture-gate': {
-        if (activeReads >= maxInFlight) {
-          return {
-            kind: 'read-capture-gate-reply',
-            id: message.id,
-            result: {
-              state: 'unavailable',
-              kind: 'reader-pool-exhausted',
-              reason: `Bounded read worker exceeded max in-flight limit (${maxInFlight}).`,
-            },
-          };
-        }
-        const opening = openings.get(message.request.databaseKey);
-        if (!opening) {
-          return {
-            kind: 'read-capture-gate-reply',
-            id: message.id,
-            result: {
-              state: 'unavailable',
-              kind: 'not-open',
-              reason: `Database opening ${message.request.databaseKey} is not registered on read worker.`,
-            },
-          };
-        }
-        activeReads += 1;
-        const rg = allocateReaderGeneration();
-        try {
-          const result = executeCaptureGateRead(opening, message.request, rg);
-          return {
-            kind: 'read-capture-gate-reply',
-            id: message.id,
-            result,
-          };
-        } finally {
-          activeReads -= 1;
-        }
+        const { input, ...header } = message.request;
+        const reply = handleMessage({
+          kind: 'read-snapshot',
+          id: message.id,
+          peers: message.peers,
+          cut: message.cut,
+          request: { ...header, queryName: 'nanohost.capture-gate', params: input },
+        });
+        if (reply.kind !== 'read-snapshot-reply') throw new Error('Invalid capture reply.');
+        return {
+          kind: 'read-capture-gate-reply',
+          id: message.id,
+          result: reply.result as AsyncReadResult<
+            CoreWriteReadQueryMap['nanohost.capture-gate']['result']
+          >,
+        };
       }
       case 'read-product-readback': {
         const opening = openings.get(message.databaseKey);
