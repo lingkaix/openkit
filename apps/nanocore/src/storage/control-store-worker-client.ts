@@ -1349,11 +1349,10 @@ interface WorkspaceMutationScope {
 }
 
 /** Both freeze entry paths preserve the original closed, typed inspection failure. */
-function freezeBlockers(
-  readBlockers: () => readonly WorkspaceBlocker[]
-): readonly WorkspaceBlocker[] {
+type InspectBlockers = () => readonly WorkspaceBlocker[] | Promise<readonly WorkspaceBlocker[]>;
+async function freezeBlockers(readBlockers: InspectBlockers): Promise<readonly WorkspaceBlocker[]> {
   try {
-    return readBlockers();
+    return await readBlockers();
   } catch {
     return [{ kind: 'unavailable', reason: 'unavailable', actions: [] }];
   }
@@ -1562,23 +1561,24 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     }).finally(release);
   }
 
-  /** Fences an idle target before synchronous authoritative inspection, without draining live work. */
-  public tryFreezeWorkspace(
+  /** Close the gate before awaiting the authoritative inspection. */
+  public async tryFreezeWorkspace(
     dataRoot: string,
     workspaceId: string,
-    readBlockers: () => readonly WorkspaceBlocker[]
-  ): WorkspaceFreezeAdmission {
+    readBlockers: InspectBlockers
+  ): Promise<WorkspaceFreezeAdmission> {
     const owner = this.#workspaceMutations(dataRoot);
     const state = this.#workspaceGate(owner, workspaceId);
     if (this.#isScopeClosed(owner, workspaceId) || state.admitted !== 0) return { status: 'busy' };
     const closure: CaptureClosure = { owner: null };
     state.captureClosed = closure;
-    const blockers = freezeBlockers(readBlockers);
+    const blockers = await freezeBlockers(readBlockers);
     if (blockers.length !== 0) {
       if (state.captureClosed === closure) state.captureClosed = null;
       return { status: 'blocked', blockers };
     }
-    if (state.captureClosed !== closure || state.closed) return { status: 'busy' };
+    if (state.captureClosed !== closure || state.closed || state.admitted !== 0)
+      return { status: 'busy' };
     return this.#ownFreeze(owner, workspaceId, state, closure);
   }
 
@@ -1587,7 +1587,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     dataRoot: string,
     workspaceId: string,
     prepare: () => Promise<readonly WorkspaceBlocker[] | undefined>,
-    readBlockers: () => readonly WorkspaceBlocker[]
+    readBlockers: InspectBlockers
   ): Promise<WorkspaceFreezeAdmission> {
     const owner = this.#workspaceMutations(dataRoot);
     const state = this.#workspaceGate(owner, workspaceId);
@@ -1618,7 +1618,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       return { status: 'busy' };
     }
     delete closure.preparing;
-    const blockers = freezeBlockers(readBlockers);
+    const blockers = await freezeBlockers(readBlockers);
     if (blockers.length) {
       if (state.captureClosed === closure) state.captureClosed = null;
       return { status: 'blocked', blockers };
@@ -1629,12 +1629,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   }
 
   /** Rejoins only the retained origin of an ownerless recovery exclusion, without opening it. */
-  public tryResumeWorkspaceRecovery(
+  public async tryResumeWorkspaceRecovery(
     dataRoot: string,
     workspaceId: string,
     origin: WorkspaceRecoveryFreezeOrigin,
-    readBlockers: () => readonly WorkspaceBlocker[]
-  ): WorkspaceFreezeAdmission {
+    readBlockers: InspectBlockers
+  ): Promise<WorkspaceFreezeAdmission> {
     origin = freezeEntry(origin);
     const owner = this.#workspaceMutations(dataRoot);
     const state = owner.gates.get(workspaceId);
@@ -1648,13 +1648,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       !isDeepStrictEqual(closure.origin, origin)
     )
       return { status: 'busy' };
-    const blockers = freezeBlockers(readBlockers);
+    const blockers = await freezeBlockers(readBlockers);
     if (blockers.length !== 0) return { status: 'blocked', blockers };
     if (
       state.captureClosed !== closure ||
       state.closed ||
       state.admitted !== 0 ||
-      closure.owner !== null
+      closure.owner !== null ||
+      !isDeepStrictEqual(closure.origin, origin)
     )
       return { status: 'busy' };
     return this.#ownFreeze(owner, workspaceId, state, closure);

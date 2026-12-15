@@ -245,8 +245,8 @@ export function resumeWorkspaceCaptureOwner(
   core: CoreDb,
   workspaceId: string,
   captureId: string,
-  readBlockers: () => readonly WorkspaceBlocker[]
-): WorkspaceFreezeAdmission {
+  readBlockers: () => Promise<readonly WorkspaceBlocker[]>
+): Promise<WorkspaceFreezeAdmission> {
   const origin = captureRecoveryOrigin(core, workspaceId, captureId);
   const failures = scopeAdmissionFailures(core.dataRoot).filter(
     (failure) =>

@@ -109,7 +109,6 @@ import {
   type FileStorageReservation,
   type FileWriteCapacity,
 } from './artifacts/file-admission.js';
-import { readSingleFileSnapshot } from './lifecycle-commit-p03.js';
 
 export { FileAdmissionError };
 
@@ -144,7 +143,7 @@ import { readDataRootLayoutMarker, workspaceDbPath, workspaceFileDbPath } from '
 import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
 import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { assertNativeBaseline, assertSupportedNativeLedger } from './migrate.js';
-import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
+
 import {
   exportRecurringPortableHistory,
   RECURRING_PORTABLE_FEATURE,
@@ -243,83 +242,31 @@ export interface WorkspaceBackupReport {
  * Reads authoritative target obstruction without writes, asynchronous work or private-count disclosure.
  * Existing deletion consults only capture protection here; its owner retains other deletion decisions.
  */
-export function readBlockers(input: {
+export async function readBlockers(input: {
   readonly coreDb: CoreDb;
   readonly store: FsStore;
   readonly workspaceId: string;
   readonly operation?: WorkspaceFreezeRefusal['operation'];
   readonly deletionRequest?: import('../workspace-deletion-request.js').WorkspaceDeletionRequestRecord;
   readonly canReadThread?: (threadId: string) => boolean;
-}): readonly WorkspaceBlocker[] {
+}): Promise<readonly WorkspaceBlocker[]> {
   try {
+    const native = await readNativeWorkspaceObstructions(input);
     input.store.getWorkspace(input.workspaceId);
+    return readWorkspaceBlockerFacts(input, native);
   } catch {
     return [{ kind: 'unavailable', reason: 'unavailable', actions: [] }];
   }
-  return readWorkspaceBlockerFacts(input);
 }
 
-function readNativeWorkspaceObstructions(
-  core: CoreDb,
-  workspaceId: string,
-  requirePurged: boolean
+async function readNativeWorkspaceObstructions(
+  input: Parameters<typeof readBlockers>[0],
+  requirePurged = input.operation !== undefined && input.operation !== 'capture'
 ) {
-  const result = getControlStoreWorkerClient().readAdmittedNanoHost(core.dataRoot, (sqlite) =>
-    readSingleFileSnapshot(sqlite, () => {
-      const sessionIds = sqlite
-        .prepare(
-          "SELECT attempt_id FROM worker_backend_sessions WHERE workspace_id=? AND (state<>'cleaned' OR physical_cleaned_at IS NULL)"
-        )
-        .pluck()
-        .all(workspaceId) as string[];
-      const sessions = sessionIds.map((id) => {
-        const row = getWorkerBackendSession({ sqlite }, id);
-        if (!row) throw new Error('Missing physical session authority.');
-        return row;
-      });
-      const storage = (
-        sqlite
-          .prepare(
-            requirePurged
-              ? "SELECT storage_ref FROM worker_storage_bindings WHERE workspace_id=? AND state<>'purged'"
-              : "SELECT storage_ref FROM worker_storage_bindings WHERE workspace_id=? AND state NOT IN ('idle','purged')"
-          )
-          .pluck()
-          .all(workspaceId) as string[]
-      ).map((storageRef) => {
-        const binding = getWorkerStorageBinding({ sqlite }, { storageRef });
-        if (!binding) throw new Error('Missing storage authority.');
-        return binding;
-      });
-      const bindings = drizzle(sqlite).all(
-        sql`SELECT schema_version AS schemaVersion,launch_id AS id,thread_id AS threadId FROM harness_handles WHERE workspace_id=${workspaceId}
-          UNION SELECT 1,launch_id,thread_id FROM participant_launches WHERE workspace_id=${workspaceId} AND state IN ('claimed','closing')`
-      ) as { schemaVersion: number; id: string; threadId: string }[];
-      for (const row of bindings) {
-        if (!row.id) throw new Error('Missing participant launch.');
-        readRetainedV1(row, () => undefined);
-      }
-      // A terminal Core row alone does not prove release of a submitted Native placement.
-      const unproved = (
-        core.sqlite
-          .prepare(
-            `SELECT attempt_id FROM scheduler_execution_attempts WHERE workspace_id=?
-             AND phase='closed' AND disposition <> 'not_accepted'`
-          )
-          .pluck()
-          .all(workspaceId) as string[]
-      ).some((id) => {
-        const attempt = requireSchedulerExecutionAttempt(core, id);
-        if (attempt.backendId !== 'nanohost') return false;
-        const { session } = readAdmittedNanoHostAttempt(core, sqlite, attempt);
-        return (
-          session.state !== 'cleaned' ||
-          session.physicalCleanedAt === null ||
-          session.workspaceHandoffState !== 'complete'
-        );
-      });
-      return { sessions, storage, bindings, unproved };
-    })
+  const result = await getControlStoreWorkerClient().readNanoHostSnapshot(
+    input.coreDb.dataRoot,
+    'nanohost.core-freeze-obstructions',
+    [input.workspaceId, requirePurged]
   );
   if (result.state !== 'ready')
     throw new Error('NanoHost Workspace cleanup evidence is unavailable.');
@@ -327,7 +274,7 @@ function readNativeWorkspaceObstructions(
 }
 
 /** Reads the same obstruction facts for an exact selected recovery, without granting serving admission. */
-export function readWorkspaceRecoveryBlockers(
+export async function readWorkspaceRecoveryBlockers(
   input: Parameters<typeof readBlockers>[0],
   selected:
     | RecoveryExecution
@@ -336,7 +283,16 @@ export function readWorkspaceRecoveryBlockers(
         readonly deletionRequest: import('../workspace-deletion-request.js').WorkspaceDeletionRequestRecord;
         readonly admission?: RecoveryExecution;
       }
-): readonly WorkspaceBlocker[] {
+): Promise<readonly WorkspaceBlocker[]> {
+  let native: Awaited<ReturnType<typeof readNativeWorkspaceObstructions>>;
+  try {
+    native = await readNativeWorkspaceObstructions(
+      input,
+      'deletionRequest' in selected ? true : undefined
+    );
+  } catch {
+    return [{ kind: 'unavailable', reason: 'unavailable', actions: [] }];
+  }
   if ('deletionRequest' in selected) {
     const { coreDb, workspaceId } = input;
     const deletion = selected.deletionRequest;
@@ -368,7 +324,7 @@ export function readWorkspaceRecoveryBlockers(
     )
       return [{ kind: 'unavailable', reason: 'unavailable', actions: [] }];
     if (existsSync(join(coreDb.dataRoot, 'workspaces', workspaceId)))
-      return readWorkspaceBlockerFacts(input, selected.admission);
+      return readWorkspaceBlockerFacts(input, native, selected.admission);
     if (
       registry.status !== 'deleted' ||
       unresolvedRecoveryExecutions(coreDb, workspaceId).some(
@@ -386,7 +342,6 @@ export function readWorkspaceRecoveryBlockers(
       if (coreDb.sqlite.prepare(sql).get(workspaceId))
         return [{ kind: 'unavailable', reason: 'unavailable', actions: [] }];
     try {
-      const native = readNativeWorkspaceObstructions(coreDb, workspaceId, true);
       if (
         native.unproved ||
         native.sessions.length ||
@@ -449,12 +404,13 @@ export function readWorkspaceRecoveryBlockers(
       return [{ kind: 'unavailable', reason: 'unavailable', actions: [] }];
     return [];
   }
-  return readWorkspaceBlockerFacts(input, current, captureId);
+  return readWorkspaceBlockerFacts(input, native, current, captureId);
 }
 
 /** One authoritative census serves ordinary and exact-recovery lifecycle inspection. */
 function readWorkspaceBlockerFacts(
   input: Parameters<typeof readBlockers>[0],
+  native: Awaited<ReturnType<typeof readNativeWorkspaceObstructions>>,
   selected?: RecoveryExecution,
   captureId?: string
 ): readonly WorkspaceBlocker[] {
@@ -611,11 +567,7 @@ function readWorkspaceBlockerFacts(
         candidate.threadId
       );
     }
-    const native = readNativeWorkspaceObstructions(
-      coreDb,
-      workspaceId,
-      input.operation !== undefined && input.operation !== 'capture'
-    );
+
     const activeAttempts = coreIds(
       "SELECT attempt_id FROM scheduler_execution_attempts WHERE workspace_id=? AND phase<>'closed'"
     );
@@ -831,7 +783,7 @@ export interface WorkspaceBackupStageInput extends WorkspaceBackupVerificationIn
     readonly dataRoot: string;
     readonly source: SnapshotSource;
     /** Original-byte acquisition only; Main already holds admission for capture replay. */
-    readonly acquireSource?: () => () => void;
+    readonly acquireSource?: () => Promise<() => void>;
   };
   readonly candidateRoot: string;
   readonly expectedWorkspaceId: string;
@@ -1963,7 +1915,7 @@ async function runWorkspaceCapture(
               captureWorkerActive!.workspaceId = targetWorkspaceId;
               reply = 0;
               if (isScopeAdmitted(live.dataRoot, 'workspace', targetWorkspaceId)) {
-                const candidate = getControlStoreWorkerClient().tryFreezeWorkspace(
+                const candidate = await getControlStoreWorkerClient().tryFreezeWorkspace(
                   live.dataRoot,
                   targetWorkspaceId,
                   () =>
@@ -2012,14 +1964,14 @@ async function runWorkspaceCapture(
                     live.dataRoot,
                     targetWorkspaceId
                   );
-                  const workspaceBlockers = (): readonly WorkspaceBlocker[] =>
+                  const workspaceBlockers = () =>
                     readBlockers({
                       ...live,
                       workspaceId: targetWorkspaceId,
                       operation: 'capture',
                     });
-                  const captureBlockers = (): readonly WorkspaceBlocker[] => {
-                    const blockers = workspaceBlockers();
+                  const captureBlockers = async (): Promise<readonly WorkspaceBlocker[]> => {
+                    const blockers = await workspaceBlockers();
                     // A destructive caller keeps its existing freeze/blockers, not a new stop permission.
                     if (live.freezeOwner && hasWorkspaceMcpData(live.dataRoot, targetWorkspaceId))
                       return [
@@ -2057,7 +2009,7 @@ async function runWorkspaceCapture(
                   // Scheduled selection can go stale while the capture Worker prepares. Recheck
                   // idleness before closing admission; foreground work must finish its next step.
                   const idle = automatic
-                    ? getControlStoreWorkerClient().tryFreezeWorkspace(
+                    ? await getControlStoreWorkerClient().tryFreezeWorkspace(
                         live.dataRoot,
                         targetWorkspaceId,
                         workspaceBlockers
@@ -2067,7 +2019,7 @@ async function runWorkspaceCapture(
                   if (idle && idle.status !== 'frozen') {
                     admission = idle;
                   } else if (live.freezeOwner) {
-                    const blockers = captureBlockers();
+                    const blockers = await captureBlockers();
                     admission = blockers.length
                       ? { status: 'blocked', blockers }
                       : live.freezeOwner;
@@ -2075,14 +2027,14 @@ async function runWorkspaceCapture(
                     producerDrain ||
                     hasWorkspaceMcpData(live.dataRoot, targetWorkspaceId)
                   ) {
-                    const priorBlockers = workspaceBlockers();
+                    const priorBlockers = await workspaceBlockers();
                     admission = priorBlockers.length
                       ? { status: 'blocked', blockers: priorBlockers }
                       : await getControlStoreWorkerClient().tryFreezeWorkspaceAfterDrain(
                           live.dataRoot,
                           targetWorkspaceId,
                           async () => {
-                            const blockers = workspaceBlockers();
+                            const blockers = await workspaceBlockers();
                             if (blockers.length) return blockers;
                             if (hasWorkspaceMcpData(live.dataRoot, targetWorkspaceId))
                               await quiesceWorkspaceMcpData(live.dataRoot, targetWorkspaceId);
@@ -2091,7 +2043,7 @@ async function runWorkspaceCapture(
                           captureBlockers
                         );
                   } else {
-                    admission = getControlStoreWorkerClient().tryFreezeWorkspace(
+                    admission = await getControlStoreWorkerClient().tryFreezeWorkspace(
                       live.dataRoot,
                       targetWorkspaceId,
                       captureBlockers
@@ -3321,7 +3273,7 @@ function workspaceSnapshotLocalSource(
   return {
     dataRoot: owned.dataRoot,
     source: { kind: 'local-snapshot' as const, ...input },
-    acquireSource: () => {
+    acquireSource: async () => {
       let release = enterWorkspaceMutationGate(
         getControlStoreWorkerClient(),
         owned.dataRoot,
@@ -3354,7 +3306,7 @@ function workspaceSnapshotLocalSource(
           throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409, {
             details: { workspaceId: input.workspaceId, retryable: true },
           });
-        const freeze = resumeWorkspaceCaptureOwner(
+        const freeze = await resumeWorkspaceCaptureOwner(
           owned.coreDb,
           input.workspaceId,
           input.backupId,
