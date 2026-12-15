@@ -37,7 +37,7 @@ export function createTaskConversationOperationImplementations(
           store,
           input,
           publicOperationActor(context),
-          (target) => {
+          async (target) => {
             if (
               !dependencies.coreDb ||
               !isWorkspaceOperationAuthorized(
@@ -48,8 +48,22 @@ export function createTaskConversationOperationImplementations(
               )
             )
               return { availability: 'unavailable', reason: 'steer_not_authorized' };
+            const observed = await dependencies.turnExecutor?.readSteerAvailability?.(
+              store,
+              target
+            );
+            await context.recheckAdmission?.();
+            if (
+              !isWorkspaceOperationAuthorized(
+                dependencies.coreDb,
+                publicOperationActor(context),
+                target.workspaceId,
+                { policyOperation: 'turn.run', mutating: true }
+              )
+            )
+              return { availability: 'unavailable', reason: 'steer_not_authorized' };
             return (
-              dependencies.turnExecutor?.readSteerAvailability?.(store, target) ?? {
+              observed ?? {
                 availability: 'unavailable',
                 reason: 'steer_capability_unavailable',
               }

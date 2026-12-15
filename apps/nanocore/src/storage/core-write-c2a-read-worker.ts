@@ -60,6 +60,7 @@ import {
   nanoHostIncarnationIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
 import {
+  hasRc2SandboxParticipantClaim,
   hasStoppedParticipantRun,
   inspectNanoHostHarnessContinuity,
   readConsumedNanoHostHarnessResult,
@@ -189,6 +190,7 @@ import {
   hasLiveSandboxTurnReservation,
   hasParticipantLaunchOriginalCommit,
   readParticipantRunReservation,
+  readSandboxTurnAdmission,
   releasedPreT1Bind,
 } from './sandbox-turn-admission-reads.js';
 import { serverWorkProductQueries } from './server-thread-records.js';
@@ -245,7 +247,67 @@ const userQueries = {
     };
   },
 } as const;
+function residentLaunches(sqlite: Database.Database, sandboxBindingRef: string) {
+  return drizzle(sqlite)
+    .values<string[]>(sql`SELECT p.launch_id FROM participant_launches p
+          JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
+          WHERE s.sandbox_binding_ref=${sandboxBindingRef} AND p.state IN ('claimed','closing')`)
+    .flat();
+}
 const localOwnerQueries = {
+  'nanohost.resident-launches': residentLaunches,
+  'nanohost.run-reservation': readParticipantRunReservation,
+  'nanohost.run-admission': readSandboxTurnAdmission,
+  'nanohost.previous-session': (
+    sqlite: Database.Database,
+    input: {
+      launchId: string;
+      packageSnapshotId: string;
+      sandboxBindingRef: string;
+      runtimeTargetId: string;
+      originPhysicalEpoch: string;
+    }
+  ) =>
+    drizzle(sqlite).get<{ attemptId: string; packageSnapshotId: string }>(sql`
+              SELECT attempt_id AS attemptId, package_snapshot_id AS packageSnapshotId
+              FROM worker_backend_sessions w WHERE launch_id=${input.launchId}
+                AND package_snapshot_id<>${input.packageSnapshotId}
+                AND sandbox_binding_ref=${input.sandboxBindingRef}
+                AND runtime_target_id=${input.runtimeTargetId}
+                AND origin_physical_epoch=${input.originPhysicalEpoch}
+                AND NOT EXISTS (${releasedPreT1Bind(sql`w.attempt_id`)})
+              ORDER BY created_at DESC, attempt_id DESC LIMIT 1`),
+  'nanohost.handle-evidence': (
+    sqlite: Database.Database,
+    input: {
+      harnessHandleId: string;
+      harnessInstanceId: string;
+      launchId: string;
+      workspaceId: string;
+      threadId: string;
+    }
+  ) => {
+    const row = sqlite
+      .prepare(`SELECT schema_version AS schemaVersion,runtime_env_check_versions_json AS versions,
+      inference_loopback_credential_digest AS inference,capability_loopback_credential_digest AS capability
+      FROM harness_handles WHERE harness_handle_id=? AND harness_instance_id=? AND launch_id=? AND workspace_id=? AND thread_id=?`)
+      .get(
+        input.harnessHandleId,
+        input.harnessInstanceId,
+        input.launchId,
+        input.workspaceId,
+        input.threadId
+      ) as
+      | {
+          schemaVersion: unknown;
+          versions: string | null;
+          inference: string | null;
+          capability: string | null;
+        }
+      | undefined;
+    if (row) readRetainedV1(row, () => row);
+    return row;
+  },
   'nanohost.create-intent': (sqlite: Database.Database, exactRequestId: string) => {
     const original = readDurableOriginalCommitByKey(sqlite, `create:${exactRequestId}`);
     if (!original) return null;
@@ -887,7 +949,140 @@ function hasCleanupClaim({ core, sqlite }: NativeCorePair, attemptId: string) {
   return ['cleanup-pending', 'cleanup-failed'].includes(session.state) && !!proof.cleanupOccurrence;
 }
 
+function submittedAttempt({ core, sqlite }: NativeCorePair, attemptId: string) {
+  const original = readRetainedNanoHostSubmission(core, attemptId);
+  if (!original) throw new Error('Missing original NanoHost submission.');
+  return readNanoHostRecoveryLease(sqlite, original.lease).attempt;
+}
 const pairedQueries = {
+  'nanohost.core-steer': (
+    pair: NativeCorePair,
+    target: {
+      workspaceId: string;
+      threadId: string;
+      turnId: string;
+      attemptId: string;
+      harnessInstanceId: string;
+      harnessHandleId: string;
+      launchId: string;
+    },
+    inspectSlot: boolean
+  ) => {
+    const { core, sqlite } = pair;
+    const native = submittedAttempt(pair, target.attemptId);
+    const row = drizzle(
+      sqlite
+    ).get(sql`SELECT b.schema_version AS bindingVersion,h.schema_version AS harnessVersion,
+      h.lifecycle_state AS lifecycle,h.drain_state AS drain,
+      h.operation_state AS state,h.result_fingerprint AS fingerprint,
+      CASE WHEN length(CAST(h.result_json AS BLOB))<=65536 THEN h.result_json ELSE NULL END AS result,
+      h.result_json IS NOT NULL AS hasResult
+      FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
+      WHERE b.harness_handle_id=${target.harnessHandleId} AND b.harness_instance_id=${target.harnessInstanceId} AND b.launch_id=${target.launchId}
+        AND b.workspace_id=${target.workspaceId} AND b.thread_id=${target.threadId} AND b.occupied_turn_id=${target.turnId} AND b.occupied_attempt_id=${target.attemptId} AND b.occupied_turn_id IS NOT NULL`) as
+      | {
+          bindingVersion: number;
+          harnessVersion: number;
+          lifecycle: string;
+          drain: string;
+          state: string;
+          fingerprint: string | null;
+          result: string | null;
+          hasResult: number;
+        }
+      | undefined;
+    if (!row) return { native, binding: null };
+    const { result, ...binding } = row;
+    let consumed = false;
+    if (inspectSlot && result && ['idle', 'settled'].includes(binding.state)) {
+      const {
+        consumption: _consumption,
+        consumerContext: _context,
+        ...envelope
+      } = JSON.parse(result);
+      consumed = !!readConsumedNanoHostHarnessResult(core, envelope, { sqlite });
+    }
+    return { native, binding: { ...binding, resultAvailable: !!result, consumed } };
+  },
+  'nanohost.core-submitted-attempt': submittedAttempt,
+  'nanohost.core-carriage': (
+    pair: NativeCorePair,
+    input: {
+      harnessInstanceId: string;
+      bindingRef: string;
+      operationId: string;
+      sequence: number;
+      harnessHandleId: unknown;
+      launchId: unknown;
+      original: Parameters<typeof readSandboxTurnAdmission>[1] | null;
+      launch: {
+        workspaceId: string;
+        incarnationId: string;
+        sandboxBindingRef: string;
+        storageRef: string;
+        launchId: string;
+        bindingId: string;
+        originalLaunchRef?: string;
+        submittedId: string | null;
+      } | null;
+    }
+  ) => {
+    const { core, sqlite } = pair;
+    const currentBinding = drizzle(
+      sqlite
+    ).get(sql`SELECT h.schema_version AS schemaVersion, b.schema_version AS bindingSchemaVersion,
+          h.lifecycle_state AS harnessState,
+          h.drain_state AS harnessDrain, s.lifecycle_state AS sandboxState,
+          s.health_state AS sandboxHealth, s.drain_state AS sandboxDrain, s.cleanup_state AS sandboxCleanup
+          FROM harness_instance_records h JOIN harness_handles b
+            ON b.harness_instance_id = h.harness_instance_id
+          JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
+          WHERE h.harness_instance_id = ${input.harnessInstanceId} AND h.harness_binding_ref = ${input.bindingRef} AND h.operation_id = ${input.operationId} AND h.operation_sequence = ${input.sequence}
+            AND h.operation_state = 'dispatched' AND b.harness_handle_id = ${input.harnessHandleId}
+            AND b.launch_id = ${input.launchId}`) as
+      | {
+          schemaVersion: unknown;
+          bindingSchemaVersion: unknown;
+          harnessState: string;
+          harnessDrain: string;
+          sandboxState: string;
+          sandboxHealth: string;
+          sandboxDrain: string;
+          sandboxCleanup: string;
+        }
+      | undefined;
+    const proof = input.original ? readSandboxTurnAdmission(sqlite, input.original) : null;
+    const launch = input.launch;
+    if (!launch) return { proof, currentBinding, admission: null };
+    const workspace = readWorkspaceLifecycle(core.sqlite, launch.workspaceId);
+    if (
+      workspace?.state !== 'active' ||
+      workspace.generation === null ||
+      !hasRc2SandboxParticipantClaim(
+        { sqlite },
+        {
+          workspaceId: launch.workspaceId,
+          dbGeneration: workspace.generation,
+          incarnationId: launch.incarnationId,
+          launchId: launch.launchId,
+          bindingId: launch.bindingId,
+          harnessInstanceId: input.harnessInstanceId,
+          ...(launch.originalLaunchRef ? { originalLaunchRef: launch.originalLaunchRef } : {}),
+        }
+      )
+    )
+      throw new Error('NanoHost carriage requires the original rc2 participant claim.');
+    return {
+      proof,
+      currentBinding,
+      admission: {
+        resident: residentLaunches(sqlite, launch.sandboxBindingRef).includes(launch.launchId),
+        storage: getWorkerStorageBinding({ sqlite }, { storageRef: launch.storageRef }),
+        native: launch.submittedId ? submittedAttempt(pair, launch.submittedId) : null,
+        generation: workspace.generation,
+      },
+    };
+  },
   'nanohost.core-harness-slot': (
     { core, sqlite }: NativeCorePair,
     input: Parameters<typeof readNanoHostHarnessSlot>[2]

@@ -37,7 +37,7 @@ import {
   hasCleanedParticipantWholeStopProof,
   readDurableOriginalCommitByKey,
 } from '../storage/lifecycle-commit-p03.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+
 import type { NanoHostWorkspaceCleanupProof } from '../storage/nanohost-recovery-codecs.js';
 import type {
   bindIdleParticipantInTransaction,
@@ -1140,7 +1140,7 @@ export function fenceNanoHostSandboxRuntime(
 export function inspectNanoHostHarnessContinuity(
   coreDb: CoreDb,
   input: InspectNanoHostHarnessContinuityInput,
-  owner?: NanoHostHarnessDb
+  owner: NanoHostHarnessDb
 ): NanoHostHarnessContinuityInspection | null {
   requireIdentity(input.launchId, 'AgentSession');
   requireIdentity(input.threadId, 'Thread');
@@ -1242,7 +1242,7 @@ export function inspectNanoHostHarnessContinuity(
           readonly workspaceId: string;
         }
       | undefined;
-  const row = owner ? read(owner.sqlite) : requireNanoHostObservation(coreDb, read);
+  const row = read(owner.sqlite);
   if (!row) {
     if (hasActiveLease) {
       throw new Error('NanoHost AgentSession has a live lease without its durable binding.');
@@ -4037,7 +4037,7 @@ function readConsumedNanoHostSessionOpen(
 export function readConsumedNanoHostHarnessResult(
   coreDb: CoreDb,
   result: NanoHostHarnessResult,
-  owner?: NanoHostHarnessDb
+  owner: NanoHostHarnessDb
 ): {
   readonly operations: readonly NanoHostHarnessOperation[];
   readonly receiver: { readonly workspaceId: string; readonly threadId: string } | null;
@@ -4047,15 +4047,11 @@ export function readConsumedNanoHostHarnessResult(
   } | null;
 } | null {
   const incoming = HarnessResultEnvelopeReaderSchema.parse(result);
-  const harness = owner
-    ? requireHarness(owner, incoming.harnessInstanceId)
-    : requireNanoHostObservation(coreDb, (sqlite) =>
-        requireHarness({ sqlite }, incoming.harnessInstanceId)
-      );
+  const harness = requireHarness(owner, incoming.harnessInstanceId);
   const receipt = readRetainedHarnessResult(harness);
   if (
     !receipt ||
-    ((!owner || !receipt.retained.preBindReceipt) &&
+    (!receipt.retained.preBindReceipt &&
       readCoreHarnessConsumption(coreDb, {
         harnessBindingRef: harness.harness_binding_ref,
         operationId: receipt.result.operationId,
