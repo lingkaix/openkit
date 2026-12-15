@@ -1,7 +1,10 @@
 import { lstatSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import type { MessagePort } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { ControlStoreDecisionCutpoint } from './control-store.js';
 import {
   ControlStoreBusyError,
@@ -1429,6 +1432,42 @@ function withOptionalPeerRead<Value>(
   }
 }
 
+function readControlExecutionOwnerFromCoreSqlite(
+  coreSqlite: Database.Database,
+  executionId: string
+):
+  | { readonly kind: 'server' }
+  | { readonly kind: 'workspace'; readonly workspaceId: string }
+  | null {
+  const orm = drizzle(coreSqlite);
+  const hasTable =
+    orm.get(
+      sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'control_executions'`
+    ) !== undefined;
+  if (!hasTable) return null;
+  const row = orm.get<{ readonly ownerJson: string }>(sql`
+    SELECT owner_json AS ownerJson
+    FROM control_executions
+    WHERE id = ${executionId}
+    LIMIT 1
+  `);
+  if (!row) return null;
+  try {
+    const parsed = JSON.parse(row.ownerJson) as Record<string, unknown>;
+    if (parsed.kind === 'server') return { kind: 'server' };
+    if (
+      parsed.kind === 'workspace' &&
+      typeof parsed.workspaceId === 'string' &&
+      parsed.workspaceId.length > 0
+    ) {
+      return { kind: 'workspace', workspaceId: parsed.workspaceId };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /** Verifies Core's committed image handoff before Native records a prepared-image receipt (WB3 / RB04 / RB05). */
 export function isCoreCommittedImageHandoffValid(
   openPeerRead: OpenReadOnlyPeerFn,
@@ -1455,42 +1494,62 @@ export function isCoreCommittedImageHandoffValid(
     readonly stepId: string;
   }
 ): boolean {
-  const coreCheck = withOptionalPeerRead(openPeerRead, coreDbPath(dataRoot), (coreSqlite) => ({
-    outbox: readHostNativeHandoffOutboxRow(
+  const coreCheck = withOptionalPeerRead(openPeerRead, coreDbPath(dataRoot), (coreSqlite) => {
+    const outbox = readHostNativeHandoffOutboxRow(
       coreSqlite,
       targetId,
       settlement.requestId,
       'image-prepared'
-    ),
-    desired: readNanoHostDesiredObject(coreSqlite, targetId, settlement.requestId),
-  }));
+    );
+    const desired = readNanoHostDesiredObject(coreSqlite, targetId, settlement.requestId);
+    const rawExpected =
+      (outbox?.projection?.originalExecutionRef as Record<string, unknown> | undefined) ??
+      (desired?.settlementMeta?.originalExecutionRef as Record<string, unknown> | undefined);
+    const expectedExecutionId =
+      rawExpected &&
+      typeof rawExpected === 'object' &&
+      !Array.isArray(rawExpected) &&
+      typeof rawExpected.executionId === 'string'
+        ? rawExpected.executionId
+        : null;
+    const expectedExecutionOwner =
+      expectedExecutionId !== null
+        ? readControlExecutionOwnerFromCoreSqlite(coreSqlite, expectedExecutionId)
+        : null;
+    return { outbox, desired, expectedExecutionOwner };
+  });
   // RB04: Fail closed whenever Core decision or desired object is missing or unreadable.
   if (!coreCheck.ok || coreCheck.value.desired === null) {
     return false;
   }
-  const { outbox, desired } = coreCheck.value;
+  const { outbox, desired, expectedExecutionOwner } = coreCheck.value;
   const expectedDigest =
     settlement.outcome.kind === 'success'
       ? settlement.outcome.imageDigest
       : 'failure:effect_failed';
   const meta = desired.settlementMeta ?? {};
-  // UB8 / R10: When Core's handoff/meta carries an originalExecutionRef, Native MUST verify that
-  // the caller's originalExecution matches it (fail closed on missing or mismatched execution/step).
+  // C9 (A12 / UB8 / BR9 / BR17 / R10): Compare COMPLETE execution identity (`executionId`,
+  // `stepId`, and committed `owner`). When Core has no original execution, a caller-supplied
+  // execution MUST be refused; when Core has one, missing or mismatched owner/execution/step fails closed.
   const executionMatches = (proj: Record<string, unknown>): boolean => {
     const rawExpected = proj.originalExecutionRef ?? meta.originalExecutionRef;
-    if (rawExpected === undefined || rawExpected === null) return true;
+    if (rawExpected === undefined || rawExpected === null) {
+      return originalExecution === undefined;
+    }
     if (typeof rawExpected !== 'object' || Array.isArray(rawExpected)) return false;
     const expectedRef = rawExpected as Record<string, unknown>;
     if (
       typeof expectedRef.executionId !== 'string' ||
       typeof expectedRef.stepId !== 'string' ||
-      !originalExecution
+      !originalExecution ||
+      expectedExecutionOwner === null
     ) {
       return false;
     }
     return (
       originalExecution.execution.executionId === expectedRef.executionId &&
-      originalExecution.stepId === expectedRef.stepId
+      originalExecution.stepId === expectedRef.stepId &&
+      isDeepStrictEqual(originalExecution.execution.owner, expectedExecutionOwner)
     );
   };
   // RB05: Verify FULL committed build/acquire input projection as well as output digest.

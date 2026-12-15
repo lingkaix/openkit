@@ -57,6 +57,7 @@ interface ReceiptPruneHorizon {
   readonly prunedThroughSeq: number;
   readonly prunedThroughMs: number;
   readonly pruneGeneration: number;
+  readonly hasPriorReceipts?: boolean | undefined;
 }
 
 /** Exact in-transaction receipt lookup outcome before mutating domain rows (A-P5, B-P4, D4, I6). */
@@ -243,7 +244,8 @@ export function readReceiptPruneHorizon(sqlite: Database.Database): ReceiptPrune
   if (!hasReceiptOwnerTable(sqlite, 'receipt_prune_horizon')) {
     return null;
   }
-  const row = drizzle(sqlite).get<{
+  const orm = drizzle(sqlite);
+  const row = orm.get<{
     readonly prunedThroughSeq: number;
     readonly prunedThroughMs: number;
     readonly pruneGeneration: number;
@@ -254,13 +256,33 @@ export function readReceiptPruneHorizon(sqlite: Database.Database): ReceiptPrune
     FROM receipt_prune_horizon
     WHERE id = 1
   `);
+  const hasPriorReceipts =
+    (row?.pruneGeneration ?? 0) > 0 ||
+    (hasReceiptOwnerTable(sqlite, 'idempotency_requests') &&
+      orm.get(sql`
+        SELECT 1 FROM idempotency_requests
+        WHERE command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME}
+        LIMIT 1
+      `) !== undefined) ||
+    (hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits') &&
+      orm.get(sql`
+        SELECT 1 FROM lifecycle_original_commits
+        WHERE object_name = 'CoreWriteReceipt'
+        LIMIT 1
+      `) !== undefined);
   if (!row) {
-    return { prunedThroughSeq: 0, prunedThroughMs: 0, pruneGeneration: 0 };
+    return {
+      prunedThroughSeq: 0,
+      prunedThroughMs: 0,
+      pruneGeneration: 0,
+      hasPriorReceipts,
+    };
   }
   return {
     prunedThroughSeq: row.prunedThroughSeq,
     prunedThroughMs: row.prunedThroughMs,
     pruneGeneration: row.pruneGeneration,
+    hasPriorReceipts,
   };
 }
 

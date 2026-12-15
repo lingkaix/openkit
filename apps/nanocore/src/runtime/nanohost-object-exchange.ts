@@ -1045,7 +1045,9 @@ export function createNanoHostObjectExchange(
       readonly originalKey?: CoreWriteOriginalKey | undefined;
       readonly observedAt?: string | undefined;
     }
-  ): Promise<ControlNanoHostDesiredObjectsResult> {
+  ): Promise<
+    ControlNanoHostDesiredObjectsResult | { readonly kind: 'committed-reply-not-retained' }
+  > {
     const effectiveReadiness = options?.readinessFrozen
       ? (options.readiness ?? null)
       : (options?.readiness ?? deps.readCurrentReadiness());
@@ -1105,6 +1107,9 @@ export function createNanoHostObjectExchange(
         if (submitted.ok) {
           const rawValue = submitted.value.result;
           if (rawValue === null) {
+            if (submitted.ack?.replyNotRetained === true) {
+              return { kind: 'committed-reply-not-retained' };
+            }
             throw new NanoHostObjectExchangeError(
               500,
               'nanohost_object_protocol_fault',
@@ -1202,6 +1207,9 @@ export function createNanoHostObjectExchange(
     });
     const raw = rawOutcome.result;
     if (raw === null) {
+      if (rawOutcome.replyNotRetained) {
+        return { kind: 'committed-reply-not-retained' };
+      }
       throw new NanoHostObjectExchangeError(
         500,
         'nanohost_object_protocol_fault',
@@ -1443,6 +1451,13 @@ export function createNanoHostObjectExchange(
           observedAt: now(),
         }
       );
+      if (result.kind === 'committed-reply-not-retained') {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_reply_not_retained',
+          'Host desired-object mutation committed previously, but its reply payload was not retained.'
+        );
+      }
       return result.revision;
     } catch (error) {
       translateRefusal(error);
@@ -1519,6 +1534,13 @@ export function createNanoHostObjectExchange(
           },
         }
       );
+      if (result.kind === 'committed-reply-not-retained') {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_reply_not_retained',
+          'Host desired-object mutation committed previously, but its reply payload was not retained.'
+        );
+      }
       return result.revision;
     } catch (error) {
       translateRefusal(error);
@@ -1871,6 +1893,13 @@ export function createNanoHostObjectExchange(
         },
         { readiness, readinessFrozen: true, deadline: exchangeDeadline, observedAt }
       );
+      if (reply.kind === 'committed-reply-not-retained') {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_reply_not_retained',
+          'Host desired-object sync committed previously, but its reply payload was not retained.'
+        );
+      }
       if (reply.kind !== 'apply-sync') {
         throw new NanoHostObjectExchangeError(
           500,
@@ -2848,6 +2877,13 @@ export function createNanoHostObjectExchange(
           observedAt: now(),
         }
       ).catch((error) => translateRefusal(error));
+      if (reply.kind === 'committed-reply-not-retained') {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_reply_not_retained',
+          'Host Sandbox admission committed previously, but its reply payload was not retained.'
+        );
+      }
       if (reply.kind !== 'admit-sandbox-allocation') {
         throw new NanoHostObjectExchangeError(
           500,

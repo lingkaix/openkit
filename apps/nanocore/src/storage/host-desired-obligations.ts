@@ -13,6 +13,7 @@ import {
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+  CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
   CORE_SANDBOX_ALLOCATION_EXECUTION_DEFINITION,
   CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
   executionJournalProcessWitness,
@@ -279,7 +280,8 @@ export function isImageDesiredObjectAlreadyObservable(db: CoreDb, ref: Execution
 function readImageAcquireStepFromMeta(
   db: CoreDb,
   meta: Record<string, unknown> | null,
-  expectedObjectId?: string
+  expectedObjectId?: string,
+  expectedTargetId?: string
 ): {
   readonly root: ReturnType<typeof readExecutionJournalRoot>;
   readonly step: ReturnType<typeof readExecutionJournalInvocation>;
@@ -300,8 +302,23 @@ function readImageAcquireStepFromMeta(
   if (!hasControlExecution(db, rawRef.executionId)) return null;
   const execution = { owner: { kind: 'server' as const }, executionId: rawRef.executionId };
   const root = readExecutionJournalRoot(db, execution);
+  // C6 (A6 / BR15 / R8): Verify the referenced step is genuinely a Core `image.acquire`
+  // occurrence for this exact object and target — caller metadata can NEVER cancel a foreign kind.
+  if (root.definitionVersion !== CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION) {
+    return null;
+  }
   const step = readExecutionJournalInvocation(db, { execution, stepId: rawRef.stepId });
+  if (step.carriage.operation !== 'image.acquire') {
+    return null;
+  }
   if (expectedObjectId !== undefined && step.carriage.requestId !== expectedObjectId) {
+    return null;
+  }
+  if (
+    expectedTargetId !== undefined &&
+    step.control.target?.targetId &&
+    step.control.target.targetId !== expectedTargetId
+  ) {
     return null;
   }
   return { root, step };
@@ -352,9 +369,6 @@ function idleDeleteOccurrenceMatchesScope(
   ) {
     return false;
   }
-  if (scope.attemptId && occurrence.original.control.attemptId !== scope.attemptId) {
-    return false;
-  }
   if (
     occurrence.original.control.attemptId &&
     !matchesIdleDeleteScopeRefs(
@@ -362,6 +376,34 @@ function idleDeleteOccurrenceMatchesScope(
       occurrence.original.control.attemptId,
       scope.incarnationId
     )
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function retirementInspectionMatchesScope(
+  original: NonNullable<ReturnType<typeof readRetirementInspectionIntentForSync>>,
+  scope?: {
+    readonly targetId: string;
+    readonly storageRef?: string | undefined;
+    readonly attachmentGeneration?: number | undefined;
+  }
+): boolean {
+  if (!scope) return false;
+  if (original.intent.target.targetId !== scope.targetId) {
+    return false;
+  }
+  if (
+    scope.storageRef === undefined ||
+    scope.storageRef.length === 0 ||
+    original.intent.storageRef !== scope.storageRef
+  ) {
+    return false;
+  }
+  if (
+    scope.attachmentGeneration === undefined ||
+    original.intent.attachmentGeneration !== scope.attachmentGeneration
   ) {
     return false;
   }
@@ -496,9 +538,11 @@ export function createCoreHostObligationHooks(
         return true;
       };
     },
-    hasOpenRetirementInspectionObligation(requestId) {
+    hasOpenRetirementInspectionObligation(requestId, scope) {
       try {
-        return readRetirementInspectionIntentForSync(db, requestId) !== null;
+        const original = readRetirementInspectionIntentForSync(db, requestId);
+        if (!original) return false;
+        return retirementInspectionMatchesScope(original, scope);
       } catch (error) {
         if (error instanceof CoreJournalRefusal) {
           throw new NanoHostDesiredObjectsRefusal('nanohost_object_protocol_fault', error.message);
@@ -506,7 +550,7 @@ export function createCoreHostObligationHooks(
         throw error;
       }
     },
-    cancelOpenRetirementInspectionObligation(requestId, _decision?: DesiredStepTransition) {
+    cancelOpenRetirementInspectionObligation(requestId, _decision?: DesiredStepTransition, scope?) {
       let original: ReturnType<typeof readRetirementInspectionIntentForSync>;
       try {
         original = readRetirementInspectionIntentForSync(db, requestId);
@@ -516,7 +560,7 @@ export function createCoreHostObligationHooks(
         }
         throw error;
       }
-      if (!original) return false;
+      if (!original || !retirementInspectionMatchesScope(original, scope)) return false;
       if (original.root.phase === 'closed' || original.step.state !== 'intent') {
         return original.step.state === 'cancelled';
       }
@@ -819,17 +863,18 @@ export function createCoreHostObligationHooks(
           },
         }
       : {}),
-    hasOpenImageAcquireObligation(meta, expectedObjectId) {
-      const entry = readImageAcquireStepFromMeta(db, meta, expectedObjectId);
+    hasOpenImageAcquireObligation(meta, expectedObjectId, expectedTargetId) {
+      const entry = readImageAcquireStepFromMeta(db, meta, expectedObjectId, expectedTargetId);
       return Boolean(entry && entry.root.phase !== 'closed' && entry.step.state === 'intent');
     },
     cancelOpenImageAcquireObligation(
       meta,
       _observedAt?: string,
       _decision?: DesiredStepTransition,
-      expectedObjectId?: string
+      expectedObjectId?: string,
+      expectedTargetId?: string
     ) {
-      const entry = readImageAcquireStepFromMeta(db, meta, expectedObjectId);
+      const entry = readImageAcquireStepFromMeta(db, meta, expectedObjectId, expectedTargetId);
       if (!entry || entry.root.phase === 'closed' || entry.step.state !== 'intent') {
         return false;
       }
@@ -852,8 +897,8 @@ export function createCoreHostObligationHooks(
       });
       return true;
     },
-    isCancelledImageAcquireStep(meta, expectedObjectId) {
-      const entry = readImageAcquireStepFromMeta(db, meta, expectedObjectId);
+    isCancelledImageAcquireStep(meta, expectedObjectId, expectedTargetId) {
+      const entry = readImageAcquireStepFromMeta(db, meta, expectedObjectId, expectedTargetId);
       return Boolean(entry && entry.step.state === 'cancelled');
     },
     hasOpenCoreSandboxAllocation(createRequestId, occurrence) {

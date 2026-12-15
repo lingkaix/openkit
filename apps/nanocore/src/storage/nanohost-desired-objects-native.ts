@@ -94,10 +94,22 @@ export interface HostDesiredSyncObligationHooks {
     readonly receiptResult: Record<string, unknown>;
     readonly observer: HostDesiredSyncObserver | null;
   }): (() => boolean) | { readonly refused: true; readonly reason: string } | null;
-  hasOpenRetirementInspectionObligation(requestId: string): boolean;
+  hasOpenRetirementInspectionObligation(
+    requestId: string,
+    scope: {
+      readonly targetId: string;
+      readonly storageRef?: string | undefined;
+      readonly attachmentGeneration?: number | undefined;
+    }
+  ): boolean;
   cancelOpenRetirementInspectionObligation?(
     requestId: string,
-    decision?: DesiredStepTransition
+    decision?: DesiredStepTransition,
+    scope?: {
+      readonly targetId: string;
+      readonly storageRef?: string | undefined;
+      readonly attachmentGeneration?: number | undefined;
+    }
   ): boolean;
   prepareRetirementInspectionSettlement(input: {
     readonly requestId: string;
@@ -140,19 +152,22 @@ export interface HostDesiredSyncObligationHooks {
   /** Returns whether the bound Core `image.acquire` step is still open (`intent`, root open) (S3 / B03 / DB03). */
   hasOpenImageAcquireObligation?(
     meta: Record<string, unknown> | null,
-    expectedObjectId?: string
+    expectedObjectId?: string,
+    expectedTargetId?: string
   ): boolean;
   /** Cancels an open bound Core `image.acquire` step at mark-0 or valid `never_started` withdrawal inside the same Core tx (S2 / B18 / D29 / DB03 / DB10). */
   cancelOpenImageAcquireObligation?(
     meta: Record<string, unknown> | null,
     observedAt: string,
     decision?: DesiredStepTransition,
-    expectedObjectId?: string
+    expectedObjectId?: string,
+    expectedTargetId?: string
   ): boolean;
   /** Returns whether the bound Core `image.acquire` step was already cancelled (S2 / B18 / DB03). */
   isCancelledImageAcquireStep?(
     meta: Record<string, unknown> | null,
-    expectedObjectId?: string
+    expectedObjectId?: string,
+    expectedTargetId?: string
   ): boolean;
   /** Returns whether `sandbox-allocation:<createRequestId>` is still open for this exact `(targetId, incarnationId)` (S3/S10 / B20 / D17). */
   hasOpenCoreSandboxAllocation?(
@@ -228,7 +243,8 @@ function loadDesiredObjectDecisionState(input: {
   const obligations: DesiredBoundObligation[] = [];
   if (
     existing.kind === 'image' &&
-    obligationHooks?.hasOpenImageAcquireObligation?.(meta, existing.objectId) === true
+    obligationHooks?.hasOpenImageAcquireObligation?.(meta, existing.objectId, existing.targetId) ===
+      true
   ) {
     obligations.push({
       kind: 'image-acquire',
@@ -259,7 +275,12 @@ function loadDesiredObjectDecisionState(input: {
   }
   if (
     existing.kind === 'storage' &&
-    obligationHooks?.hasOpenRetirementInspectionObligation(existing.objectId) === true
+    obligationHooks?.hasOpenRetirementInspectionObligation(existing.objectId, {
+      targetId: existing.targetId,
+      storageRef: typeof spec.storageRef === 'string' ? spec.storageRef : undefined,
+      attachmentGeneration:
+        typeof spec.attachmentGeneration === 'number' ? spec.attachmentGeneration : undefined,
+    }) === true
   ) {
     obligations.push({
       kind: 'retirement-inspection',
@@ -357,19 +378,26 @@ function runDesiredObjectDecision(
   return decideDesiredObjectTransition(state, event);
 }
 
+/** C7 (A7 / R8 / R10): Single apply-write guard requiring `changes === 1` in the same tx. */
+function assertSingleRowApplyMutation(result: { readonly changes: number }, label: string): void {
+  if (result.changes !== 1) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Desired-object apply mutation (${label}) affected ${result.changes} rows instead of 1.`
+    );
+  }
+}
+
 function persistDesiredObjectRowInsert(
   orm: ReturnType<typeof drizzle>,
   decision: DesiredObjectDecideOutput,
   values: typeof hostDesiredObjects.$inferInsert
 ): void {
   if (decision.disposition === 'refused') return;
-  const result = orm.insert(hostDesiredObjects).values(values).run();
-  if (result.changes !== 1) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Desired object insert for ${values.objectId} affected ${result.changes} rows instead of 1.`
-    );
-  }
+  assertSingleRowApplyMutation(
+    orm.insert(hostDesiredObjects).values(values).run(),
+    `insert host_desired_objects ${values.objectId}`
+  );
 }
 
 function persistDesiredObjectRowUpdate(
@@ -380,19 +408,16 @@ function persistDesiredObjectRowUpdate(
   patch: Partial<typeof hostDesiredObjects.$inferInsert>
 ): void {
   if (decision.disposition === 'refused') return;
-  const result = orm
-    .update(hostDesiredObjects)
-    .set(patch)
-    .where(
-      and(eq(hostDesiredObjects.targetId, targetId), eq(hostDesiredObjects.objectId, objectId))
-    )
-    .run();
-  if (result.changes !== 1) {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Desired object update for ${objectId} affected ${result.changes} rows instead of 1.`
-    );
-  }
+  assertSingleRowApplyMutation(
+    orm
+      .update(hostDesiredObjects)
+      .set(patch)
+      .where(
+        and(eq(hostDesiredObjects.targetId, targetId), eq(hostDesiredObjects.objectId, objectId))
+      )
+      .run(),
+    `update host_desired_objects ${objectId}`
+  );
 }
 
 function applyDesiredAllocationTransition(
@@ -803,21 +828,24 @@ function upsertNativeHandoffOutboxInTx(
     .where(eq(hostNativeHandoffOutbox.handoffId, handoffId))
     .get();
   if (existing) return;
-  orm
-    .insert(hostNativeHandoffOutbox)
-    .values({
-      handoffId,
-      targetId: input.targetId,
-      objectId: input.objectId,
-      handoffKind: input.handoffKind,
-      originalKey: input.originalKey,
-      resultDigest: input.resultDigest,
-      projectionJson: canonicalJsonText(input.projection),
-      state: 'pending',
-      createdAt: input.observedAt,
-      completedAt: null,
-    })
-    .run();
+  assertSingleRowApplyMutation(
+    orm
+      .insert(hostNativeHandoffOutbox)
+      .values({
+        handoffId,
+        targetId: input.targetId,
+        objectId: input.objectId,
+        handoffKind: input.handoffKind,
+        originalKey: input.originalKey,
+        resultDigest: input.resultDigest,
+        projectionJson: canonicalJsonText(input.projection),
+        state: 'pending',
+        createdAt: input.observedAt,
+        completedAt: null,
+      })
+      .run(),
+    `insert host_native_handoff_outbox ${handoffId}`
+  );
 }
 
 const IMMUTABLE_SETTLEMENT_META_KEYS = [
@@ -1003,6 +1031,19 @@ function validateHostDesiredObjectAdmission(
           400
         );
       }
+    }
+    // C8 (A11 / BR8 / R10): Refuse image.build admission whenever its complete prepared-image
+    // handoff projection cannot be constructed durably at admission.
+    if (
+      (spec.operation === 'build' || metaOp === 'image.build') &&
+      (!hasPreparedImageSettlementMeta(settlementMeta ?? null) ||
+        settlementMeta?.operation !== 'image.build')
+    ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Image build desired object ${object.id} requires complete prepared-image handoff projection metadata at admission.`,
+        400
+      );
     }
     // S5 (B08 / D07): Image run admission derives and verifies originEpochId from authoritative Ready Epoch.
     if (authoritativeEpoch !== undefined) {
@@ -1204,16 +1245,19 @@ function storeVerifiedObjectBlob(
     .where(eq(hostObjectBlobs.digest, blob.digest))
     .get();
   if (existing) return;
-  orm
-    .insert(hostObjectBlobs)
-    .values({
-      digest: blob.digest,
-      byteLength: blob.byteLength,
-      contentBase64: blob.contentBase64,
-      createdAt: observedAt,
-      schemaVersion: 1,
-    })
-    .run();
+  assertSingleRowApplyMutation(
+    orm
+      .insert(hostObjectBlobs)
+      .values({
+        digest: blob.digest,
+        byteLength: blob.byteLength,
+        contentBase64: blob.contentBase64,
+        createdAt: observedAt,
+        schemaVersion: 1,
+      })
+      .run(),
+    `insert host_object_blobs ${blob.digest}`
+  );
 }
 
 function pruneUnreferencedObjectBlobs(
@@ -1257,19 +1301,22 @@ function ensureRevisionRow(
     .where(eq(hostDesiredRevisions.targetId, targetId))
     .get();
   if (existing) return existing;
-  orm
-    .insert(hostDesiredRevisions)
-    .values({
-      targetId,
-      revision: 0,
-      lastSyncEpoch: null,
-      lastSyncGeneration: null,
-      lastSyncSeq: null,
-      lastSyncDigest: null,
-      updatedAt: observedAt,
-      schemaVersion: 1,
-    })
-    .run();
+  assertSingleRowApplyMutation(
+    orm
+      .insert(hostDesiredRevisions)
+      .values({
+        targetId,
+        revision: 0,
+        lastSyncEpoch: null,
+        lastSyncGeneration: null,
+        lastSyncSeq: null,
+        lastSyncDigest: null,
+        updatedAt: observedAt,
+        schemaVersion: 1,
+      })
+      .run(),
+    `insert host_desired_revisions ${targetId}`
+  );
   return {
     targetId,
     revision: 0,
@@ -1297,9 +1344,12 @@ function hasPreparedImageSettlementMeta(value: Record<string, unknown> | null): 
   return (
     (value.operation === 'image.acquire' || value.operation === 'image.build') &&
     typeof value.authoredArtifactId === 'string' &&
+    value.authoredArtifactId.length > 0 &&
     value.authoredArtifactVersion === 1 &&
     typeof value.authoredContentDigest === 'string' &&
-    typeof value.inputDigest === 'string'
+    value.authoredContentDigest.length > 0 &&
+    typeof value.inputDigest === 'string' &&
+    value.inputDigest.length > 0
   );
 }
 
@@ -1551,14 +1601,19 @@ function transitionDesiredObjectWithdrawal(input: {
   }
   if (existing.kind === 'image') {
     const hasOpen =
-      obligationHooks?.hasOpenImageAcquireObligation?.(existingMeta, existing.objectId) === true;
+      obligationHooks?.hasOpenImageAcquireObligation?.(
+        existingMeta,
+        existing.objectId,
+        existing.targetId
+      ) === true;
     if (
       !hasOpen ||
       obligationHooks?.cancelOpenImageAcquireObligation?.(
         existingMeta,
         observedAt,
         decision.stepTransitions[0],
-        existing.objectId
+        existing.objectId,
+        existing.targetId
       )
     ) {
       return { targetWant: 'forget', markZeroCancelled: true, decision };
@@ -1566,13 +1621,27 @@ function transitionDesiredObjectWithdrawal(input: {
     return { targetWant: requestedWant, markZeroCancelled: false, decision };
   }
   if (existing.kind === 'storage') {
+    const storageSpec = JSON.parse(existing.specJson) as {
+      readonly storageRef?: unknown;
+      readonly attachmentGeneration?: unknown;
+    };
+    const storageScope = {
+      targetId: existing.targetId,
+      storageRef: typeof storageSpec.storageRef === 'string' ? storageSpec.storageRef : undefined,
+      attachmentGeneration:
+        typeof storageSpec.attachmentGeneration === 'number'
+          ? storageSpec.attachmentGeneration
+          : undefined,
+    };
     const hasOpen =
-      obligationHooks?.hasOpenRetirementInspectionObligation(existing.objectId) === true;
+      obligationHooks?.hasOpenRetirementInspectionObligation(existing.objectId, storageScope) ===
+      true;
     if (
       !hasOpen ||
       obligationHooks?.cancelOpenRetirementInspectionObligation?.(
         existing.objectId,
-        decision.stepTransitions[0]
+        decision.stepTransitions[0],
+        storageScope
       )
     ) {
       return { targetWant: 'forget', markZeroCancelled: true, decision };
@@ -1923,12 +1992,13 @@ function transitionImageDesiredObject(
         preparedSettlements: settlements,
       };
     }
-    return { action: 'discharge', preparedSettlements: settlements };
+    // C6 (A8 / R8): Failure without absent/Stop/Epoch proof never discharges directly to forget.
+    return { action: 'terminal-absent', preparedSettlements: settlements };
   }
 
   if (status.phase === 'unknown') {
     // S3 (B03): An unknown image report cannot forget an open image.acquire step.
-    if (obligationHooks?.hasOpenImageAcquireObligation?.(meta, row.objectId)) {
+    if (obligationHooks?.hasOpenImageAcquireObligation?.(meta, row.objectId, row.targetId)) {
       return { action: 'keep-open' };
     }
     return { action: 'discharge' };
@@ -1936,7 +2006,7 @@ function transitionImageDesiredObject(
 
   if (status.phase === 'absent') {
     // Shared never_started guard (including appliedRevision >= desiredRevision [B19]) already passed.
-    if (obligationHooks?.hasOpenImageAcquireObligation?.(meta, row.objectId)) {
+    if (obligationHooks?.hasOpenImageAcquireObligation?.(meta, row.objectId, row.targetId)) {
       if (
         status.proof.kind === 'never_started' &&
         obligationHooks.cancelOpenImageAcquireObligation
@@ -1949,7 +2019,8 @@ function transitionImageDesiredObject(
                 meta,
                 ctx.observedAt,
                 undefined,
-                row.objectId
+                row.objectId,
+                row.targetId
               ),
           ],
         };
@@ -1973,10 +2044,20 @@ function transitionStorageDesiredObject(
   ctx: DesiredObjectTransitionContext
 ): DesiredObjectStatusTransition {
   const { observer, obligationHooks } = ctx;
-  const spec = JSON.parse(row.specJson) as { readonly operation?: unknown };
+  const spec = JSON.parse(row.specJson) as {
+    readonly operation?: unknown;
+    readonly storageRef?: unknown;
+    readonly attachmentGeneration?: unknown;
+  };
+  const storageScope = {
+    targetId: row.targetId,
+    storageRef: typeof spec.storageRef === 'string' ? spec.storageRef : undefined,
+    attachmentGeneration:
+      typeof spec.attachmentGeneration === 'number' ? spec.attachmentGeneration : undefined,
+  };
   const hasOpenRetirement = Boolean(
     spec.operation === 'inspect' &&
-      obligationHooks?.hasOpenRetirementInspectionObligation(row.objectId)
+      obligationHooks?.hasOpenRetirementInspectionObligation(row.objectId, storageScope)
   );
   const retirementRequired = hasOpenRetirement || meta?.retirementInspection === true;
 
@@ -2037,7 +2118,8 @@ function transitionStorageDesiredObject(
       }
       if (prepared) settlements.push(prepared);
     }
-    return { action: 'discharge', preparedSettlements: settlements };
+    // C6 (A8 / BR6 / R8): `failed` is not release evidence (requires absent, Stop, or Epoch proof).
+    return { action: 'terminal-absent', preparedSettlements: settlements };
   }
   if (status.phase === 'unknown') {
     if (spec.operation === 'inspect' && hasOpenRetirement && obligationHooks) {
@@ -2123,7 +2205,11 @@ function transitionTransferDesiredObject(
     }
     return { action: 'discharge' };
   }
-  if (status.phase === 'failed' || status.phase === 'unknown' || status.phase === 'absent') {
+  if (status.phase === 'failed') {
+    // C6 (A8 / R8): Failure without absent/Stop/Epoch proof never discharges directly to forget.
+    return { action: 'terminal-absent' };
+  }
+  if (status.phase === 'unknown' || status.phase === 'absent') {
     return { action: 'discharge' };
   }
   return { action: 'keep-open' };
@@ -2494,11 +2580,14 @@ export function applyNanoHostDesiredObjectsMutation(
       if (wantAdvances || metaChanged) {
         const nextRevision = wantAdvances ? revRow.revision + 1 : revRow.revision;
         if (wantAdvances) {
-          orm
-            .update(hostDesiredRevisions)
-            .set({ revision: nextRevision, updatedAt: observedAt })
-            .where(eq(hostDesiredRevisions.targetId, input.targetId))
-            .run();
+          assertSingleRowApplyMutation(
+            orm
+              .update(hostDesiredRevisions)
+              .set({ revision: nextRevision, updatedAt: observedAt })
+              .where(eq(hostDesiredRevisions.targetId, input.targetId))
+              .run(),
+            `update host_desired_revisions ${input.targetId}`
+          );
         }
         persistDesiredObjectRowUpdate(
           orm,
@@ -2561,11 +2650,14 @@ export function applyNanoHostDesiredObjectsMutation(
       );
     }
     const nextRevision = admitDecision.nextRevision;
-    orm
-      .update(hostDesiredRevisions)
-      .set({ revision: nextRevision, updatedAt: observedAt })
-      .where(eq(hostDesiredRevisions.targetId, input.targetId))
-      .run();
+    assertSingleRowApplyMutation(
+      orm
+        .update(hostDesiredRevisions)
+        .set({ revision: nextRevision, updatedAt: observedAt })
+        .where(eq(hostDesiredRevisions.targetId, input.targetId))
+        .run(),
+      `update host_desired_revisions ${input.targetId}`
+    );
     persistDesiredObjectRowInsert(orm, admitDecision, {
       targetId: input.targetId,
       objectId: input.object.id,
@@ -2692,11 +2784,14 @@ export function applyNanoHostDesiredObjectsMutation(
     }
     const nextRevision = wantAdvances ? revRow.revision + 1 : revRow.revision;
     if (wantAdvances) {
-      orm
-        .update(hostDesiredRevisions)
-        .set({ revision: nextRevision, updatedAt: observedAt })
-        .where(eq(hostDesiredRevisions.targetId, input.targetId))
-        .run();
+      assertSingleRowApplyMutation(
+        orm
+          .update(hostDesiredRevisions)
+          .set({ revision: nextRevision, updatedAt: observedAt })
+          .where(eq(hostDesiredRevisions.targetId, input.targetId))
+          .run(),
+        `update host_desired_revisions ${input.targetId}`
+      );
     }
     persistDesiredObjectRowUpdate(
       orm,
@@ -3368,32 +3463,38 @@ export function applyNanoHostDesiredObjectsMutation(
     sessionCoordsChanged || anyCoreWrite || nextRevision !== existingRevRow.revision;
   if (revCoordsChanged) {
     if (!existingRevRow) {
-      orm
-        .insert(hostDesiredRevisions)
-        .values({
-          targetId: input.targetId,
-          revision: nextRevision,
-          lastSyncEpoch: inventory.session.physicalEpoch,
-          lastSyncGeneration: inventory.session.connectionGeneration,
-          lastSyncSeq: inventory.seq,
-          lastSyncDigest: syncDigest,
-          updatedAt: observedAt,
-          schemaVersion: 1,
-        })
-        .run();
+      assertSingleRowApplyMutation(
+        orm
+          .insert(hostDesiredRevisions)
+          .values({
+            targetId: input.targetId,
+            revision: nextRevision,
+            lastSyncEpoch: inventory.session.physicalEpoch,
+            lastSyncGeneration: inventory.session.connectionGeneration,
+            lastSyncSeq: inventory.seq,
+            lastSyncDigest: syncDigest,
+            updatedAt: observedAt,
+            schemaVersion: 1,
+          })
+          .run(),
+        `insert host_desired_revisions ${input.targetId}`
+      );
     } else {
-      orm
-        .update(hostDesiredRevisions)
-        .set({
-          revision: nextRevision,
-          lastSyncEpoch: inventory.session.physicalEpoch,
-          lastSyncGeneration: inventory.session.connectionGeneration,
-          lastSyncSeq: inventory.seq,
-          lastSyncDigest: syncDigest,
-          updatedAt: observedAt,
-        })
-        .where(eq(hostDesiredRevisions.targetId, input.targetId))
-        .run();
+      assertSingleRowApplyMutation(
+        orm
+          .update(hostDesiredRevisions)
+          .set({
+            revision: nextRevision,
+            lastSyncEpoch: inventory.session.physicalEpoch,
+            lastSyncGeneration: inventory.session.connectionGeneration,
+            lastSyncSeq: inventory.seq,
+            lastSyncDigest: syncDigest,
+            updatedAt: observedAt,
+          })
+          .where(eq(hostDesiredRevisions.targetId, input.targetId))
+          .run(),
+        `update host_desired_revisions ${input.targetId}`
+      );
     }
     anyCoreWrite = true;
   }
@@ -3579,6 +3680,7 @@ export function reconcileNativeHandoffOutboxInTx(
           resultDigest,
           meta: {
             ...baseMeta,
+            deleteRequestId,
             ...(parsedSpec.success ? { sandboxBindingRef: parsedSpec.data.sandboxBindingRef } : {}),
           },
         }) === true;
@@ -3589,11 +3691,14 @@ export function reconcileNativeHandoffOutboxInTx(
   }
 
   const completedAt = new Date().toISOString();
-  orm
-    .update(hostNativeHandoffOutbox)
-    .set({ state: 'completed', completedAt })
-    .where(eq(hostNativeHandoffOutbox.handoffId, outboxRow.handoffId))
-    .run();
+  assertSingleRowApplyMutation(
+    orm
+      .update(hostNativeHandoffOutbox)
+      .set({ state: 'completed', completedAt })
+      .where(eq(hostNativeHandoffOutbox.handoffId, outboxRow.handoffId))
+      .run(),
+    `complete host_native_handoff_outbox ${outboxRow.handoffId}`
+  );
   const nextMeta: Record<string, unknown> = { ...baseMeta };
   delete nextMeta.pendingNativeHandoff;
   nextMeta.completedNativeHandoff = {
@@ -3606,7 +3711,11 @@ export function reconcileNativeHandoffOutboxInTx(
   let hasOpenObligation = false;
   if (existing.kind === 'image') {
     hasOpenObligation =
-      obligationHooks?.hasOpenImageAcquireObligation?.(nextMeta, existing.objectId) === true;
+      obligationHooks?.hasOpenImageAcquireObligation?.(
+        nextMeta,
+        existing.objectId,
+        existing.targetId
+      ) === true;
   } else if (existing.kind === 'sandbox') {
     const spec = JSON.parse(existing.specJson) as {
       readonly deleteRequestId?: unknown;
@@ -3632,8 +3741,19 @@ export function reconcileNativeHandoffOutboxInTx(
           incarnationId: existing.objectId,
         }) === true);
   } else if (existing.kind === 'storage') {
+    const storageSpec = JSON.parse(existing.specJson) as {
+      readonly storageRef?: unknown;
+      readonly attachmentGeneration?: unknown;
+    };
     hasOpenObligation =
-      obligationHooks?.hasOpenRetirementInspectionObligation(existing.objectId) === true;
+      obligationHooks?.hasOpenRetirementInspectionObligation(existing.objectId, {
+        targetId: existing.targetId,
+        storageRef: typeof storageSpec.storageRef === 'string' ? storageSpec.storageRef : undefined,
+        attachmentGeneration:
+          typeof storageSpec.attachmentGeneration === 'number'
+            ? storageSpec.attachmentGeneration
+            : undefined,
+      }) === true;
   }
   const handoffDecision = runDesiredObjectDecision(
     loadDesiredObjectDecisionState({
@@ -3665,11 +3785,14 @@ export function reconcileNativeHandoffOutboxInTx(
     !hasOpenObligation;
   const nextRevision = shouldForget ? revRow.revision + 1 : revRow.revision;
   if (shouldForget) {
-    orm
-      .update(hostDesiredRevisions)
-      .set({ revision: nextRevision, updatedAt: completedAt })
-      .where(eq(hostDesiredRevisions.targetId, input.targetId))
-      .run();
+    assertSingleRowApplyMutation(
+      orm
+        .update(hostDesiredRevisions)
+        .set({ revision: nextRevision, updatedAt: completedAt })
+        .where(eq(hostDesiredRevisions.targetId, input.targetId))
+        .run(),
+      `update host_desired_revisions ${input.targetId}`
+    );
   }
   persistDesiredObjectRowUpdate(orm, handoffDecision, input.targetId, input.objectId, {
     want: shouldForget ? 'forget' : existing.want,

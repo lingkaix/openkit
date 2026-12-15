@@ -683,6 +683,20 @@ export function createCoreWriteEntry<
       }
     }
   };
+  // C1 (A1 / R6): Single owner for releasing a drained piggybacked ACK batch.
+  // Returns the batch to the queue on EVERY path that does not observe a confirmed final ACK
+  // (fail, complete without final reply, worker exit, post catch, protocol error, error reply).
+  const releasePiggybackedReceiptAcks = (
+    entry: PendingEntry<TRecovery>,
+    committed: boolean
+  ): void => {
+    const batch = entry.piggybackedReceiptAcks;
+    if (!batch) return;
+    entry.piggybackedReceiptAcks = undefined;
+    if (!committed && 'database' in entry.command && typeof entry.command.database === 'string') {
+      requeueReceiptAcks(entry.command.database, batch);
+    }
+  };
   const outstanding = new Map<string, number>();
   const backing = new Map<string | undefined, DatabaseBacking>();
   const backupTickets = new Map<string, CoreWriteDatabaseHold<TRecovery>>();
@@ -852,6 +866,7 @@ export function createCoreWriteEntry<
     input:
       | {
           readonly kind: 'snapshot';
+          readonly trackDatabaseKey?: string | undefined;
           readonly opening: {
             readonly databaseKey: string;
             readonly path: string;
@@ -863,6 +878,7 @@ export function createCoreWriteEntry<
         }
       | {
           readonly kind: 'capture-gate';
+          readonly trackDatabaseKey?: string | undefined;
           readonly opening: {
             readonly databaseKey: string;
             readonly path: string;
@@ -894,27 +910,58 @@ export function createCoreWriteEntry<
         },
     signal?: AbortSignal
   ) => {
-    if (input.kind === 'snapshot') {
-      return readWorkerClient.readSnapshot(input.opening, input.request, signal);
+    const trackKey =
+      input.kind === 'product-readback'
+        ? input.databaseKey
+        : (input.trackDatabaseKey ?? input.opening.databaseKey);
+    const readPromise: Promise<unknown> =
+      input.kind === 'snapshot'
+        ? readWorkerClient.readSnapshot(input.opening, input.request, signal)
+        : input.kind === 'capture-gate'
+          ? readWorkerClient.readCaptureGate(input.opening, input.request, signal)
+          : readWorkerClient.readProductReadback({
+              opening: input.opening,
+              databaseKey: input.databaseKey,
+              originalKey: input.originalKey,
+              inputDigest: input.inputDigest,
+              frozenCommand: input.frozenCommand,
+              expectedProductDigest: input.expectedProductDigest,
+              writerRealEndObserved: input.writerRealEndObserved,
+              attemptStartedAtMs: input.attemptStartedAtMs,
+              deadline: input.deadline,
+            });
+    // C5 (A5 / R7): Single owner registering EVERY product read (snapshot, capture-gate,
+    // cold snapshot, and W8 receipt readback) into the backup drain read set.
+    const trackedOpening = deps.openings.get(trackKey);
+    let transientSet: Set<Promise<unknown>> | undefined;
+    if (trackedOpening) {
+      trackedOpening.inFlightReads.add(readPromise);
+    } else {
+      transientSet = transientInFlightReads.get(trackKey);
+      if (!transientSet) {
+        transientSet = new Set();
+        transientInFlightReads.set(trackKey, transientSet);
+      }
+      transientSet.add(readPromise);
     }
-    if (input.kind === 'capture-gate') {
-      return readWorkerClient.readCaptureGate(input.opening, input.request, signal);
-    }
-    return readWorkerClient.readProductReadback({
-      opening: input.opening,
-      databaseKey: input.databaseKey,
-      originalKey: input.originalKey,
-      inputDigest: input.inputDigest,
-      frozenCommand: input.frozenCommand,
-      expectedProductDigest: input.expectedProductDigest,
-      writerRealEndObserved: input.writerRealEndObserved,
-      attemptStartedAtMs: input.attemptStartedAtMs,
-      deadline: input.deadline,
-    });
+    const releaseRead = () => {
+      if (trackedOpening) {
+        trackedOpening.inFlightReads.delete(readPromise);
+      } else if (transientSet) {
+        transientSet.delete(readPromise);
+        if (transientSet.size === 0 && transientInFlightReads.get(trackKey) === transientSet) {
+          transientInFlightReads.delete(trackKey);
+        }
+      }
+      completeBackupDrain();
+    };
+    void readPromise.then(releaseRead, releaseRead);
+    return readPromise;
   }) as {
     <QueryName extends CoreWriteReadQueryName>(
       input: {
         readonly kind: 'snapshot';
+        readonly trackDatabaseKey?: string | undefined;
         readonly opening: {
           readonly databaseKey: string;
           readonly path: string;
@@ -929,6 +976,7 @@ export function createCoreWriteEntry<
     (
       input: {
         readonly kind: 'capture-gate';
+        readonly trackDatabaseKey?: string | undefined;
         readonly opening: {
           readonly databaseKey: string;
           readonly path: string;
@@ -1307,27 +1355,23 @@ export function createCoreWriteEntry<
     const readerGeneration = ++nextReaderGeneration as ReaderGeneration;
     opening.readerGeneration = readerGeneration;
     opening.activeReaders += 1;
-    const readPromise = submitRead(
-      {
-        kind: 'capture-gate',
-        opening: {
-          databaseKey: opening.command.database,
-          path: opening.path,
-          identity: opening.identity,
-          openingGeneration: opening.openingGeneration,
-          dataRoot: opening.command.dataRoot,
-        },
-        request,
-      },
-      signal
-    );
-    opening.inFlightReads.add(readPromise);
     try {
-      return await readPromise;
+      return await submitRead(
+        {
+          kind: 'capture-gate',
+          opening: {
+            databaseKey: opening.command.database,
+            path: opening.path,
+            identity: opening.identity,
+            openingGeneration: opening.openingGeneration,
+            dataRoot: opening.command.dataRoot,
+          },
+          request,
+        },
+        signal
+      );
     } finally {
-      opening.inFlightReads.delete(readPromise);
       opening.activeReaders = Math.max(0, opening.activeReaders - 1);
-      completeBackupDrain();
     }
   };
 
@@ -1366,9 +1410,7 @@ export function createCoreWriteEntry<
     const readerGeneration = ++nextReaderGeneration as ReaderGeneration;
     opening.readerGeneration = readerGeneration;
     opening.activeReaders += 1;
-    const readPromise = (async (): Promise<
-      AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>
-    > => {
+    try {
       if (request.queryName === 'nanohost.capture-gate') {
         const result = await executeBoundedCaptureGateRead(
           {
@@ -1396,14 +1438,8 @@ export function createCoreWriteEntry<
         },
         signal
       );
-    })();
-    opening.inFlightReads.add(readPromise);
-    try {
-      return await readPromise;
     } finally {
-      opening.inFlightReads.delete(readPromise);
       opening.activeReaders = Math.max(0, opening.activeReaders - 1);
-      completeBackupDrain();
     }
   };
 
@@ -1595,6 +1631,7 @@ export function createCoreWriteEntry<
     const entry = pending.get(id);
     if (entry === undefined) return;
     pending.delete(id);
+    releasePiggybackedReceiptAcks(entry, false);
     entry.productPublication?.detach();
     entry.detachAbort?.();
     entry.detachConnection?.();
@@ -1946,6 +1983,10 @@ export function createCoreWriteEntry<
     }
     const ack: CommandFinalAck = wireAck;
     const entryDbKey = 'database' in entry.command ? entry.command.database : 'control-store';
+    releasePiggybackedReceiptAcks(
+      entry,
+      value.status === 'ok' && ack.acknowledgedReceiptsCommitted === true
+    );
     if (wireCountersDelta) {
       recordCoreWriteWorkerCountersDelta(entryDbKey, wireCountersDelta);
     }
@@ -1953,10 +1994,6 @@ export function createCoreWriteEntry<
       observeDecisionCellWorkerSettlement(entry.stagePlan ?? entry.decisionCell, ack);
     };
     if (entry.callerSettledEarly) {
-      if (entry.piggybackedReceiptAcks && ack.acknowledgedReceiptsCommitted !== true) {
-        requeueReceiptAcks(entryDbKey, entry.piggybackedReceiptAcks);
-      }
-      entry.piggybackedReceiptAcks = undefined;
       if (reconciler.settleLateAckOnce(ack, entry.decisionCell)) {
         emitAckTransitions();
         testSeamsController.emitAck(ack);
@@ -1991,10 +2028,6 @@ export function createCoreWriteEntry<
       return;
     }
     if (value.status === 'error') {
-      if (entry.piggybackedReceiptAcks) {
-        requeueReceiptAcks(entryDbKey, entry.piggybackedReceiptAcks);
-        entry.piggybackedReceiptAcks = undefined;
-      }
       complete(
         value.id,
         undefined,
@@ -2036,10 +2069,11 @@ export function createCoreWriteEntry<
                 )
       );
     } else {
-      if (entry.piggybackedReceiptAcks && ack.acknowledgedReceiptsCommitted !== true) {
-        requeueReceiptAcks(entryDbKey, entry.piggybackedReceiptAcks);
+      if (value.operation === 'open' && 'database' in entry.command) {
+        reconciler.recordDatabaseOpen(entry.command.database, {
+          priorReceiptHistory: value.priorReceiptHistory === true,
+        });
       }
-      entry.piggybackedReceiptAcks = undefined;
       // R6 / RA08 / RA09: Record explicit caller ACK ONLY when final ACK is actually delivered
       // to a live caller (never on lost ACK or killed worker).
       if (
@@ -4495,35 +4529,27 @@ export function createCoreWriteEntry<
       }
       const openingGeneration = 1 as OpeningGeneration;
       const transientKey = `cold-read:${coreKey}:${physical.identity}`;
-      let transientSet = transientInFlightReads.get(coreKey);
-      if (!transientSet) {
-        transientSet = new Set();
-        transientInFlightReads.set(coreKey, transientSet);
-      }
-      const readPromise = readWorkerClient.readSnapshot(
-        {
-          databaseKey: transientKey,
-          path: physical.path,
-          identity: physical.identity,
-          openingGeneration,
-          dataRoot,
-        },
-        {
-          commandClass: 'read',
-          databaseKey: transientKey,
-          expectedOpeningGeneration: openingGeneration,
-          queryName,
-          params,
-          deadline: deadlineFromTimeoutMs(timeoutMs),
-        }
-      );
-      transientSet.add(readPromise);
       try {
-        return await readPromise;
+        return await submitRead({
+          kind: 'snapshot',
+          trackDatabaseKey: coreKey,
+          opening: {
+            databaseKey: transientKey,
+            path: physical.path,
+            identity: physical.identity,
+            openingGeneration,
+            dataRoot,
+          },
+          request: {
+            commandClass: 'read',
+            databaseKey: transientKey,
+            expectedOpeningGeneration: openingGeneration,
+            queryName,
+            params,
+            deadline: deadlineFromTimeoutMs(timeoutMs),
+          },
+        });
       } finally {
-        transientSet.delete(readPromise);
-        if (transientSet.size === 0) transientInFlightReads.delete(coreKey);
-        completeBackupDrain();
         await readWorkerClient
           .drainAndUnregisterOpening(transientKey, openingGeneration)
           .catch(() => undefined);

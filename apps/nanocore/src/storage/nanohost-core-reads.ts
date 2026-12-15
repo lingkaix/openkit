@@ -1354,7 +1354,7 @@ export function matchesNativeImageSettlementReceipt(
   return row.outcome.kind === 'success' && row.outcome.imageDigest === input.resultDigest;
 }
 
-/** Verifies Native SQLite holds committed stop evidence for a `sandbox-runtime` handoff (RB19 / R8). */
+/** Verifies Native SQLite holds committed stop evidence for THIS exact `sandbox-runtime` Delete occurrence (RB19 / R8 / C9 / BR10). */
 export function matchesNativeSandboxStopReceipt(
   nativeSqlite: Database.Database,
   input: {
@@ -1372,8 +1372,11 @@ export function matchesNativeSandboxStopReceipt(
   const row = orm.get<{
     readonly lifecycleState: string;
     readonly sandboxBindingRef: string | null;
+    readonly stopRequestId: string | null;
   }>(sql`
-    SELECT lifecycle_state AS lifecycleState, sandbox_binding_ref AS sandboxBindingRef
+    SELECT lifecycle_state AS lifecycleState,
+           sandbox_binding_ref AS sandboxBindingRef,
+           stop_request_id AS stopRequestId
     FROM sandbox_runtime_records
     WHERE sandbox_runtime_id = ${input.objectId}
     LIMIT 1
@@ -1383,6 +1386,13 @@ export function matchesNativeSandboxStopReceipt(
     typeof input.meta.sandboxBindingRef !== 'string' ||
     input.meta.sandboxBindingRef.length === 0
   ) {
+    return false;
+  }
+  const expectedDeleteRequestId =
+    typeof input.meta.deleteRequestId === 'string' && input.meta.deleteRequestId.length > 0
+      ? input.meta.deleteRequestId
+      : null;
+  if (expectedDeleteRequestId === null || row.stopRequestId !== expectedDeleteRequestId) {
     return false;
   }
   return row.sandboxBindingRef === input.meta.sandboxBindingRef;

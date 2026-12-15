@@ -430,6 +430,7 @@ import {
   extractReplayReplyFromReceipt,
   lookupDecidingReceiptInTx,
   pruneSettledDecidingReceiptsInTx,
+  readReceiptPruneHorizon,
   recordDecidingReceiptInTx,
 } from './core-write-receipts.js';
 import {
@@ -6525,8 +6526,9 @@ function flush(owner: OwnedDatabase): void {
         const writeReceiptOwnerKind: CoreWriteReceiptOwnerKind | null = v101.keyless
           ? null
           : ackOwnerKind;
-        // K8 (UB11 / R6): advance-want MUST carry an explicit advanceRequestId and MUST NOT reuse
-        // the object's admission key even after the original admission receipt has been pruned.
+        // K8 / C4 (UB11 / A4 / R6): advance-want MUST carry an explicit advanceRequestId bound
+        // strictly to its own `(targetId, objectId, advanceRequestId)` and can NEVER occupy the
+        // object's or any sibling object's admission receipt key.
         if (
           isAdvanceWant &&
           request.operation === 'core-journal' &&
@@ -6534,14 +6536,21 @@ function flush(owner: OwnedDatabase): void {
           request.input.mutation.kind === 'advance-want'
         ) {
           const advMut = request.input.mutation;
-          if (
+          const badAdvanceId =
             typeof advMut.advanceRequestId !== 'string' ||
             advMut.advanceRequestId.length === 0 ||
-            v101.originalKey.key === advMut.objectId
-          ) {
+            advMut.advanceRequestId === advMut.objectId;
+          const badBoundReceiptKey =
+            !v101.keyless &&
+            (v101.originalKey.scope !== advMut.targetId ||
+              v101.originalKey.key !== advMut.advanceRequestId);
+          const collidesWithObjectId =
+            !badAdvanceId &&
+            readNanoHostDesiredObject(sqlite, advMut.targetId, advMut.advanceRequestId) !== null;
+          if (badAdvanceId || badBoundReceiptKey || collidesWithObjectId) {
             throw new NanoHostDesiredObjectsRefusal(
               'nanohost_object_protocol_fault',
-              'advance-want requires an explicit advanceRequestId and an originalKey distinct from the admission objectId.'
+              'advance-want requires an explicit advanceRequestId bound to its own receipt key and distinct from any desired object admission key.'
             );
           }
         }
@@ -8217,6 +8226,10 @@ async function openDatabase(request: OpenRequest): Promise<void> {
       sqlite.close();
       throw error;
     }
+    const openHorizon = readReceiptPruneHorizon(sqlite);
+    const priorReceiptHistory = Boolean(
+      openHorizon && (openHorizon.pruneGeneration > 0 || openHorizon.hasPriorReceipts === true)
+    );
     if (request.barrierContext) {
       pendingIds.delete(request.id);
       const b = request.barrierContext.barrier;
@@ -8243,9 +8256,16 @@ async function openDatabase(request: OpenRequest): Promise<void> {
         id: request.id,
         status: 'ok',
         operation: 'open',
+        ...(priorReceiptHistory ? { priorReceiptHistory: true } : {}),
       });
     } else {
-      reply({ version: CONTROL_WORKER_VERSION, id: request.id, status: 'ok', operation: 'open' });
+      reply({
+        version: CONTROL_WORKER_VERSION,
+        id: request.id,
+        status: 'ok',
+        operation: 'open',
+        ...(priorReceiptHistory ? { priorReceiptHistory: true } : {}),
+      });
     }
   } catch (error) {
     if (!databases.has(request.database)) {

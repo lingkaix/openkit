@@ -117,6 +117,8 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   >();
   private readonly settledLateAcks = new Set<string>();
   private readonly settledLateAckCells = new WeakSet<object>();
+  private readonly completeHistoryDatabases = new Set<string>();
+  private readonly incompleteHistoryDatabases = new Set<string>();
   private productReadbackExecutor: ProductReadbackRouteExecutor | undefined;
 
   constructor(private readonly hooks: C1HostReconciliationHooks) {
@@ -158,8 +160,27 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     if (this.postedAttemptsByKey.size >= MAX_POSTED_INCARNATION_KEYS) {
       const oldest = this.postedAttemptsByKey.keys().next().value;
       if (oldest !== undefined) this.postedAttemptsByKey.delete(oldest);
+      // C3 (A3 / R6): Once any earlier attempt record is evicted from memory, this client no longer
+      // holds complete pre-prune history and must fail closed to persisted prune-horizon facts.
+      this.completeHistoryDatabases.clear();
     }
     this.postedAttemptsByKey.set(key, [record]);
+  }
+
+  /**
+   * Records whether a database opened with any pre-existing deciding receipts or prune horizon (C3 / A3 / R6).
+   * After a client restart (or reopen of a database with prior receipt history), in-memory retry start
+   * timestamps cannot override the persisted prune horizon to fabricate `proved-not-committed`.
+   */
+  recordDatabaseOpen(databaseKey: string, input: { readonly priorReceiptHistory: boolean }): void {
+    if (input.priorReceiptHistory) {
+      this.completeHistoryDatabases.delete(databaseKey);
+      this.incompleteHistoryDatabases.add(databaseKey);
+      return;
+    }
+    if (!this.incompleteHistoryDatabases.has(databaseKey)) {
+      this.completeHistoryDatabases.add(databaseKey);
+    }
   }
 
   /** Wires or replaces the product readback router (off-Main read worker). */
@@ -167,8 +188,10 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     this.productReadbackExecutor = executor;
   }
 
-  /** No-op lifecycle hook preserved for database close notification (zero Main payload retention — D5, A18). */
-  releaseDatabase(_databaseKey: string): void {}
+  /** Clears continuous-history eligibility when a database closes (zero Main payload retention — D5, A18, C3). */
+  releaseDatabase(databaseKey: string): void {
+    this.completeHistoryDatabases.delete(databaseKey);
+  }
 
   /** Returns whether `hostIndex` is currently isolated and must reject new conflicting posts. */
   isHostIsolated(hostIndex: number): boolean {
@@ -326,7 +349,9 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
       inputDigest: input.inputDigest,
       originalCommand: null,
       workerRealExitObserved: attemptEnded && !liveInFlight,
-      attemptStartedAtMs: originalAttempt?.startedAtMs,
+      attemptStartedAtMs: this.completeHistoryDatabases.has(input.databaseKey)
+        ? originalAttempt?.startedAtMs
+        : undefined,
     });
     // Ruling 4a Step 1 & 2 results (committed, input-conflict, pruned-history) return directly.
     if (

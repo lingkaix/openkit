@@ -1970,8 +1970,12 @@ export type ControlWorkerReply = {
     }
   | {
       readonly status: 'ok';
+      readonly operation: 'open';
+      readonly priorReceiptHistory?: boolean | undefined;
+    }
+  | {
+      readonly status: 'ok';
       readonly operation:
-        | 'open'
         | 'close'
         | 'shutdown'
         | 'boot-audit'
