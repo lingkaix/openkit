@@ -1289,20 +1289,7 @@ function domainRefusal(
       status: error.status,
       reasonCode: error.code,
     };
-  if (
-    operation === 'core-journal' &&
-    error instanceof CoreWriteReceiptConflictError &&
-    request?.operation === 'core-journal' &&
-    request.input.kind === 'host-desired-objects' &&
-    request.input.mutation.kind === 'apply-sync'
-  )
-    return {
-      operation: 'core-journal',
-      code: 'core_journal_refused',
-      message: error.message,
-      status: 409,
-      reasonCode: 'nanohost_object_sync_rejected',
-    };
+
   if (
     operation === 'worker-image' &&
     error instanceof TypeError &&
