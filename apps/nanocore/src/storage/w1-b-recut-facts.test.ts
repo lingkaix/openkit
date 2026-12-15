@@ -221,7 +221,7 @@ it('[V-5] an initial sandbox admit without a scheduler attempt refuses', async (
   expect(result.ok).toBe(false);
   if (!result.ok) {
     expect(result.error).toMatchObject({ code: 'nanohost_object_protocol_fault' });
-    expect(String(result.error)).toContain('existing scheduler execution attempt');
+    expect(String(result.error)).toContain('resolved no allocation step');
   }
   expect(
     f.db
@@ -535,7 +535,10 @@ it('[B-R6] Core refuses a valid unbound projection that disagrees with desired i
     ).changes
   ).toBe(1);
   const before = snapshot(f.db);
-  expectJournalRefusal(await observe(pump(f)), 'disagrees with desired image metadata');
+  expectJournalRefusal(
+    await observe(pump(f)),
+    'disagrees with the desired prepared-image metadata'
+  );
   expect(await receipt(f)).toStrictEqual(nativeBefore);
   expect(rawWant(f)).not.toBe('forget');
   expect(snapshot(f.db)).toStrictEqual(before);
