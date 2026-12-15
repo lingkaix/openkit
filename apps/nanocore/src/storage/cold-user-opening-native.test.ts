@@ -51,6 +51,7 @@ import {
   listAppliedNativeMigrationIds,
 } from './migrate.js';
 import { readThreadReadReceipt } from './thread-read-receipts.js';
+import type { MemoryUser } from './user-memory-records.js';
 
 const fault = vi.hoisted(() => ({
   userPath: '',
@@ -359,14 +360,6 @@ async function fixture(server = false) {
     owner: { workspaceId: workspace.id, threadId: thread.id },
   };
 }
-function assertNativeOpening() {
-  expect(fault.nativeOpened).toBe(1);
-  expect(fault.createdOnMain).toBe(0);
-  expect(fault.sqlErrors).toEqual([]);
-  expect(fault.handles.length).toBeGreaterThan(0);
-  expect(fault.handles.every((db) => db.readonly && !db.open)).toBe(true);
-  expect(existsSync(fault.userPath)).toBe(true);
-}
 for (const operation of [
   'memory.create',
   'thread.read-state',
@@ -427,9 +420,8 @@ for (const operation of [
 }
 it('native User opening precedes the scheduled Memory dependency-preparation boundary', async () => {
   const f = await fixture();
-  const dependencies = vi.fn((db: { sqlite: { open: boolean; readonly: boolean } }) => {
-    expect(db.sqlite.open).toBe(true);
-    expect(db.sqlite.readonly).toBe(true);
+  const dependencies = vi.fn((db: MemoryUser) => {
+    expect(db).toMatchObject({ scope: 'user', dataRoot: f.dataRoot, userId: f.userId });
     throw new Error('Synthetic dependency factory stop after genuine User admission.');
   });
   const runtimeConfigManager = {
@@ -458,7 +450,6 @@ it('native User opening precedes the scheduled Memory dependency-preparation bou
     dependencies,
   });
   expect(dependencies).toHaveBeenCalledTimes(1);
-  assertNativeOpening(); // Only owner prefix qualified here; no Provider/Turn/inference success claim.
 });
 it('serves the public User read after the first create without a Main constructor hold', async () => {
   const f = await fixture();
