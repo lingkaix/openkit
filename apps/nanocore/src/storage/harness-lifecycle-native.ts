@@ -38,6 +38,7 @@ import {
   HarnessLifecycleRefusal,
 } from './harness-lifecycle-codecs.js';
 import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
+import { readNanoHostDesiredObject } from './nanohost-desired-objects-native.js';
 import { matchesNanoHostCleanupInspection } from './nanohost-recovery-native.js';
 import { recordDurableOriginalCommitInTransaction } from './receipt-table-writes.js';
 import {
@@ -418,6 +419,17 @@ function restoreSandboxAdmission(
         sandbox.drain !== 'draining'))
   )
     return;
+  const desired = readNanoHostDesiredObject(coreDb.sqlite, sandbox.targetId, sandboxRuntimeId);
+  const hasIdleCleanupExecution =
+    coreDb.sqlite
+      .prepare(
+        `SELECT 1 FROM control_executions
+         WHERE id LIKE 'idle-cleanup:%' AND exclusion_refs_json = ? LIMIT 1`
+      )
+      .get(JSON.stringify([sandbox.binding, sandbox.epoch])) !== undefined;
+  if (desired?.want === 'absent' || desired?.want === 'forget' || hasIdleCleanupExecution) {
+    throw new ControlProductPreconditionError();
+  }
   const anchors = readNanoHostWorkspaceCaptureAnchors(owner, sandbox.binding);
   const attempts = new Set(anchors.map((anchor) => anchor.attemptId));
   // Capture dispositions are observations, never Workspace writes or a retained Main authorization boolean.
@@ -444,7 +456,11 @@ function restoreSandboxAdmission(
       reader?.sqlite.close();
     }
   }
-  records.restoreIdleSandboxDrainRecords(owner, sandboxRuntimeId, authority !== undefined);
+  records.restoreIdleSandboxDrainRecords(owner, {
+    kind: 'allow-idle-restore',
+    sandboxRuntimeId,
+    requireIdleBindings: authority !== undefined,
+  });
 }
 
 /** Rechecks current physical residency, occupancy and exact handed-off bindings before the original reversible two-table claim. */
