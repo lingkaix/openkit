@@ -470,6 +470,13 @@ export function readProduct(
   return decoded === undefined ? undefined : { revision: decoded.revision, record: decoded.record };
 }
 
+/** Reads only the kind needed by Thread visibility after the Workspace owner and metadata validate. */
+export function readWorkspaceKind(sqlite: Database.Database, workspaceId: string) {
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const workspace = readProduct(sqlite, owner, 'workspace', workspaceId);
+  return StoredWorkspaceV1Schema.shape.kind.parse(workspace?.record.kind);
+}
+
 export function readProductWithRawRecord(
   sqlite: Database.Database,
   owner: ControlProductOwner,
